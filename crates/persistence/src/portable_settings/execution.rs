@@ -2,7 +2,8 @@
 //! No backend selection, process launch, hardware claim or paid API route.
 //! All effective limits remain subject to the live host admission.
 use super::{Profile,Field};
-use ai_runtime::{Profile as RuntimeProfile,ConfigError};
+pub use ai_runtime::{Profile as RuntimeProfile,BackendRequest};
+use ai_runtime::ConfigError;
 use std::time::Duration;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Invalid,HostLimit,Runtime(ConfigError),UnsupportedSampling,UnsupportedCompaction}
@@ -92,4 +93,21 @@ pub fn prepare_local(p:&Profile,base:RuntimeProfile,base_margin:u32,base_budget:
         ||runtime.startup_deadline>c.startup_deadline||runtime.generation_deadline>c.generation_deadline||!budget.within(c.budget)
         ||u64::from(runtime.max_output)>=budget.total_tokens{return Err(Error::HostLimit);}
     Ok(Prepared{runtime,budget,margin,compaction:p.compaction})
+}
+
+/// Resolve one authenticated scope and prepare the next local run using
+/// explicit already-admitted limits. Holding the Instance lease does not
+/// reserve hardware; the runtime host must re-resolve before dispatch.
+/// Missing coordinated schema must not be interpreted as default settings.
+#[derive(Debug)]
+pub enum ResolveError{Settings(super::Error),SchemaUnavailable,Execution(Error)}
+pub struct ScopedExecution{pub effective:super::EffectiveSettings,pub prepared:Prepared}
+impl crate::Instance{
+    pub async fn prepare_scoped_execution(&self,uid:u32,scope:&crate::PreferenceScope,base:RuntimeProfile,
+        base_margin:u32,base_budget:RunBudget,ceilings:Ceilings)->Result<ScopedExecution,ResolveError>{
+        let effective=self.effective_settings(uid,scope).await.map_err(ResolveError::Settings)?;
+        if !effective.advanced_schema{return Err(ResolveError::SchemaUnavailable);}
+        let prepared=prepare_local(&effective.profile,base,base_margin,base_budget,ceilings).map_err(ResolveError::Execution)?;
+        Ok(ScopedExecution{effective,prepared})
+    }
 }

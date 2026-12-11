@@ -10,3 +10,7 @@ cargo test --locked -p ai-persistence maintenance_settings
 cargo test --locked -p ai-persistence --test portable_settings
 cargo clippy --locked -p ai-persistence --all-targets -- -D warnings
 ```
+
+## Consulta daemon de política
+
+lab-show-maintenance-policy obtiene UID local y lease, consulta snapshot owner y política A4/A5 de retención/backup. Falla cerrado sin schema coordinado. No segundo escritor autostart mientras exista preferencia legacy; no activa servicio, no verifica cifrado ni borra datos. lab-list-model-libraries expone bindings opacos y políticas registradas por owner sin resolver paths ni confirmar binding real. Pendiente ejecución/autorización y UI.

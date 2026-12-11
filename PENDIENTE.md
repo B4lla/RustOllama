@@ -374,3 +374,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 integración de flujo OAuth y descubrimiento MCP desde Book con revisión por efecto y TTL de token en publicación de tools. Pendiente autoridad/journal de PR #18/#1/#13, UI/IPC, metadata y registros reales de proveedores, revocación y validación diferida.
 
 - [x] F17 integración de refresh y desconexión RFC7009 con custodia local y estado incierto por token; preflight login antes de red. Pendiente broker durable PR #18, vault/autoridad host/UI y validación diferida.
+
+- [x] F17 integración daemon de edición individual, proyección de ejecución heredada y consulta owner de mantenimiento/bibliotecas. Pendiente schema PR #1, consumo runtime/scheduler y UI; no segundo escritor autostart ni activación de backups. Validación diferida.

@@ -15,3 +15,7 @@ cargo test --locked -p ai-persistence --test portable_settings
 cargo clippy --locked -p ai-persistence --all-targets -- -D warnings
 ```
 Cinco pruebas nuevas escritas, no ejecutadas; pendiente migración coordinada con PR #1, adapter real sampling/harness/scheduler y UI, reset scoped, profiles nombrados, hot reload seguro. Marketplace Registry/firmas/OAuth sigue pendiente.
+
+## Edición individual y preview de ejecución en daemon
+
+Profile::single_field usa allowlist y validación canónica, reutiliza preview/apply de preferencias heredadas y muestra impacto por campo. lab-preview-setting/lab-apply-setting permiten editar los 29 campos por ámbito sin archivo portable. Instance::prepare_scoped_execution resuelve owner/scope y exige schema avanzado, valida contra baseline/ceilings explícitos con prepare_local. lab-preview-execution-settings proyecta runtime, budget agente, concurrencia, contexto útil y compaction, rechaza sampling no soportado y límites excedidos; no inicia proceso ni reserva hardware. No modelo predeterminado, permiso o fallback implícito. Pendiente consumo en runtime/scheduler y UI; sin compilación/validación manual.

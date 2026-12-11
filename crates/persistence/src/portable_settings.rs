@@ -88,6 +88,29 @@ pub enum ApplyMode{LivePreference,PendingSchema}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Entry{pub field:Field,pub mode:ApplyMode}
 impl Profile{
+    /// Direct single-field edit. The same canonical allowlist, value checks
+    /// and inherited preview/apply transaction are used as portable import.
+    /// No path, model/provider ID, credential or grant accepted.
+    pub fn single_field(field:Field,value:&str)->Result<Self>{
+        if value.len()>128{return Err(Error::Invalid);}
+        let (key,typed)=match field{
+            Field::Theme=>("theme",serde_json::Value::String(value.to_owned())),
+            Field::Language=>("language",serde_json::Value::String(value.to_owned())),
+            f=>{
+                advanced::validate_field(f,value)?;
+                let typed=match f{
+                    Field::Density|Field::Compaction=>serde_json::Value::String(value.to_owned()),
+                    Field::ReducedMotion|Field::HighContrast|Field::LineNumbers|Field::WrapLines|
+                    Field::ContinueJobsOnClose|Field::ShowUsage=>serde_json::Value::Bool(value=="true"),
+                    _=>serde_json::Value::from(value.parse::<u64>().map_err(|_|Error::Invalid)?),
+                };
+                (advanced::key(f)?,typed)
+            }
+        };
+        let mut settings=serde_json::Map::new();settings.insert(key.to_owned(),typed);
+        let p:Self=serde_json::from_value(serde_json::Value::Object(settings)).map_err(|_|Error::Invalid)?;
+        p.validate()?;Ok(p)
+    }
     pub fn validate(&self)->Result<()>{
         if self.editor_font_percent.is_some_and(|n|!(50..=200).contains(&n)){return Err(Error::Invalid);}
         if self.fields().is_empty(){return Err(Error::Invalid);}

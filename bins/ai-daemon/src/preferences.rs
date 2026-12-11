@@ -28,6 +28,7 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    if operational_command(args).await? { return Ok(true); }
     if profile_command(args).await? { return Ok(true); }
     if portable_command(args).await? { return Ok(true); }
     let [cmd, dir, kind, id, raw_key, rest @ ..] = args else { return Ok(false); };
@@ -283,6 +284,109 @@ async fn profile_command(args:&[OsString])->Result<bool,Box<dyn std::error::Erro
                     // the outer operation; never print the nested import hash.
                     println!("fingerprint={}",hex(plan.fingerprint()));
                     show_profile(plan.record());show_preview_details(plan.preview());
+                }
+            },
+        }
+        Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+
+enum OperationalAction{
+    Edit{scope:PreferenceScope,field:Field,raw:Vec<u8>,confirmation:Option<[u8;32]>},
+    Execution{scope:PreferenceScope,base:portable::execution::RuntimeProfile,margin:u32,
+        budget:portable::execution::RunBudget,ceilings:portable::execution::Ceilings},
+    Maintenance,
+    Libraries,
+}
+fn number<T:std::str::FromStr+ToString>(raw:&OsString)->io::Result<T>{
+    let s=raw.to_str().ok_or_else(rejected)?;
+    let n:T=s.parse().map_err(|_|rejected())?;
+    if n.to_string()!=s{return Err(rejected());}
+    Ok(n)
+}
+fn run_budget(a:&[OsString])->io::Result<portable::execution::RunBudget>{
+    let [steps,calls,tokens,deadline,repeats,children,jobs]=a else{return Err(rejected());};
+    Ok(portable::execution::RunBudget{model_steps:number(steps)?,tool_calls:number(calls)?,
+        total_tokens:number(tokens)?,deadline_ms:number(deadline)?,repeats:number(repeats)?,
+        parallel_children:number(children)?,parallel_jobs:number(jobs)?})
+}
+fn execution_arguments(a:&[OsString])->io::Result<OperationalAction>{
+    use portable::execution::{RuntimeProfile,BackendRequest,Ceilings};
+    use std::time::Duration;
+    // Fixed shape and canonical numbers; no arbitrary config, model path,
+    // implicit backend, fallback or provider credentials.
+    if a.len()!=30{return Err(rejected());}
+    let scope=scope(&a[0],&a[1]).map_err(|_|rejected())?;
+    let backend=match a[2].to_str(){Some("cpu")=>BackendRequest::Cpu,Some("cuda")=>BackendRequest::Cuda,_=>return Err(rejected())};
+    let base=RuntimeProfile{backend,context:number(&a[3])?,max_output:number(&a[4])?,
+        threads:number(&a[5])?,gpu_layers:number(&a[6])?,startup_deadline:Duration::from_millis(number(&a[7])?),
+        generation_deadline:Duration::from_millis(number(&a[8])?)};
+    let margin=number(&a[9])?;
+    let budget=run_budget(&a[10..17])?;
+    let ceilings=Ceilings{context:number(&a[17])?,max_output:number(&a[18])?,threads:number(&a[19])?,
+        gpu_layers:number(&a[20])?,startup_deadline:Duration::from_millis(number(&a[21])?),
+        generation_deadline:Duration::from_millis(number(&a[22])?),budget:run_budget(&a[23..30])?};
+    Ok(OperationalAction::Execution{scope,base,margin,budget,ceilings})
+}
+async fn operational_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    let [cmd,dir,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-preview-setting"|"lab-apply-setting"|"lab-preview-execution-settings"|
+        "lab-show-maintenance-policy"|"lab-list-model-libraries"){return Ok(false);}
+    let action=match (command,rest){
+        ("lab-preview-setting",[kind,id,key,value])|("lab-apply-setting",[kind,id,key,value,_])=>{
+            let scope=scope(kind,id).map_err(|_|rejected())?;
+            let field=field(key)?;
+            let raw=portable::Profile::single_field(field,value.to_str().ok_or_else(rejected)?)
+                .and_then(|p|p.encode()).map_err(|_|rejected())?;
+            let confirmation=rest.get(4).map(fingerprint).transpose()?;
+            OperationalAction::Edit{scope,field,raw,confirmation}
+        },
+        ("lab-preview-execution-settings",a)=>execution_arguments(a)?,
+        ("lab-show-maintenance-policy",[])=>OperationalAction::Maintenance,
+        ("lab-list-model-libraries",[])=>OperationalAction::Libraries,
+        _=>return Err(rejected().into()),
+    };
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
+    let uid=ai_ipc::linux::local_uid()?;
+    let mut db=Instance::open(&dir).await?;
+    let result=async{
+        match action{
+            OperationalAction::Edit{scope,field,raw,confirmation}=>{
+                let p=db.preview_portable_settings(uid,&scope,&raw).await.map_err(|_|rejected())?;
+                if let Some(h)=confirmation{
+                    let a=db.apply_portable_settings(uid,&scope,p,h,true).await.map_err(|_|rejected())?;
+                    println!("field={field:?} impact={:?} changed={} fingerprint={} activated=false",field.impact(),a.changed,hex(a.fingerprint));
+                }else{
+                    println!("field={field:?} impact={:?} activated=false",field.impact());
+                    show_preview(&p);
+                }
+            },
+            OperationalAction::Execution{scope,base,margin,budget,ceilings}=>{
+                let resolved=db.prepare_scoped_execution(uid,&scope,base,margin,budget,ceilings).await
+                    .map_err(|e|match e{
+                        portable::execution::ResolveError::SchemaUnavailable=>io::Error::other("advanced settings schema unavailable"),
+                        portable::execution::ResolveError::Execution(e)=>io::Error::other(format!("execution preferences rejected: {e:?}")),
+                        _=>rejected(),
+                    })?;
+                let p=resolved.prepared;
+                println!("runtime={:?} budget={:?} context_margin={} input_limit={} compaction={:?}",p.runtime(),p.budget(),p.context_margin(),p.input_limit(),p.compaction());
+                for(field,source)in resolved.effective.sources{println!("field={field:?} source={source:?} impact={:?}",field.impact());}
+                println!("host_admission_verified=false runtime_activated=false scheduler_changed=false");
+            },
+            OperationalAction::Maintenance=>{
+                use ai_persistence::maintenance_settings as m;
+                // Owner-authenticated schema gate before showing persisted
+                // preferences. No second autostart writer while legacy
+                // daemon preference and owner migration remain unresolved.
+                let s=db.maintenance_settings(uid).await.map_err(|_|rejected())?;
+                println!("revision={} requested={:?} policy={:?}",s.revision,s.preferences,m::POLICY);
+                println!("service_activated=false backup_encryption_verified=false retention_executed=false");
+            },
+            OperationalAction::Libraries=>{
+                for s in db.model_libraries(uid).await.map_err(|_|rejected())?{
+                    println!("library={} volume={} locator={} revision={} policy={:?} binding_verified=false",hex(s.binding.library),hex(s.binding.volume),hex(s.binding.locator),s.revision,s.policy);
                 }
             },
         }
