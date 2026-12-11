@@ -211,3 +211,5 @@ F04 operaciones estructurales de sesión: ocho pruebas nuevas (115 acumuladas, 5
 F04 recuperación de cuarentena: siete pruebas nuevas (122 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test structure`. Fixtures simulan interrupciones; pendiente fault injection físico, Windows/Linux y conexión host.
 
 F04 puente watcher: ocho pruebas nuevas (130 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test watch`. Callbacks simulados desde hilo de prueba, sin evidencia de eventos nativos ni cierre de producto.
+
+F04 importación de worktrees existentes: siete pruebas nuevas (137 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures de metadatos, no prueba con Git real; validar Windows/Linux, punteros y autoridad F01.

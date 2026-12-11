@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ai_workspace::{FolderBindings, FolderOrigin, GitHead, ProjectSessions, inspect_git_root};
+use ai_workspace::{FolderBindings, FolderOrigin, GitHead, ProjectSessions, inspect_git_root, inspect_git_worktree};
 use std::{fs, path::PathBuf};
 
 struct Fixture {
@@ -216,4 +216,108 @@ fn symlink_git_head_is_not_followed() {
     fs::create_dir(f.root.join(".git")).unwrap();
     std::os::unix::fs::symlink(f.root.join("a"), f.root.join(".git/HEAD")).unwrap();
     assert!(inspect_git_root(&f.root).is_err());
+}
+
+// A standard linked-worktree layout, with absolute forward/back pointers.
+// No Git binary or network is needed for these fixtures.
+fn worktree(f: &Fixture) -> PathBuf {
+    let base = f.root.parent().unwrap();
+    let admin = base.join("main/.git/worktrees/linked");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(f.root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(admin.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+    admin
+}
+
+#[test]
+fn linked_worktree_import_persists_explicit_admin_and_reopens() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    let mut store = f.store();
+    let review = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    assert_eq!(review.git.as_ref().unwrap().head, GitHead::Symbolic { reference: "refs/heads/feature".into() });
+    assert_eq!(review.binding.origin, FolderOrigin::ExistingGitWorktree);
+    assert_eq!(review.binding.worktree_admin.as_deref(), Some(admin.as_path()));
+    assert!(store.register(&review, false).is_err());
+    store.register(&review, true).unwrap();
+    drop(store);
+    let store = f.store();
+    let mut sessions = ProjectSessions::default();
+    store.reopen("w", "p", &mut sessions).unwrap();
+    let p = sessions.project_mut("p").unwrap();
+    assert_eq!(p.open_buffer("a").unwrap().text, "hello");
+    assert!(p.open_buffer(".git").is_err());
+}
+
+#[test]
+fn linked_worktree_cannot_use_unapproved_pointer() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    fs::write(f.root.join(".git"), "gitdir: ../outside\n").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+    fs::write(f.root.join(".git"), format!("gitdir: {}\n", admin.with_file_name("other").display())).unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+    assert!(f.store().review("w", "p", &f.root, &f.control, FolderOrigin::ExistingGitWorktree).is_err());
+}
+
+#[test]
+fn linked_worktree_rejects_bad_backlink_and_commondir() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join("other").display())).unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    fs::write(admin.join("commondir"), "../../../elsewhere\n").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+}
+
+#[test]
+fn linked_worktree_head_drift_invalidates_registration() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    let mut store = f.store();
+    let r = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    fs::write(admin.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+    assert!(store.register(&r, true).is_err());
+    let fresh = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    store.register(&fresh, true).unwrap();
+    let mut sessions = ProjectSessions::default();
+    fs::write(admin.join("gitdir"), "invalid\n").unwrap();
+    assert!(store.reopen("w", "p", &mut sessions).is_err());
+}
+
+#[test]
+fn linked_worktree_admin_cannot_overlap_writable_control() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    let store = f.store();
+    assert!(store.review_worktree("w", "p", &f.root, admin.parent().unwrap(), &admin).is_err());
+}
+
+#[test]
+fn standard_binding_retains_v1_serialization_without_admin() {
+    let f = Fixture::new();
+    let mut store = f.store();
+    let r = store.review("w", "p", &f.root, &f.control, FolderOrigin::Folder).unwrap();
+    assert!(r.binding.worktree_admin.is_none());
+    store.register(&r, true).unwrap();
+    let raw = fs::read_to_string(f.registry.join("folder-bindings.json")).unwrap();
+    assert!(!raw.contains("worktree_admin"));
+    drop(store);
+    assert!(f.store().get("p").unwrap().worktree_admin.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_worktree_rejects_symlink_admin_and_head() {
+    let f = Fixture::new();
+    let admin = worktree(&f);
+    let alias = admin.with_file_name("alias");
+    std::os::unix::fs::symlink(&admin, &alias).unwrap();
+    assert!(inspect_git_worktree(&f.root, &alias).is_err());
+    fs::remove_file(admin.join("HEAD")).unwrap();
+    std::os::unix::fs::symlink(f.root.join("a"), admin.join("HEAD")).unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
 }

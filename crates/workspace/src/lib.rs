@@ -18,7 +18,7 @@ mod tree;
 mod watch;
 pub use watch::{WatchSignal, WatchWake};
 pub use binding::{
-    BindingReview, FolderBinding, FolderBindings, FolderOrigin, GitHead, GitRoot, inspect_git_root,
+    BindingReview, FolderBinding, FolderBindings, FolderOrigin, GitHead, GitRoot, inspect_git_root, inspect_git_worktree,
 };
 mod checkpoint;
 mod diff;

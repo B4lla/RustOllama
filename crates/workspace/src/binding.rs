@@ -16,6 +16,7 @@ use std::{
 const MAX_BINDINGS: usize = 64;
 const MAX_REGISTRY: usize = 512 * 1024;
 const MAX_HEAD: usize = 4096;
+const MAX_POINTER: usize = 4096;
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -54,13 +55,22 @@ pub fn inspect_git_root(root: &Path) -> Result<GitRoot> {
     if !metadata.is_dir() {
         return Err(Error::Unsupported);
     }
-    let bytes = read_bounded(&git.join("HEAD"), MAX_HEAD)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Unsupported)?;
+    read_git_head(&git)
+}
+
+fn single_line(bytes: &[u8]) -> Result<&str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::Unsupported)?;
     let line = text.strip_suffix("\n").unwrap_or(text);
     let line = line.strip_suffix("\r").unwrap_or(line);
-    if line.contains(['\n', '\r', '\0']) {
+    if line.is_empty() || line.chars().any(char::is_control) {
         return Err(Error::Unsupported);
     }
+    Ok(line)
+}
+
+fn read_git_head(git: &Path) -> Result<GitRoot> {
+    let bytes = read_bounded(&git.join("HEAD"), MAX_HEAD)?;
+    let line = single_line(&bytes)?;
     let head = if let Some(reference) = line.strip_prefix("ref: ") {
         if !reference.starts_with("refs/heads/")
             || reference.len() <= 11
@@ -97,11 +107,72 @@ pub fn inspect_git_root(root: &Path) -> Result<GitRoot> {
     Ok(GitRoot { head })
 }
 
+/// Only compare absolute pointers with caller-approved canonical paths.
+/// On Windows Git normally writes a drive path, whereas canonicalize
+/// returns a verbatim drive path. Normalize just that spelling, not case,
+/// aliases, UNC or arbitrary devices. Never resolve a pointer from disk.
+fn pointer_matches(pointer: &str, expected: &Path) -> bool {
+    use std::path::Component;
+    let path = Path::new(pointer);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return false;
+    }
+    if path == expected {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let Some(expected) = expected.to_str() else { return false; };
+        let Some(expected) = expected.strip_prefix(r"\\?\") else { return false; };
+        if expected.as_bytes().get(1) != Some(&b':') {
+            return false;
+        }
+        let normalized = pointer.replace('/', "\\");
+        return normalized == expected;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Inspect an existing linked worktree using an explicitly selected
+/// administrative directory under a standard repository's .git/worktrees.
+/// No arbitrary gitdir resolution, remote, config, hooks, refs or Git process.
+pub fn inspect_git_worktree(root: &Path, admin: &Path) -> Result<GitRoot> {
+    let root = private_dir(root)?;
+    let admin = private_dir(admin)?;
+    let worktrees = admin.parent().ok_or(Error::UnsafePath)?;
+    let common = worktrees.parent().ok_or(Error::UnsafePath)?;
+    if worktrees.file_name().and_then(|s| s.to_str()) != Some("worktrees")
+        || common.file_name().and_then(|s| s.to_str()) != Some(".git")
+        || overlaps(&root, common)
+    {
+        return Err(Error::UnsafePath);
+    }
+    let marker = root.join(".git");
+    let forward = read_bounded(&marker, MAX_POINTER)?;
+    let target = single_line(&forward)?.strip_prefix("gitdir: ").ok_or(Error::Unsupported)?;
+    if !pointer_matches(target, &admin) {
+        return Err(Error::Conflict);
+    }
+    // Git's standard linked worktree layout has a reverse pointer and
+    // commondir containing ../..; no other indirection is accepted.
+    let backward = read_bounded(&admin.join("gitdir"), MAX_POINTER)?;
+    if !pointer_matches(single_line(&backward)?, &marker) {
+        return Err(Error::Conflict);
+    }
+    let common_pointer = read_bounded(&admin.join("commondir"), MAX_POINTER)?;
+    if single_line(&common_pointer)? != "../.." {
+        return Err(Error::Unsupported);
+    }
+    read_git_head(&admin)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderOrigin {
     Folder,
     ExistingGit,
+    ExistingGitWorktree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +184,8 @@ pub struct FolderBinding {
     pub control: PathBuf,
     pub root_sha256: String,
     pub origin: FolderOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_admin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -141,6 +214,12 @@ fn validate_binding(key: &str, b: &FolderBinding) -> Result<()> {
         || overlaps(&b.root, &b.control)
     {
         return Err(Error::InvalidCheckpoint);
+    }
+    match (b.origin, &b.worktree_admin) {
+        (FolderOrigin::ExistingGitWorktree, Some(admin)) if admin.is_absolute()
+            && !overlaps(admin, &b.root) && !overlaps(admin, &b.control) => {}
+        (FolderOrigin::Folder | FolderOrigin::ExistingGit, None) => {}
+        _ => return Err(Error::InvalidCheckpoint),
     }
     Ok(())
 }
@@ -213,6 +292,19 @@ impl FolderBindings {
                 paths.push(p);
             }
         }
+        // Administrative metadata may live inside another project's root,
+        // but never inside a writable control directory or the registry.
+        for binding in self.registry.bindings.values() {
+            if let Some(admin) = &binding.worktree_admin {
+                if overlaps(admin, &self.directory)
+                    || self.registry.bindings.values().any(|b| overlaps(admin, &b.control))
+                    || self.registry.bindings.values().any(|b| b.project_id != binding.project_id
+                        && b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -240,6 +332,31 @@ impl FolderBindings {
         control: &Path,
         origin: FolderOrigin,
     ) -> Result<BindingReview> {
+        self.review_inner(workspace, project, root, control, origin, None)
+    }
+
+    /// The caller explicitly selects the metadata directory; the .git
+    /// marker is never used to discover or authorize its location.
+    pub fn review_worktree(
+        &self,
+        workspace: &str,
+        project: &str,
+        root: &Path,
+        control: &Path,
+        admin: &Path,
+    ) -> Result<BindingReview> {
+        self.review_inner(workspace, project, root, control, FolderOrigin::ExistingGitWorktree, Some(admin))
+    }
+
+    fn review_inner(
+        &self,
+        workspace: &str,
+        project: &str,
+        root: &Path,
+        control: &Path,
+        origin: FolderOrigin,
+        admin: Option<&Path>,
+    ) -> Result<BindingReview> {
         if !valid_id(workspace) || !valid_id(project) {
             return Err(Error::Unsupported);
         }
@@ -266,9 +383,24 @@ impl FolderBindings {
                 }
             }
         }
-        let git = match origin {
-            FolderOrigin::Folder => None,
-            FolderOrigin::ExistingGit => Some(inspect_git_root(&root)?),
+        let worktree_admin = admin.map(private_dir).transpose()?;
+        if self.registry.bindings.values().any(|b| b.worktree_admin.as_ref().is_some_and(|p| overlaps(p, &control))) {
+            return Err(Error::Conflict);
+        }
+        let git = match (origin, &worktree_admin) {
+            (FolderOrigin::Folder, None) => None,
+            (FolderOrigin::ExistingGit, None) => Some(inspect_git_root(&root)?),
+            (FolderOrigin::ExistingGitWorktree, Some(admin)) => {
+                if overlaps(admin, &control)
+                    || overlaps(admin, &self.directory)
+                    || self.registry.bindings.values().any(|b| overlaps(admin, &b.control)
+                        || b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(inspect_git_worktree(&root, admin)?)
+            }
+            _ => return Err(Error::Unsupported),
         };
         let binding = FolderBinding {
             workspace_id: workspace.to_owned(),
@@ -277,6 +409,7 @@ impl FolderBindings {
             root,
             control,
             origin,
+            worktree_admin,
         };
         let registry_sha256 = self.registry_sha256()?;
         let approval = digest(&serde_json::to_vec(&(
@@ -328,12 +461,13 @@ impl FolderBindings {
             return Err(Error::Conflict);
         }
         let b = &review.binding;
-        let fresh = self.review(
+        let fresh = self.review_inner(
             &b.workspace_id,
             &b.project_id,
             &b.root,
             &b.control,
             b.origin,
+            b.worktree_admin.as_deref(),
         )?;
         if fresh != *review {
             return Err(Error::Conflict);
@@ -362,8 +496,16 @@ impl FolderBindings {
         if private_dir(&b.root)? != b.root || private_dir(&b.control)? != b.control {
             return Err(Error::UnsafePath);
         }
-        if b.origin == FolderOrigin::ExistingGit {
-            inspect_git_root(&b.root)?;
+        match b.origin {
+            FolderOrigin::Folder => {}
+            FolderOrigin::ExistingGit => { inspect_git_root(&b.root)?; }
+            FolderOrigin::ExistingGitWorktree => {
+                let admin = b.worktree_admin.as_deref().ok_or(Error::InvalidCheckpoint)?;
+                if private_dir(admin)? != admin {
+                    return Err(Error::UnsafePath);
+                }
+                inspect_git_worktree(&b.root, admin)?;
+            }
         }
         sessions.open_folder(project, &b.root, &b.control)
     }
