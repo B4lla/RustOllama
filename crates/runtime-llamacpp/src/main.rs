@@ -21,6 +21,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[cfg(feature = "rpc-lab-runner")]
+mod reviewed_probe;
+
+#[cfg(feature = "rpc-lab-runner")]
+mod distributed_probe;
 
 const ALIAS: &str = "lab-local";
 const HELP: &str = "llama-probe chat <trusted-llama-server> <trusted-gguf> <private-dir> <cpu|cuda> <port> <context> <max-output> <threads> <gpu-layers> <startup-seconds> <generation-seconds> < prompt.txt\n\nLaboratory only. Inspect the pinned runtime and model first. Backend requested is not proof of actual placement. No daemon or production API. JSONL events on stdout. Timings on stderr.\n";
@@ -427,8 +432,20 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(feature = "rpc-lab-runner")]
+    if let Some(result) = distributed_probe::entry(&args).await {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("llama-probe distributed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
         print!("{HELP}");
+        #[cfg(feature = "rpc-lab-runner")]
+        println!("{}", distributed_probe::HELP);
         return ExitCode::SUCCESS;
     }
     let result = async {
