@@ -35,6 +35,36 @@ try {
     $extra | & $hostPath --verify-frame
     if ($LASTEXITCODE -ne 1) { throw 'El host aceptó una instrucción fuera del contrato.' }
 
+    function StaticFrame([string]$markup) {
+        $bytes = $utf8.GetBytes($markup)
+        ConvertTo-Json -Compress -InputObject @{
+            schema=1; type='reviewed_static_html'; path='visual.html'; source=$markup
+            sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        }
+    }
+    $staticFrame = StaticFrame '<article style="background-color:#abcdef;padding:24px"><h1>Vista</h1><p>Texto &amp; datos</p></article>'
+    $staticFrame | & $hostPath --verify-static
+    if ($LASTEXITCODE -ne 0) { throw 'Se rechazó HTML estático válido.' }
+    foreach ($bad in @(
+        '<article><script>alert(1)</script></article>',
+        '<article><img src="https://example.invalid/x" /></article>',
+        '<article onclick="alert(1)">X</article>',
+        '<article style="background-image:url(https://example.invalid/x)">X</article>',
+        '<article style="color:#ffffff;color:#000000">X</article>',
+        '<article xmlns="http://www.w3.org/2000/svg">X</article>',
+        '<!DOCTYPE article [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><article>&x;</article>',
+        '<article><p>X</article>'
+    )) {
+        $badFrame = StaticFrame $bad
+        $badFrame | & $hostPath --verify-static
+        if ($LASTEXITCODE -ne 1) { throw 'El host aceptó un artefacto fuera del subconjunto.' }
+    }
+    $tampered = $staticFrame | ConvertFrom-Json -AsHashtable
+    $tampered.source = '<article>Other</article>'
+    (ConvertTo-Json -InputObject $tampered -Compress) | & $hostPath --verify-static
+    if ($LASTEXITCODE -ne 1) { throw 'El host aceptó un hash modificado.' }
+    Write-Output 'PASS: strict static HTML and CSS allowlist, digest and negative fixtures'
+
     & $hostPath --runtime-available
     $runtimeExit = $LASTEXITCODE
     if ($runtimeExit -eq 5) { Write-Output 'SKIP: WebView2 runtime is not preinstalled; frame verification passed.' }
@@ -96,6 +126,31 @@ try {
             } finally { $image.Dispose() }
         } finally { $stream.Dispose() }
         Write-Output 'PASS: reviewed WebView2 viewport PNG integrity and profile cleanup'
+        $visual = @($staticFrame | & $hostPath --capture-static)
+        if ($LASTEXITCODE -ne 0 -or $visual.Count -ne 1) { throw 'No se obtuvo una captura visual.' }
+        $receipt = $visual[0] | ConvertFrom-Json -AsHashtable
+        $png = [Convert]::FromBase64String($receipt.png_base64)
+        if ($receipt.type -cne 'static_artifact_viewport_png' -or $png.Length -ne $receipt.bytes -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($png)).ToLowerInvariant() -cne $receipt.sha256) {
+            throw 'Recibo visual inválido.'
+        }
+        $stream = [IO.MemoryStream]::new($png, $false)
+        try {
+            $image = [Drawing.Bitmap]::new($stream)
+            try {
+                $foundColor = $false
+                for ($y=0; $y -lt $image.Height -and -not $foundColor; $y+=4) {
+                    for ($x=0; $x -lt $image.Width; $x+=4) {
+                        $pixel = $image.GetPixel($x,$y)
+                        if ($pixel.R -eq 171 -and $pixel.G -eq 205 -and $pixel.B -eq 239) {
+                            $foundColor = $true; break
+                        }
+                    }
+                }
+                if (-not $foundColor) { throw 'La captura no contiene el color CSS esperado.' }
+            } finally { $image.Dispose() }
+        } finally { $stream.Dispose() }
+        Write-Output 'PASS: static artifact rendered CSS pixels and released profile'
     }
 } finally {
     foreach ($name in @('source.html','bundle.json')) {

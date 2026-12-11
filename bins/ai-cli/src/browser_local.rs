@@ -216,6 +216,11 @@ enum Request {
     FindAll {
         query: String,
     },
+    StaticPreview {
+        tab: u64,
+        path: String,
+        sha256: String,
+    },
     Reload {
         tab: u64,
         path: String,
@@ -277,6 +282,16 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
             json!({"hits":found.hits.into_iter().map(|h| json!({
                 "path":h.path,"sha256":hex(h.sha256),"line":h.line
             })).collect::<Vec<_>>(),"more":found.more})
+        }
+        StaticPreview { tab, path, sha256 } => {
+            let hash = sha(&sha256).map_err(|_| "invalid_digest")?;
+            let source = panel.static_source(tab, &path, hash).map_err(|e| e.code())?;
+            let frame = json!({"schema":1,"type":"reviewed_static_html","path":path,
+                "sha256":sha256,"source":source});
+            if serde_json::to_vec(&frame).map_err(|_| "preview_encoding_failed")?.len() > 262_000 {
+                return Err("preview_frame_too_large");
+            }
+            frame
         }
         Reload { .. } => return Err("reload_requires_host"),
         Excerpt { tab, path, sha256, start, lines } => {

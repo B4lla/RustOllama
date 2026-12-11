@@ -90,6 +90,7 @@ function Button($bar, [string]$label, [scriptblock]$action) {
 
 function UpdatePreviewButton {
     $script:previewButton.Enabled = [bool]$PreviewHost -and -not $script:previewQuarantined -and $null -ne $script:tab -and $null -eq $script:preview
+    $script:visualButton.Enabled = $script:previewButton.Enabled -and $script:currentPath -and $script:currentPath.EndsWith('.html', [StringComparison]::Ordinal)
 }
 
 function OpenPreview {
@@ -98,6 +99,20 @@ function OpenPreview {
     $script:preview = Start-LocalPreviewHost -Path $PreviewHost -Sha256 $PreviewHostSha256 -Frame $frame -Smoke:$SmokeTest
     UpdatePreviewButton
     $script:status.Text = 'Abriendo una copia de esta página en WebView2.'
+    if (-not $SmokeTest) { $script:previewTimer.Start() }
+}
+
+function OpenStaticPreview {
+    if (-not $script:visualButton.Enabled) { return }
+    $frame = Request @{op='static_preview';tab=$script:tab;path=$script:currentPath;
+        sha256=$script:catalogHashes[$script:currentPath]}
+    if ($frame['type'] -cne 'reviewed_static_html' -or $frame['path'] -cne $script:currentPath -or
+        $frame['sha256'] -cne $script:catalogHashes[$script:currentPath]) {
+        throw 'Recibo de artefacto incorrecto.'
+    }
+    $script:preview = Start-LocalPreviewHost -Path $PreviewHost -Sha256 $PreviewHostSha256 -Frame $frame -Smoke:$SmokeTest -Visual
+    UpdatePreviewButton
+    $script:status.Text = 'Abriendo vista visual restringida, sin JavaScript ni recursos externos.'
     if (-not $SmokeTest) { $script:previewTimer.Start() }
 }
 
@@ -143,6 +158,7 @@ function RefreshPage {
         $script:status.Text = 'Sin pestañas abiertas. La navegación web no está habilitada.'
         $script:total = 0
         $script:currentPath = $null
+        UpdatePreviewButton
         $script:copyExcerpt.Enabled = $false
         $script:prev.Enabled = $false
         $script:next.Enabled = $false
@@ -151,6 +167,7 @@ function RefreshPage {
     $view = Request @{ op = 'show'; tab = $script:tab; start = $script:page; lines = $script:pageSize }
     $script:total = $view['total_lines']
     $script:currentPath = [string]$view['path']
+    UpdatePreviewButton
     $script:copyExcerpt.Enabled = $true
     $viewLines = foreach ($line in $view['lines']) {
         $suffix = if ($line['clipped']) { '  […]' } else { '' }
@@ -327,9 +344,10 @@ try {
     $script:tabs.DisplayMember = 'Caption'
     $script:tabs.DropDownStyle = 'DropDownList'
     $tabBar = Control TableLayoutPanel
-    $tabBar.ColumnCount = 2
-    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 65))
-    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 35))
+    $tabBar.ColumnCount = 3
+    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 50))
+    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 25))
+    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 25))
     $right.Controls.Add($tabBar, 0, 1)
     $tabBar.Controls.Add($script:tabs, 0, 0)
     $script:previewButton = Control Button
@@ -338,6 +356,12 @@ try {
     $script:previewButton.Visible = [bool]$PreviewHost
     $script:previewButton.Add_Click({ UiAction { OpenPreview } })
     $tabBar.Controls.Add($script:previewButton, 1, 0)
+    $script:visualButton = Control Button
+    $script:visualButton.Text = 'Vista visual'
+    $script:visualButton.AccessibleName = 'Vista HTML estática restringida'
+    $script:visualButton.Visible = [bool]$PreviewHost
+    $script:visualButton.Add_Click({ UiAction { OpenStaticPreview } })
+    $tabBar.Controls.Add($script:visualButton, 2, 0)
     $script:tabs.Add_SelectedIndexChanged({
         if (-not $script:updating -and $null -ne $script:tabs.SelectedItem) {
             UiAction { [void](Request @{op='select';tab=[long]$script:tabs.SelectedItem.Id}); RefreshTabs }
@@ -502,6 +526,16 @@ try {
                 throw 'Cerrar la pestaña no liberó la vista WebView2 asociada.'
             }
             Write-Output 'PASS: closing source tab closes owned WebView2 profile'
+            $script:catalog.SelectedItem = 'visual.html'
+            MoveSource $true
+            if (-not $script:visualButton.Enabled) { throw 'Falta vista visual del HTML revisado.' }
+            OpenStaticPreview
+            $ready = $script:preview.StandardOutput.ReadLineAsync()
+            if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 static artifact rendered') {
+                throw 'No se confirmó la vista estática desde el visor.'
+            }
+            ClosePreview
+            Write-Output 'PASS: reviewed static HTML through WinForms and owned WebView2'
         }
     } else {
         [System.Windows.Forms.Application]::Run($script:form)

@@ -29,10 +29,10 @@ internal static class CaptureReceipt
         return png;
     }
 
-    internal static string Json(byte[] png) => JsonSerializer.Serialize(new
+    internal static string Json(byte[] png, bool visual = false) => JsonSerializer.Serialize(new
     {
         schema = 1,
-        type = "inert_source_viewport_png",
+        type = visual ? "static_artifact_viewport_png" : "inert_source_viewport_png",
         bytes = png.Length,
         sha256 = Convert.ToHexString(SHA256.HashData(png)).ToLowerInvariant(),
         png_base64 = Convert.ToBase64String(png),

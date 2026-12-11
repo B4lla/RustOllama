@@ -11,6 +11,7 @@ const MAX_TABS: usize = 16;
 const MAX_HISTORY: usize = 64;
 const MAX_HITS: usize = 32;
 const MAX_EXCERPT_BYTES: usize = 8192;
+const MAX_STATIC_BYTES: usize = 32 * 1024;
 const MAX_EXCERPT_LINES: usize = 32;
 const MAX_DISPLAY_CHARS: usize = 256;
 
@@ -247,6 +248,21 @@ impl Panel {
     fn current(&self, tab: u64) -> Result<&Document, Error> {
         let t = self.tabs.get(&tab).ok_or(Error::UnknownTab)?;
         Ok(&self.documents[t.history[t.cursor]])
+    }
+
+    /// Return a complete reviewed HTML source for the separate static renderer.
+    /// No HTML validation or rendering here; the consumer must reconstruct
+    /// a restricted document and never pass these bytes to a browser directly.
+    pub fn static_source(&self, tab: u64, path: &str, hash: [u8; 32]) -> Result<&str, Error> {
+        self.verify_selection(tab, path, hash)?;
+        let doc = self.current(tab)?;
+        if doc.kind != RenderKind::CodeSource || !doc.path.ends_with(".html") || doc.content.is_empty() {
+            return Err(Error::InvalidDocument);
+        }
+        if doc.content.len() > MAX_STATIC_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(&doc.content)
     }
 
     /// Bind an explicit refresh to the existing tab before the host performs I/O.

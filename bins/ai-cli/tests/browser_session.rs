@@ -326,3 +326,29 @@ fn reload_budget_is_bounded_and_invalid_requests_do_not_consume_it() -> io::Resu
     assert_eq!(rows[10]["error"], "reload_limit");
     Ok(())
 }
+
+#[test]
+fn static_preview_transfers_only_complete_reviewed_html_not_authority() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let bytes = fs::read(tmp.path().join("page.html"))?;
+    let hash = hash(&bytes);
+    let requests = [
+        json!({"op":"open","path":"page.html"}),
+        json!({"op":"static_preview","tab":1,"path":"page.html","sha256":hash}),
+        json!({"op":"static_preview","tab":1,"path":"page.html","sha256":hash,"execute":true}),
+        json!({"op":"static_preview","tab":1,"path":"notes.md","sha256":hash}),
+    ];
+    let mut wire = Vec::new();
+    for request in requests { writeln!(wire, "{request}")?; }
+    let out = invoke(tmp.path(), &sha, &wire)?;
+    assert!(out.status.success());
+    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["data"], json!({"schema":1,"type":"reviewed_static_html",
+        "path":"page.html","sha256":hash,"source":String::from_utf8_lossy(&bytes)}));
+    assert_eq!(rows[2]["error"], "invalid_request");
+    assert_eq!(rows[3]["error"], "integrity");
+    Ok(())
+}

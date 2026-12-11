@@ -119,3 +119,11 @@ Ejecución pendiente; no se acredita acceso de IA ni integración con develop.
 ## F11 — recarga revisada y cierre ligado a la selección
 
 Pruebas escritas para recarga con identidad exacta, preservación de pestañas e historial, presupuesto, recaptura loopback y cierre terminal si cambia el origen. Smoke WinForms comprueba recarga y cierre del WebView2 hijo al cerrar la pestaña. Ejecución pendiente para este incremento. CI F11 anterior 48813375572 verde en Windows y Ubuntu, incluidos PNG, extracción, propietario y limpieza del job.
+
+## F11 — vista visual estática restringida
+
+Implementación de `static_preview` y `StaticArtifact` en host WebView2;
+pruebas Rust y CLI escritas, fixtures Windows para hash, rechazo de script,
+atributos/URLs/DTD/namespace, píxel CSS visible, cierre y recorrido WinForms.
+Ejecución pendiente; no se afirma sandbox OS, ejecución de JS ni integración
+con el Gate F11c del producto.

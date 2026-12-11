@@ -21,18 +21,26 @@ internal static class Program
             {
                 return RuntimeAvailable() ? 0 : 5;
             }
-            bool capture = args is ["--capture-preview"];
+            bool visual = args is ["--static-preview"] or ["--static-smoke"] or ["--verify-static"]
+                or ["--session-static-preview"] or ["--session-static-smoke"] or ["--capture-static"];
+            bool capture = args is ["--capture-preview"] or ["--capture-static"];
             if (capture && !Console.IsOutputRedirected)
                 throw new InvalidDataException("Capture requires a redirected output stream.");
-            bool owned = args is ["--session-preview"] or ["--session-smoke"];
-            if (!owned && !capture && args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
+            bool owned = args is ["--session-preview"] or ["--session-smoke"]
+                or ["--session-static-preview"] or ["--session-static-smoke"];
+            if (!owned && !capture && !visual && args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
                 return 2;
             if (!Console.IsInputRedirected)
                 throw new InvalidDataException("Supply a reviewed frame through stdin.");
             using Stream input = Console.OpenStandardInput();
-            var frame = (owned ? Frame.ReadSessionAsync(input) : Frame.ReadAsync(input))
+            var payload = (owned ? Frame.ReadSessionAsync(input) : Frame.ReadAsync(input))
                 .WaitAsync(TimeSpan.FromSeconds(11)).GetAwaiter().GetResult();
-            string html = frame.Html();
+            string html = visual ? StaticArtifact.Parse(payload) : Frame.Parse(payload).Html();
+            if (args is ["--verify-static"])
+            {
+                Console.WriteLine("PASS: verified restricted static artifact");
+                return 0;
+            }
             if (args is ["--verify-frame"])
             {
                 if (!html.Contains(Frame.Policy, StringComparison.Ordinal)
@@ -53,12 +61,12 @@ internal static class Program
                 return 5;
             }
             Task<int>? owner = owned ? Task.Run(() => input.ReadByte()) : null;
-            return RunWindow(html, args is ["--render-smoke"] or ["--session-smoke"], owner, capture);
+            return RunWindow(html, args is ["--render-smoke"] or ["--session-smoke"] or ["--static-smoke"] or ["--session-static-smoke"], owner, capture, visual);
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
                                   or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
                                   or TimeoutException or OperationCanceledException or FormatException
-                                  or System.Runtime.InteropServices.COMException)
+                                  or System.Runtime.InteropServices.COMException or System.Xml.XmlException)
         {
             Console.Error.WriteLine("Browser preview refused an invalid frame or could not initialize safely.");
             return 1;
@@ -71,7 +79,7 @@ internal static class Program
         catch (WebView2RuntimeNotFoundException) { return false; }
     }
 
-    private static int RunWindow(string html, bool smoke, Task<int>? owner, bool capture)
+    private static int RunWindow(string html, bool smoke, Task<int>? owner, bool capture, bool visual)
     {
         string profile = Directory.CreateTempSubdirectory("RustOllama.WebView2.").FullName;
         uint browserPid = 0;
@@ -86,7 +94,7 @@ internal static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             using var form = new Form {
-                Text = "RustOllama · Vista WebView2 local",
+                Text = visual ? "RustOllama · Artefacto estático" : "RustOllama · Vista WebView2 local",
                 StartPosition = FormStartPosition.CenterScreen,
                 ClientSize = new Size(800, 560),
             };
@@ -262,7 +270,7 @@ internal static class Program
                         else if (rendered && smoke)
                         {
                             sample = PreviewSample.Capture(env, browserPid, startup.ElapsedMilliseconds);
-                            if (owner is not null) Console.WriteLine("READY: owned WebView2 source rendered");
+                            if (owner is not null) Console.WriteLine(visual ? "READY: owned WebView2 static artifact rendered" : "READY: owned WebView2 source rendered");
                             else RequestClose(0);
                         }
                         else if (rendered) view.Visible = true;
@@ -300,7 +308,7 @@ internal static class Program
         }
 
         if (result == 0 && capture && screenshot is not null)
-            Console.WriteLine(CaptureReceipt.Json(screenshot));
+            Console.WriteLine(CaptureReceipt.Json(screenshot, visual));
         else if (result == 0 && smoke && sample is not null)
         {
             Console.WriteLine("METRICS: " + sample.ToJson(shutdown.ElapsedMilliseconds, profileRemoved));

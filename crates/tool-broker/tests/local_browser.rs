@@ -178,3 +178,22 @@ fn refresh_preserves_history_and_rejects_changed_catalog() -> io::Result<()> {
     assert_eq!(check(panel.page(a, 1, 1))?.lines[0].text, "b");
     Ok(())
 }
+
+#[test]
+fn static_source_requires_exact_reviewed_html_and_bounds() -> io::Result<()> {
+    let html = "<article><h1>Title</h1></article>";
+    let large = "x".repeat(32769);
+    let mut panel = check(Panel::load(vec![
+        check(doc("visual.html", html))?,
+        check(doc("source.js", "alert(1)"))?,
+        check(doc("large.html", &large))?,
+    ]))?;
+    let tab = check(panel.open("visual.html"))?;
+    assert_eq!(check(panel.static_source(tab, "visual.html", digest(html.as_bytes())))?, html);
+    assert_eq!(panel.static_source(tab, "visual.html", digest(b"other")), Err(Error::Integrity));
+    check(panel.navigate(tab, "source.js"))?;
+    assert_eq!(panel.static_source(tab, "source.js", digest(b"alert(1)")), Err(Error::InvalidDocument));
+    check(panel.navigate(tab, "large.html"))?;
+    assert_eq!(panel.static_source(tab, "large.html", digest(large.as_bytes())), Err(Error::Limit));
+    Ok(())
+}

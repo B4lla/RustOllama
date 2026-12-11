@@ -14,7 +14,8 @@ try {
     $utf8 = [Text.UTF8Encoding]::new($false)
     $docs = @(
         @{path = 'page.html'; kind = 'code_source'; text = '<script>fetch("https://example.invalid")</script>'},
-        @{path = 'notes.md'; kind = 'markdown_source'; text = "# Nota`nuna marca verificable"}
+        @{path = 'notes.md'; kind = 'markdown_source'; text = "# Nota`nuna marca verificable"},
+        @{path = 'visual.html'; kind = 'code_source'; text = '<article style="padding:24px;background-color:#abcdef"><h1>Vista</h1><p>Texto</p></article>'}
     )
     $files = foreach ($d in $docs) {
         $path = Join-Path $scratch $d.path
@@ -51,7 +52,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Falló el fixture del visor gráfico: $LASTEXITCODE" }
 } finally {
     # This directory and its three files were created solely by the fixture.
-    foreach ($name in @('page.html','notes.md','bundle.json')) {
+    foreach ($name in @('page.html','notes.md','visual.html','bundle.json')) {
         $path = Join-Path $scratch $name
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }

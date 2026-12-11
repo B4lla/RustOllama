@@ -8,7 +8,7 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
     internal const int Limit = 262_144;
     internal const string Policy = "default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'";
 
-    internal static async Task<Frame> ReadAsync(Stream input)
+    internal static async Task<ReadOnlyMemory<byte>> ReadAsync(Stream input)
     {
         byte[] buffer = new byte[Limit + 1];
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -20,12 +20,12 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
             size += read;
         }
         if (size == 0 || size > Limit) throw new InvalidDataException("Invalid bounded preview frame.");
-        return Parse(buffer.AsMemory(0, size));
+        return buffer.AsMemory(0, size);
     }
 
     // Session transport keeps stdin alive for ownership. Read only the
     // length-prefixed frame; the caller separately watches for EOF.
-    internal static async Task<Frame> ReadSessionAsync(Stream input)
+    internal static async Task<ReadOnlyMemory<byte>> ReadSessionAsync(Stream input)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         byte[] prefix = new byte[4];
@@ -34,10 +34,10 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
         if (size is < 1 or > Limit) throw new InvalidDataException("Invalid bounded preview frame.");
         byte[] bytes = new byte[size];
         await input.ReadExactlyAsync(bytes, limit.Token).ConfigureAwait(false);
-        return Parse(bytes);
+        return bytes;
     }
 
-    private static void Fields(JsonElement item, params string[] names)
+    internal static void Fields(JsonElement item, params string[] names)
     {
         if (item.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected object.");
         var remain = new HashSet<string>(names, StringComparer.Ordinal);

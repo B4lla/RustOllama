@@ -34,7 +34,8 @@ function Start-LocalPreviewHost {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Sha256,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Frame,
-        [switch]$Smoke
+        [switch]$Smoke,
+        [switch]$Visual
     )
     $binary = Get-ReviewedPreviewBinary -Path $Path -Sha256 $Sha256
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -59,7 +60,9 @@ function Start-LocalPreviewHost {
         $value = [Environment]::GetEnvironmentVariable($name)
         if ($value) { $info.Environment[$name] = $value }
     }
-    $info.ArgumentList.Add($(if ($Smoke) { '--session-smoke' } else { '--session-preview' }))
+    $info.ArgumentList.Add($(if ($Visual -and $Smoke) { '--session-static-smoke' }
+        elseif ($Visual) { '--session-static-preview' }
+        elseif ($Smoke) { '--session-smoke' } else { '--session-preview' }))
     $child = [Diagnostics.Process]::Start($info)
     if ($null -eq $child) { throw 'No se pudo iniciar el host WebView2.' }
     try {

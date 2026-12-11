@@ -139,3 +139,40 @@ La prueba `f11_webview2_frame_smoke.ps1` comprueba rechazo del frame
 incorrecto, formato, dimensiones, contenido no uniforme y digest del PNG.
 Pendiente: conectar captura a la UI del producto, broker y navegación web
 real; el resultado sigue siendo un snapshot inerte de laboratorio.
+
+## Vista visual estática de HTML/CSS
+
+**Vista visual** en el visor local pide al CLI el documento HTML completo
+de hasta 32 KiB ligado a pestaña, ruta y SHA-256. El host valida de nuevo
+su hash y reconstruye markup con un parser XML sin DTD ni resolución de
+entidades externas. No entrega el HTML original a WebView2.
+
+Ejemplo de fragmento compatible, guardado como `visual.html` de tipo
+`code_source` en el lote revisado:
+
+```html
+<article style="padding:24px;background-color:#abcdef">
+  <h1>Resumen</h1>
+  <p>Texto &amp; datos</p>
+  <div style="display:flex;gap:12px">
+    <strong>Primero</strong><span>Segundo</span>
+  </div>
+</article>
+```
+
+El subconjunto exige una raíz XML-compatible, no admite doctype, etiquetas
+de documento, scripts, enlaces, formularios, SVG, imágenes, namespaces,
+CSS externo ni atributos distintos de `style`. CSS admite colores hex RGB,
+tamaños acotados en px, peso de fuente, alineación, flex básico y bordes;
+no permite URLs, funciones, escapes ni declaraciones duplicadas. Se
+rechaza todo el fragmento si contiene una construcción no soportada.
+El host mantiene scripts, permisos, recursos y navegación bloqueados y
+un perfil efímero; no afirma aislamiento de egress de todo el runtime.
+
+El comando de sesión es
+`{"op":"static_preview","tab":1,"path":"visual.html","sha256":"<hash>" }`.
+El recibo se puede verificar con `--verify-static`; `--capture-static`
+emite PNG con tipo `static_artifact_viewport_png` tras salida confirmada.
+Los fixtures prueban gramática negativa, integridad, color CSS visible
+en la captura y flujo WinForms a WebView2. El HTML/CSS general, JS activo,
+broker de ejecución F11c y aislamiento a nivel de OS permanecen pendientes.
