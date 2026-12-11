@@ -210,6 +210,7 @@ pub struct DurableBroker {
     live: Option<Grant>,
     poisoned: bool,
     connector_outcome: Option<Outcome>,
+    push_outcome: Option<Outcome>,
     native_terminal: Option<super::native_adapter::Terminal>,
     flight: Option<super::supervised::Flight>,
 }
@@ -219,7 +220,7 @@ impl DurableBroker {
         let broker = Broker::new(epoch, now)?;
         let epochs = vec![epoch];
         journal.insert(&Checkpoint::capture(&broker, &epochs, None)).await?;
-        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None, native_terminal: None, flight: None })
+        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None, push_outcome: None, native_terminal: None, flight: None })
     }
 
     /// Requires a trusted expected revision and a fresh random epoch.
@@ -241,7 +242,7 @@ impl DurableBroker {
         broker.evidence = c.evidence.into_iter().collect();
         let mut epochs = c.epochs;
         epochs.push(epoch);
-        let mut this = Self { broker, journal, revision, epochs, hold: c.hold.map(|mut h| { h.service = ServiceWire::from_service(h.service.service()); h }), live: None, poisoned: false, connector_outcome: None, native_terminal: None, flight: None };
+        let mut this = Self { broker, journal, revision, epochs, hold: c.hold.map(|mut h| { h.service = ServiceWire::from_service(h.service.service()); h }), live: None, poisoned: false, connector_outcome: None, push_outcome: None, native_terminal: None, flight: None };
         this.persist().await?;
         Ok(this)
     }
@@ -374,6 +375,7 @@ impl DurableBroker {
         self.hold = Some(Hold::from_dispatch(&dispatch));
         self.live = Some(grant);
         self.connector_outcome = None;
+        self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
         self.persist().await?;
@@ -529,6 +531,23 @@ impl DurableBroker {
         self.register_flight(now, d, deadline, super::supervised::Expected::Git, launched, stop)
     }
 
+    pub(crate) fn launch_push(&mut self, now: u64, d: &Dispatch, live: &Live,
+        repository: &super::git_adapter::Repository, plan: &super::git_adapter::PushPlan,
+        host: &super::git_adapter::PushObservation, slot_deadline: u64,
+        supervisor: &mut impl super::supervised::PushSupervisor) -> Result<super::supervised::Ticket, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = super::git_adapter::prepare_push(now, d, repository, plan, host)
+            .map_err(|_| JournalError::Broker(Error::Denied))?;
+        let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
+        if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
+            return Err(JournalError::Busy);
+        }
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
+        let launched = supervisor.launch(&d.grant(), &prepared, control);
+        self.register_flight(now, d, deadline, super::supervised::Expected::Push(prepared), launched, stop)
+    }
+
     pub(crate) async fn launch_connector<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
         d: &Dispatch, live: &Live, request: &super::connector_adapter::Request,
         host: &super::connector_adapter::HostObservation, slot_deadline: u64,
@@ -586,6 +605,10 @@ impl DurableBroker {
         let flight = self.flight.take().ok_or(JournalError::Recovery)?;
         let outcome = match (flight.expected, event.terminal) {
             (Expected::Git, Terminal::Git { outcome, effects_resolved: true }) if outcome != Outcome::Ambiguous => Some(outcome),
+            (Expected::Push(prepared), Terminal::Push(terminal)) => match terminal.verified(&prepared) {
+                Ok(outcome) => { self.push_outcome = Some(outcome); Some(outcome) },
+                Err(_) => None,
+            },
             (Expected::Connector, Terminal::Connector { outcome, effects_resolved: true, zero_additional_cost: true })
                 if outcome != Outcome::Ambiguous => { self.connector_outcome = Some(outcome); Some(outcome) },
             (Expected::Native(prepared), Terminal::Native(terminal)) => match terminal.verified(&prepared) {
@@ -606,6 +629,11 @@ impl DurableBroker {
     pub async fn finish(&mut self, now: u64, d: Dispatch, result: ResultMetadata, live: &Live) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
         if self.flight.is_some() { return Err(JournalError::Busy); }
+        if matches!(&d.access().operation, Operation::Git(op) if op.action == super::GitAction::Push)
+            && self.push_outcome != Some(result.outcome) {
+            self.broker.interrupt(now, &d.grant())?;
+            return Err(JournalError::Broker(Error::Evidence));
+        }
         if matches!(&d.access().operation, Operation::Connector(_))
             && (self.connector_outcome != Some(result.outcome) || !result.zero_additional_cost) {
             self.broker.interrupt(now, &d.grant())?;
@@ -749,6 +777,7 @@ impl DurableBroker {
         self.hold = None;
         self.live = None;
         self.connector_outcome = None;
+        self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
         self.persist().await

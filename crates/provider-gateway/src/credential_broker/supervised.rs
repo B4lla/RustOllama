@@ -15,6 +15,10 @@ pub enum LaunchError { Uncertain, Unavailable }
 pub trait GitSupervisor {
     fn launch(&mut self, grant: &Grant, prepared: &git_adapter::Prepared, control: Control) -> Result<Hash, LaunchError>;
 }
+/// Separate mutation supervisor; no fallback to the read-only adapter.
+pub trait PushSupervisor {
+    fn launch(&mut self, grant: &Grant, prepared: &git_adapter::PreparedPush, control: Control) -> Result<Hash, LaunchError>;
+}
 pub trait ConnectorSupervisor {
     /// Secret is borrowed for local launch only. The supervisor must never
     /// place it in arguments, environment, logs, SQLite or worker messages.
@@ -128,6 +132,7 @@ impl Ticket {
 
 pub enum Terminal {
     Git { outcome: Outcome, effects_resolved: bool },
+    Push(git_adapter::PushTerminal),
     Connector { outcome: Outcome, effects_resolved: bool, zero_additional_cost: bool },
     Native(native_adapter::Terminal),
 }
@@ -141,12 +146,13 @@ pub struct Observation {
 
 pub(super) enum Expected {
     Git,
+    Push(git_adapter::PreparedPush),
     Connector,
     Native(native_adapter::Prepared),
 }
 impl Expected {
     pub(super) fn kind(&self) -> Kind {
-        match self { Self::Git => Kind::Git, Self::Connector => Kind::Connector, Self::Native(_) => Kind::Native }
+        match self { Self::Git | Self::Push(_) => Kind::Git, Self::Connector => Kind::Connector, Self::Native(_) => Kind::Native }
     }
 }
 

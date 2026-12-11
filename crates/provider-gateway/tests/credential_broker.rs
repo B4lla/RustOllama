@@ -1246,6 +1246,117 @@ mod durable_vault_tests {
             local_account_verified:true,exact_egress_verified:true,process_tree_supervised:true,staging_verified:true};
         a.operation=c::Operation::Git(op);(a,repo,req,host)
     }
+    fn push_target() -> (c::Access,c::git_adapter::Repository,c::git_adapter::PushPlan,c::git_adapter::PushObservation) {
+        use c::git_adapter::{Branch,ObjectId,PushPlan,PushObservation};
+        let (mut a,repo,_,mut base)=git_target();
+        let previous=ObjectId::parse(&"1".repeat(40)).unwrap();
+        let source=ObjectId::parse(&"2".repeat(40)).unwrap();
+        let plan=PushPlan::new(Branch::new("feature/demo").unwrap(),[42;32],previous.clone(),source.clone()).unwrap();
+        let op=plan.operation(&repo);
+        base.parameters=op.parameters;a.operation=c::Operation::Git(op);
+        let observation=PushObservation{base,remote_before:previous,source_commit:source,
+            fast_forward_verified:true,isolated_object_graph_verified:true,exact_lease_supported:true,mutation_policy_verified:true};
+        (a,repo,plan,observation)
+    }
+    #[derive(Default)]
+    struct PushLaunch { calls: usize, control: Option<c::supervised::Control> }
+    impl c::supervised::PushSupervisor for PushLaunch {
+        fn launch(&mut self,_:&c::Grant,p:&c::git_adapter::PreparedPush,control:c::supervised::Control)
+            ->Result<c::Hash,c::supervised::LaunchError>{
+            self.calls+=1;self.control=Some(control);
+            assert!(p.args().contains(&format!("--force-with-lease=refs/heads/feature/demo:{}","1".repeat(40))));
+            assert!(p.args().contains(&format!("{}:refs/heads/feature/demo","2".repeat(40))));
+            assert!(!p.args().iter().any(|a|a=="--force"||a=="--mirror"));
+            Ok([79;32])
+        }
+    }
+
+    #[tokio::test]
+    async fn push_requires_double_confirmation_exact_lease_and_terminal() {
+        let p=pool().await;let anchor=AnchorFixture::default();let mut h=anchored_service(&p,&anchor,Store::default()).await;
+        let (a,repo,plan,observation)=push_target();let l=live(&a);
+        h.create(1,slot(&a),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("push-no-confirm"),20).await.unwrap();
+        assert!(h.issue(2,r,&l,[11;32],true,false).await.is_err());
+        let r=h.review(2,a.clone(),&l,ev("push-confirm"),20).await.unwrap();
+        let g=h.issue(2,r,&l,[12;32],true,true).await.unwrap();
+        let d=h.redeem(3,g,a.node,&l).await.unwrap();
+        let mut supervisor=PushLaunch::default();
+        let ticket=h.launch_push(4,&d,&l,&repo,&plan,&observation,&mut supervisor).await.unwrap();
+        assert_eq!(supervisor.calls,1);
+        assert!(h.launch_push(4,&d,&l,&repo,&plan,&observation,&mut supervisor).await.is_err());
+        assert_eq!(supervisor.calls,1);
+        let event=c::supervised::Observation{grant:g,handle:[79;32],terminal:c::supervised::Terminal::Push(
+            c::git_adapter::PushTerminal{operation:plan.operation(&repo),outcome:c::Outcome::Completed,
+                remote_after:observation.source_commit.clone(),effects_resolved:true,remote_ref_verified:true,
+                exact_update_acknowledged:true,no_mutation_verified:false})};
+        assert_eq!(h.accept_terminal(5,&d,&l,ticket,event).await.unwrap(),c::Outcome::Completed);
+        let receipt=h.complete(6,d,ev("push-done"),c::remote_result::Completion{outcome:c::Outcome::Completed,
+            tokens:None,zero_additional_cost:true,effects_resolved:true},&l).await.unwrap();
+        assert_eq!(h.publish(7,receipt,a.node,&l).await.unwrap(),br#"{"version":1,"action":"git_push","status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn push_wrong_old_source_or_ancestry_never_launches() {
+        for case in 0..4 {
+            let p=pool().await;let anchor=AnchorFixture::default();let mut h=anchored_service(&p,&anchor,Store::default()).await;
+            let (a,repo,plan,mut observation)=push_target();let l=live(&a);
+            h.create(1,slot(&a),secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+            let g=h.issue(2,r,&l,[11;32],true,true).await.unwrap();let d=h.redeem(3,g,a.node,&l).await.unwrap();
+            match case {
+                0=>observation.remote_before=c::git_adapter::ObjectId::parse(&"3".repeat(40)).unwrap(),
+                1=>observation.source_commit=c::git_adapter::ObjectId::parse(&"3".repeat(40)).unwrap(),
+                2=>observation.fast_forward_verified=false,
+                _=>observation.exact_lease_supported=false,
+            }
+            let mut supervisor=PushLaunch::default();
+            assert!(h.launch_push(4,&d,&l,&repo,&plan,&observation,&mut supervisor).await.is_err());
+            assert_eq!(supervisor.calls,0);assert!(h.dispatch_held());
+        }
+    }
+
+    #[tokio::test]
+    async fn push_generic_or_inconsistent_terminal_stays_held() {
+        for case in 0..3 {
+            let p=pool().await;let anchor=AnchorFixture::default();let mut h=anchored_service(&p,&anchor,Store::default()).await;
+            let (a,repo,plan,observation)=push_target();let l=live(&a);
+            h.create(1,slot(&a),secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,true).await.unwrap();
+            let d=h.redeem(3,g,a.node,&l).await.unwrap();let mut supervisor=PushLaunch::default();
+            let ticket=h.launch_push(4,&d,&l,&repo,&plan,&observation,&mut supervisor).await.unwrap();
+            let terminal=if case==0 {c::supervised::Terminal::Git{outcome:c::Outcome::Completed,effects_resolved:true}}
+                else {c::supervised::Terminal::Push(c::git_adapter::PushTerminal{
+                    operation:plan.operation(&repo),outcome:c::Outcome::Completed,
+                    remote_after:if case==1 {observation.remote_before.clone()} else {observation.source_commit.clone()},
+                    effects_resolved:true,remote_ref_verified:case!=2,exact_update_acknowledged:true,no_mutation_verified:false})};
+            let event=c::supervised::Observation{grant:g,handle:[79;32],terminal};
+            assert!(h.accept_terminal(5,&d,&l,ticket,event).await.is_err());
+            assert!(h.dispatch_held());
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_push_cannot_finish_without_typed_supervisor_evidence() {
+        let p=pool().await;let mut b=authority(&p).await;
+        let (a,_,_,_)=push_target();let l=live(&a);
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,true).await.unwrap();
+        let d=b.redeem(3,g,a.node,&l).await.unwrap();
+        assert!(b.complete_remote(4,d,ev("fake-push"),c::remote_result::Completion{outcome:c::Outcome::Completed,
+            tokens:None,zero_additional_cost:true,effects_resolved:true},&l).await.is_err());
+        assert_eq!(b.phase(&g),Some(c::Phase::Unknown));assert!(b.dispatch_held());
+    }
+
+    #[test]
+    fn push_rejects_abbreviated_zero_same_and_revision_expressions() {
+        use c::git_adapter::{ObjectId,Branch,PushPlan};
+        for value in ["HEAD","deadbeef","0000000000000000000000000000000000000000","111111111111111111111111111111111111111~"] {
+            assert!(ObjectId::parse(value).is_err());
+        }
+        let id=ObjectId::parse(&"1".repeat(40)).unwrap();
+        assert!(PushPlan::new(Branch::new("develop").unwrap(),[42;32],id.clone(),id).is_err());
+    }
+
     #[tokio::test]
     async fn split_git_terminal_and_receipt() {
         let p=pool().await;let anchor=AnchorFixture::default();let mut h=anchored_service(&p,&anchor,Store::default()).await;

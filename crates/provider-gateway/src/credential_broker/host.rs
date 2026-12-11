@@ -239,6 +239,18 @@ impl<B: OsStore> Service<B> {
         self.broker.signal_stops();
         Ok(result?)
     }
+    /// Explicit mutation path; no use of the synchronous Git adapter.
+    pub async fn launch_push(&mut self, now: u64, d: &Dispatch, live: &Live,
+        repo: &git_adapter::Repository, plan: &git_adapter::PushPlan, host: &git_adapter::PushObservation,
+        supervisor: &mut impl supervised::PushSupervisor) -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now).ok_or(JournalError::Vault)?;
+        let result = self.broker.launch_push(now, d, live, repo, plan, host, deadline, supervisor);
+        self.broker.signal_stops();
+        Ok(result?)
+    }
+
     pub async fn launch_connector(&mut self, now: u64, d: &Dispatch, live: &Live, request: &connector_adapter::Request,
         host: &connector_adapter::HostObservation, supervisor: &mut impl supervised::ConnectorSupervisor)
         -> Result<supervised::Ticket, Error> {
