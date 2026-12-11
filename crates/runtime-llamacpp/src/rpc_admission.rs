@@ -161,6 +161,9 @@ impl ReviewedPlan {
                 .iter()
                 .find(|a| a.node == fence.node)
                 .ok_or(Error::Reservation)?;
+            if receipt.pools.len() != allocation.pools.len() {
+                return Err(Error::Reservation);
+            }
             let pools: BTreeMap<_, _> = receipt.pools.iter().copied().collect();
             let expected: BTreeMap<_, _> = allocation.pools.iter().copied().collect();
             if fence.run != self.id

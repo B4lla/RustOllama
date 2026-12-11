@@ -53,3 +53,8 @@ por lo que una desaparición, cambio de epoch o ruta invalida la propuesta.
 Las pruebas cubren también desconexión después del primer Start, con cierre
 sólo tras recibos positivos de todos los participantes. La transacción real
 contra revocaciones concurrentes sigue siendo responsabilidad del host.
+
+Una regresión Unix con `rpc-journal` encadena revisión, admisión, escritura,
+primer intento de arranque, reapertura y parada. No se repiten arranques:
+la recuperación conserva las reservas hasta recibir evidencia de ausencia
+de cada nodo. Esta prueba no ejecuta workers físicos ni un broker real.

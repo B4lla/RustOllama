@@ -462,8 +462,12 @@ mod admission {
     use super::*;
     use ai_runtime_llamacpp::{
         distributed::{Limits, LinkReceipt},
-        rpc_admission::{ActiveSnapshot, Error, Inputs, Peer, ReservationReceipt, ReviewedPlan, review},
-        rpc_supervisor::{self, Absence, DataGrant, Fence, Intent, Participant, Phase, RunId, Supervisor},
+        rpc_admission::{
+            ActiveSnapshot, Error, Inputs, Peer, ReservationReceipt, ReviewedPlan, review,
+        },
+        rpc_supervisor::{
+            self, Absence, DataGrant, Fence, Intent, Participant, Phase, RunId, Supervisor,
+        },
     };
 
     const ID: RunId = RunId {
@@ -715,5 +719,50 @@ mod admission {
             plan.admit(&[], f.active(), lifecycle_policy(), 100),
             Err(Error::LocalOnly)
         );
+    }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn admitted_journal_recovers_stop_only_after_restart() {
+        use ai_runtime_llamacpp::rpc_journal::{Event, Journal};
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let receipts = f.receipts(&plan);
+        let spec = plan
+            .admit(&receipts, f.active(), lifecycle_policy(), 100)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::begin(dir.path(), spec, 100).unwrap();
+        assert_eq!(journal.poll(101).unwrap().intents.len(), 1);
+        drop(journal);
+
+        let mut recovered = Journal::recover(dir.path(), 102).unwrap();
+        assert_eq!(recovered.view().unwrap().phase, Phase::Stopping);
+        let batch = recovered.poll(103).unwrap();
+        assert_eq!(batch.intents.len(), 2);
+        assert!(
+            batch
+                .intents
+                .iter()
+                .all(|i| matches!(i, Intent::Stop { .. }))
+        );
+        for (i, receipt) in receipts.iter().enumerate() {
+            let participant = receipt.participant;
+            recovered
+                .event(
+                    Event::Absent(Absence {
+                        fence: participant.fence,
+                        reservation: participant.reservation,
+                        data: participant.data,
+                        process_absence: [32; 32],
+                        data_closed: participant.data.map(|_| [33; 32]),
+                        reservation_release: [34; 32],
+                    }),
+                    104 + i as u64,
+                )
+                .unwrap();
+        }
+        assert_eq!(recovered.view().unwrap().phase, Phase::Terminal);
+        assert!(recovered.poll(106).unwrap().intents.is_empty());
     }
 }
