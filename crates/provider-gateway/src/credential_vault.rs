@@ -5,6 +5,8 @@
 pub mod journal;
 pub mod redaction;
 pub mod lifecycle;
+#[cfg(all(windows, feature = "windows-credential-store"))]
+pub mod windows_store;
 use crate::{AccountKey, credential_broker::{ Broker, CredentialRef, Dispatch, Hash, Live, Service}};
 use std::{collections::BTreeMap, fmt};
 
