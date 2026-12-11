@@ -1141,6 +1141,91 @@ mod durable_vault_tests {
             if self.fail {Err(c::supervised::LaunchError::Uncertain)}else{Ok(self.handle)}
         }
     }
+    struct ManagedCollector {
+        launch: ConnectorLaunch,
+        mode: u8,
+        ready: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+    impl c::supervised::ConnectorSupervisor for ManagedCollector {
+        fn launch(&mut self,g:&c::Grant,p:&c::connector_adapter::Prepared,secret:&[u8],
+            control:c::supervised::Control)->Result<c::Hash,c::supervised::LaunchError> {
+            c::supervised::ConnectorSupervisor::launch(&mut self.launch,g,p,secret,control)
+        }
+    }
+    impl c::host::ConnectorCollector for ManagedCollector {
+        fn collect_terminal(&mut self,grant:c::Grant,handle:c::Hash)
+            ->impl std::future::Future<Output=Result<c::supervised::Observation,c::host::Error>>+'_ {
+            async move {
+                if let Some(wait)=&mut self.ready {
+                    (&mut *wait).await.map_err(|_|c::host::Error::Recovery)?;
+                }
+                self.ready=None;
+                if self.mode==1 {return Err(c::host::Error::Recovery);}
+                let stopped=self.launch.control.as_ref().is_some_and(|control|control.stop_requested());
+                Ok(c::supervised::Observation{grant,handle:if self.mode==2 {[74;32]}else{handle},
+                    terminal:c::supervised::Terminal::Connector{
+                        outcome:if stopped {c::Outcome::Ambiguous}else{c::Outcome::Completed},
+                        effects_resolved:!stopped,zero_additional_cost:!stopped}})
+            }
+        }
+    }
+    fn managed(mode:u8,ready:Option<tokio::sync::oneshot::Receiver<()>>)->ManagedCollector {
+        ManagedCollector{launch:ConnectorLaunch{calls:0,handle:[73;32],fail:false,control:None},mode,ready}
+    }
+    #[tokio::test]
+    async fn managed_connector_collects_without_lock_and_finishes_exact_receipt() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (mut a,req)=connector_access();a.job.deadline_ms=20_000;a.limits.effect_ms=10_000;
+        let mut l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        // Longer logical deadlines keep this fixture independent of
+        // the few milliseconds used by real monotonic scheduling.
+        s.expires_ms=20_000;l.valid_until_ms=20_000;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let shared=h.shared();let (tx,rx)=tokio::sync::oneshot::channel();
+        let mut host=connector_host(&a,&req);host.valid_until_ms=20_000;
+        let mut run=c::host::ConnectorRun::start(shared.clone(),&HostClock(3),g,a.node,&l,&req,&host,managed(0,Some(rx))).await.unwrap();
+        let (collected,())=tokio::join!(run.collect(),async {
+            let guard=tokio::time::timeout(std::time::Duration::from_secs(2),shared.lock()).await.unwrap();
+            assert!(guard.dispatch_held());drop(guard);tx.send(()).unwrap();
+        });
+        collected.unwrap();assert!(run.collect().await.is_err());
+        let receipt=run.finish(&HostClock(5),&l,ev("done")).await.unwrap();
+        let mut h=shared.lock().await;assert!(!h.dispatch_held());
+        assert_eq!(h.publish(6,receipt,a.node,&l).await.unwrap(),br#"{"version":1,"action":"connector_read","status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn managed_connector_cancelled_wait_and_revocation_keep_hold() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let shared=h.shared();let (tx,rx)=tokio::sync::oneshot::channel();
+        let mut run=c::host::ConnectorRun::start(shared.clone(),&HostClock(3),g,a.node,&l,&req,&connector_host(&a,&req),managed(0,Some(rx))).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1),run.collect()).await.is_err());
+        shared.lock().await.revoke_account(4,&a.credential.account).await.unwrap();
+        tx.send(()).unwrap();run.collect().await.unwrap();
+        assert!(run.finish(&HostClock(5),&l,ev("done")).await.is_err());
+        assert!(shared.lock().await.dispatch_held());
+    }
+
+    #[tokio::test]
+    async fn managed_connector_rejects_collector_error_wrong_handle_and_missing_result() {
+        for mode in 1..=3 {
+            let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+            let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+            let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+            let shared=h.shared();
+            let mut run=c::host::ConnectorRun::start(shared.clone(),&HostClock(3),g,a.node,&l,&req,&connector_host(&a,&req),managed(mode,None)).await.unwrap();
+            if mode==1 {assert!(run.collect().await.is_err());assert!(run.collect().await.is_err());}
+            if mode==2 {run.collect().await.unwrap();}
+            assert!(run.finish(&HostClock(5),&l,ev("done")).await.is_err());
+            assert!(shared.lock().await.dispatch_held());
+        }
+    }
+
     #[tokio::test]
     async fn split_connector_launch_terminal_and_release_are_one_shot() {
         let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();

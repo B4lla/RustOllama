@@ -210,6 +210,20 @@ pub struct HttpsSupervisor {
 impl HttpsSupervisor {
     pub fn new(target: Target) -> Self { Self { target,flight:None } }
 
+    /// Principal-local entrypoint for the registered target. Derive the
+    /// request from that same target, rather than accepting a second
+    /// separately supplied resource. The broker still validates the grant
+    /// and independently verified host observation.
+    pub async fn start<B: crate::credential_vault::OsStore>(
+        service: std::sync::Arc<tokio::sync::Mutex<host::Service<B>>>,
+        clock: &impl host::Clock, grant: Grant, peer: super::Node, live: &super::Live,
+        observation: &super::connector_adapter::HostObservation, target: Target,
+    ) -> Result<host::ConnectorRun<B, Self>, host::Error> {
+        let request = target.request().clone();
+        host::ConnectorRun::start(service, clock, grant, peer, live, &request,
+            observation, Self::new(target)).await
+    }
+
     /// Local correlation only; this handle is not an authorization or
     /// a credential. Never send the supervisor itself to an IPC client.
     pub fn handle(&self) -> Option<Hash> { self.flight.as_ref().map(|flight| flight.handle) }
@@ -267,6 +281,13 @@ impl ConnectorSupervisor for HttpsSupervisor {
         Ok(handle)
     }
 }
+impl host::ConnectorCollector for HttpsSupervisor {
+    fn collect_terminal(&mut self, grant: Grant, handle: Hash)
+        -> impl std::future::Future<Output = Result<Observation, host::Error>> + '_ {
+        async move { self.collect(&grant, handle).await.map_err(|_| host::Error::Recovery) }
+    }
+}
+
 impl host::Stopper for HttpsSupervisor {
     fn request_stop(&mut self,grant:&Grant)->Result<(),host::Error> {
         HttpsSupervisor::request_stop(self,grant).map_err(|_|host::Error::StopFailed)

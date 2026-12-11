@@ -398,6 +398,110 @@ pub trait Clock { fn now_ms(&self) -> Result<u64, Error>; }
 /// Returning Ok means request accepted only, not process death or cleanup.
 pub trait Stopper { fn request_stop(&mut self, grant: &Grant) -> Result<(), Error>; }
 
+/// Trusted collector paired with its actual local supervisor. The returned
+/// future must be cancellation-safe: dropping the wait cannot lose the
+/// running task or consume its terminal result.
+pub trait ConnectorCollector: supervised::ConnectorSupervisor {
+    fn collect_terminal(&mut self, grant: Grant, handle: Hash)
+        -> impl std::future::Future<Output = Result<supervised::Observation, Error>> + '_;
+}
+
+/// Local-only linear execution session. Owns the exact service, dispatch,
+/// ticket and supervisor; never exposes credential bytes or arbitrary
+/// completion flags. Do not serialize or accept it over IPC.
+///
+/// Waiting for a result never holds the service mutex. Dropping this
+/// session does not release the durable hold: the supervisor must stop
+/// on drop (or when Control closes) and the host must reconcile uncertain
+/// effects. Do not abort an in-progress durable journal write.
+pub struct ConnectorRun<B, S> {
+    service: Arc<Mutex<Service<B>>>,
+    dispatch: Dispatch,
+    ticket: supervised::Ticket,
+    supervisor: S,
+    terminal: Option<supervised::Observation>,
+    collection_failed: bool,
+}
+
+impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
+    /// Redeem and launch under the same service lock. Host evidence must
+    /// be independently obtained from an authenticated registry. A
+    /// fresh clock sample after redemption bounds the actual launch.
+    pub async fn start(service: Arc<Mutex<Service<B>>>, clock: &impl Clock,
+        grant: Grant, peer: Node, live: &Live, request: &connector_adapter::Request,
+        host: &connector_adapter::HostObservation, mut supervisor: S) -> Result<Self, Error> {
+        let (dispatch, ticket) = {
+            let mut authority = service.lock().await;
+            let now = match clock.now_ms() {
+                Ok(now) => now,
+                Err(_) => { authority.fail_closed(); return Err(Error::Clock); }
+            };
+            let dispatch = authority.redeem(now, grant, peer, live).await?;
+            let now = match clock.now_ms() {
+                Ok(now) => now,
+                Err(_) => { authority.fail_closed(); return Err(Error::Clock); }
+            };
+            let ticket = match authority.launch_connector(now, &dispatch, live, request, host, &mut supervisor).await {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    // Redemption already owns the durable hold. Do not
+                    // release or automatically retry even a failed launch.
+                    if authority.interrupt(now, &grant).await.is_err() { authority.fail_closed(); }
+                    return Err(error);
+                }
+            };
+            (dispatch, ticket)
+        };
+        Ok(Self { service, dispatch, ticket, supervisor, terminal: None, collection_failed: false })
+    }
+
+    pub fn deadline_ms(&self) -> u64 { self.ticket.deadline_ms() }
+
+    /// Wait outside the authority lock. Cancellation of this wait leaves
+    /// the collector and ticket intact. A returned collector error, unlike
+    /// cancellation of the wait, is terminal uncertainty and forbids retry.
+    pub async fn collect(&mut self) -> Result<(), Error> {
+        if self.collection_failed || self.terminal.is_some() { return Err(Error::Recovery); }
+        match self.supervisor.collect_terminal(self.dispatch.grant(), self.ticket.handle).await {
+            Ok(event) => { self.terminal = Some(event); Ok(()) },
+            Err(error) => { self.collection_failed = true; Err(error) },
+        }
+    }
+
+    /// Consume the collected evidence and commit the exact matching
+    /// result. A fresh live observation must be supplied by the host;
+    /// neither the original preflight nor HTTP success bypasses revocation.
+    /// No result is published here. Publication is a separate fresh gate.
+    pub async fn finish(self, clock: &impl Clock, live: &Live, evidence: EvidenceId)
+        -> Result<remote_result::PendingReceipt, Error> {
+        let Self { service, dispatch, ticket, supervisor: _supervisor, terminal, collection_failed } = self;
+        let mut authority = service.lock().await;
+        let now = match clock.now_ms() {
+            Ok(now) => now,
+            Err(_) => { authority.fail_closed(); return Err(Error::Clock); }
+        };
+        let grant = dispatch.grant();
+        let event = match terminal {
+            Some(event) if !collection_failed => event,
+            _ => {
+                if authority.interrupt(now, &grant).await.is_err() { authority.fail_closed(); }
+                return Err(Error::Recovery);
+            }
+        };
+        let outcome = authority.accept_terminal(now, &dispatch, live, ticket, event).await?;
+        // Obtain time again: the terminal could have been accepted just
+        // before expiry. The durable completion gate revalidates the
+        // exact dispatch and accepted connector outcome.
+        let now = match clock.now_ms() {
+            Ok(now) => now,
+            Err(_) => { authority.fail_closed(); return Err(Error::Clock); }
+        };
+        authority.complete(now, dispatch, evidence, remote_result::Completion {
+            outcome, tokens: None, zero_additional_cost: true, effects_resolved: true,
+        }, live).await
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule { max_poll_ms: u64, warning_ms: u64 }
 impl Schedule {
