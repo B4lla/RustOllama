@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/f23-transports.yml'
       - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/persistence/tests/product_cursor.rs'
       - 'crates/runtime-llamacpp/**'
       - 'scripts/validation/f23_route_campaign*.py'
       - 'scripts/validation/f23_openssh*_fixture.py'
@@ -26,6 +28,16 @@ jobs:
       - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
       - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-mtls,rpc-lab-runner
       - run: cargo +1.85.1 clippy --locked -p ai-runtime-llamacpp --features rpc-mtls,rpc-lab-runner --all-targets -- -D warnings
+
+  migration-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked -p ai-persistence --test product_cursor upgrade_v1_is_explicit_and_preserves_settings
 
   route-contracts:
     runs-on: ubuntu-latest

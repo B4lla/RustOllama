@@ -187,3 +187,8 @@ Perfil explícito estándar/rápido, fixtures originales de autenticación, cort
 ### F20/F23: corrección de CI
 
 Actions 48824368721 y 48824368732: cargo test pasó en Windows/Linux y route-contracts pasó en Linux. Clippy estricto falló por el cfg `arc-lab` residual en `reviewed_probe.rs`; CI general falló por formato (job 150121461167). Se integra el fix F20 `0806381` y se aplican las sugerencias exactas de rustfmt al módulo de perfil SSH y al runner. Se conservan los ADR F20. No se relajan controles. Nueva ejecución de CI pendiente.
+
+
+### F20/F23: conciliación de dependencias y prueba de migración residual
+
+Rustls y tokio-rustls mantienen las versiones y features fijadas, declaradas ahora en el workspace como en la fuente #21; el crate conserva dependencias opcionales. Se recupera el test de upgrade que compara el error con la versión realmente abierta después de la migración y comprueba que sea posterior a v1, sin tocar esquema ni lógica de persistencia. Los tests del daemon ya estaban incorporados en develop. CI de este cambio pendiente; no se ha ejecutado localmente.
