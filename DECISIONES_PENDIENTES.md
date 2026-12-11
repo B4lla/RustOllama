@@ -622,6 +622,10 @@ como capacidad manual opt-in, no como decisión de sandbox. Contención
 de procesos que salgan de la sesión, Job Objects en Windows, políticas
 de identidad/egress y recuperación tras crash siguen abiertos.
 
+## F10/F10a — núcleo Skill Studio y resolución de instrucciones (ADR-055)
+
+D75–D82: candidato yaml-rust2 =0.10.4 opt-in sin default features; revisar resolución, licencias, MSRV y seguridad antes de producto. Parser por eventos limitado (16 KiB frontmatter, 512 eventos, profundidad 12), mapa sin duplicados/aliases/tags/merge keys, campos portables validados, ASCII y límites byte conservadores; extensiones preservadas en bytes originales sin interpretar. Paquetes suministrados por host (128 recursos/2 MiB cada uno/8 MiB paquete), rutas portables y hashes, actualización comparativa sin publicación, elección explícita nombre/origen/review y modo Off. AGENTS.md broad-to-specific de candidatos autorizados por host, sin descubrimiento FS, sin resolución semántica ni concatenación automática; hash liga scope y target, ambigüedad de nivel bloquea. No conceder permiso por allowed-tools o texto, scripts inspección solamente. Pendientes instalación, export, permisos, provider native dedup, comandos, MCP, persistencia, integración y gates.
+
 ## PR-04 — Recuperación y protección temporal del supervisor
 
 D125–D130, D227–D228 y D247 siguen abiertas para producto. El umbral de 2 s pertenece al supervisor fijo de laboratorio. Se conserva el timestamp de proyección al recuperar con UTC bloqueado y se deniega el arranque. La admisión local de runs exige el estado y la secuencia previos. Quedan la política de suspensión/reanudación y trabajos vencidos, autoridad de productores externos, fencing de efectos, integración del scheduler y la aceptación física. A1–A5 siguen vigentes.
