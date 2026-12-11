@@ -11,7 +11,7 @@ use super::{
 use crate::{Revision, tools::ToolKind};
 use ai_domain::{EvidenceId, RunId};
 use ai_tool_broker::Scope;
-use catalog::NodePreference;
+use catalog::{ModelPin, NodePreference};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Digest = [u8; 32];
@@ -419,6 +419,11 @@ impl Coordinator {
             return Err(Exclusion::Cloud);
         }
         if &c.model != model {
+            return Err(Exclusion::Model);
+        }
+        if matches!(model, Model::Local { model } if model.starts_with(ModelPin::PREFIX)
+            && ModelPin::parse(model).is_none_or(|pin| pin.blob_digest != c.model_digest))
+        {
             return Err(Exclusion::Model);
         }
         if self

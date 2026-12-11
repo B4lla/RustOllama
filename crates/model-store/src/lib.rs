@@ -235,6 +235,15 @@ impl Store {
     /// Opens/initializes an explicitly provided existing private directory.
     /// Not an ACL or sandbox; no concurrent untrusted filesystem writers allowed.
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_inner(root, true)
+    }
+
+    /// Requires a previously initialized store; never creates a lock or directories.
+    pub fn open_existing(root: &Path) -> Result<Self> {
+        Self::open_inner(root, false)
+    }
+
+    fn open_inner(root: &Path, initialize: bool) -> Result<Self> {
         private_dir(root)?;
         let root = root.canonicalize()?;
         let lock_path = root.join("model-store.lock");
@@ -242,7 +251,7 @@ impl Store {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(initialize)
             .truncate(false)
             .open(lock_path)?;
         match FileExt::try_lock_exclusive(&lock) {
@@ -253,7 +262,11 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
         for name in ["blobs", "manifests", "tags", "staging"] {
-            ensure_dir(&root.join(name))?;
+            if initialize {
+                ensure_dir(&root.join(name))?;
+            } else {
+                private_dir(&root.join(name))?;
+            }
         }
         Ok(Self { _lock: lock, root })
     }
@@ -388,7 +401,15 @@ impl Store {
     }
     /// Rehashes the complete blob; never claims a runtime can load its tensors.
     pub fn verify(&self, id: &str) -> Result<Manifest> {
+        self.verify_bounded(id, u64::MAX)
+    }
+
+    /// Bound work before opening the blob. No parser or runtime is launched.
+    pub fn verify_bounded(&self, id: &str, max_bytes: u64) -> Result<Manifest> {
         let m = self.inspect(id)?;
+        if m.bytes == 0 || m.bytes > max_bytes {
+            return Err(Error::Limit);
+        }
         verify_file(&self.blob(&m.blob_sha256)?, m.bytes, &m.blob_sha256)?;
         Ok(m)
     }

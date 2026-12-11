@@ -61,6 +61,7 @@ dependencies = [
  "ai-domain",
  "ai-gguf-format",
  "ai-ipc",
+ "ai-model-store",
  "ai-persistence",
  "ai-tool-broker",
  "fs2",

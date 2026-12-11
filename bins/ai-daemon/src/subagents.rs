@@ -1,6 +1,9 @@
 //! Local owner-facing subagent configuration, not an execution endpoint.
 use crate::parse_id;
-use ai_daemon::agent_catalog::{profiles::ProfileChange, status::StatusQuery};
+use ai_daemon::agent_catalog::{
+    profiles::{ModelSelection, ProfileChange},
+    status::StatusQuery,
+};
 use ai_domain::Conversation;
 use ai_persistence::{Instance, StoreError};
 use ai_tool_broker::Scope;
@@ -10,6 +13,8 @@ const HELP: &str = "ai-daemon subagents <instance-dir> <chat> <private-catalog-d
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> create|update <expected-revision>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> remove <expected-revision> <agent-id> --confirm
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> status [--after <run-key> | --run <run-key> [--task <task-id>] | --agent <id> [--after <run-key> <task-id>]]
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> select-model <expected-revision> <agent-id> <model-store> <manifest-sha256>
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> model <expected-revision> <agent-id> <model-store>
 Linux offline. Use a separate, existing private catalog directory per chat.
 create and update read one AgentProfile JSON from stdin. No tasks are started.
 ";
@@ -17,6 +22,7 @@ create and update read one AgentProfile JSON from stdin. No tasks are started.
 enum Action {
     Profile(ProfileChange),
     Status(StatusQuery),
+    Model(ModelSelection),
 }
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
@@ -35,6 +41,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     };
     let action = if action == "status" {
         Action::Status(StatusQuery::parse(input)?)
+    } else if action == "select-model" || action == "model" {
+        Action::Model(ModelSelection::parse(action, input)?)
     } else {
         Action::Profile(ProfileChange::parse(
             action,
@@ -61,6 +69,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         let response = match action {
             Action::Profile(change) => serde_json::to_string(&change.apply(catalog, &scope)?)?,
             Action::Status(query) => query.read(catalog, &scope)?,
+            Action::Model(selection) => serde_json::to_string(&selection.apply(catalog, &scope)?)?,
         };
         Ok::<_, Box<dyn std::error::Error>>(response)
     }

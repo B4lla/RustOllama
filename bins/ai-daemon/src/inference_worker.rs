@@ -38,7 +38,7 @@ const CONTEXT: u64 = 512;
 const MAX_PROMPT: usize = 4096;
 const MAX_TEXT: usize = 8192;
 const HEADER: usize = 16;
-const MAX_MODEL: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_MODEL: u64 = 512 * 1024 * 1024;
 const MAX_EXECUTABLE: u64 = 64 * 1024 * 1024;
 const MAX_RUN: Duration = Duration::from_secs(30);
 

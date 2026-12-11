@@ -1,5 +1,19 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: selección de modelo por subagente
+
+Linux, Rust 1.85.1: 53 tests de núcleo, 31 de daemon, 15 del almacén GGUF y 11
+opt-in con bridge llama.cpp v3. La CLI cambió entre dos modelos, preservó rol,
+nodo y preferencias de herramientas, y rechazó la revisión obsoleta, otra
+conversación y pesos alterados con tamaño idéntico. En laboratorio, un run desde
+el perfil persistido rechazó pesos distintos para el mismo identificador y
+generó 3 tokens después de 5 de entrada con el blob importado fijado, quedando
+pendiente de revisión. Build offline con lockfile, C++17 con avisos como error,
+formato de los archivos Rust modificados y Clippy estricto en los targets del
+bloque. La prueba no acredita un supervisor de producto, Windows, UI, remotos
+ni compatibilidad de un modelo distinto. [Comandos](docs/adr/f15-subagent-model-selection.md).
+
+
 
 ## PR-12 — CPU, RAM y tokens por tarea local
 

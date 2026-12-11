@@ -40,6 +40,41 @@ pub struct AgentProfile {
     pub node: NodePreference,
 }
 
+/// Versioned content pin. The manifest identifies the selected record;
+/// the blob digest is also checked against host observations at admission.
+/// An older free-form model label is not an immutable pin.
+pub struct ModelPin<'a> {
+    pub manifest_sha256: &'a str,
+    pub blob_sha256: &'a str,
+    pub blob_digest: Digest,
+}
+
+impl<'a> ModelPin<'a> {
+    pub const PREFIX: &'static str = "gguf-v1:";
+
+    pub fn parse(value: &'a str) -> Option<Self> {
+        fn sha(s: &str) -> bool {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+
+        let (manifest_sha256, blob_sha256) = value.strip_prefix(Self::PREFIX)?.split_once(':')?;
+        if !sha(manifest_sha256) || !sha(blob_sha256) {
+            return None;
+        }
+        let mut blob_digest = [0; 32];
+        for (i, byte) in blob_digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&blob_sha256[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        (blob_digest != [0; 32]).then_some(Self {
+            manifest_sha256,
+            blob_sha256,
+            blob_digest,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -126,6 +161,17 @@ impl AgentCatalog {
     pub fn list(&self, scope: &Scope) -> Result<(u64, Vec<AgentProfile>), Error> {
         self.check_scope(scope)?;
         Ok((self.revision, self.entries.values().cloned().collect()))
+    }
+
+    /// Read exactly the profile revision displayed to the local owner.
+    pub fn profile_at(
+        &self,
+        scope: &Scope,
+        revision: u64,
+        id: &str,
+    ) -> Result<&AgentProfile, Error> {
+        self.check_revision(scope, revision)?;
+        self.entries.get(id).ok_or(DagError::Missing.into())
     }
 
     pub fn create(
@@ -245,6 +291,8 @@ impl AgentCatalog {
         if !id_ok(&profile.id)
             || !text_ok(&profile.local_model, 256)
             || profile.local_model.chars().any(char::is_control)
+            || (profile.local_model.starts_with(ModelPin::PREFIX)
+                && ModelPin::parse(&profile.local_model).is_none())
         {
             return Err(Error::Invalid);
         }

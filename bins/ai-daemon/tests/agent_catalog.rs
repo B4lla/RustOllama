@@ -3180,3 +3180,354 @@ fn bound_agent_history_pages_within_one_run_without_a_current_profile() -> TestR
     );
     Ok(())
 }
+
+struct ModelProfileFixture {
+    instance: tempfile::TempDir,
+    catalog: tempfile::TempDir,
+    store: tempfile::TempDir,
+}
+
+impl ModelProfileFixture {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let out = Self {
+            instance: directory()?,
+            catalog: directory()?,
+            store: directory()?,
+        };
+        for (verb, args) in [
+            ("init", vec![]),
+            ("bind-local-owner", vec!["owner"]),
+            ("lab-create-workspace", vec!["workspace"]),
+            ("lab-create-project", vec!["project", "workspace"]),
+            ("lab-create-chat", vec!["chat"]),
+            ("lab-create-chat", vec!["other"]),
+            ("lab-bind-project", vec!["chat", "project"]),
+            ("lab-bind-project", vec!["other", "project"]),
+        ] {
+            good(
+                Command::new(daemon_exec())
+                    .arg(verb)
+                    .arg(out.instance.path())
+                    .args(args)
+                    .output()?,
+            )?;
+        }
+        good(out.command("chat").arg("init").output()?)?;
+        let mut child = out
+            .command("chat")
+            .args(["create", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing input"))?
+            .write_all(EDIT.as_bytes())?;
+        good(child.wait_with_output()?)?;
+        Ok(out)
+    }
+
+    fn command(&self, chat: &str) -> Command {
+        let mut cmd = Command::new(daemon_exec());
+        cmd.arg("subagents")
+            .arg(self.instance.path())
+            .arg(chat)
+            .arg(self.catalog.path());
+        cmd
+    }
+
+    fn select(&self, chat: &str, rev: &str, id: &str) -> io::Result<Output> {
+        self.command(chat)
+            .args(["select-model", rev, "reader"])
+            .arg(self.store.path())
+            .arg(id)
+            .output()
+    }
+
+    fn verify(&self, rev: &str) -> io::Result<Output> {
+        self.command("chat")
+            .args(["model", rev, "reader"])
+            .arg(self.store.path())
+            .output()
+    }
+
+    fn import(&self, path: &Path) -> ai_model_store::Result<ai_model_store::Imported> {
+        use ai_model_store::{Limits, Store};
+        Store::open(self.store.path())?.import(
+            path,
+            None,
+            None,
+            Limits {
+                max_import_bytes: 256 * 1024,
+                max_committed_blob_bytes: 512 * 1024,
+                metadata_bytes: 64 * 1024,
+            },
+            |_| true,
+        )
+    }
+}
+
+#[test]
+fn selects_a_verified_immutable_model_without_altering_other_profile_fields() -> TestResult {
+    let lab = ModelProfileFixture::new()?;
+    let fake_id = "a".repeat(64);
+    assert!(!lab.select("chat", "1", &fake_id)?.status.success());
+    assert_eq!(
+        fs::read_dir(lab.store.path())?.count(),
+        0,
+        "selection must not initialize a store"
+    );
+    assert!(
+        !lab.verify("1")?.status.success(),
+        "a legacy name is not a pin"
+    );
+
+    let inputs = directory()?;
+    let path = inputs.path().join("model.gguf");
+    let mut minimal = b"GGUF".to_vec();
+    minimal.extend_from_slice(&3_u32.to_le_bytes());
+    minimal.extend_from_slice(&1_u64.to_le_bytes());
+    minimal.extend_from_slice(&0_u64.to_le_bytes());
+    minimal.push(42);
+    fs::write(&path, &minimal)?;
+    let first = lab.import(&path)?;
+    minimal[24] = 43;
+    fs::write(&path, &minimal)?;
+    let second = lab.import(&path)?;
+    assert!(
+        !lab.select("other", "1", &first.manifest_sha256)?
+            .status
+            .success()
+    );
+    assert!(
+        !lab.select("chat", "0", &first.manifest_sha256)?
+            .status
+            .success()
+    );
+
+    let fake_pin = format!(
+        "gguf-v1:{}:{}",
+        first.manifest_sha256, first.manifest.blob_sha256
+    );
+    let mut unverified = lab
+        .command("chat")
+        .args(["update", "1"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    unverified
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing input"))?
+        .write_all(EDIT.replace("new-fixture", &fake_pin).as_bytes())?;
+    assert!(
+        !unverified.wait()?.success(),
+        "generic update cannot install a pin"
+    );
+    let saved: Value =
+        serde_json::from_str(&good(lab.select("chat", "1", &first.manifest_sha256)?)?)?;
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["blob_sha256"], first.manifest.blob_sha256);
+    assert_eq!(saved["runtime_validated"], false);
+    assert_eq!(saved["bytes"], minimal.len());
+    assert_eq!(
+        good(lab.select("chat", "2", &first.manifest_sha256)?)?,
+        good(lab.verify("2")?)?
+    );
+    assert!(
+        !lab.select("chat", "1", &second.manifest_sha256)?
+            .status
+            .success()
+    );
+
+    let replaced: Value =
+        serde_json::from_str(&good(lab.select("chat", "2", &second.manifest_sha256)?)?)?;
+    assert_eq!(replaced["revision"], 3);
+    assert_eq!(replaced["manifest_sha256"], second.manifest_sha256);
+    let list: Value = serde_json::from_str(&good(lab.command("chat").arg("list").output()?)?)?;
+    assert_eq!(list["revision"], 3);
+    let expected_pin = format!(
+        "gguf-v1:{}:{}",
+        second.manifest_sha256, second.manifest.blob_sha256
+    );
+    let mut unchanged: Value = serde_json::from_str(EDIT)?;
+    unchanged["local_model"] = Value::String(expected_pin);
+    assert_eq!(list["profiles"][0], unchanged);
+    let data = fs::read(lab.catalog.path().join(DATA))?;
+
+    // Tamper without changing length; a selected record does not attest future integrity.
+    fs::write(
+        lab.store
+            .path()
+            .join("blobs")
+            .join(second.manifest.blob_sha256),
+        vec![0; minimal.len()],
+    )?;
+    assert!(!lab.verify("3")?.status.success());
+    assert!(
+        !lab.select("chat", "3", &second.manifest_sha256)?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(lab.catalog.path().join(DATA))?, data);
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Linux llama.cpp bridge and a GGUF fixture; see F15 ADR"]
+async fn real_worker_uses_the_model_pinned_in_the_saved_profile() -> TestResult {
+    use ai_agent_core::delegation::{
+        self as d,
+        orchestration::{
+            self as o,
+            catalog::{ModelPin, RunConfig},
+        },
+    };
+    use ai_daemon::inference_worker::{self as worker, Files, Outcome};
+    use ai_domain::RunId;
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, time::Instant};
+
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let runtime = Sha256::digest(fs::read(&executable)?).into();
+    let model_digest = Sha256::digest(fs::read(&gguf)?).into();
+    let lab = ModelProfileFixture::new()?;
+    let imported = lab.import(&gguf)?;
+    good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+    let scope = host_scope()?;
+    let parent = RunId::parse("review-run")?;
+    let view: Value = serde_json::from_str(&good(lab.command("chat").arg("list").output()?)?)?;
+    let saved = view["profiles"][0]["local_model"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing profile model"))?;
+    let selected_model = d::Model::Local {
+        model: saved.into(),
+    };
+    let pin = ModelPin::parse(saved).ok_or_else(|| io::Error::other("missing pin"))?;
+    assert_eq!(pin.blob_digest, model_digest);
+    let cas_blob = lab.store.path().join("blobs").join(pin.blob_sha256);
+    let spec = || RunConfig {
+        parent: parent.clone(),
+        epoch: [45; 32],
+        limits: d::Limits {
+            tasks: 1,
+            parallel: 1,
+            tokens: 8,
+            deadline_ms: 10_000,
+            result_bytes: 256,
+        },
+        parent_tools: BTreeSet::new(),
+        agent_ids: vec!["reader".into()],
+    };
+    use ai_daemon::agent_catalog::profiles::open_saved_run;
+    assert!(open_saved_run(lab.catalog.path(), &scope, 1, spec()).is_err());
+    let mut coordinator = open_saved_run(lab.catalog.path(), &scope, 2, spec())?;
+    let prompt = "hello";
+    let snapshot = Sha256::digest(prompt.as_bytes()).into();
+    coordinator
+        .submit_batch(
+            &scope,
+            &parent,
+            vec![d::Task {
+                id: "task".into(),
+                agent: "reader".into(),
+                goal: "Summarize fixture".into(),
+                acceptance: "Review the result".into(),
+                snapshot,
+                dependencies: vec![],
+                tools: BTreeSet::new(),
+                access: d::Access::ReadOnly,
+                tokens: 8,
+                deadline_ms: 9_990,
+            }],
+        )
+        .map_err(core_error)?;
+
+    let (_, fixture) = placed(
+        45,
+        45,
+        snapshot,
+        10_000,
+        true,
+        (worker::WORKER, runtime),
+        model_digest,
+        worker::configuration(),
+        8,
+    )?;
+    let mut candidate = fixture.candidate;
+    candidate.model = selected_model;
+    let rules = o::Constraints {
+        choice: o::Choice::RemoteFirst,
+        allow_local_secondary: true,
+        allow_principal: false,
+        policy_revision: candidate.policy_revision,
+        quality_policy: candidate.quality_policy,
+        context_tokens: 1,
+        max_observation_age_ms: 20,
+    };
+    let mut wrong = candidate.clone();
+    wrong.model_digest = [6; 32];
+    assert!(matches!(
+        coordinator.start(
+            &scope,
+            &parent,
+            "task",
+            &[wrong],
+            rules,
+            fixture.reservation.clone(),
+            true
+        ),
+        Err(o::Error::NoRoute)
+    ));
+    let dispatch = coordinator
+        .start(
+            &scope,
+            &parent,
+            "task",
+            &[candidate],
+            rules,
+            fixture.reservation,
+            true,
+        )
+        .map_err(core_error)?;
+    let files =
+        Files::verify(&executable, runtime, &cas_blob, pin.blob_digest).map_err(core_error)?;
+    let running = worker::start(
+        &mut coordinator,
+        lab.catalog.path(),
+        &files,
+        &dispatch,
+        Instant::now(),
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    let outcome = running
+        .finish(&mut coordinator, std::future::pending())
+        .await
+        .map_err(core_error)?;
+    let Outcome::AwaitingReview(generation) = outcome else {
+        return Err(io::Error::other(format!("runtime did not generate: {outcome:?}")).into());
+    };
+    assert_eq!(
+        (
+            generation.prompt_tokens,
+            generation.completion_tokens,
+            generation.text.as_str()
+        ),
+        (5, 3, "aaa")
+    );
+    assert_eq!(
+        coordinator
+            .state(&scope, &parent, "task")
+            .map_err(core_error)?,
+        d::State::AwaitingReview
+    );
+    Ok(())
+}

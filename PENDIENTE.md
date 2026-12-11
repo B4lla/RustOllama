@@ -40,6 +40,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: alta, baja y cambio de rol por conversación desde `ai-daemon subagents`, con propietario y proyecto resueltos por la instancia. [Uso y límites](docs/adr/f15-local-profile-management.md).
 - [x] PR-12, F15: estado e historial local por conversación y subagente con paginación y totales de tokens reportados que no confunden datos ausentes con cero. [Uso](docs/adr/f15-owner-status-and-history.md).
 - [x] PR-12, F15: métrica de CPU y máximo de RAM del bridge local junto con tokens reportados en recibos e historial. [Uso y límites](docs/adr/f15-local-task-resource-accounting.md).
+- [x] PR-12, F15: fijar y consultar el GGUF de un subagente desde el catálogo local; rechazar pesos distintos al planificar y comprobar el blob fijado con el bridge de laboratorio. [Uso y límites](docs/adr/f15-subagent-model-selection.md).
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 
