@@ -11,8 +11,11 @@ pub(crate) struct StopSignals {
 #[cfg(unix)]
 impl StopSignals {
     pub(crate) fn register() -> io::Result<Self> {
-        use tokio::signal::unix::{signal, SignalKind};
-        Ok(Self { interrupt: signal(SignalKind::interrupt())?, terminate: signal(SignalKind::terminate())? })
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
     }
     pub(crate) async fn wait(&mut self) {
         tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
@@ -26,7 +29,10 @@ pub(crate) struct StopSignals {
 #[cfg(windows)]
 impl StopSignals {
     pub(crate) fn register() -> io::Result<Self> {
-        Ok(Self { interrupt: tokio::signal::windows::ctrl_c()?, ctrl_break: tokio::signal::windows::ctrl_break()? })
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+        })
     }
     pub(crate) async fn wait(&mut self) {
         tokio::select! { _ = self.interrupt.recv() => {}, _ = self.ctrl_break.recv() => {} }
@@ -36,10 +42,11 @@ impl StopSignals {
 pub(crate) struct StopSignals;
 #[cfg(not(any(unix, windows)))]
 impl StopSignals {
-    pub(crate) fn register() -> io::Result<Self> { Err(io::Error::other("daemon signals unsupported")) }
+    pub(crate) fn register() -> io::Result<Self> {
+        Err(io::Error::other("daemon signals unsupported"))
+    }
     pub(crate) async fn wait(&mut self) {}
 }
-
 
 impl StopSignals {
     /// Check once without a polling loop or an artificial delay. Registration

@@ -1,6 +1,6 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
-pub mod frame;
 pub mod control;
+pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -126,19 +126,20 @@ mod tests {
             negotiate(Version::V1, Version::new(2, 0)?),
             Err(ProtocolError::IncompatibleMajor)
         );
-        assert_eq!(negotiate(Version::new(1, 4)?, Version::new(1, 2)?), Ok(Version::new(1, 2)?));
+        assert_eq!(
+            negotiate(Version::new(1, 4)?, Version::new(1, 2)?),
+            Ok(Version::new(1, 2)?)
+        );
         Ok(())
     }
 
     #[test]
     fn resume_rejects_replay_gap_cross_owner_and_version() -> Result<(), ContractError> {
-        let mut cursor = Cursor::resume(
-            RunId::parse("r")?,
-            OwnerId::parse("o")?,
-            Version::V1,
-            3,
+        let mut cursor = Cursor::resume(RunId::parse("r")?, OwnerId::parse("o")?, Version::V1, 3);
+        assert_eq!(
+            cursor.accept(&event("r", "o", 3, Version::V1)?),
+            Err(ProtocolError::Replay)
         );
-        assert_eq!(cursor.accept(&event("r", "o", 3, Version::V1)?), Err(ProtocolError::Replay));
         assert_eq!(
             cursor.accept(&event("r", "o", 5, Version::V1)?),
             Err(ProtocolError::Gap {

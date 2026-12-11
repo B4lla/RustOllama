@@ -1,6 +1,6 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
-pub mod toolset;
 pub mod connectors;
+pub mod toolset;
 pub mod web_policy;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
@@ -15,11 +15,22 @@ pub struct Scope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Read, Write, Execute, Network, Credential, Delete, GitMutation, Install,
+    Read,
+    Write,
+    Execute,
+    Network,
+    Credential,
+    Delete,
+    GitMutation,
+    Install,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision { Deny, Ask, Allow }
+pub enum Decision {
+    Deny,
+    Ask,
+    Allow,
+}
 
 /// The trusted tool adapter must hash canonical arguments, target, preconditions,
 /// and effective limits. A model-provided hash is not an authoritative fingerprint.
@@ -40,29 +51,55 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rejection { Denied, ApprovalRequired, Mismatch, Expired, InvalidLifetime }
+pub enum Rejection {
+    Denied,
+    ApprovalRequired,
+    Mismatch,
+    Expired,
+    InvalidLifetime,
+}
 
 /// In-memory only; intentionally neither Clone nor serializable. The trusted
 /// approval handler must issue it only after an actual user confirmation.
-pub struct Approval { request: Request, issued_ms: u64, expires_ms: u64 }
+pub struct Approval {
+    request: Request,
+    issued_ms: u64,
+    expires_ms: u64,
+}
 /// A linear, request-bound authorization; not a bearer token for IPC.
-pub struct Authorized { request: Request, validity: Option<(u64, u64)> }
+pub struct Authorized {
+    request: Request,
+    validity: Option<(u64, u64)>,
+}
 impl Authorized {
     pub fn matches(self, request: &Request, now_ms: u64) -> bool {
-        self.request == *request && self.validity.is_none_or(|(issued, expires)| now_ms >= issued && now_ms < expires)
+        self.request == *request
+            && self
+                .validity
+                .is_none_or(|(issued, expires)| now_ms >= issued && now_ms < expires)
     }
 }
 
 #[derive(Default)]
-pub struct Policy { rules: Vec<Rule> }
+pub struct Policy {
+    rules: Vec<Rule>,
+}
 impl Policy {
-    pub fn new(rules: Vec<Rule>) -> Self { Self { rules } }
+    pub fn new(rules: Vec<Rule>) -> Self {
+        Self { rules }
+    }
     /// Exact scopes only; deny wins, then ask, then allow. No implicit inheritance.
     pub fn decide(&self, request: &Request) -> Decision {
         let mut result = None;
         for rule in &self.rules {
-            if rule.scope != request.scope || rule.action != request.action
-                || rule.fingerprint.is_some_and(|hash| hash != request.fingerprint) { continue; }
+            if rule.scope != request.scope
+                || rule.action != request.action
+                || rule
+                    .fingerprint
+                    .is_some_and(|hash| hash != request.fingerprint)
+            {
+                continue;
+            }
             result = Some(match (result, rule.decision) {
                 (_, Decision::Deny) | (Some(Decision::Deny), _) => Decision::Deny,
                 (_, Decision::Ask) | (Some(Decision::Ask), _) => Decision::Ask,
@@ -71,21 +108,50 @@ impl Policy {
         }
         result.unwrap_or(Decision::Deny)
     }
-    pub fn approve(&self, request: &Request, issued_ms: u64, expires_ms: u64) -> Result<Approval, Rejection> {
-        if self.decide(request) != Decision::Ask { return Err(Rejection::Denied); }
-        if expires_ms <= issued_ms { return Err(Rejection::InvalidLifetime); }
-        Ok(Approval { request: request.clone(), issued_ms, expires_ms })
+    pub fn approve(
+        &self,
+        request: &Request,
+        issued_ms: u64,
+        expires_ms: u64,
+    ) -> Result<Approval, Rejection> {
+        if self.decide(request) != Decision::Ask {
+            return Err(Rejection::Denied);
+        }
+        if expires_ms <= issued_ms {
+            return Err(Rejection::InvalidLifetime);
+        }
+        Ok(Approval {
+            request: request.clone(),
+            issued_ms,
+            expires_ms,
+        })
     }
     /// Re-evaluate current policy. Consume any supplied approval, even on failure.
-    pub fn authorize(&self, request: &Request, approval: Option<Approval>, now_ms: u64) -> Result<Authorized, Rejection> {
+    pub fn authorize(
+        &self,
+        request: &Request,
+        approval: Option<Approval>,
+        now_ms: u64,
+    ) -> Result<Authorized, Rejection> {
         let decision = self.decide(request);
-        if decision == Decision::Deny { return Err(Rejection::Denied); }
+        if decision == Decision::Deny {
+            return Err(Rejection::Denied);
+        }
         let mut validity = None;
         if let Some(grant) = approval {
-            if grant.request != *request { return Err(Rejection::Mismatch); }
-            if now_ms < grant.issued_ms || now_ms >= grant.expires_ms { return Err(Rejection::Expired); }
+            if grant.request != *request {
+                return Err(Rejection::Mismatch);
+            }
+            if now_ms < grant.issued_ms || now_ms >= grant.expires_ms {
+                return Err(Rejection::Expired);
+            }
             validity = Some((grant.issued_ms, grant.expires_ms));
-        } else if decision == Decision::Ask { return Err(Rejection::ApprovalRequired); }
-        Ok(Authorized { request: request.clone(), validity })
+        } else if decision == Decision::Ask {
+            return Err(Rejection::ApprovalRequired);
+        }
+        Ok(Authorized {
+            request: request.clone(),
+            validity,
+        })
     }
 }
