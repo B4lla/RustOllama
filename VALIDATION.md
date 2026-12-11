@@ -484,3 +484,7 @@ Tres pruebas escritas: transiciones y reinicio, bloqueo de borrado por intento p
 ### F23 — composición daemon Linux
 
 Dos pruebas de contrato escritas para run ausente y conjunto vacío de stops. No ejecutadas; falta prueba integrada del supervisor remoto y autenticación/dispatch OS. Dependencia interna opcional y entrada local de Cargo.lock; resolución general pendiente.
+
+### F23 — registro local de parada
+
+Tres pruebas de contrato escritas para scope/duplicados, cierre del propietario, rechazo de Start y límite. No ejecutadas; sin prueba de proceso real o árbol de procesos. No se afirma liberación con acuse ni ejecución remota.

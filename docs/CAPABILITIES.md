@@ -211,3 +211,7 @@ Estados persistentes de clave, admisión Ready obligatoria, retiro y borrado con
 ### F23 — composición daemon Linux opt-in
 
 Recovery y DaemonTransport enlazan ledger, control, journals y monitor; sólo Stop durante recuperación, ausencia autenticada externa y cierre sellado. No entrypoint activo ni efectos remotos incorporados. Dos pruebas escritas; CI pendiente.
+
+### F23 — ejecución local de parada
+
+Registro local de señales exactas, supervisor de hijo directo con reap acotado tras parada, monitor_step y fencing mejorado. No supervisor remoto ni prueba de ausencia de descendientes; tres pruebas escritas, CI pendiente.

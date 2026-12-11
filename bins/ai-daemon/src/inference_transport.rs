@@ -256,6 +256,35 @@ impl DaemonTransport {
         Ok(())
     }
 
+    /// One cycle for a trusted host event loop. Unlike the foreground loop,
+    /// this returns ownership to the orchestrator between observations, so
+    /// authenticated receipts and relay reports can be processed.
+    pub async fn monitor_step(
+        &mut self,
+        collector: &LinuxCollector,
+        clock: &Clock,
+        max_age_ms: u64,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<StopProgress, Error> {
+        let result = async {
+            if max_age_ms == 0 || max_age_ms > 10_000 {
+                return Err(Error::Config);
+            }
+            transport_monitor::cycle(&mut self.host, &mut self.control, collector, clock, max_age_ms)
+                .await.map_err(Error::Monitor)?;
+            let now = clock.now().map_err(Error::Monitor)?;
+            for journal in &mut self.journals {
+                self.host.propagate_stops(journal, now).map_err(Error::Host)?;
+            }
+            drive_stops(&mut self.journals, now, adapter)
+        }.await;
+        if result.is_err() {
+            // Always attempt local fencing before returning an error.
+            let _ = self.host.request_shutdown(&mut self.control);
+        }
+        result
+    }
+
     /// Explicit foreground monitoring; no Start dispatch or admission retry.
     /// Callback must be a trusted, bounded adapter. Retain the journals if
     /// any stop is unconfirmed. Shutdown does not prove remote absence.

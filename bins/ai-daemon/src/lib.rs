@@ -4,3 +4,6 @@ pub mod credential_transport;
 
 #[cfg(all(feature = "rpc-transport-host", target_os = "linux"))]
 pub mod inference_transport;
+
+#[cfg(all(feature = "rpc-transport-host", target_os = "linux"))]
+pub mod inference_stop;

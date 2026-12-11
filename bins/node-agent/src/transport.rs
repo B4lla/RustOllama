@@ -254,17 +254,17 @@ impl TransportHost {
         let clock = control.tick(now);
         let mut count = 0;
         let mut failure = None;
+        let mut control_failure = None;
         for tracked in self.tracked.values_mut() {
-            if clock.is_err() || control.leased_route(tracked.lease).is_err()
+            if tracked.stop_requested || clock.is_err() || control.leased_route(tracked.lease).is_err()
                 || tracked.trust.is_some_and(|t| now >= t.expires_at)
             {
                 if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
                     failure = Some(error);
                 }
                 if let Err(error) = control.mark_uncertain(tracked.lease) {
-                    // The exact control lease may already have expired or been revoked.
-                    // Keep the mapping and stop request regardless.
-                    let _ = error;
+                    // Keep the mapping, but surface failure to fence control.
+                    control_failure = Some(error);
                 }
                 if !tracked.stop_requested {
                     tracked.stop_requested = true;
@@ -276,6 +276,9 @@ impl TransportHost {
             return Err(Error::Ledger(error));
         }
         clock.map_err(Error::Control)?;
+        if let Some(error) = control_failure {
+            return Err(Error::Control(error));
+        }
         Ok(count)
     }
 
@@ -352,7 +355,7 @@ impl TransportHost {
             let node = view.nodes.iter().find(|n| n.participant.fence == tracked.participant.fence
                 && n.participant.reservation == tracked.participant.reservation
                 && n.participant.data == tracked.participant.data).ok_or(Error::Binding)?;
-            if node.state != NodeState::Absent {
+            if !matches!(node.state, NodeState::Absent | NodeState::Stopping | NodeState::Uncertain) {
                 journal.event(Event::Revoked(tracked.participant.fence), now).map_err(Error::Journal)?;
                 count += 1;
             }
