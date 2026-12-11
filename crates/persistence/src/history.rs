@@ -144,6 +144,36 @@ impl Instance {
             })
             .collect()
     }
+    /// Return only the explicitly selected sequence. An absent, deleted,
+    /// foreign or oversized message is unavailable; never read its neighbors.
+    pub async fn read_selected_message(
+        &self,
+        uid: u32,
+        chat: &ConversationId,
+        seq: u64,
+        max_bytes: usize,
+    ) -> Result<HistoryMessage> {
+        if seq == 0 || !(1..=MAX_MESSAGE_BYTES).contains(&max_bytes) {
+            return Err(StoreError::InvalidHistory);
+        }
+        let row: Option<(i64, String, String, String, i64)> =
+            sqlx::query_as(include_str!("../queries/read_selected_message.sql"))
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(integer(seq)?)
+                .bind(i64::try_from(max_bytes).map_err(|_| StoreError::IntegerRange)?)
+                .fetch_optional(&self.pool)
+                .await?;
+        let (seq, id, role, body, created) = row.ok_or(StoreError::HistoryUnavailable)?;
+        Ok(HistoryMessage {
+            sequence: unsigned(seq)?,
+            id: MessageId::parse(&id).map_err(|_| StoreError::Integrity)?,
+            role: MessageRole::parse(&role)?,
+            body,
+            created_ms: unsigned(created)?,
+        })
+    }
+
     /// Explicit whole-chat logical deletion. Tombstone and message removal are one statement.
     /// Not physical erasure, nor a cross-backup tombstone registry.
     pub async fn delete_conversation(

@@ -21,6 +21,7 @@ rpc-tls-custody-linux = ["rpc-tls-custody", "ai-provider-gateway/linux-credentia
 rpc-tls-custody-windows = ["rpc-tls-custody", "ai-provider-gateway/windows-credential-store"]
 
 [dependencies]
+ai-node-control = { path = "../../crates/node-control" }
 getrandom = { workspace = true, optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 fs2 = { workspace = true, optional = true }

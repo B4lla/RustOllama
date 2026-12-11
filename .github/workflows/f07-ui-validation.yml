@@ -1,0 +1,112 @@
+name: F07 native UI candidate
+on:
+  push:
+    branches: [feature/f07-context-selection]
+    paths:
+      - 'apps/ui-spike/context-panel/**'
+      - 'crates/context-engine/src/selection/**'
+      - 'crates/context-engine/Cargo.toml'
+      - 'Cargo.toml'
+      - '.github/workflows/f07-ui-validation.yml'
+permissions:
+  contents: read
+jobs:
+  floem:
+    name: Floem candidate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned product toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Resolve isolated Floem candidate
+        shell: bash
+        run: |
+          cargo +1.85.1 metadata --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --format-version 1 >/dev/null
+          git diff --exit-code HEAD -- Cargo.lock Cargo.toml apps/ui-spike/context-panel/floem/Cargo.lock
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config xvfb xauth xdotool imagemagick libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 vulkan-tools libegl-mesa0 x11-utils
+      - name: Check native library and preview
+        run: cargo +1.85.1 check --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --all-targets
+      - name: Build native preview (Linux)
+        if: runner.os == 'Linux'
+        run: cargo +1.85.1 build --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --example preview
+      - name: Verify native window maps in a virtual display
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WINIT_UNIX_BACKEND: x11
+          WGPU_BACKEND: vulkan
+          FLOEM_FORCE_TINY_SKIA: "1"
+        run: |
+          mkdir -p ui-evidence
+          xvfb-run -a -s '-screen 0 1280x1000x24' bash -eu -o pipefail -c '
+            export XDG_RUNTIME_DIR=$(mktemp -d)
+            chmod 700 "$XDG_RUNTIME_DIR"
+            vulkaninfo --summary >ui-evidence/vulkan.txt 2>&1 || true
+            apps/ui-spike/context-panel/floem/target/debug/examples/preview >ui-evidence/preview.log 2>&1 &
+            pid=$!
+            trap "kill \"$pid\" 2>/dev/null || true; wait \"$pid\" 2>/dev/null || true" EXIT
+            window=""
+            for attempt in $(seq 1 40); do
+              kill -0 "$pid" || { cat ui-evidence/preview.log; exit 1; }
+              window=$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n 1 || true)
+              if [ -n "$window" ]; then break; fi
+              sleep 0.5
+            done
+            test -n "$window"
+            sleep 2
+            kill -0 "$pid" || { cat ui-evidence/preview.log; exit 1; }
+            xwininfo -id "$window" | tee ui-evidence/window.txt
+            grep -q "Map State: IsViewable" ui-evidence/window.txt
+            import -window "$window" ui-evidence/preview.png
+            test -s ui-evidence/preview.png
+            # Fixed 720x860 synthetic preview geometry, not production
+            # automation. Verify both visible tabs and preserve evidence.
+            xdotool mousemove --window "$window" 125 84 click 1
+            sleep 1
+            kill -0 "$pid"
+            import -window "$window" ui-evidence/files.png
+            xdotool mousemove --window "$window" 235 84 click 1
+            sleep 1
+            kill -0 "$pid"
+            import -window "$window" ui-evidence/instructions.png
+            test -s ui-evidence/files.png
+            test -s ui-evidence/instructions.png
+            ! cmp -s ui-evidence/preview.png ui-evidence/files.png
+            ! cmp -s ui-evidence/files.png ui-evidence/instructions.png
+            # A change in the raster is only a smoke signal, not OCR or
+            # semantic validation. Controller tests cover rows and values.
+            xdotool mousemove --window "$window" 48 84 click 1
+            sleep 1
+            kill -0 "$pid"
+          '
+      - name: Preserve synthetic window evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: floem-preview-smoke
+          path: ui-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Preserve candidate lockfile for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: floem-lock-${{ matrix.os }}
+          path: apps/ui-spike/context-panel/floem/Cargo.lock
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Keep product lockfile unchanged
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml apps/ui-spike/context-panel/floem/Cargo.lock

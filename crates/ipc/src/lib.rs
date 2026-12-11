@@ -1,5 +1,6 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
 pub mod control;
+pub mod delegation;
 pub mod frame;
 #[cfg(feature = "credential-result-tls")]
 pub mod credential_result;

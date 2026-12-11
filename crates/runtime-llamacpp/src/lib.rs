@@ -2,17 +2,26 @@
 pub mod distributed;
 pub mod gguf;
 pub mod phase_timings;
+#[cfg(feature = "rpc-journal")]
+pub mod placement_profile;
 pub mod placement_search;
+pub mod rpc_admission;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_inventory;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
 #[cfg(feature = "rpc-layer-trace")]
 pub mod rpc_layer_trace;
-#[cfg(feature = "rpc-mtls")]
-pub mod rpc_mtls;
+#[cfg(all(unix, feature = "rpc-node-control"))]
+pub mod rpc_node_control;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_payload_proxy;
+#[cfg(all(unix, feature = "rpc-journal"))]
+pub mod rpc_recovery;
+#[cfg(all(unix, feature = "rpc-journal"))]
+pub mod rpc_store;
+#[cfg(feature = "rpc-mtls")]
+pub mod rpc_mtls;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_relay;
 #[cfg(all(feature = "rpc-mtls", feature = "rpc-journal"))]

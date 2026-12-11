@@ -78,7 +78,7 @@ impl<'a> Terminal<'a> {
         if !host_verified || !valid_request(scope, request) {
             return Err(Error::Denied);
         }
-        if run == [0; 32] || !result.direct_child_reaped {
+        if run == [0; 32] || !result.spawned || !result.direct_child_reaped {
             return Err(Error::Invalid);
         }
         if result
@@ -141,7 +141,7 @@ impl<'a> Terminal<'a> {
         limit: usize,
         evidence: EvidenceId,
         approved: bool,
-    ) -> Result<c::Prepared<'a>, Error> {
+    ) -> Result<c::Prepared<'_>, Error> {
         let capture = c::TerminalCapture {
             source: &self.source,
             run: self.run,

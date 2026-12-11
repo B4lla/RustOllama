@@ -170,8 +170,11 @@ pub struct OwnedExecution {
     pub run: RunId,
     pub attempt: u64,
     pub limits: Limits,
-    _private: (),
+    _authorization: AuthorizationSeal,
 }
+// Module-private seal: do not replace with a public constructor or weaken
+// the one-shot approval boundary just to satisfy Clippy.
+struct AuthorizationSeal;
 impl Plan {
     /// Consume the one-shot approval before any durable claim or spawn.
     #[cfg(feature = "skill-studio-storage")]
@@ -193,7 +196,7 @@ impl Plan {
                 run: e.run.clone(),
                 attempt: e.attempt,
                 limits: e.limits,
-                _private: (),
+                _authorization: AuthorizationSeal,
             })
         })
     }

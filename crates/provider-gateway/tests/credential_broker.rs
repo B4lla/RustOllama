@@ -678,7 +678,9 @@ mod vault_tests {
 
 mod durable_vault_tests {
     use super::*;
-    use ai_provider_gateway::credential_vault::{self as v, OsStore as _, journal as j};
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    use ai_provider_gateway::credential_vault::OsStore as _;
+    use ai_provider_gateway::credential_vault::{self as v, journal as j};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -1679,7 +1681,6 @@ mod durable_vault_tests {
         )
         .unwrap()
     }
-
 
     #[tokio::test]
     async fn startup_retains_canonical_host_guard_across_service_clones() {
@@ -3220,40 +3221,37 @@ mod durable_vault_tests {
             self.signal.clone()
         }
 
-        fn collect_terminal(
+        async fn collect_terminal(
             &mut self,
             grant: c::Grant,
             handle: c::Hash,
-        ) -> impl std::future::Future<Output = Result<c::supervised::Observation, c::host::Error>> + '_
-        {
-            async move {
-                if let Some(wait) = &mut self.ready {
-                    (&mut *wait).await.map_err(|_| c::host::Error::Recovery)?;
-                }
-                self.ready = None;
-                if self.mode == 1 {
-                    return Err(c::host::Error::Recovery);
-                }
-                let stopped = *self.stopped.borrow()
-                    || self
-                        .launch
-                        .control
-                        .as_ref()
-                        .is_some_and(|control| control.stop_requested());
-                Ok(c::supervised::Observation {
-                    grant,
-                    handle: if self.mode == 2 { [74; 32] } else { handle },
-                    terminal: c::supervised::Terminal::Connector {
-                        outcome: if stopped {
-                            c::Outcome::Ambiguous
-                        } else {
-                            c::Outcome::Completed
-                        },
-                        effects_resolved: !stopped,
-                        zero_additional_cost: !stopped,
-                    },
-                })
+        ) -> Result<c::supervised::Observation, c::host::Error> {
+            if let Some(wait) = &mut self.ready {
+                (&mut *wait).await.map_err(|_| c::host::Error::Recovery)?;
             }
+            self.ready = None;
+            if self.mode == 1 {
+                return Err(c::host::Error::Recovery);
+            }
+            let stopped = *self.stopped.borrow()
+                || self
+                    .launch
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.stop_requested());
+            Ok(c::supervised::Observation {
+                grant,
+                handle: if self.mode == 2 { [74; 32] } else { handle },
+                terminal: c::supervised::Terminal::Connector {
+                    outcome: if stopped {
+                        c::Outcome::Ambiguous
+                    } else {
+                        c::Outcome::Completed
+                    },
+                    effects_resolved: !stopped,
+                    zero_additional_cost: !stopped,
+                },
+            })
         }
     }
     fn managed(mode: u8, ready: Option<tokio::sync::oneshot::Receiver<()>>) -> ManagedCollector {
@@ -3732,18 +3730,27 @@ mod durable_vault_tests {
         let p = pool().await;
         let anchor = AnchorFixture::default();
         let store = Store::default();
-        let (a, req) = connector_access();
-        let l = live(&a);
+        let (mut a, req) = connector_access();
+        a.job.deadline_ms = 2_000;
+        a.limits.effect_ms = 1_000;
+        let mut l = live(&a);
+        l.valid_until_ms = 1_000;
+        // Keep distinguishable logical deadlines without requiring local I/O
+        // to finish inside a three-millisecond monotonic lease.
+        let host_deadline = 700;
         let mut s = slot(&a);
         s.purpose = v::Purpose::Connector;
-        s.expires_ms = 8;
+        s.expires_ms = 800;
         let mut h = anchored_service(&p, &anchor, store).await;
         h.create(1, s, secret(), true).await.unwrap();
-        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let r = h
+            .review(2, a.clone(), &l, ev("review"), 1_000)
+            .await
+            .unwrap();
         let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
         let d = h.redeem(3, g, a.node, &l).await.unwrap();
         let mut host = connector_host(&a, &req);
-        host.valid_until_ms = 7;
+        host.valid_until_ms = host_deadline;
         let mut supervisor = ConnectorLaunch {
             calls: 0,
             handle: [73; 32],
@@ -3754,8 +3761,11 @@ mod durable_vault_tests {
             .launch_connector(4, &d, &l, &req, &host, &mut supervisor)
             .await
             .unwrap();
-        assert_eq!(ticket.deadline_ms(), 7);
-        assert_eq!(supervisor.control.as_ref().unwrap().deadline_ms(), 7);
+        assert_eq!(ticket.deadline_ms(), host_deadline);
+        assert_eq!(
+            supervisor.control.as_ref().unwrap().deadline_ms(),
+            host_deadline
+        );
         let event = c::supervised::Observation {
             grant: g,
             handle: [73; 32],
@@ -3765,7 +3775,11 @@ mod durable_vault_tests {
                 zero_additional_cost: true,
             },
         };
-        assert!(h.accept_terminal(7, &d, &l, ticket, event).await.is_err());
+        assert!(
+            h.accept_terminal(host_deadline, &d, &l, ticket, event)
+                .await
+                .is_err()
+        );
         assert!(h.dispatch_held());
     }
 
@@ -4265,19 +4279,32 @@ mod durable_vault_tests {
         sender: tokio::sync::watch::Sender<bool>,
     }
     impl c::supervised::GitSupervisor for RegisteredGitFixture {
-        fn launch(&mut self, grant: &c::Grant, prepared: &c::git_adapter::Prepared,
-            control: c::supervised::Control) -> Result<c::Hash, c::supervised::LaunchError> {
+        fn launch(
+            &mut self,
+            grant: &c::Grant,
+            prepared: &c::git_adapter::Prepared,
+            control: c::supervised::Control,
+        ) -> Result<c::Hash, c::supervised::LaunchError> {
             let handle = self.inner.launch(grant, prepared, control)?;
-            self.signal = Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
+            self.signal =
+                Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
             Ok(handle)
         }
     }
     impl c::host::RegisteredCollector for RegisteredGitFixture {
-        async fn collect_terminal(&mut self, grant: c::Grant, handle: c::Hash)
-            -> Result<c::supervised::Observation, c::host::Error> {
-            Ok(c::supervised::Observation { grant, handle, terminal: c::supervised::Terminal::Git {
-                outcome: c::Outcome::Completed, effects_resolved: true,
-            }})
+        async fn collect_terminal(
+            &mut self,
+            grant: c::Grant,
+            handle: c::Hash,
+        ) -> Result<c::supervised::Observation, c::host::Error> {
+            Ok(c::supervised::Observation {
+                grant,
+                handle,
+                terminal: c::supervised::Terminal::Git {
+                    outcome: c::Outcome::Completed,
+                    effects_resolved: true,
+                },
+            })
         }
         fn stop_signal(&self) -> Result<c::host::StopSignal, c::host::Error> {
             self.signal.clone().ok_or(c::host::Error::StopFailed)
@@ -4300,15 +4327,31 @@ mod durable_vault_tests {
             let mut s = slot(&a);
             s.expires_ms = 20_000;
             h.create(1, s, secret(), true).await.unwrap();
-            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let r = h
+                .review(2, a.clone(), &l, ev("review"), 20_000)
+                .await
+                .unwrap();
             let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
             let shared = h.shared();
             let registry = shared.lock().await.stop_registry();
             let (sender, receiver) = tokio::sync::watch::channel(false);
             let mut run = RegisteredRun::start_git(
-                shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host,
-                RegisteredGitFixture { inner: GitLaunch::default(), signal: None, sender },
-            ).await.unwrap();
+                shared.clone(),
+                &HostClock(3),
+                g,
+                a.node,
+                &l,
+                &repo,
+                &req,
+                &host,
+                RegisteredGitFixture {
+                    inner: GitLaunch::default(),
+                    signal: None,
+                    sender,
+                },
+            )
+            .await
+            .unwrap();
             assert!(shared.try_lock().is_ok());
             if drop_run {
                 drop(run);
@@ -4321,8 +4364,10 @@ mod durable_vault_tests {
                 let mut h = shared.lock().await;
                 assert!(!h.dispatch_held());
                 assert!(registry.clone().request_stop(&g).is_err());
-                assert_eq!(h.publish(6, receipt, a.node, &l).await.unwrap(),
-                    br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+                assert_eq!(
+                    h.publish(6, receipt, a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"git_fetch","status":"completed"}"#
+                );
             }
         }
     }
@@ -4334,21 +4379,35 @@ mod durable_vault_tests {
         terminal: Option<c::native_adapter::Terminal>,
     }
     impl c::supervised::NativeSupervisor for RegisteredNativeFixture {
-        fn surface(&self) -> c::native_adapter::Surface { self.inner.surface() }
-        fn launch(&mut self, grant: &c::Grant, prepared: &c::native_adapter::Prepared,
-            request: &[u8], control: c::supervised::Control)
-            -> Result<c::Hash, c::supervised::LaunchError> {
+        fn surface(&self) -> c::native_adapter::Surface {
+            self.inner.surface()
+        }
+        fn launch(
+            &mut self,
+            grant: &c::Grant,
+            prepared: &c::native_adapter::Prepared,
+            request: &[u8],
+            control: c::supervised::Control,
+        ) -> Result<c::Hash, c::supervised::LaunchError> {
             let handle = self.inner.launch(grant, prepared, request, control)?;
-            self.signal = Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
+            self.signal =
+                Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
             Ok(handle)
         }
     }
     impl c::host::RegisteredCollector for RegisteredNativeFixture {
-        async fn collect_terminal(&mut self, grant: c::Grant, handle: c::Hash)
-            -> Result<c::supervised::Observation, c::host::Error> {
-            Ok(c::supervised::Observation { grant, handle,
-                terminal: c::supervised::Terminal::Native(self.terminal.take()
-                    .ok_or(c::host::Error::Recovery)?) })
+        async fn collect_terminal(
+            &mut self,
+            grant: c::Grant,
+            handle: c::Hash,
+        ) -> Result<c::supervised::Observation, c::host::Error> {
+            Ok(c::supervised::Observation {
+                grant,
+                handle,
+                terminal: c::supervised::Terminal::Native(
+                    self.terminal.take().ok_or(c::host::Error::Recovery)?,
+                ),
+            })
         }
         fn stop_signal(&self) -> Result<c::host::StopSignal, c::host::Error> {
             self.signal.clone().ok_or(c::host::Error::StopFailed)
@@ -4369,30 +4428,51 @@ mod durable_vault_tests {
             l.valid_until_ms = 20_000;
             let mut host = native_host(&a);
             host.valid_until_ms = 20_000;
-            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let r = h
+                .review(2, a.clone(), &l, ev("review"), 20_000)
+                .await
+                .unwrap();
             let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
             let shared = h.shared();
             let registry = shared.lock().await.stop_registry();
             let (sender, receiver) = tokio::sync::watch::channel(false);
             let terminal = c::native_adapter::Terminal {
-                outcome: c::Outcome::Completed, session: host.session,
-                request_sha256: host.request_sha256, tokens: Some(tokens),
-                zero_additional_cost: true, effects_resolved: true,
-                permissions_resolved: true, terminal_event_verified: true,
+                outcome: c::Outcome::Completed,
+                session: host.session,
+                request_sha256: host.request_sha256,
+                tokens: Some(tokens),
+                zero_additional_cost: true,
+                effects_resolved: true,
+                permissions_resolved: true,
+                terminal_event_verified: true,
             };
             let mut run = RegisteredRun::start_native(
-                shared.clone(), &HostClock(3), g, a.node, &l, b"fixture prompt", &host,
-                RegisteredNativeFixture { inner: NativeLaunch::default(), signal: None,
-                    sender, terminal: Some(terminal) },
-            ).await.unwrap();
+                shared.clone(),
+                &HostClock(3),
+                g,
+                a.node,
+                &l,
+                b"fixture prompt",
+                &host,
+                RegisteredNativeFixture {
+                    inner: NativeLaunch::default(),
+                    signal: None,
+                    sender,
+                    terminal: Some(terminal),
+                },
+            )
+            .await
+            .unwrap();
             run.collect().await.unwrap();
             let result = run.finish(&HostClock(5), &l, ev("done")).await;
             let mut h = shared.lock().await;
             if tokens == 12 {
                 assert!(!h.dispatch_held());
                 assert!(registry.clone().request_stop(&g).is_err());
-                assert_eq!(h.publish(6, result.unwrap(), a.node, &l).await.unwrap(),
-                    br#"{"version":1,"action":"native_provider","status":"completed"}"#);
+                assert_eq!(
+                    h.publish(6, result.unwrap(), a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"native_provider","status":"completed"}"#
+                );
             } else {
                 assert!(result.is_err());
                 assert!(h.dispatch_held());
