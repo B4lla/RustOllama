@@ -112,3 +112,53 @@ impl AttemptJournal for SqliteStore<'_>{
         Ok(())
     }
 }
+
+/// Separate workspace policy capability: a chat-scoped Store cannot write
+/// settings for the entire workspace. Host verifies read/edit permission.
+pub struct SqlitePolicyStore<'a>{
+    connection:&'a mut SqliteConnection,runtime:&'a Runtime,scope:Scope,can_edit:bool,
+}
+impl<'a> SqlitePolicyStore<'a>{
+    pub fn new(connection:&'a mut SqliteConnection,runtime:&'a Runtime,scope:Scope,
+        verified_workspace_access:bool,can_edit:bool)->Result<Self,Error>{
+        worker()?;
+        if !verified_workspace_access{return Err(Error::Protected);}
+        Ok(Self{connection,runtime,scope,can_edit})
+    }
+    pub fn load(&mut self)->Result<Option<super::configuration::Book>,Error>{
+        use super::configuration::{Book,Head};
+        worker()?;
+        let [owner,workspace,_,_]=scope_key(&self.scope);
+        let row=self.runtime.block_on(sqlx::query("SELECT generation,digest,document FROM context_compaction_policy_v1 WHERE owner=?1 AND workspace=?2")
+            .bind(owner).bind(workspace).fetch_optional(&mut *self.connection)).map_err(|_|Error::Storage)?;
+        row.map(|r|{
+            let generation:i64=r.try_get("generation").map_err(|_|Error::Storage)?;
+            let digest:Vec<u8>=r.try_get("digest").map_err(|_|Error::Storage)?;
+            let bytes:Vec<u8>=r.try_get("document").map_err(|_|Error::Storage)?;
+            Book::decode(&self.scope,Head{generation:u64::try_from(generation).map_err(|_|Error::Invalid)?,
+                digest:Hash::try_from(digest).map_err(|_|Error::Invalid)?},&bytes)
+        }).transpose()
+    }
+    /// Exact previous head and next generation; atomic single-statement CAS.
+    pub fn compare_and_swap(&mut self,expected:Option<super::configuration::Head>,
+        next:&super::configuration::Book)->Result<(),Error>{
+        worker()?;
+        if !self.can_edit{return Err(Error::Protected);}
+        next.check_scope(&self.scope)?;
+        let head=next.head();
+        let [owner,workspace,_,_]=scope_key(&self.scope);
+        let generation=integer(head.generation)?;
+        let result=if let Some(old)=expected{
+            if old.generation.checked_add(1)!=Some(head.generation){return Err(Error::Stale);}
+            self.runtime.block_on(sqlx::query("UPDATE context_compaction_policy_v1 SET generation=?3,digest=?4,document=?5 WHERE owner=?1 AND workspace=?2 AND generation=?6 AND digest=?7")
+                .bind(owner).bind(workspace).bind(generation).bind(head.digest.to_vec()).bind(next.as_bytes())
+                .bind(integer(old.generation)?).bind(old.digest.to_vec()).execute(&mut *self.connection))
+        }else{
+            if head.generation!=1{return Err(Error::Stale);}
+            self.runtime.block_on(sqlx::query("INSERT INTO context_compaction_policy_v1(owner,workspace,generation,digest,document) VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING")
+                .bind(owner).bind(workspace).bind(generation).bind(head.digest.to_vec()).bind(next.as_bytes()).execute(&mut *self.connection))
+        }.map_err(|_|Error::Storage)?;
+        if result.rows_affected()!=1{return Err(Error::Stale);}
+        Ok(())
+    }
+}

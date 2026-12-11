@@ -52,3 +52,21 @@ fn sqlite_attempt_journal_preserves_reservations_across_adapter_recreation(){
     assert_eq!(store.reserve(&attempt(3,2,Trigger::Manual)),Err(c::Error::Stale));
     store.reserve(&attempt(3,3,Trigger::Manual)).unwrap();
 }
+
+#[test]
+fn policy_store_requires_workspace_edit_capability_and_exact_head(){
+    use s::{configuration::Book,sqlite_store::SqlitePolicyStore};
+    let (rt,mut conn)=database();let scope=scope();
+    let first=Book::new(&scope,1,vec![]).unwrap();
+    let second=Book::new(&scope,2,vec![]).unwrap();
+    {
+        let mut reader=SqlitePolicyStore::new(&mut conn,&rt,scope.clone(),true,false).unwrap();
+        assert_eq!(reader.compare_and_swap(None,&first),Err(c::Error::Protected));
+    }
+    let mut writer=SqlitePolicyStore::new(&mut conn,&rt,scope,true,true).unwrap();
+    writer.compare_and_swap(None,&first).unwrap();
+    assert_eq!(writer.compare_and_swap(None,&first),Err(c::Error::Stale));
+    writer.compare_and_swap(Some(first.head()),&second).unwrap();
+    assert_eq!(writer.load().unwrap().unwrap().head(),second.head());
+    assert_eq!(writer.compare_and_swap(Some(first.head()),&second),Err(c::Error::Stale));
+}

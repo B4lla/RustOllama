@@ -24,3 +24,12 @@ CREATE TABLE context_compaction_attempt_v1 (
     PRIMARY KEY (owner, workspace, project, conversation, revision),
     UNIQUE (owner, workspace, project, conversation, snapshot)
 ) STRICT;
+
+CREATE TABLE context_compaction_policy_v1 (
+    owner TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 262144),
+    PRIMARY KEY (owner, workspace)
+) STRICT;

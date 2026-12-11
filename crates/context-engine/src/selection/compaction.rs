@@ -29,7 +29,7 @@ impl Settings {
             minimum_reduction_percent: 15, keep_recent_history, max_sources,
             max_source_bytes, max_summary_bytes }
     }
-    fn validate(self, limit: u64) -> Result<Option<u64>, Error> {
+    pub(super) fn validate(self, limit: u64) -> Result<Option<u64>, Error> {
         if self.cooldown_turns == 0 || !(1..=100).contains(&self.minimum_reduction_percent)
             || self.max_sources == 0 || self.max_sources > crate::MAX_ITEMS
             || self.keep_recent_history == 0 || self.max_source_bytes == 0

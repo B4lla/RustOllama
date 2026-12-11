@@ -85,3 +85,9 @@ Los SQL en crates/context-engine/sql/ son propuesta/fixture para reconciliar con
 cargo test --locked -p ai-context-engine --features sqlite-store --test sqlite_context
 cargo test --locked -p ai-context-engine --all-features
 ```
+
+## Configuración D57
+
+F07a configuración D57: libro de reglas V1 con scope owner/workspace, selector proveedor/modelo/cuenta/proyecto/chat, precedencia explícita chat > proyecto > cuenta > modelo > proveedor, overrides por campo, conflicto de igual nivel rechazado. Default local 75%, native remoto sólo con capability Supported, disabled/manual/absolute/percent, límite efectivo, cooldown y reducción; sin fallback local de remoto. Digest de política ligado a sesión/modelo/budget; codec acotado y SQLite CAS separado con permiso workspace edit. Cinco pruebas Rust escritas, no ejecutadas; falta conexión settings/UI, autorización real, integración F01 y adapter remoto. Precedencia elegida como contrato conservador para reconciliar con settings.
+
+El book cubre sólo owner/workspace autorizado. Cada selector combina condiciones; se aplican de menor a mayor prioridad y se rechaza más de una coincidencia en un mismo nivel. Límites de memoria del host no son editables por estas reglas. Local y nativo no se mezclan. El host liga el digest efectivo de política a Session antes de planificar, revoca grants al cambiarlo, verifica capabilities reales y usa el permiso de workspace separado de la sesión para escribir políticas. El esquema sigue siendo propuesta F01; no migra automáticamente.

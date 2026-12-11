@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod recall;
 pub mod panel;
+pub mod configuration;
 #[cfg(feature = "llama-http")]
 pub mod llama_codec;
 #[cfg(feature = "sqlite-store")]
