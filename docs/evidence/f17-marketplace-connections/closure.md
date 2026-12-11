@@ -18,3 +18,7 @@ cargo clippy --locked -p ai-tool-broker --all-targets --all-features -- -D warni
 Seis pruebas escritas, no ejecutadas; sin nuevas crates externas (getrandom workspace), sin migraciones activadas ni acceso a proveedores.
 
 El transporte HTTPS de token exchange y tools/list JSON se añade en `docs/evidence/f17-mcp-http/closure.md`; las limitaciones de vault/listener/SSE/invocación/journal permanecen.
+
+## Configuración de exposición por cuenta
+
+ConnectorManager expone selection_snapshot con todos los conectores instalados y cuentas observadas, incluidas herramientas Off. Las cuentas caducadas sólo muestran identidad/estado sin descriptores vigentes. Preview_selection aplica cambios concretos por clave/schema o disable-all, con snapshot completo, epoch, revisión, binding, nonce, TTL candidato 60 s acotado por cuenta y Ask exacto. Apply_selection revalida política/approval y cada modo no-Off contra grants superiores vivos antes de reemplazar todo el conjunto con un fence de revisión; no autoriza tools/call. Disable_account_exposure retira observación y handles, no borra vault ni revoca token proveedor. El host conserva la autoridad y el fence, falta consumidor UI/IPC y revocación de proveedor integrada. Desarrollo sin compilación/validación solicitada.

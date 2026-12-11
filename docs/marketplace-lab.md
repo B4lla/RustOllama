@@ -92,3 +92,7 @@ Los comandos `lab-export-settings`, `lab-preview-settings`, `lab-apply-settings`
 ## CLI del marketplace de conectores
 
 `cargo run --locked -p ai-tool-broker --bin connector-marketplace -- initial` presenta los cinco conectores iniciales como etiquetas pendientes de configuración. `catalog OWNER WORKSPACE PROJECT|- CONVERSATION SHA256 FETCHED_MS EXPIRES_MS [filters]` lee snapshot JSON por stdin, conserva TTL, trust unverified, salida JSON. `cargo run --locked -p ai-tool-broker --features registry-http-lab --bin connector-marketplace -- registry OWNER WORKSPACE PROJECT|- CONVERSATION SEARCH` consulta el Registry oficial con el adaptador HTTPS existente, consentimiento interactivo exacto por DNS y GET, resolución conservadora y límites. No persistencia de instalación, OAuth ni ejecución; scope declarado por operador, no auth OS. No se realizó consulta real durante el desarrollo.
+
+## Configuración por conector y cuenta
+
+`ConnectorManager::selection_snapshot`, `preview_selection` y `apply_selection` ofrecen a un host autenticado lectura de cuenta/herramientas Off y cambios atómicos revisados, incluyendo desactivar todas. Revalidan schema, binding, revisión, política Ask y grants vivos; ningún cambio de exposición autoriza invocación. `disable_account_exposure` invalida la observación local, separado de revocación OAuth/vault. Sin IPC/UI ni persistencia de grants nuevos.

@@ -118,3 +118,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: CLI de biblioteca CAS local con catálogo offline filtrado, inventario, rehash individual, versiones y cambios de alias revisados; sin red, activación runtime, daemon autenticado ni UI.
 
 - F17: CLI de catálogo de conectores inicial/offline y búsqueda Registry oficial opt-in con aprobaciones DNS/GET; sin conexión ejecutada, instalación ni OAuth.
+
+- F17: proyección de conectores/cuentas/herramientas Off y cambios de exposición atómicos revisados con grants superiores y fence; sin revocación proveedor automática ni UI/IPC.

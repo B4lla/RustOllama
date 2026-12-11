@@ -3,6 +3,7 @@
 use crate::toolset::{ToolDescriptor, ToolExposureMode, ToolKey};
 use crate::{Action, Scope};
 use std::collections::BTreeMap;
+pub mod selection;
 
 /// Offline seeds are labels only: no endpoint, OAuth or tool claims.
 pub const INITIAL_CATALOG: [&str; 5] = ["vercel", "stripe", "neon", "clerk", "supabase"];
