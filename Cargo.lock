@@ -87,7 +87,9 @@ dependencies = [
  "ai-domain",
  "ai-ipc",
  "ai-persistence",
+ "ai-runtime-llamacpp",
  "fs2",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

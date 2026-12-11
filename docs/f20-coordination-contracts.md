@@ -58,3 +58,16 @@ Una regresión Unix con `rpc-journal` encadena revisión, admisión, escritura,
 primer intento de arranque, reapertura y parada. No se repiten arranques:
 la recuperación conserva las reservas hasta recibir evidencia de ausencia
 de cada nodo. Esta prueba no ejecuta workers físicos ni un broker real.
+
+## Daemon: perfiles y consulta de intentos (Linux offline)
+
+Con una instancia inicializada y un propietario local vinculado, el daemon
+usa el mismo lease exclusivo que las otras operaciones offline. Permite
+`lab-set-rpc-profile <dir> <name>` (JSON por stdin),
+`lab-get-rpc-profile <dir> <name>` y
+`lab-clear-rpc-profile <dir> <name> --confirm`.
+La carpeta privada `rpc-profiles` contiene preferencias no autoritativas;
+la consulta `lab-rpc-status <dir> <incarnation> <job>` lee sólo metadata de
+un journal cerrado en `rpc-runs/<incarnation>-<job>`. No crea journals ni
+libera reservas. No incorpora aún perfiles/journals en backup SQLite,
+API IPC activa, scheduler, Windows ni autoridad de nodos.

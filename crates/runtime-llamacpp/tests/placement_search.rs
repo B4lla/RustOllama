@@ -731,7 +731,9 @@ mod admission {
         let spec = plan
             .admit(&receipts, f.active(), lifecycle_policy(), 100)
             .unwrap();
+        use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mut journal = Journal::begin(dir.path(), spec, 100).unwrap();
         assert_eq!(journal.poll(101).unwrap().intents.len(), 1);
         drop(journal);
