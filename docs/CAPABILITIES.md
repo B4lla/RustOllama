@@ -155,3 +155,7 @@ Esta matriz complementa las filas de develop: describe código en PR abiertas, n
 | F19a/F20/F23 transportes | Relay/grant/fence, mTLS opt-in, proxy de bytes, perfiles SSH, fallos y campaña iperf/RPC (#29) | Test y Clippy F23 Linux/Windows y contrato Python verdes en 04a5797; prueba nativa de red pendiente. Sin pairing/PKI durable ni SLA |
 
 Fuentes de CI de 04a5797: [F20](https://github.com/B4lla/RustOllama/actions/runs/48825462540) y [F23](https://github.com/B4lla/RustOllama/actions/runs/48825462524). Consultar `VALIDATION.md` y el head de cada PR para evidencia posterior. Ningún check de traslado cierra una fase del PLAN.
+
+### F23 — política de selección de rutas
+
+Contrato offline `rpc_route_policy`: selección manual exacta y recomendación automática sobre candidatos revisados con medición vigente, revalidación y alternativa LAN de sesión nueva tras limpieza confirmada. Ocho pruebas escritas; CI pendiente. No realiza inventario del SO, autorización, conexión ni conmutación activa.

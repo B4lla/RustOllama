@@ -190,3 +190,13 @@ de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.
 
 Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
 [campaña F23 de ruta e inferencia](transport-lab.md#campaña-de-ruta-e-inferencia-linux).
+
+
+## Selección revisada de ruta (contrato offline)
+
+`rpc_route_policy` clasifica un inventario acotado de candidatos ya revisados: peer, interfaz, IP privada de origen/destino, evidencia de revisión y medición, estado de enlace y caducidad. La selección manual es exacta; la automática descarta candidatos revocados, obsoletos, sin medición o fuera de los límites explícitos y ordena por mínimo del throughput bidireccional, RTT e ID estable. El perfil LAN/directo no presume velocidad nominal. IPv4 privada e IPv6 ULA son el subconjunto de laboratorio; no se modifica ninguna ruta del SO. La revalidación compara el candidato completo antes de admisión. La alternativa LAN sólo se propone para una sesión nueva tras cleanup confirmado por el host; no reanuda ni migra una generación activa. Los datos de entrada deben provenir de una autoridad autenticada todavía pendiente: la biblioteca no concede permisos, no detecta NIC, no abre sockets ni acredita D190 (beneficio A/B). Sin defaults de producto.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --features rpc-transport rpc_route_policy
+cargo clippy --locked -p ai-runtime-llamacpp --all-features --all-targets -- -D warnings
+```

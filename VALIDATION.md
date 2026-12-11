@@ -428,3 +428,7 @@ Se propaga íntegramente el formato mecánico de 41 archivos de F09 (3f0cb93) y 
 ### F09: lifetime redundante de test
 
 CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
+
+### F23 — política de rutas revisadas
+
+Ocho pruebas de contrato escritas para selección manual/automática, exclusión de candidatos revocados/obsoletos, ranking determinista, revalidación exacta y alternativa LAN sólo para sesión nueva. Sin dependencias ni migraciones; no ejecutadas localmente. CI F23 cubre el módulo bajo rpc-transport; no prueba un cambio de interfaz física ni acredita el gate D190.
