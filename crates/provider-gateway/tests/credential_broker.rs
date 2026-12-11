@@ -4258,6 +4258,150 @@ mod durable_vault_tests {
             }
         }
     }
+
+    struct RegisteredGitFixture {
+        inner: GitLaunch,
+        signal: Option<c::host::StopSignal>,
+        sender: tokio::sync::watch::Sender<bool>,
+    }
+    impl c::supervised::GitSupervisor for RegisteredGitFixture {
+        fn launch(&mut self, grant: &c::Grant, prepared: &c::git_adapter::Prepared,
+            control: c::supervised::Control) -> Result<c::Hash, c::supervised::LaunchError> {
+            let handle = self.inner.launch(grant, prepared, control)?;
+            self.signal = Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
+            Ok(handle)
+        }
+    }
+    impl c::host::RegisteredCollector for RegisteredGitFixture {
+        async fn collect_terminal(&mut self, grant: c::Grant, handle: c::Hash)
+            -> Result<c::supervised::Observation, c::host::Error> {
+            Ok(c::supervised::Observation { grant, handle, terminal: c::supervised::Terminal::Git {
+                outcome: c::Outcome::Completed, effects_resolved: true,
+            }})
+        }
+        fn stop_signal(&self) -> Result<c::host::StopSignal, c::host::Error> {
+            self.signal.clone().ok_or(c::host::Error::StopFailed)
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_git_finishes_or_signals_on_drop_without_releasing_hold() {
+        use c::host::{RegisteredRun, Stopper};
+        for drop_run in [false, true] {
+            let p = pool().await;
+            let anchor = AnchorFixture::default();
+            let mut h = anchored_service(&p, &anchor, Store::default()).await;
+            let (mut a, repo, req, mut host) = git_target();
+            a.job.deadline_ms = 20_000;
+            a.limits.effect_ms = 10_000;
+            let mut l = live(&a);
+            l.valid_until_ms = 20_000;
+            host.valid_until_ms = 20_000;
+            let mut s = slot(&a);
+            s.expires_ms = 20_000;
+            h.create(1, s, secret(), true).await.unwrap();
+            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+            let shared = h.shared();
+            let registry = shared.lock().await.stop_registry();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let mut run = RegisteredRun::start_git(
+                shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host,
+                RegisteredGitFixture { inner: GitLaunch::default(), signal: None, sender },
+            ).await.unwrap();
+            assert!(shared.try_lock().is_ok());
+            if drop_run {
+                drop(run);
+                assert!(*receiver.borrow());
+                assert!(shared.lock().await.dispatch_held());
+                assert!(registry.clone().request_stop(&g).is_ok());
+            } else {
+                run.collect().await.unwrap();
+                let receipt = run.finish(&HostClock(5), &l, ev("done")).await.unwrap();
+                let mut h = shared.lock().await;
+                assert!(!h.dispatch_held());
+                assert!(registry.clone().request_stop(&g).is_err());
+                assert_eq!(h.publish(6, receipt, a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+            }
+        }
+    }
+
+    struct RegisteredNativeFixture {
+        inner: NativeLaunch,
+        signal: Option<c::host::StopSignal>,
+        sender: tokio::sync::watch::Sender<bool>,
+        terminal: Option<c::native_adapter::Terminal>,
+    }
+    impl c::supervised::NativeSupervisor for RegisteredNativeFixture {
+        fn surface(&self) -> c::native_adapter::Surface { self.inner.surface() }
+        fn launch(&mut self, grant: &c::Grant, prepared: &c::native_adapter::Prepared,
+            request: &[u8], control: c::supervised::Control)
+            -> Result<c::Hash, c::supervised::LaunchError> {
+            let handle = self.inner.launch(grant, prepared, request, control)?;
+            self.signal = Some(c::host::StopSignal::new(*grant, handle, self.sender.clone()).unwrap());
+            Ok(handle)
+        }
+    }
+    impl c::host::RegisteredCollector for RegisteredNativeFixture {
+        async fn collect_terminal(&mut self, grant: c::Grant, handle: c::Hash)
+            -> Result<c::supervised::Observation, c::host::Error> {
+            Ok(c::supervised::Observation { grant, handle,
+                terminal: c::supervised::Terminal::Native(self.terminal.take()
+                    .ok_or(c::host::Error::Recovery)?) })
+        }
+        fn stop_signal(&self) -> Result<c::host::StopSignal, c::host::Error> {
+            self.signal.clone().ok_or(c::host::Error::StopFailed)
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_native_derives_exact_usage_and_preserves_hold_on_invalid_usage() {
+        use c::host::{RegisteredRun, Stopper};
+        for tokens in [12, 101] {
+            let p = pool().await;
+            let anchor = AnchorFixture::default();
+            let mut h = anchored_service(&p, &anchor, Store::default()).await;
+            let (mut a, mut l) = native(p::Billing::Subscription);
+            a.job.deadline_ms = 20_000;
+            a.limits.effect_ms = 10_000;
+            l.access = a.clone();
+            l.valid_until_ms = 20_000;
+            let mut host = native_host(&a);
+            host.valid_until_ms = 20_000;
+            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+            let shared = h.shared();
+            let registry = shared.lock().await.stop_registry();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let terminal = c::native_adapter::Terminal {
+                outcome: c::Outcome::Completed, session: host.session,
+                request_sha256: host.request_sha256, tokens: Some(tokens),
+                zero_additional_cost: true, effects_resolved: true,
+                permissions_resolved: true, terminal_event_verified: true,
+            };
+            let mut run = RegisteredRun::start_native(
+                shared.clone(), &HostClock(3), g, a.node, &l, b"fixture prompt", &host,
+                RegisteredNativeFixture { inner: NativeLaunch::default(), signal: None,
+                    sender, terminal: Some(terminal) },
+            ).await.unwrap();
+            run.collect().await.unwrap();
+            let result = run.finish(&HostClock(5), &l, ev("done")).await;
+            let mut h = shared.lock().await;
+            if tokens == 12 {
+                assert!(!h.dispatch_held());
+                assert!(registry.clone().request_stop(&g).is_err());
+                assert_eq!(h.publish(6, result.unwrap(), a.node, &l).await.unwrap(),
+                    br#"{"version":1,"action":"native_provider","status":"completed"}"#);
+            } else {
+                assert!(result.is_err());
+                assert!(h.dispatch_held());
+                assert!(*receiver.borrow());
+                assert!(registry.clone().request_stop(&g).is_ok());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn split_native_interrupt_signals_immediately_and_rejects_late_result() {
         let p = pool().await;

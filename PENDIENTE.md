@@ -316,3 +316,8 @@ Endurecimiento: revocación latched por AccountKey independiente del locator/gen
 ### F01: custodia del lease canónico
 - Implementado el traspaso de propiedad del guard ya adquirido por el host, retenido durante configuración, recovery y servicio; el diario se libera antes del vault. No se adquiere un segundo lock ni se declara identidad a partir de un guard arbitrario. Prueba de lifecycle escrita.
 - Pendiente: puente de Instance F01, verificación principal Windows/ACL, anchor de instalación externo, consumidores reales y validación. No activar desde IPC ni habilitar fallback.
+
+### Sesiones registradas Git y proveedores nativos
+- Desarrollo: RegisteredRun reutiliza el Service y StopRegistry existentes para lectura Git, push revisado y sesión oficial nativa; canje/lanzamiento/registro bajo la misma autoridad, espera sin mutex, cancelación por drop, terminal y uso correlacionados, cierre durable antes de liberar la señal. Dos regresiones de contrato escritas. No se altera el camino ConnectorRun existente.
+- Pendiente de desarrollo: implementar consumidores físicos GCM/SSH y supervisores oficiales Codex/Claude que proporcionen evidencia real, F01/daemon, egress y transporte. No se simula autenticación o terminal de producción.
+- Validación: pruebas y compilación no ejecutadas.
