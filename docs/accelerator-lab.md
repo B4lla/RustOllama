@@ -261,3 +261,21 @@ permite reintento implícito. El retiro es separado. La autenticación y
 persistencia de evidencias, leases físicos y supervisor siguen siendo
 responsabilidad del host. El reconciliador de bajo nivel se conserva por
 compatibilidad. Cuatro regresiones escritas, no ejecutadas.
+
+## F22 — diario de admisión y recuperación de pool
+
+`accelerator_journal` implementa un diario local de un único dueño cooperativo,
+archivo protegido, bloqueo exclusivo y registros de admisión/retiro acotados
+con checksum encadenado. `DurablePool` registra y sincroniza antes de devolver
+el launch, encapsula el coordinador y enlaza dispatch/publicación/cancelación/
+reconciliación/retiro. La reapertura no permite iniciar si hay un intento
+pendiente; `recover` exige identidad exacta y tres referencias de ausencia
+observadas tras la época de recuperación revisada por el host. Se conserva
+el contador de incarnación y la fecha de retiro para evitar replay y exigir
+memoria nueva. El diario corrupto o incompleto no se repara automáticamente;
+un fallo de sync envenena el propietario. Cuatro regresiones escritas, no
+ejecutadas. Esta primera versión no admite fallback en el dueño durable,
+rotación ni compactación; limita a 4096 registros y reserva espacio de retiro.
+No protege contra rollback de un prefijo válido ni escritores hostiles. La
+ACL, durabilidad efectiva en Windows, autenticación de evidencia, fuente de
+memoria física, integración F21/CAS y supervisión OS siguen pendientes.

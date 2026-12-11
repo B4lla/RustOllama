@@ -291,3 +291,21 @@ no un certificado físico. El terminal reconciliado desconocido no habilita
 fallback, y el retiro sigue siendo separado. El host debe persistir la prueba.
 No se cambia el API diagnóstico de bajo nivel `reconcile_absent`; la nueva
 ruta revisada debe usarse en la integración de producto.
+
+### Diario durable de admisión auxiliar
+
+`accelerator_journal::Journal` usa un archivo local explícitamente inicializado
+en un directorio privado, con bloqueo exclusivo cooperativo, scope nodo/pool,
+registros binarios acotados y encadenados por SHA-256. `DurablePool::begin`
+sincroniza la admisión antes de devolver el launch; `dispatch` y `publish`
+usan el coordinador privado, y `retire` exige terminal y evidencia revisada.
+Un error de escritura bloquea el propietario; no recrear el archivo ni truncar
+registros dañados. Tras reinicio con admisión abierta, `Journal::recover`
+requiere evidencia autenticada de ausencia del árbol, driver y pool, posterior
+a la época de recuperación aportada por el host. No restaura resultados ni
+reintenta. Se conserva el máximo de incarnación y se exige memoria posterior
+al retiro. El diario admite 4096 registros y reserva espacio para el retiro;
+no hay compactación, rotación, protección frente a rollback de un prefijo
+válido ni prueba de durabilidad en Windows. No es un lease físico/distribuido.
+La ruta durable sólo admite intentos primarios auxiliares (sin fallback);
+los demás caminos de laboratorio no adquieren este diario automáticamente.

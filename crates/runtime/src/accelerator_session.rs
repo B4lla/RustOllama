@@ -449,6 +449,23 @@ impl PoolCoordinator {
         })
     }
 
+    /// Restore a retired high-water mark supplied by a cooperating durable
+    /// owner. An outstanding admission must never be restored as retired.
+    pub(crate) fn restore_retired(
+        node: u64,
+        pool: Digest,
+        incarnation: u64,
+        retired_at: Option<u64>,
+    ) -> Result<Self, Error> {
+        if (incarnation == 0) != retired_at.is_none() {
+            return Err(Error::Invalid);
+        }
+        let mut coordinator = Self::new(node, pool)?;
+        coordinator.last_incarnation = incarnation;
+        coordinator.retired_at = retired_at;
+        Ok(coordinator)
+    }
+
     pub fn state(&self) -> Option<State> {
         self.session.as_ref().map(Session::state)
     }

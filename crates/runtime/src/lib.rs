@@ -1,6 +1,7 @@
 //! Independent laboratory contracts. No hardware claims, network or process I/O.
 pub mod accelerator;
 pub mod accelerator_routing;
+pub mod accelerator_journal;
 pub mod accelerator_session;
 pub mod artifact_cache;
 pub mod auxiliary_dispatch;
