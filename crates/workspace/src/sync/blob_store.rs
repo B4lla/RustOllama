@@ -202,6 +202,15 @@ impl Store {
         if head.hash()!=revision { return Err(Error::Stale.into()); }
         self.source(head)
     }
+    /// Verify every retained object of an authenticated revision before head recovery.
+    pub fn verify_revision(&self, revision: &Revision, node: &Node) -> Result<()> {
+        if revision.scope() != &self.scope || node != &self.node { return Err(Error::Scope.into()); }
+        for (hash, size) in revision.manifest().blobs() {
+            self.read(hash, size)?.ok_or(StoreError::Corrupt)?;
+            self.sync_blob(hash)?;
+        }
+        Ok(())
+    }
     fn source<'a>(&'a self, revision:&Revision)->Result<Source<'a>> {
         if revision.scope()!=&self.scope { return Err(Error::Scope.into()); }
         Ok(Source { store:self,allowed:revision.manifest.blobs() })

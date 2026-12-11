@@ -491,3 +491,76 @@ fn change_debounce_is_bounded_under_continuous_events() {
     assert!(ok(c.take_due(29)).is_none());
     assert!(ok(c.take_due(30)).is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn pipeline_initial_incremental_noop_and_restart() {
+    use ai_workspace::sync::{blob_store::Store,journal::Journal,pipeline};
+    use snapshot::source::Source as LocalSource;
+    let local=dir(); let storage=dir(); let control=dir(); let staging=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let node=Node{id:[6;32],epoch:[7;32]};
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let mut store=ok(Store::open(storage.path(),scope(),node.clone(),64,true));
+    let mut journal=ok(Journal::open(control.path(),scope(),node.clone()));
+    let first=ok(source.capture(None,[20;32],true));
+    let report=ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&first,staging.path(),1,100,[21;32],true));
+    assert_eq!((report.transferred_blobs,report.transferred_bytes),(1,3));
+    assert_eq!(m.head(),Some(first.revision()));
+    ok(fs::write(local.path().join("a"),b"new"));
+    let second=ok(source.capture(Some(first.revision()),[22;32],true));
+    let report=ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&second,staging.path(),2,100,[23;32],true));
+    assert_eq!((report.reused_blobs,report.transferred_blobs,report.transferred_bytes),(1,1,3));
+    let same=ok(source.capture(Some(second.revision()),[24;32],true));
+    assert!(ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&same,staging.path(),3,100,[25;32],true)).unchanged);
+    drop(m); drop(store); drop(journal);
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let store=ok(Store::open(storage.path(),scope(),node.clone(),64,true));
+    let journal=ok(Journal::open(control.path(),scope(),node));
+    assert_eq!(ok(pipeline::recover(&mut m,&store,&journal,1,second.revision().hash(),true)),second.revision().hash());
+    assert_eq!(m.head(),Some(second.revision()));
+    assert!(m.held().is_empty());
+}
+#[cfg(unix)]
+#[test]
+fn pipeline_quota_error_reconciles_old_head() {
+    use ai_workspace::sync::{blob_store::Store,journal::Journal,pipeline,Resolution};
+    use snapshot::source::Source as LocalSource;
+    let local=dir(); let storage=dir(); let control=dir(); let staging=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let node=Node{id:[6;32],epoch:[7;32]};
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let mut store=ok(Store::open(storage.path(),scope(),node.clone(),3,true));
+    let mut journal=ok(Journal::open(control.path(),scope(),node));
+    let first=ok(source.capture(None,[20;32],true));
+    ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&first,staging.path(),1,100,[21;32],true));
+    ok(fs::write(local.path().join("a"),b"new"));
+    let second=ok(source.capture(Some(first.revision()),[22;32],true));
+    assert!(matches!(pipeline::publish_capture(&mut m,&mut store,&mut journal,&second,staging.path(),2,100,[23;32],true),Err(pipeline::PipelineError::Protocol(Error::Limit))));
+    assert!(m.head().is_none());
+    let Some(stage)=m.uncertain_stage().cloned() else {panic!("missing uncertain stage")};
+    assert_eq!(ok(pipeline::reconcile(&mut m,&store,&journal,&stage,3,[24;32],true,true)),Resolution::NotPublished);
+    assert_eq!(m.head(),Some(first.revision()));
+}
+#[cfg(unix)]
+#[test]
+fn pipeline_recovery_refuses_corrupt_retained_blob() {
+    use ai_workspace::sync::{blob_store::{Store,StoreError},journal::Journal,pipeline};
+    use snapshot::source::Source as LocalSource;
+    let local=dir(); let storage=dir(); let control=dir(); let staging=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let node=Node{id:[6;32],epoch:[7;32]};
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let mut store=ok(Store::open(storage.path(),scope(),node.clone(),64,true));
+    let mut journal=ok(Journal::open(control.path(),scope(),node.clone()));
+    let first=ok(source.capture(None,[20;32],true));
+    ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&first,staging.path(),1,100,[21;32],true));
+    ok(fs::write(storage.path().join("blobs").join(ai_workspace::digest(b"abc")),b"bad"));
+    let mut fresh=ok(Mirror::new(scope(),node,0));
+    assert!(matches!(pipeline::recover(&mut fresh,&store,&journal,1,first.revision().hash(),true),Err(pipeline::PipelineError::Store(StoreError::Corrupt))));
+    assert!(fresh.head().is_none());
+}
