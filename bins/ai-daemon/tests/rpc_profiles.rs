@@ -407,7 +407,6 @@ fn incomplete_reservation_is_visible_and_never_reported_as_released() -> io::Res
     Ok(())
 }
 
-
 #[test]
 fn schedule_inventory_reports_pending_and_released_without_mutation() -> io::Result<()> {
     use ai_runtime_llamacpp::{

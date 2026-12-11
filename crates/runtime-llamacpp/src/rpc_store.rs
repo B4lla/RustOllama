@@ -400,6 +400,13 @@ fn scan(runs: &Path) -> Result<usize, Error> {
     Ok(count)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryTarget {
+    Released,
+    Journal,
+    Pending(ReservationIntent),
+}
+
 /// Exclusive cooperative admission lock. Kept outside rpc-runs so the
 /// existing offline inventory can still detect incomplete intent directories.
 pub struct RunStore {
@@ -588,6 +595,36 @@ impl RunStore {
             .map_err(|error| error.error)?;
         File::open(&path)?.sync_all()?;
         Ok(())
+    }
+
+    /// Classify one interrupted attempt under the admission lock. A state
+    /// file with a missing lock is corrupt, not a partial acquisition.
+    pub fn recovery_target(&self, id: RunId) -> Result<RecoveryTarget, Error> {
+        let path = self.runs.join(component(id)?);
+        private_dir(&path)?;
+        inspect_schedule(&path, id)?;
+        if inspect_release(&path, id)?.is_some() {
+            return Ok(RecoveryTarget::Released);
+        }
+        match rpc_journal::inspect(&path) {
+            Ok((_, view)) if view.id == id => {
+                if view.phase == Phase::Terminal
+                    && view.nodes.iter().all(|node| {
+                        node.state == NodeState::Absent && node.absence.is_some()
+                    })
+                {
+                    Ok(RecoveryTarget::Released)
+                } else {
+                    Ok(RecoveryTarget::Journal)
+                }
+            }
+            Ok(_) => Err(Error::Invalid),
+            Err(rpc_journal::Error::Missing) => {
+                no_journal(&path)?;
+                Ok(RecoveryTarget::Pending(inspect_intent(&path, id)?))
+            }
+            Err(error) => Err(Error::Journal(error)),
+        }
     }
 
     /// Existing journals may only be recovered for stop/reconciliation.

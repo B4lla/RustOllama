@@ -237,3 +237,14 @@ instancia, exclusivamente lectura, sin crear carpetas en instancia vacía.
 El inventario de recuperación también verifica bindings y marca bloqueo al
 alcanzar el límite de directorios, aunque todos estén liberados. Prueba
 CLI de owner, inventario pendiente/liberado y corrupción añadida.
+
+## Recuperación activa stop-only del host
+
+rpc_recovery::step clasifica un intento bajo el lock de admisión, recupera
+journal exclusivamente para Stop y consume recibos exactos de ausencia del
+host físico. No hay método Start en RecoveryHost, ni bucle de reintentos.
+Una adquisición parcial requiere prueba completa de fencing y liberación;
+None mantiene la cuarentena. Un estado presente sin lock no se interpreta
+como adquisición parcial. Un intento terminal no vuelve a despachar efectos.
+El adaptador físico autenticado debe implementar RecoveryHost; este módulo
+no fabrica recibos ni ejecuta comandos de sistema por sí solo.
