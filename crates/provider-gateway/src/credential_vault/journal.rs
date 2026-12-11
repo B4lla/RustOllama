@@ -395,8 +395,9 @@ impl SqliteJournal {
 /// One unresolved intent blocks all new effects, including account changes.
 /// No automatic replay, no automatic recovery of in-flight use.
 pub struct DurableVault<B> {
-    vault: Vault<B>,
+    // Drop the journal before the vault releases its host writer guard.
     journal: SqliteJournal,
+    vault: Vault<B>,
     revision: u64,
     pending: Option<Intent>,
     live_grant: Option<Grant>,
