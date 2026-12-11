@@ -3,6 +3,7 @@ pub mod accelerator;
 pub mod accelerator_routing;
 pub mod accelerator_session;
 pub mod artifact_cache;
+pub mod auxiliary_task;
 #[cfg(feature = "native-probe-lab")]
 pub mod native_probe;
 pub mod openvino_probe;

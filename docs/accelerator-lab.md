@@ -160,3 +160,24 @@ automático ni lanzamiento de procesos. Seis regresiones escritas, no ejecutadas
 El bridge sigue sin autoridad de producto, leases OS ni integración con el
 scheduler real; las fuentes de evidencia y las reservas deben autenticarse y
 unificarse antes de habilitarlo.
+
+## F22 — preparación y postprocesamiento de tareas auxiliares
+
+`auxiliary_task::ModelSpec` enlaza modelo, origen, conversión, precisión,
+tokenizer, procedencia, opciones del adaptador, límites y semántica de salida
+mediante un digest canónico. `Prepared` admite únicamente IDs tokenizados ya
+revisados, construye padding derecho y máscara de atención, aplica límites y
+liga el workload a las filas originales sin truncar ni cambiar tokenizer.
+El bridge `Catalog::begin_auxiliary` exige la misma configuración y workload
+antes de admitir una tarea. `ModelSpec::cache_key` utiliza la identidad de caché
+OpenVINO existente, con origen, conversión y precisión; no abre la caché.
+
+El postprocesamiento comprueba tamaño y finitud, normaliza embeddings si se
+solicita, elige etiquetas por argmax y ordena scores de reranking de forma
+estable. La comparación CPU/candidato exige mismo workload y configuración y
+comprueba tolerancia numérica y estabilidad de la decisión. No interpreta
+logits como probabilidades ni acredita calidad semántica, identidad física o
+inferencia real. Los modelos con tensores adicionales, pooling externo o
+esquemas distintos necesitan adaptadores revisados. Siete regresiones escritas,
+no ejecutadas. Tokenización, conversión, SDK, integración física de caché y
+admisión de producto siguen pendientes.

@@ -12,6 +12,7 @@ pub enum Error {
     Duplicate,
     ConflictingPool,
     InvalidWorkload,
+    Auxiliary(crate::auxiliary_task::Error),
     MissingRoute,
     MissingPeak,
     PeakMismatch,
@@ -207,6 +208,26 @@ impl<'a> Catalog<'a> {
             now,
         )
         .map_err(Error::Session)
+    }
+
+    /// Connect a prepared auxiliary workload to the same reviewed admission
+    /// path. Neither a different model nor substituted tokens are accepted.
+    pub fn begin_auxiliary(
+        &self,
+        pool: &mut PoolCoordinator,
+        incarnation: u64,
+        plan: Plan,
+        prepared: &crate::auxiliary_task::Prepared,
+        now: u64,
+    ) -> Result<Launch, Error> {
+        prepared.check_key(plan.primary).map_err(Error::Auxiliary)?;
+        if let Some(alternate) = plan.fallback {
+            prepared.check_key(alternate).map_err(Error::Auxiliary)?;
+        }
+        if plan.workload != prepared.workload() {
+            return Err(Error::InvalidWorkload);
+        }
+        self.begin(pool, incarnation, plan, now)
     }
 
     /// The original job controls the fallback key, workload and TTL. New
