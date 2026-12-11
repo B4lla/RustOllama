@@ -277,6 +277,12 @@ impl LoginProcess {
     }
     async fn initialize_inner(&mut self, host: &mut impl Host, wall: tokio::time::Instant,
         clock: &mut impl FnMut() -> u64) -> Result<(), Error> {
+        self.live(clock(), host)?;
+        self.interrupted = true;
+        self.tree.release_gate(&mut self.child, self.input.as_mut().ok_or(Error::State)?,
+            self.output.as_mut().ok_or(Error::State)?, wall).await?;
+        self.interrupted = false;
+        self.live(clock(), host)?;
         self.write(&initialize_frame()?, wall.saturating_duration_since(tokio::time::Instant::now()), host).await?;
         let response = loop {
             self.live(clock(), host)?;
@@ -524,6 +530,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
         decoder: &wire_v2::Decoder, authority: &'a mut H, job: super::job::Group,
         clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
+        if !job.has_gate() { return Err(Error::Review); }
         Self::launch_tree(prepared, journal, store, decoder, authority, Tree::with_job(job), clock)
     }
     fn launch_tree(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,

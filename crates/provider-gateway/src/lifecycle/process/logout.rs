@@ -169,6 +169,7 @@ pub async fn execute_with_cgroup(prepared: Prepared, journal: &mut Journal, stor
 pub async fn execute_with_job(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
     job: super::job::Group, clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    if !job.has_gate() { return Err(ProcessError::Review.into()); }
     execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::with_job(job), clock).await
 }
 async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
@@ -201,6 +202,10 @@ async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut imp
     let mut input = child.stdin.take().ok_or(ProcessError::Io)?;
     let mut output = child.stdout.take().ok_or(ProcessError::Io)?;
     guard.child = Some(child);
+    guard.live()?;
+    guard.tree.release_gate(guard.child.as_mut().ok_or(ProcessError::State)?,
+        &mut input, &mut output, wall).await?;
+    guard.live()?;
     let mut frames = framing::Decoder::new(framing::MAX_FRAME_BYTES).map_err(|_| ProcessError::Limit)?;
     let mut bytes = [0; READ_BYTES];
     guard.write(&mut input, &onboarding::initialize_frame()?).await?;

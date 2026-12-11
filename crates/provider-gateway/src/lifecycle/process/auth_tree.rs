@@ -119,6 +119,10 @@ impl Tree {
         if Instant::now() >= wall { return Err(Error::Timeout); }
         Ok(status.code())
     }
+    #[cfg(windows)]
+    pub(super) fn job_empty_observed(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.empty_observed())
+    }
     /// Local cleanup barrier only. On Windows the last job handle has
     /// been closed; this is NOT proof that all descendants are gone.
     /// The caller must additionally obtain independent exit evidence.

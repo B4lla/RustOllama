@@ -319,10 +319,13 @@ impl Process {
 
     #[cfg(target_os = "linux")]
     pub fn has_cgroup(&self) -> bool { self.tree.has_group() }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn has_pre_exec_gate(&self) -> bool { self.tree.has_pre_exec_gate() }
     #[cfg(windows)]
     pub fn has_job(&self) -> bool { self.tree.has_job() }
+    /// Positive empty-job readback before close, not a proof of all effects.
+    #[cfg(windows)]
+    pub fn job_empty_observed(&self) -> bool { self.tree.job_empty_observed() }
 
     // Best-effort failure path. Do not mask an original protocol error;
     // a later reviewed stop must still prove group empty.

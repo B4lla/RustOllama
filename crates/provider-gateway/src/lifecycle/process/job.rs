@@ -1,7 +1,8 @@
 //! Windows anonymous Job Object, using the safe win32job 2.0.3 API.
 //! The last handle is closed on stop/drop, with kill-on-close enabled.
 //! No process enumeration outside this job, no arbitrary PID, no shell,
-//! no breakaway flags. Assignment is post-spawn, not atomic at exec.
+//! no breakaway flags. The optional gate waits for parent authorization
+//! after assignment before spawning the provider; the helper starts outside.
 //! win32job cannot query the job after the last handle is closed; an
 //! independent host cleanup review is still mandatory after direct exit.
 use super::Error;

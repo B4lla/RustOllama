@@ -204,7 +204,7 @@ impl Process {
         review: impl FnOnce(&Retention, &Lease) -> Result<Review, Error>,
     ) -> Result<Transport, Error> {
         pool.advance(now)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if !self.has_pre_exec_gate() { return Err(Error::Review); }
         self.check_group()?;
         let parked = self.parked.as_ref().ok_or(Error::State)?;

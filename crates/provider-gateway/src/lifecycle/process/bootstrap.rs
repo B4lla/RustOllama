@@ -287,6 +287,10 @@ impl Process {
                 w.review.policy_revision, now, self.start.deadline_ms)?;
             if gate.review.evidence == w.review.evidence { return Err(Error::Review); }
             self.bootstrap_live(pool, now, &gate, account, negotiated, &mut authorize)?;
+            let duration = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
+            self.tree.release_gate(&mut self.child, self.input.as_mut().ok_or(Error::State)?,
+                self.output.as_mut().ok_or(Error::State)?, tokio::time::Instant::now() + duration).await?;
+            self.bootstrap_live(pool, clock(), &gate, account, negotiated, &mut authorize)?;
             let mut session = codex::Session::new(connection.clone(), thread, resume).map_err(|_| Error::Review)?;
             let account_params = codex::wire_v2::requests::account_read().map_err(|_| Error::Review)?;
             for (step, params) in [
