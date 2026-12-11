@@ -1,5 +1,6 @@
 //! F19d: pinned test job, approved profile, exact environment and result
 //! attribution. No spawn, shell, sandbox, CAS materialization or LLM.
+pub mod artifacts;
 use super::{Error,Hash,Lease,Mirror,Pin,Release,Revision,valid,id,field};
 use sha2::{Digest as _,Sha256};
 
@@ -165,6 +166,14 @@ impl Job {
         mirror.release(now,release)?;
         self.phase=Phase::Finished;
         self.report=Some((outcome,report)); Ok(())
+    }
+    /// Physical byte verification gate for the trusted result receiver.
+    /// The caller authenticates the peer and confirms process cleanup.
+    /// The package does not assert sandboxing or semantic test counts.
+    pub fn finish_verified(&mut self,mirror:&mut Mirror,now:u64,report:Report,
+        release:Release,package:&artifacts::Package)->Result<(),Error>{
+        package.verify(&report)?;
+        self.finish(mirror,now,report,release)
     }
     /// Staleness is evaluated against current head, never frozen when the
     /// result arrives. No automatic reuse for a different profile or input.
