@@ -2,6 +2,7 @@
 //! roots using F04's existing cooperative lock and durable per-file checkpoints.
 //! No multi-file atomic transaction, no automatic rollback, no add/delete.
 //! A failed replacement may have taken effect; stop and inspect before retry.
+pub mod intent;
 use super::{Snapshot, SnapshotError, source::Source};
 use crate::{Workspace, sync::{Change, Delta, Encoding, Error, Hash, Path as LogicalPath, Revision, Scope, valid}};
 use std::{collections::{BTreeMap,BTreeSet}, path::{Path,PathBuf}};

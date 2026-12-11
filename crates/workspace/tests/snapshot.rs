@@ -700,3 +700,45 @@ fn text_batch_preflight_refuses_stale_source_and_unsupported_additions() {
     assert_eq!(ok(fs::read(local.path().join("a"))),b"abc");
     assert!(!local.path().join("added").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn recorded_apply_reopens_and_classifies_mixed_diverged_and_terminal_states() {
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::{Outcome,intent::{Journal,State,IntentError}}};
+    let local=dir();let staging=dir();let control=dir();let intents=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100));receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"abc"),b"abc".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::write(overlay.path().join("code/a"),b"new"));
+    ok(fs::write(overlay.path().join("code/b"),b"next"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let target=candidate.revision();
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let mut journal=ok(Journal::open(intents.path()));
+    assert!(matches!(journal.apply(&source,base,&candidate,base.hash(),target.hash(),&controls,[25;32],true,true),Ok(Outcome::Applied{..})));
+    assert!(ok(journal.pending()));
+    drop(journal);
+    let mut journal=ok(Journal::open(intents.path()));
+    assert_eq!(ok(journal.inspect(&source,base,target,[26;32],true,true)),State::After);
+    assert!(matches!(journal.apply(&source,base,&candidate,base.hash(),target.hash(),&controls,[27;32],true,true),Err(IntentError::Protocol(Error::State))));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    assert_eq!(ok(journal.inspect(&source,base,target,[28;32],true,true)),State::Mixed);
+    assert!(matches!(journal.finish(&source,base,target,State::After,[29;32],true,true),Err(IntentError::Protocol(Error::Conflict))));
+    ok(fs::write(local.path().join("b"),b"unrelated"));
+    assert_eq!(ok(journal.inspect(&source,base,target,[30;32],true,true)),State::Diverged);
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    assert_eq!(ok(journal.inspect(&source,base,target,[31;32],true,true)),State::Before);
+    ok(journal.finish(&source,base,target,State::Before,[32;32],true,true));
+    assert!(!ok(journal.pending()));
+}
