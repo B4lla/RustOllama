@@ -122,9 +122,12 @@ impl ProfileAuto {
             );
             // After this call we cannot know whether a lost connection
             // delivered the prompt. Never try another candidate afterward.
-            let reply = timeout(TOTAL, peer.launch(prompt, Some(opening)))
-                .await
-                .map_err(|_| bad("selected remote outcome unknown; no retry or fallback"))??;
+            let reply = timeout(
+                TOTAL,
+                peer.launch_profile(catalog, scope, self.revision, &self.agent, prompt, Some(opening)),
+            )
+            .await
+            .map_err(|_| bad("selected remote outcome unknown; no retry or fallback"))??;
             return Ok(serde_json::to_string(&serde_json::json!({
                 "profile":self.agent, "revision":self.revision,
                 "selected":{"endpoint":candidate.endpoint,"priority":candidate.priority},

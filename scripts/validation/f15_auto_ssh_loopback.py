@@ -12,7 +12,7 @@ import tempfile
 import time
 
 if not (len(sys.argv) > 1 and sys.argv[1] == "--drop-result"):
-    from f15_remote_ssh_loopback import DAEMON, BRIDGE, GGUF, USER, key, sha, configured_profile
+    from f15_remote_ssh_loopback import DAEMON, BRIDGE, GGUF, USER, key, sha, configured_profile, daemon
 
 
 @contextmanager
@@ -142,7 +142,26 @@ def main():
         assert not (fault_state / "active-f15-worker").exists()
         # The second healthy endpoint was never given the prompt.
         assert len(list(second_state.glob("receipt-*"))) == 1
-        print("PASS: real SSH placement priority, skip busy, sealed prompt, and no retry after launch")
+        page = json.loads(daemon(*prefix, "remote-status"))
+        rows = page["attempts"]
+        assert [row["dispatch"]["endpoint"] for row in rows] == [
+            second["endpoint"], first["endpoint"], fault["endpoint"],
+        ]
+        for row in rows[:2]:
+            assert row["state"] == {
+                "status": "complete", "prompt_tokens": 5, "completion_tokens": 3,
+            }
+        assert rows[-1]["state"] == {"status": "outcome_unknown"}
+        uncertain_id = rows[-1]["dispatch"]["attempt"]
+        assert json.loads(daemon(*prefix, "remote-status", "--attempt", uncertain_id))["attempts"] == [rows[-1]]
+        again = run(fault, second)
+        assert again.returncode and not again.stdout
+        assert len(list(fault_state.glob("receipt-*"))) == 1
+        assert len(list(second_state.glob("receipt-*"))) == 1
+        assert json.loads(daemon(*prefix, "remote-status")) == page
+        journal = (prefix[-1] / "remote-history.v1.json").read_text()
+        assert all(value not in journal for value in ("hello", '"text"', "prompt_sha256", "127.0.0.1"))
+        print("PASS: SSH selection, no replay after lost reply, and scoped durable lifecycle")
 
 
 if __name__ == "__main__":

@@ -64,6 +64,7 @@ impl ProfileChange {
         if matches!(self, Self::Initialize) {
             if super::exists_private(&dir.join(super::HISTORY), uid)?
                 || super::exists_private(&dir.join(super::INTENTS), uid)?
+                || super::exists_private(&dir.join(super::remote_history::FILE), uid)?
             {
                 return Err(Error::HistoryConflict);
             }

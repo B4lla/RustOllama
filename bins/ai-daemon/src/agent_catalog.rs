@@ -28,6 +28,7 @@ pub mod nodes;
 pub mod permissions;
 mod process;
 pub mod profiles;
+pub mod remote_history;
 pub mod status;
 use process::{Observation, ProcessPair};
 
@@ -178,6 +179,7 @@ fn check_layout(dir: &Path, uid: u32) -> Result<(), Error> {
         if name != DATA
             && name != HISTORY
             && name != INTENTS
+            && name != remote_history::FILE
             && name != LOCK
             && !name.to_str().is_some_and(|s| s.starts_with(STAGING_PREFIX))
         {

@@ -1,5 +1,14 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: diario remoto por conversación
+
+No se ejecutaron compilación, validadores ni pruebas para este incremento.
+Se ampliaron los dos recorridos SSH de loopback para consultar el cierre
+manual por intento y, en selección automática, observar el cierre normal,
+la pérdida de respuesta y el bloqueo de un nuevo envío al endpoint con
+resultado incierto. La ejecución positiva entre instalaciones distintas
+sigue pendiente. [Contrato y comandos](docs/adr/f15-remote-history.md).
+
 ## PR-12 F15: aceptación remota con guardia de instalaciones distintas
 
 Linux, Rust 1.85.1: 96 pruebas enfocadas (56 de núcleo, 36 del daemon

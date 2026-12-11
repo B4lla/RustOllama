@@ -4,7 +4,10 @@
 use crate::stop_signals::StopSignals;
 use ai_agent_core::delegation::orchestration::catalog::{ModelPin, NodePreference};
 use ai_daemon::{
-    agent_catalog::profiles::saved_profile,
+    agent_catalog::{
+        profiles::saved_profile,
+        remote_history::{self, Dispatch, State},
+    },
     inference_worker::{self, Files, Generation, Outcome},
 };
 use ai_tool_broker::Scope;
@@ -237,15 +240,31 @@ impl ProfileRemote {
         }
         let selected = ModelPin::parse(&profile.local_model)
             .ok_or_else(|| bad("select and verify the profile model before remote execution"))?;
-        let completed = run_job(
-            &self.peer,
-            &self.endpoint,
-            &self.executable,
-            selected.blob_sha256,
-            self.tokens,
-            self.require_distinct_host,
-        )
-        .await?;
+        if !(2..=512).contains(&self.tokens) {
+            return Err(bad("expected 2–512 tokens").into());
+        }
+        let prompt = operator_prompt().await?;
+        let offer = Offer {
+            version: VERSION,
+            endpoint: self.endpoint,
+            attempt: random_key()?,
+            executable_sha256: self.executable,
+            model_sha256: selected.blob_sha256.into(),
+            prompt_sha256: digest(prompt.as_bytes()),
+            tokens: self.tokens,
+            require_distinct_host: self.require_distinct_host,
+        };
+        eprintln!("F15 remote attempt: {}", offer.attempt);
+        let completed = timeout(TOTAL, async {
+            PreparedPeer::connect(self.peer.command(), offer)
+                .await?
+                .launch_profile(
+                    catalog, scope, self.revision, &self.agent, prompt, None,
+                )
+                .await
+        })
+        .await
+        .map_err(|_| bad("remote outcome unknown: timed out; inspect remote-status"))??;
         Ok(serde_json::to_string(&serde_json::json!({
             "profile":self.agent,"revision":self.revision,"remote":completed,
         }))?)
@@ -598,6 +617,39 @@ impl PreparedPeer {
             challenge: prepared.challenge,
             installation_proof: prepared.installation_proof,
         })
+    }
+
+    async fn launch_profile(
+        self,
+        catalog: &Path,
+        scope: &Scope,
+        revision: u64,
+        agent: &str,
+        prompt: String,
+        opening: Option<String>,
+    ) -> Result<ResultFrame, Failure> {
+        let dispatch = Dispatch {
+            attempt: self.offer.attempt.clone(),
+            endpoint: self.offer.endpoint.clone(),
+            agent: agent.into(),
+            revision,
+            model_sha256: self.offer.model_sha256.clone(),
+            token_budget: self.offer.tokens,
+        };
+        remote_history::begin(catalog, scope, &dispatch)?;
+        let reply = self.launch(prompt, opening).await?;
+        let state = match (reply.status, reply.result.as_ref()) {
+            (Terminal::Complete, Some(result)) => State::Complete {
+                prompt_tokens: result.prompt_tokens,
+                completion_tokens: result.completion_tokens,
+            },
+            (Terminal::Failed, None) => State::Failed,
+            (Terminal::TimedOut, None) => State::TimedOut,
+            (Terminal::Cancelled, None) => State::Cancelled,
+            _ => return Err(bad("unexpected terminal SSH receipt").into()),
+        };
+        remote_history::finish(catalog, scope, &dispatch, state)?;
+        Ok(reply)
     }
 
     async fn launch(self, prompt: String, opening: Option<String>) -> Result<ResultFrame, Failure> {

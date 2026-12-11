@@ -144,6 +144,16 @@ def main():
                 ], capture_output=True, timeout=15)
                 assert guarded.returncode and not guarded.stdout, guarded.stdout
                 assert len(list(state.glob("receipt-*"))) == 2, "loopback proof must fail before launch"
+                attempt = reply["remote"]["offer"]["attempt"]
+                history = json.loads(daemon(*prefix, "remote-status", "--attempt", attempt))
+                assert history["attempts"] == [{
+                    "dispatch": {
+                        "attempt": attempt, "endpoint": ENDPOINT, "agent": "reader",
+                        "revision": 2, "model_sha256": gguf_sha, "token_budget": 8,
+                    },
+                    "state": {"status": "complete", "prompt_tokens": 5, "completion_tokens": 3},
+                }]
+                assert json.loads(daemon(*prefix, "remote-status")) == history
                 inventory = json.loads(daemon(*prefix, "nodes"))
                 daemon(*prefix, "select-node", "2", "reader", "--confirm", "local-cpu", inventory["nodes"][0]["host_key"])
                 denied = subprocess.run([DAEMON, *map(str, prefix), "run-remote", "3", "reader", *connection],

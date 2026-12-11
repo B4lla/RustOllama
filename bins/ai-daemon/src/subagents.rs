@@ -4,6 +4,7 @@ use ai_daemon::agent_catalog::{
     nodes::NodeCommand,
     permissions::PermissionCommand,
     profiles::{ModelSelection, ProfileChange},
+    remote_history::Query as RemoteStatus,
     status::StatusQuery,
 };
 use ai_domain::Conversation;
@@ -30,7 +31,8 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-delega
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-parallel <revision> <first-agent> <second-agent> <model-store> <bridge-path> <bridge-sha256> <first-tokens> <second-tokens> --confirm-isolated-cpu
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-remote <revision> <agent-id> <host> <port> <user> <known-hosts> <identity> <endpoint> <bridge-sha256> <tokens> --confirm-remote [--require-distinct-host]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-auto <revision> <agent-id> <private-inventory.json> <tokens> --confirm-auto-remote
-Linux offline. Use a separate, existing private catalog directory per chat.
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> remote-status [--attempt <id> | --after <id>]
+Use a separate, existing private catalog directory per chat. remote-status is offline.
 run-local reads one explicit prompt line; run-local-chain reads exactly two prompt lines before dispatch.
 Both use no tools and offer a separate local review for each completed task.
 --control-stdin adds a task-scoped cancel command over this caller's private stream.
@@ -40,6 +42,7 @@ create and update read one AgentProfile JSON from stdin. No tasks are started.
 enum Action {
     Profile(ProfileChange),
     Status(StatusQuery),
+    RemoteStatus(RemoteStatus),
     Permissions(PermissionCommand),
     Node(NodeCommand),
     Model(ModelSelection),
@@ -65,6 +68,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     };
     let action = if action == "status" {
         Action::Status(StatusQuery::parse(input)?)
+    } else if action == "remote-status" {
+        Action::RemoteStatus(RemoteStatus::parse(input)?)
     } else if action == "select-model" || action == "model" {
         Action::Model(ModelSelection::parse(action, input)?)
     } else if action == "run-local"
@@ -110,6 +115,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         let response = match action {
             Action::Profile(change) => serde_json::to_string(&change.apply(catalog, &scope)?)?,
             Action::Status(query) => query.read(catalog, &scope)?,
+            Action::RemoteStatus(query) => query.read(catalog, &scope)?,
             Action::Permissions(command) => {
                 serde_json::to_string(&command.apply(catalog, &scope)?)?
             }

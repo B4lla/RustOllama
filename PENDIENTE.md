@@ -53,7 +53,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: transportar una ejecución de perfil GGUF por OpenSSH fijado, verificar su liberación y bloquear intentos repetidos o sin conciliar. Validado en loopback real. [Uso y límites](docs/adr/f15-remote-gguf-ssh.md).
 - [x] PR-12, F15: elegir automáticamente entre endpoints SSH autorizados y disponibles con una plaza preparada, sin exponer el prompt a candidatos rechazados ni repetirlo tras un cierre incierto. Validado con endpoints de loopback. [Uso y límites](docs/adr/f15-automatic-ssh-selection.md).
 - [x] PR-12, F15: añadir una prueba reproducible entre dos instalaciones Linux que rechaza loopback o identidad igual antes de lanzar y produce evidencia sin texto ni credenciales. [Procedimiento](docs/adr/f15-two-host-acceptance.md).
-- [ ] PR-12, F15: validar el runner remoto desde otra máquina, con credenciales emparejadas y límites F21 más selección de equipos disponibles. La prueba loopback no cierra el check físico.
+- [x] PR-12, F15: guardar intención y cierre remoto por conversación desde la CLI, para selección manual y automática. Consultar intentos exactos sin red ni contenido; conservar estado incierto sin relanzar. [Contrato](docs/adr/f15-remote-history.md).
+- [ ] PR-12, F15: validar ejecución positiva entre dos equipos y el nuevo diario remoto (pruebas ampliadas, no ejecutadas). La admisión global F21, recuperación de incertidumbre y conexión al producto siguen pendientes.
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 
