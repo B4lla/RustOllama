@@ -32,7 +32,7 @@ impl<'a> Terminal<'a>{
     pub fn from_result(scope:&Scope,revision:u64,run:Hash,request:&Request,result:&'a ExecResult,
         stream:c::Stream,host_verified:bool)->Result<Self,Error>{
         if !host_verified||!valid_request(scope,request){return Err(Error::Denied);}
-        if run==[0;32]||!result.direct_child_reaped{return Err(Error::Invalid);}
+        if run==[0;32]||!result.spawned||!result.direct_child_reaped{return Err(Error::Invalid);}
         if result.stdout.len().checked_add(result.stderr.len()).is_none_or(|n|n>MAX_BYTES){
             return Err(Error::Capacity);
         }

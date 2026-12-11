@@ -11,7 +11,7 @@ fn scope()->Scope{Scope{owner:OwnerId::parse("owner").unwrap(),workspace:Workspa
     project:None,conversation:ConversationId::parse("chat").unwrap()}}
 fn request(s:&Scope)->Request{Request{scope:ai_tool_broker::Scope{owner:s.owner.clone(),workspace:s.workspace.clone(),
     project:s.project.clone(),conversation:Some(s.conversation.clone())},action:Action::Execute,fingerprint:[4;32]}}
-fn result()->ExecResult{ExecResult{outcome:Outcome::Exited,exit_code:Some(0),success:true,
+fn result()->ExecResult{ExecResult{spawned:true,outcome:Outcome::Exited,exit_code:Some(0),success:true,
     stdout:b"hello".to_vec(),stderr:b"warning".to_vec(),elapsed_ms:1,direct_child_reaped:true}}
 fn ev()->EvidenceId{EvidenceId::parse("review").unwrap()}
 fn label(s:&str)->Label{Label::parse(s).unwrap()}
@@ -35,7 +35,9 @@ fn invalid_terminal_result_and_wrong_scope_denied(){
     assert_eq!(e::Terminal::from_result(&s,1,[1;32],&req,&r,c::Stream::Stdout,true).err(),Some(e::Error::Denied));
     let req=request(&s);r.stdout=vec![0xff];
     assert_eq!(e::Terminal::from_result(&s,1,[1;32],&req,&r,c::Stream::Stdout,true).err(),Some(e::Error::Invalid));
-    r.stdout=b"hello".to_vec();r.direct_child_reaped=false;
+    r.stdout=b"hello".to_vec();r.spawned=false;
+    assert_eq!(e::Terminal::from_result(&s,1,[1;32],&req,&r,c::Stream::Stdout,true).err(),Some(e::Error::Invalid));
+    r.spawned=true;r.direct_child_reaped=false;
     assert_eq!(e::Terminal::from_result(&s,1,[1;32],&req,&r,c::Stream::Stdout,true).err(),Some(e::Error::Invalid));
 }
 const RAW:&str="@@ -1 +1 @@\n-old\n+new\n";

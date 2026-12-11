@@ -101,3 +101,91 @@ fn inconsistent_capture_never_displays_partial_lists(){
     assert!(model.header().is_none());assert!(model.page(List::Files).is_none());
     assert!(model.page(List::Instructions).is_none());
 }
+
+
+use s::{assembly::{ContentSource,Fragment,Limits,PromptCodec},
+    checkpoint::{Head,Record,Store},durable::DurableSession,panel_view::DurableSource};
+use std::cell::RefCell;
+#[derive(Default)]
+struct FixtureStore{record:Option<Record>,fail:bool}
+impl Store for FixtureStore{
+    fn compare_and_swap(&mut self,actual:&c::Scope,expected:Option<Head>,next:&Record)->Result<(),c::Error>{
+        assert_eq!(actual,&scope());
+        if self.fail{return Err(c::Error::Storage);}
+        if self.record.as_ref().map(|r|r.head)!=expected{return Err(c::Error::Stale);}
+        self.record=Some(Record::from_parts(next.head,next.as_bytes().to_vec()));Ok(())
+    }
+    fn load(&mut self,actual:&c::Scope)->Result<Option<Record>,c::Error>{
+        assert_eq!(actual,&scope());Ok(self.record.as_ref().map(|r|Record::from_parts(r.head,r.as_bytes().to_vec())))
+    }
+}
+struct FixtureContent;
+impl ContentSource for FixtureContent{
+    fn read(&mut self,actual:&c::Scope,item:&c::Item,max:usize)->Result<Vec<u8>,c::Error>{
+        assert_eq!(actual,&scope());if item.id.len()>max{return Err(c::Error::Capacity);}
+        Ok(item.id.as_bytes().to_vec())
+    }
+}
+struct FixtureCodec;
+impl PromptCodec for FixtureCodec{
+    fn binding(&self)->c::Binding{c::Binding{model:[1;32],tokenizer:[2;32],template_and_tools:[3;32]}}
+    fn render(&mut self,parts:&[Fragment],max:usize)->Result<Vec<u8>,c::Error>{
+        let mut bytes=Vec::new();
+        for part in parts{bytes.extend_from_slice(&part.bytes);bytes.push(b'\n');}
+        if bytes.len()>max{return Err(c::Error::Capacity);}Ok(bytes)
+    }
+    fn count(&mut self,bytes:&[u8])->Result<(u64,EvidenceId),c::Error>{
+        // Test codec counts bytes, not a production tokenizer.
+        Ok((bytes.len() as u64,ev("fixture-count")))
+    }
+}
+fn panel_limits()->Limits{Limits{fragment_bytes:64,total_source_bytes:4096,prompt_bytes:4096}}
+#[test]
+fn durable_workbench_projection_tracks_live_receipts_and_publication(){
+    let mut store=FixtureStore::default();
+    let durable=DurableSession::initialize(session(PAGE_SIZE+1,[4;32]),&mut FixtureContent,panel_limits(),&mut store,c::Activity::Idle).unwrap();
+    let host=Rc::new(RefCell::new(durable));
+    let capacity=Rc::new(RefCell::new(None));
+    let mut source=DurableSource::new(host.clone(),scope(),Access{deny:Rc::new(Cell::new(false)),revision:[4;32]},capacity);
+    let mut model=PanelModel::default();model.refresh(&mut source).unwrap();
+    assert_eq!(model.header().unwrap().context.measured_input,None);
+    {
+        let mut host=host.borrow_mut();
+        let rendered=host.session().unwrap().render_current(&mut FixtureContent,&mut FixtureCodec,panel_limits(),c::Activity::Idle).unwrap();
+        host.record_rendered(&rendered,c::Activity::Idle).unwrap();
+    }
+    model.refresh(&mut source).unwrap();
+    assert!(model.header().unwrap().context.measured_input.is_some());
+    {
+        let mut host=host.borrow_mut();
+        let session=host.session().unwrap();
+        let preview=session.preview(session.review(vec![s::Change::Exclude("file-000".into())],ev("remove-file")).unwrap(),c::Activity::Idle).unwrap();
+        let rendered=session.render_selection(&preview,&mut FixtureContent,&mut FixtureCodec,panel_limits(),c::Activity::Idle).unwrap();
+        host.commit_selection(preview,&rendered,true,&mut store,c::Activity::Idle).unwrap();
+    }
+    assert_eq!(model.move_page(&mut source,List::Files,true),Err(c::Error::Stale));
+    assert!(model.header().is_none());
+    model.refresh(&mut source).unwrap();
+    assert_eq!(model.range(List::Files),Some((1,PAGE_SIZE,PAGE_SIZE)));
+    assert_ne!(model.page(List::Files).unwrap().entries[0].id,"file-000");
+    {
+        let mut host=host.borrow_mut();
+        let session=host.session().unwrap();
+        let preview=session.preview(session.review(vec![s::Change::Exclude("file-001".into())],ev("remove-second")).unwrap(),c::Activity::Idle).unwrap();
+        let rendered=session.render_selection(&preview,&mut FixtureContent,&mut FixtureCodec,panel_limits(),c::Activity::Idle).unwrap();
+        store.fail=true;
+        assert!(matches!(host.commit_selection(preview,&rendered,true,&mut store,c::Activity::Idle),Err(c::Error::Storage)));
+    }
+    assert_eq!(model.refresh(&mut source),Err(c::Error::Busy));
+    assert!(model.page(List::Files).is_none());
+}
+#[test]
+fn replacement_with_identical_snapshot_does_not_reuse_previous_cursor(){
+    let (mut source,_)=source(PAGE_SIZE+1);
+    let mut model=PanelModel::default();model.refresh(&mut source).unwrap();
+    assert!(model.move_page(&mut source,List::Files,true).unwrap());
+    // First page has no cursor; instance must still be checked.
+    source.replace_session(session(PAGE_SIZE+1,[4;32]),None);
+    assert_eq!(model.move_page(&mut source,List::Files,false),Err(c::Error::Stale));
+    assert!(model.header().is_none());
+}

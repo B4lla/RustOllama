@@ -7,7 +7,8 @@ use super::{
     Session,
 };
 use crate::{Error, Hash, Scope, MAX_ITEMS};
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use super::durable::DurableSession;
 
 pub mod presentation;
 
@@ -56,26 +57,74 @@ pub struct SessionSource<A> {
     scope: Scope,
     access: A,
     capacity: Option<CapacityReport>,
+    captured_instance: Option<u64>,
 }
 impl<A: PanelAccess> SessionSource<A> {
     pub fn new(session: Session, scope: Scope, access: A, capacity: Option<CapacityReport>) -> Self {
-        Self { session, scope, access, capacity }
+        Self { session, scope, access, capacity, captured_instance: None }
     }
     pub fn replace_session(&mut self, session: Session, capacity: Option<CapacityReport>) {
         self.session = session;
         self.capacity = capacity;
+        self.captured_instance = None;
     }
 }
 impl<A: PanelAccess> PanelSource for SessionSource<A> {
     fn capture(&mut self, limit: usize) -> Result<IncludedCapture, Error> {
-        self.session.capture_included(&self.scope, &mut self.access, self.capacity.as_ref(), limit)
+        self.captured_instance = None;
+        let capture = self.session.capture_included(&self.scope, &mut self.access, self.capacity.as_ref(), limit)?;
+        self.captured_instance = Some(self.session.instance());
+        Ok(capture)
     }
     fn page(&mut self, snapshot: Hash, revision: u64, list: List, cursor: Option<Cursor>, limit: usize) -> Result<PageResult, Error> {
         let current = self.session.current();
-        if current.fingerprint() != snapshot || current.revision() != revision {
+        if self.captured_instance != Some(self.session.instance()) || current.fingerprint() != snapshot || current.revision() != revision {
             return Err(Error::Stale);
         }
         self.session.dashboard_page(&self.scope, &mut self.access, list.filter(), Sort::LedgerOrder, limit, cursor)
+    }
+}
+
+/// In-process adapter for a native workbench that already owns a durable
+/// conversation. The controller borrows the authoritative session only for
+/// an explicit refresh/page request; no second mutable session or ledger
+/// is created. The UI must invalidate on host scope/lease changes.
+/// A failed CAS or conflicting borrow hides the entire panel.
+pub struct DurableSource<A> {
+    session: Rc<RefCell<DurableSession>>,
+    scope: Scope,
+    access: A,
+    capacity: Rc<RefCell<Option<CapacityReport>>>,
+    captured_instance: Option<u64>,
+}
+impl<A: PanelAccess> DurableSource<A> {
+    pub fn new(
+        session: Rc<RefCell<DurableSession>>,
+        scope: Scope,
+        access: A,
+        capacity: Rc<RefCell<Option<CapacityReport>>>,
+    ) -> Self {
+        Self { session, scope, access, capacity, captured_instance: None }
+    }
+}
+impl<A: PanelAccess> PanelSource for DurableSource<A> {
+    fn capture(&mut self, limit: usize) -> Result<IncludedCapture, Error> {
+        self.captured_instance = None;
+        let durable = self.session.try_borrow().map_err(|_| Error::Busy)?;
+        let session = durable.session()?;
+        let capacity = self.capacity.try_borrow().map_err(|_| Error::Busy)?;
+        let capture = session.capture_included(&self.scope, &mut self.access, capacity.as_ref(), limit)?;
+        self.captured_instance = Some(session.instance());
+        Ok(capture)
+    }
+    fn page(&mut self, snapshot: Hash, revision: u64, list: List, cursor: Option<Cursor>, limit: usize) -> Result<PageResult, Error> {
+        let durable = self.session.try_borrow().map_err(|_| Error::Busy)?;
+        let session = durable.session()?;
+        let current = session.current();
+        if self.captured_instance != Some(session.instance()) || current.fingerprint() != snapshot || current.revision() != revision {
+            return Err(Error::Stale);
+        }
+        session.dashboard_page(&self.scope, &mut self.access, list.filter(), Sort::LedgerOrder, limit, cursor)
     }
 }
 
