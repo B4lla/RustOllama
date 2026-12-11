@@ -1,5 +1,6 @@
 //! Local human-owned JSONL adapter for the shared reviewed workbench.
-//! No daemon authentication, network access, execution, or approval minting.
+//! Offline by default; optional Windows graphical transport configured at launch.
+//! No daemon authentication, active rendering, or approval minting from stdin.
 use crate::browser_local::{failure, read_file, root, sha};
 use ai_domain::{ConversationId, OwnerId, WorkspaceId};
 use ai_tool_broker::Scope;
@@ -46,6 +47,10 @@ enum Command {
     Excerpt { start: usize, count: usize },
     Fragments { query: String },
     Fragment { index: usize },
+    OnlinePage { url: String, media: String },
+    OnlineSearch { endpoint: String, query: String },
+    OnlineResult { index: usize },
+    OnlineReload,
 }
 
 fn checked_file(root: &Path, path: &str, hash: &str, limit: usize) -> io::Result<Vec<u8>> {
@@ -57,8 +62,95 @@ fn kind(label: &str) -> io::Result<RenderKind> {
     RenderKind::from_label(label).ok_or_else(|| failure("unknown inert document kind"))
 }
 
+// The session owner chooses this transport at startup, not through JSONL.
+trait Transport {
+    fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>>;
+    fn search(&mut self, endpoint: &str, query: &str) -> io::Result<Vec<u8>>;
+}
+struct Offline;
+impl Transport for Offline {
+    fn page(&mut self, _: &str, _: &str) -> io::Result<Vec<u8>> {
+        Err(failure("online workbench not enabled"))
+    }
+    fn search(&mut self, _: &str, _: &str) -> io::Result<Vec<u8>> {
+        Err(failure("online workbench not enabled"))
+    }
+}
+
+#[cfg(windows)]
+struct Graphical<'a> {
+    exe: &'a OsStr,
+    hash: &'a OsStr,
+}
+#[cfg(windows)]
+impl Transport for Graphical<'_> {
+    fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>> {
+        let html = match media {
+            "text/html" => true,
+            "text/plain" => false,
+            _ => return Err(failure("unsupported page media")),
+        };
+        let mut bytes = Vec::new();
+        crate::browser_remote::run(OsStr::new(url), self.exe, self.hash, html, true, &mut bytes)?;
+        Ok(bytes)
+    }
+    fn search(&mut self, endpoint: &str, query: &str) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        crate::browser_remote::search(
+            OsStr::new(endpoint), OsStr::new(query), self.exe, self.hash, true, &mut bytes,
+        )?;
+        Ok(bytes)
+    }
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+    value[name].as_str().ok_or_else(|| failure("missing reviewed source identity"))
+}
+
+fn receipt_hash(bytes: &[u8]) -> io::Result<String> {
+    if bytes.len() > MAX_RECEIPT_BYTES {
+        return Err(failure("transport receipt exceeds limit"));
+    }
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(64);
+    for b in ai_tool_broker::web_policy::browser::local_view::digest(bytes) {
+        let _ = write!(hash, "{b:02x}");
+    }
+    Ok(hash)
+}
+
+fn page_receipt(transport: &mut impl Transport, url: &str, media: &str) -> io::Result<(Vec<u8>, String)> {
+    use ai_tool_broker::web_policy::browser::reviewed::receipt;
+    receipt::validate_url(url)?;
+    if !matches!(media, "text/html" | "text/plain") {
+        return Err(failure("unsupported page media"));
+    }
+    let bytes = transport.page(url, media)?;
+    let hash = receipt_hash(&bytes)?;
+    let (_, origin) = receipt::parse(&bytes, &hash)?;
+    if field(origin.metadata(), "url")? != url || field(origin.metadata(), "media")? != media {
+        return Err(failure("transport page identity mismatch"));
+    }
+    Ok((bytes, hash))
+}
+
+fn search_receipt(transport: &mut impl Transport, endpoint: &str, query: &str) -> io::Result<(Vec<u8>, String)> {
+    use ai_tool_broker::web_policy::browser::reviewed::search;
+    let url = search::search_url(endpoint, query)?;
+    let bytes = transport.search(endpoint, query)?;
+    let hash = receipt_hash(&bytes)?;
+    let value = search::parse(&bytes, &hash)?.view();
+    let origin = &value["origin"];
+    if field(origin, "endpoint")? != endpoint || field(origin, "query")? != query
+        || field(origin, "url")? != url {
+        return Err(failure("transport search identity mismatch"));
+    }
+    Ok((bytes, hash))
+}
+
 fn dispatch(
     model: &mut Workbench, scope: &Scope, root: &Path, request: Request,
+    transport: &mut impl Transport,
 ) -> io::Result<Value> {
     use Command::*;
     let rev = request.revision;
@@ -106,6 +198,35 @@ fn dispatch(
             let bytes = checked_file(root, &path, &sha256, MAX_FILE_BYTES)?;
             model.reload_local(scope, rev, &path, kind, &bytes, &sha256)?
         }
+        OnlinePage { url, media } => {
+            let (bytes, hash) = page_receipt(transport, &url, &media)?;
+            model.import_page(scope, rev, &bytes, &hash)?
+        }
+        OnlineSearch { endpoint, query } => {
+            let (bytes, hash) = search_receipt(transport, &endpoint, &query)?;
+            model.import_search(scope, rev, &bytes, &hash)?
+        }
+        OnlineResult { index } => {
+            let selection = model.select_result(scope, rev, index)?;
+            let url = field(&selection["result"], "url")?;
+            let (bytes, hash) = page_receipt(transport, url, "text/html")?;
+            model.open_result_page(scope, rev, index, &bytes, &hash)?
+        }
+        OnlineReload => {
+            let view = model.view(scope, rev)?;
+            let origin = &view["origin"];
+            match view["type"].as_str() {
+                Some("imported_page_review") if origin["type"] == "imported_remote_receipt" => {
+                    let (bytes, hash) = page_receipt(transport, field(origin, "url")?, field(origin, "media")?)?;
+                    model.reload_page(scope, rev, &bytes, &hash)?
+                }
+                Some("imported_search_results") => {
+                    let (bytes, hash) = search_receipt(transport, field(origin, "endpoint")?, field(origin, "query")?)?;
+                    model.reload_search(scope, rev, &bytes, &hash)?
+                }
+                _ => return Err(failure("no reviewed remote source to reload")),
+            }
+        }
         OpenResult { index, path, sha256 } => {
             // Validate selection before reading a separately reviewed receipt.
             model.select_result(scope, rev, index)?;
@@ -117,7 +238,24 @@ fn dispatch(
 }
 
 pub(crate) fn session(
+    root_arg: &OsStr, input: impl BufRead, output: impl Write,
+) -> io::Result<()> {
+    run_session(root_arg, input, output, &mut Offline)
+}
+
+#[cfg(windows)]
+pub(crate) fn online_session(
+    root_arg: &OsStr, exe: &OsStr, hash: &OsStr,
+    input: impl BufRead, output: impl Write,
+) -> io::Result<()> {
+    // Bind the executable at startup; the transport rechecks it before effects.
+    crate::browser_owner::reviewed_exe(exe, hash)?;
+    run_session(root_arg, input, output, &mut Graphical { exe, hash })
+}
+
+fn run_session(
     root_arg: &OsStr, mut input: impl BufRead, mut output: impl Write,
+    transport: &mut impl Transport,
 ) -> io::Result<()> {
     let root = root(Path::new(root_arg))?;
     // The stdin owner is a local operator, not a remote principal.
@@ -140,7 +278,7 @@ pub(crate) fn session(
             return Err(failure("workbench request exceeds size limit"));
         }
         let response = match serde_json::from_slice::<Request>(&line) {
-            Ok(request) => match dispatch(&mut model, &scope, &root, request) {
+            Ok(request) => match dispatch(&mut model, &scope, &root, request, transport) {
                 Ok(value) => json!({"schema":1,"seq":seq,"ok":true,"revision":model.revision(),"result":value}),
                 Err(_) => json!({"schema":1,"seq":seq,"ok":false,"revision":model.revision(),"error":"request_rejected"}),
             },
@@ -217,6 +355,83 @@ mod tests {
         assert_eq!(responses[10]["ok"], false);
         assert_eq!(responses[11]["result"]["active_tab"], 2);
         assert_eq!(responses[12]["error"], "invalid_request");
+        Ok(())
+    }
+
+    struct Fake {
+        calls: usize,
+        wrong_url: bool,
+        deny: bool,
+    }
+
+    impl Transport for Fake {
+        fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>> {
+            self.calls += 1;
+            if self.deny {
+                return Err(failure("denied"));
+            }
+            let text = if media == "text/html" { "<p>text</p>" } else { "text" };
+            Ok(serde_json::to_vec(&json!({
+                "schema":1,"type":if media == "text/html" {"reviewed_remote_html_source"} else {"reviewed_remote_plain_text"},
+                "trust":"untrusted_data","media":media,
+                "url":if self.wrong_url {"https://example.org/other"} else {url},
+                "text":text,"sha256":hash(text.as_bytes()),"body_bytes":text.len(),
+                "http_bytes":text.len()+100,"transport_evidence":"1".repeat(64),
+                "extraction":if media == "text/html" {json!({"status":"lexical_source_only","more":false,"runs":[]})} else {Value::Null}
+            }))?)
+        }
+
+        fn search(&mut self, endpoint: &str, query: &str) -> io::Result<Vec<u8>> {
+            self.calls += 1;
+            let provider = json!({"results":[{"url":"https://example.com/a","title":"A"}]}).to_string();
+            Ok(serde_json::to_vec(&json!({
+                "schema":1,"type":"reviewed_search_results","provider":"searxng","trust":"untrusted_data",
+                "endpoint":endpoint,"query":query,
+                "url":ai_tool_broker::web_policy::browser::reviewed::search::search_url(endpoint, query)?,
+                "sha256":hash(provider.as_bytes()),"body_bytes":provider.len(),
+                "http_bytes":provider.len()+100,"transport_evidence":"1".repeat(64),
+                "provider_json":provider,"results":[{"provider_index":0,"url":"https://example.com/a","title":"A","snippet":"","trust":"untrusted_data","page_fetched":false}],"more":false
+            }))?)
+        }
+    }
+
+    #[test]
+    fn online_commands_bind_selection_and_reload_without_implicit_navigation() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let scope = Scope {
+            owner: OwnerId::parse("owner").map_err(|_| failure("owner"))?,
+            workspace: WorkspaceId::parse("ws").map_err(|_| failure("ws"))?,
+            project: None,
+            conversation: Some(ConversationId::parse("chat").map_err(|_| failure("chat"))?),
+        };
+        let mut model = Workbench::new(scope.clone());
+        let mut transport = Fake { calls: 0, wrong_url: false, deny: false };
+        let invoke = |model: &mut Workbench, transport: &mut Fake, value: Value| {
+            dispatch(model, &scope, dir.path(), serde_json::from_value(value)?, transport)
+        };
+        assert!(invoke(&mut model, &mut transport, json!({"revision":1,"command":{"op":"online_reload"}})).is_err());
+        assert_eq!(transport.calls, 0);
+        invoke(&mut model, &mut transport, json!({"revision":0,"command":{"op":"online_search","endpoint":"https://search.example.com/search","query":"rust"}}))?;
+        assert!(invoke(&mut model, &mut transport, json!({"revision":1,"command":{"op":"online_result","index":3}})).is_err());
+        assert_eq!(transport.calls, 1);
+        transport.wrong_url = true;
+        assert!(invoke(&mut model, &mut transport, json!({"revision":1,"command":{"op":"online_result","index":0}})).is_err());
+        assert_eq!(model.revision(), 1);
+        transport.wrong_url = false;
+        invoke(&mut model, &mut transport, json!({"revision":1,"command":{"op":"online_result","index":0}}))?;
+        transport.deny = true;
+        assert!(invoke(&mut model, &mut transport, json!({"revision":2,"command":{"op":"online_reload"}})).is_err());
+        assert_eq!(model.revision(), 2);
+        transport.deny = false;
+        let view = invoke(&mut model, &mut transport, json!({"revision":2,"command":{"op":"online_reload"}}))?;
+        assert_eq!(view["view"]["origin"]["url"], "https://example.com/a");
+        assert_eq!(view["tabs"][0]["can_back"], true);
+        invoke(&mut model, &mut transport, json!({"revision":3,"command":{"op":"back"}}))?;
+        assert_eq!(model.view(&scope, 4)?["type"], "imported_search_results");
+        assert_eq!(transport.calls, 5);
+        let mut offline = Offline;
+        assert!(dispatch(&mut model, &scope, dir.path(), Request {revision:4,command:Command::OnlineReload}, &mut offline).is_err());
+        assert_eq!(model.revision(), 4);
         Ok(())
     }
 }

@@ -210,3 +210,17 @@ a carreras. Los hashes verifican integridad, no autenticidad. No conectar
 stdin a un agente o cliente remoto no confiable: no es IPC autenticado ni
 concede permisos de red, ejecución de HTML/JS o entrega al modelo. El visor
 definitivo y el daemon siguen pendientes.
+
+## Sesión online explícita (Windows)
+
+`ai-cli browser online-workbench <absolute-root> <helper-exe> <helper-sha256>` conserva todas las operaciones offline. El helper revisado queda fijado al inicio; no se puede sustituir mediante JSONL. Requiere stdout redirigido y escritorio interactivo para confirmar DNS y GET por separado. Sin proveedor por defecto.
+
+Operaciones adicionales:
+
+```json
+{"revision":0,"command":{"op":"online_search","endpoint":"https://search.example.com/search","query":"rust"}}
+{"revision":1,"command":{"op":"online_result","index":0}}
+{"revision":2,"command":{"op":"online_reload"}}
+```
+
+`online_page` recibe url HTTPS y media text/html o text/plain. `online_reload` deriva la identidad de la pestaña actual, no acepta URL alternativa. `online_result` deriva la URL exacta del resultado. Denegación, recibo inconsistente o revisión obsoleta no cambian la pestaña ni su historial. Atrás/adelante nunca realizan tráfico. El modo reviewed-workbench sigue sin transporte. No hay DOM activo, egress para IA, autenticación de daemon ni aislamiento OS de producción. Las pruebas de transporte simulado están escritas; no ejecutadas en este incremento.

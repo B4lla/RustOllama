@@ -15,7 +15,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli browser reviewed-workbench <absolute-root>\n  ai-cli browser remote-receipt-session <absolute-root> <receipt-relative-path> <receipt-sha256>\n  ai-cli browser session <absolute-root> <manifest-relative-path> <manifest-sha256>\n  ai-cli browser preview-frame <absolute-root> <manifest-relative-path> <manifest-sha256> <document> <start-line>\n  ai-cli browser localhost-session <port> <relative-route> <source-sha256>\n  ai-cli browser localhost-source-frame <port> <relative-route> <source-sha256> <start-line>\n  [Windows] ai-cli browser localhost-owned-session <port> <relative-route> <source-sha256> <pid> <started-utc-ticks> <verifier-exe> <verifier-sha256>\n  [Windows] ai-cli browser remote-text|remote-html <https-url> <reviewed-helper-exe> <helper-sha256>\n  [Windows] ai-cli browser search|search-gui <https-searxng-endpoint> <query> <reviewed-helper-exe> <helper-sha256>\n  ai-cli browser search-results <absolute-root> <receipt> <receipt-sha256>\n  ai-cli browser search-select <absolute-root> <receipt> <receipt-sha256> <index>\n  [Windows] ai-cli browser search-open|search-open-gui <absolute-root> <receipt> <receipt-sha256> <index> <helper-exe> <helper-sha256>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
+const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli browser reviewed-workbench <absolute-root>\n  [Windows] ai-cli browser online-workbench <absolute-root> <helper-exe> <helper-sha256>\n  ai-cli browser remote-receipt-session <absolute-root> <receipt-relative-path> <receipt-sha256>\n  ai-cli browser session <absolute-root> <manifest-relative-path> <manifest-sha256>\n  ai-cli browser preview-frame <absolute-root> <manifest-relative-path> <manifest-sha256> <document> <start-line>\n  ai-cli browser localhost-session <port> <relative-route> <source-sha256>\n  ai-cli browser localhost-source-frame <port> <relative-route> <source-sha256> <start-line>\n  [Windows] ai-cli browser localhost-owned-session <port> <relative-route> <source-sha256> <pid> <started-utc-ticks> <verifier-exe> <verifier-sha256>\n  [Windows] ai-cli browser remote-text|remote-html <https-url> <reviewed-helper-exe> <helper-sha256>\n  [Windows] ai-cli browser search|search-gui <https-searxng-endpoint> <query> <reviewed-helper-exe> <helper-sha256>\n  ai-cli browser search-results <absolute-root> <receipt> <receipt-sha256>\n  ai-cli browser search-select <absolute-root> <receipt> <receipt-sha256> <index>\n  [Windows] ai-cli browser search-open|search-open-gui <absolute-root> <receipt> <receipt-sha256> <index> <helper-exe> <helper-sha256>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
 
 fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
     let protocol = ai_ipc::negotiate(Version::V1, Version::V1).map_err(io::Error::other)?;
@@ -69,6 +69,10 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         [command, subcommand, destination] if command == "perf" && subcommand == "fixtures" => {
             ai_performance::generate(Path::new(destination))?;
             writeln!(out, "Synthetic fixtures generated. No measurements taken.")?;
+        }
+        #[cfg(windows)]
+        [command, sub, root, helper, sha] if command == "browser" && sub == "online-workbench" => {
+            browser_workbench::online_session(root, helper, sha, io::stdin().lock(), &mut out)?;
         }
         [command, sub, root] if command == "browser" && sub == "reviewed-workbench" => {
             browser_workbench::session(root, io::stdin().lock(), &mut out)?;
