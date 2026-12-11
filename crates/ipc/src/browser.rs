@@ -43,6 +43,7 @@ pub enum Operation {
     DisableContext = 28,
     RemoveContext = 29,
     ClearContext = 30,
+    IsolatedHtmlFrame = 31,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]

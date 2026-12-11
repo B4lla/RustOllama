@@ -149,8 +149,9 @@ try {
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $activeArtifact.Enabled = $browserProfile.active_artifact_ask -and $isPage -and $null -eq $state.ActiveStage -and
-            $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
-            ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
+            (($state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
+            [IO.Path]::GetExtension([string]$state.Origin['path']) -cin @('.html','.htm')) -or
+            ($state.Origin['type'] -ceq 'imported_remote_receipt' -and $state.Origin['media'] -ceq 'text/html'))
         $activeCleanup.Enabled = $null -ne $state.ActiveStage
         $activeBundle.Enabled = $activeArtifact.Enabled -and $state.Origin['type'] -ceq 'imported_local_source'
         $openResult.Enabled = $state.RemoteEnabled -and $isSearch -and $results.SelectedIndex -ge 0
@@ -168,7 +169,7 @@ try {
     }
     function Send-Command([hashtable]$command) {
         # No navigation while an old view could remain visible.
-        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','context_remove','context_clear','discover_localhost','access_state','disable_remote','disable_context')) {
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','isolated_html_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','context_remove','context_clear','discover_localhost','access_state','disable_remote','disable_context')) {
             Close-Preview
             if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
         }
@@ -524,14 +525,19 @@ try {
     $activeArtifact.Add_Click({ Run-Ui {
         if (-not $browserProfile.active_artifact_ask) { throw 'El perfil deniega la vista activa.' }
         if ($null -ne $state.ActiveStage) { throw 'Cierra primero el sandbox previo.' }
-        $frame = Send-Command @{op='static_frame'}
+        $frame = Send-Command @{op='isolated_html_frame'}
+        if ($frame['type'] -cne 'reviewed_offline_html' -or $frame['revision'] -ne $session.Revision -or
+            $frame['network_authorized'] -ne $false -or $frame['host_execution_authorized'] -ne $false) {
+            throw 'Marco de artefacto aislado no válido.'
+        }
         $entry = [string]$frame['path']
         $files = @{}
         $hashes = @{}
         $files[$entry] = [Text.UTF8Encoding]::new($false,$true).GetBytes([string]$frame['source'])
         $hashes[$entry] = [string]$frame['sha256']
-        $stage = New-IsolatedArtifactStage -Entry $entry -Files $files -Hashes $hashes
-        $message = "Ejecutar el HTML revisado y su JavaScript dentro de Windows Sandbox, sin red?`r`n$entry`r`nSólo se comparte esta copia. No se incluyen recursos externos."
+        $stage = New-IsolatedArtifactStage -Entry $entry -Files $files -Hashes $hashes -Serve
+        $origin = if ($frame['origin']['type'] -ceq 'imported_remote_receipt') { [string]$frame['origin']['url'] } else {$entry}
+        $message = "Ejecutar el HTML revisado y su JavaScript dentro de Windows Sandbox, sin red?`r`nOrigen: $origin`r`nSHA-256: $($hashes[$entry])`r`nSólo se comparte esta copia, sin recursos externos ni acceso a la página original. El recibo no autentica el origen."
         if ([Windows.Forms.MessageBox]::Show($form,$message,'Vista activa aislada','YesNo','Question','Button2') -ne 'Yes') {
             Remove-IsolatedArtifactStage -Stage $stage
             return

@@ -27,6 +27,7 @@ pub(crate) fn apply(workbench: &mut Workbench, context: &mut BrowserContext, sco
         Operation::Fragment => workbench.fragment(scope,rev,request.tab as usize)?,
         Operation::PreviewFrame => workbench.preview_frame(scope,rev,request.start as usize)?,
         Operation::StaticFrame => workbench.static_frame(scope,rev)?,
+        Operation::IsolatedHtmlFrame => workbench.isolated_html_frame(scope,rev)?,
         Operation::SelectResult => workbench.select_result(scope,rev,request.tab as usize)?,
         Operation::ContextInventory | Operation::RemoveContext | Operation::ClearContext => {
             let removed=if matches!(op,Operation::RemoveContext | Operation::ClearContext) {

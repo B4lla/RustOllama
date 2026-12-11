@@ -102,6 +102,7 @@ fn request(root:&Path,cmd:Command)->io::Result<Wire>{
         Command::SelectResult{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::SelectResult},
         Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
         Command::StaticFrame=>Operation::StaticFrame,
+        Command::IsolatedHtmlFrame=>Operation::IsolatedHtmlFrame,
         Command::ContextItems=>Operation::ContextInventory,
         Command::ContextRemove{snapshot,ids}=>{wire.context_snapshot=snapshot;wire.context_ids=ids;Operation::RemoveContext},
         Command::ContextClear{snapshot}=>{wire.context_snapshot=snapshot;Operation::ClearContext},

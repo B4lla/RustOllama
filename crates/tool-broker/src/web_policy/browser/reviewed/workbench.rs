@@ -169,6 +169,34 @@ impl Workbench {
         Ok(frame)
     }
 
+    /// Separate transport for a single reviewed HTML document staged inside
+    /// an offline OS sandbox. Never pass this frame to the static renderer.
+    pub fn isolated_html_frame(&self,scope:&Scope,revision:u64)->io::Result<Value> {
+        self.check(scope,revision)?;
+        let Some(Snapshot::Page {panel,origin,tab})=&self.snapshot else {
+            return Err(failure("no reviewed page"));
+        };
+        let metadata=origin.metadata();
+        let kind=metadata["type"].as_str().ok_or_else(||failure("missing origin"))?;
+        match kind {
+            "imported_local_source" | "imported_loopback_source" => {
+                if metadata["render_kind"]!="code_source" {return Err(failure("not reviewed HTML"));}
+            }
+            "imported_remote_receipt" => {
+                if metadata["media"]!="text/html" {return Err(failure("not reviewed HTML"));}
+            }
+            _=>return Err(failure("unsupported origin")),
+        }
+        let path=metadata["path"].as_str().ok_or_else(||failure("missing reviewed path"))?;
+        let hash=metadata["document_sha256"].as_str().ok_or_else(||failure("missing source digest"))?;
+        let source=panel.isolated_html_source(*tab,path,super::sha(hash)?).map_err(|e|failure(e.code()))?;
+        let frame=json!({"schema":1,"type":"reviewed_offline_html","revision":revision,
+            "path":path,"sha256":hash,"source":source,"origin":metadata,
+            "network_authorized":false,"host_execution_authorized":false});
+        if serde_json::to_vec(&frame)?.len()>512*1024 {return Err(failure("isolated HTML frame too large"));}
+        Ok(frame)
+    }
+
     /// Search the exact inert source, including local HTML, without evaluating it.
     pub fn find_source(&self, scope: &Scope, revision: u64, query: &str) -> io::Result<Value> {
         self.check(scope, revision)?;
