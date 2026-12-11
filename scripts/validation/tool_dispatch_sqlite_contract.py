@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA recursive_triggers=ON")
     db.executescript(SQL)
+    rejected(db, "INSERT INTO tool_permission_v1 VALUES('owner','ws',1,'[]')")
     db.execute("INSERT INTO tool_permission_v1 VALUES('owner','ws',0,'[]')")
     rejected(db, "UPDATE tool_permission_v1 SET revision=2")
     db.execute("UPDATE tool_permission_v1 SET revision=1")
@@ -45,9 +46,22 @@ with tempfile.TemporaryDirectory() as tmp:
     rejected(db, "DELETE FROM tool_intent_v1 WHERE fingerprint=?", (a,))
     rejected(db, insert, (a, 'chat', 2))
     db.execute(insert, (b, 'chat', 2))
-    rows = db.execute("SELECT rowid, fingerprint FROM tool_intent_v1 WHERE owner=? AND workspace=? AND project=? AND conversation=? AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT ?", ('owner','ws','','chat',None,None,2)).fetchall()
+    # REPLACE must not erase a tombstone or bypass the unresolved/evidence indexes,
+    # even with recursive triggers disabled on a cooperating test connection.
+    db.execute("PRAGMA recursive_triggers=OFF")
+    rejected(db, "INSERT OR REPLACE INTO tool_permission_v1 VALUES('owner','ws',0,'[]')")
+    replace = insert.replace("INSERT INTO", "INSERT OR REPLACE INTO", 1)
+    rejected(db, replace, (a, 'chat', 2))
+    rejected(db, replace, (bytes([4])*32, 'chat', 2))
+    rejected(db, terminal.replace("UPDATE ", "UPDATE OR REPLACE ", 1), ('ambiguous', 'e1', c))
+    history = "SELECT sequence, fingerprint FROM tool_intent_v1 WHERE owner=? AND workspace=? AND project=? AND conversation=? AND (? IS NULL OR sequence < ?) ORDER BY sequence DESC LIMIT ?"
+    params = ('owner','ws','','chat')
+    rows = db.execute(history, (*params,None,None,2)).fetchall()
     assert [r[1] for r in rows] == [b, a]
+    db.execute("VACUUM")
+    assert db.execute(history, (*params,None,None,2)).fetchall() == rows
+    assert db.execute(history, (*params,rows[0][0],rows[0][0],1)).fetchall() == rows[1:]
     assert db.execute("PRAGMA integrity_check").fetchone() == ('ok',)
     assert not db.execute("PRAGMA foreign_key_check").fetchall()
     db.close()
-print(f"PASS SQLite {sqlite3.sqlite_version}: CAS, scope, restart, duplicate, immutable terminal, revocation, pagination, integrity")
+print(f"PASS SQLite {sqlite3.sqlite_version}: CAS, scope, restart, duplicate, immutable terminal, revocation, stable pagination, REPLACE, integrity")

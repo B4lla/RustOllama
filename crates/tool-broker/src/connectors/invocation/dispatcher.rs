@@ -185,6 +185,7 @@ pub struct Dispatcher<J> {
     permissions: Permissions,
     journal: J,
     unresolved: Option<Intent>,
+    committed: usize,
     blocked: bool,
 }
 impl<J: Journal> Dispatcher<J> {
@@ -192,13 +193,16 @@ impl<J: Journal> Dispatcher<J> {
         let gate = Gate::new(manager, run)?;
         let permissions = journal.load_permissions(&gate.scope).map_err(|_| Error::Journal)?;
         if !permissions.same_root(&gate.scope) { return Err(Error::Denied); }
-        Ok(Self { gate, permissions, journal, unresolved: None, blocked: false })
+        Ok(Self { gate, permissions, journal, unresolved: None, committed: 0, blocked: false })
     }
     pub fn phase(&self) -> Phase { self.gate.phase() }
     pub fn permission_revision(&self) -> u64 { self.permissions.revision() }
-    pub fn records(&self) -> &[Output] { self.gate.records() }
+    /// Only records accepted by the durable journal, not tentative gate state.
+    pub fn records(&self) -> &[Output] { &self.gate.records()[..self.committed] }
     pub fn journal(&self) -> &J { &self.journal }
-    pub fn blocked(&self) -> bool { self.blocked || self.unresolved.is_some() || self.gate.phase() == Phase::Unknown }
+    fn locally_blocked(&self) -> bool { self.blocked || self.unresolved.is_some() || self.gate.phase() == Phase::Unknown }
+    /// Treat a failed durable lookup as blocked too, including after restart.
+    pub fn blocked(&self) -> bool { self.locally_blocked() || !matches!(self.journal.is_clear(&self.gate.scope), Ok(true)) }
     fn current_policy(&self) -> Result<(), Error> {
         let current = self.journal.load_permissions(&self.gate.scope).map_err(|_| Error::Journal)?;
         if !current.same_root(&self.gate.scope) || current.revision != self.permissions.revision || current.rules != self.permissions.rules {
@@ -217,7 +221,7 @@ impl<J: Journal> Dispatcher<J> {
         Ok(self.permissions.revision)
     }
     fn ready(&self) -> Result<(), Error> {
-        if self.blocked() || !self.journal.is_clear(&self.gate.scope).map_err(|_| Error::Journal)? {
+        if self.locally_blocked() || !self.journal.is_clear(&self.gate.scope).map_err(|_| Error::Journal)? {
             return Err(Error::Unresolved);
         }
         self.current_policy()
@@ -411,6 +415,7 @@ impl<J: Journal> Dispatcher<J> {
             self.blocked = true;
             return Err(Error::Journal);
         }
+        self.committed = self.gate.records().len();
         self.unresolved = None;
         self.blocked = false;
         Ok(output)

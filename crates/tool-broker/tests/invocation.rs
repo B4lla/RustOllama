@@ -425,6 +425,7 @@ mod dispatcher_contract {
         assert_eq!(dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || 4), Err(dp::Error::Journal));
         assert!(dispatch.blocked());
         assert!(dispatch.journal().pending.is_some());
+        assert!(dispatch.records().is_empty());
         assert_eq!(dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 5, 20), Err(dp::Error::Unresolved));
     }
 }

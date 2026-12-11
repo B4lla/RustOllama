@@ -192,7 +192,7 @@ impl SqliteJournal {
             // Require explicit provisioning, never mistake missing root for an empty history.
             self.load_policy_on(&mut db,scope).await?;
             let rows: Vec<AuditRow>=sqlx::query_as(
-                "SELECT rowid,fingerprint,run,call_id,revision,outcome,evidence,output_hash,output_bytes FROM tool_intent_v1 WHERE owner=? AND workspace=? AND project=? AND conversation=? AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT ?")
+                "SELECT sequence,fingerprint,run,call_id,revision,outcome,evidence,output_hash,output_bytes FROM tool_intent_v1 WHERE owner=? AND workspace=? AND project=? AND conversation=? AND (? IS NULL OR sequence < ?) ORDER BY sequence DESC LIMIT ?")
                 .bind(scope.owner.as_str()).bind(scope.workspace.as_str()).bind(project(scope)).bind(conversation)
                 .bind(before).bind(before).bind(i64::try_from(limit+1).map_err(|_|JournalError)?)
                 .fetch_all(&mut db).await.map_err(|_|JournalError)?;

@@ -8,7 +8,8 @@ CREATE TABLE tool_permission_v1 (
 ) STRICT;
 
 CREATE TABLE tool_intent_v1 (
-    fingerprint BLOB PRIMARY KEY NOT NULL CHECK (length(fingerprint) = 32),
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint BLOB UNIQUE NOT NULL CHECK (length(fingerprint) = 32),
     owner TEXT NOT NULL,
     workspace TEXT NOT NULL,
     project TEXT NOT NULL,
@@ -37,7 +38,11 @@ CREATE UNIQUE INDEX tool_intent_v1_evidence
     ON tool_intent_v1(owner, workspace, evidence) WHERE evidence IS NOT NULL;
 
 -- Append-only intent/terminal metadata; no in-place identity changes or replay.
-CREATE INDEX tool_intent_v1_history ON tool_intent_v1(owner, workspace, project, conversation);
+CREATE INDEX tool_intent_v1_history ON tool_intent_v1(owner, workspace, project, conversation, sequence);
+CREATE TRIGGER tool_permission_v1_insert BEFORE INSERT ON tool_permission_v1
+WHEN NEW.revision != 0 OR json_array_length(NEW.rules) != 0 OR EXISTS (
+    SELECT 1 FROM tool_permission_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace)
+BEGIN SELECT RAISE(ABORT, 'invalid policy provisioning'); END;
 CREATE TRIGGER tool_permission_v1_update BEFORE UPDATE ON tool_permission_v1
 WHEN NEW.owner IS NOT OLD.owner OR NEW.workspace IS NOT OLD.workspace
     OR NEW.revision != OLD.revision + 1
@@ -47,14 +52,18 @@ BEGIN SELECT RAISE(ABORT, 'policy deletion prohibited'); END;
 CREATE TRIGGER tool_intent_v1_insert BEFORE INSERT ON tool_intent_v1
 WHEN NEW.outcome IS NOT NULL OR NEW.revision IS NOT (
     SELECT revision FROM tool_permission_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace)
+    OR EXISTS (SELECT 1 FROM tool_intent_v1 WHERE fingerprint=NEW.fingerprint OR sequence=NEW.sequence)
+    OR EXISTS (SELECT 1 FROM tool_intent_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace
+        AND project=NEW.project AND conversation=NEW.conversation AND outcome IS NULL)
 BEGIN SELECT RAISE(ABORT, 'invalid intent admission'); END;
 CREATE TRIGGER tool_intent_v1_update BEFORE UPDATE ON tool_intent_v1
 WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL
-    OR NEW.rowid IS NOT OLD.rowid OR NEW.fingerprint IS NOT OLD.fingerprint
+    OR NEW.sequence IS NOT OLD.sequence OR NEW.fingerprint IS NOT OLD.fingerprint
     OR NEW.owner IS NOT OLD.owner OR NEW.workspace IS NOT OLD.workspace
     OR NEW.project IS NOT OLD.project OR NEW.conversation IS NOT OLD.conversation
     OR NEW.run IS NOT OLD.run OR NEW.call_id IS NOT OLD.call_id
     OR NEW.revision IS NOT OLD.revision OR NEW.intent IS NOT OLD.intent
+    OR EXISTS (SELECT 1 FROM tool_intent_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace AND evidence=NEW.evidence)
     OR (NEW.outcome != 'ambiguous' AND NEW.revision IS NOT (
         SELECT revision FROM tool_permission_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace))
 BEGIN SELECT RAISE(ABORT, 'invalid terminal transition'); END;
