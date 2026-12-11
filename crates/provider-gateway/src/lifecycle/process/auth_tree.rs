@@ -34,6 +34,7 @@ impl Tree {
         if let Some(job) = &mut self.job {
             if job.fingerprint() != _fingerprint { return Err(Error::Review); }
             job.require_empty()?;
+            job.verify_gate()?;
         }
         Ok(())
     }
@@ -41,6 +42,8 @@ impl Tree {
         _cwd: &std::path::Path) -> Result<tokio::process::Command, Error> {
         #[cfg(target_os = "linux")]
         if let Some(group) = &self.group { return group.command(executable, _expected, _profile, _cwd); }
+        #[cfg(windows)]
+        if let Some(job) = &self.job { return job.command(executable, _expected, _profile, _cwd); }
         let mut command = tokio::process::Command::new(executable);
         command.arg("app-server");
         Ok(command)
@@ -48,6 +51,19 @@ impl Tree {
     #[cfg(target_os = "linux")]
     pub(super) fn has_pre_exec_gate(&self) -> bool {
         self.group.as_ref().is_some_and(|group| group.has_gate())
+    }
+    #[cfg(windows)]
+    pub(super) fn has_pre_exec_gate(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.has_gate())
+    }
+    pub(super) async fn release_gate(&mut self, _child: &mut Child,
+        _input: &mut tokio::process::ChildStdin, _output: &mut tokio::process::ChildStdout,
+        _wall: Instant) -> Result<(), Error> {
+        #[cfg(windows)]
+        if let Some(job) = &mut self.job {
+            return job.release_gate(_child, _input, _output, _wall).await;
+        }
+        Ok(())
     }
     pub(super) fn attach(&mut self, _child: &mut Child) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
@@ -79,7 +95,11 @@ impl Tree {
         #[cfg(target_os = "linux")]
         let group = self.group.as_mut().map_or(Ok(()), |g| g.kill());
         #[cfg(windows)]
-        if let Some(job) = &mut self.job { job.request_close(); }
+        if let Some(job) = &mut self.job {
+            // Readback is possible only before the last handle closes.
+            let _ = job.observe_empty();
+            job.request_close();
+        }
         let direct = if child.try_wait().map_err(|_| Error::Io)?.is_none() {
             if child.start_kill().is_err() && child.try_wait().map_err(|_| Error::Io)?.is_none() {
                 Err(Error::Io)

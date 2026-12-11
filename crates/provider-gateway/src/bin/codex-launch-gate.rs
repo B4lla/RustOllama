@@ -150,9 +150,99 @@ mod linux {
     }
 }
 
+#[cfg(windows)]
+mod windows {
+    use sha2::{Digest as _, Sha256};
+    use std::{fs::{self, File}, io::{self, Read, Write},
+        path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
+    const MAX_EXECUTABLE: u64 = 512 * 1024 * 1024;
+    const RELEASE: &[u8;8] = b"RACDX01!";
+    const ACK: &[u8;8] = b"RACDXOK!";
+    fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid launch gate") }
+    fn digest(value: std::ffi::OsString) -> io::Result<[u8;32]> {
+        let value = value.to_str().ok_or_else(invalid)?;
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+        let mut result = [0;32];
+        for (i, byte) in result.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[2*i..2*i+2],16).map_err(|_| invalid())?;
+        }
+        if result == [0;32] { return Err(invalid()); }
+        Ok(result)
+    }
+    fn verify_binary(path: &Path, expected: [u8;32], deadline: Instant) -> io::Result<()> {
+        if !path.is_absolute() || fs::canonicalize(path)? != path
+            || !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            || !fs::symlink_metadata(path)?.is_file() || std::env::current_exe()? == path {
+            return Err(invalid());
+        }
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_EXECUTABLE { return Err(invalid()); }
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut bytes = [0;65536];
+        loop {
+            if Instant::now() >= deadline { return Err(invalid()); }
+            let n = file.read(&mut bytes)?;
+            if n == 0 { break; }
+            total += n as u64;
+            if total > MAX_EXECUTABLE { return Err(invalid()); }
+            hash.update(&bytes[..n]);
+        }
+        let actual: [u8;32] = hash.finalize().into();
+        if actual != expected || total != meta.len() || fs::metadata(path)?.len() != total {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn release_matches(frame: &[u8;40], fingerprint: [u8;32]) -> bool {
+        &frame[..8] == RELEASE && frame[8..] == fingerprint
+    }
+    pub fn run() -> io::Result<i32> {
+        let mut args = std::env::args_os().skip(1);
+        let target = PathBuf::from(args.next().ok_or_else(invalid)?);
+        let expected = digest(args.next().ok_or_else(invalid)?)?;
+        let fingerprint = digest(args.next().ok_or_else(invalid)?)?;
+        if args.next().is_some() { return Err(invalid()); }
+        // The parent writes only this frame, after assigning this process
+        // to the job. No RPC bytes may arrive until the acknowledgment.
+        let mut frame = [0;40];
+        std::io::stdin().read_exact(&mut frame)?;
+        if !release_matches(&frame, fingerprint) { return Err(invalid()); }
+        verify_binary(&target, expected, Instant::now() + Duration::from_secs(3))?;
+        {
+            let mut out = std::io::stdout().lock();
+            out.write_all(ACK)?;
+            out.flush()?;
+        }
+        // Windows cannot exec in place. The helper stays alive and waits
+        // on its one child, which inherits the job and original stdio.
+        let status = Command::new(&target).arg("app-server")
+            .stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::null())
+            .status()?;
+        Ok(status.code().unwrap_or(125))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn release_is_exact_and_fingerprint_bound() {
+            let mut frame = [0;40];
+            frame[..8].copy_from_slice(RELEASE);
+            frame[8..].copy_from_slice(&[7;32]);
+            assert!(release_matches(&frame, [7;32]));
+            assert!(!release_matches(&frame, [8;32]));
+            frame[0] = 0;
+            assert!(!release_matches(&frame, [7;32]));
+        }
+    }
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     if linux::run().is_ok() { return; }
+    #[cfg(windows)]
+    if let Ok(code) = windows::run() { std::process::exit(code); }
     // Never log executable/profile paths, environment or provider data.
     std::process::exit(125);
 }

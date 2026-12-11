@@ -6,7 +6,9 @@
 //! independent host cleanup review is still mandatory after direct exit.
 use super::Error;
 use crate::lifecycle::Digest;
-use tokio::process::Child;
+use std::path::{Path, PathBuf};
+use tokio::{process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncReadExt, AsyncWriteExt}, time::{Instant, timeout_at}};
 use win32job::{ExtendedLimitInfo, Job};
 
 /// Principal-only verification of the exact launch intent. The caller
@@ -19,11 +21,29 @@ pub struct Review {
     pub handle_isolation_verified: bool,
     pub parent_job_compatible: bool,
 }
+/// Reviewed helper artifact and immutable installation. The parent holds
+/// the anonymous job and releases the helper only after exact membership.
+pub struct GateReview {
+    pub fingerprint: Digest,
+    pub executable: PathBuf,
+    pub digest: Digest,
+    pub release_verified: bool,
+    pub immutable_paths_verified: bool,
+}
+struct Gate { executable: PathBuf, digest: Digest }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateState { Waiting, Attempted, Released }
+const RELEASE: &[u8; 8] = b"RACDX01!";
+const ACK: &[u8; 8] = b"RACDXOK!";
+
 pub struct Group {
     job: Option<Job>,
     fingerprint: Digest,
     attached: bool,
     closed: bool,
+    gate: Option<Gate>,
+    gate_state: GateState,
+    empty_observed: bool,
 }
 impl Group {
     pub fn new(review: Review) -> Result<Self, Error> {
@@ -35,11 +55,98 @@ impl Group {
         // Fresh anonymous job, only kill-on-close requested. Never enable
         // either breakaway flag; raw job handles never leave this module.
         let job = Job::create_with_limit_info(&limits).map_err(|_| Error::Io)?;
-        let group = Self { job: Some(job), fingerprint: review.fingerprint, attached: false, closed: false };
+        let group = Self { job: Some(job), fingerprint: review.fingerprint, attached: false, closed: false, gate: None, gate_state: GateState::Waiting, empty_observed: false };
         group.require_empty()?;
         Ok(group)
     }
     pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
+        if review.fingerprint != self.fingerprint || review.digest == [0;32]
+            || !review.release_verified || !review.immutable_paths_verified
+            || self.attached || self.closed || self.gate.is_some() {
+            return Err(Error::Review);
+        }
+        let executable = super::canonical(&review.executable, true)?;
+        if executable != review.executable
+            || !executable.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            || super::hash_file(&executable)? != review.digest {
+            return Err(Error::ChangedExecutable);
+        }
+        self.gate = Some(Gate { executable, digest: review.digest });
+        Ok(self)
+    }
+    pub(super) fn has_gate(&self) -> bool { self.gate.is_some() }
+    pub(super) fn verify_gate(&self) -> Result<(), Error> {
+        if let Some(gate) = &self.gate {
+            if super::canonical(&gate.executable, true)? != gate.executable
+                || super::hash_file(&gate.executable)? != gate.digest {
+                return Err(Error::ChangedExecutable);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn command(&self, executable: &Path, expected: Digest, profile: &Path, cwd: &Path)
+        -> Result<Command, Error> {
+        let Some(gate) = &self.gate else {
+            let mut command = Command::new(executable);
+            command.arg("app-server");
+            return Ok(command);
+        };
+        if &gate.executable == executable || gate.executable.starts_with(profile)
+            || gate.executable.starts_with(cwd) || expected == [0;32] {
+            return Err(Error::Review);
+        }
+        let hex = |digest: Digest| digest.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let mut command = Command::new(&gate.executable);
+        command.arg(executable).arg(hex(expected)).arg(hex(self.fingerprint));
+        Ok(command)
+    }
+    /// Private stdio handshake. No RPC is sent until the helper has
+    /// consumed exactly the release frame and acknowledged it. The
+    /// helper is already a member of this exact anonymous job.
+    pub(super) async fn release_gate(&mut self, child: &mut Child,
+        input: &mut ChildStdin, output: &mut ChildStdout, wall: Instant) -> Result<(), Error> {
+        if self.gate.is_none() { return Ok(()); }
+        if self.gate_state != GateState::Waiting || Instant::now() >= wall {
+            return Err(Error::State);
+        }
+        self.check_member(child)?;
+        self.gate_state = GateState::Attempted;
+        let mut frame = [0;40];
+        frame[..8].copy_from_slice(RELEASE);
+        frame[8..].copy_from_slice(&self.fingerprint);
+        let mut reply = [0;8];
+        let result = timeout_at(wall, async {
+            input.write_all(&frame).await?;
+            input.flush().await?;
+            output.read_exact(&mut reply).await?;
+            Ok::<(), std::io::Error>(())
+        }).await;
+        let result = match result {
+            Ok(Ok(())) if &reply == ACK && Instant::now() < wall => self.check_member(child),
+            Ok(Ok(())) => Err(Error::Review),
+            Ok(Err(_)) => Err(Error::Io),
+            Err(_) => Err(Error::Timeout),
+        };
+        if let Err(e) = result {
+            self.request_close();
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        self.gate_state = GateState::Released;
+        Ok(())
+    }
+    /// A positive empty observation while the job is still owned is
+    /// stronger than closing the handle. Never infer it after close.
+    pub(super) fn observe_empty(&mut self) -> Result<bool, Error> {
+        if !self.attached || self.closed { return Err(Error::State); }
+        let empty = self.job.as_ref().ok_or(Error::State)?
+            .query_process_id_list().map_err(|_| Error::Io)?.is_empty();
+        self.empty_observed |= empty;
+        Ok(empty)
+    }
+    pub(super) fn empty_observed(&self) -> bool { self.empty_observed }
+
     pub(super) fn require_empty(&self) -> Result<(), Error> {
         if self.attached || self.closed { return Err(Error::State); }
         let job = self.job.as_ref().ok_or(Error::State)?;
