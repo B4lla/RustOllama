@@ -550,3 +550,57 @@ fn route_is_immutable_and_direct_resume_cannot_bypass_bound_delivery(){
         Err(b::consumer::AnswerError::Block(b::Error::Conflict))));
     assert!(h.question().is_some());
 }
+
+fn client_call(client:&b::client::ClientSession,c:&mut b::conversation::Conversation,h:&mut Harness,now:u64,
+    action:serde_json::Value)->serde_json::Value{
+    let request=serde_json::json!({"version":1,"request":"test","action":action});
+    let raw=serde_json::to_vec(&request).unwrap();
+    serde_json::from_slice(&client.dispatch(c,h,now,&raw).unwrap()).unwrap()
+}
+#[test]
+fn client_wire_roundtrip_form_and_historical_privacy(){
+    use b::{client::ClientSession,conversation::Conversation};
+    use serde_json::json;
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    form(&mut h);
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    let client=ClientSession::new(&c,&h,&owner()).unwrap();
+    let list=client_call(&client,&mut c,&mut h,3,json!({"op":"list","after_turn":0,"limit":1}));
+    let target=list["data"]["turns"][0]["blocks"][0].clone();
+    let view=client_call(&client,&mut c,&mut h,3,json!({"op":"get","target":target.clone()}));
+    assert_eq!(view["data"]["content"]["interactive"],true);
+    let response=client_call(&client,&mut c,&mut h,4,json!({"op":"edit_form","target":target.clone(),
+        "version":0,"event":"edit","edits":[{"question":"mode","value":{"type":"single","value":"b"}},
+        {"question":"count","value":{"type":"number","value":3}},
+        {"question":"note","value":{"type":"text","value":"private-answer"}}],"submit":true}));
+    assert_eq!(response["data"]["status"],"answered");
+    let stale=client_call(&client,&mut c,&mut h,4,json!({"op":"cancel_form","target":target.clone(),"version":0}));
+    assert_eq!(stale["error"],"stale");
+    c.resume(&q,&owner(),&mut h,5,1,P,EvidenceId::parse("resume").unwrap(),true).unwrap();
+    let history=client_call(&client,&mut c,&mut h,5,json!({"op":"get","target":target}));
+    assert_eq!(history["data"]["content"]["status"],"resumed");
+    assert_eq!(history["data"]["content"]["interactive"],false);
+    assert!(history["data"]["content"]["values"].is_null());
+    assert!(!history.to_string().contains("private-answer"));
+}
+#[test]
+fn client_wire_rejects_identity_claims_stale_targets_and_wrong_session(){
+    use b::{client::{ClientSession,WireError},conversation::Conversation};
+    use serde_json::json;
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    h.begin_model(2,10,10).unwrap();
+    c.ingest(&h,&owner(),2,1,"metric",1,"m",METRIC,&[]).unwrap();
+    let client=ClientSession::new(&c,&h,&owner()).unwrap();
+    let list=client_call(&client,&mut c,&mut h,2,json!({"op":"list","after_turn":0,"limit":1}));
+    let target=list["data"]["turns"][0]["blocks"][0].clone();
+    let copy=client_call(&client,&mut c,&mut h,2,json!({"op":"copy","target":target.clone(),"code":false}));
+    assert_eq!(copy["ok"],true);
+    c.ingest(&h,&owner(),2,1,"metric",2,"m2",METRIC,&[]).unwrap();
+    let stale=client_call(&client,&mut c,&mut h,2,json!({"op":"copy","target":target,"code":false}));
+    assert_eq!(stale["error"],"stale");
+    let claim=br#"{"version":1,"request":"test","owner":"owner","action":{"op":"list","after_turn":0,"limit":1}}"#;
+    assert_eq!(client.dispatch(&mut c,&mut h,2,claim),Err(WireError::Invalid));
+    let mut foreign=harness("other");let mut foreign_c=Conversation::new(&foreign).unwrap();
+    assert_eq!(client.dispatch(&mut foreign_c,&mut foreign,2,b"{}"),Err(WireError::Identity));
+    assert_eq!(client.dispatch(&mut c,&mut h,2,&vec![0;b::client::MAX_REQUEST_BYTES+1]),Err(WireError::Size));
+}
