@@ -1,6 +1,6 @@
 //! F24 bridge from completed worklists and authenticated raw receipts to
 //! existing speed/capacity evaluators. No invented measurements or runtime I/O.
-use super::{self, capacity, runner, Budget, Capability, Eligible, Goal, Kind, Manifest,
+use super::{ capacity, runner, Budget, Capability, Eligible, Goal, Kind, Manifest,
     Pair, Sample, Soak};
 use crate::experiments::{Experiment, ExperimentPolicy, Measurement, Strategy, Workload};
 use crate::transport::{Digest, Trial};

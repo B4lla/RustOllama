@@ -1,7 +1,7 @@
 //! F24 catalog, reviewed settings and F21 ledger integration.
 //! The caller authenticates evidence, owns the sole scheduler/registry and
 //! obtains actual physical reservations before sending any runtime command.
-use super::{self, Capability, Goal, Key, Manifest, Review, State, Support};
+use super::{ Capability, Goal, Key, Manifest, Review, State, Support};
 use super::registry::{self, Decision, Entry, Registry, Store};
 use crate::{planning, transport::Digest};
 use std::collections::{BTreeMap, BTreeSet};

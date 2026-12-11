@@ -1,7 +1,7 @@
 //! F24 durable backend coordinator. Reuses the existing F21 Ledger and
 //! SQLite Journal. The host owns the single global ledger, process supervisor,
 //! physical leases, authenticated receipts and instance lease. No UI or RPC.
-use super::{self, codec, integration::{Catalog, Settings, Mode, MAX_DEMANDS},
+use super::{ codec, integration::{Catalog, Settings, Mode, MAX_DEMANDS},
     registry::{self, Reservation}, sqlite, Capability, Manifest, Review, State};
 use crate::{planning, transport::Digest};
 use std::collections::{BTreeMap, BTreeSet};

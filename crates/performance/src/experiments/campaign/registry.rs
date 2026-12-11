@@ -1,7 +1,7 @@
 //! Versioned, bounded experiment journal and opt-in admission. The production
 //! store must authenticate records, enforce append CAS and be crash durable.
 //! No filesystem/SQL implementation, scheduler dispatch or runtime effects.
-use super::{self, capacity, Capability, Eligible, Goal, Key, Manifest, Review, State};
+use super::{ capacity, Capability, Eligible, Goal, Key, Manifest, Review, State};
 use crate::transport::Digest;
 
 pub const JOURNAL_VERSION: u16 = 1;

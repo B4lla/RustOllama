@@ -1,7 +1,7 @@
 //! Optional SQLx adapter over the instance's existing SQLite pool. Schema is
 //! owned by the central migration process; this module never creates a DB.
 //! A single authenticated daemon owner must hold the global instance lease.
-use super::{self, capacity, codec, integration, registry, Capability, Eligible, Manifest, Review};
+use super::{ capacity, codec, integration, registry, Capability, Eligible, Manifest, Review};
 use crate::transport::Digest;
 use sqlx::SqlitePool;
 

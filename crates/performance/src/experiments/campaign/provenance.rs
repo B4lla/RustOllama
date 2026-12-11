@@ -1,7 +1,7 @@
 //! F24 provenance verification against independently authenticated node
 //! identities and scoped CAS artifacts. No TLS implementation or new CAS.
 //! The daemon supplies a bounded read/identity snapshot from F19/F23.
-use super::{self, codec, collector, runner};
+use super::{ codec, collector, runner};
 use crate::transport::Digest;
 use serde::{Serialize,Deserialize};
 use std::collections::BTreeSet;

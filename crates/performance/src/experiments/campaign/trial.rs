@@ -1,7 +1,7 @@
 //! D196/D202 trial-only supervisor. One shared F21 ledger, scoped SQLite
 //! intent records, runtime-neutral adapter. No network, UI or product activation.
 //! The daemon must own the global lease and authenticate all physical receipts.
-use super::{self,adapter::{self,Adapter},codec,collector::Raw,integration::{Catalog,Settings,Mode,MAX_DEMANDS},
+use super::{adapter::{self,Adapter},codec,collector::Raw,integration::{Catalog,Settings,Mode,MAX_DEMANDS},
     provenance,runner,Manifest,Kind};
 use crate::{planning,transport::Digest};
 use serde::{Serialize,Deserialize};

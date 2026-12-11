@@ -1,6 +1,6 @@
 //! F24 reviewable campaigns. No process, network, scheduler or activation I/O.
 //! All evidence references must be authenticated and resolved by the host.
-use super::{self, Experiment, ExperimentPolicy, Measurement, Outcome, Strategy};
+use super::{ Experiment, ExperimentPolicy, Measurement, Outcome, Strategy};
 use crate::transport::Digest;
 use std::collections::BTreeSet;
 

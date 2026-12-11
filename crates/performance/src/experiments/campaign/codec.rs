@@ -1,6 +1,6 @@
 //! F24 versioned canonical artifacts. SHA-256 provides content integrity,
 //! not node identity; the authority must independently authenticate provenance.
-use super::{self, collector, integration, registry, Capability};
+use super::{ collector, integration, registry, Capability};
 use crate::transport::Digest;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};

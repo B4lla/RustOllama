@@ -15,18 +15,12 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain
         run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
-      - name: Resolve lockfile candidate only if missing
+      - name: Verify committed lockfile
         shell: bash
         run: |
-          if [ ! -f Cargo.lock ]; then
-            cargo +1.85.1 generate-lockfile
-            echo 'F24_LOCKFILE_CANDIDATE_BEGIN'
-            base64 -w 0 Cargo.lock
-            echo
-            echo 'F24_LOCKFILE_CANDIDATE_END'
-            sha256sum Cargo.lock
-          fi
+          git ls-files --error-unmatch -- Cargo.lock
           cargo +1.85.1 metadata --locked --format-version 1 >/dev/null
+          git diff --exit-code HEAD -- Cargo.lock
       - name: Test F24 experimental contracts
         run: cargo +1.85.1 test --locked -p ai-performance --features sqlite-experiments
       - name: Test F24 persistence bridge

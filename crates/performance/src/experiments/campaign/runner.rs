@@ -1,6 +1,6 @@
 //! Deterministic F24 campaign work list with one in-flight step.
 //! A trial-only opt-in is not product activation. Runtime adapters are external.
-use super::{self, Goal, Manifest, Temperature};
+use super::{ Goal, Manifest, Temperature};
 use super::integration::{Catalog, Settings, Mode};
 use crate::transport::Digest;
 use std::collections::BTreeSet;
