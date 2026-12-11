@@ -279,3 +279,21 @@ rotación ni compactación; limita a 4096 registros y reserva espacio de retiro.
 No protege contra rollback de un prefijo válido ni escritores hostiles. La
 ACL, durabilidad efectiva en Windows, autenticación de evidencia, fuente de
 memoria física, integración F21/CAS y supervisión OS siguen pendientes.
+
+## F22 — autorización y fallback durables
+
+RAIPOL01 conserva los registros anteriores y añade tres eventos: autorización
+por digest de la clave alternativa, fallo revisado y admisión secundaria.
+El replay exige mismo trabajo, incarnación, workload, destino autorizado y
+orden temporal. El propietario reserva cinco registros para toda la secuencia
+y sincroniza cada admisión antes del dispatch. `FailureReview` exige una
+referencia positiva de fallo, duración y las tres evidencias de ausencia;
+la reconciliación de ausencia sin fallo sigue siendo terminal desconocida.
+`review_failure` preserva la razón de parada, y la cancelación cooperativa
+marca esa razón antes de cuarentena cuando el helper devuelve Interrupted.
+`fallback` valida el plan original y nuevas observaciones con el catálogo.
+`cancel_job`/`tick` permiten terminar la espera sin ejecutar otro intento.
+El reinicio conserva la admisión pendiente del intento exacto; no se reanuda
+ni reintenta automáticamente. No se convierte un digest en prueba física.
+Cuatro regresiones escritas, no ejecutadas; sigue pendiente la rotación,
+la protección frente a rollback, el supervisor y la integración de producto.

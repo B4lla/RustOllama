@@ -309,3 +309,20 @@ no hay compactación, rotación, protección frente a rollback de un prefijo
 válido ni prueba de durabilidad en Windows. No es un lease físico/distribuido.
 La ruta durable sólo admite intentos primarios auxiliares (sin fallback);
 los demás caminos de laboratorio no adquieren este diario automáticamente.
+
+### Fallback durable (ampliación de RAIPOL01)
+
+Se elimina la restricción anterior a intentos primarios: el diario conserva
+la codificación anterior y añade eventos de autorización del alternativo,
+fallo revisado y admisión secundaria. Se reservan cinco registros antes de
+admitir un plan con fallback. La lectura nueva acepta registros primarios
+anteriores; un lector antiguo no debe abrir un diario con los nuevos eventos.
+`DurablePool::review_failure` requiere fallo positivo autenticado, duración
+y ausencia revisada del árbol, driver y pool; una ausencia desconocida por
+sí sola no permite reintento. `fallback` vuelve a comprobar clave aprobada,
+workload y observaciones nuevas, y sincroniza el segundo intento antes de
+entregar el launch. La parada explícita no admite fallback. `cancel_job` y
+`tick` permiten cerrar la espera entre intentos. Tras reinicio se exige
+revisión de ausencia del intento que figura activo, nunca se reanuda el
+trabajo ni se despacha el alternativo automáticamente. No elimina las
+limitaciones de autenticación, durabilidad física, rotación ni rollback.

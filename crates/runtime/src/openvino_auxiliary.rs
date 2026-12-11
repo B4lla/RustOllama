@@ -412,7 +412,11 @@ impl Invocation<'_> {
         let run = match result.and_then(|run| control.check().map(|_| run)) {
             Ok(run) => run,
             Err(error) => {
-                ticket.fail().map_err(DispatchError::Gate)?;
+                if error.kind() == io::ErrorKind::Interrupted {
+                    ticket.cancelled().map_err(DispatchError::Gate)?;
+                } else {
+                    ticket.fail().map_err(DispatchError::Gate)?;
+                }
                 return Err(dispatch_error(error));
             }
         };

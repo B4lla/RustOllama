@@ -1,6 +1,6 @@
 //! F22 bounded accelerator attempts and shared-memory fencing. Pure host-side
 //! coordinator: no process, SDK, model download, physical reservation or authority.
-use crate::accelerator::{self, Digest, Key, Observation, Outcome, Receipt, SharedBudget};
+use crate::accelerator::{self, CacheState, Digest, Key, Observation, Outcome, Receipt, SharedBudget};
 use sha2::{Digest as Hash, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,17 @@ pub struct AbsenceReview {
     pub process_tree: Digest,
     pub driver_release: Digest,
     pub pool_release: Digest,
+}
+
+/// Positive host review of a failed attempt, including cleanup and a distinct
+/// authenticated observation of the failure. Mere absence cannot authorize retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureReview {
+    pub absence: AbsenceReview,
+    pub outcome: Outcome,
+    pub failure_evidence: Digest,
+    pub elapsed_ns: u64,
+    pub cache: CacheState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,30 +629,31 @@ impl PoolCoordinator {
         self.active()?.reconcile_absent(fence, evidence, now)
     }
 
-    /// Reconcile an uncertain exact launch using independently authenticated,
-    /// recent host evidence. This does not retry, prove success, or release
-    /// the coordinator automatically. Return a canonical evidence reference
-    /// for the external audit log; the caller must persist it.
-    pub fn reconcile_review(
+    /// Validate the complete current attempt and recent authenticated absence
+    /// references. No state transition is made on invalid review.
+    fn absence_evidence(
         &mut self,
         review: AbsenceReview,
         now: u64,
+        uncertain_only: bool,
     ) -> Result<Digest, Error> {
         self.check_incarnation(review.launch.fence.incarnation)?;
         let session = self.active()?;
-        if session.state != State::Uncertain(review.launch)
-            || session.request.workload != review.workload
-        {
+        let active = match session.state {
+            State::Uncertain(l) => l,
+            State::Starting(l) | State::Running(l) | State::Stopping(l) if !uncertain_only => l,
+            _ => return Err(Error::Evidence),
+        };
+        if active != review.launch || session.request.workload != review.workload {
             return Err(Error::Evidence);
         }
         if !fresh(review.observed_at, now, session.request.max_age)
             || review.observed_at < session.last_time
+            || review.observed_at < session.receipt_not_before
         {
             return Err(Error::Stale);
         }
-        if [review.process_tree, review.driver_release, review.pool_release]
-            .contains(&[0; 32])
-        {
+        if [review.process_tree, review.driver_release, review.pool_release].contains(&[0; 32]) {
             return Err(Error::Evidence);
         }
         let mut hash = Sha256::new();
@@ -658,8 +670,61 @@ impl PoolCoordinator {
         for digest in [review.process_tree, review.driver_release, review.pool_release] {
             hash.update(digest);
         }
+        Ok(hash.finalize().into())
+    }
+
+    /// An absence review without a known failure never allows fallback.
+    pub fn reconcile_review(
+        &mut self,
+        review: AbsenceReview,
+        now: u64,
+    ) -> Result<Digest, Error> {
+        let evidence = self.absence_evidence(review, now, true)?;
+        self.active()?.reconcile_absent(review.launch.fence, evidence, now)?;
+        Ok(evidence)
+    }
+
+    /// Recover a known unsuccessful outcome after independent positive cleanup.
+    /// No successful receipt or effective device is fabricated. A prior stop
+    /// reason remains authoritative, and only the already approved alternate
+    /// may subsequently be considered by the normal routing checks.
+    pub fn review_failure(&mut self, review: FailureReview, now: u64) -> Result<Digest, Error> {
+        let tag = match review.outcome {
+            Outcome::Timeout => 1,
+            Outcome::RuntimeFailure => 2,
+            Outcome::Cancelled => 3,
+            Outcome::Completed => return Err(Error::Evidence),
+        };
+        if review.failure_evidence == [0; 32] || review.elapsed_ns == 0 {
+            return Err(Error::Evidence);
+        }
+        let absence = self.absence_evidence(review.absence, now, false)?;
+        let a = review.absence;
+        let mut hash = Sha256::new();
+        hash.update(b"rustollama:accelerator-failure-review:v1\0");
+        hash.update(absence);
+        hash.update(review.failure_evidence);
+        hash.update(review.elapsed_ns.to_be_bytes());
+        hash.update([tag, match review.cache { CacheState::Cold => 1, CacheState::Warm => 2 }]);
         let evidence = hash.finalize().into();
-        session.reconcile_absent(review.launch.fence, evidence, now)?;
+        let session = self.active()?;
+        if session.state == State::Uncertain(a.launch) {
+            // Only the validated positive failure + absence path may leave
+            // quarantine for an unsuccessful receipt. Preserve stop reason.
+            session.state = State::Stopping(a.launch);
+        }
+        session.report(a.launch.fence, Receipt {
+            requested: a.launch.key,
+            effective: None,
+            workload: a.workload,
+            quality: None,
+            outcome: review.outcome,
+            cleanup_confirmed: true,
+            observed_at: a.observed_at,
+            elapsed_ns: review.elapsed_ns,
+            cache: review.cache,
+            shared_peak_bytes: None,
+        }, now)?;
         Ok(evidence)
     }
 
