@@ -158,3 +158,125 @@ fn real_file_sink_exclusive_creation_and_metadata_recovery() {
     assert!(r.requires_reconciliation);
     std::fs::remove_file(path).unwrap();
 }
+
+
+#[cfg(feature="agent-history-lab")]
+mod history_tests {
+    use super::*;
+    use ai_agent_core::history_projection::{self as history, Error as ProjectionError};
+    use ai_domain::{CorrelationId, Origin, RunEvent, RunEventInput, SessionId, Version};
+    use ai_persistence::Instance;
+
+    fn queued()->RunEvent {
+        RunEvent::new(RunEventInput {
+            owner:OwnerId::parse("owner").unwrap(),run:RunId::parse("run").unwrap(),
+            correlation:CorrelationId::parse("corr").unwrap(),created_ms:102,
+            timestamp_ms:103,sequence:1,version:Version::V1,origin:Origin::Local,state:RunState::Queued,
+        }).unwrap()
+    }
+    fn closed_journal()->Vec<u8> {
+        let s=Sink::default();let mut j=journal(s.clone(),3);
+        let d=dispatch(&mut j,1);
+        j.complete_tool(2,d.binding,R,ev("read"),ToolOutput::Read(b"actual".to_vec())).unwrap();
+        j.cancel(3).unwrap();
+        let bytes=s.0.borrow().0.clone();bytes
+    }
+    async fn database()->(tempfile::TempDir,Instance,SessionId) {
+        let dir=tempfile::tempdir().unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut db=Instance::initialize(dir.path()).await.unwrap();
+        db.bind_local_owner(42,&OwnerId::parse("owner").unwrap()).await.unwrap();
+        let w=WorkspaceId::parse("workspace").unwrap();let p=ProjectId::parse("project").unwrap();
+        let chat=ConversationId::parse("chat").unwrap();let session=SessionId::parse("session").unwrap();
+        db.create_workspace(42,&w).await.unwrap();
+        db.create_project(42,&p,&w).await.unwrap();
+        db.create_conversation(42,&chat,100).await.unwrap();
+        db.bind_conversation_project(42,&chat,&p).await.unwrap();
+        db.create_session(42,&session,&chat,101).await.unwrap();
+        db.append_session_start(42,&session,&queued()).await.unwrap();
+        (dir,db,session)
+    }
+    #[test]
+    fn projection_rejects_live_journal_wrong_identity_and_clock() {
+        let s=Sink::default();let mut j=journal(s.clone(),3);dispatch(&mut j,1);
+        assert!(matches!(history::preview(s.0.borrow().0.as_slice(),&identity(),&queued(),104),
+            Err(ProjectionError::NonTerminal)));
+        let bytes=closed_journal();let mut wrong=identity();wrong.owner="other".into();
+        assert!(matches!(history::preview(bytes.as_slice(),&wrong,&queued(),104),Err(ProjectionError::Identity)));
+        assert!(matches!(history::preview(bytes.as_slice(),&identity(),&queued(),100),Err(ProjectionError::Clock)));
+        assert!(history::preview(&bytes[..bytes.len()-1],&identity(),&queued(),104).is_err());
+    }
+    #[test]
+    fn projection_keeps_pending_effect_uncertainty() {
+        let s=Sink::default();let mut j=journal(s.clone(),3);dispatch(&mut j,1);j.interrupt(2).unwrap();
+        let r=history::preview(s.0.borrow().0.as_slice(),&identity(),&queued(),104).unwrap();
+        assert!(r.requires_reconciliation);
+        assert_eq!(r.events.last().unwrap().state(),RunState::Interrupted);
+        assert_eq!(r.receipt_count,0);
+    }
+    #[tokio::test]
+    async fn terminal_history_import_is_atomic_idempotent_and_durable() {
+        let (dir,mut db,session)=database().await;let bytes=closed_journal();
+        let first=history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),104).await.unwrap();
+        assert_eq!(first.appended,first.event_count-1);
+        assert_eq!(first.receipt_count,1);assert_eq!(first.confirmed_tokens,14);
+        assert!(!first.requires_reconciliation);
+        let repeated=history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),104).await.unwrap();
+        assert_eq!(repeated.appended,0);
+        db.close().await;
+        let db=Instance::open(dir.path()).await.unwrap();
+        let events=db.events_after(queued().owner(),queued().run(),0,1024).await.unwrap();
+        let states:Vec<_>=events.iter().map(|r|r.event.state()).collect();
+        assert_eq!(states,vec![RunState::Queued,RunState::Model,RunState::ToolRequest,
+            RunState::RunningTool,RunState::Model,RunState::Cancelled]);
+        db.close().await;
+        Instance::check(dir.path()).await.unwrap();
+    }
+    #[tokio::test]
+    async fn wrong_principal_session_or_project_never_appends() {
+        let (_dir,mut db,session)=database().await;let bytes=closed_journal();
+        assert!(history::import(&mut db,43,&session,bytes.as_slice(),&identity(),&queued(),104).await.is_err());
+        assert!(history::import(&mut db,42,&SessionId::parse("other").unwrap(),bytes.as_slice(),&identity(),&queued(),104).await.is_err());
+        let s=Sink::default();
+        let scope=Scope { owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
+            project:Some(ProjectId::parse("other").unwrap()),conversation:Some(ConversationId::parse("chat").unwrap()) };
+        let h=Harness::new(RunId::parse("run").unwrap(),scope,R,
+            Limits { model_steps:30,tool_calls:30,total_tokens:2000,deadline_ms:1000,repeats:16 },
+            [ToolKind::Read].into_iter().collect(),Default::default(),false).unwrap();
+        // Construct another actual journal with a different project, not
+        // a forged Recovery or modified checksum.
+        let mut j=JournaledSession::new(h,ReviewPolicy { retry_budget:2,cycle_repeats:2,required_profiles:Default::default() },
+            s.clone(),RetryPolicy { initial_ms:10,max_ms:20,max_consecutive:3 },0).unwrap();
+        j.cancel(1).unwrap();
+        let mut wrong=identity();wrong.project=Some("other".into());
+        let other=s.0.borrow().0.clone();
+        assert!(history::import(&mut db,42,&session,other.as_slice(),&wrong,&queued(),104).await.is_err());
+        assert_eq!(db.events_after(queued().owner(),queued().run(),0,10).await.unwrap().len(),1);
+    }
+    #[tokio::test]
+    async fn conflicting_existing_prefix_never_overwrites_or_partially_imports() {
+        let (_dir,mut db,session)=database().await;let bytes=closed_journal();
+        let conflict=RunEvent::new(RunEventInput {
+            owner:queued().owner().clone(),run:queued().run().clone(),correlation:queued().correlation().clone(),
+            created_ms:102,timestamp_ms:104,sequence:2,version:Version::V1,origin:Origin::Local,
+            state:RunState::Preparing,
+        }).unwrap();
+        db.append_event(&conflict).await.unwrap();
+        assert!(history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),104).await.is_err());
+        let rows=db.events_after(queued().owner(),queued().run(),0,10).await.unwrap();
+        assert_eq!(rows.len(),2);assert_eq!(rows[1].event,conflict);
+    }
+    #[tokio::test]
+    async fn exact_prefix_extends_and_later_conflicting_history_is_rejected() {
+        let (_dir,mut db,session)=database().await;let bytes=closed_journal();
+        let preview=history::preview(bytes.as_slice(),&identity(),&queued(),104).unwrap();
+        db.append_event(&preview.events[1]).await.unwrap();
+        let imported=history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),104).await.unwrap();
+        assert_eq!(imported.appended,preview.events.len()-2);
+        // Same journal with a different UTC anchor is not an exact replay.
+        assert!(history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),105).await.is_err());
+    }
+}

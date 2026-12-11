@@ -103,3 +103,5 @@ F06a: puente opt-in a Pool F02 y HTTP/SSE loopback de llama-server ya aprovision
 F06a: puente manual opt-in a Workspace y parser Git, aprobación exacta obligatoria; 82 pruebas nuevas acumuladas escritas, no ejecutadas. No sandbox ni ejecución autónoma.
 
 F06a: aprobación manual ligada al target físico nominal y capturas exactas; hardening de cancelación, admisión y retención ante fallo del journal. 86 pruebas nuevas acumuladas escritas, no ejecutadas.
+
+F06a: proyección terminal opt-in del journal hacia historial SQLite F01, atómica e idempotente para run ya vinculado. 92 pruebas nuevas acumuladas escritas, no ejecutadas; recibos detallados y persistencia live del agente pendientes de consolidación con F01.

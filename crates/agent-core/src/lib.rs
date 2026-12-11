@@ -18,6 +18,8 @@ pub mod chat_transport;
 pub mod resident;
 #[cfg(feature = "agent-manual-tools-lab")]
 pub mod manual_tools;
+#[cfg(feature = "agent-history-lab")]
+pub mod history_projection;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};

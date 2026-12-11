@@ -7,6 +7,7 @@ mod catalog;
 mod cursors;
 mod events;
 mod history;
+mod harness_history;
 mod local_owner;
 mod maintenance;
 mod owner_preferences;
@@ -29,6 +30,7 @@ pub use backup_rotation::{
 };
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
+pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
 pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
