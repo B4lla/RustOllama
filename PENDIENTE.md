@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-119): puente API de dispatch controlado con Request y autorización lineal real de ai-tool-broker, Claim/Start/heartbeat/Complete por generación/fence/scope y cuarentena. Tres tests escritos no ejecutados.
+- [ ] F16 producto: protocolo autenticado de workers, recibos persistentes de resultado/liberación, proveedor real y daemon/IPC. Control y API previos de laboratorio no son autoridad global.
+
 - [x] F16 (ADR-118): auditoría histórica consolidada de tombstones y autoridad con claves exactas, dependencias locales por rol, comparación de digest y revisión de restore por hash de bytes. Un test escrito no ejecutado.
 - [ ] F16 producto: autenticación de closures, autoridad global anti-rollback, inventario completo de claves/backups/cutover, broker/IPC/proveedores y validación física.
 

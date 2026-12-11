@@ -646,6 +646,13 @@ impl MessageStore{
         write_new(&target.root,&target.root.join(MARKER),&marker)?;
         Ok(review)
     }
+    /// Sibling controlled dispatcher may stage a prompt before Start.
+    /// No public accessor before the scheduler CAS acknowledges Start.
+    pub(super) fn stage(&self,scope:&Scope,job:&Job,lease:&Lease)->Result<ResolvedMessage>{
+        if lease.job!=job.id{return Err(MessageError::Denied);}
+        let text=self.resolve(scope,job)?;
+        Ok(ResolvedMessage{lease:lease.clone(),revision:job.revision,target:job.target.clone(),text})
+    }
     pub fn verify(&self,scope:&Scope,job:&Job)->Result<MessageReceipt>{
         let text=self.resolve(scope,job)?;receipt(&binding(scope,job)?,&text,true)
     }

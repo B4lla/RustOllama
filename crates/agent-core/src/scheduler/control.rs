@@ -26,11 +26,11 @@ pub struct GrantRef {
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantRecord { reference:GrantRef, revoked:bool }
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 pub enum CostEvidence { LocalNoExtra, SubscriptionNoExtra, Billable, Unknown }
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 pub enum Effect { ModelOnly, ReadOnly, ExternalWrite, Destructive, Unknown }
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 pub struct LiveEvidence {
     pub account_valid:bool,pub broker_valid:bool,pub cost:CostEvidence,
     pub effect:Effect,pub interactive_waiting:bool,
@@ -44,7 +44,7 @@ impl LiveEvidence {
     }
 }
 /// Host monotonic epoch; elapsed is meaningful only within this exact session.
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct ClockSample { pub session:String,pub monotonic_ms:u64,pub wall_ms:u64 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,12 +68,12 @@ pub struct ControlInfo {
     pub budget:Budget,pub charged_tokens:u64,pub charged_runtime_ms:u64,
     pub epoch:u64,pub active:Option<Fence>,pub grants:Vec<(GrantRef,bool)>,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct ClaimRequest {
     pub job:String,pub due_ms:u64,pub worker:String,pub grant:String,
     pub clock:ClockSample,pub evidence:LiveEvidence,
 }
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 pub enum TokenUsage { Known(u64), Unknown }
 
 impl Control {

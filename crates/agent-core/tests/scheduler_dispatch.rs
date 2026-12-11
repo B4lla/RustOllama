@@ -113,3 +113,93 @@ async fn host_preflight_rejects_before_claim(){
     assert_eq!(q.state(&s,"j",10).unwrap(),State::Pending);
     assert_eq!(f.calls,0);assert!(q.uncertain_leases(&s).unwrap().is_empty());
 }
+
+fn controlled_live()->ai_agent_core::scheduler::control::LiveEvidence{
+    use ai_agent_core::scheduler::control::*;
+    LiveEvidence{account_valid:true,broker_valid:true,cost:CostEvidence::LocalNoExtra,
+        effect:Effect::ModelOnly,interactive_waiting:false}
+}
+fn controlled_clock(wall:u64)->ai_agent_core::scheduler::control::ClockSample{
+    ai_agent_core::scheduler::control::ClockSample{session:"host".into(),monotonic_ms:wall,wall_ms:wall}
+}
+fn exact_ask(r:&ai_tool_broker::Request)->ai_tool_broker::Policy{
+    use ai_tool_broker::{Policy,Rule,Decision};
+    Policy::new(vec![Rule{scope:r.scope.clone(),action:r.action,decision:Decision::Ask,fingerprint:Some(r.fingerprint)}])
+}
+#[tokio::test]
+async fn broker_controlled_message_requires_exact_approval_at_each_phase(){
+    use ai_agent_core::scheduler::control::*;
+    use ai_agent_core::scheduler::durable::broker_dispatch::CompletionEvidence;
+    use ai_tool_broker::Policy;
+    let s=scope();let j=job();let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let m=MessageStore::open(d.path()).unwrap();m.publish(&s,&j,"message",true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    q.enable_control(&s,&j.id,j.revision,Budget{total_tokens:100,total_runtime_ms:10}).await.unwrap();
+    q.add_grant_ref(&s,&j.id,GrantRef{id:"g".into(),due_ms:10,revision:j.revision,policy:j.policy,target:j.target.clone(),
+        valid_from_ms:0,valid_until_ms:90}).await.unwrap();
+    let claim=ClaimRequest{job:j.id.clone(),due_ms:10,worker:"w".into(),grant:"g".into(),clock:controlled_clock(10),evidence:controlled_live()};
+    assert!(q.broker_claim(&s,claim.clone(),None,&m,&Policy::default(),None).await.is_err());
+    let req=q.broker_claim_request(&s,&claim).unwrap();let p=exact_ask(&req);
+    assert!(q.broker_claim(&s,claim.clone(),None,&m,&p,None).await.is_err());
+    let a=p.approve(&req,9,20).unwrap();
+    let f=q.broker_claim(&s,claim,None,&m,&p,Some(a)).await.unwrap();
+    let clock=controlled_clock(11);let live=controlled_live();
+    let req=q.broker_start_request(&s,&f,&clock,live).unwrap();let p=exact_ask(&req);
+    let a=p.approve(&req,10,20).unwrap();
+    let message=q.broker_start(&s,&f,&clock,live,&m,&p,Some(a)).await.unwrap();
+    assert_eq!(message.text(),"message");drop(message);
+    let clock=controlled_clock(12);let usage=TokenUsage::Known(4);
+    let req=q.broker_heartbeat_request(&s,&f,&clock,live,usage).unwrap();let p=exact_ask(&req);
+    let a=p.approve(&req,11,20).unwrap();
+    q.broker_heartbeat(&s,&f,&clock,live,usage,&p,Some(a)).await.unwrap();
+    let clock=controlled_clock(13);
+    let evidence=CompletionEvidence{result_sha256:[9;32],cumulative_tokens:6,result_persisted:true,worker_released:true};
+    let req=q.broker_completion_request(&s,&f,&clock,live,&evidence).unwrap();let p=exact_ask(&req);
+    let a=p.approve(&req,12,20).unwrap();
+    q.broker_complete(&s,&f,&clock,live,&evidence,&p,Some(a)).await.unwrap();
+    assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Succeeded);
+    assert!(q.broker_completion_request(&s,&f,&clock,live,&evidence).is_err());
+}
+#[tokio::test]
+async fn broker_start_denial_quarantines_exact_fence_without_prompt(){
+    use ai_agent_core::scheduler::control::*;
+    use ai_tool_broker::Policy;
+    let s=scope();let j=job();let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let m=MessageStore::open(d.path()).unwrap();m.publish(&s,&j,"message",true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    q.enable_control(&s,&j.id,j.revision,Budget{total_tokens:100,total_runtime_ms:10}).await.unwrap();
+    q.add_grant_ref(&s,&j.id,GrantRef{id:"g".into(),due_ms:10,revision:j.revision,policy:j.policy,target:j.target.clone(),
+        valid_from_ms:0,valid_until_ms:90}).await.unwrap();
+    let claim=ClaimRequest{job:j.id.clone(),due_ms:10,worker:"w".into(),grant:"g".into(),clock:controlled_clock(10),evidence:controlled_live()};
+    let req=q.broker_claim_request(&s,&claim).unwrap();let p=exact_ask(&req);
+    let a=p.approve(&req,9,20).unwrap();let f=q.broker_claim(&s,claim,None,&m,&p,Some(a)).await.unwrap();
+    let clock=controlled_clock(11);let mut denied=controlled_live();denied.account_valid=false;
+    assert!(q.broker_start(&s,&f,&clock,denied,&m,&Policy::default(),None).await.is_err());
+    assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Unknown);
+    assert_eq!(q.control_info(&s,&j.id).unwrap().active,Some(f.clone()));
+    let q=DurableScheduler::restore(q.into_store(),s.clone(),12).await.unwrap();
+    assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Unknown);
+}
+#[tokio::test]
+async fn broker_provider_requires_no_extra_cost_and_exact_network_scope(){
+    use ai_agent_core::scheduler::control::*;
+    use ai_tool_broker::Action;
+    let s=scope();let mut j=job();j.target=Target::Provider{model:"model".into(),account:"account".into()};
+    j.cost=Some(MoneyLimit{currency:"EUR".into(),micros:1});
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    q.enable_control(&s,&j.id,j.revision,Budget{total_tokens:100,total_runtime_ms:10}).await.unwrap();
+    let mut claim=ClaimRequest{job:j.id.clone(),due_ms:10,worker:"w".into(),grant:"g".into(),clock:controlled_clock(10),evidence:controlled_live()};
+    assert!(q.broker_claim_request(&s,&claim).is_err());
+    claim.evidence.cost=CostEvidence::SubscriptionNoExtra;
+    let request=q.broker_claim_request(&s,&claim).unwrap();assert_eq!(request.action,Action::Network);
+    claim.worker="different".into();assert_ne!(q.broker_claim_request(&s,&claim).unwrap().fingerprint,request.fingerprint);
+    claim.evidence.cost=CostEvidence::Billable;assert!(q.broker_claim_request(&s,&claim).is_err());
+}

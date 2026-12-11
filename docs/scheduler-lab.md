@@ -132,3 +132,7 @@ Configurar `RUSTOLLAMA_SCHEDULER_MESSAGE_TOMBSTONES` a directorio privado separa
 ## Auditoría histórica consolidada (ADR-118)
 
 `history-audit` exige ambos registros externos, vaults sellados y manifiesto privado de referencias `KEYS.json` con huellas exactas; `history-audit-verify` compara digest guardado independientemente. Verifica tags históricos, no closures autenticadas ni inventario global. Revisiones restore v2 incluyen hashes de bytes, no permiso de cutover. Ver `docs/adr/118-scheduler-historical-evidence-audit.md`.
+
+## Dispatch controlado con broker (ADR-119)
+
+API `scheduler::durable::broker_dispatch`: construir request exacto de host, revisar política/confirmación, consumir autorización en Claim/Start/heartbeat/Complete. Sólo model-only sin coste extra observado, no permite asumir identidad de cuenta ni liberación física. Las observaciones deben proceder de adaptadores confiables; no es IPC ni adaptador de proveedor. Ver `docs/adr/119-scheduler-broker-controlled-dispatch.md`.
