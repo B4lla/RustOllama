@@ -51,3 +51,5 @@ cargo +1.85.1 run --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml -
 ```
 
 GPUI preview commands remain blocked by its published serde requirements until workspace compatibility is resolved. Floem uses an isolated resolver and existing candidate version; do not claim platform support or product selection from its manifest. The two preview windows share the same synthetic source and core model.
+
+F07 UI CI: en 7c2ddd9, ejecución 48834045453, las pruebas con features F07 pasan (148 tests, incluidos 3 del controlador), lockfile principal permanece inalterado; combinación F09/clippy/fmt continúa fallando. Se añade workflow aislado de diagnóstico Floem para Ubuntu/Windows, con Rust 1.85.1, resolución separada, check --locked de librería y preview, conservación de lockfile candidato para revisión. No valida visualmente ni declara compatibilidad hasta obtener resultados; no modifica Cargo.toml/Cargo.lock principal.
