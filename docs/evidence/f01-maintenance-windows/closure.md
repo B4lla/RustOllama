@@ -2,9 +2,9 @@
 
 ## Estado
 
-0.0.51. Desarrollo escrito, sin ejecución solicitada por el usuario. No se afirma que compile ni que SQLx/SQLite acepte las consultas o que el temporizador funcione en procesos reales. Validar en un entorno autorizado con toolchain y lockfile resueltos, en Windows y Linux. No usar datos de usuario ni habilitar efectos de producto.
+0.0.51. El lockfile está resuelto. Las comprobaciones de ventanas, migraciones, SQLx y temporizador en procesos reales pasaron con fixtures en Windows x64 y Linux x64. La comprobación de Bash se ejecutó en Linux. Ver `VALIDATION.md` para plataformas, herramientas y resultados. Los escenarios de producto y de fallos OS que figuran abajo siguen pendientes.
 
-## Comandos (pendientes, desde la raíz)
+## Comandos (desde la raíz)
 
 ```sh
 python scripts/validation/f01_maintenance_windows.py
@@ -17,7 +17,7 @@ cargo test --locked -p ai-daemon --test supervised_maintenance --test diagnostic
 cargo test --locked --workspace
 ```
 
-Resolver previamente el Cargo.lock vigente según el procedimiento F00 (no inventar resolución), y ejecutar `scripts/validate.sh` o `scripts/validate.ps1` según host. Guardar evidencia exacta de salida, versiones, plataforma y resultados; no usar la evidencia histórica como prueba de v12.
+Comprobar el lockfile versionado y ejecutar `scripts/validate.sh` o `scripts/validate.ps1` según host. Guardar versiones, plataforma, salida y resultados de cada ejecución para el esquema v12.
 
 ## Escenarios pendientes
 

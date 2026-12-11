@@ -9,11 +9,27 @@ pub const INITIAL_CATALOG: [&str; 5] = ["vercel", "stripe", "neon", "clerk", "su
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Invalid, Limit, Missing, Unavailable, Stale, Denied, Clock, Duplicate }
+pub enum Error {
+    Invalid,
+    Limit,
+    Missing,
+    Unavailable,
+    Stale,
+    Denied,
+    Clock,
+    Duplicate,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Environment { Development, Test, Production }
+pub enum Environment {
+    Development,
+    Test,
+    Production,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport { RemoteHttp, LocalStdio }
+pub enum Transport {
+    RemoteHttp,
+    LocalStdio,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub connector: String,
@@ -22,7 +38,10 @@ pub struct Manifest {
     pub transport: Transport,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AccountKey { pub connector: String, pub account: String }
+pub struct AccountKey {
+    pub connector: String,
+    pub account: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub key: AccountKey,
@@ -33,9 +52,18 @@ pub struct Binding {
     pub policy_revision: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health { Installed, Connected, Enabled, Expired, Blocked }
+pub enum Health {
+    Installed,
+    Connected,
+    Enabled,
+    Expired,
+    Blocked,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Review { SeparatePolicy, SpecificApproval }
+pub enum Review {
+    SeparatePolicy,
+    SpecificApproval,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exposure {
     epoch: [u8; 32],
@@ -62,15 +90,30 @@ pub struct ConnectorManager {
     accounts: BTreeMap<AccountKey, Account>,
 }
 fn part(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s != "." && s != ".."
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
-fn digest(d: &[u8; 32]) -> bool { *d != [0; 32] }
+fn digest(d: &[u8; 32]) -> bool {
+    *d != [0; 32]
+}
 impl ConnectorManager {
     /// Epoch must be unique and trusted (not supplied by an agent). No RNG here.
     pub fn new(scope: Scope, epoch: [u8; 32]) -> Result<Self, Error> {
-        if scope.conversation.is_none() || !digest(&epoch) { return Err(Error::Invalid); }
-        Ok(Self { scope, epoch, revision: 0, observed_ms: 0, installed: BTreeMap::new(), accounts: BTreeMap::new() })
+        if scope.conversation.is_none() || !digest(&epoch) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            scope,
+            epoch,
+            revision: 0,
+            observed_ms: 0,
+            installed: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+        })
     }
     fn bump(&mut self) -> Result<(), Error> {
         let Some(next) = self.revision.checked_add(1) else {
@@ -81,19 +124,28 @@ impl ConnectorManager {
         Ok(())
     }
     fn observe(&mut self, now_ms: u64) -> Result<(), Error> {
-        if now_ms < self.observed_ms { return Err(Error::Clock); }
+        if now_ms < self.observed_ms {
+            return Err(Error::Clock);
+        }
         self.observed_ms = now_ms;
         Ok(())
     }
     /// Trusted installation review (including update/rollback). Metadata only.
     /// No executable is downloaded, and every account for this connector is dropped.
     pub fn install_reviewed(&mut self, manifest: Manifest) -> Result<(), Error> {
-        if !part(&manifest.connector) || !part(&manifest.version) || !digest(&manifest.manifest_sha256) {
+        if !part(&manifest.connector)
+            || !part(&manifest.version)
+            || !digest(&manifest.manifest_sha256)
+        {
             return Err(Error::Invalid);
         }
-        if !self.installed.contains_key(&manifest.connector) && self.installed.len() >= MAX_ENTRIES { return Err(Error::Limit); }
+        if !self.installed.contains_key(&manifest.connector) && self.installed.len() >= MAX_ENTRIES
+        {
+            return Err(Error::Limit);
+        }
         self.bump()?;
-        self.accounts.retain(|key, _| key.connector != manifest.connector);
+        self.accounts
+            .retain(|key, _| key.connector != manifest.connector);
         self.installed.insert(manifest.connector.clone(), manifest);
         Ok(())
     }
@@ -103,30 +155,68 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
-    pub fn installed(&self) -> impl Iterator<Item = &Manifest> { self.installed.values() }
+    pub fn installed(&self) -> impl Iterator<Item = &Manifest> {
+        self.installed.values()
+    }
     /// Revokes old observations before processing refresh. Never fall back to an
     /// earlier account or cached schema when validation fails. Host must supply
     /// verified live discovery, expiry and effective grant intersection.
-    pub fn observe_connection(&mut self, binding: Binding, descriptors: Vec<ToolDescriptor>, now_ms: u64, expires_ms: u64) -> Result<(), Error> {
+    pub fn observe_connection(
+        &mut self,
+        binding: Binding,
+        descriptors: Vec<ToolDescriptor>,
+        now_ms: u64,
+        expires_ms: u64,
+    ) -> Result<(), Error> {
         self.disconnect(&binding.key)?;
         self.observe(now_ms)?;
-        let manifest = self.installed.get(&binding.key.connector).ok_or(Error::Missing)?;
-        if !part(&binding.key.account) || binding.manifest_sha256 != manifest.manifest_sha256
-            || !digest(&binding.target_sha256) || binding.policy_revision == 0 || expires_ms <= now_ms {
+        let manifest = self
+            .installed
+            .get(&binding.key.connector)
+            .ok_or(Error::Missing)?;
+        if !part(&binding.key.account)
+            || binding.manifest_sha256 != manifest.manifest_sha256
+            || !digest(&binding.target_sha256)
+            || binding.policy_revision == 0
+            || expires_ms <= now_ms
+        {
             return Err(Error::Invalid);
         }
-        if descriptors.len() > MAX_ENTRIES || self.accounts.len() >= MAX_ENTRIES
-            || self.accounts.values().map(|a| a.tools.len()).sum::<usize>() + descriptors.len() > MAX_ENTRIES { return Err(Error::Limit); }
+        if descriptors.len() > MAX_ENTRIES
+            || self.accounts.len() >= MAX_ENTRIES
+            || self.accounts.values().map(|a| a.tools.len()).sum::<usize>() + descriptors.len()
+                > MAX_ENTRIES
+        {
+            return Err(Error::Limit);
+        }
         let mut tools = BTreeMap::new();
         for d in descriptors {
-            if d.key.connector != binding.key.connector || d.key.account != binding.key.account
-                || d.key.version != manifest.version || !part(&d.key.name) || !digest(&d.schema_sha256)
-                || d.description.trim().is_empty() || d.description.len() > 512 || d.description.chars().any(char::is_control) {
+            if d.key.connector != binding.key.connector
+                || d.key.account != binding.key.account
+                || d.key.version != manifest.version
+                || !part(&d.key.name)
+                || !digest(&d.schema_sha256)
+                || d.description.trim().is_empty()
+                || d.description.len() > 512
+                || d.description.chars().any(char::is_control)
+            {
                 return Err(Error::Invalid);
             }
-            if tools.insert(d.key.clone(), (d, ToolExposureMode::Off)).is_some() { return Err(Error::Duplicate); }
+            if tools
+                .insert(d.key.clone(), (d, ToolExposureMode::Off))
+                .is_some()
+            {
+                return Err(Error::Duplicate);
+            }
         }
-        self.accounts.insert(binding.key.clone(), Account { binding, expires_ms, tools });
+        self.accounts.insert(
+            binding.key.clone(),
+            Account {
+                binding,
+                expires_ms,
+                tools,
+            },
+        );
         Ok(())
     }
     pub fn disconnect(&mut self, key: &AccountKey) -> Result<(), Error> {
@@ -142,58 +232,120 @@ impl ConnectorManager {
     }
     fn account(&self, binding: &Binding, now_ms: u64) -> Result<&Account, Error> {
         let a = self.accounts.get(&binding.key).ok_or(Error::Unavailable)?;
-        if a.binding != *binding { return Err(Error::Stale); }
-        if now_ms >= a.expires_ms { return Err(Error::Unavailable); }
+        if a.binding != *binding {
+            return Err(Error::Stale);
+        }
+        if now_ms >= a.expires_ms {
+            return Err(Error::Unavailable);
+        }
         Ok(a)
     }
     pub fn health(&mut self, key: &AccountKey, now_ms: u64) -> Result<Health, Error> {
         self.observe(now_ms)?;
-        if !self.installed.contains_key(&key.connector) { return Err(Error::Missing); }
+        if !self.installed.contains_key(&key.connector) {
+            return Err(Error::Missing);
+        }
         Ok(match self.accounts.get(key) {
             None => Health::Installed,
             Some(a) if now_ms >= a.expires_ms => Health::Expired,
             Some(a) if a.tools.is_empty() => Health::Blocked,
-            Some(a) if a.tools.values().any(|(_, mode)| *mode != ToolExposureMode::Off) => Health::Enabled,
+            Some(a)
+                if a.tools
+                    .values()
+                    .any(|(_, mode)| *mode != ToolExposureMode::Off) =>
+            {
+                Health::Enabled
+            }
             Some(_) => Health::Connected,
         })
     }
     /// Only tools present in the host-filtered set may be selected.
-    pub fn select(&mut self, binding: &Binding, key: &ToolKey, mode: ToolExposureMode, now_ms: u64) -> Result<(), Error> {
+    pub fn select(
+        &mut self,
+        binding: &Binding,
+        key: &ToolKey,
+        mode: ToolExposureMode,
+        now_ms: u64,
+    ) -> Result<(), Error> {
         self.observe(now_ms)?;
         let a = self.account(binding, now_ms)?;
         let (_, previous) = a.tools.get(key).ok_or(Error::Denied)?;
-        if *previous == mode { return Ok(()); }
+        if *previous == mode {
+            return Ok(());
+        }
         self.bump()?;
-        let a = self.accounts.get_mut(&binding.key).ok_or(Error::Unavailable)?;
+        let a = self
+            .accounts
+            .get_mut(&binding.key)
+            .ok_or(Error::Unavailable)?;
         a.tools.get_mut(key).ok_or(Error::Denied)?.1 = mode;
         Ok(())
     }
     /// Return metadata only; schemas remain lazy in F10. No secrets or endpoint.
-    pub fn exposed(&mut self, binding: &Binding, prompt_only: bool, now_ms: u64) -> Result<Vec<(ToolDescriptor, ToolExposureMode)>, Error> {
+    pub fn exposed(
+        &mut self,
+        binding: &Binding,
+        prompt_only: bool,
+        now_ms: u64,
+    ) -> Result<Vec<(ToolDescriptor, ToolExposureMode)>, Error> {
         self.observe(now_ms)?;
         let a = self.account(binding, now_ms)?;
-        Ok(a.tools.values().filter(|(_, mode)| *mode != ToolExposureMode::Off
-            && (!prompt_only || *mode == ToolExposureMode::AlwaysExposed)).cloned().collect())
+        Ok(a.tools
+            .values()
+            .filter(|(_, mode)| {
+                *mode != ToolExposureMode::Off
+                    && (!prompt_only || *mode == ToolExposureMode::AlwaysExposed)
+            })
+            .cloned()
+            .collect())
     }
-    pub fn exposure(&mut self, binding: &Binding, key: &ToolKey, now_ms: u64) -> Result<Exposure, Error> {
+    pub fn exposure(
+        &mut self,
+        binding: &Binding,
+        key: &ToolKey,
+        now_ms: u64,
+    ) -> Result<Exposure, Error> {
         self.observe(now_ms)?;
         let a = self.account(binding, now_ms)?;
         let (descriptor, mode) = a.tools.get(key).ok_or(Error::Denied)?;
-        if *mode == ToolExposureMode::Off { return Err(Error::Denied); }
-        Ok(Exposure { scope: self.scope.clone(), revision: self.revision, binding: binding.clone(), descriptor: descriptor.clone(), epoch: self.epoch })
+        if *mode == ToolExposureMode::Off {
+            return Err(Error::Denied);
+        }
+        Ok(Exposure {
+            scope: self.scope.clone(),
+            revision: self.revision,
+            binding: binding.clone(),
+            descriptor: descriptor.clone(),
+            epoch: self.epoch,
+        })
     }
     /// Preflight only. A real adapter also checks F10 handle, canonical args,
     /// policy authorization, live target/audience, and transport security.
-    pub fn preflight(&mut self, exposure: &Exposure, live: &Binding, now_ms: u64) -> Result<Review, Error> {
+    pub fn preflight(
+        &mut self,
+        exposure: &Exposure,
+        live: &Binding,
+        now_ms: u64,
+    ) -> Result<Review, Error> {
         self.observe(now_ms)?;
-        if exposure.scope != self.scope || exposure.epoch != self.epoch || exposure.revision != self.revision || exposure.binding != *live {
+        if exposure.scope != self.scope
+            || exposure.epoch != self.epoch
+            || exposure.revision != self.revision
+            || exposure.binding != *live
+        {
             return Err(Error::Stale);
         }
         let a = self.account(live, now_ms)?;
         let (d, mode) = a.tools.get(&exposure.descriptor.key).ok_or(Error::Denied)?;
-        if *mode == ToolExposureMode::Off || *d != exposure.descriptor { return Err(Error::Denied); }
-        Ok(if d.action != Action::Read || live.environment == Environment::Production {
-            Review::SpecificApproval
-        } else { Review::SeparatePolicy })
+        if *mode == ToolExposureMode::Off || *d != exposure.descriptor {
+            return Err(Error::Denied);
+        }
+        Ok(
+            if d.action != Action::Read || live.environment == Environment::Production {
+                Review::SpecificApproval
+            } else {
+                Review::SeparatePolicy
+            },
+        )
     }
 }
