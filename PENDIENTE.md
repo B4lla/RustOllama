@@ -325,3 +325,6 @@ Endurecimiento: revocación latched por AccountKey independiente del locator/gen
 ### Custodia Linux por Secret Service
 - Implementado adaptador opt-in de colección exacta existente, DH, sin fallback ni alta/desbloqueo explícito de colecciones, alta sin replace, readback y borrado verificado; testigo independiente para rollback de backups de aplicación, no del SO. Pruebas de contratos escritas.
 - Pendiente autenticar servicio D-Bus y verificar colección persistente no sincronizada desde host, dedicar runtime de bloqueo, integrar F01, Cargo.lock y pruebas reales. No se activa por defecto.
+
+### Endurecimiento de publicación y Secret Service
+- Correlación exacta de PendingReceipt con grant y deadline para el transporte; no se expone el grant ni se amplía autorización. Timeout de prompts D-Bus cero según API 4.1.0, cancela en lugar de solicitar desbloqueo. Sin compilación ni pruebas.
