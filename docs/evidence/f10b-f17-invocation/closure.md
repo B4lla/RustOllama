@@ -47,3 +47,7 @@ Entrega estructurada efímera: allowlist revisada por host (hasta 16 campos esca
 ## Correcciones de historial y CI
 
 Corrección de regresiones: el historial usa sequence INTEGER PRIMARY KEY AUTOINCREMENT, estable bajo VACUUM, e índice por conversación; triggers de provisión/admisión/terminal impiden REPLACE de permisos, tombstones, intención pendiente o evidencia duplicada incluso con recursive_triggers OFF. Dispatcher muestra sólo registros aceptados por journal y blocked consulta durable (fail closed tras reinicio). SQL exacto y script ejecutados localmente con SQLite 3.46.1 PASS; prueba Rust de fallo terminal ampliada, no ejecutada. CI oficial previo (run 48818299555, jobs 150099912398/150099913146) falla Windows/Linux antes de compilar por Cargo.lock ausente. El entorno local no tiene cargo/rustc. No se altera el gate de lockfile revisado, no se aplica migración ni se habilita transporte. #18/#23 aún abiertas.
+
+## Diagnóstico CI independiente
+
+Diagnóstico CI separado, limitado al push de feature/f10b-f17-tool-invocation: Rust 1.85.1, resolución candidata en checkout efímero, contrato SQLite, tests/clippy ai-tool-broker y artefacto Cargo.lock no revisado (7 días), permisos contents:read y sin push. No reemplaza .github/workflows/ci.yml, no cuenta como aceptación, no se modifica lockfile del repo. Resultado aún no observado; retirar workflow diagnóstico antes de integrar si no se adopta. Revisar resolución, seguridad, licencia y MSRV de todo workspace antes de aprobar el lockfile.

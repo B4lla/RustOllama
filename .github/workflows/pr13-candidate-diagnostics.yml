@@ -1,0 +1,49 @@
+name: PR13 candidate diagnostics (not acceptance)
+on:
+  push:
+    branches:
+      - feature/f10b-f17-tool-invocation
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
+      - name: Resolve candidate only (not reviewed or committed)
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.85.1 --version
+          cargo +1.85.1 --version
+          if [[ ! -f Cargo.lock ]]; then
+            cargo +1.85.1 generate-lockfile
+          fi
+          cargo +1.85.1 metadata --locked --format-version 1 > /dev/null
+      - name: SQLite candidate contract
+        if: always()
+        run: python -B scripts/validation/tool_dispatch_sqlite_contract.py crates/tool-broker/sql/tool_dispatch_v1.sql
+      - name: Tool broker compile and tests (diagnostic)
+        if: always() && steps.resolve.outcome == 'success'
+        run: cargo +1.85.1 test --locked -p ai-tool-broker
+      - name: Tool broker clippy (diagnostic)
+        if: always() && steps.resolve.outcome == 'success'
+        run: cargo +1.85.1 clippy --locked -p ai-tool-broker --all-targets -- -D warnings
+      - name: Upload lockfile candidate for manual review
+        if: always() && steps.resolve.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr13-unreviewed-lock-${{ matrix.os }}
+          path: Cargo.lock
+          retention-days: 7
+          if-no-files-found: error
