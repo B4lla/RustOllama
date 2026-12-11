@@ -74,3 +74,19 @@ pub fn tool_history<'a>(context:&Context,user:&OwnerId,h:&'a Harness)
     }
     Ok(h.records())
 }
+
+// Redacted tool cards, bound to exact owner, conversation and run.
+// The caller must authenticate identity. No grant, raw arguments or outputs.
+pub use crate::tool_lifecycle::{ToolStatus,ToolView};
+pub fn tool_page<'a>(context:&Context,user:&OwnerId,h:&'a Harness,after_call:u32,limit:usize)
+    ->Result<Vec<&'a ToolView>,Error>{
+    if &context.scope.owner!=user||context.scope!=h.scope||context.run!=h.run
+        ||context.scope.conversation.is_none()||context.turn==0||context.turn>h.steps{
+        return Err(Error::Scope);
+    }
+    if !(1..=128).contains(&limit){return Err(Error::Bounds);}
+    // The historical request revision, not the current workspace revision,
+    // determines which turn the card belongs to after a successful write.
+    Ok(h.tool_lifecycle.iter().filter(|v|v.turn==context.turn&&v.request_revision==context.workspace_revision
+        &&v.call_id>after_call).take(limit).collect())
+}

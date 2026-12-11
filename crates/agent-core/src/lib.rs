@@ -8,6 +8,7 @@ pub mod memory;
 pub mod scheduler;
 pub mod questions;
 pub mod response_blocks;
+mod tool_lifecycle;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
@@ -81,6 +82,7 @@ pub struct Harness {
     repetitions: BTreeMap<(Revision, [u8; 32]), u32>,
     events: Vec<Event>,
     records: Vec<Record>,
+    tool_lifecycle: Vec<tool_lifecycle::ToolView>,
     needs_tests: bool,
     tested_revision: Option<Revision>,
     reconcile: bool,
@@ -96,7 +98,7 @@ impl Harness {
         Ok(Self { run, scope, limits, enabled, test_profiles, state: RunState::Queued,
             elapsed: 0, steps: 0, calls: 0, tokens: 0, usage_known: true, turn: None, pending: None,
             revision, repetitions: BTreeMap::new(), events: vec![Event { sequence: 1, elapsed_ms: 0, state: RunState::Queued, failure: None }],
-            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, questions: questions::Gate::default() })
+            records: Vec::new(), tool_lifecycle: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, questions: questions::Gate::default() })
     }
     pub fn state(&self) -> RunState { self.state }
     pub fn events(&self) -> &[Event] { &self.events }
@@ -113,11 +115,13 @@ impl Harness {
     }
     fn transition(&mut self, state: RunState, failure: Option<Failure>) {
         self.state = state;
+        self.project_tool_transition(state);
         self.events.push(Event { sequence: self.events.len() as u64 + 1, elapsed_ms: self.elapsed, state, failure });
     }
     fn stop(&mut self, failure: Failure) -> Error {
         if self.state == RunState::RunningTool { self.reconcile = true; }
         if self.turn.take().is_some() { self.usage_known = false; }
+        self.finish_tool(tool_lifecycle::ToolStatus::Failed, Some(failure), None);
         self.pending = None;
         self.questions.abandon(questions::Status::Failed);
         self.transition(RunState::Failed, Some(failure));
@@ -241,6 +245,7 @@ impl Harness {
             self.revision = result.revision;
         }
         if kind == ToolKind::Test { self.tested_revision = Some(self.revision); }
+        self.finish_tool(tool_lifecycle::ToolStatus::ObservedSuccess, None, Some(evidence.clone()));
         self.records.push(Record { call_id: ticket.id, kind, revision: self.revision, evidence });
         self.pending = None;
         self.transition(RunState::Model, None);
@@ -252,6 +257,7 @@ impl Harness {
         self.elapsed = elapsed_ms;
         if self.state == RunState::RunningTool { self.reconcile = true; }
         if self.turn.take().is_some() { self.usage_known = false; }
+        self.finish_tool(tool_lifecycle::ToolStatus::Cancelled, None, None);
         self.pending = None;
         self.questions.set_now(elapsed_ms);
         self.questions.abandon(questions::Status::Cancelled);

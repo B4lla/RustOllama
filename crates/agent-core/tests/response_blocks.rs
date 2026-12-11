@@ -354,3 +354,52 @@ fn historical_archive_is_scoped_read_only_and_excludes_answers(){
     let mut corrupt=export.bytes.clone();corrupt.push(b' ');
     assert!(matches!(Archive::decode(&corrupt,export.digest,&ctx.scope,&ctx.run,&owner()),Err(b::Error::Reference)));
 }
+
+fn tool_harness()->Harness{
+    use ai_agent_core::tools::ToolKind;
+    let mut h=Harness::new(context().run,context().scope,R,
+        Limits{model_steps:4,tool_calls:4,total_tokens:200,deadline_ms:100,repeats:2},
+        BTreeSet::from([ToolKind::Read]),BTreeSet::new(),false).unwrap();
+    h.prepare(1).unwrap();
+    let t=h.begin_model(2,10,10).unwrap();
+    h.submit_model(3,t.id,Some(Usage{prompt_tokens:10,output_tokens:5}),
+        ai_agent_core::Proposal::Tool(r#"{"tool":"read","arguments":{"path":"src/lib.rs","start_line":1,"lines":2}}"#)).unwrap();
+    h
+}
+#[test]
+fn tool_card_tracks_request_approval_running_and_verified_observation(){
+    use b::consumer::{tool_page,ToolStatus};
+    use ai_tool_broker::{Action,Decision,Policy,Rule};
+    let mut h=tool_harness();
+    let status=|h:&Harness|tool_page(&context(),&owner(),h,0,1).unwrap()[0].status;
+    assert_eq!(status(&h),ToolStatus::Requested);
+    let policy=Policy::new(vec![Rule{scope:context().scope,action:Action::Read,decision:Decision::Ask,fingerprint:None}]);
+    h.evaluate(4,&policy).unwrap();assert_eq!(status(&h),ToolStatus::AwaitingApproval);
+    let approval=policy.approve(h.pending().unwrap().1,4,50).unwrap();
+    let ticket=h.authorize(5,5,&policy,Some(approval)).unwrap();
+    assert_eq!(status(&h),ToolStatus::AuthorizedRunning);
+    let ev=EvidenceId::parse("ev").unwrap();
+    h.observe(6,ticket,ai_agent_core::Observation{outcome:ai_agent_core::Outcome::Success,revision:R,evidence:Some(ev.clone())}).unwrap();
+    let ctx=context();let user=owner();let page=tool_page(&ctx,&user,&h,0,1).unwrap();
+    assert_eq!(page[0].status,ToolStatus::ObservedSuccess);
+    assert_eq!(page[0].evidence,Some(ev));assert_eq!(page[0].started_ms,Some(5));
+    assert_eq!(page[0].updated_ms,6);
+    assert!(tool_page(&ctx,&user,&h,1,1).unwrap().is_empty());
+}
+#[test]
+fn tool_card_failure_cancellation_and_foreign_scope(){
+    use b::consumer::{tool_page,ToolStatus};
+    use ai_tool_broker::{Action,Decision,Policy,Rule};
+    let ctx=context();let user=owner();
+    let mut denied=tool_harness();assert!(denied.evaluate(4,&Policy::default()).is_err());
+    let card=tool_page(&ctx,&user,&denied,0,1).unwrap()[0];
+    assert_eq!(card.status,ToolStatus::Failed);assert_eq!(card.failure,Some(ai_agent_core::Failure::Denied));
+    assert!(card.evidence.is_none());assert!(!card.reconciliation_required);
+    let mut h=tool_harness();
+    let policy=Policy::new(vec![Rule{scope:ctx.scope.clone(),action:Action::Read,decision:Decision::Allow,fingerprint:None}]);
+    let _ticket=h.authorize(5,5,&policy,None).unwrap();
+    h.cancel(6).unwrap();
+    let card=tool_page(&ctx,&user,&h,0,1).unwrap()[0];
+    assert_eq!(card.status,ToolStatus::Cancelled);assert!(card.reconciliation_required);
+    assert!(matches!(tool_page(&ctx,&OwnerId::parse("other").unwrap(),&h,0,1),Err(b::Error::Scope)));
+}
