@@ -7,9 +7,10 @@ use ai_domain::SessionId;
 use ai_persistence::{BrowserSessionScope, Instance, StoreError};
 use ai_tool_broker::Scope;
 use ai_tool_broker::web_policy::browser::reviewed::workbench::Workbench;
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::atomic::{AtomicU64, Ordering}};
 
 const MAX_SESSIONS: usize = 8;
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const IDLE_MS: u64 = 10 * 60 * 1000;
 
 fn rejected() -> io::Error {
@@ -54,7 +55,6 @@ pub struct ModelLease {
 #[derive(Default)]
 pub struct BrowserHost {
     entries: BTreeMap<u64, Entry>,
-    next: u64,
     clock: u64,
 }
 
@@ -67,9 +67,9 @@ impl BrowserHost {
         Ok(())
     }
 
-    fn generation(&mut self) -> io::Result<u64> {
-        self.next = self.next.checked_add(1).ok_or_else(rejected)?;
-        Ok(self.next)
+    fn generation() -> io::Result<u64> {
+        NEXT_GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| rejected())
     }
 
     /// The UID comes from the authenticated peer (or local OS identity),
@@ -86,7 +86,7 @@ impl BrowserHost {
             return Err(rejected());
         }
         let context = BrowserContext::new(scope.clone(), binding, budget, initial)?;
-        let id = self.generation()?;
+        let id = Self::generation()?;
         self.entries.insert(id, Entry {
             uid, row, scope: scope.clone(), browser: Workbench::new(scope),
             context, last_used: now, model: None, revoked: false,
@@ -123,7 +123,7 @@ impl BrowserHost {
     pub async fn begin_model(&mut self, db: &Instance, uid: u32, handle: SessionHandle,
         now: u64,
     ) -> io::Result<ModelLease> {
-        let generation = self.generation()?;
+        let generation = Self::generation()?;
         let entry = self.checked(db, uid, handle, now).await?;
         if entry.model.is_some() { return Err(rejected()); }
         entry.model = Some(generation);
@@ -142,7 +142,7 @@ impl BrowserHost {
 
     /// Trusted supervisor calls only after actual stop/drain confirmation,
     /// even if the underlying catalog session was revoked. Not a wire action.
-    pub fn finish_model(&mut self, lease: ModelLease, now: u64) -> io::Result<()> {
+    pub fn finish_model(&mut self, lease: &ModelLease, now: u64) -> io::Result<()> {
         self.advance(now)?;
         let entry = self.entries.get_mut(&lease.session.0).ok_or_else(rejected)?;
         if entry.model != Some(lease.generation) { return Err(rejected()); }
@@ -159,6 +159,13 @@ impl BrowserHost {
         if entry.model.is_some() { return Err(rejected()); }
         self.entries.remove(&handle.0);
         Ok(())
+    }
+
+    /// Trusted supervisor can recheck the active model before dispatch or
+    /// on a revocation event. False means stop the exact runner; do not
+    /// release the lease until its stop/drain is confirmed.
+    pub async fn model_live(&mut self, db: &Instance, uid: u32, lease: &ModelLease, now: u64) -> bool {
+        self.model_context(db, uid, lease, now).await.is_ok()
     }
 
     /// A scheduler may reap only idle sessions; active ones retain their
