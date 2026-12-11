@@ -23,11 +23,12 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> nodes
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> node <revision> <agent-id>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> select-node <revision> <agent-id> --confirm automatic|local-cpu [host-key]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> context-plan <revision> <agent-id> <sequence>...
-ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
-ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens-per-task> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens> --confirm-isolated-cpu [--control-stdin] [--with-context <context-sha256> <sequence>...]
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens-per-task> --confirm-isolated-cpu [--control-stdin] [--with-context <context-sha256> <sequence>...]
 Linux offline. Use a separate, existing private catalog directory per chat.
 run-local reads one explicit prompt line; run-local-chain reads exactly two prompt lines before dispatch.
 Both use no tools and offer a separate local review for each completed task.
+--control-stdin adds a task-scoped cancel command over this caller's private stream.
 create and update read one AgentProfile JSON from stdin. No tasks are started.
 ";
 

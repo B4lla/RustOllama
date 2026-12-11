@@ -50,6 +50,9 @@ enviar el resultado al agente principal. Al ejecutar se puede detener con
 Ctrl+C o SIGTERM: la cancelación no publica generación parcial ni registra
 tokens inventados, y solo se confirma tras recoger la salida del hijo.
 
+Si el llamador local necesita cancelar una tarea exacta, véase
+[el canal privado de control](f15-local-targeted-cancellation.md).
+
 El JSON final lleva la clave `run` y la tarea `local-task`. Tras cerrar
 el comando puedes comprobar el archivo durable:
 

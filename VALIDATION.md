@@ -1,5 +1,19 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: cancelación dirigida por la CLI local
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)
+y 16 opt-in de integración. Una cadena completó una tarea real con llama.cpp
+y pausó un segundo subproceso para validar la cancelación exacta. La clave
+anterior y la tarea incorrecta no lo detuvieron. La orden exacta confirmó
+salida y recibo para la segunda sin publicar texto ni registrar tokens,
+conservando la primera aceptada. Otra prueba cerró la entrada sin cancelar
+llama.cpp ni aprobar el resultado. Build offline con lockfile, formato y
+Clippy estricto de los targets modificados correctos. No valida UI,
+proveedores, Windows, cancelación entre sesiones ni workers remotos.
+[Comandos](docs/adr/f15-local-targeted-cancellation.md).
+
+
 ## PR-12 F15: equipo fijado por perfil
 
 Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)

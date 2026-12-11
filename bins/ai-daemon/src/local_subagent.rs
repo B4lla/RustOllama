@@ -44,6 +44,8 @@ const INPUT_WAIT: Duration = Duration::from_secs(30);
 const REVIEW_WAIT: Duration = Duration::from_secs(30);
 const CPU_WINDOW: u64 = 30_000;
 const OUTPUT_WAIT: Duration = Duration::from_secs(5);
+const CONTROL_LINE_BYTES: usize = 96;
+const CONTROL_LINES: usize = 16;
 
 type Failure = Box<dyn Error>;
 
@@ -56,6 +58,7 @@ pub(crate) struct LocalRun {
     tokens: u64,
     context: Option<Approved>,
     chain: bool,
+    control: bool,
 }
 
 impl LocalRun {
@@ -96,6 +99,10 @@ impl LocalRun {
         let bridge_digest = ModelPin::parse(&encoded)
             .ok_or_else(|| invalid("invalid bridge digest"))?
             .blob_digest;
+        let (control, context) = match context {
+            [flag, rest @ ..] if flag == "--control-stdin" => (true, rest),
+            _ => (false, context),
+        };
         Ok(Self {
             revision,
             agent: agent.into(),
@@ -105,6 +112,7 @@ impl LocalRun {
             tokens,
             context: Approved::parse(context)?,
             chain,
+            control,
         })
     }
 
@@ -142,7 +150,7 @@ impl LocalRun {
             .map_err(debug)?;
         let mut stop = StopSignals::register()?;
         let ids = if self.chain { CHAIN } else { SINGLE };
-        let (input, mut reviews) = input(ids.len())?;
+        let (input, mut reviews) = input(ids.len(), self.control)?;
         let prompts = tokio::select! {
             biased;
             _ = stop.wait() => return Err(invalid("cancelled before launch").into()),
@@ -182,6 +190,7 @@ impl LocalRun {
                 snapshot,
                 fence: random()?,
                 challenge: hex(&random()?),
+                cancel_key: self.control.then(random).transpose()?.map(|key| hex(&key)),
             });
         }
         let epoch = random()?;
@@ -262,6 +271,15 @@ impl LocalRun {
                 profile.local_model.clone(),
                 now,
             )?;
+            let run_key = if self.control {
+                let intent = run
+                    .coord
+                    .checkpoint_dispatch(scope, &parent, &dispatch)
+                    .map_err(debug)?;
+                Some(hex(&intent.intent().run_key()))
+            } else {
+                None
+            };
             let running = worker::start(
                 &mut run.coord,
                 catalog,
@@ -271,8 +289,30 @@ impl LocalRun {
                 step.prompt,
             )
             .map_err(debug)?;
+            let input_available = match (&run_key, &step.cancel_key) {
+                (Some(key), Some(cancel)) => {
+                    // Start has recorded the exact worker identity but no
+                    // prompt is sent until finish drives the worker pipe.
+                    output_line(json!({"status":"running","version":1,"run":key,
+                        "task":step.id,"cancel":cancel}))
+                    .await
+                    .is_ok()
+                }
+                _ => true,
+            };
+            output_available &= input_available;
+            let cancellation = async {
+                if !input_available {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.wait() => {},
+                    _ = reviews.cancel_exact(step.id, step.cancel_key.as_deref()) => {},
+                }
+            };
             let outcome = running
-                .finish(&mut run.coord, stop.wait())
+                .finish(&mut run.coord, cancellation)
                 .await
                 .map_err(debug)?;
             let (mut value, visible) = run
@@ -286,7 +326,7 @@ impl LocalRun {
                 )
                 .await?;
             output_available &= visible;
-            if self.chain {
+            if self.chain || self.control {
                 // Capture physical release + terminal state before a later
                 // dispatch is even considered. A journal error fails closed.
                 let receipt = run
@@ -306,7 +346,7 @@ impl LocalRun {
         record_history(catalog, scope, &archive)?;
         if !output_available {
             return Err(
-                io::Error::other("result delivery failed; review rejected and archived").into(),
+                io::Error::other("local output unavailable; terminal history persisted").into(),
             );
         }
         let terminal = if self.chain {
@@ -328,6 +368,7 @@ struct Step {
     snapshot: o::Digest,
     fence: o::Digest,
     challenge: String,
+    cancel_key: Option<String>,
 }
 
 struct ActiveRun<'a> {
@@ -607,34 +648,67 @@ fn check_memory(bytes: u64) -> io::Result<()> {
 type Prompts = oneshot::Receiver<io::Result<Vec<String>>>;
 
 struct Reviews {
-    request: std::sync::mpsc::Sender<()>,
+    request: Option<std::sync::mpsc::Sender<()>>,
     reply: mpsc::Receiver<io::Result<String>>,
 }
 
 impl Reviews {
-    async fn get(&mut self, challenge: &str, stop: &mut StopSignals) -> ReviewChoice {
-        if self.request.send(()).is_err() {
-            return ReviewChoice::Reject;
-        }
-        let accept = format!("accept {challenge}");
-        let export = format!("export {challenge}");
-        tokio::select! {
-            biased;
-            _ = stop.wait() => ReviewChoice::Reject,
-            line = timeout(REVIEW_WAIT, self.reply.recv()) => {
-                match line {
-                    Ok(Some(Ok(value))) if value == accept => ReviewChoice::Accept,
-                    Ok(Some(Ok(value))) if value == export => ReviewChoice::Export,
-                    _ => ReviewChoice::Reject,
+    /// Called only by the supervisor of this exact child. A stale/foreign
+    /// command or a disconnected caller cannot stop any process.
+    async fn cancel_exact(&mut self, task: &str, key: Option<&str>) {
+        if let Some(key) = key {
+            let expected = format!("cancel {task} {key}");
+            while let Some(Ok(line)) = self.reply.recv().await {
+                if line == expected {
+                    return;
                 }
             }
         }
+        // EOF/invalid input leave the worker and its normal deadline alone.
+        std::future::pending::<()>().await;
+    }
+
+    async fn get(&mut self, challenge: &str, stop: &mut StopSignals) -> ReviewChoice {
+        let interactive = self.request.is_some();
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| request.send(()).is_err())
+        {
+            return ReviewChoice::Reject;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.wait() => ReviewChoice::Reject,
+            choice = timeout(REVIEW_WAIT, self.read_review(challenge, interactive)) =>
+                choice.unwrap_or(ReviewChoice::Reject),
+        }
+    }
+
+    async fn read_review(&mut self, challenge: &str, interactive: bool) -> ReviewChoice {
+        let accept = format!("accept {challenge}");
+        let export = format!("export {challenge}");
+        let reject = format!("reject {challenge}");
+        while let Some(Ok(line)) = self.reply.recv().await {
+            if line == accept {
+                return ReviewChoice::Accept;
+            }
+            if line == export {
+                return ReviewChoice::Export;
+            }
+            if interactive || line == reject {
+                return ReviewChoice::Reject;
+            }
+            // The private control stream may have a late cancel frame for
+            // this (already reaped) child. It must not be a review decision.
+        }
+        ReviewChoice::Reject
     }
 }
 
 /// One detached input reader is scoped to the foreground CLI process.
 /// It can block on stdin without keeping the runtime alive after timeout.
-fn input(count: usize) -> io::Result<(Prompts, Reviews)> {
+fn input(count: usize, control: bool) -> io::Result<(Prompts, Reviews)> {
     let (prompt_tx, prompt) = oneshot::channel();
     let (request, ready) = std::sync::mpsc::channel();
     let (tx, reply) = mpsc::channel(1);
@@ -647,16 +721,25 @@ fn input(count: usize) -> io::Result<(Prompts, Reviews)> {
                 .collect::<io::Result<Vec<_>>>();
             let valid = result.is_ok();
             if prompt_tx.send(result).is_ok() && valid {
-                for _ in 0..count {
-                    if ready.recv().is_err()
-                        || tx.blocking_send(bounded_line(&mut source, 80)).is_err()
-                    {
+                for _ in 0..if control { CONTROL_LINES } else { count } {
+                    if !control && ready.recv().is_err() {
+                        break;
+                    }
+                    let line = bounded_line(&mut source, CONTROL_LINE_BYTES);
+                    let failed = line.is_err();
+                    if tx.blocking_send(line).is_err() || failed {
                         break;
                     }
                 }
             }
         })?;
-    Ok((prompt, Reviews { request, reply }))
+    Ok((
+        prompt,
+        Reviews {
+            request: (!control).then_some(request),
+            reply,
+        },
+    ))
 }
 
 fn bounded_line(source: &mut impl BufRead, limit: usize) -> io::Result<String> {

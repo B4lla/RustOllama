@@ -4356,3 +4356,189 @@ fn owner_pins_the_observed_local_installation_and_refuses_a_moved_profile() -> T
     assert_eq!(reset["matches_local_route"], true);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_cancels_only_the_exact_active_task_and_keeps_earlier_results() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let lab = ModelProfileFixture::new()?;
+    let imported = lab.import(&gguf)?;
+    good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+
+    // The first task goes through the real bridge. The second exact child
+    // pauses itself, so stale/current requests are checked without a race.
+    let marker = lab.instance.path().join("first-bridge-started");
+    let shim = lab.instance.path().join("pause-second-bridge");
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nif test -e {marker}; then kill -STOP \"$$\"; exit 1; fi\n: > {marker}\nexec {bridge} \"$@\"\n",
+            marker = quote(&marker),
+            bridge = quote(&executable),
+        ),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&shim)?));
+    let mut command = lab.command("chat");
+    command
+        .args(["run-local-chain", "2", "reader"])
+        .arg(lab.store.path())
+        .arg(&shim)
+        .args([&hash, "32", "--confirm-isolated-cpu", "--control-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    let mut stream = BufReader::new(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?,
+    );
+    let mut line = String::new();
+    input.write_all(b"hello\nbye\n").await?;
+    tokio::time::timeout(Duration::from_secs(8), stream.read_line(&mut line)).await??;
+    let first: Value = serde_json::from_str(&line)?;
+    assert_eq!(first["status"], "running");
+    assert_eq!(first["task"], "local-task");
+    let key = first["run"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let stale = first["cancel"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing first cancel nonce"))?;
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(8), stream.read_line(&mut line)).await??;
+    let review: Value = serde_json::from_str(&line)?;
+    assert_eq!(review["status"], "awaiting_review");
+    assert_eq!(review["task"], "local-task");
+    let confirm = review["review"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing review nonce"))?;
+    assert_ne!(confirm, stale);
+    // A correctly shaped cancellation after reap is not a review decision.
+    input
+        .write_all(format!("cancel local-task {stale}\naccept {confirm}\n").as_bytes())
+        .await?;
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(8), stream.read_line(&mut line)).await??;
+    let second: Value = serde_json::from_str(&line)?;
+    assert_eq!(second["status"], "running");
+    assert_eq!(second["task"], "local-followup");
+    assert_eq!(second["run"], key);
+    let nonce = second["cancel"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing second cancel nonce"))?;
+    assert_ne!(nonce, stale);
+    let intent = lab.catalog.path().join("dispatch-intents.v1.json");
+    let live: Value = serde_json::from_slice(&fs::read(&intent)?)?;
+    assert_eq!(live["closed"][0]["tasks"][0]["outcome"], "accepted");
+    let child_pid = live["launches"][1]["process"]["worker"]["pid"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("missing followup PID"))?;
+    input
+        .write_all(format!("cancel local-followup {stale}\ncancel local-task {nonce}\n").as_bytes())
+        .await?;
+    // The paused fixture cannot finish on its own. Neither incorrect
+    // request may yield a terminal response or close the worker.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stream.fill_buf())
+            .await
+            .is_err()
+    );
+    let proc_dir = Path::new("/proc").join(child_pid.to_string());
+    assert!(proc_dir.exists());
+
+    input
+        .write_all(format!("cancel local-followup {nonce}\n").as_bytes())
+        .await?;
+    drop(input);
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(8), stream.read_to_string(&mut line)).await??;
+    good(child.wait_with_output().await?)?;
+    let terminal: Value = serde_json::from_str(&line)?;
+    assert_eq!(terminal["status"], "incomplete");
+    assert_eq!(terminal["run"], key);
+    assert_eq!(terminal["tasks"][0]["status"], "accepted");
+    assert_eq!(terminal["tasks"][1]["status"], "cancelled");
+    assert!(terminal["tasks"][1].get("approved_result").is_none());
+    assert!(!line.contains("generation"));
+    assert!(!proc_dir.exists());
+    let finished: Value = serde_json::from_slice(&fs::read(&intent)?)?;
+    assert_eq!(finished["closed"][1]["tasks"][0]["outcome"], "cancelled");
+    assert!(finished["closed"][1]["tasks"][0]["reported_tokens"].is_null());
+    let history = good(
+        lab.command("chat")
+            .args(["status", "--run", key, "--task", "local-followup"])
+            .output()?,
+    )?;
+    let status: Value = serde_json::from_str(&history)?;
+    assert_eq!(status["task"]["outcome"], "cancelled");
+    assert!(status["task"]["reported_tokens"].is_null());
+    assert!(!history.contains(nonce));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_control_disconnect_does_not_cancel_worker_or_accept_result() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let bridge = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let lab = ModelProfileFixture::new()?;
+    let imported = lab.import(&gguf)?;
+    good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&bridge)?));
+    let mut command = run_local_cli(&lab, "chat", "2", &bridge, &hash, "--confirm-isolated-cpu");
+    command.arg("--control-stdin");
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    input.write_all(b"hello\n").await?;
+    drop(input);
+    let response = good(
+        tokio::time::timeout(std::time::Duration::from_secs(8), child.wait_with_output()).await??,
+    )?;
+    let records: Vec<Value> = response
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let [start, review, terminal] = records.as_slice() else {
+        return Err(io::Error::other("expected three protocol frames").into());
+    };
+    assert_eq!(start["status"], "running");
+    assert_eq!(review["status"], "awaiting_review");
+    assert_eq!(review["generation"]["text"], "aaa");
+    assert_eq!(terminal["status"], "rejected");
+    assert_eq!(terminal["run"], start["run"]);
+    assert!(terminal.get("approved_result").is_none());
+    Ok(())
+}
