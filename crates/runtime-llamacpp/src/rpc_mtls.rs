@@ -126,6 +126,8 @@ pub fn ca_set_digest(certs: &[CertificateDer<'static>]) -> Result<Digest, Error>
 /// authenticated authority, never inferred from a presented certificate.
 /// Times are on the same monotonic clock as the participant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct TrustReview {
     pub evidence: Digest,
     pub generation: u64,

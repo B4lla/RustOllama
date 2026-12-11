@@ -195,3 +195,7 @@ Colector ip con límites, ciclo de observación y scheduler explícito del host 
 ### F23 — confianza de datos opt-in
 
 Revisión de CA/pins/rol/epoch/caducidad asociada a admisión gestionada y cancelación de usos retirados; accept worker de un listener autorizado. No autoridad PKI durable, emisión ni custodia TLS. Tres pruebas escritas, CI pendiente.
+
+### F23 — confianza persistente
+
+Catálogo Unix de metadatos de confianza y generaciones, retiro durable, rechazo de admisión sin revisión activa en host y recuperación conservadora tras reinicio. Tres pruebas escritas; sin PKI de emisión, custodia, daemon ni rollback externo.

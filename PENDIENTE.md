@@ -463,3 +463,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 
 ### Consumo único de resultados en el agente remoto
 - ReceiptBook acota expectativas por sesión y pines, caducidad y capacidad; consume antes de handshake, conserva tombstone ante cancelación/error y no reintenta. Suspensión irreversible del book y dos pruebas de contrato escritas. Pendiente persistencia de epochs y orquestación real de expectativas/control. Sin ejecución.
+
+- [x] F23 catálogo durable Unix de confianza TLS, generación creciente, retiro antes de revocar, admisión scoped obligatoria en host y retiro de revisiones al recuperar. Tres pruebas escritas; CI pendiente. Falta custodia/emisión TLS, autoridad autenticada, Windows y daemon.

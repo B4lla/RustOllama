@@ -26,6 +26,7 @@ pub enum Error {
     Budget,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     Coordinator,
     Worker,

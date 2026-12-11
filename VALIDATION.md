@@ -468,3 +468,7 @@ Dos pruebas escritas para rechazo de ejecutable relativo y reloj monotónico/ove
 ### F23 — revisión de confianza y aceptación worker
 
 Tres pruebas escritas para digest CA, rol/epoch/caducidad y rechazo de CA incorrecta antes de red. No ejecutadas; sin prueba de aceptación worker física. No cambios de dependencias ni lockfile.
+
+### F23 — catálogo de confianza TLS
+
+Tres pruebas escritas para generaciones/retiro/reinicio, ausencia previa a rotación y revocación/caducidad. Sin ejecución local. Lectura del registro anterior mediante defaults, sin downgrade, sin prueba de rollback o almacenamiento Windows. No cambios de dependencias.

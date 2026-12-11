@@ -109,9 +109,15 @@ impl TransportHost {
         })
     }
 
+    /// Register an externally authenticated trust review.
+    pub fn register_trust(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
+        if self.sealed { return Err(Error::Busy); }
+        self.ledger.register_trust(review, now).map_err(Error::Ledger)
+    }
+
     /// One F19 lease maps to one F20 attempt. Their generations are independent.
     #[allow(clippy::too_many_arguments)]
-    pub fn admit(
+    fn admit_inner(
         &mut self,
         control: &Coordinator,
         lease: DataLease,
@@ -123,6 +129,7 @@ impl TransportHost {
         reviewed: &Observation,
         latest: &Observation,
         max_age: u64,
+        trust: TrustReview,
     ) -> Result<Admission, Error> {
         check(control, lease, &request, selected, policy)?;
         let participant = request.participant;
@@ -134,8 +141,8 @@ impl TransportHost {
             return Err(Error::Busy);
         }
         let query = Query { local: request.route.local, peer: request.route.peer };
-        let result = self.ledger.issue(
-            request, routes, policy, selected, &self.buffers, rate, reviewed, latest, max_age,
+        let result = self.ledger.issue_scoped(
+            request, routes, policy, selected, &self.buffers, rate, reviewed, latest, max_age, trust,
         );
         let consumed = match self.ledger.pending_cleanup() {
             Ok(pending) => pending.contains(&participant),
@@ -151,7 +158,7 @@ impl TransportHost {
                     candidate: selected,
                     query,
                     baseline: latest.clone(),
-                    trust: None,
+                    trust: Some(trust),
                 },
             );
         }
@@ -176,21 +183,13 @@ impl TransportHost {
         trust: TrustReview,
     ) -> Result<Admission, Error> {
         trust.validate_request(&request).map_err(Error::Trust)?;
-        let grant = request.binding.data.grant;
-        let admission = self.admit(
-            control, lease, request, routes, policy, selected, rate, reviewed, latest, max_age,
-        )?;
-        let scoped = admission.with_trust_review(trust);
-        let tracked = self.tracked.get_mut(&grant).ok_or(Error::Binding)?;
-        tracked.trust = Some(trust);
-        if scoped.is_err() {
-            tracked.stop_requested = true;
-        }
-        scoped.map_err(Error::Trust)
+        self.admit_inner(
+            control, lease, request, routes, policy, selected, rate, reviewed, latest, max_age, trust,
+        )
     }
 
     /// Cancel all live uses of an explicitly retired trust generation.
-    /// The authenticated authority must durably retire it before calling.
+    /// Persist retirement before cancellation.
     /// Does not lift peer/route revocations or assert cleanup.
     pub fn retire_trust(
         &mut self,
@@ -201,6 +200,7 @@ impl TransportHost {
         if evidence == [0; 32] || generation == 0 {
             return Err(Error::Binding);
         }
+        self.ledger.retire_trust(evidence, generation).map_err(Error::Ledger)?;
         let mut count = 0;
         let mut failure = None;
         for tracked in self.tracked.values_mut().filter(|s| {
