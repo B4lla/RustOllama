@@ -724,3 +724,7 @@ D155–D159/D27: consumidor opt-in en node-agent, rustls =0.23.48 aws-lc-rs (loc
 ## F03/F19 — recuperación local de transferencia incierta (ADR-087)
 
 D155–D159/D27: inventario keyset de spent (máximo 128 por página), revisión de destino local con identidad/raíz y referencia exacta; confirmación explícita de presencia física verificada y nueva verificación antes de un registro terminal separado ReconciledDestination. No representa ACK, autoría de la publicación ni durabilidad remota. Ausencia, retirada, conflicto, corrupción o recuperación activa no autorizan reintentos; fuente spent no se cierra con evidencia local. La expiración no impide revisar un efecto pasado, pero no permite volver a consumir el grant. Pendientes autoridad distribuida, receipts autenticados, pairing/epochs, transporte integrado, política de compactación del ledger y compatibilidad de lectores antiguos (fallan cerrados con el nuevo estado). A1–A5 intactos.
+
+## F16 — Retención manual y archivo (ADR-113)
+
+A4/R2 sigue vigente: no TTL ni borrado automático. El archivo selectivo copy-only no concede borrado manual ni revocación de claves. Antes de implementar purga de mensajes/resultados y compactación de tickets hay que concretar tombstones de producto, referencias históricas, autoridad sobre backups/restore y copias externas, recuperación de huérfanos y protección anti-replay entre generaciones. No se modifica la resolución aprobada.

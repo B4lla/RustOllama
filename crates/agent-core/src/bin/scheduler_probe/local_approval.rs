@@ -239,6 +239,68 @@ pub(super) fn status(root:&Root,s:&Scope,sha:&str,revoke:bool)->Result<()>{
     };
     output(&serde_json::json!({"config_sha256":sha,"state":status,"authority_retired":retired,"expires_ms":t.body.expires_ms,"tag_verified":false,"live_worker_authenticated":false}))
 }
+/// Bounded local evidence inventory. Current tags verified; historical tags
+/// and retirement receipts are structural observations only. Retain all
+/// named keys and tickets, including closed ones (anti-replay).
+pub(super) fn retention_review(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
+    use std::collections::{BTreeMap,BTreeSet};
+    let p=load_policy(root)?.ok_or("launch policy missing")?;
+    if p!=policy(root,s,&spec.sha256){return Err("approval review policy mismatch".into());}
+    let key=sealed_result::key(spec,&[root.path.as_path()])?;
+    let mut tickets=BTreeMap::new();let mut closures=BTreeSet::new();
+    let mut retirements=BTreeMap::new();let mut keys=BTreeSet::from([p.key_sha256.clone()]);
+    for e in fs::read_dir(&root.path)?{
+        let e=e?;let name=e.file_name();
+        let Some(name)=name.to_str() else{continue;};
+        if let Some(id)=name.strip_prefix("launch-").and_then(|n|n.strip_suffix(".json")){
+            digest(id)?;
+            let raw=read(&e.path())?.ok_or("approval inventory changed")?;
+            let t:Ticket=serde_json::from_slice(&raw)?;
+            digest(&t.body.policy.key_sha256)?;digest(&t.body.job_binding)?;
+            if t.body.config_sha256!=id||t.body.policy!=policy(root,s,&t.body.policy.key_sha256){return Err("approval inventory binding mismatch".into());}
+            if tickets.insert(id.to_owned(),(t,hash(&raw))).is_some()||tickets.len()>512{return Err("approval inventory capacity".into());}
+        }else if let Some(id)=name.strip_prefix("launch-").and_then(|n|n.strip_suffix(".closed")){
+            digest(id)?;private_file(&e.path())?;
+            if !closures.insert(id.to_owned())||closures.len()>512{return Err("closure inventory capacity".into());}
+        }else if let Some(id)=name.strip_prefix("authority-retire-").and_then(|n|n.strip_suffix(".json")){
+            digest(id)?;
+            let raw=read(&e.path())?.ok_or("retirement inventory changed")?;
+            let r:Retirement=serde_json::from_slice(&raw)?;
+            digest(&r.rotation.new.key_sha256)?;
+            if r.rotation.old!=policy(root,s,id)||r.rotation.new!=policy(root,s,&r.rotation.new.key_sha256)||
+                r.rotation.new.key_sha256==id{return Err("retirement inventory mismatch".into());}
+            keys.insert(id.to_owned());keys.insert(r.rotation.new.key_sha256.clone());
+            if retirements.insert(id.to_owned(),hash(&raw)).is_some()||retirements.len()>512{return Err("retirement inventory capacity".into());}
+        }else if name.starts_with("launch-")||name.starts_with("authority-retire-"){
+            if name!=POLICY{return Err("unexpected authority record".into());}
+        }
+    }
+    if closures.iter().any(|id|!tickets.contains_key(id)){return Err("orphan approval closure".into());}
+    let mut records=Vec::new();
+    for (id,(t,fingerprint)) in &tickets{
+        let retired=t.body.policy!=p;
+        if retired&&!retirements.contains_key(&t.body.policy.key_sha256){return Err("retired ticket lacks evidence".into());}
+        if !retired{verify(t,&t.body,&key)?;}
+        keys.insert(t.body.policy.key_sha256.clone());
+        let (_,closed)=paths(root,id)?;
+        let closure=read(&closed)?;
+        if closure.is_some()!=closures.contains(id){return Err("closure inventory changed".into());}
+        let (state,closure_sha)=match closure{
+            Some(raw)=>{
+                let (state,h):(String,String)=serde_json::from_slice(&raw)?;
+                if h!=*fingerprint||!matches!(state.as_str(),"consumed"|"revoked"){return Err("approval closure mismatch".into());}
+                (state,Some(hash(&raw)))
+            },
+            None=>((if retired{"retired"}else{"issued"}).to_owned(),None),
+        };
+        records.push(serde_json::json!({"config_sha256":id,"ticket_sha256":fingerprint,"closure_sha256":closure_sha,
+            "authority_key_sha256":t.body.policy.key_sha256,"state":state,"expires_ms":t.body.expires_ms,
+            "tag_verified":!retired,"disposition":"retain_anti_replay"}));
+    }
+    let review=hash(&serde_json::to_vec(&("rustollama-authority-retention-v1",&p,&records,&retirements,&keys))?);
+    output(&serde_json::json!({"review_sha256":review,"records":records,"retirement_record_hashes":retirements,
+        "required_key_fingerprints":keys,"historical_receipts_authenticated":false,"deletion_authorized":false}))
+}
 #[cfg(test)]
 mod tests{
     use super::*;

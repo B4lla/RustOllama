@@ -25,6 +25,24 @@ async fn quiescent(root:&Root,scope:&Scope)->Result<()>{
     let session=EditorSession::open(store,scope.clone()).await.map_err(error)?;
     drop(session);conn.close().await?;Ok(())
 }
+pub(super) async fn review_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,manifest:&Path)->Result<()>{
+    quiescent(root,scope).await?;
+    let source=directory(source)?;
+    if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
+    let key=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
+    let src=MessageStore::open_sealed(&source,scope,key).map_err(error)?;
+    let mut conn=root.connect(false,true).await?;
+    let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let mut jobs=Vec::new();
+    for r in refs(manifest)?{
+        let j=store.revision(scope,&r.job,r.revision).await.map_err(error)?.ok_or("revision missing from durable history")?;
+        if j.id!=r.job||j.revision!=r.revision{return Err("revision mismatch".into());}
+        jobs.push(j);
+    }
+    let review=src.retention_review(scope,&jobs).map_err(error)?;
+    drop(store);conn.close().await?;
+    output(&review)
+}
 pub(super) async fn messages(root:&Root,scope:&Scope,source:&Path,destination:&Path,old:&KeySpec,new:&KeySpec,manifest:&Path,expected:Option<&str>)->Result<()>{
     if let Some(expected)=expected{digest(expected)?;}
     quiescent(root,scope).await?;

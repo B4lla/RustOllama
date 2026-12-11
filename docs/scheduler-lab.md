@@ -108,3 +108,7 @@ SQLite lab v3 es la instalación nueva; `upgrade` migra v1 y `upgrade_v2` migra 
 ## Rotación de autoridad local (ADR-112)
 
 `approval-rotation-preview` y `approval-rotation-apply ... REVIEW_SHA --confirm-retire-authority` requieren ambas claves y sesión quiescente. El intent de retiro bloquea los lanzamientos hasta completar el reemplazo exacto. No reemitir ni borrar tickets; conservar claves antiguas y usar configuración nueva aprobada. No combinar con binarios anteriores a ADR-112. Ver `docs/adr/112-scheduler-local-authority-rotation.md`.
+
+## Retención manual y archivo de resultados (ADR-113)
+
+A4: conservar hasta borrado manual. `message-retention-review` autentica inventario completo de revisiones; `approval-retention-review` revisa tickets y dependencias locales; `result-archive-preview/apply/verify` copia únicamente resultados sellados de intentos reconciliados Succeeded, verifica archivo por digest fijado y mantiene fuente y clave. No autoriza depuración. Ver `docs/adr/113-scheduler-retention-inventory-and-archive.md`.

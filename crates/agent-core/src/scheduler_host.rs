@@ -49,6 +49,11 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe message-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA REVISIONS.json
+scheduler-probe approval-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA
+scheduler-probe result-archive-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json
+scheduler-probe result-archive-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json REVIEW_SHA --confirm-copy
+scheduler-probe result-archive-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA REVIEW_SHA
 scheduler-probe message-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json
 scheduler-probe message-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json REVIEW_SHA --confirm-copy
 scheduler-probe result-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA
@@ -298,6 +303,32 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("message-retention-review",[src,key,sha,manifest])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::review_messages(&root,&scope,Path::new(src),&spec,Path::new(manifest)).await?;
+        },
+        ("approval-retention-review",[key,sha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_approval::retention_review(&root,&scope,&spec)?;
+        },
+        ("result-archive-preview",[src,dst,key,sha,selection])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::archive(Path::new(&a[1]),scope,Path::new(src),Path::new(dst),&spec,Some(Path::new(selection)),None).await?;
+        },
+        ("result-archive-apply",[src,dst,key,sha,selection,review,c]) if c=="--confirm-copy"=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::archive(Path::new(&a[1]),scope,Path::new(src),Path::new(dst),&spec,Some(Path::new(selection)),Some(review)).await?;
+        },
+        ("result-archive-verify",[src,dst,key,sha,review])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::archive(Path::new(&a[1]),scope,Path::new(src),Path::new(dst),&spec,None,Some(review)).await?;
         },
         ("message-rotation-preview",[src,dst,old,oldsha,new,newsha,manifest])=>{
             let root=Root::lock(Path::new(&a[1]))?;

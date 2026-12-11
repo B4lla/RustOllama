@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-113): inventario de retención de prompts sellados y autoridad local, archivo selectivo copy-only de resultados Succeeded sellados, revisión por digest, reintento exacto y verificación independiente de payload original. Dos tests escritos no ejecutados.
+- [ ] F16 producto: borrado manual con tombstones autoritativos y backups/restore, depuración de huérfanos, dependencias globales de claves, anti-replay y gates de seguridad. No se autoriza borrar por edad, inventario o archivo.
+
 - [x] F16 (ADR-112): rotación de autoridad local con preview/apply, intención autenticada por ambas claves, bloqueo de lanzamiento durante transición, reanudación exacta y conservación de tickets. Dos tests escritos no ejecutados.
 - [ ] F16 producto: política de retención/depuración, exclusión de consumidores antiguos, custodia y autoridad real del broker/worker, pruebas físicas y compilación/lockfile.
 

@@ -237,6 +237,19 @@ impl MessageStore{
         if self.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
         Ok(inventory)
     }
+    /// A4 retention inventory. Complete exact historical bindings are mandatory;
+    /// absence of a known reference is not permission to remove any record.
+    pub fn retention_review(&self,scope:&Scope,jobs:&[Job])->Result<serde_json::Value>{
+        let sealed=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let inventory=self.rotation_inventory(scope,jobs)?;
+        let records:Vec<_>=inventory.iter().map(|(id,(binding,hash,len))|
+            serde_json::json!({"id":id,"job":binding.job,"revision":binding.revision,
+                "ciphertext_sha256":hash,"bytes":len,"disposition":"protected_historical_reference"})).collect();
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-retention-v1",&sealed.binding,&records))?));
+        Ok(serde_json::json!({"review_sha256":review,"key_sha256":sealed.binding.key_sha256,
+            "records":records,"bytes":inventory.values().map(|(_,_,n)|*n).sum::<u64>(),
+            "inventory_complete":true,"deletion_authorized":false,"retention":"until_manual_deletion"}))
+    }
     /// Read-only preview except for cooperative destination lock creation.
     /// Apply writes only to a separate empty root, publishes marker last.
     /// No cutover, overwrite or deletion of original records/keys.
