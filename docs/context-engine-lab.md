@@ -121,3 +121,17 @@ Referencia de interfaz consultada: https://github.com/ggml-org/llama.cpp/blob/ma
 F07a contrato dashboard V1 serializable y paginado: estado exacto/desconocido de ocupación y headroom, ventana sesión/declarada/reportada/configurada por separado, atribución no aditiva, categorías, filtros, archivos con etiqueta relativa/rango/revisión y skills/instrucciones con procedencia de catálogo host ligada a hash/origin/revisión. Autorización de snapshot completo y metadata por página, ningún cuerpo de contenido. Cursor opaco host. RuntimeWindow opaco y nueva comprobación de capacidad antes de despacho. Dos pruebas de contrato Rust escritas, no ejecutadas; falta integrar IPC/UI y catálogo/ACL reales, pruebas con runtime. No se toca UI de otras ramas.
 
 El host comprueba permiso de toda la metadata agregada antes de devolver header/page; reautoriza cada página y fuente de procedencia. No utilizar el ID interno como ruta de archivo, ni inferir una etiqueta de contenido generado. Sólo filas de origen verificadas; desconocido no se sustituye por cero ni por nombre inventado. El cursor permanece en el host, nunca se acepta un offset cliente como cursor confiable. No se exponen cuerpos ni prompt. La atribución por categoría no se suma al recuento final. Un reporte de capacidad es informativo, no un permiso de despacho.
+
+## Prueba de protocolo HTTP (fixture)
+
+F07a contrato HTTP loopback: cuatro pruebas Rust con servidor fixture acotado y bearer sintético, comparan JSON exacto de /apply-template, /tokenize, /props, /slots y /completion, IDs reutilizados sin retokenizar, recheck de capacidad, revocación y rechazo de 403/redirección/esquema inválido. Guard de despacho recibe alias para validación previa y se rechaza contenido sin IDs de salida. Pruebas escritas no ejecutadas; no modelo real, no conexión remota. Cargo y rustc ausentes; Cargo.lock no presente en rama, CI de workspace no cubre features opt-in hasta integración.
+
+Tras revisar y versionar el lockfile y disponer de Rust 1.85.1:
+
+```sh
+cargo test --locked -p ai-context-engine --features llama-http --test llama_http
+cargo test --locked -p ai-context-engine --all-features
+cargo clippy --locked -p ai-context-engine --all-features --all-targets -- -D warnings
+```
+
+La fixture comprueba el contrato local, no certifica el esquema de una release de llama-server ni el cifrado/ACL de producto. Verificar versión fijada, contexto, special tokens, uso y cancelación con el supervisor real antes de conectar F06.

@@ -427,7 +427,7 @@ impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
 /// safety under the live exclusive lease. No permissive implementation.
 pub trait DispatchAuthorization: RuntimeAuthorization {
     fn authorize(&mut self,review:&super::AssemblyReview,window:&RuntimeWindow,
-        prompt:&[u8],now_ms:u64)->Result<(),Error>;
+        model_alias:&str,prompt:&[u8],now_ms:u64)->Result<(),Error>;
 }
 pub struct LocalCompletion {
     pub bytes: Vec<u8>,
@@ -469,7 +469,7 @@ impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
         if fresh.runtime_evidence!=window.runtime_evidence || fresh.budget!=window.budget
             || fresh.reported_slot_tokens!=window.reported_slot_tokens{return Err(Error::Stale);}
         let live=fresh.runtime_evidence.clone();
-        guard.authorize(&review,&fresh,&bytes,now_ms)?;
+        guard.authorize(&review,&fresh,model_alias,&bytes,now_ms)?;
         if guard.verify_runtime(self.binding)?!=live{return Err(Error::Stale);}
         let result:Completion=self.post("/completion",&json!({
             "prompt":counted.ids,"model":model_alias,"n_predict":max_output,
@@ -484,6 +484,7 @@ impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
             "eos"=>CompletionStop::Eos,"limit"=>CompletionStop::Limit,_=>return Err(Error::Invalid),
         };
         if result.content.len()>max_bytes || result.tokens.len()>max_output as usize{return Err(Error::Capacity);}
+        if result.tokens.is_empty()&&!result.content.is_empty(){return Err(Error::Invalid);}
         Ok(LocalCompletion{bytes:result.content.into_bytes(),input_tokens:result.tokens_evaluated,
             output_token_ids:result.tokens.len() as u64,stop})
     }
