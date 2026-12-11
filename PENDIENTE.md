@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-126): descubrimiento de intentos autenticados y lectura explícita de resultado confirmado tras revisión exacta. Test existente ampliado no ejecutado.
+- [ ] Cierre PR #05: reconciliar develop (divergencia 75/64 al inicio), compilar y validar flujo local completo; proveedor real/daemon IPC autenticado/autoridad de producto. No cerrar Programar mensajes hasta validar integración. Extensión tras primer intento bloqueada hasta binding histórico versionado.
+
 - [x] F16 (ADR-125): revisión CAS de cuarentena y resolución manual fail/cancel de Unknown local controlado sin resultado, con attestation independiente, observación de fence, intención autenticada previa y cargos conservados. Test escrito no ejecutado.
 - [ ] F16 producto: recuperación de éxito/huérfanos y caída antes del intent, reconciliar intención sin CAS, evidencia física autenticada, gestión online, proveedores/daemon/IPC, retención/backup y pruebas físicas.
 

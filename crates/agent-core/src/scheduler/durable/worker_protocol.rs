@@ -195,12 +195,69 @@ impl WorkerJournal{
         self.verify_result(id,expected,digest)?;Ok(digest)
     }
     fn verify_result(&self,id:&[u8;32],expected:[u8;32],ciphertext:[u8;32])->Result<()>{
+        self.decrypt_result(id,expected,ciphertext).map(|_|())
+    }
+    fn decrypt_result(&self,id:&[u8;32],expected:[u8;32],ciphertext:[u8;32])->Result<Zeroizing<Vec<u8>>>{
         let raw=messages::read_bytes(&self.root.join(filename(id,"result.sealed")),(MAX_RESULT+40) as u64)?;
         if raw.len()<=40||hash(&raw)!=ciphertext{return Err(WorkerError::Conflict);}
         let aad=bytes(&("rustollama-worker-result-v1",&self.scope,id,expected))?;
         let plain=Zeroizing::new(cipher(&self.key)?.decrypt(XNonce::from_slice(&raw[..24]),Payload{msg:&raw[24..],aad:&aad})
             .map_err(|_|WorkerError::Denied)?);
-        if hash(&plain)!=expected{return Err(WorkerError::Conflict);}Ok(())
+        if hash(&plain)!=expected{return Err(WorkerError::Conflict);}Ok(plain)
+    }
+    /// List host-authenticated attempt identities, never plaintext. A
+    /// historical worker key is still required for full event authentication.
+    pub fn attempts(&self,scope:&Scope)->Result<serde_json::Value>{
+        if self.scope!=ScopeWire::from(scope){return Err(WorkerError::Denied);}
+        self.capacity(0)?;
+        let mut rows=std::collections::BTreeMap::new();
+        let mut parts=Vec::new();
+        for entry in fs::read_dir(&self.root)?{
+            let entry=entry?;let name=entry.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+            if name==LOCK||name==ANCHOR{continue;}
+            let rest=name.strip_prefix("attempt-").ok_or(WorkerError::Invalid)?;
+            let (id,part)=rest.split_once('-').ok_or(WorkerError::Invalid)?;
+            if !valid_hex(id){return Err(WorkerError::Invalid);}
+            if part=="intent.json"{
+                let raw=messages::read_bytes(&entry.path(),MAX_RECORD)?;
+                let signed:Signed<Intent>=serde_json::from_slice(&raw).map_err(|_|WorkerError::Invalid)?;
+                signed.verify("rustollama-worker-intent-v1",&self.key)?;
+                let i=signed.body;
+                if i.version!=1||i.scope!=self.scope||hex(&attempt_id(&self.scope,&i.fence)?)!=id||
+                    i.ticket.attempt!=attempt_id(&self.scope,&i.fence)?||
+                    i.ticket.worker!=i.fence.lease.worker||i.ticket.session!=i.fence.session{
+                    return Err(WorkerError::Conflict);
+                }
+                if rows.insert(id.to_owned(),serde_json::json!({"attempt":id,"fence":i.fence,
+                    "worker_key_sha256":hex(&i.worker_key_sha256),"intent_generation":i.generation,
+                    "intent_sha256":hex(&hash(&raw)),"worker_events_verified":false})).is_some(){
+                    return Err(WorkerError::Conflict);
+                }
+            }else{
+                let event=part.strip_prefix("event-").and_then(|v|v.strip_suffix(".json"))
+                    .and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>0&&n<=MAX_EVENTS&&part==format!("event-{n:03}.json"));
+                if !event&&!matches!(part,"result.sealed"|"release.json"|"completed.json"|"completion-repair.json"|"recovery-intent.json"){
+                    return Err(WorkerError::Invalid);
+                }
+                parts.push(id.to_owned());
+            }
+        }
+        if parts.iter().any(|id|!rows.contains_key(id)){return Err(WorkerError::Conflict);}
+        Ok(serde_json::json!({"attempts":rows.into_values().collect::<Vec<_>>(),
+            "host_intents_verified":true,"checkpoint_correlated":false,"payloads_disclosed":false}))
+    }
+    /// Retrieve only a fully authenticated terminal result matching the
+    /// current checkpoint and an exact metadata review. No implicit display.
+    pub async fn read_completed<S:CheckpointStore>(&self,store:S,scope:&Scope,fence:&Fence,
+        worker_key:&[u8;32],expected:&str)->Result<Zeroizing<Vec<u8>>>{
+        if !valid_hex(expected){return Err(WorkerError::Invalid);}
+        let report=self.checkpoint_review(store,scope,fence,worker_key).await?;
+        if report["review_sha256"].as_str()!=Some(expected)||
+            report["disposition"].as_str()!=Some("completed_consistent")||
+            report["retained_lease"]!=false{return Err(WorkerError::Denied);}
+        let id=attempt_id(&self.scope,fence)?;
+        let (r,_):(Release,_)=self.read(&id,"release.json","rustollama-worker-release-v1")?;
+        self.decrypt_result(&id,r.result_sha256,r.ciphertext_sha256)
     }
     /// Read-only audit of a known attempt. Never resumes an old session,
     /// never returns payloads, and never authorizes a scheduler transition.

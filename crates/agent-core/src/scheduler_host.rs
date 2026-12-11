@@ -55,6 +55,8 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe worker-attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA
+scheduler-probe worker-result-read ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA --confirm-show-plaintext
 scheduler-probe worker-checkpoint-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json
 scheduler-probe controlled-recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json quarantine|fail|cancel EVIDENCE_SHA|-
 scheduler-probe controlled-recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json quarantine|fail|cancel EVIDENCE_SHA|- REVIEW_SHA --confirm-controlled-recovery
@@ -378,6 +380,17 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
             let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
             let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
             worker_review::repair(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),review).await?;
+        },
+        ("worker-attempts",[journal,key,sha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            worker_review::attempts(&root,&scope,Path::new(journal),&spec)?;
+        },
+        ("worker-result-read",[journal,hkey,hsha,wkey,wsha,fence,review,c]) if c=="--confirm-show-plaintext"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::result_read(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),review).await?;
         },
         ("worker-checkpoint-review",[journal,hkey,hsha,wkey,wsha,fence])=>{
             let root=Root::lock(Path::new(&a[1]))?;

@@ -187,6 +187,10 @@ pub async fn manage<S:CheckpointStore>(mut store:S,scope:&Scope,s:&Manage,expect
             future_grants_fit(&q,scope,&s.job)?;Operation::AddGrantRef
         },
         ManageAction::Extend{expected_through_ms,through_ms}=>{
+            // Existing journal intents authenticate the entire job. Until
+            // historical bindings are persisted, extending after an attempt
+            // would make its completed result and audit inaccessible.
+            if entry.records.values().any(|r|r.attempt!=0){return Err(bad());}
             #[cfg(feature="scheduler-lab-calendar")]
             {q.extend_horizon(scope,&s.job,s.revision,*expected_through_ms,*through_ms).map_err(DurableError::Scheduler)?;
                 Operation::ExtendHorizon}

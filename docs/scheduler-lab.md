@@ -160,3 +160,7 @@ Preparar one-shot con `controlled-local-preview/apply`, inicializar `worker-jour
 ## Recuperación controlada (ADR-125)
 
 `controlled-recovery-preview/apply` permite quarantine y fail/cancel de Unknown local sin resultado, con evidencia independiente de liberación en resolución y rechazo de cgroup conocido vivo. No éxito, replay ni refund. Una intención de recuperación sin CAS exige revisión manual, no retry. Ver ADR-125.
+
+## Leer un resultado controlado (ADR-126)
+
+`worker-attempts` devuelve fence y huella histórica sin payload. Usar fence en `worker-checkpoint-review`; con disposition completed_consistent, `worker-result-read ... FENCE.json REVIEW_SHA --confirm-show-plaintext` devuelve JSON de resultado local al stdout (protegerlo de logs y redirecciones). Claves host/worker requeridas; no lectura de Unknown. Extensión de horizonte tras primer intento bloqueada hasta binding histórico versionado. Ver ADR-126.

@@ -262,6 +262,12 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     assert_eq!(r["physical_release_proven"],false);assert!(journal.audit(&s,&f,&[6;32]).is_err());
     let report=journal.checkpoint_review(q.into_store(),&s,&f,&[7;32]).await.unwrap();
     assert_eq!(report["disposition"],"completed_consistent");assert_eq!(report["replay_authorized"],false);
+    let list=journal.attempts(&s).unwrap();
+    assert_eq!(list["attempts"].as_array().unwrap().len(),1);
+    assert_eq!(list["payloads_disclosed"],false);
+    assert!(journal.read_completed(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],&"0".repeat(64)).await.is_err());
+    let payload=journal.read_completed(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],report["review_sha256"].as_str().unwrap()).await.unwrap();
+    assert_eq!(&payload[..],b"fixture result");drop(payload);
     // Test-only simulation of interrupted post-CAS receipt publication.
     let attempt=r["attempt"].as_str().unwrap();
     std::fs::remove_file(journal_dir.path().join(format!("attempt-{attempt}-completed.json"))).unwrap();
@@ -273,6 +279,8 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     let repaired=journal.checkpoint_review(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32]).await.unwrap();
     assert_eq!(repaired["disposition"],"completed_consistent");assert_eq!(repaired["journal"]["completion_repair"],true);
     assert_eq!(repaired["checkpoint_sha256"],report["checkpoint_sha256"]);
+    let payload=journal.read_completed(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],repaired["review_sha256"].as_str().unwrap()).await.unwrap();
+    assert_eq!(&payload[..],b"fixture result");drop(payload);
     assert!(journal.repair_completion(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],report["review_sha256"].as_str().unwrap()).await.is_err());
 }
 
