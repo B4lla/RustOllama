@@ -128,3 +128,5 @@ F14 actual CI run 48831582392 on 6dea8a6: Linux core 59+93 passed, IPC 62 passed
 F14 run 48832143352, source a794d98: Linux diagnostics fully passed, including profile acceptance 2, daemon unit 21, UID regression 1, core/IPC 59+93+62; Windows job success: test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s | test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s | test result: ok. 64 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.96s Candidate Cargo.lock SHA-256 9fcebc97f059a5e8ebf5d687017ac7fc3d894ac4e3331e39bb6e7ea04198eff8 reviewed and added. Full workspace CI on tracked lockfile remains pending. See docs/evidence/f14-claude-profile-catalog/ci-locked.md.
 
 F14 Linux socket client implementation added; no compilation/tests requested or executed in this increment. See docs/evidence/f14-claude-ipc-wire/linux-client.md.
+
+F14 Linux daemon service composition added; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/daemon-service.md.

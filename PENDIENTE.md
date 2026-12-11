@@ -440,3 +440,5 @@ F14 CI: ejecución 48831582392 real. Core/IPC Claude Linux y Windows superados, 
 F14 validación: run 48832143352 Linux OK (incluye aceptación real del binario y las 21 pruebas daemon; regresión UID superada). Candidato Cargo.lock de ambos runners idéntico, revisado y versionado; falta CI general con lockfile tracked, auditoría de dependencias, Windows perfiles, GUI, autenticación/terminal Claude reales. No cerrar los 17 objetivos de producto por fixtures.
 
 F14 IPC: cliente de transporte Linux real implementado con identidad del daemon, frame/deadline y cancelación por ownership; falta conectarlo a la UI y broker/daemon efectivos, transporte Windows. Validación aplazada por petición explícita.
+
+F14 daemon: servicio Linux opt-in claude-session-lab compone Instance + Journal, selección exacta, dispatcher/worker y listener; scheduling independiente, shutdown y drain acotado conservando ownership. Falta proveedor físico, broker humano real, invocación desde aplicación y recuperación de reserva al inicio, Windows. No validación por petición explícita.

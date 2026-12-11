@@ -1,0 +1,149 @@
+//! Local human-only Claude control service. Selection, storage leases,
+//! native lifecycle and actual Linux IPC are composed in one owner.
+//! No default login, authority, platform, remote/model route or auto-start.
+use ai_persistence::{Instance,StoreError};
+use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::{
+    EpochId,authorization::{self,AuthorizedHost},config_review,
+    dispatch::{self,control::{self,Control,wire::{self,worker::{self,Worker,
+        linux::{self,Admission,Endpoint,Listener}}}}},
+    host::{Platform,PreparedHost},journal::{self,Journal},
+    native::catalog::{self,Catalog},observed::ObservedHost,
+}};
+use std::{future::Future,path::Path,time::Duration};
+use tokio::time::{Instant,MissedTickBehavior,interval};
+
+const TICK:Duration=Duration::from_millis(20);
+const DRAIN_LIMIT:Duration=Duration::from_secs(10);
+type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
+
+#[derive(Debug)]
+pub enum Error{
+    Directory,Owner,Store(StoreError),Journal(journal::Error),
+    Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
+    Endpoint(linux::Error),Clock,Unresolved,
+}
+/// Parameters supplied by trusted application code after explicit account
+/// selection. No network request decoder or caller-supplied identity grant.
+pub struct Request{
+    pub account:AccountId,pub scope:Scope,pub epoch:EpochId,
+}
+/// Owns both the SQLite instance lease and the journal lease (inside the
+/// dispatcher). The endpoint is dropped before the instance. A caller must
+/// retain this service when shutdown reports Unresolved, and continue
+/// privileged cleanup. A drop is not a release proof.
+pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>{
+    endpoint:Endpoint<NativeHost<P,A>,B,C>,
+    instance:Instance,
+    stopping:bool,
+}
+impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Service<P,A,B,C>{
+    /// Explicit activation; the caller must supply independently authenticated
+    /// human admission/approval and physical native platform. The platform
+    /// and broker must use the same monotonic time domain and bounded effects.
+    /// No default, mock, or unauthenticated fallback can be constructed here.
+    pub async fn open(dir:&Path,request:Request,platform:P,authority:A,
+        observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
+        let instance=Instance::open(&dir).await.map_err(Error::Store)?;
+        let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
+        if owner!=request.scope.owner{return Err(Error::Owner);}
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
+            account:request.account};
+        let journal=Journal::open(&dir).map_err(Error::Journal)?;
+        let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
+        // Selection takes the same lease into the dispatcher. It rejects
+        // pending reservations; never select a new account during recovery.
+        let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
+            .map_err(Error::Catalog)?;
+        let before=platform.now_ms();
+        let dispatcher=selection.into_dispatcher(platform,observer,request.epoch.clone())
+            .map_err(Error::Dispatch)?;
+        let now=broker.now_ms().map_err(|_|Error::Clock)?;
+        if now<before{return Err(Error::Clock);}
+        let control=Control::new(dispatcher,request.epoch,now).map_err(Error::Control)?;
+        let worker=Worker::new(control,broker);
+        // Bind only after account, storage and control are ready. Failed bind
+        // cannot leave an externally reachable half-configured service.
+        let listener=Listener::bind(&dir).map_err(Error::Endpoint)?;
+        let endpoint=Endpoint::new(listener,worker,admission);
+        Ok(Self{endpoint,instance,stopping:false})
+    }
+    pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
+    pub fn stopping(&self)->bool{self.stopping}
+    /// Poll one bounded unit of work. A socket or ownership error closes
+    /// admission; cleanup can continue through the same retained service.
+    pub fn tick(&mut self)->Result<worker::Progress,Error>{
+        match self.endpoint.tick(){
+            Ok(progress)=>Ok(progress),
+            Err(error)=>{
+                let _=self.stop_admission();
+                Err(Error::Endpoint(error))
+            }
+        }
+    }
+    pub fn stop_admission(&mut self)->Result<(),Error>{
+        self.stopping=true;
+        self.endpoint.shutdown().map_err(Error::Endpoint)
+    }
+    /// Privileged host recovery, never a request exposed on the socket.
+    /// No new account or session may be admitted after shutdown.
+    pub fn recover(&mut self)->Result<(),Error>{
+        if !self.stopping{return Err(Error::Unresolved);}
+        self.endpoint.recover().map_err(Error::Endpoint)
+    }
+    /// Drive the actual socket and independent ownership polling until an
+    /// external shutdown future resolves or an error occurs. Skip missed
+    /// ticks rather than burst; a stalled caller cannot create a catch-up
+    /// loop. Cancelling this borrowed future does not drop the service.
+    pub async fn serve_until(&mut self,stop:impl Future<Output=()>)->Result<(),Error>{
+        if self.stopping{return Err(Error::Unresolved);}
+        tokio::pin!(stop);
+        let mut ticks=interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop{
+            tokio::select!{
+                biased;
+                _=&mut stop=>{
+                    let stopped=self.stop_admission();
+                    let drained=self.drain().await;
+                    stopped?;
+                    return drained;
+                }
+                _=ticks.tick()=>{
+                    if let Err(error)=self.tick(){
+                        let _=self.drain().await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+    /// Bounded drain attempt. On timeout, keep leases and native ownership
+    /// in self, report Unresolved and let the trusted host reconcile. A
+    /// successful return means worker quiescence, not completion of a task.
+    pub async fn drain(&mut self)->Result<(),Error>{
+        if !self.stopping{return Err(Error::Unresolved);}
+        let until=Instant::now()+DRAIN_LIMIT;
+        let mut ticks=interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop{
+            if self.quiescent(){return Ok(());}
+            if Instant::now()>=until{return Err(Error::Unresolved);}
+            tokio::select!{
+                biased;
+                _=tokio::time::sleep_until(until)=>return Err(Error::Unresolved),
+                _=ticks.tick()=>{let _=self.endpoint.tick();}
+            }
+        }
+    }
+    /// Only release both leases when shutdown has been requested and all
+    /// ownership has been proved released. On refusal return the owner.
+    pub async fn close(self)->Result<(),Self>{
+        if !self.stopping||!self.quiescent(){return Err(self);}
+        let Self{endpoint,instance,..}=self;
+        drop(endpoint);
+        instance.close().await;
+        Ok(())
+    }
+}
