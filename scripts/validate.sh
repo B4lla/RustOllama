@@ -16,6 +16,10 @@ cargo metadata --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+# F06 adapters are deliberately opt-in in the product. Validate the combined
+# laboratory features explicitly; default workspace tests do not compile them.
+cargo test --locked -p ai-agent-core --features agent-history-lab,agent-manual-tools-lab,agent-resident-lab
+cargo clippy --locked -p ai-agent-core --features agent-history-lab,agent-manual-tools-lab,agent-resident-lab --all-targets -- -D warnings
 cargo build --workspace --release --locked
 cargo tree --locked -e features
 cargo run --locked -p ai-cli -- doctor --json

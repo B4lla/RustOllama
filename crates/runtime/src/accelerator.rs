@@ -13,19 +13,46 @@ pub enum Backend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Device { Cpu, IntelArc, IntelNpu }
+pub enum Device {
+    Cpu,
+    IntelArc,
+    IntelNpu,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format { Gguf, OpenVinoIr }
+pub enum Format {
+    Gguf,
+    OpenVinoIr,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Task { Generation, Embedding, Reranking, Classification, ToolSelection, Subagent }
+pub enum Task {
+    Generation,
+    Embedding,
+    Reranking,
+    Classification,
+    ToolSelection,
+    Subagent,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    InvalidKey, UnsupportedRoute, KeyMismatch, Undetected, Stale, Unsupported,
-    Unverified, DeviceMismatch, Failed, Quality, Cleanup, FallbackNotAllowed,
-    Incomparable, MissingMemory, InsufficientMemory, SharedResourceBusy,
+    InvalidKey,
+    UnsupportedRoute,
+    KeyMismatch,
+    Undetected,
+    Stale,
+    Unsupported,
+    Unverified,
+    DeviceMismatch,
+    Failed,
+    Quality,
+    Cleanup,
+    FallbackNotAllowed,
+    Incomparable,
+    MissingMemory,
+    InsufficientMemory,
+    SharedResourceBusy,
 }
 
 /// IDs and digests are opaque, not authenticated. `configuration` binds task-specific
@@ -46,8 +73,17 @@ pub struct Key {
 
 impl Key {
     pub fn validate(self) -> Result<(), Error> {
-        if self.node == 0 || [self.device_id, self.model, self.runtime, self.driver, self.configuration]
-            .iter().any(|d| *d == [0; 32]) {
+        if self.node == 0
+            || [
+                self.device_id,
+                self.model,
+                self.runtime,
+                self.driver,
+                self.configuration,
+            ]
+            .iter()
+            .any(|d| *d == [0; 32])
+        {
             return Err(Error::InvalidKey);
         }
         // This is the scope of the lab, NOT a support table. Each candidate also
@@ -60,18 +96,27 @@ impl Key {
             Backend::OpenVinoGenAi => self.format == Format::OpenVinoIr,
             Backend::OpenVinoGguf => self.format == Format::Gguf,
         };
-        if !in_scope { return Err(Error::UnsupportedRoute); }
+        if !in_scope {
+            return Err(Error::UnsupportedRoute);
+        }
         Ok(())
     }
 
     fn same_work(self, other: Self) -> bool {
-        self.node == other.node && self.model == other.model && self.format == other.format
-            && self.configuration == other.configuration && self.task == other.task
+        self.node == other.node
+            && self.model == other.model
+            && self.format == other.format
+            && self.configuration == other.configuration
+            && self.task == other.task
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Support { Unknown, Rejected, Verified }
+pub enum Support {
+    Unknown,
+    Rejected,
+    Verified,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
@@ -89,22 +134,38 @@ fn fresh(at: u64, now: u64, max_age: u64) -> bool {
 /// Eligibility for a lab candidate only, never permission to start a runtime.
 pub fn eligible(key: Key, observation: Observation, now: u64, max_age: u64) -> Result<(), Error> {
     key.validate()?;
-    if key != observation.key { return Err(Error::KeyMismatch); }
-    if !observation.detected { return Err(Error::Undetected); }
-    if !fresh(observation.observed_at, now, max_age) { return Err(Error::Stale); }
+    if key != observation.key {
+        return Err(Error::KeyMismatch);
+    }
+    if !observation.detected {
+        return Err(Error::Undetected);
+    }
+    if !fresh(observation.observed_at, now, max_age) {
+        return Err(Error::Stale);
+    }
     match observation.support {
         Support::Unknown => return Err(Error::Unverified),
         Support::Rejected => return Err(Error::Unsupported),
         Support::Verified => {}
     }
-    if observation.evidence == [0; 32] { return Err(Error::Unverified); }
+    if observation.evidence == [0; 32] {
+        return Err(Error::Unverified);
+    }
     Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome { Completed, Timeout, Cancelled, RuntimeFailure }
+pub enum Outcome {
+    Completed,
+    Timeout,
+    Cancelled,
+    RuntimeFailure,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheState { Cold, Warm }
+pub enum CacheState {
+    Cold,
+    Warm,
+}
 
 /// Host-reported quality decision and its policy/evidence references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,14 +193,27 @@ pub struct Receipt {
 
 pub fn completed(receipt: Receipt, now: u64, max_age: u64) -> Result<(), Error> {
     receipt.requested.validate()?;
-    if receipt.outcome != Outcome::Completed { return Err(Error::Failed); }
-    if receipt.effective != Some(receipt.requested) { return Err(Error::DeviceMismatch); }
-    if !fresh(receipt.observed_at, now, max_age) { return Err(Error::Stale); }
-    if receipt.elapsed_ns == 0 || receipt.workload == [0; 32] { return Err(Error::Unverified); }
-    if receipt.quality.is_none_or(|q| !q.accepted || q.policy == [0; 32] || q.evidence == [0; 32]) {
+    if receipt.outcome != Outcome::Completed {
+        return Err(Error::Failed);
+    }
+    if receipt.effective != Some(receipt.requested) {
+        return Err(Error::DeviceMismatch);
+    }
+    if !fresh(receipt.observed_at, now, max_age) {
+        return Err(Error::Stale);
+    }
+    if receipt.elapsed_ns == 0 || receipt.workload == [0; 32] {
+        return Err(Error::Unverified);
+    }
+    if receipt
+        .quality
+        .is_none_or(|q| !q.accepted || q.policy == [0; 32] || q.evidence == [0; 32])
+    {
         return Err(Error::Quality);
     }
-    if !receipt.cleanup_confirmed { return Err(Error::Cleanup); }
+    if !receipt.cleanup_confirmed {
+        return Err(Error::Cleanup);
+    }
     Ok(())
 }
 
@@ -147,17 +221,27 @@ pub fn completed(receipt: Receipt, now: u64, max_age: u64) -> Result<(), Error> 
 /// No fallback after cancellation or success, no model/task/config change, no
 /// cross-node transfer, and no retry before physical cleanup is confirmed.
 pub fn fallback(
-    failed: Receipt, approved: Option<Key>, alternative: Observation, now: u64, max_age: u64,
+    failed: Receipt,
+    approved: Option<Key>,
+    alternative: Observation,
+    now: u64,
+    max_age: u64,
 ) -> Result<Key, Error> {
     failed.requested.validate()?;
     if !matches!(failed.outcome, Outcome::Timeout | Outcome::RuntimeFailure) {
         return Err(Error::FallbackNotAllowed);
     }
-    if !failed.cleanup_confirmed { return Err(Error::Cleanup); }
-    if !fresh(failed.observed_at, now, max_age) { return Err(Error::Stale); }
+    if !failed.cleanup_confirmed {
+        return Err(Error::Cleanup);
+    }
+    if !fresh(failed.observed_at, now, max_age) {
+        return Err(Error::Stale);
+    }
     let target = approved.ok_or(Error::FallbackNotAllowed)?;
-    if target == failed.requested || !failed.requested.same_work(target)
-        || !matches!(target.device, Device::Cpu | Device::IntelArc) {
+    if target == failed.requested
+        || !failed.requested.same_work(target)
+        || !matches!(target.device, Device::Cpu | Device::IntelArc)
+    {
         return Err(Error::FallbackNotAllowed);
     }
     eligible(target, alternative, now, max_age)?;
@@ -169,8 +253,12 @@ pub fn fallback(
 pub fn comparable(a: Receipt, b: Receipt, now: u64, max_age: u64) -> Result<(u64, u64), Error> {
     completed(a, now, max_age)?;
     completed(b, now, max_age)?;
-    if !a.requested.same_work(b.requested) || a.workload != b.workload || a.cache != b.cache
-        || a.requested == b.requested || a.quality.map(|q| q.policy) != b.quality.map(|q| q.policy) {
+    if !a.requested.same_work(b.requested)
+        || a.workload != b.workload
+        || a.cache != b.cache
+        || a.requested == b.requested
+        || a.quality.map(|q| q.policy) != b.quality.map(|q| q.policy)
+    {
         return Err(Error::Incomparable);
     }
     Ok((a.elapsed_ns, b.elapsed_ns))
@@ -186,8 +274,13 @@ pub struct CompileCacheKey {
 
 pub fn cache_matches(request: CompileCacheKey, stored: CompileCacheKey) -> bool {
     request.target.validate().is_ok()
-        && matches!(request.target.backend, Backend::OpenVinoGenAi | Backend::OpenVinoGguf)
-        && request.compiler != [0; 32] && request.options != [0; 32] && request == stored
+        && matches!(
+            request.target.backend,
+            Backend::OpenVinoGenAi | Backend::OpenVinoGguf
+        )
+        && request.compiler != [0; 32]
+        && request.options != [0; 32]
+        && request == stored
 }
 
 /// Shared host RAM (not a sum of CPU/iGPU/NPU capacity). No parallel work in
@@ -202,10 +295,19 @@ pub struct SharedBudget {
 }
 
 pub fn serial_memory_check(budget: SharedBudget, measured_peak: Option<u64>) -> Result<(), Error> {
-    if budget.active { return Err(Error::SharedResourceBusy); }
-    let peak = measured_peak.filter(|p| *p != 0).ok_or(Error::MissingMemory)?;
-    let free = budget.budget_bytes.checked_sub(budget.reserve_bytes)
-        .and_then(|v| v.checked_sub(budget.margin_bytes)).ok_or(Error::InsufficientMemory)?;
-    if peak > free { return Err(Error::InsufficientMemory); }
+    if budget.active {
+        return Err(Error::SharedResourceBusy);
+    }
+    let peak = measured_peak
+        .filter(|p| *p != 0)
+        .ok_or(Error::MissingMemory)?;
+    let free = budget
+        .budget_bytes
+        .checked_sub(budget.reserve_bytes)
+        .and_then(|v| v.checked_sub(budget.margin_bytes))
+        .ok_or(Error::InsufficientMemory)?;
+    if peak > free {
+        return Err(Error::InsufficientMemory);
+    }
     Ok(())
 }
