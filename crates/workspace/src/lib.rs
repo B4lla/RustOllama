@@ -21,7 +21,7 @@ pub use checkpoint::{CheckpointStore, CheckpointManifest, RestoreReview, Restore
 pub use syntax::{highlight, language_for_path, Language, Highlight, HighlightSpan, TokenKind};
 pub use lsp::{LspClient, LspState, LspReply, LspPosition, read_lsp_frame, write_lsp_frame, byte_to_position, position_to_byte};
 pub use diff::{diff_text, DiffInput, TextVersion, TextDiff, DiffHunk, BufferSide};
-pub use session::{ProjectPoll, BufferView, BufferStatus, BufferObservation, Resolution, ProjectSession, ProjectSessions, ProjectView, ProjectKind};
+pub use session::{ScheduledPoll, ProjectPoll, BufferView, BufferStatus, BufferObservation, Resolution, ProjectSession, ProjectSessions, ProjectView, ProjectKind};
 pub use structure::{Structure, StructureEntry, StructureOp, StructureReview, StructureResult, StructureChange, StructureDelta, compare_structures};
 pub use revision::RevisionPatchReview;
 pub use patch::{RangeEdit, Patch, Hunk, PatchReview, MergeInput, MergeOutcome, merge_preview};

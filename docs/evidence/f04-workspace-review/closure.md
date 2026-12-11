@@ -50,3 +50,7 @@ Cinco pruebas nuevas escritas en lsp_transport.rs, no ejecutadas: URI/UTF-16/lif
 ## Incremento: adaptador SharedCas
 
 Código de integración separado contra #5 5aa5e9d; cinco pruebas escritas con SharedCas real: captura/reapertura/retry/restore, scope/handle, límite de miembros sin refs, dirty/confirmación y snapshot released. No compiladas ni ejecutadas: feature shared-cas-lab sólo está en #5 abierta. Sin merge ni duplicar CAS. Ver integrations/workspace-cas/README.md.
+
+## Coordinador de observación por avisos
+
+Coordinador opt-in de sondeo por avisos del host: baseline inicial, agrupación por deadline, rescan tras overflow, presupuesto de sesiones, orden por antigüedad y backoff por fallo; idle sin sondeo continuo, sin hilo/timer/watcher OS, sin escritura ni resolución automática. `ProjectSessions::enable_polling(id, now, debounce)` habilita una sesión (100 ms–5 s, límites provisionales); `notify_change(id, now, overflow)` solicita observación, `next_poll_deadline()` informa al host y `poll_due(now, budget)` devuelve resultados independientes (1–4 proyectos). `disable_polling`/close cancelan avisos pendientes; el host conserva un reloj monotónico, serializa operaciones y ejecuta scans fuera del hilo UI. Los errores mantienen baseline y reintentan con backoff hasta 30 s; overflow no elude backoff. Sin captura de eventos OS, polling periódico, garantía de latencia, cancelación de scan en curso ni integración F01. Seis pruebas escritas, no ejecutadas: `cargo test --locked -p ai-workspace --test poll_schedule`.

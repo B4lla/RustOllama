@@ -4,7 +4,7 @@ use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, E
     Listing, Manifest, MergeInput, MergeOutcome, Patch, Result, RevisionPatchReview, TreeSearch, Workspace, MAX_FILE};
 use super::{compare_structures, diff_text, BufferSide, DiffInput, Structure, StructureDelta, TextDiff, TextVersion};
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path, time::{Duration, Instant}};
 
 const MAX_PROJECTS: usize = 4;
 const MAX_BUFFERS: usize = 8;
@@ -111,6 +111,7 @@ pub struct ProjectSession {
     buffers: BTreeMap<String, Buffer>,
     last_structure: Option<Structure>,
     poll_sequence: u64,
+    schedule: Option<PollSchedule>,
 }
 
 fn marker(workspace: &Workspace) -> Result<ProjectKind> {
@@ -129,7 +130,7 @@ fn marker(workspace: &Workspace) -> Result<ProjectKind> {
 impl ProjectSession {
     fn new(workspace: Workspace) -> Result<Self> {
         let kind = marker(&workspace)?;
-        Ok(Self { workspace, kind, buffers: BTreeMap::new(), last_structure: None, poll_sequence: 0 })
+        Ok(Self { workspace, kind, buffers: BTreeMap::new(), last_structure: None, poll_sequence: 0, schedule: None })
     }
 
     fn view(&self, id: &str) -> ProjectView {
@@ -389,6 +390,7 @@ impl ProjectSession {
 #[derive(Default)]
 pub struct ProjectSessions {
     sessions: BTreeMap<String, ProjectSession>,
+    last_schedule_time: Option<Instant>,
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
@@ -433,5 +435,108 @@ impl ProjectSessions {
         if !discard_dirty && session.buffers.values().any(Buffer::dirty) { return Err(Error::Conflict); }
         self.sessions.remove(id);
         Ok(())
+    }
+}
+
+/// Opt-in host-driven observation. These are laboratory bounds, not
+/// measured product defaults. No thread, timer, or OS watcher is started.
+const MIN_DEBOUNCE: Duration = Duration::from_millis(100);
+const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+struct PollSchedule {
+    debounce: Duration,
+    due: Option<Instant>,
+    failures: u32,
+}
+
+#[derive(Debug)]
+pub struct ScheduledPoll {
+    pub project_id: String,
+    pub result: Result<ProjectPoll>,
+}
+
+impl ProjectSessions {
+    fn check_schedule_time(&self, now: Instant) -> Result<()> {
+        if self.last_schedule_time.is_some_and(|last| now < last) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Enable hints for an existing session and request an initial baseline.
+    /// Calling twice is rejected; disable explicitly before reconfiguring.
+    pub fn enable_polling(&mut self, id: &str, now: Instant, debounce: Duration) -> Result<()> {
+        self.check_schedule_time(now)?;
+        if !(MIN_DEBOUNCE..=MAX_DEBOUNCE).contains(&debounce) {
+            return Err(Error::Limit);
+        }
+        let project = self.project_mut(id)?;
+        if project.schedule.is_some() { return Err(Error::Conflict); }
+        project.schedule = Some(PollSchedule { debounce, due: Some(now), failures: 0 });
+        self.last_schedule_time = Some(now);
+        Ok(())
+    }
+
+    pub fn disable_polling(&mut self, id: &str) -> Result<()> {
+        self.project_mut(id)?.schedule = None;
+        Ok(())
+    }
+
+    /// Hints never authorize writes or advance the baseline. Coalesce on
+    /// the first deadline (a continuous event stream cannot postpone scans).
+    /// Overflow/reconnect requests an immediate full eligible rescan, except
+    /// during error backoff. Hints contain no untrusted filesystem paths.
+    pub fn notify_change(&mut self, id: &str, now: Instant, overflow: bool) -> Result<()> {
+        self.check_schedule_time(now)?;
+        let schedule = self.project_mut(id)?.schedule.as_mut().ok_or(Error::Unsupported)?;
+        if schedule.failures == 0 {
+            let due = if overflow { now } else {
+                now.checked_add(schedule.debounce).ok_or(Error::Limit)?
+            };
+            schedule.due = Some(schedule.due.map_or(due, |old| old.min(due)));
+        }
+        self.last_schedule_time = Some(now);
+        Ok(())
+    }
+
+    /// Host may sleep until this deadline or wake early on a watcher hint.
+    /// None means idle; a successful scan does not schedule another scan.
+    pub fn next_poll_deadline(&self) -> Option<Instant> {
+        self.sessions.values().filter_map(|p| p.schedule.as_ref()?.due).min()
+    }
+
+    /// Synchronous, bounded number of scans, ordered oldest deadline first.
+    /// The host owns the worker and must not run this on a UI thread.
+    /// Failure stays per project and uses capped exponential backoff; the
+    /// existing poll_changes contract retains the last successful baseline.
+    pub fn poll_due(&mut self, now: Instant, budget: usize) -> Result<Vec<ScheduledPoll>> {
+        self.check_schedule_time(now)?;
+        if budget == 0 || budget > MAX_PROJECTS { return Err(Error::Limit); }
+        // Verify representability before any scan can advance a baseline.
+        now.checked_add(MAX_RETRY).ok_or(Error::Limit)?;
+        let mut due: Vec<_> = self.sessions.iter().filter_map(|(id, p)| {
+            let deadline = p.schedule.as_ref()?.due?;
+            (deadline <= now).then(|| (deadline, id.clone()))
+        }).collect();
+        due.sort_unstable();
+        self.last_schedule_time = Some(now);
+        let mut reports = Vec::new();
+        for (_, id) in due.into_iter().take(budget) {
+            let project = self.project_mut(&id)?;
+            let result = project.poll_changes();
+            let schedule = project.schedule.as_mut().ok_or(Error::Unsupported)?;
+            if result.is_ok() {
+                schedule.failures = 0;
+                schedule.due = None;
+            } else {
+                schedule.failures = schedule.failures.saturating_add(1);
+                let factor = 1u32 << schedule.failures.saturating_sub(1).min(8);
+                let retry = schedule.debounce.saturating_mul(factor).min(MAX_RETRY);
+                schedule.due = Some(now.checked_add(retry).ok_or(Error::Limit)?);
+            }
+            reports.push(ScheduledPoll { project_id: id, result });
+        }
+        Ok(reports)
     }
 }
