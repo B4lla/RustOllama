@@ -267,6 +267,7 @@ mod dispatcher_contract {
 
     #[derive(Default)]
     struct JournalFixture {
+        permissions: Option<dp::Permissions>,
         pending: Option<dp::Intent>,
         terminal: Vec<i::Output>,
         events: Rc<RefCell<Vec<&'static str>>>,
@@ -274,6 +275,14 @@ mod dispatcher_contract {
         fail_complete: bool,
     }
     impl dp::Journal for JournalFixture {
+        fn load_permissions(&self, scope: &Scope) -> Result<dp::Permissions, dp::JournalError> {
+            Ok(self.permissions.clone().unwrap_or_else(|| dp::Permissions::new(scope.clone())))
+        }
+        fn save_permissions(&mut self, expected: u64, next: &dp::Permissions) -> Result<(), dp::JournalError> {
+            if self.permissions.as_ref().map_or(0, dp::Permissions::revision) != expected { return Err(dp::JournalError); }
+            self.permissions = Some(next.clone());
+            Ok(())
+        }
         fn is_clear(&self, _: &Scope) -> Result<bool, dp::JournalError> { Ok(self.pending.is_none()) }
         fn begin(&mut self, intent: &dp::Intent) -> Result<(), dp::JournalError> {
             self.events.borrow_mut().push("intent");

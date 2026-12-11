@@ -1,6 +1,7 @@
 //! Trusted-host dispatcher contract. No IPC, OS authentication, durable
-//! implementation, network or credentials. Journal and transport adapters
+//! product integration, network or credentials. Journal and transport adapters
 //! must satisfy their contracts before this is wired to product execution.
+pub mod sqlite;
 use super::{Error as GateError, Gate, Outcome, Output, Phase, Review};
 use crate::{Action, Approval, Decision, Policy, Rule, Scope,
     connectors::{Binding, ConnectorManager}, toolset::{PromptSnapshot, ToolKey, ToolRegistry}};
@@ -26,6 +27,7 @@ impl From<GateError> for Error {
 /// project rules to that project's conversations; conversation rules are
 /// exact (including project). Deny > Ask > Allow; absent grant is Deny.
 /// This is configuration, not permission to bypass A3 or a remote grant.
+#[derive(Clone)]
 pub struct Permissions {
     anchor: Scope,
     revision: u64,
@@ -86,10 +88,16 @@ pub struct Intent {
     pub review: Review,
     pub target_sha256: [u8;32],
     pub permission_revision: u64,
+    pub approval_issued_ms: u64,
+    pub approval_expires_ms: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalError;
 pub trait Journal {
+    /// Load the single authoritative policy for the owner/workspace.
+    fn load_permissions(&self, scope: &Scope) -> Result<Permissions, JournalError>;
+    /// Atomic CAS. No stale or partial replacement.
+    fn save_permissions(&mut self, expected: u64, next: &Permissions) -> Result<(), JournalError>;
     /// False for any unresolved intent for this exact scope (across runs).
     fn is_clear(&self, scope: &Scope) -> Result<bool, JournalError>;
     /// Atomically persist intent BEFORE returning success. Reject duplicate
@@ -140,7 +148,8 @@ pub struct Dispatcher<J> {
 impl<J: Journal> Dispatcher<J> {
     pub fn new(manager: &ConnectorManager, run: RunId, journal: J) -> Result<Self, Error> {
         let gate = Gate::new(manager, run)?;
-        let permissions = Permissions::new(gate.scope.clone());
+        let permissions = journal.load_permissions(&gate.scope).map_err(|_| Error::Journal)?;
+        if !permissions.same_root(&gate.scope) { return Err(Error::Denied); }
         Ok(Self { gate, permissions, journal, unresolved: None, blocked: false })
     }
     pub fn phase(&self) -> Phase { self.gate.phase() }
@@ -148,15 +157,35 @@ impl<J: Journal> Dispatcher<J> {
     pub fn records(&self) -> &[Output] { self.gate.records() }
     pub fn journal(&self) -> &J { &self.journal }
     pub fn blocked(&self) -> bool { self.blocked || self.unresolved.is_some() || self.gate.phase() == Phase::Unknown }
+    fn current_policy(&self) -> Result<(), Error> {
+        let current = self.journal.load_permissions(&self.gate.scope).map_err(|_| Error::Journal)?;
+        if !current.same_root(&self.gate.scope) || current.revision != self.permissions.revision || current.rules != self.permissions.rules {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// Reload only with no pending approval/effect. Never restore a ticket.
+    pub fn reload_permissions(&mut self, now: u64) -> Result<u64, Error> {
+        self.gate.advance(now)?;
+        if self.gate.phase() == Phase::AwaitingApproval { self.gate.interrupt(now)?; }
+        if self.gate.phase() != Phase::Idle || self.blocked() { return Err(Error::Unresolved); }
+        let current = self.journal.load_permissions(&self.gate.scope).map_err(|_| Error::Journal)?;
+        if !current.same_root(&self.gate.scope) || current.revision < self.permissions.revision { return Err(Error::Stale); }
+        self.permissions = current;
+        Ok(self.permissions.revision)
+    }
     fn ready(&self) -> Result<(), Error> {
         if self.blocked() || !self.journal.is_clear(&self.gate.scope).map_err(|_| Error::Journal)? {
             return Err(Error::Unresolved);
         }
-        Ok(())
+        self.current_policy()
     }
     pub fn replace_permissions(&mut self, expected: u64, rules: Vec<ScopedRule>, now: u64) -> Result<u64, Error> {
         self.gate.advance(now)?;
-        let revision = self.permissions.replace(expected, rules)?;
+        let mut next = self.permissions.clone();
+        let revision = next.replace(expected, rules)?;
+        self.journal.save_permissions(expected, &next).map_err(|_| Error::Journal)?;
+        self.permissions = next;
         // Every change invalidates pending confirmation, even when effective
         // policy appears unchanged. Unknown stays blocked.
         if self.gate.phase() == Phase::AwaitingApproval {
@@ -228,7 +257,8 @@ impl<J: Journal> Dispatcher<J> {
         }
         let intent = Intent { scope: review.request.scope.clone(), run: self.gate.run.clone(),
             key, review: review.clone(), target_sha256: details.binding.target_sha256,
-            permission_revision: confirmation.revision };
+            permission_revision: confirmation.revision, approval_issued_ms: confirmation.approval.issued_ms,
+            approval_expires_ms: confirmation.approval.expires_ms };
         let policy = Self::ask_policy(&review);
         let ticket = self.gate.dispatch(manager, registry, binding, &review, &policy, confirmation.approval, now)?;
         self.unresolved = Some(intent.clone());
@@ -241,12 +271,14 @@ impl<J: Journal> Dispatcher<J> {
             self.uncertain();
             return Err(e.into());
         }
+        if let Err(e) = self.current_policy() { self.uncertain(); return Err(e); }
         let report = match transport.invoke(Invocation { binding, key: &intent.key,
             fingerprint: review.request.fingerprint, canonical_arguments: ticket.canonical_arguments() }) {
             Ok(report) => report,
             Err(_) => { self.uncertain(); return Err(Error::Transport); }
         };
         let finished_at = clock();
+        if let Err(e) = self.current_policy() { self.uncertain(); return Err(e); }
         if let Err(e) = self.gate.revalidate(manager, registry, binding, &policy, finished_at) {
             self.uncertain();
             return Err(e.into());
