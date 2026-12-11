@@ -359,6 +359,22 @@ impl Coordinator {
     }
 
     /// Missing metrics are N/D; do not retain stale readings as current.
+    /// Exact current epoch, including a disconnected or expired peer.
+    /// Used for explicit host revocation, never to authorize publication.
+    pub fn credential_session_matches(&self, session: Session) -> Result<(), Error> {
+        let peer = self.peers.get(&session.peer).ok_or(Error::Unknown)?;
+        if peer.revoked { return Err(Error::Denied); }
+        if peer.epoch != Some(session.epoch) { return Err(Error::Stale); }
+        Ok(())
+    }
+
+    /// Requires an active exact epoch and a fresh authenticated heartbeat.
+    pub fn credential_session_deadline(&self, session: Session) -> Result<u64, Error> {
+        let peer = self.online(session)?;
+        let (at, _) = peer.last.ok_or(Error::Offline)?;
+        at.checked_add(self.limits.heartbeat_ttl).ok_or(Error::Limit)
+    }
+
     pub fn metrics(&self, session: Session) -> Result<Option<Metrics>, Error> {
         Ok(self.online(session)?.last.and_then(|(_, h)| h.metrics))
     }

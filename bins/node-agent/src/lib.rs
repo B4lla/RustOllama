@@ -10,3 +10,5 @@ pub mod transport;
 
 #[cfg(all(feature = "rpc-transport-host", target_os = "linux"))]
 pub mod transport_monitor;
+#[cfg(feature = "credential-result-client")]
+pub use ai_ipc::credential_result;

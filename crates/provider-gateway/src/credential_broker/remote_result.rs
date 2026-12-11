@@ -55,6 +55,18 @@ pub struct PendingReceipt {
 }
 
 impl PendingReceipt {
+    /// Match the exact expected grant before consuming the receipt on a
+    /// trusted transport. No grant, nonce, payload or digest is exposed.
+    pub fn matches_grant(&self, expected: &Grant) -> bool {
+        &self.grant == expected
+    }
+
+    /// The transport must finish publication before this deadline, not
+    /// merely before the broader grant expiry.
+    pub fn publication_deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
     pub(super) fn build(
         d: &Dispatch,
         evidence: EvidenceId,
