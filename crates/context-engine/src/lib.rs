@@ -5,8 +5,41 @@ use ai_domain::{ConversationId, EvidenceId, Observation, OwnerId, ProjectId, Wor
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod attachment_context;
+pub mod attachment_draft;
+#[cfg(feature = "export-lab")]
+pub mod attachment_export;
+#[cfg(feature = "journal-lab")]
+pub mod attachment_journal;
+pub mod attachment_lifecycle;
+pub mod diff_context;
+pub mod document_attachments;
+#[cfg(feature = "embedding-lab")]
+pub mod embedding_vectors;
+#[cfg(feature = "execution-attachments-lab")]
+pub mod execution_attachments;
+#[cfg(feature = "image-lab")]
+pub mod image_attachments;
+pub mod index_reconcile;
+#[cfg(feature = "image-lab")]
+pub mod multimodal_context;
+#[cfg(feature = "watcher-lab")]
+pub mod native_watcher;
+#[cfg(feature = "ocr-lab")]
+pub mod ocr_extractor;
+#[cfg(feature = "document-lab")]
+pub mod pdf_extractor;
+#[cfg(feature = "fts-lab")]
+pub mod persistent_retrieval;
 pub mod policy;
 pub mod retrieval;
+pub mod selection;
+#[cfg(feature = "syntax-lab")]
+pub mod structural_retrieval;
+pub mod text_attachments;
+pub mod token_cache;
+#[cfg(feature = "workspace-attachments-lab")]
+pub mod workspace_attachments;
 pub type Hash = [u8; 32];
 pub const MAX_ITEMS: usize = 4096;
 
@@ -23,6 +56,7 @@ pub enum Error {
     NoReduction,
     OverBudget,
     Missing,
+    Storage,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {

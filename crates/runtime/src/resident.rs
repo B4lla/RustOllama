@@ -472,6 +472,38 @@ impl Pool {
             })
             .collect()
     }
+    /// Correlation only; the supervisor must additionally verify physical
+    /// ownership and authenticated endpoint before dispatching any request.
+    pub fn epoch(&self) -> Digest {
+        self.epoch
+    }
+    pub fn check_start(&mut self, now: u64, start: Start) -> Result<(), Error> {
+        self.advance(now)?;
+        let r = self.runner(start.runner)?;
+        match r.state {
+            State::Starting {
+                request_id,
+                deadline_ms,
+                ..
+            } if request_id == start.request_id
+                && deadline_ms == start.deadline_ms
+                && r.key == start.key
+                && r.reservation == start.reservation
+                && r.reservation_evidence == start.reservation_evidence =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Stale),
+        }
+    }
+    pub fn check_lease(&mut self, now: u64, lease: Lease, key: Key) -> Result<(), Error> {
+        self.advance(now)?;
+        let r = self.runner(lease.runner)?;
+        match r.state {
+            State::Busy { lease: active, .. } if active == lease && r.key == key => Ok(()),
+            _ => Err(Error::Stale),
+        }
+    }
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
