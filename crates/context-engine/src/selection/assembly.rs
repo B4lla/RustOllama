@@ -57,11 +57,17 @@ impl Rendered {
 
 /// Admitted local prompt. The host still owns the lease through dispatch.
 pub struct LocalPrompt {
-    pub admission: Assembly,
+    admission: Assembly,
+    review: AssemblyReview,
     bytes: Vec<u8>,
 }
 impl LocalPrompt {
+    pub fn admission(&self) -> &Assembly { &self.admission }
     pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+    #[cfg(feature = "llama-http")]
+    pub(super) fn into_dispatch(self) -> (Assembly, AssemblyReview, Vec<u8>) {
+        (self.admission, self.review, self.bytes)
+    }
 }
 
 fn digest(bytes: &[u8]) -> Hash { Sha256::digest(bytes).into() }
@@ -182,7 +188,7 @@ impl Session {
                 if *value == admission.input_tokens && evidence == &review.count_evidence) {
             return Err(Error::Stale);
         }
-        Ok(LocalPrompt { admission, bytes: rendered.bytes })
+        Ok(LocalPrompt { admission, review: review.clone(), bytes: rendered.bytes })
     }
 
     /// Model limit and effective input limit are deliberately distinct.

@@ -49,11 +49,13 @@ pub struct LlamaCodec<R, E> {
     options: TokenOptions,
     roles: R,
     evidence: E,
+    last_count: Option<CountedIds>,
 }
 #[derive(Deserialize)]
 struct TemplateResponse { prompt: String }
 #[derive(Deserialize)]
 struct TokenResponse { tokens: Vec<u32> }
+struct CountedIds { prompt: Hash, evidence: EvidenceId, ids: Vec<u32> }
 
 fn role_allowed(category: Category, role: Role) -> bool {
     use Category::*;
@@ -96,7 +98,7 @@ impl<R: Roles,E: CountEvidence> LlamaCodec<R,E> {
         }
         let client = Client::builder().no_proxy().redirect(Policy::none())
             .timeout(options.timeout).build().map_err(|_| Error::Invalid)?;
-        Ok(Self { client,port,key,binding,options,roles,evidence })
+        Ok(Self { client,port,key,binding,options,roles,evidence,last_count:None })
     }
 
     fn token_ids(&self, serialized_prompt: &[u8]) -> Result<Vec<u32>,Error> {
@@ -119,6 +121,16 @@ impl<R: Roles,E: CountEvidence> LlamaCodec<R,E> {
         let response = self.client.post(format!("http://127.0.0.1:{}{}",self.port,route))
             .bearer_auth(&self.key).header(reqwest::header::CONTENT_TYPE,"application/json")
             .body(body).send().map_err(|_| Error::UnknownCount)?;
+        self.decode_response(response)
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&self, route: &'static str) -> Result<T,Error> {
+        let response = self.client.get(format!("http://127.0.0.1:{}{}",self.port,route))
+            .bearer_auth(&self.key).send().map_err(|_| Error::UnknownCount)?;
+        self.decode_response(response)
+    }
+
+    fn decode_response<T: serde::de::DeserializeOwned>(&self, response: reqwest::blocking::Response) -> Result<T,Error> {
         if matches!(response.status().as_u16(),401|403) { return Err(Error::Protected); }
         if !response.status().is_success() { return Err(Error::UnknownCount); }
         if response.content_length().is_some_and(|n| n > self.options.max_response_bytes as u64) {
@@ -134,6 +146,7 @@ impl<R: Roles,E: CountEvidence> LlamaCodec<R,E> {
 impl<R: Roles,E: CountEvidence> PromptCodec for LlamaCodec<R,E> {
     fn binding(&self) -> Binding { self.binding }
     fn render(&mut self, fragments: &[Fragment], max_bytes: usize) -> Result<Vec<u8>,Error> {
+        self.last_count = None;
         let max = max_bytes.min(self.options.max_prompt_bytes);
         let messages = messages(fragments,&mut self.roles,max)?;
         let result: TemplateResponse = self.post("/apply-template",&json!({"messages":messages}))?;
@@ -142,10 +155,12 @@ impl<R: Roles,E: CountEvidence> PromptCodec for LlamaCodec<R,E> {
         Ok(bytes)
     }
     fn count(&mut self, serialized_prompt: &[u8]) -> Result<(u64,EvidenceId),Error> {
+        self.last_count = None;
         let tokens = self.token_ids(serialized_prompt)?;
         let count = u64::try_from(tokens.len()).map_err(|_| Error::Overflow)?;
         let hash = Sha256::digest(serialized_prompt).into();
         let evidence = self.evidence.record(self.binding,hash,count)?;
+        self.last_count = Some(CountedIds { prompt: hash, evidence: evidence.clone(), ids: tokens });
         Ok((count,evidence))
     }
 }
@@ -268,6 +283,7 @@ impl<R:Roles,E:CountEvidence,A:SummaryAuthorization,G:GenerationEvidence> super:
         -> Result<super::compaction::Generated,Error> {
         if scope!=&self.scope { return Err(Error::Protected); }
         if max_bytes==0 || max_bytes>self.codec.options.max_response_bytes { return Err(Error::Capacity); }
+        self.codec.last_count = None;
         let (messages,source_hashes)=summary_messages(sources,self.options.max_source_bytes)?;
         let binding=self.codec.binding;
         self.authorization.check(scope,binding,sources)?;
@@ -324,5 +340,160 @@ mod generation_tests {
         assert_eq!(validate_completion(&r,"local",12,4,16),Err(Error::NoReduction));
         r.stop_type="eos".into();
         assert_eq!(validate_completion(&r,"local",12,1,16),Err(Error::Capacity));
+    }
+}
+
+
+/// Host-supplied GGUF metadata from the verified model file. Declared
+/// training context is not runtime context or proof of extrapolation.
+pub struct DeclaredWindow {
+    pub model: Hash,
+    pub tokens: u64,
+    pub evidence: EvidenceId,
+}
+#[derive(Debug,Clone)]
+pub struct RuntimeWindow {
+    pub binding: Binding,
+    pub reported_slot_tokens: u64,
+    pub declared_model_tokens: Option<u64>,
+    pub configured_cap: u64,
+    pub budget: crate::Budget,
+    pub runtime_evidence: EvidenceId,
+    pub declared_evidence: Option<EvidenceId>,
+}
+#[derive(Deserialize)]
+struct Slot {
+    id: u64,
+    n_ctx: u64,
+    is_processing: bool,
+}
+#[derive(Deserialize)]
+struct Props {
+    default_generation_settings: Slot,
+    total_slots: u64,
+}
+/// The supervisor verifies the exact live process/model/template binding,
+/// endpoint ownership, exclusive lease and safe server configuration.
+/// An HTTP response alone is not identity. Implementations must reject
+/// unknown/restarted processes rather than updating a binding in place.
+pub trait RuntimeAuthorization {
+    fn verify_runtime(&mut self, binding: Binding) -> Result<EvidenceId,Error>;
+}
+fn resolve_window(binding:Binding,props:Props,slots:&[Slot],declared:Option<&DeclaredWindow>,
+    configured_cap:u64,output_reserve:u64,margin:u64,runtime_evidence:EvidenceId) -> Result<RuntimeWindow,Error> {
+    if props.total_slots!=1 || slots.len()!=1 {return Err(Error::Protected);}
+    let slot=&slots[0];
+    if slot.is_processing || props.default_generation_settings.is_processing {return Err(Error::Busy);}
+    if slot.id!=props.default_generation_settings.id || slot.n_ctx!=props.default_generation_settings.n_ctx {
+        return Err(Error::Stale);
+    }
+    if slot.n_ctx==0 || configured_cap==0 {return Err(Error::UnknownCount);}
+    if let Some(meta)=declared {
+        if meta.model!=binding.model || meta.tokens==0 {return Err(Error::Stale);}
+    }
+    // Never infer context extension from a launch argument or GGUF metadata.
+    let window=slot.n_ctx.min(configured_cap).min(declared.map_or(u64::MAX,|m|m.tokens));
+    let budget=crate::Budget{window,output_reserve,margin};
+    budget.input_limit()?;
+    Ok(RuntimeWindow{binding,reported_slot_tokens:slot.n_ctx,declared_model_tokens:declared.map(|m|m.tokens),
+        configured_cap,budget,runtime_evidence,declared_evidence:declared.map(|m|m.evidence.clone())})
+}
+impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
+    /// Read-only discovery for a dedicated idle single-slot server. Missing,
+    /// inconsistent or unsupported endpoint data never becomes a guessed cap.
+    pub fn discover_window(&self,guard:&mut impl RuntimeAuthorization,declared:Option<&DeclaredWindow>,
+        configured_cap:u64,output_reserve:u64,margin:u64)->Result<RuntimeWindow,Error>{
+        let before=guard.verify_runtime(self.binding)?;
+        let props:Props=self.get("/props")?;
+        let slots:Vec<Slot>=self.get("/slots")?;
+        let after=guard.verify_runtime(self.binding)?;
+        if before!=after{return Err(Error::Stale);}
+        resolve_window(self.binding,props,&slots,declared,configured_cap,output_reserve,margin,after)
+    }
+}
+
+/// Independent host-side dispatch authorization. Revalidate exact review,
+/// grants, expiration, workspace and policy revisions, and special-token
+/// safety under the live exclusive lease. No permissive implementation.
+pub trait DispatchAuthorization: RuntimeAuthorization {
+    fn authorize(&mut self,review:&super::AssemblyReview,window:&RuntimeWindow,
+        prompt:&[u8],now_ms:u64)->Result<(),Error>;
+}
+pub struct LocalCompletion {
+    pub bytes: Vec<u8>,
+    pub input_tokens: u64,
+    pub output_token_ids: u64,
+    pub stop: CompletionStop,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum CompletionStop{Eos,Limit}
+/// A response can be lost after inference starts; callers must reconcile
+/// any error from this method before retrying. No automatic replay.
+impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_local(&mut self,prompt:super::assembly::LocalPrompt,window:&RuntimeWindow,
+        guard:&mut impl DispatchAuthorization,now_ms:u64,model_alias:&str,max_output:u32,
+        max_bytes:usize)->Result<LocalCompletion,Error>{
+        let (admission,review,bytes)=prompt.into_dispatch();
+        let counted=self.last_count.take().ok_or(Error::UnknownCount)?;
+        if window.binding!=self.binding || review.binding!=self.binding
+            || counted.prompt!=admission.serialized_prompt || counted.evidence!=review.count_evidence
+            || counted.ids.len() as u64!=admission.input_tokens
+            || admission.serialized_prompt!=Hash::from(Sha256::digest(&bytes)){
+            return Err(Error::Stale);
+        }
+        if now_ms<review.issued_ms || now_ms>=review.expires_ms{return Err(Error::Protected);}
+        if !crate::valid_id(model_alias) || max_output==0 || max_bytes==0
+            || max_bytes>self.options.max_response_bytes{return Err(Error::Invalid);}
+        if admission.output_reserve!=window.budget.output_reserve
+            || admission.input_tokens>window.budget.input_limit()?
+            || u64::from(max_output)>admission.output_reserve{return Err(Error::OverBudget);}
+        let live=guard.verify_runtime(self.binding)?;
+        if live!=window.runtime_evidence{return Err(Error::Stale);}
+        guard.authorize(&review,window,&bytes,now_ms)?;
+        if guard.verify_runtime(self.binding)?!=live{return Err(Error::Stale);}
+        let result:Completion=self.post("/completion",&json!({
+            "prompt":counted.ids,"model":model_alias,"n_predict":max_output,
+            "n_cmpl":1,"stream":false,"cache_prompt":false,"return_tokens":true,
+            "ignore_eos":false,"stop":[]
+        }))?;
+        if guard.verify_runtime(self.binding)?!=live{return Err(Error::Stale);}
+        if result.model!=model_alias || result.tokens_evaluated!=admission.input_tokens || result.truncated {
+            return Err(Error::Stale);
+        }
+        let stop=match result.stop_type.as_str(){
+            "eos"=>CompletionStop::Eos,"limit"=>CompletionStop::Limit,_=>return Err(Error::Invalid),
+        };
+        if result.content.len()>max_bytes || result.tokens.len()>max_output as usize{return Err(Error::Capacity);}
+        Ok(LocalCompletion{bytes:result.content.into_bytes(),input_tokens:result.tokens_evaluated,
+            output_token_ids:result.tokens.len() as u64,stop})
+    }
+}
+#[cfg(test)]
+mod window_tests{
+    #![allow(clippy::unwrap_used,clippy::expect_used)]
+    use super::*;
+    fn binding()->Binding{Binding{model:[1;32],tokenizer:[2;32],template_and_tools:[3;32]}}
+    fn evidence()->EvidenceId{EvidenceId::parse("runtime").unwrap()}
+    fn props(n:u64,slots:u64)->Props{Props{default_generation_settings:Slot{id:0,n_ctx:n,is_processing:false},total_slots:slots}}
+    fn slot(n:u64,busy:bool)->Slot{Slot{id:0,n_ctx:n,is_processing:busy}}
+    #[test]
+    fn declared_runtime_and_configured_caps_remain_distinct(){
+        let meta=DeclaredWindow{model:binding().model,tokens:8192,evidence:evidence()};
+        let w=resolve_window(binding(),props(4096,1),&[slot(4096,false)],Some(&meta),2048,256,128,evidence()).unwrap();
+        assert_eq!(w.declared_model_tokens,Some(8192));
+        assert_eq!(w.reported_slot_tokens,4096);
+        assert_eq!(w.budget.window,2048);
+        assert_eq!(w.budget.input_limit().unwrap(),1664);
+        let w=resolve_window(binding(),props(16384,1),&[slot(16384,false)],Some(&meta),16384,256,128,evidence()).unwrap();
+        assert_eq!(w.budget.window,8192);
+    }
+    #[test]
+    fn busy_multi_slot_unknown_and_conflicting_limits_reject(){
+        assert!(matches!(resolve_window(binding(),props(4096,2),&[slot(4096,false)],None,4096,64,32,evidence()),Err(Error::Protected)));
+        assert!(matches!(resolve_window(binding(),props(4096,1),&[slot(4096,true)],None,4096,64,32,evidence()),Err(Error::Busy)));
+        assert!(matches!(resolve_window(binding(),props(4096,1),&[slot(2048,false)],None,4096,64,32,evidence()),Err(Error::Stale)));
+        assert!(matches!(resolve_window(binding(),props(0,1),&[slot(0,false)],None,4096,64,32,evidence()),Err(Error::UnknownCount)));
+        assert!(matches!(resolve_window(binding(),props(64,1),&[slot(64,false)],None,4096,64,32,evidence()),Err(Error::Invalid)));
     }
 }
