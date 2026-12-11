@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F07 incremento local: agrupar configuración del runtime y límites; invalidar paginación ante cambios de recibo/capacidad sin nueva revisión. Ver `d0b4f7c`, `7197e02` y evidencia F07.
+
 - [x] PR-02: seis objetivos de código de la cola fija local: admisión/cancelación atómica de lotes, inventario paginado, selección y claim en una sola transacción, expiración y recuperación sin replay, guard UTC/monotónico y suelo durable. Ver ADR-054 de observación de cola.
 - [ ] PR-02 residual: integrar contratos v43 de PR-01 y revisiones posteriores de PR-04/05, autoridad de producto, ejecutar formato/Clippy/pruebas del incremento y aceptación física. No equivale al cierre de F01/F16.
 
@@ -226,6 +228,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] PR-09: conectar runtime/tokenizer, workspace F04, ejecución aislada F05, supervisor F01 y journal SQLite tras sus gates.
 
 ## Validación y bloqueos (no son funcionalidades implementadas)
+
+- [ ] F07: ejecutar las regresiones HTTP/panel y revalidar Clippy y formato; quedan lints compartidos y conexión de producto. No se han ejecutado validadores en este incremento.
 
 - [ ] F01-R7: Rust/SQLx y CLI, migración v1–v5→v6, pruebas adversariales y crash, Unicode/terminal, rendimiento y cuotas, restauración y borrado coordinado. 21 scripts independientes exit 0; no compilación.
 - [ ] F01-R6: ejecutar tests Rust/SQLx y CLI, fallos de disco, crash real del binario, restauración, budgets y cancelación efectiva; 20 scripts independientes exit 0, sin compilación. No hay release aceptada.

@@ -1,5 +1,17 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-17 — Runtime y coherencia de panel, pendiente de validación
+
+F07 — saneamiento de runtime y coherencia de panel (d0b4f7c, 7197e02). `LlamaCodec::new` recibe `CodecRuntime` (endpoint, binding y atestación del host); no se deriva Debug para no exponer el bearer. `WindowLimits` agrupa cap y reservas en la resolución privada, sin cambiar `discover_window`. La regresión HTTP comprueba atestación ausente, binding incompatible, puerto inválido y bearer vacío antes del transporte. `DurableSource` conserva identidad, recibo y reporte de capacidad de la captura; rechaza paginar si cambia cualquiera, incluso con la misma revisión. Regresión ampliada para recuento nuevo y alta/retirada de capacidad. No se ejecutan compilación, pruebas, Clippy, rustfmt ni CI manual por indicación del usuario; los workflows automáticos del repositorio no se modifican. Gates de autoridad F01/F06, workbench #3 y runtime real siguen pendientes.
+
+Comandos reservados para una validación posterior:
+
+```sh
+cargo test --locked -p ai-context-engine --features llama-http,sqlite-store,skill-panel --test llama_http --test panel_view
+cargo clippy --locked -p ai-context-engine --all-features --all-targets -- -D warnings
+cargo fmt -p ai-context-engine -- --check
+```
+
 
 ## PR-09 — Validación local del harness sobre develop b9d5e52
 
