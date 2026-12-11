@@ -323,3 +323,34 @@ fn conversation_checklist_actions_are_revision_bound(){
     assert_eq!(c.check(&k,&owner(),"a",false),Err(b::Error::Stale));
     assert!(c.checked(&key("checks",2),&owner()).unwrap().is_empty());
 }
+
+#[test]
+fn historical_archive_is_scoped_read_only_and_excludes_answers(){
+    use b::{conversation::Conversation,archive::{Archive,HistoricalContent}};
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    let t=h.begin_model(2,10,10).unwrap();
+    c.ingest(&h,&owner(),2,t.id,"metric",1,"m",METRIC,&[]).unwrap();
+    h.ask_user(3,t.id,Some(Usage{prompt_tokens:10,output_tokens:5}),FORM,ctx(),&ReviewPolicy::default()).unwrap();
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    c.answer(&q,&owner(),&mut h,4,0,"submit".into(),vec![
+        edit("mode",Value::Single("b".into())),edit("count",Value::Number(3)),
+        edit("note",Value::Text("private-answer".into()))],true).unwrap();
+    let export=c.export_history(&owner()).unwrap();
+    assert!(!std::str::from_utf8(&export.bytes).unwrap().contains("private-answer"));
+    let ctx=context();
+    let history=Archive::decode(&export.bytes,export.digest,&ctx.scope,&ctx.run,&owner()).unwrap();
+    assert_eq!(history.len(),2);
+    assert!(history.page(0,1).unwrap()[0].literal().contains("not reverified"));
+    let question=&history.page(1,1).unwrap()[0];
+    assert!(matches!(&question.content,HistoricalContent::Question{..}));
+    assert!(question.literal().contains("not interactive"));
+    assert!(history.page(2,1).unwrap().is_empty());
+    assert!(matches!(history.page(0,129),Err(b::Error::Bounds)));
+    let mut other=ctx.scope.clone();other.conversation=Some(ConversationId::parse("other").unwrap());
+    assert!(matches!(Archive::decode(&export.bytes,export.digest,&other,&ctx.run,&owner()),Err(b::Error::Scope)));
+    let foreign=OwnerId::parse("other").unwrap();
+    assert!(matches!(c.export_history(&foreign),Err(b::Error::Scope)));
+    assert!(matches!(Archive::decode(&export.bytes,export.digest,&ctx.scope,&ctx.run,&foreign),Err(b::Error::Scope)));
+    let mut corrupt=export.bytes.clone();corrupt.push(b' ');
+    assert!(matches!(Archive::decode(&corrupt,export.digest,&ctx.scope,&ctx.run,&owner()),Err(b::Error::Reference)));
+}

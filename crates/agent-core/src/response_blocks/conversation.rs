@@ -11,8 +11,8 @@ const MAX_TURNS:usize=32;
 const MAX_RUN_BYTES:usize=8*1024*1024;
 
 pub struct Conversation {
-    scope:Scope,
-    run:RunId,
+    pub(super) scope:Scope,
+    pub(super) run:RunId,
     turns:BTreeMap<u32,Store>,
 }
 impl Conversation {
