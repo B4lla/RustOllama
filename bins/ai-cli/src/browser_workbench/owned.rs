@@ -81,11 +81,11 @@ impl Owned {
 fn request(root:&Path,cmd:Command)->io::Result<Wire>{
     let mut wire=Wire::default();
     let op=match cmd {
-        Command::Tabs=>Operation::Tabs,
-        Command::OpenTab=>Operation::OpenTab,
+        Command::Tabs {}=>Operation::Tabs,
+        Command::OpenTab {}=>Operation::OpenTab,
         Command::SelectTab{tab}=>{wire.tab=tab;Operation::SelectTab},
         Command::CloseTab{tab}=>{wire.tab=tab;Operation::CloseTab},
-        Command::Back=>Operation::Back,Command::Forward=>Operation::Forward,Command::Reset=>Operation::Reset,
+        Command::Back {}=>Operation::Back,Command::Forward {}=>Operation::Forward,Command::Reset {}=>Operation::Reset,
         Command::Page{start,count}=>{
             wire.start=u32::try_from(start).map_err(io::Error::other)?;
             wire.count=u32::try_from(count).map_err(io::Error::other)?;
@@ -101,12 +101,12 @@ fn request(root:&Path,cmd:Command)->io::Result<Wire>{
         Command::Fragment{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::Fragment},
         Command::SelectResult{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::SelectResult},
         Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
-        Command::StaticFrame=>Operation::StaticFrame,
-        Command::IsolatedHtmlFrame=>Operation::IsolatedHtmlFrame,
-        Command::ContextItems=>Operation::ContextInventory,
+        Command::StaticFrame {}=>Operation::StaticFrame,
+        Command::IsolatedHtmlFrame {}=>Operation::IsolatedHtmlFrame,
+        Command::ContextItems {}=>Operation::ContextInventory,
         Command::ContextRemove{snapshot,ids}=>{wire.context_snapshot=snapshot;wire.context_ids=ids;Operation::RemoveContext},
         Command::ContextClear{snapshot}=>{wire.context_snapshot=snapshot;Operation::ClearContext},
-        Command::DisableContext=>Operation::DisableContext,
+        Command::DisableContext {}=>Operation::DisableContext,
         Command::ContextAddLines{start,count}=>{
             wire.start=u32::try_from(start).map_err(io::Error::other)?;
             wire.count=u32::try_from(count).map_err(io::Error::other)?;
@@ -150,7 +150,7 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,helper:Option
         let result=match serde_json::from_slice::<Request>(&line) {
             Ok(request) if request.revision==owned.revision=>{
                 match request.command {
-                    Command::AccessState|Command::DisableRemote=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":if owned.confirmation_enabled {"ask_local_only"} else {"denied"},"site_permissions":"denied","provider_export":false})),
+                    Command::AccessState {}|Command::DisableRemote {}=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":if owned.confirmation_enabled {"ask_local_only"} else {"denied"},"site_permissions":"denied","provider_export":false})),
                     cmd=>match self::request(&root,cmd) {
                         Ok(wire) if browser::validate_request(&owned.prepare(wire.clone())).is_ok()
                             && (owned.confirmation_enabled || !matches!(Operation::try_from(wire.operation),Ok(Operation::ReviewLines | Operation::ReviewFragment)))=>{
