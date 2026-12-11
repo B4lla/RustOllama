@@ -264,6 +264,24 @@ impl DurableBroker {
         vault.use_secret(now, &mut self.broker, d, live, consume).await.map_err(|_| JournalError::Vault)
     }
 
+    /// Bounded local-only diagnostic projection. Default policy suppresses
+    /// all output. This does not certify remote redaction or set
+    /// ResultMetadata::redaction_verified; that remains a separate host gate.
+    pub async fn use_vault_diagnostic<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
+        d: &Dispatch, live: &Live, policy: crate::credential_vault::redaction::Policy,
+        consume: impl FnOnce(&[u8], &mut crate::credential_vault::redaction::Capture) -> Result<(), ()>,
+    ) -> Result<crate::credential_vault::redaction::Result, JournalError> {
+        use crate::credential_vault::redaction::Capture;
+        let mut projected = None;
+        let mut capture = Capture::new(policy, d.access().limits.max_result_bytes);
+        self.use_vault_secret(vault, now, d, live, |secret| {
+            consume(secret, &mut capture)?;
+            projected = Some(capture.finish(secret));
+            Ok(())
+        }).await?;
+        projected.ok_or(JournalError::Vault)
+    }
+
     pub async fn finish(&mut self, now: u64, d: Dispatch, result: ResultMetadata, live: &Live) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
         self.broker.finish(now, d, result, live)?;

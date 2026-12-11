@@ -3,6 +3,7 @@
 //! backend or plaintext fallback is supplied. Use journal::DurableVault for
 //! metadata journaling; Vault::new is an isolated volatile laboratory.
 pub mod journal;
+pub mod redaction;
 use crate::{AccountKey, credential_broker::{ Broker, CredentialRef, Dispatch, Hash, Live, Service}};
 use std::{collections::BTreeMap, fmt};
 

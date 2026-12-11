@@ -413,6 +413,29 @@ mod durable_vault_tests {
         let loaded=j::DurableVault::open(store,journal(&p),4,5).await.unwrap();
         assert!(loaded.is_current(&a.credential,5));
     }
+
+    #[tokio::test]
+    async fn durable_broker_projects_private_diagnostics_without_raw_output() {
+        use ai_provider_gateway::credential_broker::journal as authority;
+        use ai_provider_gateway::credential_vault::redaction::{Policy, Status};
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let s=slot(&a);
+        let mut vault=j::DurableVault::initialize(store,journal(&p),0).await.unwrap();
+        vault.create(1,s,secret(),true).await.unwrap();
+        let mut b=authority::DurableBroker::initialize(
+            authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();
+        let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=b.redeem(3,g,a.node,&l).await.unwrap();
+        let result=b.use_vault_diagnostic(&mut vault,4,&d,&l,Policy::LocalKnownSecret,|secret,capture| {
+            capture.push_stdout(b"status ");capture.push_stdout(secret);Ok(())
+        }).await.unwrap();
+        assert_eq!(result.status(),Status::LocalRedacted);
+        assert_eq!(result.local_diagnostic().map(|d| d.stdout()),Some("status [REDACTED]"));
+        assert!(b.dispatch_held());
+        b.finish(5,d,super::result(g),&l).await.unwrap();
+        b.release_vault(&mut vault,&g).await.unwrap();
+        assert!(!b.dispatch_held());
+    }
 }
 
 mod durable_broker_tests {
