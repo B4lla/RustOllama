@@ -338,8 +338,10 @@ impl DurableBroker {
     async fn persist(&mut self) -> Result<(), JournalError> {
         self.signal_stops();
         self.poisoned = true;
+        let mut stop_on_failure = super::supervised::StopOnFailure(self.flight.as_ref().map(|f| &f.stop));
         self.revision = self.journal.save(self.revision,
             &Checkpoint::capture(&self.broker, &self.epochs, self.hold.clone())).await?;
+        stop_on_failure.0 = None;
         self.poisoned = false;
         Ok(())
     }
@@ -496,7 +498,7 @@ impl DurableBroker {
         stop: super::supervised::StopSource)
         -> Result<super::supervised::Ticket, JournalError> {
         let handle = match launched {
-            Ok(handle) if valid(handle) => handle,
+            Ok(handle) if valid(handle) && !stop.expired() => handle,
             _ => {
                 self.broker.interrupt(now, &d.grant())?;
                 return Err(JournalError::Recovery);
@@ -519,7 +521,7 @@ impl DurableBroker {
         if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
             return Err(JournalError::Busy);
         }
-        let (stop, control) = super::supervised::StopSource::pair(deadline);
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
         let launched = supervisor.launch(&d.grant(), &prepared, control);
         self.register_flight(now, d, deadline, super::supervised::Expected::Git, launched, stop)
     }
@@ -532,7 +534,7 @@ impl DurableBroker {
         self.broker.revalidate(now, d, live)?;
         let prepared = super::connector_adapter::prepare(now, d, request, host).map_err(|_| JournalError::Broker(Error::Denied))?;
         let deadline = self.limit_flight(now, d, slot_deadline.min(host.valid_until_ms))?;
-        let (stop, control) = super::supervised::StopSource::pair(deadline);
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
         let mut launched = None;
         self.use_vault_secret_inner(vault, now, d, live, |secret| {
             let result = supervisor.launch(&d.grant(), &prepared, secret, control);
@@ -557,7 +559,7 @@ impl DurableBroker {
         if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
             return Err(JournalError::Busy);
         }
-        let (stop, control) = super::supervised::StopSource::pair(deadline);
+        let (stop, control) = super::supervised::StopSource::pair(now, deadline);
         let launched = supervisor.launch(&d.grant(), &prepared, request, control);
         self.register_flight(now, d, deadline, super::supervised::Expected::Native(prepared), launched, stop)
     }
@@ -573,7 +575,7 @@ impl DurableBroker {
         self.signal_stops();
         validation?;
         let flight = self.flight.as_ref().ok_or(JournalError::Recovery)?;
-        if flight.grant != d.grant() || !flight.matches(&ticket, &event) || now >= flight.deadline_ms {
+        if flight.grant != d.grant() || !flight.matches(&ticket, &event) || now >= flight.deadline_ms || flight.stop.expired() {
             self.broker.interrupt(now, &d.grant())?;
             self.signal_stops();
             return Err(JournalError::Broker(Error::Evidence));

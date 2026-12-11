@@ -25,38 +25,89 @@ pub trait NativeSupervisor {
     fn launch(&mut self, grant: &Grant, prepared: &native_adapter::Prepared, reviewed_request: &[u8], control: Control) -> Result<Hash, LaunchError>;
 }
 
-/// Actual local cancellation channel. The supervisor owns this receiver,
-/// uses the absolute effective deadline and must stop all effects on a
-/// cancellation or closed channel. A signal is not proof of termination.
-/// Never export or serialize this handle.
+/// Why the local execution must stop. Neither reason proves cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason { Requested, Deadline }
+
+/// Actual local cancellation channel and independent monotonic deadline.
+/// The absolute deadline is still checked by the authenticated host.
 pub struct Control {
     deadline_ms: u64,
+    deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
 }
 impl Control {
     pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
-    pub fn stop_requested(&self) -> bool {
-        *self.receiver.borrow() || self.receiver.has_changed().is_err()
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        if *self.receiver.borrow() || self.receiver.has_changed().is_err() {
+            Some(StopReason::Requested)
+        } else if std::time::Instant::now() >= self.deadline {
+            Some(StopReason::Deadline)
+        } else { None }
     }
-    /// Cancellation-safe wait. The host clock/deadline is enforced
-    /// independently by the physical supervisor, not by this receiver.
-    pub async fn stopped(&mut self) {
-        while !self.stop_requested() {
-            if self.receiver.changed().await.is_err() { break; }
+    pub fn stop_requested(&self) -> bool { self.stop_reason().is_some() }
+
+    /// Cancellation-safe wait, independent of maintenance ticks or wall-clock
+    /// rollback. A forward wall-clock change is still handled by the host.
+    pub async fn wait_reason(&mut self) -> StopReason {
+        loop {
+            if let Some(reason) = self.stop_reason() { return reason; }
+            tokio::select! {
+                biased;
+                _ = self.receiver.changed() => {},
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline)) => {},
+            }
+        }
+    }
+    pub async fn stopped(&mut self) { let _ = self.wait_reason().await; }
+
+    /// Race a cancellation-safe observation (e.g. Child::wait on a borrowed
+    /// child) against the stop signal. The caller retains the effect handle
+    /// and MUST perform bounded stop/kill/reap and verify cleanup on Err.
+    /// Dropping an observation future is not cancellation of the effect.
+    /// No result may be published on this basis alone.
+    pub async fn observe<F: std::future::Future>(&mut self, observation: F)
+        -> Result<F::Output, StopReason> {
+        if let Some(reason) = self.stop_reason() { return Err(reason); }
+        let output = tokio::select! {
+            biased;
+            reason = self.wait_reason() => return Err(reason),
+            output = observation => output,
+        };
+        match self.stop_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(output),
         }
     }
 }
 
-pub(super) struct StopSource(watch::Sender<bool>);
+pub(super) struct StopSource {
+    sender: watch::Sender<bool>,
+    deadline: std::time::Instant,
+}
 impl StopSource {
-    pub(super) fn pair(deadline_ms: u64) -> (Self, Control) {
+    pub(super) fn pair(now_ms: u64, deadline_ms: u64) -> (Self, Control) {
+        let now = std::time::Instant::now();
+        let deadline = now.checked_add(std::time::Duration::from_millis(
+            deadline_ms.saturating_sub(now_ms))).unwrap_or(now);
         let (sender, receiver) = watch::channel(false);
-        (Self(sender), Control { deadline_ms, receiver })
+        (Self { sender, deadline }, Control { deadline_ms, deadline, receiver })
     }
-    pub(super) fn request(&self) { self.0.send_replace(true); }
+    pub(super) fn request(&self) { self.sender.send_replace(true); }
+    pub(super) fn expired(&self) -> bool { std::time::Instant::now() >= self.deadline }
 }
 impl Drop for StopSource {
     fn drop(&mut self) { self.request(); }
+}
+
+/// A cancelled or failed durable write must request a stop even if the
+/// caller never returns to the host. Normal successful writes disarm this
+/// guard without extending the original deadline.
+pub(super) struct StopOnFailure<'a>(pub(super) Option<&'a StopSource>);
+impl Drop for StopOnFailure<'_> {
+    fn drop(&mut self) {
+        if let Some(source) = self.0 { source.request(); }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,5 +165,58 @@ impl Flight {
         self.grant == ticket.grant && self.grant == event.grant
             && self.handle == ticket.handle && self.handle == event.handle
             && self.expected.kind() == ticket.kind && self.deadline_ms == ticket.deadline_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future, time::Duration};
+
+    #[tokio::test]
+    async fn deadline_wakes_without_maintenance() {
+        let (_source, mut control) = StopSource::pair(10, 11);
+        let result = tokio::time::timeout(Duration::from_secs(2), control.wait_reason()).await;
+        assert_eq!(result.ok(), Some(StopReason::Deadline));
+        assert!(control.stop_requested());
+    }
+
+    #[tokio::test]
+    async fn revoked_before_ready_observation_wins() {
+        let (source, mut control) = StopSource::pair(0, 60_000);
+        source.request();
+        assert_eq!(control.observe(future::ready(1)).await, Err(StopReason::Requested));
+    }
+
+    #[tokio::test]
+    async fn channel_close_wakes_pending_observation() {
+        let (source, mut control) = StopSource::pair(0, 60_000);
+        let wait = async { drop(source); };
+        let (result, ()) = tokio::join!(control.observe(future::pending::<()>()), wait);
+        assert_eq!(result, Err(StopReason::Requested));
+    }
+
+    #[tokio::test]
+    async fn result_cannot_win_after_deadline() {
+        let (source, mut control) = StopSource::pair(100, 100);
+        assert!(source.expired());
+        assert_eq!(control.observe(future::ready(1)).await, Err(StopReason::Deadline));
+    }
+
+    #[tokio::test]
+    async fn observation_before_deadline_is_not_a_stop() {
+        let (_source, mut control) = StopSource::pair(10, 60_010);
+        assert_eq!(control.observe(future::ready(7)).await, Ok(7));
+    }
+
+    #[test]
+    fn failed_write_guard_stops_but_disarmed_guard_does_not() {
+        let (source, control) = StopSource::pair(0, 60_000);
+        let mut guard = StopOnFailure(Some(&source));
+        guard.0 = None;
+        drop(guard);
+        assert!(!control.stop_requested());
+        drop(StopOnFailure(Some(&source)));
+        assert_eq!(control.stop_reason(), Some(StopReason::Requested));
     }
 }
