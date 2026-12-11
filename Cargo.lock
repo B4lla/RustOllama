@@ -22,10 +22,13 @@ name = "ai-agent-core"
 version = "0.0.51"
 dependencies = [
  "ai-domain",
+ "ai-git-inspect",
+ "ai-persistence",
  "ai-provider-gateway",
  "ai-runtime",
  "ai-runtime-llamacpp",
  "ai-tool-broker",
+ "ai-workspace",
  "reqwest",
  "serde",
  "serde_json",

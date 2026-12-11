@@ -336,7 +336,9 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     }
     db.close().await;
     if result? {
-        return Err(io::Error::other("maintenance stop requested; inspect durable job status").into());
+        return Err(
+            io::Error::other("maintenance stop requested; inspect durable job status").into(),
+        );
     }
     Ok(())
 }

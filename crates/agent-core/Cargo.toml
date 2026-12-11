@@ -9,6 +9,9 @@ license.workspace = true
 [dependencies]
 ai-domain = { path = "../domain" }
 ai-tool-broker = { path = "../tool-broker" }
+ai-workspace = { path = "../workspace", optional = true }
+ai-git-inspect = { path = "../git-inspect", optional = true }
+ai-persistence = { path = "../persistence", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,6 +27,9 @@ ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
 reqwest = { workspace = true, optional = true }
 
 [features]
+agent-history-lab = ["dep:ai-persistence"]
+agent-manual-tools-lab = ["dep:ai-workspace", "dep:ai-git-inspect"]
+agent-resident-lab = ["dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
 skill-studio-lab = ["dep:yaml-rust2"]
 skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tokio"]
 skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]
