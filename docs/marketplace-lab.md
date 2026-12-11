@@ -76,3 +76,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Inventario y limpieza
 
 `ai-model-store::storage` contabiliza uso y prepara preview no destructivo. Ver `docs/evidence/f17-model-storage/closure.md`.
+
+## Flujo integrado de preferencias portables (daemon offline Linux)
+
+Los comandos `lab-export-settings`, `lab-preview-settings`, `lab-apply-settings`, `lab-preview-reset-settings` y `lab-apply-reset-settings` reutilizan Instance y UID real, sin nuevo servicio ni rutas de entrada arbitrarias. Importar JSON por stdin (16 KiB máximo), revisar diff y fingerprint; aplicar con mismo JSON y fingerprint mostrado. Reset selectivo hereda o deja unset, no borra datos ni credenciales. Schema avanzado pendiente, rechazo atómico si falta. Ver evidencia f17-profiles-reset y pruebas de proceso del daemon. No UI/IPC ni Windows activo.

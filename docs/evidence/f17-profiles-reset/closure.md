@@ -15,3 +15,7 @@ cargo test --locked -p ai-persistence --test portable_settings
 cargo clippy --locked -p ai-persistence --all-targets -- -D warnings
 ```
 Seis pruebas escritas, no ejecutadas; marketplace Registry sigue pendiente. F17 no cerrada.
+
+## Integración offline Linux
+
+Cinco comandos del daemon enlazan export/import y reset selectivo con la autoridad local existente (checked_directory, UID OS, Instance lease). Entrada de import stdin acotada 16 KiB y parseada antes de abrir DB. Preview muestra diff tipado/fingerprint; apply recomputa review bajo lease y exige fingerprint exacto, sin exponer texto inválido ni secretos. Export JSON stdout. Reset campos allowlist; no reset de jobs/datos/permisos. Dos pruebas de procesos escritas, no ejecutadas; configuración básica no requiere schema staged. Avanzadas, perfiles nombrados, Windows, UI y runtime siguen abiertos. No se declaran objetivos de producto cerrados.

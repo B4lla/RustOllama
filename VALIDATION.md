@@ -147,3 +147,6 @@ Cuatro pruebas nuevas escritas, no ejecutadas. Confirmación/TTL, dedup idempote
 
 ## F17 inventario local y rehash seleccionado
 Dos pruebas nuevas escritas, no ejecutadas. Alias actuales/históricos/legacy, dedup, selección y rechazo de inventario obsoleto o corrupción de igual tamaño. Sin UI/IPC ni lease runtime.
+
+## F17 integración de configuraciones portables
+Dos pruebas de proceso `cargo test --locked -p ai-daemon --test portable_settings` escritas, no ejecutadas. Import/export/reset reales vía CLI offline Linux; UID, fingerprint, bloqueo schema y rechazo de secretos. No sustituye UI ni runtime.
