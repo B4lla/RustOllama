@@ -14,6 +14,8 @@ pub mod attachment_journal;
 pub mod attachment_lifecycle;
 #[cfg(feature = "browser-context-lab")]
 pub mod browser_ledger;
+#[cfg(feature = "browser-context-lab")]
+pub mod browser_session;
 pub mod diff_context;
 pub mod document_attachments;
 #[cfg(feature = "embedding-lab")]

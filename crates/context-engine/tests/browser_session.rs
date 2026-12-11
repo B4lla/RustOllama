@@ -1,0 +1,48 @@
+#![cfg(feature = "browser-context-lab")]
+use ai_context_engine::{Activity, Binding, Budget, Confidentiality};
+use ai_context_engine::browser_session::BrowserContext;
+use ai_domain::{ConversationId, OwnerId, WorkspaceId};
+use ai_tool_broker::{Action, Decision, Policy, Rule, Scope};
+use ai_tool_broker::web_policy::browser::{local_view::{RenderKind, digest}, reviewed::workbench::{ContextSelection, Workbench}};
+use std::{cell::Cell, io};
+
+#[test]
+fn human_review_expiry_and_local_model_binding() -> Result<(), Box<dyn std::error::Error>> {
+    let err = |e| io::Error::other(format!("{e:?}"));
+    let scope = Scope {
+        owner: OwnerId::parse("owner").map_err(err)?, workspace: WorkspaceId::parse("ws").map_err(err)?,
+        project: None, conversation: Some(ConversationId::parse("chat").map_err(err)?),
+    };
+    let binding = Binding { model: [1;32], tokenizer: [2;32], template_and_tools: [3;32] };
+    let mut context = BrowserContext::new(scope.clone(), binding,
+        Budget { window: 4096, output_reserve: 512, margin: 128 }, Vec::new())?;
+    let mut browser = Workbench::new(scope.clone());
+    let bytes = b"reviewed text";
+    let hash: String = digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let rev = browser.import_local(&scope, 0, "source.txt", RenderKind::Text, bytes, &hash)?;
+    let policy = Policy::new(vec![Rule { scope: scope.clone(), action: Action::Read,
+        decision: Decision::Ask, fingerprint: None }]);
+    let sel = ContextSelection::Lines { start: 1, count: 1 };
+    let clock = Cell::new(1u64);
+    let initial = context.snapshot();
+    assert!(context.review_and_append(&mut browser, &scope, rev, sel, [9;32], &policy,
+        Activity::Idle, || clock.get(), |_| { clock.set(60_001); Ok(true) }).is_err());
+    assert_eq!(context.snapshot(), initial);
+    assert!(context.review_and_append(&mut browser, &scope, rev, sel, [9;32], &policy,
+        Activity::Idle, || clock.get(), |_| Ok(false)).is_err());
+    let id = context.review_and_append(&mut browser, &scope, rev, sel, [9;32], &policy,
+        Activity::Idle, || clock.get(), |review| {
+            assert_eq!(digest(review.payload), review.payload_sha256);
+            let value: serde_json::Value = serde_json::from_slice(review.payload)?;
+            assert_eq!(value["source"]["text"], "reviewed text");
+            Ok(true)
+        })?;
+    let snapshot = context.snapshot();
+    assert_eq!(context.items(&scope, snapshot)?[0].confidentiality, Confidentiality::LocalOnly);
+    let input = context.local_model_inputs(&scope, snapshot, binding, &[id.clone()], Activity::Idle)?;
+    assert_eq!(input[0].sha256, digest(input[0].bytes));
+    assert!(context.local_model_inputs(&scope, initial, binding, &[id.clone()], Activity::Idle).is_err());
+    assert!(context.local_model_inputs(&scope, snapshot, Binding { model:[4;32], ..binding }, &[id.clone()], Activity::Idle).is_err());
+    assert!(context.local_model_inputs(&scope, snapshot, binding, &[id.clone(),id], Activity::Idle).is_err());
+    Ok(())
+}

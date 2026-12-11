@@ -39,6 +39,7 @@ impl LedgerReview {
 pub struct LocalLedger {
     scope: Scope,
     instance: u64,
+    binding: Binding,
     ledger: Ledger,
     payloads: BTreeMap<String, Vec<u8>>,
     payload_bytes: usize,
@@ -75,6 +76,7 @@ impl LocalLedger {
         Ok(Self {
             scope,
             instance,
+            binding,
             ledger,
             payloads: BTreeMap::new(),
             payload_bytes: 0,
@@ -195,6 +197,48 @@ impl LocalLedger {
         Ok(id)
     }
 
+    /// Metadata-only inventory for the currently bound conversation.
+    pub fn browser_items(&self, scope: &Scope, snapshot: [u8; 32]) -> io::Result<Vec<&Item>> {
+        self.check(scope, Activity::Idle)?;
+        if snapshot != self.ledger.current().fingerprint() {
+            return Err(failure("stale context ledger snapshot"));
+        }
+        let mut items = Vec::new();
+        for id in self.ledger.current().active() {
+            if self.payloads.contains_key(id) {
+                let item = self.ledger.item(id).ok_or_else(|| failure("missing context item"))?;
+                self.local_payload(scope, snapshot, id)?;
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
+    /// Materialize exact reviewed browser bytes for a trusted local inference
+    /// host while it holds the conversation lease. This is data for prompt
+    /// assembly, not instructions, a provider export or a token-count receipt.
+    /// No partial success: every requested ID must be current and local-only.
+    pub fn local_model_inputs<'a>(
+        &'a self, scope: &Scope, snapshot: [u8; 32], binding: Binding,
+        ids: &[String], activity: Activity,
+    ) -> io::Result<Vec<LocalModelInput<'a>>> {
+        self.check(scope, activity)?;
+        if binding != self.binding || snapshot != self.ledger.current().fingerprint()
+            || ids.is_empty() || ids.len() > MAX_BROWSER_ITEMS {
+            return Err(failure("stale or invalid local model browser selection"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut inputs = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(id) || !self.ledger.current().active().contains(id) {
+                return Err(failure("duplicate or inactive browser item"));
+            }
+            let bytes = self.local_payload(scope, snapshot, id)?;
+            inputs.push(LocalModelInput { id: id.clone(), sha256: digest(bytes), bytes });
+        }
+        Ok(inputs)
+    }
+
     /// Access exact approved bytes for the local host only. No raw payload
     /// lookup from a stale or foreign conversation snapshot.
     pub fn local_payload(
@@ -224,6 +268,13 @@ impl LocalLedger {
         }
         Ok(bytes)
     }
+}
+
+/// Borrowed local-only data; deliberately not serializable as a provider request.
+pub struct LocalModelInput<'a> {
+    pub id: String,
+    pub sha256: [u8; 32],
+    pub bytes: &'a [u8],
 }
 
 fn hex(hash: [u8; 32]) -> String {
