@@ -1,0 +1,100 @@
+name: F23 inference transport contracts
+on:
+  push:
+    branches: [feature/f23-transportes]
+  pull_request:
+    paths:
+      - '.github/workflows/f23-transports.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/runtime/**'
+      - 'crates/persistence/tests/product_cursor.rs'
+      - 'crates/runtime-llamacpp/**'
+      - 'scripts/validation/f23_route_campaign*.py'
+      - 'scripts/validation/f23_openssh*_fixture.py'
+      - 'scripts/validation/f20_*_fixture.py'
+      - 'crates/gguf-format/**'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - run: cargo +1.85.1 test --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features
+      - run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
+
+      - run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
+
+  migration-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked -p ai-persistence --test product_cursor upgrade_v1_is_explicit_and_preserves_settings
+
+  route-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/validation/f23_route_campaign_test.py
+  ssh-campaign:
+    name: OpenSSH faults and isolated route campaign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: f23-upstream
+          persist-credentials: false
+      - run: |
+          cmake -S f23-upstream -B "$RUNNER_TEMP/f23-native" \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF \
+            -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_MTMD=OFF
+          cmake --build "$RUNNER_TEMP/f23-native" --parallel 2 --target llama-server ggml-rpc-server
+      - run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --locked --release -p ai-runtime-llamacpp --features rpc-lab-runner --bin llama-probe --target-dir "$RUNNER_TEMP/f23-rust"
+      - run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --fail --silent --show-error --max-time 60 \
+            https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
+          echo 'de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9  iperf-3.22.1.tar.gz' | sha256sum -c
+          tar --no-same-owner -xzf iperf-3.22.1.tar.gz
+          cd iperf-3.22.1
+          ./configure --disable-shared --enable-static
+          make -j 2
+      - run: |
+          command -v sshd
+          command -v ip
+          if [ ! -d /run/sshd ]; then sudo install -d -o root -g root -m 0755 /run/sshd; fi
+          python3 -m venv "$RUNNER_TEMP/f23-python"
+          "$RUNNER_TEMP/f23-python/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 PyYAML==6.0.3
+          install -d -m 0700 "$RUNNER_TEMP/f23-private"
+          PYTHONPATH="$GITHUB_WORKSPACE/f23-upstream/gguf-py" \
+            "$RUNNER_TEMP/f23-python/bin/python" scripts/validation/f23_openssh_fixture.py \
+            --upstream "$GITHUB_WORKSPACE/f23-upstream" --native-bin "$RUNNER_TEMP/f23-native/bin" \
+            --runner "$RUNNER_TEMP/f23-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f23-private" \
+            --route-campaign-iperf "$RUNNER_TEMP/iperf-3.22.1/src/iperf3"

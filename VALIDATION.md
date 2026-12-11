@@ -358,22 +358,89 @@ Se conserva la base e2052a9 y se integra exclusivamente la extracción F20 de 08
 
 Se incorporan los 20 commits concurrentes de contexto/adjuntos/retrieval, sin modificar esos módulos. Se reaplican las 31 rutas de F20, resolviendo VALIDATION y el manifiesto sin descartar los cambios de otras áreas. CI pendiente sobre este head; los contratos de 752b150 ya pasaron en Linux y Windows.
 
+## F23: contratos de transportes separados
 
-### F20: lockfile tras integración F09
-
-CI 48832079344 falló con Cargo --locked porque develop 599c748 incorporó las dependencias opcionales F09 sin resolver su lockfile. Se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649257 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden 38 paquetes requeridos por notify/image/tree-sitter y sus transitivas; ninguna versión previamente fijada desaparece. Se mantienen los gates --locked. CI de compilación pendiente.
-
-
-### Formato mecánico heredado de F09
-
-Tras resolver Cargo.lock, el CI general 48833737333 (job 150154758001) señaló 281 hunks de rustfmt en 41 archivos de ai-context-engine incorporados de develop. Se aplican exactamente esas sugerencias, comprobando los blobs originales y regenerando SHA256SUMS. No se modifica la lógica de F09 ni se relajan controles. CI nuevo pendiente.
+Linux, Rust 1.85.1: 92 pruebas del crate incluyendo F20 y los
+contratos de relay/mTLS en loopback, build, formato y Clippy estricto.
+Sin SSH real, red física ni medición de throughput en esta extracción.
 
 
-### F09: compatibilidad Clippy en la integración F20
+### F23: extracción de campaña de enlace
 
-El job 150158959433 superó rustfmt y detectó cinco diagnósticos Clippy en F09. Se compila git_fragment únicamente con execution-attachments-lab, su consumidor existente. Se mantienen los argumentos explícitos de cuatro contratos de procedencia, autorización y presupuesto con excepciones locales de too_many_arguments; no se cambian firmas, lógica ni gates globales. CI nuevo pendiente.
+Trasladados desde `0c0386c` el script de campaña, sus pruebas offline y la documentación; CI Linux ejecutará el contrato Python. El fixture de integración OpenSSH/CPU y el launcher que consume la herramienta siguen en #21. Sin ejecución de pruebas en esta extracción ni evidencia de LAN física.
+
+
+### F20: extracción de timings y SSE
+
+Se trasladan desde `0c0386c` el decodificador SSE, las medidas nativas prefill/decode, los límites del bucle de generación y los tests de streaming. CI pendiente, sin ejecución local.
+
+### F20: extracción del launcher RPC
+
+Runner worker/coordinador y comparación local/distribuida desde `0c0386c`, con trazas previas al prompt y cierre gestionado. Se promueve el proxy loopback de la PR #29 como dependencia mínima del runner, sin cambiar su contenido. `rpc-lab-runner` opt-in. No se ha compilado ni probado esta extracción.
+
+### F20: fixtures del runner extraído
+
+Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, la guía y el job reproducible de CI con revisión upstream fijada. No se han ejecutado durante la edición. No prueba dos máquinas físicas ni integración con el daemon.
+
+### F23: reconciliación de la base F20
+
+Se integra la rama F20 en la rama apilada F23 conservando ambos padres, dependencias TLS y el proxy compartido. Se combina `rpc-lab-runner` con `rpc-transport` y la dependencia serde requerida por el perfil. CI pendiente.
+
+
+### F23: perfiles SSH y pruebas de fallos extraídos
+
+Perfil explícito estándar/rápido, fixtures originales de autenticación, corte, blackhole, bloqueo de worker y campaña iperf/RPC recuperados desde `0c0386c`. CI configura upstream y versión iperf fijados. Sin ejecución de pruebas en esta edición ni evidencia física.
+
+
+### F20/F23: corrección de CI
+
+Actions 48824368721 y 48824368732: cargo test pasó en Windows/Linux y route-contracts pasó en Linux. Clippy estricto falló por el cfg `arc-lab` residual en `reviewed_probe.rs`; CI general falló por formato (job 150121461167). Se integra el fix F20 `0806381` y se aplican las sugerencias exactas de rustfmt al módulo de perfil SSH y al runner. Se conservan los ADR F20. No se relajan controles. Nueva ejecución de CI pendiente.
+
+
+### F20/F23: conciliación de dependencias y prueba de migración residual
+
+Rustls y tokio-rustls mantienen las versiones y features fijadas, declaradas ahora en el workspace como en la fuente #21; el crate conserva dependencias opcionales. Se recupera el test de upgrade que compara el error con la versión realmente abierta después de la migración y comprueba que sea posterior a v1, sin tocar esquema ni lógica de persistencia. Los tests del daemon ya estaban incorporados en develop. CI de este cambio pendiente; no se ha ejecutado localmente.
+
+
+### Transición: reconciliación de documentación global
+
+Se integran las entradas residuales de #21 en PENDIENTE.md, DECISIONES_PENDIENTES.md y docs/CAPABILITIES.md sin sobrescribir las aportaciones de F02/F05 ni las decisiones vigentes. Se separan código, pruebas históricas, validación observada y gates de producto; se recuperan literalmente las decisiones históricas F20/F22/F23 bajo una cabecera que delimita su alcance. No se declara cerrado el producto.
+
+### F23: conciliación con F20 actualizado
+
+Se conserva la base F20 752b150 y la configuración TLS; se recuperan las tres entradas documentales sobre develop e2052a9 ya reconciliadas en 7fee2d3. Los cinco jobs F23 pasaron en 4983c97 (incluidas pruebas de fallos SSH, campaña iperf/RPC loopback y migración). Se solicita CI sobre el árbol actualizado. No se declaran validadas rutas físicas ni integración de producto.
+
+### F23: sincronización con F20 35b7624
+
+Se preservan los nuevos cambios de contexto de develop 599c748 y se reconcilian las entradas de transición de documentación sin sobrescribir las aportaciones F09. Sin cambios de lógica de transporte respecto de f0fdf3f. CI pendiente.
+
+
+### F23: lockfile tras integración F09
+
+Se incorpora la corrección F20 db57260 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153650027 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23, incluido TLS. Se mantienen los gates --locked. CI de compilación pendiente.
+
+
+### Integración: formato y Clippy heredados de F09
+
+Se propaga íntegramente el formato mecánico de 41 archivos de F09 (3f0cb93) y el ajuste Clippy de F20 (3e81f7a), sin cambiar APIs ni gates globales. Se cotejan los manifiestos de origen antes del traslado y se actualizan los hashes. El helper Git solo se compila con su feature consumidora; cuatro excepciones locales de too_many_arguments conservan explícitos los argumentos de los contratos de confianza. CI pendiente.
 
 
 ### F09: lifetime redundante de test
 
 CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
+
+### F23 — política de rutas revisadas
+
+Ocho pruebas de contrato escritas para selección manual/automática, exclusión de candidatos revocados/obsoletos, ranking determinista, revalidación exacta y alternativa LAN sólo para sesión nueva. Sin dependencias ni migraciones; no ejecutadas localmente. CI F23 cubre el módulo bajo rpc-transport; no prueba un cambio de interfaz física ni acredita el gate D190.
+
+### F23 — admisión revisada y presupuesto
+
+Cinco pruebas nuevas escritas para binding de grant/ruta, caducidad, rechazo de sustitución, overcommit y liberación de presupuesto. Sin ejecución local. Se aplicó el diff de rustfmt de F23 observado en 48837716106; los archivos placement de la base se mantienen fuera del cambio. F23 y F20 sobre 8d53ea5 pasaron; CI global falló por formato. No se declaran capacidades físicas.
+
+### F23 — pacing de payload y dial revisado
+
+Cinco pruebas escritas de tasas/idle, contabilidad bidireccional, cancelación durante pacing, rechazo de dial no revisado y revocación anterior a socket. No ejecutadas localmente. El head previo feb3422 incorporó código de #18; Actions 48845936446 falló en Cargo --locked por lockfile pendiente; route-contracts pasó. El presente cambio no altera dependencias ni lockfile y no declara aceptación de red física.
+
+### F23 — sesiones gestionadas y tasas agregadas
+
+Seis pruebas escritas para cuotas direccionales, duplicados, revocación de ruta/peer/grant, cierre/caída del dueño y propagación al dial gestionado. No ejecutadas localmente. El head previo b200d75 mantiene el bloqueo Cargo.lock de #18 (F23 48848375758, route-contracts PASS, contratos Rust bloqueados por --locked). Sin dependencias nuevas, sin validación física.

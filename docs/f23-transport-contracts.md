@@ -1,0 +1,217 @@
+# Transportes: relay y canal mTLS de inferencia
+
+Esta extracción de #21 se apoya en el contrato de intento y grant de
+la PR de inferencia distribuida. No selecciona nodos, no inicia una
+generación y no gestiona credenciales de producto. Las features
+`rpc-transport` y `rpc-mtls` están apagadas por defecto.
+
+Incluye relay, contabilidad de bytes y un canal mTLS que requiere un
+socket y contexto ya revisados. Las pruebas usan loopback y certificados
+efímeros. No se declaran egress seguro ni resultados de red física.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --features rpc-mtls
+cargo clippy --locked -p ai-runtime-llamacpp --features rpc-mtls --all-targets -- -D warnings
+```
+
+Se trasladan la herramienta de campaña de enlace y sus pruebas offline.
+El perfil SSH y los fixtures de autenticación, interrupción, blackhole,
+worker atascado y campaña combinada se trasladan con el runner F20 ya
+presente en la base. Los recibos de cierre se conservan; no se declara un SLA.
+
+
+## Campaña de ruta e inferencia (Linux)
+
+El banco F23 mide un enlace autorizado con [iperf3](https://software.es.net/iperf/invoking.html)
+y luego ejecuta perfiles de llama.cpp RPC sobre el mismo origen y destino.
+Consulta la ruta Linux para **ambos puertos**, enlace, IP asignada, MTU
+configurado y contadores antes y después de cada muestra. El banco rechaza
+cambios de interfaz/ruta y valida el tuple IP reportado por iperf. Hace dos
+a cinco rondas, alterna el orden y nunca satura el enlace en paralelo con
+inferencia. Mide un stream TCP de ida y vuelta; usa throughput del receptor
+y retransmisiones/RTT reportados por el emisor cuando están disponibles.
+No inventa la capacidad nominal, RTT ausente, MTU del camino ni bytes de
+cable. Los contadores de interfaz incluyen tráfico ajeno al proceso.
+
+### Preparar dos equipos de laboratorio
+
+1. Escoge las IP privadas y la interfaz Linux del coordinador. Revisa
+   software y hashes. Configura previamente el worker SSH gestionado según
+   la [guía RPC](https://github.com/B4lla/RustOllama/blob/0c0386ce398ada7f65c9a3181be237fb211bbe41/docs/rpc-two-host-lab.md); en su JSON, `ssh.host` debe ser el peer
+   y `ssh.source_ipv4` la IP de origen. Debe usar un worker gestionado para
+   verificar acabado y paridad con una referencia local que quepa en memoria.
+2. En el worker, abre iperf3 **sólo en la IP y puerto aprobados** y bajo
+   aislamiento/ACL provisionados por el operador. Reserva esa ventana sin
+   usuarios ni replicación de datos y cierra iperf al acabar. Ejemplo
+   iperf3 3.22.1, para una interfaz aislada de prueba:
+
+   ~~~sh
+   iperf3 -s -B 192.168.10.2 -p 5201 --server-max-duration 10
+   ~~~
+
+3. Con rutas absolutas y sin enlaces simbólicos, crea un manifest privado
+   modo 0600. Revisa todos los SHA-256, incluyendo el coordinador y un
+   prompt sintético guardado en un archivo privado. Ejemplo de forma:
+
+   ~~~json
+   {
+     "schema": 1, "label": "optiplex-ethernet", "scope": "private_route",
+     "source": "192.168.10.1", "peer": "192.168.10.2", "interface": "enp3s0",
+     "iperf_port": 5201, "iperf_version": "3.22.1", "seconds": 5, "rounds": 3,
+     "profiles": ["baseline", "low_latency", "bulk"],
+     "ip": {"path": "/usr/sbin/ip", "sha256": "<revisado>"},
+     "iperf3": {"path": "/opt/lab/bin/iperf3", "sha256": "<revisado>"},
+     "runner": {"path": "/opt/lab/bin/llama-probe", "sha256": "<revisado>"},
+     "coordinator": {"path": "/srv/lab/coordinator.json", "sha256": "<revisado>"},
+     "prompt": {"path": "/srv/lab/fixture.txt", "sha256": "<revisado>"}
+   }
+   ~~~
+
+4. Ejecuta desde un shell Linux con Python 3.11+ y las herramientas ya
+   instaladas. No se toca el manifest original ni se instala nada:
+
+   ~~~sh
+   umask 077
+   review="$(realpath ./route-campaign.json)"
+   sha="$(sha256sum "$review" | cut -d' ' -f1)"
+   python3 -B scripts/validation/f23_route_campaign.py \
+     --review "$review" --sha256 "$sha" --confirm-isolated-lab > route-report.json
+   ~~~
+
+El JSON de salida incluye muestras y medianas de throughput, tiempo al
+primer texto, prefill/decode, latencia, bytes de aplicación y contadores
+de interfaz. Requiere texto y tokens equivalentes a la referencia y entre
+perfiles, reparto observado y limpieza del worker. No publica el prompt,
+respuesta, direcciones ni credenciales. Si falla un gate, no emite el
+informe; no adopta una ruta ni activa un perfil automáticamente. Conserva
+los manifests revisados para reproducir dos campañas separadas (por
+ejemplo LAN vs. enlace directo con el mismo peer, modelo y prompt).
+
+En entornos WSL/LXC el observador describe las interfaces del entorno
+Linux, no certifica por sí solo la NIC física del anfitrión Windows o
+Proxmox. La campaña de CI de la rama fuente usa loopback explícito y no representa una LAN
+de dos equipos ni atribuye velocidades a USB-C o RDMA.
+
+~~~sh
+python3 -B scripts/validation/f23_route_campaign_test.py
+~~~
+
+
+## Autenticación OpenSSH real en un solo equipo
+
+El fixture F23 sustituye la simulación del túnel por cliente y servidor
+OpenSSH reales, **aislados en loopback** con un puerto efímero, host key
+fijada e identidad de cliente de un solo uso. No altera el sshd del sistema
+ni las claves del usuario. La configuración privada autoriza sólo el
+forward al worker de la prueba y la orden gestionada exacta; se rechazan
+una clave de host incorrecta, una clave de cliente incorrecta y un forward
+a otro listener privado. El cliente de RustOllama no admite loopback por
+defecto: el fixture declara explícitamente `ssh.loopback_fixture: true`,
+exige worker gestionado, `127.0.0.1`, puerto no privilegiado y no combina
+ese modo con `source_ipv4`. Los requisitos de pin y de claves no cambian.
+Se ofrecen sólo claves públicas, sin login interactivo ni compresión.
+[Política de forward de OpenSSH](https://man.openbsd.org/sshd_config.5#PermitOpen).
+
+Con las mismas rutas del fixture CPU anterior, bajo una cuenta normal:
+
+~~~sh
+PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/validation/f23_openssh_fixture.py \
+  --upstream "$LLAMA_SOURCE" --native-bin "$LLAMA_BUILD/bin" \
+  --runner "$PWD/target/debug/llama-probe" --work-dir "$LAB_PRIVATE_DIR"
+~~~
+
+Requiere `ssh`, `sshd` y `ssh-keygen` instalados. Si la distribución exige
+un directorio de runtime de OpenSSH, éste debe estar preparado desde su
+instalación; el script no lo crea ni necesita elevarse. Las claves y los
+logs son efímeros y de un solo uso. La prueba confirma SSH cifrado y
+autenticado, generación y limpieza **en un host**, y rechaza el reparto de
+capas incorrecto incluso con las claves válidas. Los bytes se miden en el
+relay antes/después del cifrado, no en el cable. No acredita rendimiento o
+aislamiento en dos máquinas físicas, Wi-Fi, Ethernet ni RDMA.
+
+
+### Corte durante generación, salida y recuperación
+
+El mismo comando ejecuta un corte controlado del socket cifrado de OpenSSH
+después de observar el primer texto ya generado y **aún no publicado**.
+La señal de progreso en stderr no contiene texto ni secretos. La prueba
+exige cero bytes en stdout, un solo intento SSH y un diagnóstico que
+mantiene por separado la interrupción y la ausencia de recibo remoto.
+También comprueba cierre de los puertos del fixture y borrado de la clave
+HTTP efímera. Una invocación nueva e independiente funciona tras comprobar
+la limpieza del fixture; no se reintenta ni se reanuda automáticamente.
+
+Que el fixture vea los puertos cerrados no autoriza a RustOllama a
+declarar liberado el worker remoto: sin un recibo autenticado, la limpieza
+es desconocida. Sigue pendiente repetir en hosts físicos con mediciones
+de red. El socket de corte de prueba nunca decodifica el tráfico ni se
+integra en el producto.
+
+### Pérdida silenciosa y perfil rápido opt-in
+
+El fixture también descarta bytes del túnel cifrado en ambas direcciones
+tras el primer fragmento, sin propagar FIN o RST. Comprueba que OpenSSH
+agota sus comprobaciones antes del plazo global de generación y que el
+coordinador no publica ni reintenta. El worker sigue escuchando mientras
+el enlace de prueba permanece bloqueado; sólo al liberar el fixture se
+observa el cierre de esos puertos. No se convierte esa observación en un
+recibo de cleanup remoto, ni se abre automáticamente una nueva sesión.
+
+En el manifiesto del coordinador, `ssh.liveness` admite `standard`
+(por defecto: 3 s entre comprobaciones, 2 sin respuesta) y `quick`
+(opt-in: 1 s, mismo límite). Son comprobaciones cifradas de
+[OpenSSH](https://man.openbsd.org/ssh_config.5#ServerAliveInterval), no un
+reloj exacto ni una prueba de que el worker computa mientras SSH responde.
+Usa `quick` para comparar una red estable. En enlaces congestionados o
+Wi-Fi puede cortar antes una conexión recuperable; elimina el campo para
+volver al perfil normal. En dos pruebas locales: 8,37–8,83 s frente a 2,25–2,48 s.
+No se extrapola ese tiempo a una LAN física.
+
+### Worker atascado con SSH todavía conectado
+
+La opción `generation_idle_seconds` fija un plazo sin texto **después** del
+primer fragmento de una generación distribuida. Por omisión está
+deshabilitada; admite de 1 a 120 segundos y debe ser menor que el límite
+global de generación. Cada fragmento no vacío renueva el reloj. Comentarios
+SSE, metadatos de uso y señales de cierre no lo renuevan. El límite global
+sigue aplicándose al prefill y a toda la solicitud. Una tarea lenta puede
+agotar este límite sin que haya caído la conexión: selecciona un margen
+realista, especialmente con CPU o redes lentas.
+
+El fixture Linux congela exclusivamente el proceso nativo propio, ligado
+a un [descriptor pidfd](https://docs.python.org/3/library/os.html#os.pidfd_open),
+tras observar el primer texto bufferizado. No corta el canal SSH. Con un
+límite de 2 s aborta sin publicar resultado; conserva la sesión de control
+para recibir el recibo autenticado de espera del hijo directo. El fixture
+verifica además la salida del proceso mediante su descriptor y los puertos
+cerrados. No intenta migrar ni reanudar el trabajo. No acredita limpieza
+de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.
+
+
+Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
+[campaña F23 de ruta e inferencia](transport-lab.md#campaña-de-ruta-e-inferencia-linux).
+
+
+## Selección revisada de ruta (contrato offline)
+
+`rpc_route_policy` clasifica un inventario acotado de candidatos ya revisados: peer, interfaz, IP privada de origen/destino, evidencia de revisión y medición, estado de enlace y caducidad. La selección manual es exacta; la automática descarta candidatos revocados, obsoletos, sin medición o fuera de los límites explícitos y ordena por mínimo del throughput bidireccional, RTT e ID estable. El perfil LAN/directo no presume velocidad nominal. IPv4 privada e IPv6 ULA son el subconjunto de laboratorio; no se modifica ninguna ruta del SO. La revalidación compara el candidato completo antes de admisión. La alternativa LAN sólo se propone para una sesión nueva tras cleanup confirmado por el host; no reanuda ni migra una generación activa. Los datos de entrada deben provenir de una autoridad autenticada todavía pendiente: la biblioteca no concede permisos, no detecta NIC, no abre sockets ni acredita D190 (beneficio A/B). Sin defaults de producto.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --features rpc-transport rpc_route_policy
+cargo clippy --locked -p ai-runtime-llamacpp --all-features --all-targets -- -D warnings
+```
+
+
+## Admisión mTLS con ruta revisada y presupuesto compartido
+
+`Issuer::issue_reviewed` conecta el selector offline con el grant F20: exige ID de enlace, huella de revisión, peer y IPs exactos, revalida el snapshot vigente y acota el plazo original a la caducidad de ruta. No abre un socket ni prueba el binding a la NIC física. `Budget` comparte un límite explícito de streams admitidos y bytes solicitados por los dos buffers de relay; la reserva RAII se mantiene durante handshake y relay y se libera al destruirlos, incluso en error/cancelación. `Permit::review_budgeted` ofrece el mismo límite a un canal revisado no TLS. Los APIs históricos no presupuestados siguen disponibles sólo para el laboratorio; integrar el consumidor de producto con una única autoridad/budget por host. No es un limitador de bitrate ni una reserva física, no incluye memoria TLS/kernel y no acredita liberación remota. Cinco pruebas nuevas escritas, CI pendiente. Sin dependencias nuevas.
+
+
+## Pacing de payload y dial con origen exacto
+
+`RateLimits` aplica un límite explícito por stream y dirección, en bytes/s, antes de escribir cada chunk. No acumula créditos ni envía ráfagas de recuperación; mantiene revocación, deadline, cuota total y backpressure. Se rechazan tasas cero o cuyo chunk máximo tarda al menos el timeout idle. Se mide payload, no bitrate de cable ni límite agregado de NIC; el consumidor debe distribuir presupuesto entre sesiones. `Admission::connect_bound` habilita opt-in un dial TCP con bind de IP/puerto exactos para la admisión revisada y presupuestada, bajo el plazo original y revocación; comprueba el tuple real y sigue el handshake mTLS existente. No prueba NIC física, firewall ni apertura segura de listener. Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas.
+
+
+## Sesiones gestionadas y presupuesto agregado por interfaz
+
+`rpc_sessions::Registry` conserva una reserva local de tasa de payload por dirección y número de sesiones para una interfaz revisada. `Issuer::issue_managed` vincula la reserva al grant, al selector y al presupuesto de buffers, mantiene la misma señal de revocación durante dial, handshake y relay y retiene la reserva hasta la destrucción local del permiso. Permite revocar grant activo, revisión exacta de ruta o peer; las dos últimas impiden nuevas admisiones durante la vida del registro. Cerrar o destruir el dueño cancela sesiones; no se libera capacidad al solicitar revocación. El registro es acotado y falla cerrado al saturar tombstones. El host debe usar un único registro por interfaz y emisor autorizado; los APIs históricos de laboratorio no imponen esta política. No hay persistencia, garantía de NIC física, shaping de wire, cleanup remoto ni reconexión automática. Seis pruebas escritas, CI pendiente.

@@ -139,3 +139,35 @@ F06c delivery hardening: pin original reviewed route before any answer, immutabl
 F06b/c client protocol v1: authenticated-host-bound session, strict versioned JSON with bounded request/reply, exact block fingerprint/revision/question incarnation, list/get/copy/check/form/table/chart/diagram operations and historical privacy. Two tests written, not executed. See docs/evidence/f06b-response-blocks/client-protocol.md. Product IPC endpoint and renderer remain pending; diagnostic endpoint unchanged.
 
 F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run-session/chat/workspace/project binding, CAS generation, SHA-256 envelope validation, tombstone trigger and integrity query. Pending migration is not registered, Instance APIs fail closed until coordinator registers it. Backup inventory and full upgrade/restore tests require PR #1 coordination. No dependencies or numbered migration added. See docs/evidence/f06b-response-blocks/sqlite-handoff.md.
+
+## F20/F22/F23 — capacidades en ramas de transición
+
+Esta matriz complementa las filas de develop: describe código en PR abiertas, no disponibilidad en el daemon ni en la interfaz. La rama fuente #21 se conserva para auditoría y no se fusiona como bloque.
+
+| Área | Código extraído | Evidencia y límites |
+| --- | --- | --- |
+| F20/F21 planificación e intentos | Placement contiguo estimado, pools y costes, comparación de rangos; intentos F22 con fallback explícito y limpieza confirmada (#28/#27) | No medición física ni reserva efectiva |
+| F20 coordinación | Supervisor, journal y recuperación sin replay (#28) | Contratos Rust y Clippy Linux/Windows en rama apilada; sin dispatch de producto ni persistencia autenticada |
+| F20 generación | Worker/coordinador de laboratorio, gate de placement, SSE/timings y fixtures CPU (#28) | Ejecución nativa de los nuevos heads pendiente; sin inferencia física ni integración UI |
+| F22 OpenVINO | Inventario CPU/GPU/NPU, ReLU/IR f32, capturas, comparación y caché compilada (#27) | Evidencia CPU histórica en #21, CI propio y NPU físico pendientes |
+| F22 Arc | GGML CPU/Vulkan/SYCL, AGP1, identidad PCI revisada, launcher y GGUF CPU/Vulkan (#27) | Fixture simulado e histórico CPU no equivalen a GPU Intel real |
+| F20/F22 caché | Artefactos opacos por scope/nodo/namespace, cuotas, lock y verificación (#27) | Sin consumidor CAS de producto, leases durables, ACL Windows o evidencia física |
+| F19a/F20/F23 transportes | Relay/grant/fence, mTLS opt-in, proxy de bytes, perfiles SSH, fallos y campaña iperf/RPC (#29) | Test y Clippy F23 Linux/Windows y contrato Python verdes en 04a5797; prueba nativa de red pendiente. Sin pairing/PKI durable ni SLA |
+
+Fuentes de CI de 04a5797: [F20](https://github.com/B4lla/RustOllama/actions/runs/48825462540) y [F23](https://github.com/B4lla/RustOllama/actions/runs/48825462524). Consultar `VALIDATION.md` y el head de cada PR para evidencia posterior. Ningún check de traslado cierra una fase del PLAN.
+
+### F23 — política de selección de rutas
+
+Contrato offline `rpc_route_policy`: selección manual exacta y recomendación automática sobre candidatos revisados con medición vigente, revalidación y alternativa LAN de sesión nueva tras limpieza confirmada. Ocho pruebas escritas; CI pendiente. No realiza inventario del SO, autorización, conexión ni conmutación activa.
+
+### F23 — admisión y presupuesto de relay
+
+API opt-in de admisión mTLS ligada al candidato revisado/grant, caducidad y peer; presupuesto RAII local compartido entre streams y buffers de relay. Cinco pruebas escritas, CI pendiente. No constituye autorización durable, reserva de NIC, bitrate o integración de producto.
+
+### F23 — pacing y dial revisado
+
+Límite opt-in de bytes/s por stream y dirección en relay, y dial coordinador mTLS desde tuple revisado bajo revocación/deadline. Cinco pruebas escritas, no ejecutadas. Sin shaping de wire, cuota agregada, binding de NIC física ni listener de producto.
+
+### F23 — sesiones gestionadas
+
+Registro local por interfaz revisada, reserva de tasas de payload agregadas y revocación de grant/ruta/peer integrada en admisión mTLS. Seis pruebas escritas, CI pendiente. No es autoridad durable, shaping físico, cleanup remoto ni supervisor de producto.
