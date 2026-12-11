@@ -328,7 +328,7 @@ mod vault_tests {
 
 mod durable_vault_tests {
     use super::*;
-    use ai_provider_gateway::credential_vault::{self as v, journal as j};
+    use ai_provider_gateway::credential_vault::{self as v, journal as j, OsStore as _};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -547,6 +547,114 @@ mod durable_vault_tests {
         assert!(b.review(5,a,&l,ev("again"),20).is_err());
         let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],2);
+    }
+
+    fn replacement(old:&v::Slot)->v::Slot {
+        let mut next=old.clone();next.locator=[44;32];next.generation+=1;next.expires_ms+=100;next
+    }
+    async fn authority(p:&sqlx::SqlitePool)->c::journal::DurableBroker {
+        c::journal::DurableBroker::initialize(c::journal::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap()
+    }
+    #[tokio::test]
+    async fn explicit_renewal_revokes_old_grants_and_creates_next_generation() {
+        use v::lifecycle::{Rotation,Health};
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let old=slot(&a);let next=replacement(&old);
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        vault.create(1,old.clone(),secret(),true).await.unwrap();
+        assert_eq!(vault.inspect(80,20).unwrap()[0].health,Health::Expiring);
+        let mut b=authority(&p).await;
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();
+        let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        b.rotate_vault(&mut vault,3,&old,next.clone(),secret(),Rotation::Renew,true).await.unwrap();
+        assert_eq!(b.phase(&g),Some(c::Phase::Revoked));
+        assert_eq!(vault.state(&old),Some(v::State::Deleted));
+        assert_eq!(vault.state(&next),Some(v::State::Active));
+        assert_eq!(store.0.borrow().len(),1);
+        assert!(b.review(4,a.clone(),&l,ev("old"),20).is_err());
+        let mut a=a;a.credential.id=next.locator;a.credential.generation=next.generation;
+        assert!(vault.is_current(&a.credential,4));
+        assert!(b.review(4,a.clone(),&live(&a),ev("new"),20).is_ok());
+    }
+    #[tokio::test]
+    async fn rotation_preflight_preserves_old_on_invalid_replacement() {
+        use v::lifecycle::Rotation;
+        for case in 0..6 {
+            let p=pool().await;let store=Store::default();let a=access();let old=slot(&a);let mut next=replacement(&old);
+            let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+            vault.create(1,old.clone(),secret(),true).await.unwrap();
+            let mut b=authority(&p).await;
+            match case {
+                0=>next.generation+=1,
+                1=>next.account=account("other"),
+                2=>next.locator=old.locator,
+                3=>next.expires_ms=old.expires_ms,
+                4=>{b.revoke_credential(2,next.locator).await.unwrap();},
+                _=>{},
+            }
+            assert!(b.rotate_vault(&mut vault,3,&old,next,secret(),Rotation::Renew,case!=5).await.is_err());
+            assert_eq!(vault.state(&old),Some(v::State::Active));assert_eq!(store.0.borrow().len(),1);
+        }
+    }
+    #[tokio::test]
+    async fn expiry_revokes_dispatched_grant_before_cleanup_and_never_renews() {
+        use v::lifecycle::Health;
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let mut old=slot(&a);old.expires_ms=4;
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        vault.create(1,old.clone(),secret(),true).await.unwrap();let mut b=authority(&p).await;
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=b.redeem(3,g,a.node,&l).await.unwrap();
+        assert!(b.expire_vault(&mut vault,3,&old).await.is_err());
+        assert_eq!(vault.inspect(4,0).unwrap()[0].health,Health::Expired);
+        assert_eq!(b.expire_vault(&mut vault,4,&old).await.unwrap(),vec![g]);
+        assert_eq!(b.phase(&g),Some(c::Phase::Unknown));assert!(!vault.is_current(&a.credential,4));
+        assert_eq!(store.0.borrow().len(),1);
+        b.reconcile_live(5,&g,ev("stopped"),true,true,true).await.unwrap();b.release(&g).await.unwrap();
+        b.expire_vault(&mut vault,5,&old).await.unwrap();
+        assert_eq!(vault.state(&old),Some(v::State::Revoked));assert_eq!(store.0.borrow().len(),1);
+    }
+    #[tokio::test]
+    async fn deleted_gap_requires_explicit_fresh_rotation_and_never_resurrects() {
+        use v::lifecycle::Rotation;
+        let p=pool().await;let store=Store::default();let a=access();let old=slot(&a);let next=replacement(&old);
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        vault.create(1,old.clone(),secret(),true).await.unwrap();let mut b=authority(&p).await;
+        b.remove_vault(&mut vault,2,&old,true).await.unwrap();
+        let ar=b.revision();let vr=vault.revision();drop(b);drop(vault);
+        let mut b=c::journal::DurableBroker::open(c::journal::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),ar,[12;32],3).await.unwrap();
+        let mut vault=j::DurableVault::open(store.clone(),journal(&p),vr,3).await.unwrap();
+        assert!(store.0.borrow().is_empty());assert!(!vault.is_current(&a.credential,3));
+        assert!(b.rotate_vault(&mut vault,3,&old,next.clone(),secret(),Rotation::Renew,false).await.is_err());
+        b.rotate_vault(&mut vault,4,&old,next.clone(),secret(),Rotation::Renew,true).await.unwrap();
+        assert_eq!(vault.state(&old),Some(v::State::Deleted));assert_eq!(vault.state(&next),Some(v::State::Active));
+    }
+    struct FailReplacement { store:Store, fail:Rc<std::cell::Cell<bool>> }
+    impl v::OsStore for FailReplacement {
+        fn read(&mut self,target:&str)->Result<Vec<u8>,v::BackendError>{self.store.read(target)}
+        fn write(&mut self,target:&str,value:&[u8])->Result<(),v::BackendError>{
+            self.store.write(target,value)?;
+            if self.fail.get(){Err(v::BackendError::Failed)}else{Ok(())}
+        }
+        fn delete(&mut self,target:&str)->Result<(),v::BackendError>{self.store.delete(target)}
+    }
+    #[tokio::test]
+    async fn ambiguous_replacement_write_is_quarantined_after_restart() {
+        use v::lifecycle::Rotation;
+        let p=pool().await;let store=Store::default();let fail=Rc::new(std::cell::Cell::new(false));
+        let backend=||FailReplacement{store:store.clone(),fail:fail.clone()};
+        let a=access();let old=slot(&a);let next=replacement(&old);
+        let mut vault=j::DurableVault::initialize(backend(),journal(&p),0).await.unwrap();
+        vault.create(1,old.clone(),secret(),true).await.unwrap();let mut b=authority(&p).await;
+        fail.set(true);
+        assert!(b.rotate_vault(&mut vault,2,&old,next.clone(),secret(),Rotation::Renew,true).await.is_err());
+        assert_eq!(vault.pending(),Some(j::IntentKind::Create));assert!(!vault.is_current(&a.credential,2));
+        let vr=vault.revision();drop(vault);
+        let mut vault=j::DurableVault::open(backend(),journal(&p),vr,3).await.unwrap();
+        assert_eq!(vault.state(&old),Some(v::State::Deleted));assert_eq!(vault.pending(),Some(j::IntentKind::Create));
+        vault.quarantine_recovered(3,ev("recovered"),true,true,true,true).await.unwrap();
+        assert_eq!(vault.state(&next),Some(v::State::Revoked));
+        assert!(b.rotate_vault(&mut vault,4,&old,next.clone(),secret(),Rotation::Renew,true).await.is_err());
+        b.remove_vault(&mut vault,4,&next,true).await.unwrap();
+        assert!(store.0.borrow().is_empty());
     }
 }
 

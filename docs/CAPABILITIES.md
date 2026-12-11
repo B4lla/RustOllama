@@ -63,6 +63,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Consumidor Git de credenciales | Target HTTPS/refs tipados, digests, plan clone/fetch/PR, dispatch one-shot | 5 tests escritos; proceso/GCM/SSH/API/egress reales y push pendientes |
 | Consumidor de conectores | Catálogo read-only, scope cuenta/tenant/recurso, vault one-shot, journal V2 y recibo | 5 tests SQLx escritos; adapters oficiales/HTTP/MCP, backend y validación pendientes |
 | Consumidor nativo de credenciales | Sesión oficial sin tokens, payload/identidad exactos, terminal y presupuesto, one-shot | 3 tests nuevos/1 ampliado; supervisor Codex/Claude y superficie Claude válida pendientes |
+| Ciclo de credenciales | Health local, expiración/revocación durable, Replace/Renew con nueva generación, gap seguro | 5 tests SQLx escritos; scheduler, proveedor oficial, backend OS y validación pendientes |
 | Otros proveedores / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |

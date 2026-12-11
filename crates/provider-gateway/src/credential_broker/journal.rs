@@ -564,6 +564,44 @@ impl DurableBroker {
         Ok(stops)
     }
 
+    /// Persist expiry at the authority even if a dispatched effect still
+    /// requires stopping. Never physically delete while it is unresolved.
+    /// Metadata marking can be deferred until the vault intent is cleared.
+    pub async fn expire_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, slot: &Slot)
+        -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        vault.check_expiry(now, slot).map_err(|_| JournalError::Vault)?;
+        let stops = self.revoke_credential(now, slot.locator).await?;
+        if self.hold.is_none() && vault.pending().is_none() {
+            vault.mark_expired(now, slot).await.map_err(|_| JournalError::Vault)?;
+        }
+        Ok(stops)
+    }
+
+    /// Explicit local replacement or renewal of Git/connector custody.
+    /// No atomic cross-store transaction is claimed: a crash can leave a
+    /// safe gap with neither credential active. Each OS effect has its own
+    /// durable intent; ambiguous effects require reconciliation, not replay.
+    /// A known-deleted old slot can be used to resume with newly supplied
+    /// secret bytes and a fresh explicit confirmation.
+    pub async fn rotate_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
+        old: &Slot, new: Slot, secret: crate::credential_vault::Secret,
+        mode: crate::credential_vault::lifecycle::Rotation, confirmed: bool) -> Result<(), JournalError> {
+        self.ready()?;
+        self.broker.advance(now)?;
+        if !confirmed || self.broker.revoked_accounts.contains(&account_index(&old.account))
+            || self.broker.revoked_credentials.contains(&new.locator)
+            || self.broker.locator_accounts.contains_key(&new.locator) {
+            return Err(JournalError::Invalid);
+        }
+        vault.check_rotation(now, old, &new, mode).map_err(|_| JournalError::Vault)?;
+        self.revoke_credential(now, old.locator).await?;
+        vault.remove(now, &mut self.broker, old, true).await.map_err(|_| JournalError::Vault)?;
+        // Do not write the replacement until physical removal (or verified
+        // NotFound) and its tombstone have both committed successfully.
+        vault.create(now, new, secret, true).await.map_err(|_| JournalError::Vault)
+    }
+
     /// Durable global revocation precedes the vault's own deletion intent.
     pub async fn remove_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, slot: &Slot,
         confirmed: bool) -> Result<(), JournalError> {

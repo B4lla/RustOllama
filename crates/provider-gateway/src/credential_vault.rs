@@ -4,6 +4,7 @@
 //! metadata journaling; Vault::new is an isolated volatile laboratory.
 pub mod journal;
 pub mod redaction;
+pub mod lifecycle;
 use crate::{AccountKey, credential_broker::{ Broker, CredentialRef, Dispatch, Hash, Live, Service}};
 use std::{collections::BTreeMap, fmt};
 

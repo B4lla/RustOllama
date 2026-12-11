@@ -225,6 +225,65 @@ impl<B: OsStore> DurableVault<B> {
     }
 
     pub fn revision(&self) -> u64 { self.revision }
+    /// Metadata-only owner-local inspection. An uncertain journal is not
+    /// presented as usable, even if its pre-crash row had been active.
+    pub fn inspect(&self, now: u64, warning_ms: u64) -> Result<Vec<super::lifecycle::Status>, Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if now < self.vault.now { return Err(Error::Vault(super::Error::Clock)); }
+        Ok(self.vault.records.values().map(|record| {
+            let state = if self.pending.is_some() && record.state == State::Active {
+                State::Uncertain
+            } else { record.state };
+            super::lifecycle::Status::from_state(&record.slot, state, now, warning_ms)
+        }).collect())
+    }
+
+    /// Validate the complete replacement before revoking the old slot.
+    /// This does not claim the new OS target; the normal create path checks
+    /// it again. A deleted old slot allows explicit recovery of the safe
+    /// gap between deletion and creation, never automatic retry.
+    pub(crate) fn check_rotation(&mut self, now: u64, old: &Slot, new: &Slot,
+        mode: super::lifecycle::Rotation) -> Result<(), Error> {
+        self.ready(now, old)?;
+        if !super::lifecycle::valid_replacement(old, new, mode, now)
+            || !matches!(self.vault.state(old), Some(State::Active | State::Revoked | State::Deleted))
+            || self.vault.records.len() >= MAX_SLOTS || self.vault.records.contains_key(&new.locator)
+            || self.vault.records.values().any(|r| r.slot.account == old.account && r.slot.purpose == old.purpose
+                && r.slot.locator != old.locator && (r.state != State::Deleted || r.slot.generation >= new.generation)) {
+            return Err(Error::Invalid);
+        }
+        // Avoid deleting a usable old credential if a new target already
+        // exists. The local exclusive host lease is still required.
+        match self.vault.backend.read(&new.target()) {
+            Err(super::BackendError::NotFound) => Ok(()),
+            Ok(bytes) => { drop(Secret(bytes)); Err(Error::Vault(super::Error::Exists)) },
+            Err(_) => Err(Error::Vault(super::Error::Backend)),
+        }
+    }
+
+    pub(crate) fn check_expiry(&self, now: u64, slot: &Slot) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if now < self.vault.now || slot.account.owner != self.journal.owner
+            || self.vault.state(slot).is_none() || now < slot.expires_ms {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Record a metadata-only revocation. No OS access and no attempt to
+    /// clear an existing uncertain effect. Broker revocation must already
+    /// be durable before this method is called.
+    pub(crate) async fn mark_expired(&mut self, now: u64, slot: &Slot) -> Result<(), Error> {
+        self.ready(now, slot)?;
+        self.check_expiry(now, slot)?;
+        let record = self.vault.records.get_mut(&slot.locator).ok_or(Error::Invalid)?;
+        match record.state {
+            State::Deleted | State::Revoked => return Ok(()),
+            State::Active => record.state = State::Revoked,
+            State::Pending | State::Uncertain => return Err(Error::Recovery),
+        }
+        self.persist().await
+    }
     pub fn pending(&self) -> Option<IntentKind> { self.pending.as_ref().map(|i| i.kind) }
     pub fn state(&self, slot: &Slot) -> Option<State> { self.vault.state(slot) }
     pub fn is_current(&self, credential: &CredentialRef, now: u64) -> bool {
