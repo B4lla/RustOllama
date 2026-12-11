@@ -171,6 +171,32 @@ impl OsStore for LinuxStore {
     }
 }
 
+/// Separate pre-provisioned, private local collection.
+pub struct LinuxTlsStore(Session);
+
+impl LinuxTlsStore {
+    pub fn open(path: &str, local_collection_verified: bool) -> Result<Self, BackendError> {
+        Ok(Self(Session::open(path, "RustOllama RPC TLS", local_collection_verified)?))
+    }
+}
+
+impl super::tls_keys::TlsKeyStore for LinuxTlsStore {
+    fn create(&mut self, id: super::tls_keys::KeyId, key: &super::tls_keys::KeyMaterial)
+        -> Result<(), BackendError> {
+        key.with_pkcs8(|bytes| self.0.create(&id.target(), bytes))
+    }
+
+    fn load(&mut self, id: super::tls_keys::KeyId)
+        -> Result<super::tls_keys::KeyMaterial, BackendError> {
+        let mut secret = self.0.read(&id.target())?.ok_or(BackendError::NotFound)?;
+        super::tls_keys::KeyMaterial::new(std::mem::take(&mut secret.0))
+    }
+
+    fn delete(&mut self, id: super::tls_keys::KeyId) -> Result<(), BackendError> {
+        self.0.delete(&id.target())
+    }
+}
+
 fn witness_error(error: BackendError) -> anchor::Error {
     match error {
         BackendError::Unavailable => anchor::Error::Unavailable,

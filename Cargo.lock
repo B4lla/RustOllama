@@ -133,9 +133,14 @@ dependencies = [
 name = "ai-node-agent"
 version = "0.0.51"
 dependencies = [
+ "ai-ipc",
+ "ai-provider-gateway",
  "ai-runtime-llamacpp",
+ "fs2",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 

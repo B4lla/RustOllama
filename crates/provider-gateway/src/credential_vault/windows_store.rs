@@ -178,6 +178,68 @@ impl OsStore for WindowsStore {
     }
 }
 
+/// Separate machine-local TLS namespace, never the provider vault user.
+pub struct WindowsTlsStore {
+    store: Arc<Store>,
+}
+const TLS_USER: &str = "local-rpc-tls";
+
+impl WindowsTlsStore {
+    pub fn open() -> Result<Self, BackendError> {
+        Ok(Self { store: Store::new().map_err(map_error)? })
+    }
+    fn entry(&self, id: super::tls_keys::KeyId) -> Result<Entry, BackendError> {
+        let target = id.target();
+        let modifiers = HashMap::from([("target", target.as_str()), ("persistence", "Local")]);
+        self.store.build(LABEL, TLS_USER, Some(&modifiers)).map_err(map_error)
+    }
+}
+impl super::tls_keys::TlsKeyStore for WindowsTlsStore {
+    fn create(&mut self, id: super::tls_keys::KeyId, key: &super::tls_keys::KeyMaterial)
+        -> Result<(), BackendError> {
+        let entry = self.entry(id)?;
+        match entry.get_attributes().map_err(map_error) {
+            Err(BackendError::NotFound) => {}
+            Ok(_) => return Err(BackendError::Failed),
+            Err(error) => return Err(error),
+        }
+        key.with_pkcs8(|bytes| {
+            entry.set_secret(bytes).map_err(map_error)?;
+            require_local(&entry, TLS_USER)?;
+            let observed = Secret(entry.get_secret().map_err(map_error)?);
+            if observed.0.len() != bytes.len()
+                || observed.0.iter().zip(bytes).fold(0u8, |d, (a, b)| d | (*a ^ *b)) != 0
+            {
+                return Err(BackendError::Failed);
+            }
+            require_local(&entry, TLS_USER)
+        })
+    }
+    fn load(&mut self, id: super::tls_keys::KeyId)
+        -> Result<super::tls_keys::KeyMaterial, BackendError> {
+        let entry = self.entry(id)?;
+        require_local(&entry, TLS_USER)?;
+        let mut secret = Secret(entry.get_secret().map_err(|error| {
+            match map_error(error) {
+                BackendError::NotFound => BackendError::Failed,
+                error => error,
+            }
+        })?);
+        require_local(&entry, TLS_USER).map_err(|_| BackendError::Failed)?;
+        super::tls_keys::KeyMaterial::new(std::mem::take(&mut secret.0))
+    }
+    fn delete(&mut self, id: super::tls_keys::KeyId) -> Result<(), BackendError> {
+        let entry = self.entry(id)?;
+        require_local(&entry, TLS_USER)?;
+        entry.delete_credential().map_err(map_error)?;
+        match entry.get_attributes().map_err(map_error) {
+            Err(BackendError::NotFound) => Ok(()),
+            Ok(_) => Err(BackendError::Failed),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Independent witness for application-database rollback on Windows.
 ///
 /// This is NOT a TPM counter or protection against restoration of Windows

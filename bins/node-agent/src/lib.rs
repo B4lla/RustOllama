@@ -14,3 +14,6 @@ pub mod transport_monitor;
 pub use ai_ipc::credential_result;
 #[cfg(feature = "credential-result-client")]
 pub mod credential_receipts;
+
+#[cfg(feature = "rpc-tls-custody")]
+pub mod transport_credentials;

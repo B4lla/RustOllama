@@ -5,6 +5,7 @@
 pub mod journal;
 pub mod lifecycle;
 pub mod redaction;
+pub mod tls_keys;
 #[cfg(all(windows, feature = "windows-credential-store"))]
 pub mod windows_store;
 #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]

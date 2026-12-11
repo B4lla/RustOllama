@@ -16,7 +16,7 @@ use rustls::{
     ClientConfig, ProtocolVersion, RootCertStore, ServerConfig,
     client::Resumption,
     crypto::ring,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
     server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier},
 };
 use sha2::{Digest as Hash, Sha256};
@@ -140,6 +140,20 @@ pub struct TrustReview {
 }
 
 impl TrustReview {
+    /// Domain-separated exact review locator; not a digest of key bytes.
+    pub fn key_locator(self) -> Digest {
+        let mut h = Sha256::new();
+        h.update(b"rustollama.rpc.tls.key.v1\0");
+        for digest in [self.evidence, self.ca_set, self.local_pin, self.peer_pin] {
+            h.update(digest);
+        }
+        for number in [self.generation, self.peer_epoch, self.expires_at] {
+            h.update(number.to_be_bytes());
+        }
+        h.update([if self.side == Side::Coordinator { 1 } else { 2 }]);
+        h.finalize().into()
+    }
+
     pub fn validate_request(self, request: &Request) -> Result<(), Error> {
         if self.generation == 0
             || self.peer_epoch != request.binding.fence.peer_epoch
@@ -178,6 +192,25 @@ fn laboratory_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 impl Client {
+    pub fn from_review(
+        review: TrustReview, roots: Vec<Vec<u8>>, chain: Vec<Vec<u8>>,
+        pkcs8: &[u8], server_name: String,
+    ) -> Result<Self, Error> {
+        if review.side != Side::Coordinator || pkcs8.is_empty() || pkcs8.len() > 2560 {
+            return Err(Error::Trust);
+        }
+        let client = Self::new(
+            roots.into_iter().map(CertificateDer::from).collect(),
+            chain.into_iter().map(CertificateDer::from).collect(),
+            PrivatePkcs8KeyDer::from(pkcs8.to_vec()).into(),
+            ServerName::try_from(server_name).map_err(|_| Error::Config)?,
+        )?;
+        if client.pin != review.local_pin || client.ca_set != review.ca_set {
+            return Err(Error::Trust);
+        }
+        Ok(client)
+    }
+
     pub fn new(
         ca: Vec<CertificateDer<'static>>,
         chain: Vec<CertificateDer<'static>>,
@@ -205,6 +238,23 @@ impl Client {
     }
 }
 impl Server {
+    pub fn from_review(
+        review: TrustReview, roots: Vec<Vec<u8>>, chain: Vec<Vec<u8>>, pkcs8: &[u8],
+    ) -> Result<Self, Error> {
+        if review.side != Side::Worker || pkcs8.is_empty() || pkcs8.len() > 2560 {
+            return Err(Error::Trust);
+        }
+        let server = Self::new(
+            roots.into_iter().map(CertificateDer::from).collect(),
+            chain.into_iter().map(CertificateDer::from).collect(),
+            PrivatePkcs8KeyDer::from(pkcs8.to_vec()).into(),
+        )?;
+        if server.pin != review.local_pin || server.ca_set != review.ca_set {
+            return Err(Error::Trust);
+        }
+        Ok(server)
+    }
+
     pub fn new(
         ca: Vec<CertificateDer<'static>>,
         chain: Vec<CertificateDer<'static>>,
@@ -664,6 +714,10 @@ pub struct Tunnel<T = TcpStream> {
     evidence: Digest,
 }
 impl Admission {
+    pub fn trust_review(&self) -> Option<TrustReview> {
+        self.trust
+    }
+
     /// Bind an explicit trust review before exposing a managed admission.
     /// The original clock/deadlines are never extended.
     pub fn with_trust_review(mut self, review: TrustReview) -> Result<Self, Error> {
@@ -846,7 +900,6 @@ mod tests {
         BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
         KeyUsagePurpose,
     };
-    use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::io::duplex;
     fn ca() -> (Certificate, KeyPair) {
         let key = KeyPair::generate().unwrap();

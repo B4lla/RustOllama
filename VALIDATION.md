@@ -472,3 +472,7 @@ Tres pruebas escritas para digest CA, rol/epoch/caducidad y rechazo de CA incorr
 ### F23 — catálogo de confianza TLS
 
 Tres pruebas escritas para generaciones/retiro/reinicio, ausencia previa a rotación y revocación/caducidad. Sin ejecución local. Lectura del registro anterior mediante defaults, sin downgrade, sin prueba de rollback o almacenamiento Windows. No cambios de dependencias.
+
+### F23 — custodia TLS
+
+Una prueba de namespace/límites escrita, no ejecución ni roundtrip OS. Dependencia interna opcional al provider-gateway y ajuste de entrada local Cargo.lock; no resolución global. Se conserva corrección de manifiesto concurrente #18.

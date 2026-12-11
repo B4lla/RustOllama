@@ -469,3 +469,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 ### Diario durable de recibos worker Linux
 - Journal opt-in con lease, directorio/archivos privados por UID, escritura atómica y fsync, consumo persistido antes de red y resultado antes de entrega local. Recovery suspende y cancela expectativas, conserva intentos y tombstones entre epochs; exige epoch nuevo y reconciliación explícita. Corrige feature y doble Tokio concurrente. Regresión escrita, sin ejecutar.
 - Frontera: crash-recovery local, no anti-rollback del disco/OS; host debe proteger el directorio, autenticar pins y reconciliar incertidumbre. Windows ACL y orquestación productiva pendientes.
+
+- [x] F23 custodia TLS tipada Linux/Windows y consumidor de admisión por locator exacto. Pendiente emisión CA, principal/lease F01, daemon, prueba OS y lockfile global.
