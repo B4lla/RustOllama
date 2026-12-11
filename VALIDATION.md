@@ -177,3 +177,8 @@ El workflow general push 48825274276 falló en formato (job 150124700857); se ap
 ### F22: restaurar contrato Vulkan del runtime compartido
 
 CI 48826578201 falló en Linux y Windows con E0599: `BackendRequest::Vulkan` no había sido trasladado a ai-runtime. Se recupera el contrato de la fuente #21, incluyendo la prohibición de cero capas para cualquier GPU y una regresión específica. No se modifica la selección de backend de producto ni se afirma soporte físico. CI posterior pendiente.
+
+
+### F22/F02: Vulkan no habilita el pool residente
+
+CI 48827643104 y 48827725550 detectó E0004 tras recuperar BackendRequest::Vulkan. El pool F02 admite sólo CPU y CUDA con memoria dedicada; se rechaza Vulkan explícitamente tanto en identidad (gate existente) como en validación de memoria. Regresión de admisión con y sin dispositivo dedicado, sin reserva ni arranque. No se amplía la política de producto. CI nuevo pendiente.
