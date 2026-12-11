@@ -121,3 +121,22 @@ inventario. Conserva la antigüedad de la observación original y distingue
 rechazo de soporte positivo. Cuatro regresiones pendientes de CI. No autentica
 las revisiones, no mide calidad ni selecciona un modelo; la autoridad física y
 el consumidor de producto permanecen pendientes.
+
+## F22 — evidencia común para OpenVINO, Vulkan y SYCL
+
+La clave de acelerador tiene un digest canónico versionado que incluye nodo,
+dispositivo, backend, formato, modelo, runtime, driver, configuración y tarea.
+La revisión de compatibilidad común liga ese digest, la evidencia de inventario,
+la revisión de tarea, resultado y timestamps. Conserva el timestamp más antiguo.
+OpenVINO conserva su API previa y delega en el contrato compartido.
+
+Con la feature `arc-lab`, `arc_probe::reviewed_inventory` enlaza AGP1 a una
+revisión OS Intel, backend Vulkan/SYCL exacto, alias/ID único, versión revisada,
+hash de captura y clave de runtime. Ausencia de alias e ID produce detección
+negativa; colisiones o renombres requieren nueva revisión. La memoria declarada
+por el driver se conserva como diagnóstico, no como presupuesto reservable.
+Ninguna enumeración o prueba de grafo concede soporte para modelos. Cinco
+regresiones escritas, no ejecutadas; falta conectar las fuentes autenticadas y
+el adaptador de producto. Las evidencias de revisión anteriores a este cambio
+se deben regenerar; no son credenciales persistentes ni se cambia el formato de
+caché de artefactos.

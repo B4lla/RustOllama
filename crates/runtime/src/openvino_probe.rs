@@ -565,10 +565,8 @@ pub fn reviewed_inventory(
     hash.update(b"rustollama:openvino-inventory-review:v1\0");
     hash.update(digest);
     hash.update(review.identity_evidence);
-    hash.update(review.key.node.to_be_bytes());
-    hash.update(review.key.device_id);
-    hash.update(review.key.runtime);
-    hash.update(review.key.driver);
+    hash.update(review.key.digest().map_err(|_| ReviewError::Invalid)?);
+    hash.update(review.observed_at.to_be_bytes());
     hash.update(review.alias.as_bytes());
     Ok(Observation {
         key: review.key,
@@ -579,56 +577,21 @@ pub fn reviewed_inventory(
     })
 }
 
-/// A separate, reviewed compatibility result for the full model/task key.
-/// This contract checks binding and freshness, not authenticity or quality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskReview {
-    pub key: accelerator::Key,
-    pub inventory_evidence: Digest,
-    pub task_evidence: Digest,
-    pub observed_at: u64,
-    pub support: accelerator::Support,
-}
+pub use accelerator::TaskReview;
 
+/// Compatibility wrapper for the common F22 review contract. Existing
+/// OpenVINO callers retain their error vocabulary.
 pub fn reviewed_task(
     detection: accelerator::Observation,
     review: TaskReview,
     now: u64,
     max_age: u64,
 ) -> Result<accelerator::Observation, ReviewError> {
-    use accelerator::{Observation, Support};
-    detection.key.validate().map_err(|_| ReviewError::Invalid)?;
-    if detection.key != review.key
-        || detection.support != Support::Unknown
-        || !detection.detected
-        || detection.evidence == [0; 32]
-        || review.inventory_evidence != detection.evidence
-        || review.task_evidence == [0; 32]
-        || review.support == Support::Unknown
-    {
-        return Err(ReviewError::Task);
-    }
-    if max_age == 0
-        || detection.observed_at == 0
-        || review.observed_at < detection.observed_at
-        || now
-            .checked_sub(detection.observed_at)
-            .is_none_or(|age| age > max_age)
-        || now
-            .checked_sub(review.observed_at)
-            .is_none_or(|age| age > max_age)
-    {
-        return Err(ReviewError::Stale);
-    }
-    let mut hash = Sha256::new();
-    hash.update(b"rustollama:openvino-task-review:v1\0");
-    hash.update(detection.evidence);
-    hash.update(review.task_evidence);
-    // Keep the older inventory timestamp, so a fresh task review cannot
-    // extend the lifetime of stale hardware identity evidence.
-    Ok(Observation {
-        support: review.support,
-        evidence: hash.finalize().into(),
-        ..detection
+    accelerator::reviewed_task(detection, review, now, max_age).map_err(|error| match error {
+        accelerator::Error::Stale => ReviewError::Stale,
+        accelerator::Error::InvalidKey | accelerator::Error::UnsupportedRoute => {
+            ReviewError::Invalid
+        }
+        _ => ReviewError::Task,
     })
 }

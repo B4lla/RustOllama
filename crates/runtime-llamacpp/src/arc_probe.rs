@@ -422,6 +422,108 @@ pub fn bind_intel(
     Ok(review.physical_id)
 }
 
+/// Reviewed AGP1 enumeration tied to the exact binary/runtime key, physical
+/// Intel identity and capture bytes. Runtime-reported memory is diagnostic
+/// only and must never be treated as available reservation capacity.
+#[cfg(feature = "arc-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InventoryReview<'a> {
+    pub key: ai_runtime::accelerator::Key,
+    pub intel: &'a IntelReview,
+    pub capture_sha256: Digest,
+    pub observed_at: u64,
+}
+
+#[cfg(feature = "arc-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewedInventory {
+    pub observation: ai_runtime::accelerator::Observation,
+    pub reported_memory: Option<(u64, u64)>,
+}
+
+#[cfg(feature = "arc-lab")]
+pub fn reviewed_inventory(
+    raw: &[u8],
+    review: InventoryReview<'_>,
+    now: u64,
+    max_age: u64,
+) -> Result<ReviewedInventory, Error> {
+    use ai_runtime::accelerator::{Backend as Route, Device as Target, Observation, Support};
+    use sha2::{Digest as Hash, Sha256};
+
+    let key = review.key;
+    let identity = key.digest().map_err(|_| Error::Binding)?;
+    let intel = review.intel;
+    let expected = match key.backend {
+        Route::LlamaVulkan => Backend::Vulkan,
+        Route::LlamaSycl => Backend::Sycl,
+        _ => return Err(Error::Binding),
+    };
+    if key.device != Target::IntelArc
+        || intel.backend != expected
+        || intel.vendor_id != 0x8086
+        || key.device_id != intel.physical_id
+        || key.driver != intel.driver
+        || intel.os_evidence == [0; 32]
+        || review.capture_sha256 == [0; 32]
+        || !token(&intel.runtime_name)
+        || !token(&intel.runtime_id)
+    {
+        return Err(Error::Binding);
+    }
+    for at in [intel.observed_at, review.observed_at] {
+        if at == 0 || max_age == 0 || now.checked_sub(at).is_none_or(|age| age > max_age) {
+            return Err(Error::Stale);
+        }
+    }
+    if raw.len() > MAX_CAPTURE {
+        return Err(Error::Limit);
+    }
+    let capture_hash: Digest = Sha256::digest(raw).into();
+    if capture_hash != review.capture_sha256 {
+        return Err(Error::Binding);
+    }
+    let Capture::Inventory(inventory) = parse(raw)? else {
+        return Err(Error::Format);
+    };
+    if inventory.revision != intel.revision || inventory.variant != expected {
+        return Err(Error::Revision);
+    }
+    let mut by_id = inventory.devices.iter().filter(|device| {
+        device.backend == expected
+            && device.runtime_id.as_deref() == Some(intel.runtime_id.as_str())
+    });
+    let selected = by_id.next();
+    if by_id.next().is_some() {
+        return Err(Error::Duplicate);
+    }
+    let alias = inventory
+        .devices
+        .iter()
+        .find(|device| device.backend == expected && device.name == intel.runtime_name);
+    if selected != alias {
+        // Alias reuse or rename requires a new OS/runtime correlation.
+        return Err(Error::Device);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustollama:arc-inventory-review:v1\0");
+    hash.update(identity);
+    hash.update(capture_hash);
+    hash.update(intel.os_evidence);
+    hash.update(intel.observed_at.to_be_bytes());
+    hash.update(review.observed_at.to_be_bytes());
+    Ok(ReviewedInventory {
+        observation: Observation {
+            key,
+            detected: selected.is_some(),
+            support: Support::Unknown,
+            observed_at: intel.observed_at.min(review.observed_at),
+            evidence: hash.finalize().into(),
+        },
+        reported_memory: selected.and_then(|device| device.memory),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -560,6 +662,108 @@ mod tests {
         r.runtime_id = "0000:00:03.0".into();
         assert_eq!(bind_intel(&g, &r, 15, 5), Err(Error::Device));
     }
+    #[cfg(feature = "arc-lab")]
+    fn route_key(backend: Backend) -> ai_runtime::accelerator::Key {
+        use ai_runtime::accelerator::{Backend as Route, Device, Format, Key, Task};
+        Key {
+            node: 1,
+            device_id: [1; 32],
+            device: Device::IntelArc,
+            backend: match backend {
+                Backend::Vulkan => Route::LlamaVulkan,
+                Backend::Sycl => Route::LlamaSycl,
+                Backend::Cpu => Route::Cpu,
+            },
+            format: Format::Gguf,
+            model: [4; 32],
+            runtime: [5; 32],
+            driver: [2; 32],
+            configuration: [6; 32],
+            task: Task::Generation,
+        }
+    }
+
+    #[cfg(feature = "arc-lab")]
+    fn inventory_binding(backend: Backend) -> IntelReview {
+        IntelReview {
+            revision: Revision::parse(REV).unwrap(),
+            backend,
+            runtime_name: "Vulkan0".into(),
+            runtime_id: "0000:00:02.0".into(),
+            physical_id: [1; 32],
+            driver: [2; 32],
+            os_evidence: [3; 32],
+            vendor_id: 0x8086,
+            observed_at: 10,
+        }
+    }
+
+    #[cfg(feature = "arc-lab")]
+    fn review_capture(
+        raw: &[u8],
+        intel: &IntelReview,
+    ) -> Result<ReviewedInventory, Error> {
+        use sha2::{Digest as Hash, Sha256};
+        reviewed_inventory(
+            raw,
+            InventoryReview {
+                key: route_key(intel.backend),
+                intel,
+                capture_sha256: Sha256::digest(raw).into(),
+                observed_at: 12,
+            },
+            13,
+            5,
+        )
+    }
+
+    #[cfg(feature = "arc-lab")]
+    #[test]
+    fn both_arc_backends_report_unknown_support_and_nonreservable_memory() {
+        use ai_runtime::accelerator::{self, Support};
+        for backend in [Backend::Vulkan, Backend::Sycl] {
+            let device = GPU.replace("VULKAN", backend.label());
+            let raw = format!("AGP1\t{REV}\t{}\tINVENTORY\n{device}END\n", backend.label());
+            let intel = inventory_binding(backend);
+            let observed = review_capture(raw.as_bytes(), &intel).unwrap();
+            assert!(observed.observation.detected);
+            assert_eq!(observed.observation.support, Support::Unknown);
+            assert_eq!(observed.observation.observed_at, 10);
+            assert_eq!(observed.reported_memory, Some((2000, 0)));
+            assert_eq!(
+                accelerator::eligible(route_key(backend), observed.observation, 13, 5),
+                Err(accelerator::Error::Unverified)
+            );
+        }
+    }
+
+    #[cfg(feature = "arc-lab")]
+    #[test]
+    fn arc_inventory_requires_unique_os_correlation() {
+        let intel = inventory_binding(Backend::Vulkan);
+        let duplicate = GPU.replace("56756c6b616e30", "56756c6b616e31");
+        let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{GPU}{duplicate}END\n");
+        assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Duplicate));
+        let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{duplicate}END\n");
+        assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Device));
+        let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{CPU}END\n");
+        let absent = review_capture(raw.as_bytes(), &intel).unwrap();
+        assert!(!absent.observation.detected);
+        assert_eq!(absent.reported_memory, None);
+    }
+
+    #[cfg(feature = "arc-lab")]
+    #[test]
+    fn arc_inventory_rejects_stale_and_non_intel_reviews() {
+        let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{GPU}END\n");
+        let mut intel = inventory_binding(Backend::Vulkan);
+        intel.vendor_id = 0x10de;
+        assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Binding));
+        intel.vendor_id = 0x8086;
+        intel.observed_at = 7;
+        assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Stale));
+    }
+
     #[test]
     fn capture_size_bounded() {
         assert_eq!(parse(&vec![0; MAX_CAPTURE + 1]), Err(Error::Limit));
