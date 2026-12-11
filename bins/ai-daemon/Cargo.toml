@@ -10,9 +10,10 @@ license.workspace = true
 credential-host = ["ai-persistence/credential-host", "dep:ai-provider-gateway"]
 credential-linux = ["credential-host", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
 
-credential-result-host = ["credential-host", "ai-ipc/credential-result-tls", "dep:ai-node-agent", "ai-node-agent/credential-pairing", "dep:sha2"]
+credential-result-host = ["credential-host", "ai-ipc/credential-result-tls", "dep:ai-node-agent", "ai-node-agent/credential-pairing", "dep:sha2", "dep:getrandom"]
 
 [dependencies]
+getrandom = { workspace = true, optional = true }
 ai-node-agent = { path = "../node-agent", optional = true }
 sha2 = { workspace = true, optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }

@@ -278,6 +278,12 @@ impl Registry {
         peer.identity.state = State::Revoked;
         self.commit(next)
     }
+    pub fn active_identities(&self) -> Result<Vec<Identity>, Error> {
+        self.healthy()?;
+        Ok(self.saved.peers.iter().filter(|p| p.identity.state == State::Active)
+            .map(|p| p.identity).collect())
+    }
+
     pub fn pending_revocations(&self) -> Result<Vec<Identity>, Error> {
         self.healthy()?;
         Ok(self.saved.peers.iter().filter(|p| p.identity.state == State::Revoking)

@@ -490,3 +490,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ### Integración F01 de control/identidad F19
 - Importados módulos exactos del canal de resultados, prueba mTLS, registro persistente y diario de worker de #29 (`69c751f`), adaptado control F01 conservando Workspace y bloqueo de su canal incierto. Features opt-in, mismas dependencias TLS del transporte. No se toca migración 0044 ni se duplica esquema. Pendiente composición Runtime y supervisores, lockfile y validación.
+
+### Composición del Runtime remoto F01
+- RemoteRuntime consume el Runtime suspendido (lease/DB único), recupera revocaciones, integra identidad y gate review/issue con nonce CSPRNG, arranque Git/push/native/connector mediante supervisores registrados, colección fuera de mutex, finalización/publicación con doble reloj y registro. Monitor 100 ms de heartbeat y mantenimiento real del broker, cierre cooperativo y revocación. Conservador: pérdida de sesión suspende toda autoridad; requiere reactivación explícita. No habilita servicio por defecto ni instala supervisores físicos/IPC. Pendiente CLI de composición, orquestación de red y adaptadores físicos, Windows, lockfiles y validación.
