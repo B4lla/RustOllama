@@ -59,6 +59,8 @@ enum Command {
     OwnedLocalhost { port: u16, route: String, pid: u32, started_utc_ticks: u64, sha256: String },
     ReloadLocalhost { sha256: String },
     DiscoverLocalhost,
+    AccessState,
+    DisableRemote,
     PreviewFrame { start: usize },
     StaticFrame,
     ContextAddLines { start: usize, count: usize },
@@ -77,6 +79,15 @@ fn kind(label: &str) -> io::Result<RenderKind> {
 
 // The session owner chooses this transport at startup, not through JSONL.
 trait Transport {
+    fn remote_enabled(&self) -> bool { false }
+    fn disable_remote(&mut self) {}
+    fn access_state(&self) -> Value {
+        json!({"schema":1,"type":"browser_session_access",
+            "remote":if self.remote_enabled() {"ask"} else {"denied"},
+            "loopback":if self.context_enabled() {"review_required"} else {"denied"},
+            "context":if self.context_enabled() {"ask_local_only"} else {"denied"},
+            "site_permissions":"denied","provider_export":false})
+    }
     fn discover(&mut self, _: &Path) -> io::Result<Value> {
         Err(failure("workspace discovery not enabled"))
     }
@@ -104,9 +115,12 @@ impl Transport for Offline {
 struct Graphical<'a> {
     exe: &'a OsStr,
     hash: &'a OsStr,
+    remote_enabled: bool,
 }
 #[cfg(windows)]
 impl Transport for Graphical<'_> {
+    fn remote_enabled(&self) -> bool { self.remote_enabled }
+    fn disable_remote(&mut self) { self.remote_enabled = false; }
     fn discover(&mut self, root: &Path) -> io::Result<Value> {
         crate::browser_remote::discover_workspace(self.exe, self.hash, root)
     }
@@ -120,6 +134,7 @@ impl Transport for Graphical<'_> {
         review.capture_owned(&owner)
     }
     fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>> {
+        if !self.remote_enabled { return Err(failure("remote access revoked")); }
         let html = match media {
             "text/html" => true,
             "text/plain" => false,
@@ -131,6 +146,7 @@ impl Transport for Graphical<'_> {
     }
     fn search(&mut self, endpoint: &str, query: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        if !self.remote_enabled { return Err(failure("remote access revoked")); }
         crate::browser_remote::search(
             OsStr::new(endpoint), OsStr::new(query), self.exe, self.hash, true, &mut bytes,
         )?;
@@ -198,6 +214,11 @@ fn dispatch(
             return Err(failure("context command requires session host"));
         }
         DiscoverLocalhost => return transport.discover(root),
+        AccessState => return Ok(transport.access_state()),
+        DisableRemote => {
+            transport.disable_remote();
+            return Ok(transport.access_state());
+        }
         Tabs => return model.tabs_view(scope, rev),
         PreviewFrame { start } => return model.preview_frame(scope, rev, start),
         StaticFrame => return model.static_frame(scope, rev),
@@ -310,7 +331,7 @@ pub(crate) fn online_session(
 ) -> io::Result<()> {
     // Bind the executable at startup; the transport rechecks it before effects.
     crate::browser_owner::reviewed_exe(exe, hash)?;
-    run_session(root_arg, input, output, &mut Graphical { exe, hash })
+    run_session(root_arg, input, output, &mut Graphical { exe, hash, remote_enabled: true })
 }
 
 fn hex_hash(hash: [u8;32]) -> String {

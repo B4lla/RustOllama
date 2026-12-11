@@ -65,7 +65,7 @@ function Invoke-ReviewedWorkbench {
         $send = $Session.Child.StandardInput.WriteLineAsync($wire)
         if (-not $send.Wait(3000)) { throw 'No se pudo enviar la petición.' }
         $read = $Session.Child.StandardOutput.ReadLineAsync()
-        $timeout = if ($online) { 125000 } elseif ($Command['op'] -in @('context_add_lines','context_add_fragment')) { 65000 } else { 5000 }
+        $timeout = if ($online) { 125000 } elseif ($Command['op'] -in @('context_add_lines','context_add_fragment')) { 65000 } elseif ($Command['op'] -in @('discover_localhost','owned_localhost','reload_localhost')) { 15000 } else { 5000 }
         if (-not $read.Wait($timeout)) { throw 'No se recibió respuesta en plazo.' }
         $line = $read.GetAwaiter().GetResult()
         if ([string]::IsNullOrEmpty($line) -or $line.Length -gt 4MB) { throw 'Respuesta fuera de límite.' }

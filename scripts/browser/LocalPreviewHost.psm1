@@ -131,6 +131,22 @@ function Save-ReviewedPreviewPng {
         $expected = if ($Visual) {'static_artifact_viewport_png'} else {'inert_source_viewport_png'}
         if ($reply['schema'] -ne 1 -or $reply['type'] -cne $expected -or
             $reply['sha256'] -cnotmatch '^[a-f0-9]{64}
+            $reply['bytes'] -lt 45 -or $reply['bytes'] -gt 8MB) { throw 'Recibo PNG inválido.' }
+        $png = [Convert]::FromBase64String($reply['png_base64'])
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($png)).ToLowerInvariant()
+        if ($png.Length -ne $reply['bytes'] -or $hash -cne $reply['sha256']) { throw 'PNG no coincide con su recibo.' }
+        $stream = [IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($png,0,$png.Length) } finally { $stream.Dispose() }
+        return $hash
+    } finally {
+        # An abnormal timeout is not positive cleanup evidence. Do not start
+        # another renderer in the caller until the uncertainty is surfaced.
+        try { $child.StandardInput.Close() } catch {}
+        $child.Dispose()
+    }
+}
+
+Export-ModuleMember -Function Get-ReviewedPreviewBinary,Start-LocalPreviewHost,Stop-LocalPreviewHost,Save-ReviewedPreviewPng
  -or
             $reply['bytes'] -lt 45 -or $reply['bytes'] -gt 8MB) { throw 'Recibo PNG inválido.' }
         $png = [Convert]::FromBase64String($reply['png_base64'])

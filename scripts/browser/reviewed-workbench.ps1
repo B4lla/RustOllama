@@ -18,7 +18,7 @@ $form.Text = 'RustOllama · Navegador revisado'
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -70,6 +70,7 @@ try {
     $receipt = New-Button $navigation 'Recibo JSON'
     $reset = New-Button $navigation 'Cerrar todo'
     $localhost = New-Button $navigation 'Localhost'
+    $permissions = New-Button $navigation 'Permisos'
 
     $onlineBar = New-Bar 1
     $address = New-Input $onlineBar 350 'URL HTTPS completa' 2048
@@ -122,7 +123,7 @@ try {
     function Update-Controls {
         $ready = -not $state.Busy -and -not $session.Closed
         $navigation.Enabled = $ready
-        $onlineBar.Enabled = $ready -and $session.Online
+        $onlineBar.Enabled = $ready -and $state.RemoteEnabled
         $tools.Enabled = $ready
         $isPage = $state.Kind -ceq 'imported_page_review'
         $isSearch = $state.Kind -ceq 'imported_search_results'
@@ -138,9 +139,10 @@ try {
         $contextItems.Enabled = $session.Online
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
-        $openResult.Enabled = $session.Online -and $isSearch -and $results.SelectedIndex -ge 0
+        $openResult.Enabled = $state.RemoteEnabled -and $isSearch -and $results.SelectedIndex -ge 0
         $reload.Enabled = ($isPage -and $state.Origin['type'] -ceq 'imported_local_source') -or
-            ($session.Online -and ($isPage -or $isSearch))
+            ($session.Online -and $isPage -and $state.Origin['type'] -ceq 'imported_loopback_source') -or
+            ($state.RemoteEnabled -and ($isSearch -or ($isPage -and $state.Origin['type'] -ceq 'imported_remote_receipt')))
     }
     function Close-Preview {
         if ($null -eq $state.Preview) { return }
@@ -152,7 +154,7 @@ try {
     }
     function Send-Command([hashtable]$command) {
         # No navigation while an old view could remain visible.
-        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items')) {
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','discover_localhost','access_state','disable_remote')) {
             Close-Preview
             if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
         }
@@ -290,7 +292,7 @@ try {
     function Request-Loopback([bool]$refresh) {
         $dialog = [Windows.Forms.Form]::new()
         $dialog.Text = 'Revisar servidor 127.0.0.1'
-        $dialog.Size = [Drawing.Size]::new(520,360)
+        $dialog.Size = [Drawing.Size]::new(620,560)
         $dialog.StartPosition = 'CenterParent'
         $fields = @{}
         try {
@@ -298,6 +300,37 @@ try {
             $p.Dock = 'Fill'; $p.FlowDirection = 'TopDown'; $p.WrapContents = $false
             $p.AutoScroll = $true
             $dialog.Controls.Add($p)
+            $candidateState = @{ Rows=@() }
+            if (-not $refresh) {
+                $note = [Windows.Forms.Label]::new()
+                $note.AutoSize = $true
+                $note.Text = 'Candidatos del workspace (sin consultar HTTP).'
+                $p.Controls.Add($note)
+                $candidates = [Windows.Forms.ComboBox]::new()
+                $candidates.DropDownStyle = 'DropDownList'
+                $candidates.Width = 540
+                $p.Controls.Add($candidates)
+                $refreshList = New-Button $p 'Detectar de nuevo'
+                $populate = {
+                    $catalog = Send-Command @{op='discover_localhost'}
+                    $candidateState.Rows = @($catalog['candidates'])
+                    $candidates.Items.Clear()
+                    foreach ($row in $candidateState.Rows) {
+                        [void]$candidates.Items.Add(("127.0.0.1:{0} · PID {1} · {2}" -f $row.port,$row.pid,$row.executable))
+                    }
+                    $note.Text = "$($candidateState.Rows.Count) candidatos. Selección opcional; no autoriza GET."
+                    if ($catalog['more']) { $note.Text += ' Lista limitada.' }
+                }
+                $refreshList.Add_Click({
+                    try { & $populate } catch { $note.Text = 'Detección no disponible; puedes introducir datos revisados.' }
+                })
+                $candidates.Add_SelectedIndexChanged({
+                    if ($candidates.SelectedIndex -lt 0) { return }
+                    $row = $candidateState.Rows[$candidates.SelectedIndex]
+                    foreach ($key in @('port','pid','started_utc_ticks')) { $fields[$key].Text = [string]$row[$key] }
+                    $fields['sha256'].Clear()
+                })
+            }
             foreach ($key in @('port','route','pid','started_utc_ticks','sha256')) {
                 $label = [Windows.Forms.Label]::new()
                 $label.AutoSize = $true; $label.Text = $key
@@ -312,6 +345,9 @@ try {
                 $fields[$key] = $input
                 $p.Controls.Add($input)
             }
+            if (-not $refresh) {
+                try { & $populate } catch { $note.Text = 'Detección no disponible; introduce los datos revisados.' }
+            }
             $yes = New-Button $p 'Revisar y consultar'
             $yes.DialogResult = 'OK'
             $no = New-Button $p 'Cancelar'
@@ -319,71 +355,7 @@ try {
             $dialog.AcceptButton = $no; $dialog.CancelButton = $no
             if ($dialog.ShowDialog($form) -ne 'OK') { return }
             $hash = $fields.sha256.Text
-            if ($hash -cnotmatch '^[a-f0-9]{64}
-        if ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_local_source') {
-            $request = Review-Local $state.Origin['path'] $state.Origin['render_kind']
-            if ($null -ne $request) { $request.op='reload_local'; Show-Tabs (Send-Command $request) }
-        } elseif ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_loopback_source') {
-            Request-Loopback $true
-        } else { Show-Tabs (Send-Command @{op='online_reload'}) }
-    } })
-    $previous.Add_Click({ Run-Ui { Close-Preview; $state.Start=[Math]::Max(1,$state.Start-32); Show-Page } })
-    $next.Add_Click({ Run-Ui { Close-Preview; $state.Start+=32; Show-Page } })
-    $find.Add_Click({ Run-Ui {
-        $found = Send-Command @{op='find_source';query=$findText.Text}
-        if ($found['match_lines'].Count -eq 0) { $status.Text='Sin coincidencias.'; return }
-        Close-Preview
-        $state.Start=[int]$found['match_lines'][0]
-        Show-Page
-        $status.Text = 'Coincidencias: ' + ($found['match_lines'] -join ', ')
-    } })
-    $contextAdd.Add_Click({ Run-Ui {
-        $count = [Math]::Min(32,$state.Total-$state.Start+1)
-        if ($count -lt 1) { return }
-        # The backend independently stages and reviews exact bytes in its
-        # reviewed native helper; this button is not approval.
-        $inventory = Send-Command @{op='context_add_lines';start=$state.Start;count=$count}
-        $status.Text = "Contexto local adjunto ($($inventory['items'].Count) elementos). No se invocó el modelo."
-    } })
-    $contextItems.Add_Click({ Run-Ui {
-        $inventory = Send-Command @{op='context_items'}
-        $detail = [Windows.Forms.Form]::new()
-        $detail.Text = 'Ledger F07 · contexto local de laboratorio'
-        $detail.Size = [Drawing.Size]::new(740,480)
-        $detail.StartPosition = 'CenterParent'
-        try {
-            $text = [Windows.Forms.TextBox]::new()
-            $text.Dock = 'Fill'; $text.Multiline = $true; $text.ReadOnly = $true
-            $text.ScrollBars = 'Both'; $text.WordWrap = $false
-            $text.Text = "Sin modelo conectado. Tokens desconocidos. Sin exportación a proveedores.`r`n`r`n" +
-                (ConvertTo-Json -InputObject $inventory -Depth 10)
-            $detail.Controls.Add($text)
-            [void]$detail.ShowDialog($form)
-        } finally { $detail.Dispose() }
-    } })
-    $copy.Add_Click({ Run-Ui {
-        $count = [Math]::Min(32,$state.Total-$state.Start+1)
-        $excerpt = Send-Command @{op='excerpt';start=$state.Start;count=$count}
-        $answer = [Windows.Forms.MessageBox]::Show($form,'Copiar texto no confiable y su procedencia al portapapeles local?','Copiar extracto','YesNo','Question','Button2')
-        if ($answer -eq 'Yes') {
-            [Windows.Forms.Clipboard]::SetText((ConvertTo-Json -InputObject $excerpt -Compress -Depth 12))
-            $status.Text='Extracto copiado. No se ha enviado al modelo.'
-        }
-    } })
-    Show-Tabs (Send-Command @{op='tabs'})
-    if ($null -ne $InitialLoopback -and $InitialLoopback.Count -gt 0) {
-        if (-not $session.Online) { throw 'La captura del servidor requiere el helper revisado.' }
-        Show-Tabs (Send-Command @{op='owned_localhost';port=$InitialLoopback.port;route=$InitialLoopback.route;
-            pid=$InitialLoopback.pid;started_utc_ticks=$InitialLoopback.started_utc_ticks;sha256=$InitialLoopback.sha256})
-    }
-    Update-Controls
-    [Windows.Forms.Application]::Run($form)
-} finally {
-    try { Close-Preview } finally {
-        try { Stop-ReviewedWorkbench $session } finally { $form.Dispose() }
-    }
-}
-) { throw 'Indica el SHA-256 revisado de la respuesta esperada.' }
+            if ($hash -cnotmatch '^[a-f0-9]{64}$') { throw 'Indica el SHA-256 revisado de la respuesta esperada.' }
             if ($refresh) { Show-Tabs (Send-Command @{op='reload_localhost';sha256=$hash}); return }
             $request = @{op='owned_localhost';port=[int]$fields.port.Text;route=$fields.route.Text;
                 pid=[long]$fields.pid.Text;started_utc_ticks=[long]$fields.started_utc_ticks.Text;sha256=$hash}
@@ -391,6 +363,21 @@ try {
         } finally { $dialog.Dispose() }
     }
     $localhost.Add_Click({ Run-Ui { Request-Loopback $false } })
+    $permissions.Add_Click({ Run-Ui {
+        $access = Send-Command @{op='access_state'}
+        $detail = "HTTPS remoto: $($access['remote']) (DNS y GET con aprobación independiente).`r`n" +
+            "Localhost: $($access['loopback']) · propietario y hash revisados.`r`n" +
+            "Contexto: $($access['context']) · sólo ledger local.`r`n" +
+            "Scripts, descargas, credenciales, permisos del sitio y exportación: denegados."
+        if ($access['remote'] -ceq 'ask') {
+            $answer = [Windows.Forms.MessageBox]::Show($form,($detail + "`r`n`r`nDesactivar HTTPS remoto hasta reiniciar la sesión?"),'Permisos','YesNo','Question','Button2')
+            if ($answer -eq 'Yes') {
+                $access = Send-Command @{op='disable_remote'}
+                $state.RemoteEnabled = $access['remote'] -ceq 'ask'
+                $status.Text = 'HTTPS remoto desactivado para el resto de esta sesión.'
+            }
+        } else { [void][Windows.Forms.MessageBox]::Show($form,$detail,'Permisos','OK','Information') }
+    } })
     $preview.Add_Click({ Run-Ui {
         Close-Preview
         if ($state.PreviewFault) { throw 'Limpieza no confirmada.' }
@@ -450,7 +437,20 @@ try {
     } })
     Show-Tabs (Send-Command @{op='tabs'})
     Update-Controls
-    [Windows.Forms.Application]::Run($form)
+    $monitor = [Windows.Forms.Timer]::new()
+    $monitor.Interval = 1000
+    $monitor.Add_Tick({
+        if ($state.Busy -or $null -eq $state.Preview) { return }
+        if ($state.Preview.HasExited) {
+            try {
+                Close-Preview
+                $status.Text = 'Vista cerrada; perfil liberado por el host.'
+            } catch { $status.Text = 'Cierre del renderer no confirmado.' }
+            Update-Controls
+        }
+    })
+    $monitor.Start()
+    try { [Windows.Forms.Application]::Run($form) } finally { $monitor.Stop(); $monitor.Dispose() }
 } finally {
     try { Stop-ReviewedWorkbench $session } finally { $form.Dispose() }
 }
