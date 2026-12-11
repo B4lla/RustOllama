@@ -163,6 +163,13 @@ pub async fn execute_with_cgroup(prepared: Prepared, journal: &mut Journal, stor
     group: super::cgroup::Group, clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
     execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::with_group(group), clock).await
 }
+/// Windows dedicated anonymous job, tied to the exact logout fingerprint.
+#[cfg(windows)]
+pub async fn execute_with_job(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
+    decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
+    job: super::job::Group, clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::with_job(job), clock).await
+}
 async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64, mut tree: Tree,
     mut clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
@@ -238,7 +245,7 @@ async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut imp
     let now = guard.live()?;
     let evidence = guard.host.verify_exit(&prepared, onboarding::Exit { code }, now)?;
     let now = guard.live()?;
-    guard.tree.verify_empty()?;
+    guard.tree.verify_cleanup_barrier()?;
     guard.journal.commit_finish_logout(guard.store, now, &prepared.review, &evidence)?;
     Ok(evidence)
 }

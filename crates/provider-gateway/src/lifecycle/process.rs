@@ -11,6 +11,8 @@ pub mod retirement;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 mod auth_tree;
+#[cfg(windows)]
+pub mod job;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated, ThreadBinding};
@@ -243,8 +245,7 @@ pub struct Process {
     parked: Option<reuse::Parked>,
     interrupted_io: bool,
     closed: bool,
-    #[cfg(target_os = "linux")]
-    cgroup: Option<cgroup::Group>,
+    tree: auth_tree::Tree,
 }
 impl Process {
     /// Called within the host's Tokio runtime. Re-hash immediately before
@@ -253,6 +254,12 @@ impl Process {
     pub fn launch(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         account: &AccountSnapshot, negotiated: &Negotiated,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
+        Self::launch_tree(pool, prepared, review, account, negotiated, auth_tree::Tree::default(), clock)
+    }
+    fn launch_tree(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
+        account: &AccountSnapshot, negotiated: &Negotiated, mut tree: auth_tree::Tree,
+        clock: impl FnOnce() -> u64) -> Result<Self, Error> {
+        tree.prepare(prepared.fingerprint())?;
         prepared.verify_files()?;
         claim(pool, clock(), &prepared, &review, account, negotiated)?;
         let mut command = Command::new(&prepared.executable);
@@ -270,15 +277,19 @@ impl Process {
             Ok(child) => child,
             Err(_) => { quarantine_start(pool, &prepared.start); return Err(Error::Io); },
         };
+        if let Err(e) = tree.attach(&mut child) {
+            quarantine_start(pool, &prepared.start);
+            let _ = tree.signal(&mut child);
+            return Err(e);
+        }
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             quarantine_start(pool, &prepared.start);
-            let _ = child.start_kill();
+            let _ = tree.signal(&mut child);
             return Err(Error::Io);
         };
         Ok(Self { start: prepared.start, child, input: Some(input), output: Some(output),
             connection: None, bootstrap_attempted: false, parked: None, interrupted_io: false, closed: false,
-            #[cfg(target_os = "linux")]
-            cgroup: None })
+            tree })
     }
     /// Linux opt-in path: attach the owned child to a dedicated cgroup v2
     /// before bootstrap/RPC. This is post-spawn attachment, not atomic
@@ -286,36 +297,33 @@ impl Process {
     /// fork/effect/escape before attachment. Never claim a sandbox here.
     #[cfg(target_os = "linux")]
     pub fn launch_with_cgroup(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
-        account: &AccountSnapshot, negotiated: &Negotiated, mut group: cgroup::Group,
+        account: &AccountSnapshot, negotiated: &Negotiated, group: cgroup::Group,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
-        if group.fingerprint() != prepared.fingerprint() { return Err(Error::Review); }
-        group.require_empty()?;
-        let mut process = Self::launch(pool, prepared, review, account, negotiated, clock)?;
-        if let Err(e) = group.attach(&mut process.child) {
-            quarantine_start(pool, &process.start);
-            let _ = process.child.start_kill();
-            return Err(e);
-        }
-        process.cgroup = Some(group);
-        Ok(process)
+        Self::launch_tree(pool, prepared, review, account, negotiated, auth_tree::Tree::with_group(group), clock)
+    }
+    /// Windows opt-in: anonymous kill-on-close Job Object, attached before
+    /// any protocol I/O. Post-spawn assignment is not containment at exec.
+    #[cfg(windows)]
+    pub fn launch_with_job(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
+        account: &AccountSnapshot, negotiated: &Negotiated, job: job::Group,
+        clock: impl FnOnce() -> u64) -> Result<Self, Error> {
+        Self::launch_tree(pool, prepared, review, account, negotiated, auth_tree::Tree::with_job(job), clock)
     }
     pub fn worker(&self) -> WorkerId { self.start.worker }
 
     #[cfg(target_os = "linux")]
-    pub fn has_cgroup(&self) -> bool { self.cgroup.is_some() }
+    pub fn has_cgroup(&self) -> bool { self.tree.has_group() }
+    #[cfg(windows)]
+    pub fn has_job(&self) -> bool { self.tree.has_job() }
 
     // Best-effort failure path. Do not mask an original protocol error;
     // a later reviewed stop must still prove group empty.
     fn signal_failure(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(group) = &mut self.cgroup { let _ = group.kill(); }
-        let _ = self.child.start_kill();
+        let _ = self.tree.signal(&mut self.child);
     }
 
     fn check_group(&mut self) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
-        if let Some(group) = &mut self.cgroup { group.check_member(&mut self.child)?; }
-        Ok(())
+        self.tree.check(&mut self.child)
     }
 
     /// This does not discover identity: host must independently observe it
@@ -835,6 +843,7 @@ impl Process {
         pool.advance(exited_ms)?;
         if exited_ms < now || exited_ms >= stop.deadline_ms { return Err(Error::Timeout); }
         let receipt = review(&scope, direct, exited_ms)?;
+        self.tree.verify_cleanup_barrier()?;
         receipt.accept(pool, &scope, direct, exited_ms, clock())?;
         Ok(direct)
     }
@@ -853,30 +862,15 @@ impl Process {
         self.parked.take();
         self.input.take();
         self.output.take();
-        #[cfg(target_os = "linux")]
-        let group_result = self.cgroup.as_mut().map_or(Ok(()), |group| group.kill());
-        if self.child.try_wait().map_err(|_| Error::Io)?.is_none() {
-            if self.child.start_kill().is_err() {
-                if self.child.try_wait().map_err(|_| Error::Io)?.is_none() { return Err(Error::Io); }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        group_result?;
-        Ok(())
+        self.tree.signal(&mut self.child)
     }
 
     pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
         self.request_stop(pool, now, stop)?;
         let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
         let wall = tokio::time::Instant::now() + duration;
-        let status = match self.child.try_wait().map_err(|_| Error::Io)? {
-            Some(status) => status,
-            None => tokio::time::timeout_at(wall, self.child.wait()).await
-                .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?,
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(group) = &mut self.cgroup { group.wait_empty(wall).await?; }
-        Ok(DirectExit { worker: stop.worker, code: status.code() })
+        let code = self.tree.stop(&mut self.child, wall).await?;
+        Ok(DirectExit { worker: stop.worker, code })
     }
 }
 

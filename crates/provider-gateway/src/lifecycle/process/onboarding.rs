@@ -409,7 +409,7 @@ impl LoginProcess {
         let evidence = match host.verify_exit(&self.prepared, &self.claim, exit, true, now) {
             Ok(e) => e, Err(e) => return Err(self.fail(host, e)),
         };
-        if let Err(e) = self.tree.verify_empty() { return Err(self.fail(host, e)); }
+        if let Err(e) = self.tree.verify_cleanup_barrier() { return Err(self.fail(host, e)); }
         if evidence == self.claim || &evidence == receipt.evidence()
             || evidence == self.prepared.review.evidence { return Err(self.fail(host, Error::Review)); }
         // Never unlock here. Registration must atomically commit the exact
@@ -514,6 +514,14 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
     ) -> Result<Self, Error> {
         Self::launch_tree(prepared, journal, store, decoder, authority, Tree::with_group(group), clock)
     }
+    /// Windows dedicated anonymous job, tied to the exact login fingerprint.
+    #[cfg(windows)]
+    pub fn launch_with_job(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
+        decoder: &wire_v2::Decoder, authority: &'a mut H, job: super::job::Group,
+        clock: impl FnMut() -> u64,
+    ) -> Result<Self, Error> {
+        Self::launch_tree(prepared, journal, store, decoder, authority, Tree::with_job(job), clock)
+    }
     fn launch_tree(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
         decoder: &wire_v2::Decoder, authority: &'a mut H, tree: Tree, mut clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
@@ -575,7 +583,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 || !self.authority.revalidate(&self.process.prepared.review, now) {
                 return Err(Error::Review);
             }
-            self.process.tree.verify_empty()?;
+            self.process.tree.verify_cleanup_barrier()?;
             let evidence = register(&registration, now)?;
             let staged = self.journal.commit_registration(self.store, registration, &evidence, now)
                 .map_err(|_| Error::Review)?;
@@ -592,7 +600,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
             if final_now < observed || final_now >= self.process.prepared.review.expires_ms {
                 return Err(Error::Timeout);
             }
-            self.process.tree.verify_empty()?;
+            self.process.tree.verify_cleanup_barrier()?;
             self.journal.commit_activation(self.store, final_now, &activation)
                 .map_err(|_| Error::Review)?;
             Ok(())

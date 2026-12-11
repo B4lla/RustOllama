@@ -15,6 +15,10 @@ sha2.workspace = true
 fs2.workspace = true
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Safe wrapper around Windows Job Objects; no FFI or unsafe in this workspace.
+win32job = "=2.0.3"
+
 [dev-dependencies]
 tempfile.workspace = true
 
