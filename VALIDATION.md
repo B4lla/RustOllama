@@ -118,3 +118,5 @@ F14 IPC review binding: three mock tests written, not executed. See docs/evidenc
 F14 typed IPC client: four mock tests written, not executed. See docs/evidence/f14-claude-ipc-wire/client.md.
 
 F14 profile provisioning: three tests written, not executed. See docs/evidence/f14-claude-profile-catalog/provision.md.
+
+F14 executable-level Linux acceptance: two integration test functions written, not executed. Run cargo test -p ai-daemon --features claude-profile-lab --test claude_profile_lifecycle. See docs/evidence/f14-claude-profile-catalog/acceptance.md.
