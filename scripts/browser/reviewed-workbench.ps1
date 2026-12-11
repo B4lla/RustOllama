@@ -10,6 +10,7 @@ if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -n
 }
 Import-Module (Join-Path $PSScriptRoot 'ReviewedWorkbench.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'LocalPreviewHost.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'IsolatedArtifact.psm1') -Force
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256
@@ -18,7 +19,7 @@ $form.Text = 'RustOllama · Navegador revisado'
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ActiveStage=$null }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -94,6 +95,8 @@ try {
     $preview = New-Button $tools 'Vista fuente'
     $visual = New-Button $tools 'Vista HTML estática'
     $capture = New-Button $tools 'Capturar PNG'
+    $activeArtifact = New-Button $tools 'HTML/JS aislado'
+    $activeCleanup = New-Button $tools 'Liberar copia aislada'
     $contextAdd = New-Button $tools 'Adjuntar contexto local'
     $contextItems = New-Button $tools 'Contexto adjunto'
 
@@ -139,6 +142,10 @@ try {
         $contextItems.Enabled = $session.Online
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
+        $activeArtifact.Enabled = $isPage -and $null -eq $state.ActiveStage -and
+            $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
+            ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
+        $activeCleanup.Enabled = $null -ne $state.ActiveStage
         $openResult.Enabled = $state.RemoteEnabled -and $isSearch -and $results.SelectedIndex -ge 0
         $reload.Enabled = ($isPage -and $state.Origin['type'] -ceq 'imported_local_source') -or
             ($session.Online -and $isPage -and $state.Origin['type'] -ceq 'imported_loopback_source') -or
@@ -390,6 +397,38 @@ try {
         $frame = Send-Command @{op='static_frame'}
         $state.Preview = Start-LocalPreviewHost -Path $Helper -Sha256 $HelperSha256 -Frame $frame -Visual
     } })
+    $activeArtifact.Add_Click({ Run-Ui {
+        if ($null -ne $state.ActiveStage) { throw 'Cierra primero el sandbox previo.' }
+        $frame = Send-Command @{op='static_frame'}
+        $entry = [string]$frame['path']
+        $files = @{}
+        $hashes = @{}
+        $files[$entry] = [Text.UTF8Encoding]::new($false,$true).GetBytes([string]$frame['source'])
+        $hashes[$entry] = [string]$frame['sha256']
+        $stage = New-IsolatedArtifactStage -Entry $entry -Files $files -Hashes $hashes
+        $message = "Ejecutar el HTML revisado y su JavaScript dentro de Windows Sandbox, sin red?`r`n$entry`r`nSólo se comparte esta copia. No se incluyen recursos externos."
+        if ([Windows.Forms.MessageBox]::Show($form,$message,'Vista activa aislada','YesNo','Question','Button2') -ne 'Yes') {
+            [IO.Directory]::Delete($stage.Directory,$true)
+            return
+        }
+        # Keep the stage on uncertain launch or cleanup. No host fallback.
+        $state.ActiveStage = $stage
+        $location = Start-IsolatedArtifact $stage
+        $status.Text = "Sandbox solicitado. Cierra la VM antes de liberar la copia: $location"
+    } })
+    $activeCleanup.Add_Click({ Run-Ui {
+        if ($null -eq $state.ActiveStage) { return }
+        $answer = [Windows.Forms.MessageBox]::Show($form,
+            'Confirma que la ventana de Windows Sandbox ha terminado por completo. ¿Eliminar únicamente su copia temporal?',
+            'Liberar copia aislada','YesNo','Warning','Button2')
+        if ($answer -ne 'Yes') { return }
+        $directory = $state.ActiveStage.Directory
+        $item = Get-Item -LiteralPath $directory
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'La copia temporal cambió; eliminación rechazada.' }
+        [IO.Directory]::Delete($directory,$true)
+        $state.ActiveStage = $null
+        $status.Text = 'Copia temporal eliminada tras confirmación humana.'
+    } })
     $capture.Add_Click({ Run-Ui {
         Close-Preview
         if ($state.PreviewFault) { throw 'Limpieza no confirmada.' }
@@ -447,6 +486,15 @@ try {
                 $status.Text = 'Vista cerrada; perfil liberado por el host.'
             } catch { $status.Text = 'Cierre del renderer no confirmado.' }
             Update-Controls
+        }
+    })
+    $form.Add_FormClosing({
+        param($sender,$eventArgs)
+        if ($null -ne $state.ActiveStage) {
+            $answer = [Windows.Forms.MessageBox]::Show($form,
+                ("Hay una copia de sandbox pendiente. No se borrará automáticamente.`r`n" + $state.ActiveStage.Directory + "`r`nCerrar el workbench igualmente?"),
+                'Sandbox pendiente','YesNo','Warning','Button2')
+            if ($answer -ne 'Yes') { $eventArgs.Cancel = $true }
         }
     })
     $monitor.Start()

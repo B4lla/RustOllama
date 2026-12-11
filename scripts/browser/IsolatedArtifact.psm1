@@ -46,7 +46,7 @@ function New-IsolatedArtifactStage {
     $size = 0L
     foreach ($key in $Files.Keys) {
         $relative = Get-ArtifactRelativePath ([string]$key)
-        if (-not $paths.Add($relative) -or $Files[$key] -isnot [byte[]] -or -not $Hashes.Contains($key)) { throw 'Recurso duplicado o ausente.' }
+        if (-not $paths.Add($relative) -or $Files[$key] -isnot [byte[]] -or -not $Hashes.ContainsKey($key)) { throw 'Recurso duplicado o ausente.' }
         $bytes = [byte[]]$Files[$key]
         $size += $bytes.Length
         if ($bytes.Length -lt 1 -or $bytes.Length -gt 2MB -or $size -gt 8MB -or
