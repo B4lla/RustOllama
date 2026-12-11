@@ -459,3 +459,5 @@ pub mod moe_routing;
 pub mod moe_cache;
 /// D200 exact reviewed draft selection and effective-device evidence.
 pub mod draft_selection;
+/// D198 independent-job replica coordination over the shared F21 ledger.
+pub mod data_parallel;

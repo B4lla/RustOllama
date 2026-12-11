@@ -178,3 +178,7 @@ Pipeline contabiliza entradas pendientes hasta consumo confirmado, adicional a c
 ## Selección explícita de draft model (D200)
 
 `strategy_state::draft_selection` exige coincidencia exacta del draft, target, runtime, placement, tokenizer y sampling; no hace fallback ni selección automática. Un Authority autentica compatibilidad upstream, dispositivo efectivo, review y reserva del host; se verifican vigencia, presupuesto de pesos y memoria de trabajo, y se consume Selection para crear Cycle con plazo acotado y revalidación. No carga modelos, no autoriza dispatch, ni promociona por rendimiento. El supervisor físico sigue siendo necesario. Cinco tests de selección y uno de flags independientes. CI Linux del commit fdec02f: 147 tests correctos, daemon compilado, CI general sigue bloqueada en fmt heredado.
+
+## Data parallel independiente (D198)
+
+`strategy_state::data_parallel` coordina trabajos independientes en réplicas completas, sin repartir una generación. Cada sesión/solicitud se liga al modelo/runtime/placement y nodo exactos; un host autentica inventario, review, reserva, start y cleanup. Usa directamente el Ledger F21 compartido, conserva créditos tras pérdida y no reintenta/fallback. Un slot por nodo conservador y hasta 4096 jobs por controlador, no SLA. No hay lanzamiento físico ni persistencia propia: F19b/F21 deben conectar el supervisor y conservar cuarentena global entre reinicios. Cuatro tests escritos; la CI del incremento anterior ffa71a8 superó 153 pruebas por plataforma en Linux y Windows.
