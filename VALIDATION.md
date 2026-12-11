@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Reconexión al progreso vivo del mismo worker
+
+Linux, Rust 1.85.1: 49 pruebas enfocadas de daemon, IPC y CLI y ocho opt-in con llama.cpp y GGUF sintético. Se desconectó una vista con el bridge aún activo, se volvió a ocupar su plaza y una CLI independiente recibió la misma clave y los contadores de revisión. No se añadió ningún lanzamiento. Se rechazaron otra cuenta, otro handle, una vista adicional y una solicitud pendiente al cancelar. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-live-view-reattach.md). No acredita UI gráfica, daemon de producto, Windows ni remoto.
+
 ## PR-12 — Referencia exacta del progreso al historial
 
 Linux, Rust 1.85.1: 17 pruebas enfocadas de IPC, cuatro de CLI, 28 del daemon y seis opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. La CLI obtuvo la referencia del trabajador real y otro proceso consultó el estado sin cierre, el recibo de revisión y el archivo final; una generación con los mismos nombres no lo sustituyó, y se rechazaron otro ámbito y un encabezado malformado. [Comandos y límites](docs/adr/f15-progress-history-link.md). No se acredita reconexión en vivo, UI gráfica, Windows ni remoto.

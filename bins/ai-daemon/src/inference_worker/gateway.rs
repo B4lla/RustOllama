@@ -20,9 +20,17 @@ use sha2::{Digest as _, Sha256};
 use std::{
     future::Future,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::time::sleep_until;
+use tokio::{
+    io::AsyncWrite,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    time::{sleep_until, timeout_at},
+};
+
+const MAX_ACTIVE_VIEWS: usize = 2;
+const VIEW_QUEUE: usize = 4;
 
 #[derive(Debug)]
 pub enum Error {
@@ -50,6 +58,91 @@ pub struct GatewayRun {
     session: Session,
     catalog: PathBuf,
     correlation: Correlation,
+    views: Option<ViewRequests>,
+}
+
+/// A private host inbox for this worker only. Not a client transport;
+/// neither the correlation key nor pipe input can submit a request.
+#[derive(Clone)]
+pub struct LiveViews {
+    send: mpsc::Sender<ViewRequest>,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
+pub enum ViewError {
+    Closed,
+    Busy,
+    Denied,
+}
+
+struct ViewRequest {
+    session: Session,
+    handle: Handle,
+    reply: oneshot::Sender<Result<LiveView, ViewError>>,
+}
+
+struct ViewRequests {
+    queue: mpsc::Receiver<ViewRequest>,
+    slots: Arc<Semaphore>,
+}
+
+/// A single write-only relay. Holding or dropping a view has no effect on
+/// inference, approval or cancellation.
+#[must_use]
+pub struct LiveView {
+    relay: super::CorrelatedProgress,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl LiveView {
+    /// The trusted host supplies the client-close signal (for example
+    /// waiting on its native process). An idle pipe alone cannot detect
+    /// a closed reader until a write, and would hold the slot needlessly.
+    pub async fn relay_to_native(
+        self,
+        pipe: impl AsyncWrite + Unpin,
+        disconnected: impl Future<Output = ()>,
+    ) -> std::io::Result<()> {
+        tokio::select! {
+            biased;
+            _ = disconnected => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            result = self.relay.relay_to_native(pipe) => result,
+        }
+    }
+}
+
+impl LiveViews {
+    pub async fn attach(&self, session: &Session, handle: &Handle) -> Result<LiveView, ViewError> {
+        if Instant::now() >= self.deadline {
+            return Err(ViewError::Closed);
+        }
+        let (reply, result) = oneshot::channel();
+        self.send
+            .try_send(ViewRequest {
+                session: session.clone(),
+                handle: handle.clone(),
+                reply,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ViewError::Busy,
+                mpsc::error::TrySendError::Closed(_) => ViewError::Closed,
+            })?;
+        timeout_at(self.deadline.into(), result)
+            .await
+            .map_err(|_| ViewError::Closed)?
+            .map_err(|_| ViewError::Closed)?
+    }
+}
+
+async fn next_view(views: &mut Option<ViewRequests>) -> ViewRequest {
+    if let Some(inbox) = views {
+        if let Some(request) = inbox.queue.recv().await {
+            return request;
+        }
+    }
+    // A disconnected host must not turn a closed inbox into a busy loop.
+    std::future::pending().await
 }
 
 pub enum Outcome {
@@ -115,6 +208,7 @@ pub fn start(
         session: live.session.clone(),
         catalog,
         correlation,
+        views: None,
     })
 }
 
@@ -123,6 +217,24 @@ fn journal(error: agent_catalog::Error) -> Error {
 }
 
 impl GatewayRun {
+    /// Opt in before driving finish; attach calls are serviced by that
+    /// supervisor while the same worker is generating. Existing local
+    /// observers still work without this inbox.
+    pub fn enable_live_views(&mut self) -> Result<LiveViews, ViewError> {
+        if self.views.is_some() {
+            return Err(ViewError::Busy);
+        }
+        let (send, queue) = mpsc::channel(VIEW_QUEUE);
+        self.views = Some(ViewRequests {
+            queue,
+            slots: Arc::new(Semaphore::new(MAX_ACTIVE_VIEWS)),
+        });
+        Ok(LiveViews {
+            send,
+            deadline: self.running.deadline,
+        })
+    }
+
     /// An exact, live handle is required at subscription time. The receiver
     /// stays inside the trusted local host and is never offered to providers.
     pub fn subscribe_progress(
@@ -182,17 +294,62 @@ impl GatewayRun {
                 .checkpoint_dispatch(now, live, &running.dispatch)
                 .is_ok()
         {
-            tokio::select! {
-                biased;
-                _ = &mut cancel => outcome = Outcome::Cancelled,
-                _ = sleep_until(running.deadline.into()) => outcome = Outcome::TimedOut,
-                result = super::generate(&mut running.child, running.prompt.as_bytes(), running.budget, &running.progress) =>
-                    match result {
-                        Ok(g) => generated = Some(g),
-                        Err(_) => outcome = Outcome::Failed,
+            let deadline = sleep_until(running.deadline.into());
+            let generation = super::generate(
+                &mut running.child,
+                running.prompt.as_bytes(),
+                running.budget,
+                &running.progress,
+            );
+            tokio::pin!(deadline, generation);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => { outcome = Outcome::Cancelled; break; }
+                    _ = &mut deadline => { outcome = Outcome::TimedOut; break; }
+                    result = &mut generation => {
+                        match result {
+                            Ok(value) => generated = Some(value),
+                            Err(_) => outcome = Outcome::Failed,
+                        }
+                        break;
                     }
+                    request = next_view(&mut self.views) => {
+                        let Some(inbox) = &self.views else { continue; };
+                        if request.reply.is_closed() {
+                            continue;
+                        }
+                        let view = (|| {
+                            if request.session != self.session || request.handle != self.handle {
+                                return Err(ViewError::Denied);
+                            }
+                            let now = elapsed(running.parent_start).map_err(|_| ViewError::Denied)?;
+                            let status = gateway.status(now, live, &self.handle)
+                                .map_err(|_| ViewError::Denied)?;
+                            if status.state != State::Running || status.waiting_for_user {
+                                return Err(ViewError::Denied);
+                            }
+                            if Instant::now() >= running.deadline {
+                                return Err(ViewError::Closed);
+                            }
+                            let slot = inbox.slots.clone().try_acquire_owned()
+                                .map_err(|_| ViewError::Busy)?;
+                            Ok(LiveView {
+                                relay: super::CorrelatedProgress::new(
+                                    self.correlation.clone(),
+                                    running.progress.subscribe(),
+                                ),
+                                _slot: slot,
+                            })
+                        })();
+                        let _ = request.reply.send(view);
+                    }
+                }
             }
         }
+        // Once generation has ended (including cancel/expiry), do not admit
+        // new readers while awaiting a physical exit or a review.
+        drop(self.views.take());
         if !reap(&mut running.child).await {
             gateway.lost(elapsed(running.parent_start)?, &running.dispatch)?;
             return Err(Error::UnconfirmedExit);

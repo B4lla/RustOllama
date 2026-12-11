@@ -2409,3 +2409,195 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     ));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn native_client_reattaches_to_the_same_live_worker() -> TestResult {
+    use ai_daemon::inference_worker::gateway::{self as host, ViewError};
+    use rustix::process::{Pid, Signal, kill_process};
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let snapshot = Sha256::digest(b"hello").into();
+    let (mut gateway, live, handle, dispatch) = gateway_launch(57, runtime, model, snapshot)?;
+    let (.., other, _) = gateway_launch(58, runtime, model, snapshot)?;
+    let mut run = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let views = run.enable_live_views().map_err(core_error)?;
+    assert!(matches!(run.enable_live_views(), Err(ViewError::Busy)));
+
+    let path = dir.path().join("dispatch-intents.v1.json");
+    let before = fs::read(&path)?;
+    let journal: Value = serde_json::from_slice(&before)?;
+    let raw = journal["launches"][0]["process"]["worker"]["pid"]
+        .as_i64()
+        .ok_or_else(|| io::Error::other("missing child PID"))?;
+    let pid =
+        Pid::from_raw(i32::try_from(raw)?).ok_or_else(|| io::Error::other("invalid child PID"))?;
+    assert!(raw > 0);
+    // Pause only the test's own child so the reattach assertions cannot
+    // race a fast synthetic model. Dropping the run still kills this child.
+    kill_process(pid, Signal::STOP)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let path = format!("/proc/{raw}/status");
+        loop {
+            let status = fs::read_to_string(&path)?;
+            if status.lines().any(|line| line.starts_with("State:\tT")) {
+                return Ok::<(), io::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+
+    let native_cli = std::env::var_os("RUSTOLLAMA_F15_NATIVE_CLI")
+        .ok_or_else(|| io::Error::other("missing native CLI"))?;
+    let observer = async {
+        let mut foreign = live.session.clone();
+        foreign.account = [99; 32];
+        assert!(matches!(
+            views.attach(&foreign, &handle).await,
+            Err(ViewError::Denied)
+        ));
+        assert!(matches!(
+            views.attach(&live.session, &other).await,
+            Err(ViewError::Denied)
+        ));
+        let first = views
+            .attach(&live.session, &handle)
+            .await
+            .map_err(core_error)?;
+        let second_slot = views
+            .attach(&live.session, &handle)
+            .await
+            .map_err(core_error)?;
+        assert!(matches!(
+            views.attach(&live.session, &handle).await,
+            Err(ViewError::Busy)
+        ));
+
+        let (pipe, mut reader) = tokio::io::duplex(128);
+        let (disconnect, closed) = tokio::sync::oneshot::channel();
+        let relay = tokio::spawn(first.relay_to_native(pipe, async {
+            let _ = closed.await;
+        }));
+        let mut key_and_frame = [0; 38 + 4 + ai_ipc::delegation::SIZE];
+        reader.read_exact(&mut key_and_frame).await?;
+        let key = ai_ipc::delegation::Correlation::read(&mut key_and_frame.as_slice())?;
+        assert_eq!(key.task(), "task");
+        drop(reader);
+        disconnect
+            .send(())
+            .map_err(|_| io::Error::other("relay already shut down"))?;
+        assert!(
+            matches!(relay.await?, Err(error) if error.kind() == io::ErrorKind::ConnectionAborted)
+        );
+
+        let resumed = views
+            .attach(&live.session, &handle)
+            .await
+            .map_err(core_error)?;
+        let mut cli = tokio::process::Command::new(native_cli)
+            .args(["lab-watch-delegation", "--correlate"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pipe = cli
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("no pipe"))?;
+        kill_process(pid, Signal::CONT)?;
+        drop(second_slot);
+        resumed
+            .relay_to_native(pipe, std::future::pending())
+            .await?;
+        let stdout = good(cli.wait_with_output().await?)?;
+        let run_key = ai_ipc::delegation::display_run_key(key.run_key());
+        assert!(stdout.starts_with(&format!("Run key: {run_key}\nTask: task\n")));
+        assert!(stdout.ends_with("Awaiting review: 3 sampled, 5 prompt tokens\n"));
+        assert!(!stdout.contains("hello") && !stdout.contains("aaa"));
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (outcome, observed) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            run.finish(&mut gateway, &live, std::future::pending()),
+            observer
+        )
+    })
+    .await?;
+    observed?;
+    let host::Outcome::AwaitingReview(output) = outcome.map_err(core_error)? else {
+        return Err(io::Error::other("missing local review result").into());
+    };
+    assert_eq!(output.for_local_review().text, "aaa");
+    assert_eq!(
+        fs::read(path)?,
+        before,
+        "reattach must not record a second launch"
+    );
+    assert!(matches!(
+        views.attach(&live.session, &handle).await,
+        Err(ViewError::Closed)
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gateway_cancellation_beats_queued_live_view() -> TestResult {
+    use ai_daemon::inference_worker::gateway::{self as host, ViewError};
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let snapshot = Sha256::digest(b"hello").into();
+    let (mut gateway, live, handle, dispatch) = gateway_launch(59, runtime, model, snapshot)?;
+    let mut run = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let views = run.enable_live_views().map_err(core_error)?;
+    let pending = views.attach(&live.session, &handle);
+    tokio::pin!(pending);
+    std::future::poll_fn(|context| {
+        use std::{future::Future, task::Poll};
+        assert!(pending.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let (view, outcome) = tokio::join!(
+        pending,
+        run.finish(&mut gateway, &live, std::future::ready(()))
+    );
+    assert!(matches!(view, Err(ViewError::Closed)));
+    assert!(matches!(
+        outcome.map_err(core_error)?,
+        host::Outcome::Cancelled
+    ));
+    Ok(())
+}
