@@ -86,6 +86,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Blob adapter F19c | CAS local Unix acotado, scope/node y allowlist, dedup, cuota, sync y retención sin GC | 3 pruebas escritas, no ejecutadas; integración F03/F01, ACL, crash y transporte pendientes |
 | Coordinación de cambios F19c | Coalescing, debounce/max wait, rescan por gaps, captura y ACK exacto, retry | 3 pruebas escritas, no ejecutadas; watcher nativo, journal y daemon pendientes |
 | Pipeline local F19c | Captura a head durable, dedup/chunks, no-op y recuperación con verificación física de blobs | 3 pruebas escritas, no ejecutadas; daemon, transporte, leases y aceptación pendientes |
+| Publicación tickets/bundles F19c | Pipeline común, ACK durable, aprobación y precondición de head, three-way | 2 pruebas escritas, no ejecutadas; aplicación fuente y autoridad remota pendientes |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.

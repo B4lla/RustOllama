@@ -74,7 +74,7 @@ impl Coordinator {
             dirty:Some(Dirty::new(now,true)),active:None,
         })
     }
-    fn advance(&mut self, now:u64)->Result<(),Error>{
+    pub(super) fn advance(&mut self, now:u64)->Result<(),Error>{
         if now<self.now { return Err(Error::Clock); }
         self.now=now;
         Ok(())

@@ -1,8 +1,8 @@
 //! Local trusted reference pipeline; no network or remote authentication.
 //! The caller owns root authorization, the daemon lifecycle and scheduling.
-use super::{Error, Hash, Mirror, Publication, Resolution, Reconciliation, Revision, Stage, valid};
+use super::{Delta, Error, Hash, Lease, Mirror, Publication, Resolution, Reconciliation, Revision, Stage, valid, patch};
 use super::{blob_store::{Store, StoreError}, journal::{Journal, JournalError},
-    snapshot::{self, SnapshotError, source::Capture}, transfer::{Receiver, MAX_CHUNK, ingress}};
+    changes::{Coordinator, Ticket}, snapshot::{self, SnapshotError, source::{Capture, Source}, overlay::Bundle}, transfer::{Receiver, MAX_CHUNK, ingress}};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -39,21 +39,84 @@ pub fn publish_capture(
     capture: &Capture, staging_root: &Path, now: u64, ttl: u64,
     publication_evidence: Hash, authorized: bool,
 ) -> Result<Report> {
+    publish_revision(mirror,store,journal,capture.revision(),capture.delta(),capture.unchanged(),
+        |hash| capture.new_blob(capture.revision().scope(),hash),staging_root,now,ttl,publication_evidence,authorized)
+}
+
+/// A coordinator ticket is acknowledged only after the pipeline has
+/// persisted and verified the exact head. On error the ticket remains
+/// active; the caller must reconcile and retry explicitly.
+pub fn publish_ticket(
+    coordinator: &mut Coordinator, ticket: &Ticket, source: &Source,
+    mirror: &mut Mirror, store: &mut Store, journal: &mut Journal,
+    staging_root: &Path, now: u64, ttl: u64,
+    source_evidence: Hash, publication_evidence: Hash, authorized: bool,
+    writers_coordinated: bool,
+) -> Result<Report> {
+    if !authorized { return Err(Error::Scope.into()); }
+    coordinator.advance(now)?;
+    mirror.advance(now)?;
+    let base = mirror.head().cloned();
+    let capture = coordinator.capture(ticket,source,base.as_ref(),source_evidence,writers_coordinated)?;
+    let report = publish_capture(mirror,store,journal,&capture,staging_root,now,ttl,publication_evidence,true)?;
+    coordinator.acknowledge(now,ticket,&capture,report.revision,true)?;
+    Ok(report)
+}
+
+/// Apply an explicitly reviewed overlay bundle to the durable mirror head.
+/// The caller authenticates the original lease and bundle; a local hash is
+/// not a credential. Never edits the live source workspace. The source
+/// must be updated separately under its own write authority before another
+/// source capture may be published. Only the base/direct-child ancestry
+/// supported by patch::plan is accepted.
+pub fn publish_bundle(
+    mirror: &mut Mirror, store: &mut Store, journal: &mut Journal,
+    base: &Revision, bundle: &Bundle, expected_lease: &Lease,
+    expected_current: Hash, staging_root: &Path, now: u64, ttl: u64,
+    merge_evidence: Hash, publication_evidence: Hash, approved: bool,
+) -> Result<Report> {
+    if !approved || !valid(merge_evidence) || bundle.lease()!=expected_lease {
+        return Err(Error::Scope.into());
+    }
+    mirror.advance(now)?;
+    if mirror.revoked || mirror.pending.is_some() { return Err(Error::State.into()); }
+    let current=mirror.head().cloned().ok_or(Error::State)?;
+    if current.hash()!=expected_current { return Err(Error::Stale.into()); }
+    let patch::Plan::Ready(manifest)=bundle.plan(base,&current)? else {
+        return Err(Error::Conflict.into());
+    };
+    if &manifest==current.manifest() {
+        return publish_revision(mirror,store,journal,&current,None,true,
+            |_| Ok(None),staging_root,now,ttl,publication_evidence,true);
+    }
+    let next=Revision::new(current.scope().clone(),current.sequence().checked_add(1).ok_or(Error::Overflow)?,
+        Some(current.hash()),merge_evidence,manifest)?;
+    let delta=Delta::between(&current,&next)?;
+    publish_revision(mirror,store,journal,&next,Some(&delta),false,
+        |hash|bundle.changed_blob(next.scope(),hash),staging_root,now,ttl,publication_evidence,true)
+}
+
+fn publish_revision<'a>(
+    mirror: &mut Mirror, store: &mut Store, journal: &mut Journal,
+    target: &Revision, delta: Option<&Delta>, unchanged: bool,
+    mut get_blob: impl FnMut(Hash)->snapshot::Result<Option<&'a [u8]>>,
+    staging_root: &Path, now: u64, ttl: u64,
+    publication_evidence: Hash, authorized: bool,
+) -> Result<Report> {
     if !authorized || !valid(publication_evidence) { return Err(Error::Scope.into()); }
     mirror.advance(now)?;
-    let target = capture.revision();
     if target.scope() != &mirror.scope { return Err(Error::Scope.into()); }
     if mirror.revoked || mirror.pending.is_some() { return Err(Error::State.into()); }
     let prior = mirror.head().map(Revision::hash);
     let observed = journal.read()?.map(|o| o.revision().hash());
     if observed != prior { return Err(Error::Stale.into()); }
-    if capture.unchanged() {
-        if prior != Some(target.hash()) || capture.delta().is_some() { return Err(Error::Stale.into()); }
+    if unchanged {
+        if prior != Some(target.hash()) || delta.is_some() { return Err(Error::Stale.into()); }
         store.verify_revision(target, &mirror.node)?;
         return Ok(Report { revision:target.hash(), reused_blobs:0, transferred_blobs:0,
             transferred_bytes:0, unchanged:true });
     }
-    let stage = mirror.stage(now, target.clone(), capture.delta(), prior.is_none(), ttl)?;
+    let stage = mirror.stage(now, target.clone(), delta, prior.is_none(), ttl)?;
     let result = (|| {
         let mut reused = 0;
         let mut transferred = 0;
@@ -62,7 +125,7 @@ pub fn publish_capture(
             let mut sink = store.ingress(mirror,now,&stage)?;
             reused += ingress::reuse(mirror,now,&stage,&mut sink)?;
             for (hash,size) in mirror.missing(&stage)? {
-                let bytes = capture.new_blob(target.scope(),hash)?.ok_or(PipelineError::MissingBlob(hash))?;
+                let bytes = get_blob(hash)?.ok_or(PipelineError::MissingBlob(hash))?;
                 if bytes.len() as u64 != size { return Err(Error::Evidence.into()); }
                 let mut receiver = Receiver::begin(mirror,now,stage.clone(),hash)?;
                 let mut offset = 0u64;

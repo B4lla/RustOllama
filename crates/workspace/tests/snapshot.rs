@@ -564,3 +564,71 @@ fn pipeline_recovery_refuses_corrupt_retained_blob() {
     assert!(matches!(pipeline::recover(&mut fresh,&store,&journal,1,first.revision().hash(),true),Err(pipeline::PipelineError::Store(StoreError::Corrupt))));
     assert!(fresh.head().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn pipeline_ticket_acknowledges_only_durable_publication() {
+    use ai_workspace::sync::{blob_store::Store,journal::Journal,pipeline,changes::{Coordinator,Event}};
+    use snapshot::source::Source as LocalSource;
+    let local=dir(); let storage=dir(); let control=dir(); let staging=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let node=Node{id:[6;32],epoch:[7;32]};
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let mut store=ok(Store::open(storage.path(),scope(),node.clone(),3,true));
+    let mut journal=ok(Journal::open(control.path(),scope(),node));
+    let mut c=ok(Coordinator::new(scope(),vec!["code".into()],None,0,10,30,20));
+    let Some(ticket)=ok(c.take_due(10)) else {panic!("missing ticket")};
+    let report=ok(pipeline::publish_ticket(&mut c,&ticket,&source,&mut m,&mut store,&mut journal,staging.path(),10,100,[20;32],[21;32],true,true));
+    assert_eq!(c.head(),Some(report.revision));
+    assert_eq!(ok(journal.read()).map(|o|o.revision().hash()),Some(report.revision));
+    ok(fs::write(local.path().join("a"),b"new"));
+    ok(c.event(11,1,Event::Changed(Path{root:"code".into(),relative:"a".into()})));
+    let Some(ticket)=ok(c.take_due(21)) else {panic!("missing next ticket")};
+    assert!(matches!(pipeline::publish_ticket(&mut c,&ticket,&source,&mut m,&mut store,&mut journal,staging.path(),21,100,[22;32],[23;32],true,true),Err(pipeline::PipelineError::Protocol(Error::Limit))));
+    assert_eq!(c.head(),Some(report.revision));
+    assert!(c.due_at().is_none());
+    let Some(stage)=m.uncertain_stage().cloned() else {panic!("missing uncertain stage")};
+    ok(pipeline::reconcile(&mut m,&store,&journal,&stage,22,[24;32],true,true));
+    ok(c.retry(22,&ticket,true));
+    assert_eq!(c.due_at(),Some(42));
+}
+#[cfg(unix)]
+#[test]
+fn pipeline_reviewed_bundle_publishes_disjoint_changes_without_touching_source() {
+    use ai_workspace::sync::{blob_store::Store,journal::Journal,pipeline,Pin};
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture}};
+    let local=dir(); let storage=dir(); let control=dir(); let staging=dir();
+    ok(fs::write(local.path().join("a"),b"base"));
+    ok(fs::write(local.path().join("b"),b"base"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let node=Node{id:[6;32],epoch:[7;32]};
+    let mut m=ok(Mirror::new(scope(),node.clone(),0));
+    let mut store=ok(Store::open(storage.path(),scope(),node.clone(),128,true));
+    let mut journal=ok(Journal::open(control.path(),scope(),node.clone()));
+    let first=ok(source.capture(None,[20;32],true));
+    let base=first.revision();
+    ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&first,staging.path(),1,100,[21;32],true));
+    let overlay={
+        let mut reader=ok(store.head_source(&mut m,2,base.hash()));
+        ok(snapshot::prepare_overlay(&mut m,2,base.hash(),staging.path(),&mut reader))
+    };
+    let lease=ok(m.pin(3,Pin{scope:scope(),node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::write(overlay.path().join("code/b"),b"remote"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,4,&lease,&overlay,&rules,[23;32],true));
+    ok(fs::write(local.path().join("a"),b"local"));
+    let current=ok(source.capture(Some(base),[24;32],true));
+    ok(pipeline::publish_capture(&mut m,&mut store,&mut journal,&current,staging.path(),5,100,[25;32],true));
+    let expected=current.revision().hash();
+    assert!(matches!(pipeline::publish_bundle(&mut m,&mut store,&mut journal,base,&bundle,&lease,expected,staging.path(),6,100,[26;32],[27;32],false),Err(pipeline::PipelineError::Protocol(Error::Scope))));
+    assert!(matches!(pipeline::publish_bundle(&mut m,&mut store,&mut journal,base,&bundle,&lease,base.hash(),staging.path(),6,100,[26;32],[27;32],true),Err(pipeline::PipelineError::Protocol(Error::Stale))));
+    let report=ok(pipeline::publish_bundle(&mut m,&mut store,&mut journal,base,&bundle,&lease,expected,staging.path(),7,100,[26;32],[27;32],true));
+    assert_eq!(report.transferred_bytes,6);
+    let mut reader=ok(store.head_source(&mut m,8,report.revision));
+    let merged=ok(snapshot::prepare_overlay(&mut m,8,report.revision,staging.path(),&mut reader));
+    assert_eq!(ok(fs::read(merged.path().join("code/a"))),b"local");
+    assert_eq!(ok(fs::read(merged.path().join("code/b"))),b"remote");
+    assert_eq!(ok(fs::read(local.path().join("b"))),b"base");
+    assert_eq!(ok(journal.read()).map(|o|o.revision().hash()),Some(report.revision));
+}
