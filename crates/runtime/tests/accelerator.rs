@@ -468,34 +468,63 @@ fn quality_policy_and_result_must_match() {
 }
 
 #[test]
-fn full_key_digest_changes_for_every_review_dimension() {
+fn full_key_digest_changes_for_every_review_dimension() -> Result<(), Error> {
     let original = key();
-    let digest = original.digest().unwrap();
+    let digest = original.digest()?;
     for changed in [
-        Key { node: 2, ..original },
-        Key { device_id: [42; 32], ..original },
-        Key { model: [42; 32], ..original },
-        Key { driver: [42; 32], ..original },
-        Key { runtime: [42; 32], ..original },
-        Key { configuration: [42; 32], ..original },
-        Key { task: Task::Classification, ..original },
-        Key { device: Device::Cpu, ..original },
+        Key {
+            node: 2,
+            ..original
+        },
+        Key {
+            device_id: [42; 32],
+            ..original
+        },
+        Key {
+            model: [42; 32],
+            ..original
+        },
+        Key {
+            driver: [42; 32],
+            ..original
+        },
+        Key {
+            runtime: [42; 32],
+            ..original
+        },
+        Key {
+            configuration: [42; 32],
+            ..original
+        },
+        Key {
+            task: Task::Classification,
+            ..original
+        },
+        Key {
+            device: Device::Cpu,
+            ..original
+        },
         Key {
             format: Format::Gguf,
             backend: Backend::OpenVinoGguf,
             ..original
         },
     ] {
-        assert_ne!(changed.digest().unwrap(), digest);
+        assert_ne!(changed.digest()?, digest);
     }
     assert_eq!(
-        Key { node: 0, ..original }.digest(),
+        Key {
+            node: 0,
+            ..original
+        }
+        .digest(),
         Err(Error::InvalidKey)
     );
+    Ok(())
 }
 
 #[test]
-fn common_task_review_binds_result_timestamp_and_exact_key() {
+fn common_task_review_binds_result_timestamp_and_exact_key() -> Result<(), Error> {
     let detected = Observation {
         support: Support::Unknown,
         ..observation(key())
@@ -507,28 +536,41 @@ fn common_task_review_binds_result_timestamp_and_exact_key() {
         observed_at: 95,
         support: Support::Verified,
     };
-    let accepted = reviewed_task(detected, review, 100, 10).unwrap();
+    let accepted = reviewed_task(detected, review, 100, 10)?;
     assert_eq!(eligible(key(), accepted, 100, 10), Ok(()));
     assert_eq!(accepted.observed_at, 90);
     let rejected = reviewed_task(
         detected,
-        TaskReview { support: Support::Rejected, ..review },
+        TaskReview {
+            support: Support::Rejected,
+            ..review
+        },
         100,
         10,
-    )
-    .unwrap();
+    )?;
     assert_ne!(accepted.evidence, rejected.evidence);
     let later = reviewed_task(
         detected,
-        TaskReview { observed_at: 96, ..review },
+        TaskReview {
+            observed_at: 96,
+            ..review
+        },
         100,
         10,
-    )
-    .unwrap();
+    )?;
     assert_ne!(accepted.evidence, later.evidence);
     assert_eq!(
-        reviewed_task(detected, TaskReview { key: cpu(), ..review }, 100, 10),
+        reviewed_task(
+            detected,
+            TaskReview {
+                key: cpu(),
+                ..review
+            },
+            100,
+            10
+        ),
         Err(Error::KeyMismatch)
     );
     assert_eq!(reviewed_task(detected, review, 101, 10), Err(Error::Stale));
+    Ok(())
 }
