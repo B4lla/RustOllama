@@ -8,15 +8,28 @@ use sha2::{Digest, Sha256};
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Surface { CodexAppServer, ClaudeSubscription }
+pub enum Surface {
+    CodexAppServer,
+    ClaudeSubscription,
+}
 impl Surface {
     pub fn provider_id(self) -> &'static str {
-        match self { Self::CodexAppServer => "codex", Self::ClaudeSubscription => "claude" }
+        match self {
+            Self::CodexAppServer => "codex",
+            Self::ClaudeSubscription => "claude",
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Scope, Budget, Unsupported, UntrustedHost, InvalidPayload, Uncertain }
+pub enum Error {
+    Scope,
+    Budget,
+    Unsupported,
+    UntrustedHost,
+    InvalidPayload,
+    Uncertain,
+}
 
 /// Host-owned proof inputs. These attestations must originate from the
 /// authenticated official supervisor, never from a model or a worker.
@@ -54,14 +67,30 @@ pub struct Prepared {
     max_result_bytes: u64,
 }
 impl Prepared {
-    pub fn surface(&self) -> Surface { self.surface }
-    pub fn account(&self) -> &AccountKey { &self.account }
-    pub fn thread(&self) -> &ThreadBinding { &self.thread }
-    pub fn session(&self) -> Hash { self.session }
-    pub fn request_sha256(&self) -> Hash { self.request_sha256 }
-    pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
-    pub fn max_tokens(&self) -> u64 { self.max_tokens }
-    pub fn max_result_bytes(&self) -> u64 { self.max_result_bytes }
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+    pub fn account(&self) -> &AccountKey {
+        &self.account
+    }
+    pub fn thread(&self) -> &ThreadBinding {
+        &self.thread
+    }
+    pub fn session(&self) -> Hash {
+        self.session
+    }
+    pub fn request_sha256(&self) -> Hash {
+        self.request_sha256
+    }
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+    pub fn max_tokens(&self) -> u64 {
+        self.max_tokens
+    }
+    pub fn max_result_bytes(&self) -> u64 {
+        self.max_result_bytes
+    }
 }
 
 /// Terminal evidence from the supervised local adapter. A successful
@@ -87,43 +116,80 @@ pub trait LocalNativeAdapter {
     fn execute(&mut self, prepared: &Prepared, reviewed_request: &[u8]) -> Terminal;
 }
 
-pub(super) fn prepare(now: u64, d: &Dispatch, live: &Live, request: &[u8], host: &HostObservation,
-    adapter_surface: Surface) -> Result<Prepared, Error> {
-    let Operation::Native(op) = &d.access().operation else { return Err(Error::Unsupported); };
+pub(super) fn prepare(
+    now: u64,
+    d: &Dispatch,
+    live: &Live,
+    request: &[u8],
+    host: &HostObservation,
+    adapter_surface: Surface,
+) -> Result<Prepared, Error> {
+    let Operation::Native(op) = &d.access().operation else {
+        return Err(Error::Unsupported);
+    };
     let provider = live.provider.as_ref().ok_or(Error::Budget)?;
     let credential = &d.access().credential;
-    if request.is_empty() || request.len() > MAX_REQUEST_BYTES { return Err(Error::InvalidPayload); }
+    if request.is_empty() || request.len() > MAX_REQUEST_BYTES {
+        return Err(Error::InvalidPayload);
+    }
     let digest: Hash = Sha256::digest(request).into();
     if digest != op.request_sha256 || host.request_sha256 != digest {
         return Err(Error::InvalidPayload);
     }
-    if host.surface != adapter_surface || credential.account.provider.as_str() != host.surface.provider_id()
-        || host.account != credential.account || host.thread != op.thread
-        || host.credential_locator != credential.id || host.credential_generation != credential.generation
-        || host.policy_revision != d.access().policy_revision || host.session == [0;32] {
+    if host.surface != adapter_surface
+        || credential.account.provider.as_str() != host.surface.provider_id()
+        || host.account != credential.account
+        || host.thread != op.thread
+        || host.credential_locator != credential.id
+        || host.credential_generation != credential.generation
+        || host.policy_revision != d.access().policy_revision
+        || host.session == [0; 32]
+    {
         return Err(Error::Scope);
     }
-    if provider.profile.billing != Billing::Subscription || !provider.native_use_authorized
-        || !provider.zero_additional_cost_confirmed || !host.subscription_surface_verified
-        || !host.delegation_permitted || !host.no_api_fallback || !host.budget_enforced {
+    if provider.profile.billing != Billing::Subscription
+        || !provider.native_use_authorized
+        || !provider.zero_additional_cost_confirmed
+        || !host.subscription_surface_verified
+        || !host.delegation_permitted
+        || !host.no_api_fallback
+        || !host.budget_enforced
+    {
         return Err(Error::Budget);
     }
-    if now < host.observed_ms || now >= host.valid_until_ms || now >= d.deadline_ms()
+    if now < host.observed_ms
+        || now >= host.valid_until_ms
+        || now >= d.deadline_ms()
         || host.valid_until_ms.saturating_sub(host.observed_ms) > super::MAX_TTL
-        || !host.official_session_verified || !host.account_and_thread_verified || !host.isolated_profile_verified
-        || !host.supervisor_verified || !host.no_raw_output_verified {
+        || !host.official_session_verified
+        || !host.account_and_thread_verified
+        || !host.isolated_profile_verified
+        || !host.supervisor_verified
+        || !host.no_raw_output_verified
+    {
         return Err(Error::UntrustedHost);
     }
-    Ok(Prepared { surface: host.surface, account: credential.account.clone(), thread: op.thread.clone(),
-        session: host.session, request_sha256: digest, deadline_ms: d.deadline_ms().min(host.valid_until_ms),
-        max_tokens: op.max_tokens, max_result_bytes: d.access().limits.max_result_bytes })
+    Ok(Prepared {
+        surface: host.surface,
+        account: credential.account.clone(),
+        thread: op.thread.clone(),
+        session: host.session,
+        request_sha256: digest,
+        deadline_ms: d.deadline_ms().min(host.valid_until_ms),
+        max_tokens: op.max_tokens,
+        max_result_bytes: d.access().limits.max_result_bytes,
+    })
 }
 
 impl Terminal {
     pub(super) fn verified(self, prepared: &Prepared) -> Result<Self, Error> {
-        if self.session != prepared.session || self.request_sha256 != prepared.request_sha256
-            || self.outcome == Outcome::Ambiguous || !self.effects_resolved
-            || !self.permissions_resolved || !self.terminal_event_verified {
+        if self.session != prepared.session
+            || self.request_sha256 != prepared.request_sha256
+            || self.outcome == Outcome::Ambiguous
+            || !self.effects_resolved
+            || !self.permissions_resolved
+            || !self.terminal_event_verified
+        {
             return Err(Error::Uncertain);
         }
         if !self.zero_additional_cost || !self.tokens.is_some_and(|t| t <= prepared.max_tokens) {

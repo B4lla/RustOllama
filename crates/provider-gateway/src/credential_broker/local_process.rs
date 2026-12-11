@@ -5,30 +5,50 @@
 //! egress and an authenticated principal. Never use worker-supplied paths,
 //! commands or credentials as arguments. No shell, inherited environment,
 //! stdin, stdout or stderr is provided by this module.
-use super::{Grant, Hash, host, supervised::{Control, StopReason}};
-use tokio::{sync::watch, task::JoinHandle};
+use super::{
+    Grant, Hash, host,
+    supervised::{Control, StopReason},
+};
 use sha2::{Digest, Sha256};
-use std::{ffi::OsStr, path::Path, process::{ExitStatus, Stdio}, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::process::{Child, Command};
+use tokio::{sync::watch, task::JoinHandle};
 
 const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 8192;
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpawnError { Configuration, Stopped, Uncertain }
+pub enum SpawnError {
+    Configuration,
+    Stopped,
+    Uncertain,
+}
 
 /// Proof of direct child exit only. Never convert Reaped alone into
 /// effects_resolved: descendants, egress, staged artifacts, credential
 /// copies and provider-side effects remain outside this primitive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cleanup { Reaped(ExitStatus), Unconfirmed }
+pub enum Cleanup {
+    Reaped(ExitStatus),
+    Unconfirmed,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observation {
     Exited(ExitStatus),
-    Stopped { reason: StopReason, cleanup: Cleanup },
-    WaitFailed { cleanup: Cleanup },
+    Stopped {
+        reason: StopReason,
+        cleanup: Cleanup,
+    },
+    WaitFailed {
+        cleanup: Cleanup,
+    },
     AlreadyObserved,
 }
 
@@ -48,28 +68,53 @@ impl DirectChild {
     /// syntactic guard, not a check of file identity or symlinks.
     /// Args must be generated from reviewed non-secret parameters.
     /// Deliberately excludes .bat/.cmd on Windows and provides no shell.
-    pub fn spawn(program: &Path, cwd: &Path, args: &[&OsStr], control: Control)
-        -> Result<Self, SpawnError> {
-        if !program.is_absolute() || !cwd.is_absolute() || args.len() > MAX_ARGS
-            || args.iter().any(|arg| arg.as_encoded_bytes().len() > MAX_ARG_BYTES
-                || arg.as_encoded_bytes().contains(&0)) {
+    pub fn spawn(
+        program: &Path,
+        cwd: &Path,
+        args: &[&OsStr],
+        control: Control,
+    ) -> Result<Self, SpawnError> {
+        if !program.is_absolute()
+            || !cwd.is_absolute()
+            || args.len() > MAX_ARGS
+            || args.iter().any(|arg| {
+                arg.as_encoded_bytes().len() > MAX_ARG_BYTES || arg.as_encoded_bytes().contains(&0)
+            })
+        {
             return Err(SpawnError::Configuration);
         }
         #[cfg(windows)]
-        if !program.extension().and_then(OsStr::to_str)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        if !program
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
             return Err(SpawnError::Configuration);
         }
-        if control.stop_requested() { return Err(SpawnError::Stopped); }
+        if control.stop_requested() {
+            return Err(SpawnError::Stopped);
+        }
         let mut command = Command::new(program);
-        command.current_dir(cwd).args(args).env_clear()
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        command
+            .current_dir(cwd)
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
         // No await or retry between the last check and OS spawn. A race
         // with cancellation is handled by observe/stop_and_reap below.
-        if control.stop_requested() { return Err(SpawnError::Stopped); }
+        if control.stop_requested() {
+            return Err(SpawnError::Stopped);
+        }
         let child = command.spawn().map_err(|_| SpawnError::Uncertain)?;
-        Ok(Self { child, control, observed: false, reaped: None })
+        Ok(Self {
+            child,
+            control,
+            observed: false,
+            reaped: None,
+        })
     }
 
     /// The one-shot wait uses the broker's monotonic deadline and watch.
@@ -77,15 +122,22 @@ impl DirectChild {
     /// The caller must not abort the containing task as a substitute for
     /// stop_and_reap; if it does, the durable hold still needs recovery.
     pub async fn observe(&mut self) -> Observation {
-        if self.observed { return Observation::AlreadyObserved; }
+        if self.observed {
+            return Observation::AlreadyObserved;
+        }
         self.observed = true;
         match self.control.observe(self.child.wait()).await {
             Ok(Ok(status)) => {
                 self.reaped = Some(status);
                 Observation::Exited(status)
+            }
+            Ok(Err(_)) => Observation::WaitFailed {
+                cleanup: self.stop_and_reap().await,
             },
-            Ok(Err(_)) => Observation::WaitFailed { cleanup: self.stop_and_reap().await },
-            Err(reason) => Observation::Stopped { reason, cleanup: self.stop_and_reap().await },
+            Err(reason) => Observation::Stopped {
+                reason,
+                cleanup: self.stop_and_reap().await,
+            },
         }
     }
 
@@ -95,7 +147,9 @@ impl DirectChild {
     /// Never claim that a child exiting means its descendants stopped.
     pub async fn stop_and_reap(&mut self) -> Cleanup {
         self.observed = true;
-        if let Some(status) = self.reaped { return Cleanup::Reaped(status); }
+        if let Some(status) = self.reaped {
+            return Cleanup::Reaped(status);
+        }
         if let Ok(Some(status)) = self.child.try_wait() {
             self.reaped = Some(status);
             return Cleanup::Reaped(status);
@@ -107,7 +161,7 @@ impl DirectChild {
             Ok(Ok(status)) => {
                 self.reaped = Some(status);
                 Cleanup::Reaped(status)
-            },
+            }
             _ => Cleanup::Unconfirmed,
         }
     }
@@ -117,10 +171,16 @@ impl DirectChild {
 /// successful exit nor a reaped child establishes external effects,
 /// descendant cleanup or credential deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskReport { Child(Observation), TaskLost }
+pub enum TaskReport {
+    Child(Observation),
+    TaskLost,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskError { Scope, Consumed }
+pub enum TaskError {
+    Scope,
+    Consumed,
+}
 
 /// One trusted local task per dispatched operation. The task owns both
 /// the child and its original Control; callers cannot replace the control
@@ -155,13 +215,21 @@ impl LocalTask {
     /// already hold the broker's durable launch intent and exclusive lease.
     /// Only verified local paths/non-secret args are accepted. This does
     /// not install process-tree containment or authorize egress.
-    pub fn spawn(grant: &Grant, program: &Path, cwd: &Path, args: &[&OsStr], control: Control)
-        -> Result<Self, SpawnError> {
+    pub fn spawn(
+        grant: &Grant,
+        program: &Path,
+        cwd: &Path,
+        args: &[&OsStr],
+        control: Control,
+    ) -> Result<Self, SpawnError> {
         // Check before creating any OS process. Tokio process support must
         // be enabled in the host runtime (as in the daemon).
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| SpawnError::Configuration)?;
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| SpawnError::Configuration)?;
         let handle = Self::handle_for(grant);
-        if handle == [0; 32] { return Err(SpawnError::Configuration); }
+        if handle == [0; 32] {
+            return Err(SpawnError::Configuration);
+        }
         let mut child = DirectChild::spawn(program, cwd, args, control)?;
         let (stop, mut requested) = watch::channel(false);
         let join = runtime.spawn(async move {
@@ -172,20 +240,31 @@ impl LocalTask {
             };
             let observation = match result {
                 Some(observation) => observation,
-                None => Observation::Stopped { reason: StopReason::Requested,
-                    cleanup: child.stop_and_reap().await },
+                None => Observation::Stopped {
+                    reason: StopReason::Requested,
+                    cleanup: child.stop_and_reap().await,
+                },
             };
             TaskReport::Child(observation)
         });
-        Ok(Self { grant: *grant, handle, stop, join: Some(join) })
+        Ok(Self {
+            grant: *grant,
+            handle,
+            stop,
+            join: Some(join),
+        })
     }
 
-    pub fn handle(&self) -> Hash { self.handle }
+    pub fn handle(&self) -> Hash {
+        self.handle
+    }
 
     /// Nonblocking stop request. An accepted signal is not proof of
     /// termination. Idempotent for the same grant, rejects other grants.
     pub fn request_stop(&self, grant: &Grant) -> Result<(), TaskError> {
-        if *grant != self.grant { return Err(TaskError::Scope); }
+        if *grant != self.grant {
+            return Err(TaskError::Scope);
+        }
         self.stop.send_replace(true);
         Ok(())
     }
@@ -194,7 +273,9 @@ impl LocalTask {
     /// and consume it only once ready. A panic or lost task stays uncertain.
     /// No mapping to effects_resolved or automatic broker reconciliation.
     pub async fn collect(&mut self, grant: &Grant, handle: Hash) -> Result<TaskReport, TaskError> {
-        if *grant != self.grant || handle != self.handle { return Err(TaskError::Scope); }
+        if *grant != self.grant || handle != self.handle {
+            return Err(TaskError::Scope);
+        }
         let join = self.join.as_mut().ok_or(TaskError::Consumed)?;
         let result = (&mut *join).await;
         self.join = None;
@@ -216,8 +297,12 @@ impl Drop for LocalTask {
 
 async fn wait_stop(receiver: &mut watch::Receiver<bool>) {
     loop {
-        if *receiver.borrow() { return; }
-        if receiver.changed().await.is_err() { return; }
+        if *receiver.borrow() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -230,19 +315,30 @@ mod tests {
     // These fixtures are excluded from normal test execution.
     #[test]
     #[ignore]
-    fn child_wait_fixture() { std::thread::sleep(Duration::from_secs(30)); }
+    fn child_wait_fixture() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
 
     #[test]
     #[ignore]
     fn child_exit_fixture() {}
 
     fn fixture(name: &str, control: Control) -> DirectChild {
-        let Ok(program) = std::env::current_exe() else { panic!("test executable unavailable"); };
-        let Ok(cwd) = std::env::current_dir() else { panic!("test cwd unavailable"); };
+        let Ok(program) = std::env::current_exe() else {
+            panic!("test executable unavailable");
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            panic!("test cwd unavailable");
+        };
         let full = format!("credential_broker::local_process::tests::{name}");
-        let args = [OsStr::new("--ignored"), OsStr::new("--exact"), OsStr::new(&full)];
-        let Ok(child) = DirectChild::spawn(&program, &cwd, &args, control)
-            else { panic!("fixture spawn failed"); };
+        let args = [
+            OsStr::new("--ignored"),
+            OsStr::new("--exact"),
+            OsStr::new(&full),
+        ];
+        let Ok(child) = DirectChild::spawn(&program, &cwd, &args, control) else {
+            panic!("fixture spawn failed");
+        };
         child
     }
 
@@ -262,8 +358,10 @@ mod tests {
         let mut child = fixture("child_wait_fixture", control);
         source.request();
         let result = child.observe().await;
-        assert!(matches!(result, Observation::Stopped { reason: StopReason::Requested,
-            cleanup: Cleanup::Reaped(status) } if !status.success()));
+        assert!(
+            matches!(result, Observation::Stopped { reason: StopReason::Requested,
+            cleanup: Cleanup::Reaped(status) } if !status.success())
+        );
     }
 
     #[tokio::test]
@@ -271,8 +369,10 @@ mod tests {
         let (_source, control) = StopSource::pair(0, 2_000);
         let mut child = fixture("child_wait_fixture", control);
         let result = child.observe().await;
-        assert!(matches!(result, Observation::Stopped { reason: StopReason::Deadline,
-            cleanup: Cleanup::Reaped(status) } if !status.success()));
+        assert!(
+            matches!(result, Observation::Stopped { reason: StopReason::Deadline,
+            cleanup: Cleanup::Reaped(status) } if !status.success())
+        );
     }
 
     #[tokio::test]
@@ -280,45 +380,78 @@ mod tests {
         let (_source, control) = StopSource::pair(0, 60_000);
         let mut child = fixture("child_wait_fixture", control);
         // Poll the observation, then cancel its future while child runs.
-        assert!(tokio::time::timeout(Duration::from_millis(50),
-            child.observe()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), child.observe())
+                .await
+                .is_err()
+        );
         assert_eq!(child.observe().await, Observation::AlreadyObserved);
-        assert!(matches!(child.stop_and_reap().await, Cleanup::Reaped(status) if !status.success()));
+        assert!(
+            matches!(child.stop_and_reap().await, Cleanup::Reaped(status) if !status.success())
+        );
     }
 
     #[tokio::test]
     async fn explicit_cleanup_before_observation_is_not_success() {
         let (_source, control) = StopSource::pair(0, 60_000);
         let mut child = fixture("child_wait_fixture", control);
-        assert!(matches!(child.stop_and_reap().await, Cleanup::Reaped(status) if !status.success()));
+        assert!(
+            matches!(child.stop_and_reap().await, Cleanup::Reaped(status) if !status.success())
+        );
         assert_eq!(child.observe().await, Observation::AlreadyObserved);
     }
 
     #[tokio::test]
     async fn refuses_relative_or_already_stopped_spawn() {
         let (_source, control) = StopSource::pair(0, 60_000);
-        let Ok(cwd) = std::env::current_dir() else { panic!("test cwd unavailable"); };
-        let Ok(program) = std::env::current_exe() else { panic!("test executable unavailable"); };
-        assert!(matches!(DirectChild::spawn(Path::new("relative.exe"), &cwd, &[], control),
-            Err(SpawnError::Configuration)));
+        let Ok(cwd) = std::env::current_dir() else {
+            panic!("test cwd unavailable");
+        };
+        let Ok(program) = std::env::current_exe() else {
+            panic!("test executable unavailable");
+        };
+        assert!(matches!(
+            DirectChild::spawn(Path::new("relative.exe"), &cwd, &[], control),
+            Err(SpawnError::Configuration)
+        ));
         let (source, control) = StopSource::pair(0, 60_000);
         source.request();
-        assert!(matches!(DirectChild::spawn(&program, &cwd, &[], control), Err(SpawnError::Stopped)));
+        assert!(matches!(
+            DirectChild::spawn(&program, &cwd, &[], control),
+            Err(SpawnError::Stopped)
+        ));
     }
 
     fn grant(id: u64) -> Grant {
-        Grant { broker_epoch: [1;32], incarnation: 1, id, nonce: [2;32],
-            audience: crate::credential_broker::Node { id: [3;32], epoch: 1,
-                certificate_spki: [4;32] }, expires_ms: 60_000 }
+        Grant {
+            broker_epoch: [1; 32],
+            incarnation: 1,
+            id,
+            nonce: [2; 32],
+            audience: crate::credential_broker::Node {
+                id: [3; 32],
+                epoch: 1,
+                certificate_spki: [4; 32],
+            },
+            expires_ms: 60_000,
+        }
     }
 
     fn task(grant: &Grant, control: Control) -> LocalTask {
-        let Ok(program) = std::env::current_exe() else { panic!("test executable unavailable"); };
-        let Ok(cwd) = std::env::current_dir() else { panic!("test cwd unavailable"); };
-        let args = [OsStr::new("--ignored"), OsStr::new("--exact"),
-            OsStr::new("credential_broker::local_process::tests::child_wait_fixture")];
-        let Ok(task) = LocalTask::spawn(grant, &program, &cwd, &args, control)
-            else { panic!("task spawn failed"); };
+        let Ok(program) = std::env::current_exe() else {
+            panic!("test executable unavailable");
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            panic!("test cwd unavailable");
+        };
+        let args = [
+            OsStr::new("--ignored"),
+            OsStr::new("--exact"),
+            OsStr::new("credential_broker::local_process::tests::child_wait_fixture"),
+        ];
+        let Ok(task) = LocalTask::spawn(grant, &program, &cwd, &args, control) else {
+            panic!("task spawn failed");
+        };
         task
     }
 
@@ -329,9 +462,15 @@ mod tests {
         let mut task = task(&grant, control);
         source.request();
         let handle = task.handle();
-        let result = tokio::time::timeout(Duration::from_secs(8), task.collect(&grant, handle)).await;
-        assert!(matches!(result, Ok(Ok(TaskReport::Child(Observation::Stopped {
-            reason: StopReason::Requested, cleanup: Cleanup::Reaped(_) })))));
+        let result =
+            tokio::time::timeout(Duration::from_secs(8), task.collect(&grant, handle)).await;
+        assert!(matches!(
+            result,
+            Ok(Ok(TaskReport::Child(Observation::Stopped {
+                reason: StopReason::Requested,
+                cleanup: Cleanup::Reaped(_)
+            })))
+        ));
         assert_eq!(task.collect(&grant, handle).await, Err(TaskError::Consumed));
     }
 
@@ -345,10 +484,15 @@ mod tests {
         assert_ne!(handle, LocalTask::handle_for(&other));
         assert_eq!(task.request_stop(&other), Err(TaskError::Scope));
         assert_eq!(task.collect(&other, handle).await, Err(TaskError::Scope));
-        assert_eq!(task.collect(&first, [0;32]).await, Err(TaskError::Scope));
+        assert_eq!(task.collect(&first, [0; 32]).await, Err(TaskError::Scope));
         assert!(host::Stopper::request_stop(&mut task, &first).is_ok());
-        assert!(matches!(task.collect(&first, handle).await,
-            Ok(TaskReport::Child(Observation::Stopped { cleanup: Cleanup::Reaped(_), .. }))));
+        assert!(matches!(
+            task.collect(&first, handle).await,
+            Ok(TaskReport::Child(Observation::Stopped {
+                cleanup: Cleanup::Reaped(_),
+                ..
+            }))
+        ));
     }
 
     #[tokio::test]
@@ -357,11 +501,19 @@ mod tests {
         let grant = grant(1);
         let mut task = task(&grant, control);
         let handle = task.handle();
-        assert!(tokio::time::timeout(Duration::from_millis(50),
-            task.collect(&grant, handle)).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), task.collect(&grant, handle))
+                .await
+                .is_err()
+        );
         assert!(task.request_stop(&grant).is_ok());
-        assert!(matches!(task.collect(&grant, handle).await,
-            Ok(TaskReport::Child(Observation::Stopped { cleanup: Cleanup::Reaped(_), .. }))));
+        assert!(matches!(
+            task.collect(&grant, handle).await,
+            Ok(TaskReport::Child(Observation::Stopped {
+                cleanup: Cleanup::Reaped(_),
+                ..
+            }))
+        ));
     }
 
     #[tokio::test]
@@ -370,8 +522,12 @@ mod tests {
         let grant = grant(1);
         let mut task = task(&grant, control);
         let handle = task.handle();
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(8), task.collect(&grant, handle)).await,
-            Ok(Ok(TaskReport::Child(Observation::Stopped { reason: StopReason::Deadline,
-                cleanup: Cleanup::Reaped(_) })))));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(8), task.collect(&grant, handle)).await,
+            Ok(Ok(TaskReport::Child(Observation::Stopped {
+                reason: StopReason::Deadline,
+                cleanup: Cleanup::Reaped(_)
+            })))
+        ));
     }
 }

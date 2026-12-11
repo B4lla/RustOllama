@@ -4,34 +4,62 @@
 //! process tree, deadlines, cancellation, private credential lifetime and
 //! terminal observations. No default process/network implementation.
 //! Neither ticket nor observations are worker-facing or serializable.
-use super::{Grant, Hash, Outcome, git_adapter, connector_adapter, native_adapter};
+use super::{Grant, Hash, Outcome, connector_adapter, git_adapter, native_adapter};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchError { Uncertain, Unavailable }
+pub enum LaunchError {
+    Uncertain,
+    Unavailable,
+}
 
 /// A launch returns only a fresh local supervisor handle. A failed launch
 /// is ambiguous; even Unavailable is not proof of no side effects.
 pub trait GitSupervisor {
-    fn launch(&mut self, grant: &Grant, prepared: &git_adapter::Prepared, control: Control) -> Result<Hash, LaunchError>;
+    fn launch(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::Prepared,
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
 }
 /// Separate mutation supervisor; no fallback to the read-only adapter.
 pub trait PushSupervisor {
-    fn launch(&mut self, grant: &Grant, prepared: &git_adapter::PreparedPush, control: Control) -> Result<Hash, LaunchError>;
+    fn launch(
+        &mut self,
+        grant: &Grant,
+        prepared: &git_adapter::PreparedPush,
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
 }
 pub trait ConnectorSupervisor {
     /// Secret is borrowed for local launch only. The supervisor must never
     /// place it in arguments, environment, logs, SQLite or worker messages.
-    fn launch(&mut self, grant: &Grant, prepared: &connector_adapter::Prepared, secret: &[u8], control: Control) -> Result<Hash, LaunchError>;
+    fn launch(
+        &mut self,
+        grant: &Grant,
+        prepared: &connector_adapter::Prepared,
+        secret: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
 }
 pub trait NativeSupervisor {
     fn surface(&self) -> native_adapter::Surface;
-    fn launch(&mut self, grant: &Grant, prepared: &native_adapter::Prepared, reviewed_request: &[u8], control: Control) -> Result<Hash, LaunchError>;
+    fn launch(
+        &mut self,
+        grant: &Grant,
+        prepared: &native_adapter::Prepared,
+        reviewed_request: &[u8],
+        control: Control,
+    ) -> Result<Hash, LaunchError>;
 }
 
 /// Why the local execution must stop. Neither reason proves cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason { Requested, Deadline }
+pub enum StopReason {
+    Requested,
+    Deadline,
+}
 
 /// Actual local cancellation channel and independent monotonic deadline.
 /// The absolute deadline is still checked by the authenticated host.
@@ -41,21 +69,29 @@ pub struct Control {
     receiver: watch::Receiver<bool>,
 }
 impl Control {
-    pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
     pub fn stop_reason(&self) -> Option<StopReason> {
         if *self.receiver.borrow() || self.receiver.has_changed().is_err() {
             Some(StopReason::Requested)
         } else if std::time::Instant::now() >= self.deadline {
             Some(StopReason::Deadline)
-        } else { None }
+        } else {
+            None
+        }
     }
-    pub fn stop_requested(&self) -> bool { self.stop_reason().is_some() }
+    pub fn stop_requested(&self) -> bool {
+        self.stop_reason().is_some()
+    }
 
     /// Cancellation-safe wait, independent of maintenance ticks or wall-clock
     /// rollback. A forward wall-clock change is still handled by the host.
     pub async fn wait_reason(&mut self) -> StopReason {
         loop {
-            if let Some(reason) = self.stop_reason() { return reason; }
+            if let Some(reason) = self.stop_reason() {
+                return reason;
+            }
             tokio::select! {
                 biased;
                 _ = self.receiver.changed() => {},
@@ -63,16 +99,22 @@ impl Control {
             }
         }
     }
-    pub async fn stopped(&mut self) { let _ = self.wait_reason().await; }
+    pub async fn stopped(&mut self) {
+        let _ = self.wait_reason().await;
+    }
 
     /// Race a cancellation-safe observation (e.g. Child::wait on a borrowed
     /// child) against the stop signal. The caller retains the effect handle
     /// and MUST perform bounded stop/kill/reap and verify cleanup on Err.
     /// Dropping an observation future is not cancellation of the effect.
     /// No result may be published on this basis alone.
-    pub async fn observe<F: std::future::Future>(&mut self, observation: F)
-        -> Result<F::Output, StopReason> {
-        if let Some(reason) = self.stop_reason() { return Err(reason); }
+    pub async fn observe<F: std::future::Future>(
+        &mut self,
+        observation: F,
+    ) -> Result<F::Output, StopReason> {
+        if let Some(reason) = self.stop_reason() {
+            return Err(reason);
+        }
         let output = tokio::select! {
             biased;
             reason = self.wait_reason() => return Err(reason),
@@ -92,16 +134,32 @@ pub(super) struct StopSource {
 impl StopSource {
     pub(super) fn pair(now_ms: u64, deadline_ms: u64) -> (Self, Control) {
         let now = std::time::Instant::now();
-        let deadline = now.checked_add(std::time::Duration::from_millis(
-            deadline_ms.saturating_sub(now_ms))).unwrap_or(now);
+        let deadline = now
+            .checked_add(std::time::Duration::from_millis(
+                deadline_ms.saturating_sub(now_ms),
+            ))
+            .unwrap_or(now);
         let (sender, receiver) = watch::channel(false);
-        (Self { sender, deadline }, Control { deadline_ms, deadline, receiver })
+        (
+            Self { sender, deadline },
+            Control {
+                deadline_ms,
+                deadline,
+                receiver,
+            },
+        )
     }
-    pub(super) fn request(&self) { self.sender.send_replace(true); }
-    pub(super) fn expired(&self) -> bool { std::time::Instant::now() >= self.deadline }
+    pub(super) fn request(&self) {
+        self.sender.send_replace(true);
+    }
+    pub(super) fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
+    }
 }
 impl Drop for StopSource {
-    fn drop(&mut self) { self.request(); }
+    fn drop(&mut self) {
+        self.request();
+    }
 }
 
 /// A cancelled or failed durable write must request a stop even if the
@@ -110,12 +168,18 @@ impl Drop for StopSource {
 pub(super) struct StopOnFailure<'a>(pub(super) Option<&'a StopSource>);
 impl Drop for StopOnFailure<'_> {
     fn drop(&mut self) {
-        if let Some(source) = self.0 { source.request(); }
+        if let Some(source) = self.0 {
+            source.request();
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Git, Connector, Native }
+pub enum Kind {
+    Git,
+    Connector,
+    Native,
+}
 
 /// Linear local ticket, not a bearer grant. No Clone, Debug or Serialize.
 /// Dropping it does not cancel the effect or clear the durable hold.
@@ -126,14 +190,25 @@ pub struct Ticket {
     pub(super) deadline_ms: u64,
 }
 impl Ticket {
-    pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
-    pub fn kind(&self) -> Kind { self.kind }
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
 }
 
 pub enum Terminal {
-    Git { outcome: Outcome, effects_resolved: bool },
+    Git {
+        outcome: Outcome,
+        effects_resolved: bool,
+    },
     Push(git_adapter::PushTerminal),
-    Connector { outcome: Outcome, effects_resolved: bool, zero_additional_cost: bool },
+    Connector {
+        outcome: Outcome,
+        effects_resolved: bool,
+        zero_additional_cost: bool,
+    },
     Native(native_adapter::Terminal),
 }
 
@@ -152,7 +227,11 @@ pub(super) enum Expected {
 }
 impl Expected {
     pub(super) fn kind(&self) -> Kind {
-        match self { Self::Git | Self::Push(_) => Kind::Git, Self::Connector => Kind::Connector, Self::Native(_) => Kind::Native }
+        match self {
+            Self::Git | Self::Push(_) => Kind::Git,
+            Self::Connector => Kind::Connector,
+            Self::Native(_) => Kind::Native,
+        }
     }
 }
 
@@ -165,12 +244,20 @@ pub(super) struct Flight {
 }
 impl Flight {
     pub(super) fn ticket(&self) -> Ticket {
-        Ticket { grant: self.grant, handle: self.handle, kind: self.expected.kind(), deadline_ms: self.deadline_ms }
+        Ticket {
+            grant: self.grant,
+            handle: self.handle,
+            kind: self.expected.kind(),
+            deadline_ms: self.deadline_ms,
+        }
     }
     pub(super) fn matches(&self, ticket: &Ticket, event: &Observation) -> bool {
-        self.grant == ticket.grant && self.grant == event.grant
-            && self.handle == ticket.handle && self.handle == event.handle
-            && self.expected.kind() == ticket.kind && self.deadline_ms == ticket.deadline_ms
+        self.grant == ticket.grant
+            && self.grant == event.grant
+            && self.handle == ticket.handle
+            && self.handle == event.handle
+            && self.expected.kind() == ticket.kind
+            && self.deadline_ms == ticket.deadline_ms
     }
 }
 
@@ -191,13 +278,18 @@ mod tests {
     async fn revoked_before_ready_observation_wins() {
         let (source, mut control) = StopSource::pair(0, 60_000);
         source.request();
-        assert_eq!(control.observe(future::ready(1)).await, Err(StopReason::Requested));
+        assert_eq!(
+            control.observe(future::ready(1)).await,
+            Err(StopReason::Requested)
+        );
     }
 
     #[tokio::test]
     async fn channel_close_wakes_pending_observation() {
         let (source, mut control) = StopSource::pair(0, 60_000);
-        let wait = async { drop(source); };
+        let wait = async {
+            drop(source);
+        };
         let (result, ()) = tokio::join!(control.observe(future::pending::<()>()), wait);
         assert_eq!(result, Err(StopReason::Requested));
     }
@@ -206,7 +298,10 @@ mod tests {
     async fn result_cannot_win_after_deadline() {
         let (source, mut control) = StopSource::pair(100, 100);
         assert!(source.expired());
-        assert_eq!(control.observe(future::ready(1)).await, Err(StopReason::Deadline));
+        assert_eq!(
+            control.observe(future::ready(1)).await,
+            Err(StopReason::Deadline)
+        );
     }
 
     #[tokio::test]

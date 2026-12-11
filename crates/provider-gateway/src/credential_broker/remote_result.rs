@@ -18,11 +18,22 @@ pub struct Completion {
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { GitClone, GitFetch, GitPullRequestRead, GitPush, NativeProvider, ConnectorRead }
+enum Action {
+    GitClone,
+    GitFetch,
+    GitPullRequestRead,
+    GitPush,
+    NativeProvider,
+    ConnectorRead,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status { Completed, Failed, Cancelled }
+enum Status {
+    Completed,
+    Failed,
+    Cancelled,
+}
 
 #[derive(Serialize)]
 struct Wire {
@@ -44,8 +55,11 @@ pub struct PendingReceipt {
 }
 
 impl PendingReceipt {
-    pub(super) fn build(d: &Dispatch, evidence: EvidenceId, completion: Completion)
-        -> Result<(Self, ResultMetadata), Error> {
+    pub(super) fn build(
+        d: &Dispatch,
+        evidence: EvidenceId,
+        completion: Completion,
+    ) -> Result<(Self, ResultMetadata), Error> {
         if !completion.effects_resolved || completion.outcome == Outcome::Ambiguous {
             return Err(Error::Evidence);
         }
@@ -57,38 +71,66 @@ impl PendingReceipt {
         };
         let action = match &d.access().operation {
             Operation::Git(op) => {
-                if completion.tokens.is_some() { return Err(Error::Evidence); }
+                if completion.tokens.is_some() {
+                    return Err(Error::Evidence);
+                }
                 match op.action {
                     GitAction::Clone => Action::GitClone,
                     GitAction::Fetch => Action::GitFetch,
                     GitAction::PullRequestRead => Action::GitPullRequestRead,
                     GitAction::Push => Action::GitPush,
                 }
-            },
+            }
             Operation::Connector(_) => {
-                if completion.tokens.is_some() || !completion.zero_additional_cost { return Err(Error::Budget); }
+                if completion.tokens.is_some() || !completion.zero_additional_cost {
+                    return Err(Error::Budget);
+                }
                 Action::ConnectorRead
-            },
+            }
             Operation::Native(op) => {
                 if !completion.zero_additional_cost
-                    || !completion.tokens.is_some_and(|tokens| tokens <= op.max_tokens) {
+                    || !completion
+                        .tokens
+                        .is_some_and(|tokens| tokens <= op.max_tokens)
+                {
                     return Err(Error::Budget);
                 }
                 Action::NativeProvider
-            },
+            }
         };
-        let payload = serde_json::to_vec(&Wire { version: 1, action, status }).map_err(|_| Error::Evidence)?;
+        let payload = serde_json::to_vec(&Wire {
+            version: 1,
+            action,
+            status,
+        })
+        .map_err(|_| Error::Evidence)?;
         let bytes = u64::try_from(payload.len()).map_err(|_| Error::Limit)?;
-        if bytes > d.access().limits.max_result_bytes { return Err(Error::Limit); }
+        if bytes > d.access().limits.max_result_bytes {
+            return Err(Error::Limit);
+        }
         let digest: Hash = Sha256::digest(&payload).into();
         let grant = d.grant();
         let metadata = ResultMetadata {
-            grant, outcome: completion.outcome, evidence, result_sha256: digest, result_bytes: bytes,
-            tokens: completion.tokens, zero_additional_cost: completion.zero_additional_cost,
+            grant,
+            outcome: completion.outcome,
+            evidence,
+            result_sha256: digest,
+            result_bytes: bytes,
+            tokens: completion.tokens,
+            zero_additional_cost: completion.zero_additional_cost,
             // Only the fixed Wire projection was verified, never diagnostics
             // or arbitrary adapter output.
-            redaction_verified: true, effects_resolved: true,
+            redaction_verified: true,
+            effects_resolved: true,
         };
-        Ok((Self { grant, deadline_ms: d.deadline_ms(), payload, digest }, metadata))
+        Ok((
+            Self {
+                grant,
+                deadline_ms: d.deadline_ms(),
+                payload,
+                digest,
+            },
+            metadata,
+        ))
     }
 }

@@ -3,10 +3,20 @@
 use super::{Purpose, Slot, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rotation { Replace, Renew }
+pub enum Rotation {
+    Replace,
+    Renew,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health { Active, Expiring, Expired, Revoked, Uncertain, Deleted }
+pub enum Health {
+    Active,
+    Expiring,
+    Expired,
+    Revoked,
+    Uncertain,
+    Deleted,
+}
 
 /// Local management only. Never serialize this projection to a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +35,10 @@ impl Status {
             State::Pending | State::Uncertain => Health::Uncertain,
             State::Deleted => Health::Deleted,
         };
-        Self { slot: slot.clone(), health }
+        Self {
+            slot: slot.clone(),
+            health,
+        }
     }
 }
 
@@ -35,8 +48,10 @@ impl Status {
 /// material must be renewed by the official provider supervisor instead.
 pub(super) fn valid_replacement(old: &Slot, new: &Slot, mode: Rotation, now: u64) -> bool {
     old.purpose != Purpose::NativeProvider
-        && new.account == old.account && new.purpose == old.purpose
-        && new.locator != old.locator && new.locator != [0;32]
+        && new.account == old.account
+        && new.purpose == old.purpose
+        && new.locator != old.locator
+        && new.locator != [0; 32]
         && old.generation.checked_add(1) == Some(new.generation)
         && new.valid(now)
         && (mode != Rotation::Renew || new.expires_ms > old.expires_ms)
