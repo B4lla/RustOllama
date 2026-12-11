@@ -484,3 +484,5 @@ F14: composición pinned del servicio Linux con broker real de proceso fijado, r
 F14: aprobación pendiente no bloqueante con intent exacto de un uso, polling físico independiente, cancelación EOF/revocación, deadlines separados y revisión Open hasta 120s limitada por evidencia. Falta NativeUi real y lanzador. No compilar/pruebas.
 
 F14: corrección de cierre local tras fallo latched, parcial de tecla cierra sin replay, flags correlacionados con etapa y cleanup de aprobación pendiente; tres funciones de regresión escritas sin ejecutar. Aún falta launcher/NativeUi real, Windows y validación general.
+
+F14: pidfd retenido para UI/daemon y proceso cgroup Linux, observación no bloqueante y retirada requiere salida directa observada; sin fallback PID. Falta lanzador atómico/delegación exclusiva y recuperación tras pérdida de handle. Sin pruebas/build.

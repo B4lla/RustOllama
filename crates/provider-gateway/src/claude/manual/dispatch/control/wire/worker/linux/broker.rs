@@ -3,7 +3,7 @@
 //! The native UI implementation must authenticate actual focus/user presence
 //! and explicitly approve the reviewed target. No default approving backend.
 use super::{Admission,Error as AdmissionError,PeerIdentity};
-use crate::claude::manual::{AttemptId,ProcessRef,os_identity::{self,ProcessState},
+use crate::claude::manual::{AttemptId,ProcessRef,os_identity::pidfd::Retained,
     dispatch::control::{Principal,SessionKey,wire::{Action,Authority,Error,Grant,Intent,OpenGrant}},
     live_surface::{Clock,local_panel::LocalAction}};
 use ai_domain::{EvidenceId,OwnerId};
@@ -26,7 +26,7 @@ pub trait NativeUi {
     fn present_is_live(&mut self)->Result<(),Error>;
 }
 struct State<C:Clock,U:NativeUi>{
-    clock:C,ui:U,owner:OwnerId,uid:u32,process:ProcessRef,executable:PathBuf,
+    clock:C,ui:U,owner:OwnerId,uid:u32,process:ProcessRef,executable:PathBuf,retained:Retained,
     principal:Option<Principal>,last_now:u64,revoked:bool,admitted:bool,
     last_approval:u64,approval_count:usize,last_event:Option<(SessionKey,u64)>,
     pending:Option<(Intent,u64)>,
@@ -50,9 +50,7 @@ impl<C:Clock,U:NativeUi> State<C,U>{
     }
     fn process_live(&self)->Result<(),Error>{
         if self.revoked{return Err(Error::Denied);}
-        let live=os_identity::sample_executable(self.process.pid,&self.executable).map_err(|_|Error::Denied)?;
-        if live.process!=self.process||live.state==ProcessState::ZombieOrDead{return Err(Error::Denied);}
-        Ok(())
+        self.retained.require_alive(Some(&self.executable)).map_err(|_|Error::Denied)
     }
     fn cancel(&mut self)->Result<(),Error>{
         if let Some((intent,_))=self.pending.take(){self.ui.cancel_approval(&intent)?;}
@@ -78,7 +76,8 @@ pub fn bind<C:Clock,U:NativeUi>(clock:C,ui:U,owner:OwnerId,process:ProcessRef,ex
     ->Result<(Admit<C,U>,Broker<C,U>,Revocation<C,U>),Error>{
     let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
     let now=clock.now_ms().map_err(|_|Error::Clock)?;
-    let mut state=State{clock,ui,owner,uid,process,executable,principal:None,last_now:now,
+    let retained=Retained::open(&process,Some(&executable)).map_err(|_|Error::Denied)?;
+    let mut state=State{clock,ui,owner,uid,process,executable,retained,principal:None,last_now:now,
         revoked:false,admitted:false,last_approval:0,approval_count:0,last_event:None,pending:None};
     state.process_live()?;
     state.ui.present_is_live()?;

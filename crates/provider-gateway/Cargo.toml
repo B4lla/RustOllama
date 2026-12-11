@@ -28,14 +28,14 @@ windows-spawn = { version = "=0.1.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service = { version = "=4.1.0", optional = true, default-features = false, features = ["crypto-rust"] }
-rustix = { version = "=1.1.6", features = ["fs", "pty", "termios"], optional = true }
+rustix = { version = "=1.1.6", features = ["event", "fs", "process", "pty", "termios"], optional = true }
 ai-ipc = { path = "../ipc", optional = true }
 
 [features]
 connector-https = ["dep:reqwest"]
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
 linux-credential-store = ["dep:dbus-secret-service"]
-claude-linux-ipc-lab = ["dep:ai-ipc"]
+claude-linux-ipc-lab = ["dep:ai-ipc", "dep:rustix"]
 claude-linux-pty-lab = ["dep:rustix"]
 claude-linux-cgroup-lab = ["dep:rustix"]
 claude-linux-platform-lab = ["claude-linux-cgroup-lab", "claude-linux-pty-lab"]

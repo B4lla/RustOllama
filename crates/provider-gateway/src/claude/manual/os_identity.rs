@@ -243,3 +243,7 @@ mod linux {
 
 #[cfg(all(windows, feature = "claude-windows-observation"))]
 mod windows;
+
+/// Retained kernel process identity, independent of numeric PID recycling.
+#[cfg(all(target_os="linux",any(feature="claude-linux-ipc-lab",feature="claude-linux-cgroup-lab")))]
+pub mod pidfd;

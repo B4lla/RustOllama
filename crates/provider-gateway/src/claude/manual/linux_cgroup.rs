@@ -101,7 +101,7 @@ fn direct_member(group:&File,pid:u32)->Result<bool,Error>{
 pub struct Custody{
     parent:File,group:File,name:String,id:Identity,review:Review,
     plan:GroupPlan,
-    process:Option<ProcessRef>,launch_attempted:bool,stop:Stop,removed:bool,
+    process:Option<ProcessRef>,retained:Option<super::os_identity::pidfd::Retained>,launch_attempted:bool,stop:Stop,removed:bool,
 }
 impl Custody{
     /// Called only after the supervisor has reserved the exact review and
@@ -129,7 +129,7 @@ impl Custody{
         if read_control(&group,"cgroup.type",MAX_EVENTS)?.trim()!="domain"{return Err(Error::Path);}
         let _kill=open_control(&group,"cgroup.kill",OFlags::WRONLY)?;
         journal.created(id)?;
-        Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,launch_attempted:false,stop:Stop::NotRequested,removed:false})
+        Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,retained:None,launch_attempted:false,stop:Stop::NotRequested,removed:false})
     }
     fn check(&self,review:&Review)->Result<(),Error>{
         if self.removed||&self.review!=review{return Err(Error::Correlation);}
@@ -165,7 +165,11 @@ impl Custody{
         if &observed.process!=process||observed.state==ProcessState::ZombieOrDead||
             !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
         self.check(review)?;
-        self.process=Some(process.clone());Ok(())
+        let retained=os_identity::pidfd::Retained::open(process,Some(review.verified.target.executable()))
+            .map_err(|_|Error::Identity)?;
+        if !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
+        retained.require_alive(Some(review.verified.target.executable())).map_err(|_|Error::Identity)?;
+        self.process=Some(process.clone());self.retained=Some(retained);Ok(())
     }
     /// Recheck the exact retained group's live direct member before resume
     /// or input admission. A PID alone is not an owned child handle.
@@ -173,10 +177,11 @@ impl Custody{
         self.check(review)?;
         if self.process.as_ref()!=Some(process)||self.stop!=Stop::NotRequested||
             !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
-        let live=os_identity::sample_executable(process.pid,review.verified.target.executable())
-            .map_err(|_|Error::Identity)?;
-        if &live.process!=process||live.state==ProcessState::ZombieOrDead||
-            !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
+        let retained=self.retained.as_ref().ok_or(Error::Identity)?;
+        if retained.process()!=process{return Err(Error::Identity);}
+        retained.require_alive(Some(review.verified.target.executable())).map_err(|_|Error::Identity)?;
+        if !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
+        retained.require_alive(Some(review.verified.target.executable())).map_err(|_|Error::Identity)?;
         self.check(review)
     }
     pub fn launch_attempted(&self)->bool{self.launch_attempted}
@@ -216,10 +221,11 @@ impl Custody{
             return Err(Error::Correlation);
         }
         if population(&self.group)?!=Population::Empty{return Err(Error::Busy);}
-        if self.process.as_ref().is_some_and(|p|!matches!(os_identity::compare(p),
-            Ok(os_identity::Comparison::Different|os_identity::Comparison::NotObserved)|
-            Ok(os_identity::Comparison::Same(os_identity::Sample{state:ProcessState::ZombieOrDead,..})))){
-            return Err(Error::Unknown);
+        match (&self.process,&self.retained){
+            (Some(p),Some(fd)) if fd.process()==p&&
+                fd.life().map_err(|_|Error::Unknown)?==os_identity::pidfd::Life::Exited=>{},
+            (None,None)=>{},
+            _=>return Err(Error::Unknown),
         }
         self.check(review)?;
         fs::unlinkat(&self.parent,self.name.as_str(),AtFlags::REMOVEDIR).map_err(|_|Error::Unknown)?;

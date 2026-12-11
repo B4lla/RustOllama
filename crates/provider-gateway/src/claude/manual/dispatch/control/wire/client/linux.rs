@@ -4,7 +4,7 @@
 //! trusted launcher, not a wire field or a PID typed by an untrusted client.
 use super::{Client,Operation,Snapshot,MAX_FRAME};
 use super::super::worker::linux::SOCKET_NAME;
-use crate::claude::manual::{ProcessRef,os_identity::{self,Comparison}};
+use crate::claude::manual::{ProcessRef,os_identity::pidfd::Retained};
 use ai_ipc::linux::{checked_directory,local_uid};
 use std::{fs,os::unix::fs::{FileTypeExt,MetadataExt},path::Path,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::UnixStream,time::timeout};
@@ -15,13 +15,7 @@ pub enum Error{Path,Peer,Io,Timeout,Protocol(super::Error)}
 /// The native stream is owned by this object. Exchanges consume self so
 /// cancelling an in-flight future closes the connection rather than
 /// leaving a partial frame or allowing reuse of an ambiguous request.
-pub struct Session{stream:UnixStream,client:Client,daemon:ProcessRef}
-fn same_process(expected:&ProcessRef)->Result<(),Error>{
-    match os_identity::compare(expected){
-        Ok(Comparison::Same(sample)) if sample.state!=os_identity::ProcessState::ZombieOrDead=>Ok(()),
-        _=>Err(Error::Peer),
-    }
-}
+pub struct Session{stream:UnixStream,client:Client,daemon:Retained}
 fn socket_stamp(path:&Path,uid:u32)->Result<(u64,u64,i64,i64),Error>{
     let m=fs::symlink_metadata(path).map_err(|_|Error::Path)?;
     if !m.file_type().is_socket()||m.uid()!=uid||m.mode()&0o777!=0o600||m.nlink()!=1{
@@ -36,16 +30,17 @@ impl Session{
         let dir=checked_directory(dir).map_err(|_|Error::Path)?;
         let uid=local_uid().map_err(|_|Error::Peer)?;
         let path=dir.join(SOCKET_NAME);
-        same_process(&daemon)?;
+        let expected_pid=daemon.pid;
+        let daemon=Retained::open(&daemon,None).map_err(|_|Error::Peer)?;
         let before=socket_stamp(&path,uid)?;
         let stream=timeout(DEADLINE,UnixStream::connect(&path)).await
             .map_err(|_|Error::Timeout)?.map_err(|_|Error::Io)?;
         let cred=stream.peer_cred().map_err(|_|Error::Peer)?;
-        if cred.uid()!=uid||cred.pid().and_then(|p|u32::try_from(p).ok())!=Some(daemon.pid){
+        if cred.uid()!=uid||cred.pid().and_then(|p|u32::try_from(p).ok())!=Some(expected_pid){
             return Err(Error::Peer);
         }
         if socket_stamp(&path,uid)?!=before{return Err(Error::Path);}
-        same_process(&daemon)?;
+        daemon.require_alive(None).map_err(|_|Error::Peer)?;
         Ok(Self{stream,client:Client::new(),daemon})
     }
     pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}
@@ -53,7 +48,7 @@ impl Session{
     /// reads/writes. Any transport, protocol or peer error consumes and drops
     /// self. Never retry a potentially executed effect automatically.
     pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
-        same_process(&self.daemon)?;
+        self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
         let request=self.client.request(operation).map_err(Error::Protocol)?;
         let deadline=if matches!(operation,Operation::Open|Operation::Confirm|Operation::Resume){
             Duration::from_secs(30)
@@ -69,7 +64,7 @@ impl Session{
             self.stream.read_exact(&mut frame[4..]).await.map_err(|_|Error::Io)?;
             Ok::<_,Error>(frame)
         }).await.map_err(|_|Error::Timeout)??;
-        same_process(&self.daemon)?;
+        self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
         self.client.accept(&response).map_err(Error::Protocol)?;
         Ok(self)
     }
