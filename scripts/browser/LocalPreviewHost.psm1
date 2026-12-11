@@ -87,4 +87,64 @@ function Stop-LocalPreviewHost {
     } finally { $Child.Dispose() }
 }
 
-Export-ModuleMember -Function Get-ReviewedPreviewBinary,Start-LocalPreviewHost,Stop-LocalPreviewHost
+# Capture the exact supplied inert/static frame; save only after the host
+# confirms render, process exit and profile cleanup. Never overwrite files.
+function Save-ReviewedPreviewPng {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Sha256,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Frame,
+        [Parameter(Mandatory)][string]$Destination,[switch]$Visual)
+    $binary = Get-ReviewedPreviewBinary -Path $Path -Sha256 $Sha256
+    $utf8 = [Text.UTF8Encoding]::new($false,$true)
+    $payload = $utf8.GetBytes((ConvertTo-Json -InputObject $Frame -Depth 8 -Compress))
+    if ($payload.Length -lt 1 -or $payload.Length -gt 262144) { throw 'Frame fuera de límite.' }
+    if ([IO.File]::Exists($Destination)) { throw 'Selecciona un archivo PNG nuevo.' }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $binary.FullName
+    $info.WorkingDirectory = $binary.DirectoryName
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = $utf8
+    $info.Environment.Clear()
+    foreach ($name in @('SystemRoot','WINDIR','TEMP','TMP','LOCALAPPDATA','USERPROFILE','ProgramFiles','ProgramFiles(x86)','ProgramData','DOTNET_ROOT','DOTNET_ROOT_X64','DOTNET_ROOT_ARM64')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($value) { $info.Environment[$name] = $value }
+    }
+    $info.ArgumentList.Add($(if ($Visual) {'--capture-static'} else {'--capture-preview'}))
+    $child = [Diagnostics.Process]::Start($info)
+    if ($null -eq $child) { throw 'No se inició el host de captura.' }
+    try {
+        $read = $child.StandardOutput.ReadToEndAsync()
+        $err = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $send = $child.StandardInput.BaseStream.WriteAsync($payload,0,$payload.Length)
+        if (-not $send.Wait(3000)) { throw 'El host no recibió el frame.' }
+        $child.StandardInput.Close()
+        if (-not $child.WaitForExit(45000)) { throw 'No se confirmó salida del host de captura.' }
+        if (-not $read.Wait(1000) -or -not $err.Wait(1000) -or $child.ExitCode -ne 0) {
+            throw 'Captura o limpieza del perfil no confirmada.'
+        }
+        $wire = $read.GetAwaiter().GetResult()
+        if ($wire.Length -gt 12MB) { throw 'Recibo de captura fuera de límite.' }
+        $reply = ConvertFrom-Json -InputObject $wire -AsHashtable -Depth 5
+        $expected = if ($Visual) {'static_artifact_viewport_png'} else {'inert_source_viewport_png'}
+        if ($reply['schema'] -ne 1 -or $reply['type'] -cne $expected -or
+            $reply['sha256'] -cnotmatch '^[a-f0-9]{64}
+ -or
+            $reply['bytes'] -lt 45 -or $reply['bytes'] -gt 8MB) { throw 'Recibo PNG inválido.' }
+        $png = [Convert]::FromBase64String($reply['png_base64'])
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($png)).ToLowerInvariant()
+        if ($png.Length -ne $reply['bytes'] -or $hash -cne $reply['sha256']) { throw 'PNG no coincide con su recibo.' }
+        $stream = [IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($png,0,$png.Length) } finally { $stream.Dispose() }
+        return $hash
+    } finally {
+        # An abnormal timeout is not positive cleanup evidence. Do not start
+        # another renderer in the caller until the uncertainty is surfaced.
+        try { $child.StandardInput.Close() } catch {}
+        $child.Dispose()
+    }
+}
+
+Export-ModuleMember -Function Get-ReviewedPreviewBinary,Start-LocalPreviewHost,Stop-LocalPreviewHost,Save-ReviewedPreviewPng

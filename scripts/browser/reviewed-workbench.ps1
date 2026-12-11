@@ -1,13 +1,15 @@
 # Native Windows laboratory UI; no embedded active DOM and no agent access.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Cli,[Parameter(Mandatory)][string]$CliSha256,
-    [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256)
+    [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256,
+    [hashtable]$InitialLoopback)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Usa pwsh -NoProfile -STA en Windows.'
 }
 Import-Module (Join-Path $PSScriptRoot 'ReviewedWorkbench.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'LocalPreviewHost.psm1') -Force
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256
@@ -16,7 +18,7 @@ $form.Text = 'RustOllama · Navegador revisado'
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind='' }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -67,6 +69,7 @@ try {
     $local = New-Button $navigation 'Archivo local'
     $receipt = New-Button $navigation 'Recibo JSON'
     $reset = New-Button $navigation 'Cerrar todo'
+    $localhost = New-Button $navigation 'Localhost'
 
     $onlineBar = New-Bar 1
     $address = New-Input $onlineBar 350 'URL HTTPS completa' 2048
@@ -87,6 +90,9 @@ try {
     $find = New-Button $tools 'Buscar texto'
     $copy = New-Button $tools 'Copiar extracto con hash'
     $openResult = New-Button $tools 'Abrir resultado HTTPS'
+    $preview = New-Button $tools 'Vista fuente'
+    $visual = New-Button $tools 'Vista HTML estática'
+    $capture = New-Button $tools 'Capturar PNG'
 
     $split = [Windows.Forms.SplitContainer]::new()
     $split.Dock = 'Fill'
@@ -122,11 +128,30 @@ try {
         $next.Enabled = $isPage -and ($state.Start+32) -le $state.Total
         $find.Enabled = $isPage
         $copy.Enabled = $isPage -and $state.Total -gt 0
+        $localhost.Enabled = $session.Online
+        $canPreview = $isPage -and $session.Online -and -not $state.PreviewFault
+        $preview.Enabled = $canPreview
+        $capture.Enabled = $canPreview
+        $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
+            ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $openResult.Enabled = $session.Online -and $isSearch -and $results.SelectedIndex -ge 0
         $reload.Enabled = ($isPage -and $state.Origin['type'] -ceq 'imported_local_source') -or
             ($session.Online -and ($isPage -or $isSearch))
     }
+    function Close-Preview {
+        if ($null -eq $state.Preview) { return }
+        $child = $state.Preview
+        $state.Preview = $null
+        try {
+            if ((Stop-LocalPreviewHost $child) -ne 0) { throw 'Salida del renderer no confirmada.' }
+        } catch { $state.PreviewFault = $true; throw }
+    }
     function Send-Command([hashtable]$command) {
+        # No navigation while an old view could remain visible.
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result')) {
+            Close-Preview
+            if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
+        }
         return Invoke-ReviewedWorkbench $session $command
     }
     function Show-Page {
@@ -256,6 +281,119 @@ try {
             $request.Remove('kind')
             $request.op = if ($choice -eq 'Yes') {'import_search'} else {'import_page'}
             Show-Tabs (Send-Command $request)
+        } finally { $dialog.Dispose() }
+    } })
+    function Request-Loopback([bool]$refresh) {
+        $dialog = [Windows.Forms.Form]::new()
+        $dialog.Text = 'Revisar servidor 127.0.0.1'
+        $dialog.Size = [Drawing.Size]::new(520,360)
+        $dialog.StartPosition = 'CenterParent'
+        $fields = @{}
+        try {
+            $p = [Windows.Forms.FlowLayoutPanel]::new()
+            $p.Dock = 'Fill'; $p.FlowDirection = 'TopDown'; $p.WrapContents = $false
+            $p.AutoScroll = $true
+            $dialog.Controls.Add($p)
+            foreach ($key in @('port','route','pid','started_utc_ticks','sha256')) {
+                $label = [Windows.Forms.Label]::new()
+                $label.AutoSize = $true; $label.Text = $key
+                $p.Controls.Add($label)
+                $input = [Windows.Forms.TextBox]::new()
+                $input.Width = 450; $input.MaxLength = 256
+                if ($refresh) {
+                    $originKey = if ($key -eq 'route') {'path'} elseif ($key -eq 'sha256') {'document_sha256'} else {$key}
+                    $input.Text = [string]$state.Origin[$originKey]
+                    $input.ReadOnly = $key -ne 'sha256'
+                }
+                $fields[$key] = $input
+                $p.Controls.Add($input)
+            }
+            $yes = New-Button $p 'Revisar y consultar'
+            $yes.DialogResult = 'OK'
+            $no = New-Button $p 'Cancelar'
+            $no.DialogResult = 'Cancel'
+            $dialog.AcceptButton = $no; $dialog.CancelButton = $no
+            if ($dialog.ShowDialog($form) -ne 'OK') { return }
+            $hash = $fields.sha256.Text
+            if ($hash -cnotmatch '^[a-f0-9]{64}
+        if ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_local_source') {
+            $request = Review-Local $state.Origin['path'] $state.Origin['render_kind']
+            if ($null -ne $request) { $request.op='reload_local'; Show-Tabs (Send-Command $request) }
+        } elseif ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_loopback_source') {
+            Request-Loopback $true
+        } else { Show-Tabs (Send-Command @{op='online_reload'}) }
+    } })
+    $previous.Add_Click({ Run-Ui { Close-Preview; $state.Start=[Math]::Max(1,$state.Start-32); Show-Page } })
+    $next.Add_Click({ Run-Ui { Close-Preview; $state.Start+=32; Show-Page } })
+    $find.Add_Click({ Run-Ui {
+        $found = Send-Command @{op='find_source';query=$findText.Text}
+        if ($found['match_lines'].Count -eq 0) { $status.Text='Sin coincidencias.'; return }
+        Close-Preview
+        $state.Start=[int]$found['match_lines'][0]
+        Show-Page
+        $status.Text = 'Coincidencias: ' + ($found['match_lines'] -join ', ')
+    } })
+    $copy.Add_Click({ Run-Ui {
+        $count = [Math]::Min(32,$state.Total-$state.Start+1)
+        $excerpt = Send-Command @{op='excerpt';start=$state.Start;count=$count}
+        $answer = [Windows.Forms.MessageBox]::Show($form,'Copiar texto no confiable y su procedencia al portapapeles local?','Copiar extracto','YesNo','Question','Button2')
+        if ($answer -eq 'Yes') {
+            [Windows.Forms.Clipboard]::SetText((ConvertTo-Json -InputObject $excerpt -Compress -Depth 12))
+            $status.Text='Extracto copiado. No se ha enviado al modelo.'
+        }
+    } })
+    Show-Tabs (Send-Command @{op='tabs'})
+    if ($null -ne $InitialLoopback -and $InitialLoopback.Count -gt 0) {
+        if (-not $session.Online) { throw 'La captura del servidor requiere el helper revisado.' }
+        Show-Tabs (Send-Command @{op='owned_localhost';port=$InitialLoopback.port;route=$InitialLoopback.route;
+            pid=$InitialLoopback.pid;started_utc_ticks=$InitialLoopback.started_utc_ticks;sha256=$InitialLoopback.sha256})
+    }
+    Update-Controls
+    [Windows.Forms.Application]::Run($form)
+} finally {
+    try { Close-Preview } finally {
+        try { Stop-ReviewedWorkbench $session } finally { $form.Dispose() }
+    }
+}
+) { throw 'Indica el SHA-256 revisado de la respuesta esperada.' }
+            if ($refresh) { Show-Tabs (Send-Command @{op='reload_localhost';sha256=$hash}); return }
+            $request = @{op='owned_localhost';port=[int]$fields.port.Text;route=$fields.route.Text;
+                pid=[long]$fields.pid.Text;started_utc_ticks=[long]$fields.started_utc_ticks.Text;sha256=$hash}
+            Show-Tabs (Send-Command $request)
+        } finally { $dialog.Dispose() }
+    }
+    $localhost.Add_Click({ Run-Ui { Request-Loopback $false } })
+    $preview.Add_Click({ Run-Ui {
+        Close-Preview
+        if ($state.PreviewFault) { throw 'Limpieza no confirmada.' }
+        $frame = Send-Command @{op='preview_frame';start=$state.Start}
+        $state.Preview = Start-LocalPreviewHost -Path $Helper -Sha256 $HelperSha256 -Frame $frame
+    } })
+    $visual.Add_Click({ Run-Ui {
+        Close-Preview
+        if ($state.PreviewFault) { throw 'Limpieza no confirmada.' }
+        $frame = Send-Command @{op='static_frame'}
+        $state.Preview = Start-LocalPreviewHost -Path $Helper -Sha256 $HelperSha256 -Frame $frame -Visual
+    } })
+    $capture.Add_Click({ Run-Ui {
+        Close-Preview
+        if ($state.PreviewFault) { throw 'Limpieza no confirmada.' }
+        $useVisual = $false
+        if ($state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)) {
+            $choice = [Windows.Forms.MessageBox]::Show($form,'Capturar vista HTML estática? No: captura de fuente.','Tipo de captura','YesNoCancel','Question','Button3')
+            if ($choice -eq 'Cancel') { return }
+            $useVisual = $choice -eq 'Yes'
+        }
+        $frame = if ($useVisual) { Send-Command @{op='static_frame'} } else { Send-Command @{op='preview_frame';start=$state.Start} }
+        $dialog = [Windows.Forms.SaveFileDialog]::new()
+        $dialog.Filter = 'PNG|*.png'
+        $dialog.FileName = 'preview.png'
+        try {
+            if ($dialog.ShowDialog($form) -ne 'OK') { return }
+            try {
+                $hash = Save-ReviewedPreviewPng -Path $Helper -Sha256 $HelperSha256 -Frame $frame -Destination $dialog.FileName -Visual:$useVisual
+                $status.Text = "PNG guardado · SHA-256 $hash"
+            } catch { $state.PreviewFault = $true; throw }
         } finally { $dialog.Dispose() }
     } })
     $reload.Add_Click({ Run-Ui {

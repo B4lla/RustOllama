@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string]$PreviewHostSha256,
     [Parameter(Mandatory)][string]$Review,
     [Parameter(Mandatory)][string]$ReviewSha256,
-    [switch]$SmokeTest
+    [switch]$SmokeTest,
+    [string]$WorkbenchRoot
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,11 @@ try {
         ServerStartedUtcTicks = $registration['started_utc_ticks']; PreviewHost = $hostBinary.FullName
         PreviewHostSha256 = $PreviewHostSha256; SmokeTest = $SmokeTest
     }
-    & (Join-Path $PSScriptRoot 'local-viewer.ps1') @viewerArgs
+    if ($WorkbenchRoot -and -not $SmokeTest) {
+        & (Join-Path $PSScriptRoot 'reviewed-workbench.ps1') -Cli $cliBinary.FullName -CliSha256 $CliSha256 -Root $WorkbenchRoot -Helper $hostBinary.FullName -HelperSha256 $PreviewHostSha256 -InitialLoopback $registration
+    } else {
+        & (Join-Path $PSScriptRoot 'local-viewer.ps1') @viewerArgs
+    }
 } finally {
     try {
         try { $supervisor.StandardInput.Close() } catch [IO.IOException] { }
