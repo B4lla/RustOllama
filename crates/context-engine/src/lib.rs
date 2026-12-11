@@ -5,6 +5,8 @@ use ai_domain::{ConversationId, EvidenceId, Observation, OwnerId, ProjectId, Wor
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "browser-context-lab")]
+pub mod browser_ledger;
 pub mod policy;
 pub mod retrieval;
 pub mod text_attachments;

@@ -2,7 +2,6 @@
 //! UI-owned workspace; scope is checked, not authenticated here.
 use super::{failure, receipt, search};
 mod context;
-pub mod ledger;
 use crate::Scope;
 use crate::web_policy::browser::local_view::Panel;
 pub use context::{ContextIntent, ContextSelection};

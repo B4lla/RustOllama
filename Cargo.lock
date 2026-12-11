@@ -58,6 +58,8 @@ name = "ai-context-engine"
 version = "0.0.51"
 dependencies = [
  "ai-domain",
+ "ai-tool-broker",
+ "serde_json",
  "sha2",
 ]
 
@@ -184,7 +186,6 @@ dependencies = [
 name = "ai-tool-broker"
 version = "0.0.51"
 dependencies = [
- "ai-context-engine",
  "ai-domain",
  "serde",
  "serde_json",

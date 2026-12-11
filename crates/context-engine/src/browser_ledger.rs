@@ -1,15 +1,17 @@
 //! F11/F07 local context bridge. Owns the ledger so callers cannot substitute
 //! a ledger belonging to another conversation. This is in-memory and trusted
 //! host only: no prompt assembly, external export, IPC or provider calls.
-use super::{ContextIntent, ContextSelection, Workbench};
-use super::super::failure;
-use crate::{Approval, Policy, Scope};
-use crate::web_policy::browser::local_view::digest;
-use ai_context_engine::{Activity, Binding, Budget, Category, Confidentiality, Item, Ledger};
+use crate::{Activity, Binding, Budget, Category, Confidentiality, Item, Ledger};
+use ai_tool_broker::{Approval, Policy, Scope};
+use ai_tool_broker::web_policy::browser::{local_view::digest, reviewed::workbench::{ContextIntent, ContextSelection, Workbench}};
 use ai_domain::{EvidenceId, Observation};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn failure(message: &str) -> io::Error {
+    io::Error::other(message)
+}
 
 const MAX_BROWSER_ITEMS: usize = 64;
 const MAX_BROWSER_BYTES: usize = 4 * 1024 * 1024;
@@ -51,7 +53,7 @@ impl LocalLedger {
         let conversation = scope.conversation.clone().ok_or_else(|| failure("conversation required"))?;
         let instance = NEXT_LEDGER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| failure("local ledger instance exhausted"))?;
-        let ledger = Ledger::new(ai_context_engine::Scope {
+        let ledger = Ledger::new(crate::Scope {
             owner: scope.owner.clone(),
             workspace: scope.workspace.clone(),
             project: scope.project.clone(),
