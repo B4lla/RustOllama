@@ -294,11 +294,30 @@ pub trait CatalogAuthorization{
     /// This is distinct from authorization of the item itself.
     fn file(&mut self,scope:&Scope,item:&Item,reference:&crate::retrieval::ChunkRef,
         operation:CatalogOperation)->Result<(),Error>;
+    /// A persistent index hit is not a grant. The host checks both the exact
+    /// source/range and current index revision under its live lease at read
+    /// and registration. Existing hosts fail closed until implemented.
+    #[cfg(feature="fts-lab")]
+    fn indexed_file(&mut self,_scope:&Scope,_item:&Item,_reference:&IndexedFile,
+        _operation:CatalogOperation)->Result<(),Error>{Err(Error::Protected)}
+}
+#[cfg(feature="fts-lab")]
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct IndexedFile{
+    hit:crate::persistent_retrieval::Hit,
+    revision:u64,
+}
+#[cfg(feature="fts-lab")]
+impl IndexedFile{
+    pub fn hit(&self)->&crate::persistent_retrieval::Hit{&self.hit}
+    pub fn index_revision(&self)->u64{self.revision}
 }
 #[derive(PartialEq,Eq)]
 struct CatalogEntry{
     record:OriginRecord,
     file:Option<crate::retrieval::ChunkRef>,
+    #[cfg(feature="fts-lab")]
+    indexed:Option<IndexedFile>,
 }
 
 /// Concrete bounded metadata catalog. No source body or absolute file path
@@ -359,8 +378,60 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
                     u64::try_from(last).map_err(|_|Error::Overflow)?))},
         };
         provenance(item,hint.revision,Some(record.clone()))?;
-        self.insert(item,CatalogEntry{record,file:Some(fragment.reference.clone())})
+        self.insert(item,CatalogEntry{record,file:Some(fragment.reference.clone()),
+            #[cfg(feature="fts-lab")] indexed:None})
     }
+
+    /// Connect the F09 SQLite/FTS index to the F07 included-file panel.
+    /// F09 revalidates the live DB revision, source digest, exact row/range
+    /// and current approved source bytes before we bind metadata. This path
+    /// is for direct files only: a PDF/OCR derivative must not be presented
+    /// as physical source-file lines.
+    #[cfg(feature="fts-lab")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_indexed_file(&mut self,session:&Session,id:&str,
+        index:&mut crate::persistent_retrieval::IndexDb,grant:&crate::persistent_retrieval::Grant<'_>,
+        selection:&crate::persistent_retrieval::Selection,hit_index:usize,current_text:&str,
+        max_bytes:usize)->Result<(),Error>{
+        use crate::persistent_retrieval::Error as IndexError;
+        self.check(&session.ledger.scope)?;
+        let item=session.item(id).ok_or(Error::Missing)?;
+        let hint=session.hints.get(id).ok_or(Error::Missing)?;
+        if item.category!=Category::File{return Err(Error::Invalid);}
+        if hint.revision!=Some(session.workspace_revision){return Err(Error::Stale);}
+        let hit=selection.hits().get(hit_index).ok_or(Error::Missing)?;
+        let reference=hit.reference();
+        if grant.scope!=&self.scope||grant.reference!=reference
+            ||reference.original!=reference.indexed||reference.provenance!=[0;32]{
+            return Err(Error::Protected);
+        }
+        let indexed=IndexedFile{hit:hit.clone(),revision:selection.revision()};
+        self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
+        self.authorization.indexed_file(&self.scope,item,&indexed,CatalogOperation::Register)?;
+        let fragment=index.materialize(&self.scope,grant,selection,hit_index,current_text,max_bytes).await
+            .map_err(|e|match e{
+                IndexError::Denied=>Error::Protected,
+                IndexError::Stale|IndexError::Integrity=>Error::Stale,
+                IndexError::Capacity=>Error::Capacity,
+                IndexError::Sql=>Error::Storage,
+                _=>Error::Invalid,
+            })?;
+        if crate::retrieval::content_hash(fragment.as_bytes())!=item.content
+            ||u64::try_from(fragment.len()).map_err(|_|Error::Overflow)?!=item.bytes{
+            return Err(Error::Stale);
+        }
+        // The metadata grant may be revoked while SQLite was being read.
+        self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
+        self.authorization.indexed_file(&self.scope,item,&indexed,CatalogOperation::Register)?;
+        let (first,last)=hit.lines();
+        let record=OriginRecord{content:item.content,origin:item.origin.clone(),revision:hint.revision,
+            detail:Origin::File{relative_label:reference.original.label.as_str().to_owned(),
+                lines:Some((u64::try_from(first).map_err(|_|Error::Overflow)?,
+                    u64::try_from(last).map_err(|_|Error::Overflow)?))}};
+        provenance(item,hint.revision,Some(record.clone()))?;
+        self.insert(item,CatalogEntry{record,file:None,indexed:Some(indexed)})
+    }
+
     /// Non-file metadata must come from the trusted skill/instruction or
     /// attachment catalog. Files can only be bound via the exact F09 path.
     pub fn bind_metadata(&mut self,session:&Session,id:&str,record:OriginRecord)->Result<(),Error>{
@@ -370,7 +441,7 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
         if item.category==Category::File{return Err(Error::Protected);}
         self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
         provenance(item,hint.revision,Some(record.clone()))?;
-        self.insert(item,CatalogEntry{record,file:None})
+        self.insert(item,CatalogEntry{record,file:None,#[cfg(feature="fts-lab")] indexed:None})
     }
 }
 impl<A:CatalogAuthorization> PanelAccess for OriginCatalog<A>{
@@ -385,6 +456,10 @@ impl<A:CatalogAuthorization> PanelAccess for OriginCatalog<A>{
         if entry.record.content!=item.content||entry.record.origin!=item.origin{return Err(Error::Stale);}
         if let Some(reference)=&entry.file{
             self.authorization.file(scope,item,reference,CatalogOperation::Read)?;
+        }
+        #[cfg(feature="fts-lab")]
+        if let Some(reference)=&entry.indexed{
+            self.authorization.indexed_file(scope,item,reference,CatalogOperation::Read)?;
         }
         Ok(Some(entry.record.clone()))
     }
