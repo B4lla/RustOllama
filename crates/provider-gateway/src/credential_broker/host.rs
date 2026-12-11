@@ -4,10 +4,10 @@
 //! module does not obtain OS identity, mTLS or a cross-process lease.
 //! Do not expose this service directly as IPC; callers must authenticate
 //! users, peers and live observations before invoking it.
-use super::{Access, Dispatch, Error as BrokerError, Grant, Hash, Live, Node, Operation, Outcome, Review,
+use super::{Access, CredentialRef, Dispatch, Error as BrokerError, Grant, Hash, Live, Node, Operation, Outcome, Review,
     connector_adapter, git_adapter, native_adapter, maintenance, remote_result, supervised,
     journal::{DurableBroker, JournalError}};
-use crate::credential_vault::{OsStore, Slot, Secret, journal::DurableVault, lifecycle::Rotation};
+use crate::credential_vault::{OsStore, Purpose, Slot, Secret, journal::DurableVault, lifecycle::{Rotation, Health, Status}};
 use ai_domain::{EvidenceId, JobId};
 use crate::AccountKey;
 use std::{sync::Arc, time::Duration};
@@ -17,6 +17,29 @@ use tokio::sync::{Mutex, watch};
 pub enum Error { Authority(JournalError), Unanchored, Recovery, Clock, StopFailed, Configuration }
 impl From<JournalError> for Error {
     fn from(e: JournalError) -> Self { Self::Authority(e) }
+}
+
+/// Authenticated principal-local metadata. A revoked account cannot
+/// select even a still-present slot. No secret bytes or remote endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInventory {
+    pub account: AccountKey,
+    pub revoked: bool,
+    pub available: bool,
+    pub slots: Vec<Status>,
+}
+
+/// A linear, revision-bound review of physical removal of local Git and
+/// connector credentials. Official native session logout is separate.
+/// No serialization or automatic retry.
+pub struct AccountCleanup {
+    account: AccountKey,
+    revisions: (u64, u64),
+    slots: Vec<Slot>,
+}
+impl AccountCleanup {
+    pub fn account(&self) -> &AccountKey { &self.account }
+    pub fn slots(&self) -> &[Slot] { &self.slots }
 }
 
 /// No mutable journal references are exposed. A single host lock serializes
@@ -41,8 +64,92 @@ impl<B: OsStore> Service<B> {
     pub fn available(&self) -> bool { self.broker.available() }
     pub fn dispatch_held(&self) -> bool { self.broker.dispatch_held() }
     pub fn revisions(&self) -> (u64, u64) { (self.broker.revision(), self.vault.revision()) }
-    pub fn inspect(&self, now: u64, warning_ms: u64) -> Result<Vec<crate::credential_vault::lifecycle::Status>, Error> {
-        self.vault.inspect(now, warning_ms).map_err(|_| Error::Authority(JournalError::Vault))
+    /// In-memory display only. For management decisions verify both
+    /// anchors using account_inventory/plan_account_cleanup first.
+    pub fn inspect(&self, now: u64, warning_ms: u64) -> Result<Vec<Status>, Error> {
+        let mut slots = self.vault.inspect(now, warning_ms).map_err(|_| Error::Authority(JournalError::Vault))?;
+        for entry in &mut slots {
+            if matches!(entry.health, Health::Active | Health::Expiring | Health::Expired)
+                && (self.broker.account_revoked(&entry.slot.account)
+                    || self.broker.locator_revoked(entry.slot.locator)) {
+                entry.health = Health::Revoked;
+            }
+        }
+        Ok(slots)
+    }
+
+    fn check_account(&self, account: &AccountKey) -> Result<(), Error> {
+        if &account.owner != self.broker.owner() {
+            return Err(JournalError::Broker(BrokerError::Scope).into());
+        }
+        Ok(())
+    }
+
+    /// Verified, scoped inventory includes tombstones for generation history.
+    /// Available reflects the principal, not provider login or network state.
+    pub async fn account_inventory(&mut self, now: u64, account: &AccountKey, warning_ms: u64)
+        -> Result<AccountInventory, Error> {
+        self.check_account(account)?;
+        self.verify().await?;
+        let slots = self.inspect(now, warning_ms)?.into_iter()
+            .filter(|status| &status.slot.account == account).collect();
+        Ok(AccountInventory { account: account.clone(), revoked: self.broker.account_revoked(account),
+            available: self.broker.available(), slots })
+    }
+
+    /// Resolve exactly one current local slot, without reading secret bytes.
+    /// No implicit default account, cross-purpose substitution or provider
+    /// OAuth/session handling. The resulting reference is NOT authorization:
+    /// review/issue/redeem must still validate fresh live evidence.
+    pub async fn select_credential(&mut self, now: u64, account: &AccountKey, purpose: Purpose)
+        -> Result<CredentialRef, Error> {
+        let inventory = self.account_inventory(now, account, 0).await?;
+        if inventory.revoked || !inventory.available || self.broker.dispatch_held()
+            || purpose == Purpose::NativeProvider {
+            return Err(JournalError::Broker(BrokerError::Denied).into());
+        }
+        let mut candidates = inventory.slots.iter().filter(|s| s.slot.purpose == purpose
+            && matches!(s.health, Health::Active | Health::Expiring));
+        let slot = &candidates.next().ok_or(JournalError::Vault)?.slot;
+        if candidates.next().is_some() { return Err(JournalError::Vault.into()); }
+        let service = match purpose {
+            Purpose::Git => super::Service::Git,
+            Purpose::Connector => super::Service::Connector,
+            Purpose::NativeProvider => return Err(JournalError::Vault.into()),
+        };
+        let reference = CredentialRef { id: slot.locator, generation: slot.generation,
+            account: account.clone(), service };
+        if !self.vault.is_current(&reference, now) { return Err(JournalError::Vault.into()); }
+        Ok(reference)
+    }
+
+    /// Review only after durable account revocation and no outstanding
+    /// dispatch or vault intent. This never accesses the OS store.
+    pub async fn plan_account_cleanup(&mut self, now: u64, account: &AccountKey) -> Result<AccountCleanup, Error> {
+        let inventory = self.account_inventory(now, account, 0).await?;
+        if !inventory.revoked || self.broker.dispatch_held() || self.vault.pending().is_some() {
+            return Err(JournalError::Busy.into());
+        }
+        let slots = inventory.slots.into_iter().filter(|status|
+            status.health != Health::Deleted && status.slot.purpose != Purpose::NativeProvider)
+            .map(|status| status.slot).collect();
+        Ok(AccountCleanup { account: account.clone(), revisions: self.revisions(), slots })
+    }
+
+    /// Consume the exact reviewed plan. Each slot is journaled and verified
+    /// separately. On any failure stop, keep durable revocation, and require
+    /// a new inventory/review (and recovery if necessary). Not atomic across
+    /// the OS store; earlier verified deletions remain committed.
+    pub async fn cleanup_account(&mut self, now: u64, plan: AccountCleanup, confirmed: bool)
+        -> Result<usize, Error> {
+        if !confirmed { return Err(JournalError::Broker(BrokerError::Denied).into()); }
+        let current = self.plan_account_cleanup(now, &plan.account).await?;
+        if plan.revisions != current.revisions || plan.slots != current.slots {
+            return Err(JournalError::Stale.into());
+        }
+        let count = plan.slots.len();
+        for slot in &plan.slots { self.remove(now, slot, true).await?; }
+        Ok(count)
     }
 
     fn fail_closed(&mut self) {
@@ -204,6 +311,7 @@ impl<B: OsStore> Service<B> {
         Ok(self.broker.remove_vault(&mut self.vault, now, slot, confirmed).await?)
     }
     pub async fn revoke_account(&mut self, now: u64, account: &AccountKey) -> Result<Vec<Grant>, Error> {
+        self.check_account(account)?;
         self.verify().await?;
         let result = self.broker.revoke_account(now, account).await;
         self.broker.signal_stops();

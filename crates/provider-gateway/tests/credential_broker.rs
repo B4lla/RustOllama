@@ -904,6 +904,94 @@ mod durable_vault_tests {
         assert_eq!(store.0.borrow().len(),1);
     }
     #[tokio::test]
+    async fn account_inventory_selects_exact_purpose_and_projects_revocation() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        let a=access();let git=slot(&a);let mut connector=git.clone();
+        connector.locator=[82;32];connector.purpose=v::Purpose::Connector;
+        let mut other=git.clone();other.locator=[83;32];other.account=account("other");
+        h.create(1,git.clone(),secret(),true).await.unwrap();
+        h.create(1,connector.clone(),secret(),true).await.unwrap();
+        h.create(1,other.clone(),secret(),true).await.unwrap();
+        let inv=h.account_inventory(2,&git.account,0).await.unwrap();
+        assert_eq!(inv.slots.len(),2);assert!(!inv.revoked);
+        assert_eq!(h.select_credential(2,&git.account,v::Purpose::Git).await.unwrap(),a.credential);
+        let selected=h.select_credential(2,&git.account,v::Purpose::Connector).await.unwrap();
+        assert_eq!(selected.id,connector.locator);assert_eq!(selected.service,c::Service::Connector);
+        assert!(h.select_credential(2,&git.account,v::Purpose::NativeProvider).await.is_err());
+        assert!(h.select_credential(100,&git.account,v::Purpose::Git).await.is_err());
+        // Inspection does not mutate or advance the durable clocks.
+        h.revoke_account(3,&git.account).await.unwrap();
+        let inv=h.account_inventory(3,&git.account,0).await.unwrap();
+        assert!(inv.revoked);assert!(inv.slots.iter().all(|s|s.health==v::lifecycle::Health::Revoked));
+        assert!(h.select_credential(3,&git.account,v::Purpose::Git).await.is_err());
+        assert_eq!(h.select_credential(3,&other.account,v::Purpose::Git).await.unwrap().id,other.locator);
+        assert_eq!(store.0.borrow().len(),3);
+    }
+
+    #[tokio::test]
+    async fn account_cleanup_requires_revocation_review_and_exact_revision() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        let git=slot(&access());let mut connector=git.clone();
+        connector.locator=[82;32];connector.purpose=v::Purpose::Connector;
+        let mut other=git.clone();other.locator=[83;32];other.account=account("other");
+        h.create(1,git.clone(),secret(),true).await.unwrap();
+        h.create(1,connector,secret(),true).await.unwrap();
+        assert!(h.plan_account_cleanup(1,&git.account).await.is_err());
+        h.revoke_account(2,&git.account).await.unwrap();
+        let plan=h.plan_account_cleanup(2,&git.account).await.unwrap();
+        assert_eq!(plan.slots().len(),2);
+        assert!(h.cleanup_account(2,plan,false).await.is_err());
+        let stale=h.plan_account_cleanup(2,&git.account).await.unwrap();
+        h.create(3,other.clone(),secret(),true).await.unwrap();
+        assert!(matches!(h.cleanup_account(3,stale,true).await,
+            Err(c::host::Error::Authority(c::journal::JournalError::Stale))));
+        assert_eq!(store.0.borrow().len(),3);
+        let plan=h.plan_account_cleanup(3,&git.account).await.unwrap();
+        assert_eq!(h.cleanup_account(3,plan,true).await.unwrap(),2);
+        let inv=h.account_inventory(3,&git.account,0).await.unwrap();
+        assert!(inv.revoked);assert!(inv.slots.iter().all(|s|s.health==v::lifecycle::Health::Deleted));
+        assert_eq!(store.0.borrow().len(),1);
+        assert!(h.select_credential(3,&other.account,v::Purpose::Git).await.is_ok());
+        let empty=h.plan_account_cleanup(3,&git.account).await.unwrap();
+        assert_eq!(h.cleanup_account(3,empty,true).await.unwrap(),0);
+    }
+
+    #[tokio::test]
+    async fn account_management_rejects_foreign_owner_and_unresolved_dispatch() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        let a=access();let l=live(&a);let s=slot(&a);
+        let mut foreign=s.account.clone();foreign.owner=OwnerId::parse("different").unwrap();
+        let rev=h.revisions();
+        assert!(h.account_inventory(1,&foreign,0).await.is_err());
+        assert!(h.revoke_account(1,&foreign).await.is_err());
+        assert_eq!(h.revisions(),rev);
+        h.create(1,s.clone(),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+        let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=h.redeem(3,g,a.node,&l).await.unwrap();
+        h.revoke_account(4,&s.account).await.unwrap();
+        assert!(h.dispatch_held());assert!(h.plan_account_cleanup(4,&s.account).await.is_err());
+        assert_eq!(store.0.borrow().len(),1);
+        h.reconcile(5,&g,ev("cleaned"),true,true,true).await.unwrap();
+        let plan=h.plan_account_cleanup(5,&s.account).await.unwrap();
+        assert_eq!(h.cleanup_account(5,plan,true).await.unwrap(),1);
+        assert!(store.0.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_inventory_refuses_tampered_anchor() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store).await;
+        let s=slot(&access());h.create(1,s.clone(),secret(),true).await.unwrap();
+        sqlx::query("UPDATE credential_registry SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        assert!(h.account_inventory(2,&s.account,0).await.is_err());
+        assert!(!h.available());
+    }
+
+    #[tokio::test]
     async fn host_checks_both_anchors_before_effects() {
         let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
         let mut h=anchored_service(&p,&anchor,store.clone()).await;

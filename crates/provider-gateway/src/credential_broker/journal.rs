@@ -315,6 +315,9 @@ impl DurableBroker {
     pub(crate) fn recovery_evidence_available(&self, evidence: &EvidenceId) -> bool {
         !self.broker.evidence.contains(evidence.as_str()) && self.broker.evidence.len() < MAX_EVIDENCE
     }
+    pub(crate) fn account_revoked(&self, account: &AccountKey) -> bool {
+        self.broker.revoked_accounts.contains(&account_index(account))
+    }
     pub(crate) fn locator_revoked(&self, locator: Hash) -> bool {
         self.broker.revoked_credentials.contains(&locator)
     }
@@ -790,6 +793,7 @@ impl DurableBroker {
     }
     pub async fn revoke_account(&mut self, now: u64, account: &AccountKey) -> Result<Vec<Grant>, JournalError> {
         self.healthy()?;
+        if &account.owner != self.owner() { return Err(JournalError::Invalid); }
         let stops = self.broker.revoke_account(now, account)?;
         self.persist().await?;
         Ok(stops)
