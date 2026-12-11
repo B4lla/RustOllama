@@ -1,0 +1,37 @@
+name: PR14 diagnostics (uncommitted lockfile)
+on:
+  push:
+    branches:
+      - feature/f19c-d-workspace-sync-tests
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pr14-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/feature/f19c-d-workspace-sync-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
+      - name: Generate diagnostic lockfile (not the official validation gate)
+        run: |
+          cargo +1.85.1 generate-lockfile
+          sha256sum Cargo.lock
+      - name: Retain diagnostic lockfile for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr14-diagnostic-lockfile
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+      - name: Compile workspace and node-agent tests
+        run: cargo +1.85.1 check --locked -p ai-workspace -p ai-node-agent --tests
+      - name: Test workspace and node-agent
+        run: cargo +1.85.1 test --locked -p ai-workspace -p ai-node-agent

@@ -152,6 +152,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F19c laboratorio: índice de integridad de backups completos en intent, cuota conservadora por control y lease vigente en publicación; una prueba escrita no ejecutada. GC, cuota común F04 y validación pendientes.
 - [x] F19c laboratorio: altas, bajas, binarios y modo ejecutable Unix en padres existentes con backups persistentes y rollback explícito; dos pruebas escritas no ejecutadas. Sin cambios estructurales ni atomicidad multi-file.
 - [x] F19c laboratorio: recuperar checkpoints F04 de lote UTF-8 y rollback explícito del subconjunto aplicado con preflight/postflight; una prueba nueva y una ampliada, no ejecutadas.
+- [ ] Validación PR14: obtener lockfile del diagnóstico de rama, revisar graph y corregir errores reales de check/test. Workflow independiente, gate oficial sin cambios.
 - [ ] Validación PR14: regenerar Cargo.lock con Cargo y revisar graph de dependencias; CI run 48821218768 falla antes de compilar en Windows/Ubuntu.
 - [x] F19c laboratorio: intent durable de aplicación y clasificación de estados tras reabrir, cierre explícito Before/After; una prueba escrita no ejecutada. Sin recuperación automática ni journal de batch completo.
 - [x] F19c laboratorio: aplicar reemplazos UTF-8 existentes al source con locks/checkpoints F04 y rollback explícito; dos pruebas escritas no ejecutadas. Add/delete/binario, atomicidad multi-file y Windows pendientes.
