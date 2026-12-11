@@ -61,6 +61,7 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     if !host_authorized{return Err(Error::Denied);}
     installed(manager,binding,entry)?;
     let now=clock(host,deadline)?;
+    book.preflight_login(manager,binding,now,true).map_err(Error::OAuth)?;
     // Bind before constructing redirect, and invalidate previous exposures
     // before browser/network. No implicit reuse of an old account epoch.
     let listener=oauth_loopback::Listener::bind(true).await.map_err(Error::Loopback)?;
@@ -79,10 +80,21 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     let post=http::token_post(remote,&request,binding,clock(host,deadline)?,&answers,selected).map_err(Error::Http)?;
     let a=ask(host,policy,post.request(),&format!("POST exact token exchange to {} via {}",post.endpoint(),post.peer()),deadline)?;
     drop(post);
-    let token=http::exchange(remote,request,binding,&answers,selected,policy,a,||host.current(),cancel()).await.map_err(Error::Http)?;
-    let now=clock(host,deadline)?;
+    let dispatched=clock(host,deadline)?;
+    let result=http::exchange(remote,request,binding,&answers,selected,policy,a,||host.current(),cancel()).await;
+    let token=match result{
+        Ok(t)=>t,
+        Err(e)=>{book.lose_login(manager,binding,dispatched,true).map_err(Error::OAuth)?;return Err(Error::Http(e));}
+    };
+    let now=match clock(host,deadline){
+        Ok(t) if t>=dispatched=>t,
+        _=>{book.lose_login(manager,binding,dispatched,true).map_err(Error::OAuth)?;return Err(Error::Expired);}
+    };
     installed(manager,binding,entry)?;
-    book.admit(manager,binding,token,now,true,false).map_err(Error::OAuth)?;
+    if let Err(e)=book.admit(manager,binding,token,now,true,false){
+        book.lose_login(manager,binding,now,true).map_err(Error::OAuth)?;
+        return Err(Error::OAuth(e));
+    }
     book.view(binding,now).map_err(Error::OAuth)
 }
 /// Discover on a live account from Book. The caller must choose the exact
@@ -126,4 +138,101 @@ pub fn publish(manager:&mut ConnectorManager,book:&mut Book,binding:&oauth::Bind
         ||reviewed.iter().any(|t|!upper_allows(&target.binding,t)){return Err(Error::Denied);}
     let expires=book.token(manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?.expires();
     snapshot.publish_until(manager,target,reviewed,expected,now,expires,true).map_err(Error::Mcp)
+}
+
+async fn exchange_refresh<H,C,F>(binding:&oauth::Binding,plan:oauth::RefreshPlan,remote:&RemotePolicy,
+    policy:&Policy,deadline:u64,host:&mut H,mut cancel:F)->Result<oauth::Token>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    let a=ask(host,policy,plan.request(),"Authorize exact reviewed refresh rotation",deadline)?;
+    let request=plan.authorize(policy,a,binding,clock(host,deadline)?).map_err(Error::OAuth)?;
+    let dns=http::token_dns(remote,&request,binding,clock(host,deadline)?).map_err(Error::Http)?;
+    let(answers,selected)=resolve(host,policy,dns,&format!("Resolve refresh endpoint {}",request.endpoint()),deadline,cancel()).await?;
+    let post=http::token_post(remote,&request,binding,clock(host,deadline)?,&answers,selected).map_err(Error::Http)?;
+    let a=ask(host,policy,post.request(),&format!("POST exact refresh rotation to {} via {}",post.endpoint(),post.peer()),deadline)?;
+    drop(post);
+    http::exchange(remote,request,binding,&answers,selected,policy,a,||host.current(),cancel()).await.map_err(Error::Http)
+}
+/// Refresh consumes old token and invalidates exposures first. No fallback
+/// or repeated refresh after ambiguity. Host journals before calling.
+pub async fn refresh<H,C,F>(manager:&mut ConnectorManager,book:&mut Book,binding:&oauth::Binding,
+    remote:&RemotePolicy,policy:&Policy,deadline:u64,host:&mut H,host_authorized:bool,cancel:F)
+    ->Result<oauth::custody::View>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    if !host_authorized{return Err(Error::Denied);}
+    let started=clock(host,deadline)?;
+    let plan=book.begin_refresh(manager,binding,started,true).map_err(Error::OAuth)?;
+    let request=plan.request().fingerprint;
+    let result=exchange_refresh(binding,plan,remote,policy,deadline,host,cancel).await;
+    let now=host.current().filter(|t|*t>=started);
+    match (result,now){
+        (Ok(token),Some(t)) if t<deadline=>{
+            if let Err(e)=book.finish_refresh(manager,binding,token,t,true){
+                book.fail_refresh(binding,request,t).map_err(Error::OAuth)?;
+                return Err(Error::OAuth(e));
+            }
+            book.view(binding,t).map_err(Error::OAuth)
+        },
+        (Err(e),t)=>{
+            book.fail_refresh(binding,request,t.unwrap_or(started)).map_err(Error::OAuth)?;
+            Err(e)
+        },
+        (_,t)=>{
+            book.fail_refresh(binding,request,t.unwrap_or(started)).map_err(Error::OAuth)?;
+            Err(Error::Expired)
+        },
+    }
+}
+#[derive(Debug)]
+pub struct Disconnected{
+    pub local:oauth::custody::State,
+    pub remote_requested:bool,
+    pub statuses:Vec<oauth::revocation::Status>,
+}
+/// Local exposure is withdrawn before optional remote revocation. Each
+/// token is sent once, only against the exact retired account epoch.
+/// Never claim remote acknowledgement from a local-only logout.
+pub async fn disconnect<H,C,F>(manager:&mut ConnectorManager,book:&mut Book,binding:&oauth::Binding,
+    remote:&RemotePolicy,policy:&Policy,deadline:u64,host:&mut H,host_authorized:bool,remote_requested:bool,
+    mut cancel:F)->Result<Disconnected>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    if !host_authorized{return Err(Error::Denied);}
+    let started=clock(host,deadline)?;
+    let Some(mut batch)=book.disconnect(manager,binding,started,true,remote_requested).map_err(Error::OAuth)? else{
+        let local=book.view(binding,started).map_err(Error::OAuth)?.state;
+        return Ok(Disconnected{local,remote_requested,statuses:Vec::new()});
+    };
+    let id=batch.id();
+    let mut last=started;
+    let work:Result<()>=async{
+        loop{
+            let now=clock(host,deadline)?;
+            if now<last||!book.revocation_live(binding,id,now){return Err(Error::Stale);}
+            last=now;
+            let Some((kind,request))=batch.next(binding,now).map_err(Error::OAuth)? else{break;};
+            let a=ask(host,policy,&request,&format!("Revoke {:?} token for retired account {}",kind,binding.account),deadline)?;
+            let now=clock(host,deadline)?;
+            if now<last||!book.revocation_live(binding,id,now){return Err(Error::Stale);}
+            last=now;
+            let attempt=batch.authorize_next(binding,policy,a,now,true).map_err(Error::OAuth)?;
+            let dns=http::revocation::plan_dns(remote,&attempt,binding,now).map_err(Error::Http)?;
+            let(answers,selected)=resolve(host,policy,dns,&format!("Resolve revocation endpoint {}",attempt.endpoint()),deadline,cancel()).await?;
+            let post=http::revocation::plan_post(remote,&attempt,binding,clock(host,deadline)?,&answers,selected).map_err(Error::Http)?;
+            let a=ask(host,policy,post.request(),&format!("POST exact revocation to {} via {selected}:443",post.endpoint()),deadline)?;
+            drop(post);
+            let receipt=http::revocation::send(remote,attempt,binding,&answers,selected,policy,a,|batch_id|{
+                let now=host.current().filter(|n|*n>=last&&*n<deadline)?;
+                if batch_id!=id||!book.revocation_live(binding,id,now){return None;}
+                last=now;Some(now)
+            },cancel()).await;
+            let t=host.current().filter(|n|*n>=last).unwrap_or(last);
+            last=t;
+            batch.finish(receipt,t).map_err(Error::OAuth)?;
+            // No replay or automatic second operation after uncertain result.
+            if batch.statuses().iter().any(|s|s.outcome==oauth::revocation::Outcome::Unknown){return Err(Error::Stale);}
+        }
+        Ok(())
+    }.await;
+    if work.is_err(){batch.abandon(last).map_err(Error::OAuth)?;}
+    let local=book.finish_revocation(binding,&batch,last).map_err(Error::OAuth)?;
+    Ok(Disconnected{local,remote_requested,statuses:batch.statuses()})
 }

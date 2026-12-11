@@ -124,3 +124,5 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Orquestación OAuth y descubrimiento
 
 Módulo connector_session bajo features mcp-http-lab + oauth-loopback-lab: connect, discover y publish enlazan flujo OAuth PKCE y custodia Book con transporte tools/list, revisión de schemas y modos Off. Host proporciona consentimiento real, UI privada para browser, política/clock/fence y cancelación; ninguna credencial devuelta al usuario/agent, ninguna ejecución automática. Metadata verificada y registro de cliente siguen siendo requisitos; journal de credenciales, persistencia, revocación y host productivo pendientes.
+
+connector_session::refresh y disconnect consumen custodia viva; rotación y revocación requieren aprobación separada por efecto y no se reintentan si son inciertas. El resultado distingue logout local y respuestas RFC7009 por token. Login preflight y fence de exchange incierto impiden reusar epoch. Vault estacionado, journal durable y UI pendientes.

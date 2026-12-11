@@ -60,6 +60,27 @@ impl Book {
         if &s.binding != b { return Err(Error::Stale); }
         Ok(s)
     }
+    /// Reject occupied, stale or uncertain epochs before browser/network.
+    /// Caller holds exclusive account authority across preflight/admit.
+    pub fn preflight_login(&mut self,manager:&ConnectorManager,b:&Binding,now:u64,host_authorized:bool)->Result<(),Error>{
+        self.observe(now)?;
+        self.installed(manager,b)?;
+        if !host_authorized{return Err(Error::Denied);}
+        match self.slots.get(&key(b)){
+            Some(s) if b.account_epoch<=s.binding.account_epoch=>Err(Error::Stale),
+            Some(s) if !matches!(&s.state,SlotState::Disconnected)=>Err(Error::Denied),
+            None if self.slots.len()>=MAX_ACCOUNTS=>Err(Error::Capacity),
+            _=>Ok(()),
+        }
+    }
+    /// Fence a login whose token exchange may have taken effect, without
+    /// retaining its code/token or allowing a same-epoch replay.
+    pub fn lose_login(&mut self,manager:&mut ConnectorManager,b:&Binding,now:u64,host_authorized:bool)->Result<(),Error>{
+        self.preflight_login(manager,b,now,host_authorized)?;
+        manager.disconnect(&key(b)).map_err(|_|Error::Denied)?;
+        self.slots.insert(key(b),Slot{binding:b.clone(),state:SlotState::Uncertain});
+        Ok(())
+    }
     /// Fresh login only; a retired account epoch cannot be resurrected.
     /// New epoch after uncertainty needs explicit host reconciliation.
     pub fn admit(&mut self, manager: &mut ConnectorManager, b: &Binding, token: Token,

@@ -17,3 +17,7 @@ Pendiente discovery HTTP de metadata, SSE/legacy, vault/revocación remota, UI/d
 ## Orquestación de sesión OAuth
 
 connector_session::connect (features mcp-http-lab + oauth-loopback-lab) enlaza instalación revisada, listener, Plan PKCE, aprobación browser, callback exacto, autorización exchange, DNS/POST y admisión de Token en Book. Host real debe mantener fence autenticado, journal de intención/resultado e incertidumbre, política viva y UI de consentimiento; no se registra cliente ni se inventa metadata/credenciales. No retry automático, token no sale de Book. No integra aún el journal del broker PR #18 ni persistencia/vault; sin compilación/validación manual.
+
+## Renovación y desconexión integradas
+
+preflight_login rechaza epoch ocupado/retirado/incertidumbre antes de abrir browser; lose_login conserva fence local incierto si exchange ya pudo efectuarse. connector_session::refresh enlaza begin_refresh/rotación/transport/finish, retira exposures previos, error deja incertidumbre sin replay. disconnect retira exposición antes de batch RFC7009, autoriza cada token/DNS/POST, correlaciona receipt y epoch, abandona operaciones pendientes ante incertidumbre y devuelve estados por token (sin secretos ni afirmar revocación total). No elimina vault estacionado ni sustituye journal de efectos de PR #18; host debe mantener fence y autoridad. Sin compilación/validación manual.

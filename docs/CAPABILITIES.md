@@ -134,3 +134,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: CLI hardware-fit con requisitos host/device de evidencia exacta, comparación por equipo, contexto y faltantes, resultado condicional; sin benchmark/probe ni reserva real.
 
 - F17: orquestación host foreground de OAuth PKCE/loopback/exchange/Book y descubrimiento stateless MCP con publish de schemas revisados acotado por vigencia token; sin journal productivo, UI ni validación real.
+
+- F17: orquestación refresh/disconnect desde Book, invalidación de exposición, fence de login incierto y revocación por token sin replay; journal/vault/host productivo pendientes.
