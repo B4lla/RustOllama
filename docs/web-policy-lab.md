@@ -224,3 +224,7 @@ Operaciones adicionales:
 ```
 
 `online_page` recibe url HTTPS y media text/html o text/plain. `online_reload` deriva la identidad de la pestaña actual, no acepta URL alternativa. `online_result` deriva la URL exacta del resultado. Denegación, recibo inconsistente o revisión obsoleta no cambian la pestaña ni su historial. Atrás/adelante nunca realizan tráfico. El modo reviewed-workbench sigue sin transporte. No hay DOM activo, egress para IA, autenticación de daemon ni aislamiento OS de producción. Las pruebas de transporte simulado están escritas; no ejecutadas en este incremento.
+
+## Ventana unificada del navegador revisado (Windows)
+
+`pwsh -NoProfile -STA -File scripts/browser/reviewed-workbench.ps1 -Cli <exe> -CliSha256 <sha256> -Root <absolute-root>` abre la ventana offline. Para habilitar HTTPS de laboratorio, añade `-Helper <exe> -HelperSha256 <sha256>`. No hay instancia SearXNG configurada por defecto. Las páginas se muestran como texto inerte; los resultados sólo se abren al pulsar el botón explícito y aceptar ambos diálogos. Las pestañas, historial, importación local con hash revisado, recarga, búsqueda literal, paginación y copia de extractos usan la sesión JSONL única. La ventana espera de forma síncrona la operación de red acotada; no se puede navegar durante ella. Al cerrar, finaliza el cliente; el puente intenta cerrar su árbol si no responde. No sustituye a un sandbox OS ni al workbench de producción.
