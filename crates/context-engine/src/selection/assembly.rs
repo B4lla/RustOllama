@@ -58,6 +58,7 @@ impl Rendered {
 /// Admitted local prompt. The host still owns the lease through dispatch.
 pub struct LocalPrompt {
     admission: Assembly,
+    #[cfg(feature = "llama-http")]
     review: AssemblyReview,
     bytes: Vec<u8>,
 }
@@ -188,7 +189,7 @@ impl Session {
                 if *value == admission.input_tokens && evidence == &review.count_evidence) {
             return Err(Error::Stale);
         }
-        Ok(LocalPrompt { admission, review: review.clone(), bytes: rendered.bytes })
+        Ok(LocalPrompt { admission, #[cfg(feature = "llama-http")] review: review.clone(), bytes: rendered.bytes })
     }
 
     /// Model limit and effective input limit are deliberately distinct.

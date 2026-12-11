@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod recall;
 pub mod panel;
+pub mod dashboard;
 pub mod configuration;
 pub mod durable;
 #[cfg(feature = "llama-http")]

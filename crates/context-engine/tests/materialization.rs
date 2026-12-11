@@ -553,3 +553,78 @@ fn durable_append_requires_content_and_failed_validation_does_not_publish(){
     assert_eq!(head.revision,old.revision+1);
     assert_eq!(durable.session().unwrap().current().active(),&["system","history","later"]);
 }
+
+use s::dashboard::{CapacityReport,ContextStatus,Origin,OriginRecord,PanelAccess,Provenance};
+struct Catalog{deny:bool,wrong_hash:bool,reads:usize}
+impl PanelAccess for Catalog{
+    fn authorize_snapshot(&mut self,scope:&c::Scope,_:c::Hash,_:u64)->Result<EvidenceId,c::Error>{
+        assert_eq!(scope,&super_scope_for_dashboard());
+        if self.deny{Err(c::Error::Protected)}else{Ok(ev("metadata-grant"))}
+    }
+    fn origin(&mut self,_:&c::Scope,item:&c::Item)->Result<Option<OriginRecord>,c::Error>{
+        self.reads+=1;
+        let (detail,revision)=match item.category{
+            c::Category::File=>(Origin::File{relative_label:"src/main.rs".into(),lines:Some((3,8))},Some([4;32])),
+            c::Category::Skill=>(Origin::Skill{name:"rust-review".into(),version:Some("1.0".into())},None),
+            c::Category::System=>(Origin::Instruction{label:"System rules".into()},None),
+            _=>return Ok(None),
+        };
+        Ok(Some(OriginRecord{content:if self.wrong_hash{[9;32]}else{item.content},
+            origin:item.origin.clone(),revision,detail}))
+    }
+}
+fn super_scope_for_dashboard()->c::Scope{scope()}
+#[test]
+fn dashboard_unknown_and_measured_context_are_not_model_window_guesses(){
+    let (mut session,mut source,mut codec)=fixture();
+    let mut access=Catalog{deny:false,wrong_hash:false,reads:0};
+    let header=session.dashboard_header(&scope(),&mut access,None).unwrap();
+    assert_eq!(header.context.status,ContextStatus::Unknown);
+    assert_eq!(header.context.declared_model_window,None);
+    assert_eq!(header.context.reported_runtime_window,None);
+    assert_eq!(header.context.occupancy_basis_points,None);
+    let rendered=session.render_current(&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.record_rendered(&rendered,c::Activity::Idle).unwrap();
+    let report=CapacityReport{binding:binding(),budget:c::Budget{window:100,output_reserve:10,margin:10},
+        reported_slot_tokens:128,declared_model_tokens:Some(256),configured_cap:100,
+        runtime_evidence:ev("runtime"),declared_evidence:Some(ev("gguf"))};
+    let header=session.dashboard_header(&scope(),&mut access,Some(&report)).unwrap();
+    assert_eq!(header.context.status,ContextStatus::WithinBudget);
+    assert_eq!(header.context.declared_model_window,Some(256));
+    assert_eq!(header.context.reported_runtime_window,Some(128));
+    assert_eq!(header.context.effective_input,80);
+    assert_eq!(header.context.measured_input,Some(25));
+    assert_eq!(header.context.occupancy_basis_points.as_deref(),Some("3125"));
+    let wire=serde_json::to_value(&header).unwrap();
+    assert_eq!(wire["version"],1);
+    assert_eq!(wire["context"]["status"],"within_budget");
+    assert_eq!(access.reads,0);
+    let stale=CapacityReport{binding:c::Binding{model:[9;32],..binding()},..report};
+    assert!(matches!(session.dashboard_header(&scope(),&mut access,Some(&stale)),Err(c::Error::Stale)));
+}
+#[test]
+fn dashboard_provenance_requires_exact_catalog_identity_and_scope(){
+    let (mut session,_,_)=fixture();
+    for (id,category,revision) in [("file",c::Category::File,Some([4;32])),("skill",c::Category::Skill,None)]{
+        let item=item(id,category,b"private-body");
+        let hint=s::Hint{id:id.into(),content:item.content,revision,priority:s::Priority::Normal,
+            last_used_turn:2,dependencies:vec![],terms:vec![],may_exclude:category==c::Category::File,evidence:ev("classify")};
+        session.append(item,hint,2,c::Activity::Idle).unwrap();
+    }
+    let mut access=Catalog{deny:false,wrong_hash:false,reads:0};
+    let files=session.dashboard_page(&scope(),&mut access,Filter::Files,Sort::LedgerOrder,1,None).unwrap();
+    assert_eq!(files.page.total,1);
+    assert!(matches!(&files.page.entries[0].provenance,Provenance::File{relative_label,first_line:Some(3),last_line:Some(8),..} if relative_label=="src/main.rs"));
+    let json=serde_json::to_string(&files.page).unwrap();
+    assert!(!json.contains("private-body"));
+    let instructions=session.dashboard_page(&scope(),&mut access,Filter::Instructions,Sort::LedgerOrder,1,None).unwrap();
+    let cursor=instructions.next.unwrap();
+    let next=session.dashboard_page(&scope(),&mut access,Filter::Instructions,Sort::LedgerOrder,1,Some(cursor)).unwrap();
+    assert!(matches!(&next.page.entries[0].provenance,Provenance::Skill{name,..} if name=="rust-review"));
+    access.deny=true;
+    let reads=access.reads;
+    assert!(matches!(session.dashboard_page(&scope(),&mut access,Filter::Instructions,Sort::LedgerOrder,1,Some(cursor)),Err(c::Error::Protected)));
+    assert_eq!(access.reads,reads);
+    access.deny=false;access.wrong_hash=true;
+    assert!(matches!(session.dashboard_page(&scope(),&mut access,Filter::Files,Sort::LedgerOrder,1,None),Err(c::Error::Stale)));
+}

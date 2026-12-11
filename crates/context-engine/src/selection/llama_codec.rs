@@ -353,13 +353,23 @@ pub struct DeclaredWindow {
 }
 #[derive(Debug,Clone)]
 pub struct RuntimeWindow {
-    pub binding: Binding,
-    pub reported_slot_tokens: u64,
-    pub declared_model_tokens: Option<u64>,
-    pub configured_cap: u64,
-    pub budget: crate::Budget,
-    pub runtime_evidence: EvidenceId,
-    pub declared_evidence: Option<EvidenceId>,
+    binding: Binding,
+    reported_slot_tokens: u64,
+    declared_model_tokens: Option<u64>,
+    configured_cap: u64,
+    budget: crate::Budget,
+    runtime_evidence: EvidenceId,
+    declared_evidence: Option<EvidenceId>,
+}
+impl RuntimeWindow {
+    pub fn budget(&self)->crate::Budget{self.budget}
+    pub fn capacity_report(&self)->super::dashboard::CapacityReport{
+        super::dashboard::CapacityReport{
+            binding:self.binding,budget:self.budget,reported_slot_tokens:self.reported_slot_tokens,
+            declared_model_tokens:self.declared_model_tokens,configured_cap:self.configured_cap,
+            runtime_evidence:self.runtime_evidence.clone(),declared_evidence:self.declared_evidence.clone(),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Slot {
@@ -448,9 +458,18 @@ impl<R:Roles,E:CountEvidence> LlamaCodec<R,E> {
         if admission.output_reserve!=window.budget.output_reserve
             || admission.input_tokens>window.budget.input_limit()?
             || u64::from(max_output)>admission.output_reserve{return Err(Error::OverBudget);}
-        let live=guard.verify_runtime(self.binding)?;
-        if live!=window.runtime_evidence{return Err(Error::Stale);}
-        guard.authorize(&review,window,&bytes,now_ms)?;
+        // Reconfirm the slot after admission: a previously discovered
+        // capacity is not proof that the current configuration still fits.
+        let declared=match (window.declared_model_tokens,&window.declared_evidence){
+            (Some(tokens),Some(evidence))=>Some(DeclaredWindow{model:self.binding.model,tokens,evidence:evidence.clone()}),
+            (None,None)=>None,_=>return Err(Error::Invalid),
+        };
+        let fresh=self.discover_window(guard,declared.as_ref(),window.configured_cap,
+            window.budget.output_reserve,window.budget.margin)?;
+        if fresh.runtime_evidence!=window.runtime_evidence || fresh.budget!=window.budget
+            || fresh.reported_slot_tokens!=window.reported_slot_tokens{return Err(Error::Stale);}
+        let live=fresh.runtime_evidence.clone();
+        guard.authorize(&review,&fresh,&bytes,now_ms)?;
         if guard.verify_runtime(self.binding)?!=live{return Err(Error::Stale);}
         let result:Completion=self.post("/completion",&json!({
             "prompt":counted.ids,"model":model_alias,"n_predict":max_output,
