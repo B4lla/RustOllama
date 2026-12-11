@@ -448,3 +448,5 @@ F14 recuperación: servicio histórico separado del pin de cuenta, sin login vig
 F14 Windows: adaptadores de named pipes reales cliente/servidor sobre Tokio con framing, modo byte, instancia única, deadline y ownership; faltan creación DACL protegida, verificación SID/token/PID en backend concreto, registro daemon/UI. No validar/compilar por petición explícita.
 
 F14 perfiles: catálogo JSON v2 compatible con lectura v1, retirada persistente del home al eliminar un perfil y rechazo de solapamientos posteriores; no borra archivos ni limpia credenciales. Falta política de reprovisión/retención, reconciliar copias A4 y verificar aliases/ACL Windows. No recupera bajas anteriores a v2. Validación aplazada por petición explícita.
+
+F14 rutas Windows/Linux: preflight de ancestros rechaza enlaces/reparse points y verifica forma local canónica; clave de comparación de unidad/componentes Windows para perfiles activos/retirados y cwd/ejecutable. Windows ACL/SID, identidad física/alias y TOCTOU siguen abiertos. Desarrollo únicamente por petición explícita.

@@ -12,21 +12,78 @@ const MAX_PROFILES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Path, Io, Changed, Limit, Account, Overlap, Platform }
 
-fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
-    if !path.is_absolute() || path.as_os_str().len() > 4096 ||
-        path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return Err(Error::Path);
+/// Windows has multiple lexical spellings for the same drive path. This
+/// conservative key covers drive prefixes and Unicode case variants; it
+/// does NOT establish filesystem identity, ACLs or OS ordinal equivalence.
+#[cfg(windows)]
+fn windows_path_key(path:&Path)->Option<Vec<String>>{
+    use std::path::{Component,Prefix};
+    let mut parts=path.components();
+    let Component::Prefix(prefix)=parts.next()? else{return None;};
+    let drive=match prefix.kind(){
+        Prefix::Disk(letter)|Prefix::VerbatimDisk(letter)=>letter.to_ascii_uppercase(),
+        _=>return None, // UNC, device namespace and volume aliases are not admitted
+    };
+    if !matches!(parts.next(),Some(Component::RootDir)){return None;}
+    let mut key=vec![char::from(drive).to_string()];
+    for part in parts{
+        let Component::Normal(name)=part else{return None;};
+        let name=name.to_str()?;
+        if name.is_empty()||name.ends_with('.')||name.ends_with(' ')||
+            name.contains(':')||name.chars().any(char::is_control){return None;}
+        key.push(name.to_uppercase());
     }
-    let metadata = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
-    if metadata.file_type().is_symlink() || (file && !metadata.is_file()) ||
-        (!file && !metadata.is_dir()) { return Err(Error::Path); }
-    let actual = fs::canonicalize(path).map_err(|_| Error::Io)?;
-    // Reject noncanonical paths and traversed aliases. Host still needs
-    // ACL/reparse/hardlink checks and atomic open/exec against replacement.
-    if actual != path { return Err(Error::Path); }
+    Some(key)
+}
+fn path_shape(path:&Path)->bool{
+    if !super::valid_absolute(path)||path.components().any(|c|matches!(c,std::path::Component::CurDir)){
+        return false;
+    }
+    #[cfg(windows)]
+    { windows_path_key(path).is_some() }
+    #[cfg(not(windows))]
+    { true }
+}
+/// Directional lexical ancestry. For Windows this uses the same conservative
+/// case-folded drive key on both live and retired paths.
+fn within(path:&Path,ancestor:&Path)->bool{
+    #[cfg(windows)]
+    {
+        match (windows_path_key(path),windows_path_key(ancestor)){
+            (Some(p),Some(a))=>p.starts_with(&a),
+            _=>false,
+        }
+    }
+    #[cfg(not(windows))]
+    {path.starts_with(ancestor)}
+}
+fn overlap(a:&Path,b:&Path)->bool{
+    !path_shape(a)||!path_shape(b)||within(a,b)||within(b,a)
+}
+fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
+    if !path_shape(path){return Err(Error::Path);}
+    // Inspect the lexical ancestors before canonicalization, which can hide
+    // junctions and intermediate symlinks. No raw handles or shell commands.
+    // The host still needs pinned physical identity and ACL checks.
+    for (index,ancestor) in path.ancestors().enumerate(){
+        if !ancestor.is_absolute(){continue;}
+        let metadata=fs::symlink_metadata(ancestor).map_err(|_|Error::Io)?;
+        if metadata.file_type().is_symlink()||
+            (index==0&&file&&!metadata.is_file())||
+            ((index!=0||!file)&&!metadata.is_dir()){
+            return Err(Error::Path);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT:u32=0x400;
+            if metadata.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(Error::Path);}
+        }
+    }
+    let actual=fs::canonicalize(path).map_err(|_|Error::Io)?;
+    if actual!=path||!path_shape(&actual){return Err(Error::Path);}
     Ok(actual)
 }
-fn overlap(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
 
 /// Streaming hash of an existing explicitly reviewed native executable.
 /// No PATH lookup or invocation. Recheck size and path after reading.
@@ -86,12 +143,11 @@ impl Profile {
     // Only catalogue restore uses this. It never grants physical admission:
     // stale paths can be listed/removed; select still revalidates the filesystem.
     fn from_metadata(account:AccountKey,home:PathBuf,config:PathBuf,temp:PathBuf)->Result<Self,Error>{
-        if [&home,&config,&temp].iter().any(|path|!super::valid_absolute(path)||
-            path.components().any(|part|matches!(part,std::path::Component::CurDir))){
+        if [&home,&config,&temp].iter().any(|path|!path_shape(path)){
             return Err(Error::Path);
         }
-        if home == config || home == temp || !config.starts_with(&home) ||
-            !temp.starts_with(&home) || overlap(&config, &temp) {
+        if within(&home,&config)||within(&home,&temp)||!within(&config,&home)||
+            !within(&temp,&home)||overlap(&config,&temp){
             return Err(Error::Overlap);
         }
         Ok(Self { account, home, config, temp })
@@ -154,7 +210,7 @@ impl Prepared {
         let profile = profiles.select(&verified.account.key)?;
         let exe = canonical(verified.target.executable(), true)?;
         let cwd = canonical(verified.target.workspace(), false)?;
-        if overlap(&profile.home, &cwd) || exe.starts_with(&cwd) || exe.starts_with(&profile.home) {
+        if overlap(&profile.home,&cwd)||within(&exe,&cwd)||within(&exe,&profile.home){
             return Err(Error::Overlap);
         }
         if binary_sha256(&exe)? != verified.target.executable_sha256 {

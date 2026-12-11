@@ -2,7 +2,7 @@
 //! native sessions. Only trusted daemon/maintenance callers may use this.
 //! Paths and opaque account IDs are private metadata, not credentials.
 //! No login, deletion of native files, or authorization from saved metadata.
-use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES,overlap};
+use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES,overlap,within,path_shape,canonical};
 use super::super::{EpochId,authorization::{self,Authority,Pin},config_review,
     dispatch::{self,NativeDispatcher},host::Platform,journal::Journal};
 use ai_domain::OwnerId;
@@ -33,9 +33,7 @@ struct Document {
 }
 struct Decoded {profiles:Profiles,retired_homes:Vec<PathBuf>}
 fn retired_path(root:&Path,path:&Path)->Result<(),Error>{
-    if !super::super::valid_absolute(path)||path.components().any(|part|
-        matches!(part,std::path::Component::CurDir|std::path::Component::ParentDir))||
-        root.starts_with(path){return Err(Error::Path);}
+    if !path_shape(path)||within(root,path){return Err(Error::Path);}
     Ok(())
 }
 fn check_retired(root:&Path,profiles:&Profiles,retired:&[PathBuf])->Result<(),Error>{
@@ -51,7 +49,7 @@ fn check_retired(root:&Path,profiles:&Profiles,retired:&[PathBuf])->Result<(),Er
 }
 
 fn root_check(root:&Path)->Result<(),Error>{
-    if fs::canonicalize(root).map_err(|_|Error::Path)?!=root{return Err(Error::Path);}
+    canonical(root,false).map_err(|_|Error::Path)?;
     let meta=fs::symlink_metadata(root).map_err(|_|Error::Path)?;
     if !meta.is_dir(){return Err(Error::Path);}
     #[cfg(unix)]{
@@ -109,7 +107,7 @@ fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Decoded,E
                 let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,
                     account:AccountId::parse(&item.account).map_err(|_|Error::Corrupt)?};
                 let profile=Profile::from_metadata(key,item.home,item.config,item.temp)?;
-                if root.starts_with(&profile.home){return Err(Error::Path);}
+                if within(root,&profile.home){return Err(Error::Path);}
                 profiles.restore(profile)?;
             }
         }
@@ -221,7 +219,7 @@ impl Catalog{
     }
     pub fn register(&mut self,profile:Profile)->Result<(),Error>{
         self.ready()?;self.identity(profile.account())?;
-        if self.journal.root().starts_with(&profile.home){return Err(Error::Path);}
+        if within(self.journal.root(),&profile.home){return Err(Error::Path);}
         let mut next=self.profiles.clone();next.register(profile)?;
         self.commit(next,self.retired_homes.clone())
     }
