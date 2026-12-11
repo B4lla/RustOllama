@@ -4,7 +4,7 @@
 //! firewall changes, durable authorization or claim of upstream RPC safety.
 use crate::{
     distributed::Digest,
-    rpc_relay::{self, Binding, Budget, BudgetLease, Limits, Permit, Report, ReviewedChannel, Side},
+    rpc_relay::{self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel, Side},
     rpc_route_policy::{self, Candidate, Policy},
     rpc_supervisor::{Fence, Participant},
 };
@@ -19,7 +19,7 @@ use sha2::{Digest as Hash, Sha256};
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     sync::oneshot,
     time::{self, Instant},
 };
@@ -298,6 +298,7 @@ pub struct Admission {
     handshake_deadline: Instant,
     revoke: oneshot::Receiver<()>,
     budget: Option<BudgetLease>,
+    rate: Option<RateLimits>,
 }
 impl Issuer {
     pub fn new(max: usize) -> Result<Self, Error> {
@@ -352,6 +353,7 @@ impl Issuer {
             handshake_deadline,
             revoke,
             budget: None,
+            rate: None,
         })
     }
 
@@ -535,6 +537,40 @@ pub struct Tunnel<T = TcpStream> {
     evidence: Digest,
 }
 impl Admission {
+    /// Apply explicit directional payload caps to this admission. A rejected
+    /// configuration does not restore the already consumed one-shot grant.
+    pub fn with_rate_limits(mut self, rate: RateLimits) -> Result<Self, Error> {
+        rate.validate(self.request.limits)?;
+        self.rate = Some(rate);
+        Ok(self)
+    }
+
+    /// Opt-in coordinator dial, only after reviewed and budgeted admission.
+    /// Bind the exact source address/port and verify the actual socket tuple.
+    /// Host must still enforce NIC ownership, firewall and route isolation.
+    pub async fn connect_bound(mut self, credential: &Client) -> Result<Tunnel, Error> {
+        if self.budget.is_none() || self.request.binding.side != Side::Coordinator {
+            return Err(Error::Scope);
+        }
+        Credential::Client(credential).check(&self.request)?;
+        let route = self.request.route;
+        let socket = tokio::select! {
+            biased;
+            _ = &mut self.revoke => return Err(Error::Revoked),
+            _ = time::sleep_until(self.handshake_deadline) => return Err(Error::Expired),
+            result = async {
+                let socket = if route.local.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }.map_err(|_| Error::Io)?;
+                socket.bind(route.local).map_err(|_| Error::Io)?;
+                socket.connect(route.peer).await.map_err(|_| Error::Io)
+            } => result?,
+        };
+        self.connect(credential, socket).await
+    }
+
     async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
         mut self,
         credential: Credential<'_>,
@@ -576,6 +612,10 @@ impl Admission {
         )?
         .restrict_deadline(self.deadline)
         .with_budget(self.budget);
+        let permit = match self.rate {
+            Some(rate) => permit.with_rate_limits(rate)?,
+            None => permit,
+        };
         Ok(Tunnel {
             stream,
             permit,
@@ -1077,5 +1117,38 @@ mod tests {
                 .issue_reviewed(request, rx, &[candidate], policy, candidate, &budget)
                 .is_ok()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bound_dial_requires_reviewed_admission() {
+        let (client, server) = credentials();
+        let (request, _) = requests(client.pin, server.pin);
+        let (admission, _tx) = issue(request);
+        assert!(matches!(
+            admission.connect_bound(&client).await,
+            Err(Error::Scope)
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bound_dial_is_revoked_before_socket_creation() {
+        let (client, server) = credentials();
+        let (mut request, mut candidate, mut policy) = reviewed_request();
+        request.local_pin = client.pin;
+        request.binding.peer = server.pin;
+        candidate.peer = server.pin;
+        policy.peer = server.pin;
+        let budget = Budget::new(1, 128).unwrap();
+        let mut issuer = Issuer::new(4).unwrap();
+        let (tx, rx) = oneshot::channel();
+        let admission = issuer
+            .issue_reviewed(request, rx, &[candidate], policy, candidate, &budget)
+            .unwrap();
+        tx.send(()).unwrap();
+        assert!(matches!(
+            admission.connect_bound(&client).await,
+            Err(Error::Revoked)
+        ));
+        assert_eq!(budget.usage().unwrap().streams, 0);
     }
 }

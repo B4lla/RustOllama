@@ -436,3 +436,7 @@ Ocho pruebas de contrato escritas para selección manual/automática, exclusión
 ### F23 — admisión revisada y presupuesto
 
 Cinco pruebas nuevas escritas para binding de grant/ruta, caducidad, rechazo de sustitución, overcommit y liberación de presupuesto. Sin ejecución local. Se aplicó el diff de rustfmt de F23 observado en 48837716106; los archivos placement de la base se mantienen fuera del cambio. F23 y F20 sobre 8d53ea5 pasaron; CI global falló por formato. No se declaran capacidades físicas.
+
+### F23 — pacing de payload y dial revisado
+
+Cinco pruebas escritas de tasas/idle, contabilidad bidireccional, cancelación durante pacing, rechazo de dial no revisado y revocación anterior a socket. No ejecutadas localmente. El head previo feb3422 incorporó código de #18; Actions 48845936446 falló en Cargo --locked por lockfile pendiente; route-contracts pasó. El presente cambio no altera dependencias ni lockfile y no declara aceptación de red física.

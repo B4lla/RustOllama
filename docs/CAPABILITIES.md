@@ -163,3 +163,7 @@ Contrato offline `rpc_route_policy`: selección manual exacta y recomendación a
 ### F23 — admisión y presupuesto de relay
 
 API opt-in de admisión mTLS ligada al candidato revisado/grant, caducidad y peer; presupuesto RAII local compartido entre streams y buffers de relay. Cinco pruebas escritas, CI pendiente. No constituye autorización durable, reserva de NIC, bitrate o integración de producto.
+
+### F23 — pacing y dial revisado
+
+Límite opt-in de bytes/s por stream y dirección en relay, y dial coordinador mTLS desde tuple revisado bajo revocación/deadline. Cinco pruebas escritas, no ejecutadas. Sin shaping de wire, cuota agregada, binding de NIC física ni listener de producto.

@@ -57,6 +57,34 @@ impl Limits {
         Ok(())
     }
 }
+/// Explicit per-stream payload pacing in bytes/second, separately for
+/// each direction. Does not measure or shape encrypted wire traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    pub local_to_tunnel_bps: u64,
+    pub tunnel_to_local_bps: u64,
+}
+
+impl RateLimits {
+    pub(crate) fn validate(self, limits: Limits) -> Result<(), Error> {
+        limits.validate()?;
+        for rate in [self.local_to_tunnel_bps, self.tunnel_to_local_bps] {
+            if rate == 0
+                || pace_delay(limits.buffer_bytes, rate) >= Duration::from_millis(limits.idle_ms)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pace_delay(bytes: usize, rate: u64) -> Duration {
+    // At most MAX_BUFFER bytes and nonzero rate, validated before use.
+    let nanos = (bytes as u64 * 1_000_000_000).div_ceil(rate);
+    Duration::from_nanos(nanos)
+}
+
 /// Explicit shared local relay allocation budget. Counts requested buffer
 /// bytes in both directions and concurrent admitted streams, not TLS/kernel
 /// memory, network bandwidth, or remote physical reservations.
@@ -211,6 +239,7 @@ pub struct Permit {
     issued: Instant,
     revocation: oneshot::Receiver<()>,
     _budget: Option<BudgetLease>,
+    rate: Option<RateLimits>,
 }
 impl Permit {
     pub fn review(
@@ -269,6 +298,7 @@ impl Permit {
             issued,
             revocation,
             _budget: None,
+            rate: None,
         })
     }
     /// Budgeted admission for a host-reviewed non-TLS stream.
@@ -285,6 +315,14 @@ impl Permit {
         let mut permit = Self::review(participant, binding, channel, limits, now_ms, revocation)?;
         permit._budget = Some(lease);
         Ok(permit)
+    }
+
+    /// Apply a host-selected payload cap to this one-shot permit.
+    /// No implicit profile or nominal link speed becomes a cap.
+    pub fn with_rate_limits(mut self, rate: RateLimits) -> Result<Self, Error> {
+        rate.validate(self.limits)?;
+        self.rate = Some(rate);
+        Ok(self)
     }
 
     #[cfg(feature = "rpc-mtls")]
@@ -364,6 +402,8 @@ impl Permit {
         let activity = Mutex::new(Instant::now());
         let limits = self.limits;
         let idle = Duration::from_millis(limits.idle_ms);
+        let forward_rate = self.rate.map(|rate| rate.local_to_tunnel_bps);
+        let reverse_rate = self.rate.map(|rate| rate.tunnel_to_local_bps);
         let (lr, lw) = aio::split(local);
         let (tr, tw) = aio::split(tunnel);
         let end = tokio::select! {
@@ -373,8 +413,8 @@ impl Permit {
             _=idle_watch(&activity,idle)=>End::Idle,
             result=async{
                 tokio::try_join!(
-                    transfer(lr,tw,limits.local_to_tunnel,limits.buffer_bytes,&forward,&activity,true),
-                    transfer(tr,lw,limits.tunnel_to_local,limits.buffer_bytes,&reverse,&activity,false),
+                    transfer(lr,tw,limits.local_to_tunnel,limits.buffer_bytes,&forward,&activity,(true,forward_rate)),
+                    transfer(tr,lw,limits.tunnel_to_local,limits.buffer_bytes,&reverse,&activity,(false,reverse_rate)),
                 ).map(|_|())
             }=>match result{Ok(())=>End::Complete,Err(e)=>e}
         };
@@ -428,8 +468,9 @@ async fn transfer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     buffer_bytes: usize,
     stats: &Mutex<Direction>,
     activity: &Mutex<Instant>,
-    forward: bool,
+    direction: (bool, Option<u64>),
 ) -> Result<(), End> {
+    let (forward, rate) = direction;
     let mut buffer = vec![0u8; buffer_bytes];
     loop {
         let mut s = read_state(stats);
@@ -458,6 +499,11 @@ async fn transfer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         set_state(stats, s);
         if s.read > limit {
             return Err(quota(forward));
+        }
+        if let Some(rate) = rate {
+            // No accumulated credit or catch-up burst after a blocked writer.
+            // The outer select can cancel this wait on revoke/idle/deadline.
+            time::sleep(pace_delay(n, rate)).await;
         }
         let mut offset = 0;
         while offset < n {
@@ -856,5 +902,77 @@ mod tests {
         drop(lease);
         assert!(budget.reserve(limits).is_ok());
         assert!(Budget::new(0, 10).is_err());
+    }
+
+    #[test]
+    fn rate_validation_rejects_zero_and_idle_conflicts() {
+        let (_, _, _, limits) = setup();
+        let zero = RateLimits {
+            local_to_tunnel_bps: 0,
+            tunnel_to_local_bps: 100,
+        };
+        assert_eq!(zero.validate(limits), Err(Error::Invalid));
+        let slow = RateLimits {
+            local_to_tunnel_bps: 1,
+            tunnel_to_local_bps: 100,
+        };
+        assert_eq!(slow.validate(limits), Err(Error::Invalid));
+        assert_eq!(pace_delay(3, 2), Duration::from_millis(1500));
+        assert_eq!(pace_delay(1, 3), Duration::from_nanos(333_333_334));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn paced_payload_preserves_bytes_and_waits_in_each_direction() {
+        let (_, _, _, mut limits) = setup();
+        limits.idle_ms = 1000;
+        limits.duration_ms = 3000;
+        let (p, _revocation) = permit(limits);
+        let p = p
+            .with_rate_limits(RateLimits {
+                local_to_tunnel_bps: 100,
+                tunnel_to_local_bps: 50,
+            })
+            .unwrap();
+        let (mut client, local) = duplex(16);
+        let (tunnel, mut remote) = duplex(16);
+        client.write_all(b"abcd").await.unwrap();
+        client.shutdown().await.unwrap();
+        remote.write_all(b"efgh").await.unwrap();
+        remote.shutdown().await.unwrap();
+        let start = Instant::now();
+        let report = p.pump(local, tunnel).await;
+        assert_eq!(report.end, End::Complete);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        let mut forward = Vec::new();
+        let mut reverse = Vec::new();
+        remote.read_to_end(&mut forward).await.unwrap();
+        client.read_to_end(&mut reverse).await.unwrap();
+        assert_eq!(forward, b"abcd");
+        assert_eq!(reverse, b"efgh");
+        assert_eq!(report.coordinator_payload(), Some((4, 4)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn revoke_cancels_pacing_before_forwarding() {
+        let (_, _, _, mut limits) = setup();
+        limits.idle_ms = 2000;
+        limits.duration_ms = 3000;
+        let (p, tx) = permit(limits);
+        let p = p
+            .with_rate_limits(RateLimits {
+                local_to_tunnel_bps: 4,
+                tunnel_to_local_bps: 4,
+            })
+            .unwrap();
+        let (mut client, local) = duplex(16);
+        let (tunnel, _remote) = duplex(16);
+        client.write_all(b"abcd").await.unwrap();
+        let cancel = async {
+            tokio::task::yield_now().await;
+            tx.send(()).unwrap();
+        };
+        let (report, ()) = tokio::join!(p.pump(local, tunnel), cancel);
+        assert_eq!(report.end, End::Revoked);
+        assert_eq!(report.local_to_tunnel.written, 0);
     }
 }
