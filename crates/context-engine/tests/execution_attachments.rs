@@ -32,6 +32,7 @@ fn request(s: &Scope) -> Request {
 }
 fn result() -> ExecResult {
     ExecResult {
+        spawned: true,
         outcome: Outcome::Exited,
         exit_code: Some(0),
         success: true,
@@ -84,6 +85,12 @@ fn invalid_terminal_result_and_wrong_scope_denied() {
         Some(e::Error::Invalid)
     );
     r.stdout = b"hello".to_vec();
+    r.spawned = false;
+    assert_eq!(
+        e::Terminal::from_result(&s, 1, [1; 32], &req, &r, c::Stream::Stdout, true).err(),
+        Some(e::Error::Invalid)
+    );
+    r.spawned = true;
     r.direct_child_reaped = false;
     assert_eq!(
         e::Terminal::from_result(&s, 1, [1; 32], &req, &r, c::Stream::Stdout, true).err(),

@@ -61,6 +61,7 @@ dependencies = [
 name = "ai-context-engine"
 version = "0.0.51"
 dependencies = [
+ "ai-agent-core",
  "ai-domain",
  "ai-git-inspect",
  "ai-provider-gateway",
@@ -69,6 +70,9 @@ dependencies = [
  "ai-workspace",
  "image",
  "notify",
+ "reqwest",
+ "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tempfile",
@@ -1359,6 +1363,7 @@ checksum = "d19c46a6fdd48bc4dab94b6103fccc55d34c67cc0ad04653aad4ea2a07cd7bbb"
 dependencies = [
  "base64",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
