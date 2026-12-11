@@ -21,6 +21,7 @@ pub enum Error {
     NotComparable,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum Backend {
     Cpu,
     Cuda,
@@ -44,6 +45,7 @@ pub enum Cleanup {
     ConfirmedByHost,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Limits {
     pub devices: usize,
     pub ranges: usize,
@@ -52,6 +54,7 @@ pub struct Limits {
 
 /// Digests refer to external evidence, not an asserted upstream version string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Workload {
     pub model: Digest,
     pub runtime_revision: Digest,
@@ -62,6 +65,7 @@ pub struct Workload {
     pub layer_count: u32,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceReceipt {
     pub id: Device,
     pub node: Node,
@@ -71,12 +75,14 @@ pub struct DeviceReceipt {
     pub build_evidence: Digest,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct LayerRange {
     pub start: u32,
     pub end: u32,
     pub device: Device,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinkReceipt {
     pub id: Link,
     pub remote: Node,
@@ -86,6 +92,7 @@ pub struct LinkReceipt {
 /// Requested split ratios are intentionally absent: this is observed placement.
 /// Ranges are half-open, in effective order, and cover transformer layers only.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Placement {
     pub coordinator: Node,
     pub devices: Vec<DeviceReceipt>,

@@ -8,22 +8,38 @@ license.workspace = true
 
 [features]
 default = []
-arc-lab = ["ai-runtime/native-probe-lab", "dep:serde", "dep:sha2"]
+arc-lab = ["ai-runtime/native-probe-lab", "rpc-layer-trace", "dep:serde", "dep:sha2"]
+rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
+rpc-layer-trace = []
+rpc-transport = ["tokio/net", "dep:serde"]
+rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
+rpc-mtls = ["rpc-transport", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 
 [dependencies]
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
 serde_json.workspace = true
 serde = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 reqwest.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 getrandom.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
 
 [[bin]]
 name = "llama-probe"
 path = "src/main.rs"
+
+[[bin]]
+name = "rpc-journal-inspect"
+path = "src/bin/rpc-journal-inspect.rs"
+required-features = ["rpc-journal"]
 
 [[bin]]
 name = "arc-probe"

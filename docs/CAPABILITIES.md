@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Observación y drenaje de cola fija | Snapshot UTC, selección/claim atómicos, Idle tipado, inventario joined, lotes y supervisor con guard temporal de PR-04 | 30 tests Rust y tres SQL escritos/incorporados; sin ejecución ni scheduler de producto; integración definitiva pendiente |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Cargo metadata con lockfile y smoke de `doctor --json` aprobados en Windows y Linux. |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Generación real y recuentos verificados en Windows. Prototipos y benchmark pendientes. |
@@ -56,7 +57,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Codex app-server | Laboratorio de clasificación JSON y lifecycle con binding, referencias y correlación; no adapter real | 17 tests escritos; fixture sintético independiente; sin Rust, binario, schema fijado, login ni RPC real |
 | Claude Agent SDK | Contrato host-side de query API, permiso, correlación, cancelación y uso | 14 tests escritos; sin Rust, SDK, sidecar, login ni autorización efectiva |
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
-| Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
+| Harness local | Máquina de estados, broker, presupuestos, review opt-in y sesión host-driven: streaming acotado, dispatch autorizado, feedback por recibo, pausa cooperativa, retries read-only, anti-loop y reconciliación | 60 pruebas Rust escritas, no ejecutadas; journal local opt-in, backoff y catálogo create/command/git, coordinador de turnos, lector JSONL chat-only, ensamblado de prompt y catálogo por turno; sin runtime, integración SQLite ni verificación semántica |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
@@ -64,7 +65,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
 | Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | No integrado | N/D |
 | Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
-| Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |
+| Agent Skills YAML/Studio, AGENTS.md y comandos (opt-in) | Parser, biblioteca SQLite, recursos, import/export, asignaciones, comandos, contexto local HTTP/SSE, journal y ejecutor Linux Podman | 61 pruebas escritas, no ejecutadas; sin aceptación de aislamiento, daemon/UI, Windows o MCP runtime |
 | Política de acceso web | Laboratorio puro: Off, allowlist, DNS/GET separados, peer, redirects y caps | 10 tests escritos; fixture SHA-256 independiente; sin Rust, red ni SSRF real |
 | Search/fetch/preview localhost/WebView2 | No integrado; no DNS, HTTP, navegador o IPC | N/D |
 | Subagentes / delegación | Registro y DAG puro, presupuesto, revisión, lifecycle | 11 tests escritos; sin Rust, runners, scheduler físico ni permisos efectivos |
@@ -79,7 +80,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | Sync distribuido / tests remotos | No iniciado | N/D |
-| Respuestas visuales y preguntas V6 | No iniciado | N/D |
+| Respuestas visuales y preguntas V6 | Question Broker, bloques declarativos, streaming, cliente v1, archivo histórico, entrega correlacionada; integración de producto pendiente | Pruebas Rust escritas; SQL smoke de fixture; CI pendiente |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
 
@@ -94,3 +95,57 @@ Diagnóstico Linux de CPU/RAM/red y deltas; series de benchmark con repetición,
 ## F05/F04a — terminal de laboratorio
 
 PTY humana y ANSI opt-in, cola de entrada acotada y recibo de cierre. Cierre por sesión Linux experimental; sin panel de producto, sandbox ni prueba global del árbol.
+
+F06a: 68 pruebas nuevas escritas, no ejecutadas; retención local opt-in de artefactos, recuperación y framing JSONL de stdout. No CAS de producto ni ejecución de procesos.
+
+F06a: puente opt-in a Pool F02 y HTTP/SSE loopback de llama-server ya aprovisionado; admisión, correlación y cancelación lógica. 75 pruebas nuevas acumuladas escritas, no ejecutadas; sin lanzamiento, tokenizer o validación física.
+
+F06a: puente manual opt-in a Workspace y parser Git, aprobación exacta obligatoria; 82 pruebas nuevas acumuladas escritas, no ejecutadas. No sandbox ni ejecución autónoma.
+
+F06a: aprobación manual ligada al target físico nominal y capturas exactas; hardening de cancelación, admisión y retención ante fallo del journal. 86 pruebas nuevas acumuladas escritas, no ejecutadas.
+
+F06a: proyección terminal opt-in del journal hacia historial SQLite F01, atómica e idempotente para run ya vinculado. 92 pruebas nuevas acumuladas escritas, no ejecutadas; recibos detallados y persistencia live del agente pendientes de consolidación con F01.
+
+F06a: recuperación semántica del journal y protección de feedback/resultado frente a fallo de almacenamiento. 97 pruebas nuevas acumuladas escritas, no ejecutadas; checksum no autentica al productor.
+
+F06a — resultado final trazable: manifest de metadatos `final_report` con identidad, revisión, hash/longitud de texto, uso confirmado, intervalos UTF-8 y recibos referenciados únicos; compromiso SHA-256 versionado en el frame final antes de publicar, compatible con lectura de frames antiguos sin campo (se omite None). Verificador offline cruza journal real, bytes de texto, manifest y recibos vigentes, rechaza alteración y ausencia de compromiso. API de Driver y JournaledSession sólo después de append exitoso. No retiene automáticamente texto/manifest/artefactos ni acredita semántica, procedencia física, autenticación o anti-rollback. Cuatro tests escritos. El commit anterior 8d88ce518377370c257f984409ee05b595bbaece fue validado en GitHub Actions (Rust checks Linux/Windows, run 48771189199, y terminal PTY run 48771189198); esa evidencia corresponde al HEAD anterior, configuración por defecto del workspace, no a las features agent opcionales ni a este incremento. Nuevas pruebas pendientes; sin dependencias ni migraciones.
+
+F06a — CI y cancelación residente: HEAD 0838dc4dd13b44989df63cb611c15ab37e97ba82 superó cargo fmt, clippy por defecto, tests del workspace y tests de las tres features F06 juntas en Linux/Windows (run 48777294149; 11 manual_tool_tests, 7 resident_tests y 6 history_tests pasaron en cada plataforma). Fallo único observado en clippy opt-in: large_enum_variant, Starting(Start) 272 B vs Lease 56 B; no se alcanzó build release. Terminal PTY run 48777293997 exitoso. Se mueve el Start a Box y se presta State por referencia; guard de streaming con estado explícito registra interrupción e intenta stop exacto al soltar future polleado, sin liberar reserva. Fallo de salud al arrancar y lease inválida al completar solicitan cancelación; dos pruebas adicionales escritas (socket loopback sin modelo y tamaño/health). La orden de stop sigue requiriendo supervisor físico; Drop best effort, no acreditación de salida ni concurrencia del Pool durante send. No se toca CI ni migraciones; validación del nuevo HEAD pendiente.
+
+F06a — streaming observable: Driver::stream_preview presta texto acotado y correlacionado (binding, siguiente secuencia), exclusivamente provisional durante Generating y sólo canal Final; oculta argumentos tool, estado terminal/review y errores. ResidentTurn::send_observed publica el buffer ya aceptado tras cada evento de texto SSE, revalida autorización incluso dentro de un chunk, no duplica el buffer ni cambia envío existente; callback síncrono de host confiable con backpressure. Tres pruebas escritas: preview nativo/ocultación de argumentos y dos fixtures HTTP loopback reales (request autenticado, contenido SSE UTF-8/uso, preview, EOF, health, revisión y reporte; truncamiento sin resultado y reserva retenida). No es inferencia de modelo real, no integra UI, no cambia permisos ni activa escritura: F04/F05/autoridad IPC siguen abiertos. Sin dependencias ni migraciones. CI previo 5ee2b6a consultado en curso para Rust y exitoso para PTY; no se atribuye validación al nuevo incremento.
+
+## Avances de PR #15 — interacción estructurada
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.
+
+Incremento F06b/F04d: Frame host-owned recibe UTF-8 fragmentado por secuencia, límite 64 KiB/1024 chunks y TTL, sólo publica al completar; poison/cancel/timeout conserva bloque anterior y fallback constante. Orden de creación estable, pregunta activa sólo antes de expiración. SourceRef revisada por host liga bloque/body/node/root/path/rango/hash/evidencia, reutiliza validación de read y devuelve Current/Stale/Unknown sólo con permiso externo y observación exacta; no abre archivo. SVG generado con elementos fijos, texto XML escapado, sin scripts/links/recursos externos, tamaño de salida y viewport acotados, provenance visible y descripción textual; preview simple sin layout general, routing avanzado, rasterización o renderer. Seis pruebas adicionales escritas, no ejecutadas; host debe verificar fuente/evidencia, permisos, reloj, stream y renderer. Sin nuevas dependencias.
+
+Incremento F06b/c 2026-12-11: Code/FileChanges declarativos, payload literal de copia y edición del broker, Conversation por run/turn con rechazo de frames tardíos y entrega única de Response al host. Archive v1 exporta y decodifica histórico acotado y de sólo lectura, ligado a scope/run y digest externo; excluye valores de formularios y autoridad de broker; provenance histórica no revalidada. No persistencia SQLite, auth, UI, IPC ni transporte real. Ocho pruebas nuevas acumuladas en estos tres incrementos, no ejecutadas; sin dependencias ni migraciones. Límites provisionales y política de almacenamiento/retención pendientes.
+
+F06b/c tool lifecycle: requested, awaiting approval, authorized running, observed success, failed, cancelled. Cards derived from actual Harness transitions, stable call/turn and request revision, monotonic timestamps, evidence and reconciliation flag; no raw arguments or outputs. Authorized running is not proof of OS execution. Two new contract tests written, not executed. Native display and real executors remain pending. SQLite archive schema must be allocated in the coordinated migration stream with backup inventory and tombstone deletion; no conflicting migration number introduced in PR #15.
+
+F06b/c consumer integration: conversation-bound single in-flight frames with turn/revision checks, bounded presentation pages including tool-only turns, historical form status without draft values, scoped table/chart/diagram operations, explicit clipboard host port and form cancellation. Three tests written, not executed. This is the consumer core, not a native toolkit, OS clipboard, IPC endpoint or provider transport. No dependencies or migrations.
+
+F06c answer delivery: one-shot in-process AnswerTransport port, original host route scope/run/provider binding/policy/TTL preflight, typed user-answer packet, broker resume exactly once, receipt accepted/not sent/unknown, no automatic retry, ambiguous outcome requires reconciliation and cancels local run. Three regression tests written, not executed. Adapter must establish original provider request binding and revalidate live account immediately before effect. Actual Codex/Claude/local model adapter, durable delivery journal, authorization, IPC and end-to-end verification remain open. No new dependencies or migrations.
+
+F06c delivery hardening: pin original reviewed route before any answer, immutable for question incarnation, reject account/session substitution even if caller and transport agree on a different route, no direct conversation resume for a bound question, redacted receipt by turn, reject reuse of previous acknowledgement evidence. One additional test and existing delivery regression expanded; not executed. Real provider adapter and durable receipts still pending.
+
+F06b/c client protocol v1: authenticated-host-bound session, strict versioned JSON with bounded request/reply, exact block fingerprint/revision/question incarnation, list/get/copy/check/form/table/chart/diagram operations and historical privacy. Two tests written, not executed. See docs/evidence/f06b-response-blocks/client-protocol.md. Product IPC endpoint and renderer remain pending; diagnostic endpoint unchanged.
+
+F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run-session/chat/workspace/project binding, CAS generation, SHA-256 envelope validation, tombstone trigger and integrity query. Pending migration is not registered, Instance APIs fail closed until coordinator registers it. Backup inventory and full upgrade/restore tests require PR #1 coordination. No dependencies or numbered migration added. See docs/evidence/f06b-response-blocks/sqlite-handoff.md.
+
+## F20/F22/F23 — capacidades en ramas de transición
+
+Esta matriz complementa las filas de develop: describe código en PR abiertas, no disponibilidad en el daemon ni en la interfaz. La rama fuente #21 se conserva para auditoría y no se fusiona como bloque.
+
+| Área | Código extraído | Evidencia y límites |
+| --- | --- | --- |
+| F20/F21 planificación e intentos | Placement contiguo estimado, pools y costes, comparación de rangos; intentos F22 con fallback explícito y limpieza confirmada (#28/#27) | No medición física ni reserva efectiva |
+| F20 coordinación | Supervisor, journal y recuperación sin replay (#28) | Contratos Rust y Clippy Linux/Windows en rama apilada; sin dispatch de producto ni persistencia autenticada |
+| F20 generación | Worker/coordinador de laboratorio, gate de placement, SSE/timings y fixtures CPU (#28) | Ejecución nativa de los nuevos heads pendiente; sin inferencia física ni integración UI |
+| F22 OpenVINO | Inventario CPU/GPU/NPU, ReLU/IR f32, capturas, comparación y caché compilada (#27) | Evidencia CPU histórica en #21, CI propio y NPU físico pendientes |
+| F22 Arc | GGML CPU/Vulkan/SYCL, AGP1, identidad PCI revisada, launcher y GGUF CPU/Vulkan (#27) | Fixture simulado e histórico CPU no equivalen a GPU Intel real |
+| F20/F22 caché | Artefactos opacos por scope/nodo/namespace, cuotas, lock y verificación (#27) | Sin consumidor CAS de producto, leases durables, ACL Windows o evidencia física |
+| F19a/F20/F23 transportes | Relay/grant/fence, mTLS opt-in, proxy de bytes, perfiles SSH, fallos y campaña iperf/RPC (#29) | Test y Clippy F23 Linux/Windows y contrato Python verdes en 04a5797; prueba nativa de red pendiente. Sin pairing/PKI durable ni SLA |
+
+Fuentes de CI de 04a5797: [F20](https://github.com/B4lla/RustOllama/actions/runs/48825462540) y [F23](https://github.com/B4lla/RustOllama/actions/runs/48825462524). Consultar `VALIDATION.md` y el head de cada PR para evidencia posterior. Ningún check de traslado cierra una fase del PLAN.

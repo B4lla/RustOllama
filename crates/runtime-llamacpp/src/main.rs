@@ -23,7 +23,9 @@ use tokio::{
 
 #[cfg(feature = "arc-lab")]
 mod arc_generation;
-#[cfg(feature = "arc-lab")]
+#[cfg(feature = "rpc-lab-runner")]
+mod distributed_probe;
+#[cfg(any(feature = "arc-lab", feature = "rpc-lab-runner"))]
 mod reviewed_probe;
 
 const ALIAS: &str = "lab-local";
@@ -441,8 +443,20 @@ async fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(feature = "rpc-lab-runner")]
+    if let Some(result) = distributed_probe::entry(&args).await {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("llama-probe distributed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
         print!("{HELP}");
+        #[cfg(feature = "rpc-lab-runner")]
+        println!("{}", distributed_probe::HELP);
         #[cfg(feature = "arc-lab")]
         println!("{}", arc_generation::HELP);
         return ExitCode::SUCCESS;

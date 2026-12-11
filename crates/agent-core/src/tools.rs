@@ -11,6 +11,36 @@ pub enum ToolKind {
     Search,
     Replace,
     Test,
+    Create,
+    Command,
+    GitInspect,
+    GitMutation,
+}
+impl ToolKind {
+    pub fn requires_review(self) -> bool {
+        matches!(
+            self,
+            Self::Create | Self::Command | Self::GitInspect | Self::GitMutation
+        )
+    }
+    pub fn invalidates_tests(self) -> bool {
+        matches!(
+            self,
+            Self::Replace | Self::Create | Self::Command | Self::GitMutation
+        )
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+            Self::Replace => "replace",
+            Self::Test => "test",
+            Self::Create => "create",
+            Self::Command => "command",
+            Self::GitInspect => "git_inspect",
+            Self::GitMutation => "git_mutation",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +55,10 @@ pub enum ToolCall {
     Search(SearchArgs),
     Replace(ReplaceArgs),
     Test(TestArgs),
+    Create(CreateArgs),
+    Command(ProfileArgs),
+    GitInspect(ProfileArgs),
+    GitMutation(ProfileArgs),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +84,26 @@ pub struct ReplaceArgs {
 #[serde(deny_unknown_fields)]
 pub struct TestArgs {
     pub profile: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateArgs {
+    pub path: String,
+    pub content: String,
+}
+/// A host-reviewed profile, not a command line, URL, refspec, or executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileArgs {
+    pub profile: String,
+}
+
+pub(crate) fn profile_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +182,24 @@ impl ToolCall {
             Self::Search(_) => ToolKind::Search,
             Self::Replace(_) => ToolKind::Replace,
             Self::Test(_) => ToolKind::Test,
+            Self::Create(_) => ToolKind::Create,
+            Self::Command(_) => ToolKind::Command,
+            Self::GitInspect(_) => ToolKind::GitInspect,
+            Self::GitMutation(_) => ToolKind::GitMutation,
         }
     }
     pub fn action(&self) -> Action {
         match self.kind() {
-            ToolKind::Read | ToolKind::Search => Action::Read,
-            ToolKind::Replace => Action::Write,
-            ToolKind::Test => Action::Execute,
+            ToolKind::Read | ToolKind::Search | ToolKind::GitInspect => Action::Read,
+            ToolKind::Replace | ToolKind::Create => Action::Write,
+            ToolKind::Test | ToolKind::Command => Action::Execute,
+            ToolKind::GitMutation => Action::GitMutation,
+        }
+    }
+    pub fn external_profile(&self) -> Option<&str> {
+        match self {
+            Self::Command(a) | Self::GitInspect(a) | Self::GitMutation(a) => Some(&a.profile),
+            _ => None,
         }
     }
     pub fn validate(&self) -> Result<(), ToolError> {
@@ -167,6 +232,18 @@ impl ToolCall {
                     return Err(ToolError::Size);
                 }
                 Some(&a.path)
+            }
+            Self::Create(a) => {
+                if a.content.len() > 32 * 1024 || a.content.contains('\0') {
+                    return Err(ToolError::Size);
+                }
+                Some(&a.path)
+            }
+            Self::Command(a) | Self::GitInspect(a) | Self::GitMutation(a) => {
+                if !profile_ok(&a.profile) {
+                    return Err(ToolError::Argument);
+                }
+                None
             }
             Self::Test(a) => {
                 if a.profile.is_empty()

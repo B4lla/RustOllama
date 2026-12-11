@@ -1,4 +1,4 @@
-#![cfg(feature = "arc-lab")]
+#![cfg(feature = "rpc-layer-trace")]
 #![allow(clippy::unwrap_used)]
 use ai_runtime_llamacpp::rpc_layer_trace::{Trace, UPSTREAM_COMMIT};
 

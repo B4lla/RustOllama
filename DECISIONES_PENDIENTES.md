@@ -621,3 +621,55 @@ D40–D46, incremento Linux: se prueba limpieza por sesión con pidfds,
 como capacidad manual opt-in, no como decisión de sandbox. Contención
 de procesos que salgan de la sesión, Job Objects en Windows, políticas
 de identidad/egress y recuperación tras crash siguen abiertos.
+
+## F10/F10a — núcleo Skill Studio y resolución de instrucciones (ADR-055)
+
+D75–D82: candidato yaml-rust2 =0.10.4 opt-in sin default features; revisar resolución, licencias, MSRV y seguridad antes de producto. Parser por eventos limitado (16 KiB frontmatter, 512 eventos, profundidad 12), mapa sin duplicados/aliases/tags/merge keys, campos portables validados, ASCII y límites byte conservadores; extensiones preservadas en bytes originales sin interpretar. Paquetes suministrados por host (128 recursos/2 MiB cada uno/8 MiB paquete), rutas portables y hashes, actualización comparativa sin publicación, elección explícita nombre/origen/review y modo Off. AGENTS.md broad-to-specific de candidatos autorizados por host, sin descubrimiento FS, sin resolución semántica ni concatenación automática; hash liga scope y target, ambigüedad de nivel bloquea. No conceder permiso por allowed-tools o texto, scripts inspección solamente. Pendientes instalación, export, permisos, provider native dedup, comandos, MCP, persistencia, integración y gates.
+
+## F06/F06a — recibos, anti-loop y reconciliación (ADR-054 independiente)
+
+D47–D53: modo review explícito antes de prepare, recibos host por binding exacto y artefacto <=1 MiB, evidencia única por run, pre/post hash de replace, test exit/profile y revisión. TransientNoEffect sólo read/search con <=2 reintentos por call/revision y cap total configurable 0..16, sin auto-retry ni ampliación de permisos; ciclos de resultados exactos en sufijo de longitud 1..4 repetidos 2..4, independiente del límite de argumentos. FinalReviewed clasifica spans completos y valida refs exitosas de revisión actual y todos los perfiles exigidos, no prueba veracidad semántica. Interrupción/timeout/cancel guardan binding incierto; reconciliación manual terminal con evidencia y confirmación, sin cambiar éxito/revisión/reabrir. Todo en memoria, adapter confiable pendiente; límites candidatos, no defaults ni métricas. F00/F01/F02/F04/F05, autenticación, journal, backoff/circuit breaker, evals y verificación real abiertos. A1–A5 intactos.
+
+## Avances de PR #15 — interacción estructurada
+
+## F06c — Question Broker (ADR-054 independiente)
+
+D13/D110/D122: ask_user v1 Serde tipado y limitado, ocho preguntas max, opciones 16, texto 2 KiB, integer i64 (decimal pendiente), Other libre acotado, selector path/model/node sólo IDs previamente revisados por host, delegación sólo single/bool y review policy explícita; no secret/credential tipo ni permiso. Host debe detectar solicitudes sensibles y dirigir al flujo seguro, no escáner semántico. Pause overlay sobre RunState::Model evita cambiar enum compartido; begin_model bloqueado, usage contabilizado una vez, plazo global sigue. Draft parcial con edición/version e idempotencia de última escritura, submit explícito todos required, sin default. Key scope/run/turn/revision/policy/instance local y TTL; resume confirmado y preconditions, revision/policy drift invalida y termina, no rebase ni replay. Cancela ejecución completa del harness; F15d debe propagar sólo tasks bloqueadas y liberar recursos. No persistencia, identidad autenticada, recuperación, callbacks reales, renderer ni credential handling. A1–A5 intactos.
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.
+
+F06b/F04d (ADR-055 en rama questions): ResponseBlock v1 usa envelope host scope/run/turn/workspace revision/block/revision/event, no ID de sesión model; JSON tipado y completo, límites 64KiB/128 blocks/4MiB body+fallback/512 events, dedup event exacto y stale/conflict, invalid payload no reemplaza previo ni registra raw. Provenance example/proposal/estimated/reported/measured, evidence host ligada exact body hash/scope/revision/observed_ms. Texto fallback literal, renderer debe escapar todo y no interpretar HTML/link activo. Table typed sort/filter, chart integer domain y gaps, metric unknown, checklist presentación no prueba. Question sólo projection del Request existente, no segundo answer state. DiagramSpec flow/architecture/dependency/sequence/ER, nodes/edges/groups validados, layout preview longest-path DAG o grid cyclic, sin renderer ni semántica especializada de secuencia/ER. No SVG externo, JS, acciones, fuente navegable, persistencia ni efectos. Motor general y licencias/benchmark D2/Graphviz pendientes de decisión F04d. A1–A5 intactos.
+
+Incremento F06b/F04d: Frame host-owned recibe UTF-8 fragmentado por secuencia, límite 64 KiB/1024 chunks y TTL, sólo publica al completar; poison/cancel/timeout conserva bloque anterior y fallback constante. Orden de creación estable, pregunta activa sólo antes de expiración. SourceRef revisada por host liga bloque/body/node/root/path/rango/hash/evidencia, reutiliza validación de read y devuelve Current/Stale/Unknown sólo con permiso externo y observación exacta; no abre archivo. SVG generado con elementos fijos, texto XML escapado, sin scripts/links/recursos externos, tamaño de salida y viewport acotados, provenance visible y descripción textual; preview simple sin layout general, routing avanzado, rasterización o renderer. Seis pruebas adicionales escritas, no ejecutadas; host debe verificar fuente/evidencia, permisos, reloj, stream y renderer. Sin nuevas dependencias.
+
+## Transición #21 — decisiones históricas recuperadas
+
+Se conservan las decisiones de laboratorio de la rama fuente `0c0386c` a continuación. Sus referencias a pruebas pendientes, falta de resolución del lockfile o revisión upstream describen el momento del incremento original; no son el estado actual. No se cierran decisiones ni se modifica A1–A5. Los resultados nuevos se registran en VALIDATION.md y en las PR #27/#28/#29. Las versiones TLS siguen fijadas, y las features nativas son opt-in.
+
+## F20/F21/F22 — búsqueda e intentos
+
+D162/D172/D173/D182/D183 avanzan parcialmente. Caps de búsqueda, orden por suma de tiempos estimados y scratch conservador son decisiones defensivas de laboratorio, no SLA ni modelo de coste físico validado; no inferir tráfico por frontera ni usar predicciones como medición. El contrato de intento permite un único fallback explícito tras limpieza, exige mismo pool y no crea leases globales. Pendiente evidencia auténtica de picos/calibración, compatibilidad de runtime y versiones, reservas distribuidas, conversión/compilación/caché y supervisor OS. D160–D186 permanecen abiertas; sin cambio A1–A5.
+
+## F22 — diagnóstico OpenVINO manual
+
+D178–D184: API pública 2025 revisada, SDK exacto y hashes/licencias aún por verificar. CMake exige selección explícita sin descarga; el helper manual limita IDs, IR f32 estático, dimensiones y repeticiones, rechaza aliases de dispositivo efectivo no mapeados. Límites 4096 elementos, 32 IDs y seis inferencias son defensivos; tolerancias numéricas las proporciona revisor, no hay criterio de calidad de producto. No se supone CPU/GPU/NPU disponible por enumeración ni se elige modelo auxiliar. Quedan supervisión OS, conversión, caché, memoria, integración y evidencia física. Sin cambio A1–A5.
+
+## F20 — lifecycle conjunto offline
+
+D161/D162/D165 avanzan parcialmente. Coordinación de 2–3 nodos con intents exactos y stop repetible; separación grants datos, fence, lease, heartbeat y placement real, resultado provisional hasta cierre confirmado. Los límites de nodos/dispositivos/rangos son defensivos del laboratorio. Checkpoint en memoria no acredita durabilidad o recuperación OS; resolver almacenamiento autenticado, reloj reboot, autoridad de reserva/release, dispatch atómico, revocación efectiva, integración de supervisor y túnel antes de producto. Sin fijar flags/upstream, certificados o firewall; no ejecutar RPC. D160–D168 siguen abiertos.
+
+## F20/F22 — caché física aislada
+
+D163/D181 avanzan parcialmente con codificación canónica v1 de digests y archivos de runtime opacos, scope/nodo/namespace, cuotas de longitud lógica y revisión explícita de stage/remoción. No elegir flags ni formatos SDK/RPC sin upstream fijado; límites 1 TiB/4096/64 defensivos, TTL y cuotas de producto sin fijar, autoridad externa de provenance y leases durables, CAS F03/PR #5, ACL Windows y crash real pendientes. No se presupone que una entrada válida sea un hit de runtime. Sin cambio A1–A5.
+
+## F19a/F20/F23 — puente binario
+
+D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback exacta, binding externo a grant/canal, revocación y límites. No se selecciona implementación TLS/certificados ni se prueba autenticación, firewall o identidad de proceso. Los caps buffer 64 KiB, cuota 1 TiB, idle 10 min y duración 24 h son defensivos, no defaults de producto. El emisor debe proveer reloj ms, unicidad durable y canal cifrado, reservar y reconciliar. Wire bytes, threat model y pruebas negativas físicas pendientes. Sin cambio A1–A5.
+
+## F19a/F20 — TLS dedicado
+
+D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.2 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.
+
+## F22 — Arc direct backend
+
+D178/D179/D182/D184 parcialmente avanzados: helper GGML C++17 y CMake con variante CPU/Vulkan/SYCL y revisión explícita; no fijar commit sin inspección/validación. Matmul F32 sintética y repetida (1 warmup/5 medidas), parser y correlación externa Intel PCI, lanzamiento Rust aislado. Caps defensivos 32 devices, 256KiB stdout, 1MiB stderr, 600s, 1GiB binario, tolerancia analítica 0 por launcher. No implica compatibilidad de modelo, rendimiento real o memoria reservable. SDK/build, licencia, hash de dependencias, identidad OS/driver, control de árbol y reserva física, modelo/placement y métricas pendientes. D178–D186 siguen abiertos.
