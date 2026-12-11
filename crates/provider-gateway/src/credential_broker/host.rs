@@ -697,6 +697,21 @@ impl<B: OsStore> Service<B> {
 pub trait Clock {
     fn now_ms(&self) -> Result<u64, Error>;
 }
+
+/// Production-facing wall clock for the principal-local scheduler. The
+/// durable journals still reject regression across restarts; supervisor
+/// deadlines independently use monotonic elapsed time. Never use a remote
+/// peer's timestamp in place of this clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now_ms(&self) -> Result<u64, Error> {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Clock)?;
+        u64::try_from(elapsed.as_millis()).map_err(|_| Error::Clock)
+    }
+}
 /// Must be a bounded, nonblocking request to the real process supervisor.
 /// Returning Ok means request accepted only, not process death or cleanup.
 pub trait Stopper {

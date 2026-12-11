@@ -2229,6 +2229,144 @@ mod durable_vault_tests {
         assert!(matches!(backend.read(&target), Err(v::BackendError::NotFound)));
     }
 
+    /// Actual OS custody through the supervised connector and scheduled
+    /// expiry. The consumer is synthetic: no provider account or HTTP call.
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    #[tokio::test]
+    #[ignore = "requires disposable Windows logon and exclusive writer"]
+    async fn windows_authorized_consumer_rotation_and_scheduled_expiry() {
+        use c::host::{ConnectorRun, Schedule, maintain};
+        use c::startup::{Lease, Started};
+        use v::{lifecycle::Rotation, windows_store::WindowsStore};
+
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential.lease");
+        std::fs::File::create(&path).unwrap();
+        let (mut a, req) = connector_access();
+        getrandom::fill(&mut a.credential.id).unwrap();
+        a.job.deadline_ms = 20_000;
+        a.limits.effect_ms = 10_000;
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        s.expires_ms = 10_000;
+        let mut l = live(&a);
+        l.valid_until_ms = 20_000;
+        let Started::Suspended(mut service) = startup_config(&p, &anchor, &path)
+            .provision_windows(&HostClock(1), true)
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected recovery");
+        };
+        service.set_available(2, true, true).await.unwrap();
+        service.create(3, s.clone(), secret(), true).await.unwrap();
+        let shared = service.shared();
+        let grant = {
+            let mut h = shared.lock().await;
+            let review = h.review(4, a.clone(), &l, ev("review"), 20).await.unwrap();
+            h.issue(4, review, &l, [11; 32], true, false).await.unwrap()
+        };
+        let mut observation = connector_host(&a, &req);
+        observation.valid_until_ms = 20_000;
+        let mut run = ConnectorRun::start(
+            shared.clone(),
+            &HostClock(5),
+            grant,
+            a.node,
+            &l,
+            &req,
+            &observation,
+            managed(0, None),
+        )
+        .await
+        .unwrap();
+        run.collect().await.unwrap();
+        let receipt = run.finish(&HostClock(6), &l, ev("done")).await.unwrap();
+        let mut next = s.clone();
+        getrandom::fill(&mut next.locator).unwrap();
+        next.generation += 1;
+        next.expires_ms = 15_000;
+        {
+            let mut h = shared.lock().await;
+            assert_eq!(
+                h.publish(7, receipt, a.node, &l).await.unwrap(),
+                br#"{"version":1,"action":"connector_read","status":"completed"}"#
+            );
+            h.rotate(8, &s, next.clone(), secret(), Rotation::Renew, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                h.select_credential(9, &s.account, v::Purpose::Connector)
+                    .await
+                    .unwrap()
+                    .id,
+                next.locator
+            );
+            assert!(h.review(9, a.clone(), &l, ev("old"), 20).await.is_err());
+        }
+        // Exercise the maintenance loop, not a direct manual tick. The
+        // host advances its logical clock to the credential expiry.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut stopper = StopFixture::default();
+        let (result, ()) = tokio::join!(
+            maintain(
+                shared.clone(),
+                &HostClock(15_000),
+                &mut stopper,
+                Schedule::new(100, 0).unwrap(),
+                rx,
+            ),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        {
+                            let mut h = shared.lock().await;
+                            let inv = h.account_inventory(15_000, &s.account, 0).await.unwrap();
+                            if inv.slots.iter().any(|status| {
+                                status.slot.locator == next.locator
+                                    && matches!(
+                                        status.health,
+                                        v::lifecycle::Health::Expired | v::lifecycle::Health::Revoked
+                                    )
+                            }) {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                tx.send(true).unwrap();
+            }
+        );
+        result.unwrap();
+        {
+            let mut h = shared.lock().await;
+            assert!(!h.available());
+            assert!(
+                h.select_credential(15_001, &s.account, v::Purpose::Connector)
+                    .await
+                    .is_err()
+            );
+            h.revoke_account(15_001, &s.account).await.unwrap();
+            let plan = h.plan_account_cleanup(15_001, &s.account).await.unwrap();
+            assert_eq!(h.cleanup_account(15_001, plan, true).await.unwrap(), 1);
+        }
+        drop(shared);
+        let _lease = Lease::acquire(&path).unwrap();
+        let mut backend = WindowsStore::open().unwrap();
+        for locator in [s.locator, next.locator] {
+            let target = format!(
+                "RustOllama.v1.{}",
+                locator.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            assert!(matches!(backend.read(&target), Err(v::BackendError::NotFound)));
+        }
+    }
+
     #[tokio::test]
     async fn anchor_ahead_after_sql_failure_blocks_reopen_and_effects() {
         use c::anchor::Kind;
