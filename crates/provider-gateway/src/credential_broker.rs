@@ -4,6 +4,8 @@
 //! helper, an open proxy, or a provider adapter. Host must authenticate peer
 //! and user, verify live receipts, persist intent and serialize effect/revoke.
 pub mod journal;
+pub mod anchor;
+pub mod maintenance;
 pub mod remote_result;
 pub mod git_adapter;
 pub mod connector_adapter;

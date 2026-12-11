@@ -13,7 +13,7 @@ const MAX_EPOCHS: usize = 4096;
 const MAX_EVIDENCE: usize = 32768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalError { Broker(Error), Storage, Invalid, Stale, Busy, Recovery, Poisoned, Vault }
+pub enum JournalError { Broker(Error), Storage, Invalid, Stale, Busy, Recovery, Poisoned, Vault, Anchor }
 
 impl From<Error> for JournalError {
     fn from(error: Error) -> Self { Self::Broker(error) }
@@ -39,7 +39,7 @@ impl ServiceWire {
         }
     }
     fn version_matches(self, version: u8) -> bool {
-        matches!((self, version), (Self::Legacy(_), 1) | (Self::Named(_), 2))
+        matches!((self, version), (Self::Legacy(_), 1) | (Self::Named(_), 2 | 3))
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,6 +79,8 @@ struct Checkpoint {
     locators: Vec<(Hash, AccountIndex, ServiceWire, u64)>,
     evidence: Vec<String>,
     hold: Option<Hold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    available: Option<bool>,
 }
 
 fn valid_account(a: &AccountIndex) -> bool {
@@ -91,18 +93,18 @@ fn unique<T: Ord>(values: &[T], max: usize) -> bool {
 
 impl Checkpoint {
     fn capture(b: &Broker, epochs: &[Hash], hold: Option<Hold>) -> Self {
-        Self { version: 2, clock_ms: b.now, epochs: epochs.to_vec(),
+        Self { version: 3, clock_ms: b.now, epochs: epochs.to_vec(),
             nodes: b.revoked_nodes.iter().copied().collect(),
             credentials: b.revoked_credentials.iter().copied().collect(),
             jobs: b.revoked_jobs.iter().cloned().collect(),
             accounts: b.revoked_accounts.iter().cloned().collect(),
             locators: b.locator_accounts.iter().map(|(id, (account, service, generation))|
                 (*id, account.clone(), ServiceWire::from_service(*service), *generation)).collect(),
-            evidence: b.evidence.iter().cloned().collect(), hold }
+            evidence: b.evidence.iter().cloned().collect(), hold, available: Some(b.available) }
     }
 
     fn validate(&self) -> Result<(), JournalError> {
-        if !matches!(self.version, 1 | 2) || self.epochs.is_empty() || !unique(&self.epochs, MAX_EPOCHS)
+        if !matches!(self.version, 1 | 2 | 3) || (self.version == 3) != self.available.is_some() || self.epochs.is_empty() || !unique(&self.epochs, MAX_EPOCHS)
             || !self.epochs.iter().copied().all(valid)
             || !unique(&self.nodes, MAX_REVOCATIONS) || !self.nodes.iter().copied().all(valid)
             || !unique(&self.credentials, MAX_REVOCATIONS) || !self.credentials.iter().copied().all(valid)
@@ -143,22 +145,39 @@ impl Checkpoint {
 /// Singleton per principal installation, not per provider account. This
 /// prevents selecting another account to bypass a recovered native hold.
 /// Owner ID is the authenticated installation owner, not a worker claim.
-pub struct SqliteAuthorityJournal { pool: SqlitePool, owner: OwnerId }
+pub struct SqliteAuthorityJournal { pool: SqlitePool, owner: OwnerId, anchor: Option<super::anchor::Binding> }
 
 impl SqliteAuthorityJournal {
-    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner } }
+    /// Unanchored laboratory constructor. Production must use anchored().
+    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner, anchor: None } }
+    pub fn anchored(pool: SqlitePool, owner: OwnerId, anchor: super::anchor::Binding) -> Result<Self, JournalError> {
+        if !anchor.matches(&owner, super::anchor::Kind::Authority) { return Err(JournalError::Anchor); }
+        Ok(Self { pool, owner, anchor: Some(anchor) })
+    }
 
-    async fn load(&self) -> Result<(u64, Checkpoint), JournalError> {
+    async fn load_raw(&self) -> Result<(u64, String), JournalError> {
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT revision,snapshot FROM credential_authority WHERE singleton=1 AND owner_id=? AND length(CAST(snapshot AS BLOB))<=?")
             .bind(self.owner.as_str()).bind(MAX_BYTES as i64).fetch_optional(&self.pool).await.map_err(|_| JournalError::Storage)?;
         let (revision, data) = row.ok_or(JournalError::Invalid)?;
-        Ok((u64::try_from(revision).map_err(|_| JournalError::Invalid)?, Checkpoint::decode(&data)?))
+        Ok((u64::try_from(revision).map_err(|_| JournalError::Invalid)?, data))
+    }
+
+    async fn load(&self) -> Result<(u64, Checkpoint), JournalError> {
+        let (revision, data) = self.load_raw().await?;
+        if let Some(anchor) = &self.anchor { anchor.verify(revision, &data).map_err(|_| JournalError::Anchor)?; }
+        Ok((revision, Checkpoint::decode(&data)?))
     }
 
     async fn insert(&self, c: &Checkpoint) -> Result<(), JournalError> {
+        let data = c.encode()?;
+        if let Some(anchor) = &self.anchor {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credential_authority").fetch_one(&self.pool).await.map_err(|_| JournalError::Storage)?;
+            if exists != 0 { return Err(JournalError::Stale); }
+            anchor.provision(&data).map_err(|_| JournalError::Anchor)?;
+        }
         let result = sqlx::query("INSERT INTO credential_authority(singleton,owner_id,revision,snapshot) VALUES (1,?,0,?) ON CONFLICT(singleton) DO NOTHING")
-            .bind(self.owner.as_str()).bind(c.encode()?).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
+            .bind(self.owner.as_str()).bind(data).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
         if result.rows_affected() != 1 { return Err(JournalError::Stale); }
         Ok(())
     }
@@ -166,8 +185,14 @@ impl SqliteAuthorityJournal {
     async fn save(&self, revision: u64, c: &Checkpoint) -> Result<u64, JournalError> {
         let old = i64::try_from(revision).map_err(|_| JournalError::Invalid)?;
         let next = old.checked_add(1).ok_or(JournalError::Invalid)?;
+        let data = c.encode()?;
+        if let Some(anchor) = &self.anchor {
+            let (current, raw) = self.load_raw().await?;
+            if current != revision { return Err(JournalError::Stale); }
+            anchor.advance(revision, &raw, &data).map_err(|_| JournalError::Anchor)?;
+        }
         let result = sqlx::query("UPDATE credential_authority SET revision=?,snapshot=? WHERE singleton=1 AND owner_id=? AND revision=?")
-            .bind(next).bind(c.encode()?).bind(self.owner.as_str()).bind(old).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
+            .bind(next).bind(data).bind(self.owner.as_str()).bind(old).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
         if result.rows_affected() != 1 { return Err(JournalError::Stale); }
         Ok(next as u64)
     }
@@ -205,6 +230,7 @@ impl DurableBroker {
         }
         if c.epochs.len() >= MAX_EPOCHS { return Err(JournalError::Invalid); }
         let mut broker = Broker::new(epoch, now)?;
+        broker.available = c.available.unwrap_or(true);
         broker.revoked_nodes = c.nodes.into_iter().collect();
         broker.revoked_credentials = c.credentials.into_iter().collect();
         broker.revoked_jobs = c.jobs.into_iter().collect();
@@ -220,6 +246,17 @@ impl DurableBroker {
     }
 
     pub fn revision(&self) -> u64 { self.revision }
+    pub fn anchored(&self) -> bool { self.journal.anchor.is_some() }
+    pub fn available(&self) -> bool { !self.poisoned && self.broker.available }
+    /// A disabled principal stays disabled across restarts. Re-enabling
+    /// requires explicit confirmation and no unresolved effect.
+    pub async fn set_available(&mut self, now: u64, available: bool, confirmed: bool) -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        if available { self.ready()?; }
+        let stops = self.broker.set_available(now, available, confirmed)?;
+        self.persist().await?;
+        Ok(stops)
+    }
     pub fn recovery_required(&self) -> bool { self.hold.is_some() && self.live.is_none() }
     pub fn dispatch_held(&self) -> bool { self.hold.is_some() }
     pub fn phase(&self, g: &Grant) -> Option<Phase> { self.broker.phase(g) }
@@ -562,6 +599,51 @@ impl DurableBroker {
         let stops = self.broker.revoke_account(now, account)?;
         self.persist().await?;
         Ok(stops)
+    }
+
+    /// One maintenance tick, driven by the authenticated local host clock.
+    /// No background task is spawned. Batch revocation is persisted before
+    /// vault metadata; no physical deletion, renewal or external call.
+    /// Return all outstanding stops, even ones raised by earlier ticks.
+    pub async fn maintenance_tick<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
+        warning_ms: u64) -> Result<super::maintenance::Report, JournalError> {
+        self.healthy()?;
+        if !vault.owner_matches(&self.journal.owner) { return Err(JournalError::Invalid); }
+        let expired = vault.expired_slots(now).map_err(|_| JournalError::Vault)?;
+        self.broker.advance(now)?;
+        let new_count = expired.iter().filter(|s| !self.broker.revoked_credentials.contains(&s.locator)).count();
+        if self.broker.revoked_credentials.len().saturating_add(new_count) > MAX_REVOCATIONS {
+            self.broker.set_available(now, false, false)?;
+            self.persist().await?;
+            return Err(JournalError::Broker(Error::Limit));
+        }
+        for slot in &expired {
+            if !self.broker.revoked_credentials.contains(&slot.locator) {
+                self.broker.revoke_credential(now, slot.locator)?;
+            }
+        }
+        // Persist clock and revocations even when the expired set is empty.
+        self.persist().await?;
+        let deferred = self.hold.is_some() || vault.pending().is_some();
+        if !deferred {
+            vault.mark_expired_batch(now, &expired).await.map_err(|_| JournalError::Vault)?;
+        }
+        let statuses = vault.inspect(now, warning_ms).map_err(|_| JournalError::Vault)?;
+        let mut next = statuses.iter().filter(|s| matches!(s.health,
+            crate::credential_vault::lifecycle::Health::Active | crate::credential_vault::lifecycle::Health::Expiring))
+            .map(|s| s.slot.expires_ms).min();
+        for entry in self.broker.entries.values() {
+            let deadline = match entry.phase {
+                Phase::Issued => Some(entry.grant.expires_ms),
+                Phase::Dispatched => Some(entry.live_deadline.min(entry.effect_deadline.unwrap_or(entry.live_deadline))),
+                _ => None,
+            };
+            if let Some(deadline) = deadline { next = Some(next.map_or(deadline, |n| n.min(deadline))); }
+        }
+        Ok(super::maintenance::Report {
+            expired_count: expired.len(), deferred, stop_required: self.broker.stop_required(),
+            next_deadline_ms: next, available: self.available(),
+        })
     }
 
     /// Persist expiry at the authority even if a dispatched effect still

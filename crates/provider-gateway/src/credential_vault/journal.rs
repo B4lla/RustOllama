@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Vault(super::Error), Storage, Stale, Invalid, Busy, Recovery, Poisoned }
+pub enum Error { Vault(super::Error), Storage, Stale, Invalid, Busy, Recovery, Poisoned, Anchor }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,22 +158,38 @@ impl Snapshot {
 
 /// A single owner-scoped row. The DB lease, owner identity and rollback
 /// anchor must come from the trusted F01 host, not from caller/IPC data.
-pub struct SqliteJournal { pool: SqlitePool, owner: OwnerId }
+pub struct SqliteJournal { pool: SqlitePool, owner: OwnerId, anchor: Option<crate::credential_broker::anchor::Binding> }
 
 impl SqliteJournal {
-    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner } }
+    /// Unanchored laboratory constructor. Production must use anchored().
+    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner, anchor: None } }
+    pub fn anchored(pool: SqlitePool, owner: OwnerId, anchor: crate::credential_broker::anchor::Binding) -> Result<Self, Error> {
+        if !anchor.matches(&owner, crate::credential_broker::anchor::Kind::Vault) { return Err(Error::Anchor); }
+        Ok(Self { pool, owner, anchor: Some(anchor) })
+    }
 
-    async fn load(&self) -> Result<(u64, Snapshot), Error> {
+    async fn load_raw(&self) -> Result<(u64, String), Error> {
         // Bound the fetched payload even for a corrupt database.
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT revision,snapshot FROM credential_registry WHERE owner_id=? AND length(CAST(snapshot AS BLOB))<=?")
             .bind(self.owner.as_str()).bind(MAX_SNAPSHOT as i64).fetch_optional(&self.pool).await.map_err(|_| Error::Storage)?;
         let (revision, value) = row.ok_or(Error::Invalid)?;
-        Ok((u64::try_from(revision).map_err(|_| Error::Invalid)?, Snapshot::decode(&value, &self.owner)?))
+        Ok((u64::try_from(revision).map_err(|_| Error::Invalid)?, value))
+    }
+
+    async fn load(&self) -> Result<(u64, Snapshot), Error> {
+        let (revision, value) = self.load_raw().await?;
+        if let Some(anchor) = &self.anchor { anchor.verify(revision, &value).map_err(|_| Error::Anchor)?; }
+        Ok((revision, Snapshot::decode(&value, &self.owner)?))
     }
 
     async fn insert(&self, snapshot: &Snapshot) -> Result<(), Error> {
         let value = snapshot.encode(&self.owner)?;
+        if let Some(anchor) = &self.anchor {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credential_registry WHERE owner_id=?").bind(self.owner.as_str()).fetch_one(&self.pool).await.map_err(|_| Error::Storage)?;
+            if exists != 0 { return Err(Error::Stale); }
+            anchor.provision(&value).map_err(|_| Error::Anchor)?;
+        }
         let result = sqlx::query("INSERT INTO credential_registry(owner_id,revision,snapshot) VALUES (?,0,?) ON CONFLICT(owner_id) DO NOTHING")
             .bind(self.owner.as_str()).bind(value).execute(&self.pool).await.map_err(|_| Error::Storage)?;
         if result.rows_affected() != 1 { return Err(Error::Stale); }
@@ -184,6 +200,11 @@ impl SqliteJournal {
         let expected = i64::try_from(expected).map_err(|_| Error::Invalid)?;
         let next = expected.checked_add(1).ok_or(Error::Invalid)?;
         let value = snapshot.encode(&self.owner)?;
+        if let Some(anchor) = &self.anchor {
+            let (current, raw) = self.load_raw().await?;
+            if i64::try_from(current).map_err(|_| Error::Invalid)? != expected { return Err(Error::Stale); }
+            anchor.advance(current, &raw, &value).map_err(|_| Error::Anchor)?;
+        }
         let result = sqlx::query("UPDATE credential_registry SET revision=?,snapshot=? WHERE owner_id=? AND revision=?")
             .bind(next).bind(value).bind(self.owner.as_str()).bind(expected).execute(&self.pool).await.map_err(|_| Error::Storage)?;
         if result.rows_affected() != 1 { return Err(Error::Stale); }
@@ -225,6 +246,24 @@ impl<B: OsStore> DurableVault<B> {
     }
 
     pub fn revision(&self) -> u64 { self.revision }
+    pub fn anchored(&self) -> bool { self.journal.anchor.is_some() }
+    pub(crate) fn owner_matches(&self, owner: &OwnerId) -> bool { &self.journal.owner == owner }
+    pub(crate) fn expired_slots(&self, now: u64) -> Result<Vec<Slot>, Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if now < self.vault.now { return Err(Error::Vault(super::Error::Clock)); }
+        Ok(self.vault.records.values().filter(|r| r.state == State::Active && now >= r.slot.expires_ms)
+            .map(|r| r.slot.clone()).collect())
+    }
+    pub(crate) async fn mark_expired_batch(&mut self, now: u64, slots: &[Slot]) -> Result<(), Error> {
+        if slots.is_empty() { return Ok(()); }
+        self.ready(now, &slots[0])?;
+        for slot in slots { self.check_expiry(now, slot)?; }
+        for slot in slots {
+            let r = self.vault.records.get_mut(&slot.locator).ok_or(Error::Invalid)?;
+            if r.state == State::Active { r.state = State::Revoked; }
+        }
+        self.persist().await
+    }
     /// Metadata-only owner-local inspection. An uncertain journal is not
     /// presented as usable, even if its pre-crash row had been active.
     pub fn inspect(&self, now: u64, warning_ms: u64) -> Result<Vec<super::lifecycle::Status>, Error> {

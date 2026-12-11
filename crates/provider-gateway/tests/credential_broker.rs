@@ -538,6 +538,7 @@ mod durable_vault_tests {
         let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
         let mut legacy:serde_json::Value=serde_json::from_str(&raw).unwrap();
         legacy["version"]=serde_json::json!(1);
+        legacy.as_object_mut().unwrap().remove("available");
         for row in legacy["locators"].as_array_mut().unwrap() {row[2]=serde_json::json!(false);}
         legacy["hold"]["native"]=serde_json::json!(false);
         sqlx::query("UPDATE credential_authority SET revision=revision+1,snapshot=?").bind(legacy.to_string()).execute(&p).await.unwrap();
@@ -546,7 +547,7 @@ mod durable_vault_tests {
         b.reconcile_recovered(4,ev("recovered"),true,true,true,false).await.unwrap();
         assert!(b.review(5,a,&l,ev("again"),20).is_err());
         let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],2);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],3);
     }
 
     fn replacement(old:&v::Slot)->v::Slot {
@@ -655,6 +656,118 @@ mod durable_vault_tests {
         assert!(b.rotate_vault(&mut vault,4,&old,next.clone(),secret(),Rotation::Renew,true).await.is_err());
         b.remove_vault(&mut vault,4,&next,true).await.unwrap();
         assert!(store.0.borrow().is_empty());
+    }
+
+    #[derive(Clone,Default)]
+    struct AnchorFixture(std::sync::Arc<std::sync::Mutex<Vec<(c::anchor::Key,c::anchor::Stamp)>>>);
+    impl c::anchor::Store for AnchorFixture {
+        fn read(&self,key:&c::anchor::Key)->Result<Option<c::anchor::Stamp>,c::anchor::Error>{
+            Ok(self.0.lock().unwrap().iter().find(|(k,_)|k==key).map(|(_,s)|*s))
+        }
+        fn compare_exchange(&self,key:&c::anchor::Key,expected:Option<c::anchor::Stamp>,next:c::anchor::Stamp)->Result<(),c::anchor::Error>{
+            let mut rows=self.0.lock().unwrap();
+            let current=rows.iter().position(|(k,_)|k==key);
+            if current.map(|i|rows[i].1)!=expected{return Err(c::anchor::Error::Conflict);}
+            if let Some(i)=current {if rows[i].1.revision.checked_add(1)!=Some(next.revision){return Err(c::anchor::Error::Conflict);}rows[i].1=next;}
+            else {if next.revision!=0{return Err(c::anchor::Error::Conflict);}rows.push((key.clone(),next));}
+            Ok(())
+        }
+    }
+    fn binding(store:&AnchorFixture,kind:c::anchor::Kind)->c::anchor::Binding {
+        c::anchor::Binding::new(c::anchor::Key::new([90;32],scope("chat").owner,kind).unwrap(),Box::new(store.clone()))
+    }
+    #[tokio::test]
+    async fn anchored_journals_reopen_and_reject_modified_snapshot() {
+        use c::{anchor::Kind,journal as authority};
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let aj=||authority::SqliteAuthorityJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Authority)).unwrap();
+        let vj=||j::SqliteJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Vault)).unwrap();
+        let mut b=authority::DurableBroker::initialize(aj(),[10;32],0).await.unwrap();
+        let mut vault=j::DurableVault::initialize(store.clone(),vj(),0).await.unwrap();
+        assert!(b.anchored()&&vault.anchored());
+        let a=access();vault.create(1,slot(&a),secret(),true).await.unwrap();
+        b.revoke_node(2,a.node.id).await.unwrap();
+        let ar=b.revision();let vr=vault.revision();drop(b);drop(vault);
+        let b=authority::DurableBroker::open(aj(),ar,[12;32],3).await.unwrap();
+        let vault=j::DurableVault::open(store.clone(),vj(),vr,3).await.unwrap();
+        assert!(vault.is_current(&a.credential,3));let ar=b.revision();drop(b);drop(vault);
+        // Deliberately change bytes and revision through the candidate SQL.
+        sqlx::query("UPDATE credential_authority SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        assert!(matches!(authority::DurableBroker::open(aj(),ar+1,[13;32],4).await,Err(authority::JournalError::Anchor)));
+        sqlx::query("UPDATE credential_registry SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        assert!(matches!(j::DurableVault::open(store,vj(),vr+1,4).await,Err(j::Error::Anchor)));
+    }
+
+    #[tokio::test]
+    async fn anchor_ahead_after_sql_failure_blocks_reopen_and_effects() {
+        use c::anchor::Kind;
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let vj=||j::SqliteJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Vault)).unwrap();
+        let mut vault=j::DurableVault::initialize(store.clone(),vj(),0).await.unwrap();
+        sqlx::raw_sql("CREATE TRIGGER reject_update BEFORE UPDATE ON credential_registry BEGIN SELECT RAISE(ABORT,'fixture'); END;").execute(&p).await.unwrap();
+        let a=access();
+        assert!(vault.create(1,slot(&a),secret(),true).await.is_err());
+        assert!(store.0.borrow().is_empty());
+        assert!(!vault.is_current(&a.credential,1));
+        drop(vault);
+        assert!(matches!(j::DurableVault::open(store,vj(),0,2).await,Err(j::Error::Anchor)));
+    }
+
+    #[tokio::test]
+    async fn anchor_kind_owner_and_existing_provision_fail_closed() {
+        use c::{anchor::{Key,Kind,Binding},journal as authority};
+        let p=pool().await;let anchor=AnchorFixture::default();
+        assert!(j::SqliteJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Authority)).is_err());
+        let wrong=Binding::new(Key::new([90;32],OwnerId::parse("different").unwrap(),Kind::Vault).unwrap(),Box::new(anchor.clone()));
+        assert!(j::SqliteJournal::anchored(p.clone(),scope("chat").owner,wrong).is_err());
+        let _b=self::authority(&p).await;
+        let aj=authority::SqliteAuthorityJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Authority)).unwrap();
+        assert!(authority::DurableBroker::initialize(aj,[12;32],0).await.is_err());
+        assert!(anchor.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn suspended_authority_stays_off_after_restart() {
+        let p=pool().await;let a=access();let l=live(&a);let mut b=authority(&p).await;
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        b.set_available(3,false,false).await.unwrap();
+        assert_eq!(b.phase(&g),Some(c::Phase::Revoked));assert!(!b.available());
+        let rev=b.revision();drop(b);
+        let mut b=c::journal::DurableBroker::open(c::journal::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),rev,[12;32],4).await.unwrap();
+        assert!(!b.available());assert!(b.review(4,a.clone(),&l,ev("off"),20).is_err());
+        assert!(b.set_available(4,true,false).await.is_err());
+        b.set_available(4,true,true).await.unwrap();assert!(b.review(4,a,&l,ev("on"),20).is_ok());
+    }
+    #[tokio::test]
+    async fn maintenance_batches_expirations_and_preserves_future_credentials() {
+        let p=pool().await;let store=Store::default();let a=access();let mut first=slot(&a);first.expires_ms=5;
+        let mut second=first.clone();second.locator=[44;32];second.account=account("other");second.expires_ms=6;
+        let mut future=first.clone();future.locator=[45;32];future.account=account("third");future.expires_ms=20;
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        for s in [&first,&second,&future] {vault.create(1,s.clone(),secret(),true).await.unwrap();}
+        let mut b=authority(&p).await;let before=b.revision();let vr=vault.revision();
+        let report=b.maintenance_tick(&mut vault,6,2).await.unwrap();
+        assert_eq!(report.expired_count,2);assert!(!report.deferred);assert_eq!(report.next_deadline_ms,Some(20));
+        assert_eq!(b.revision(),before+1);assert_eq!(vault.revision(),vr+1);
+        assert_eq!(vault.state(&first),Some(v::State::Revoked));assert_eq!(vault.state(&second),Some(v::State::Revoked));
+        assert_eq!(vault.state(&future),Some(v::State::Active));assert_eq!(store.0.borrow().len(),3);
+        assert_eq!(b.maintenance_tick(&mut vault,7,2).await.unwrap().expired_count,0);
+        assert!(b.maintenance_tick(&mut vault,5,2).await.is_err());
+    }
+    #[tokio::test]
+    async fn maintenance_defers_metadata_and_reports_stop_until_reconciled() {
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let mut s=slot(&a);s.expires_ms=4;
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        vault.create(1,s.clone(),secret(),true).await.unwrap();let mut b=authority(&p).await;
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=b.redeem(3,g,a.node,&l).await.unwrap();
+        let report=b.maintenance_tick(&mut vault,4,0).await.unwrap();
+        assert!(report.deferred);assert_eq!(report.stop_required,vec![g]);assert_eq!(vault.state(&s),Some(v::State::Active));
+        assert_eq!(b.maintenance_tick(&mut vault,5,0).await.unwrap().stop_required,vec![g]);
+        assert!(b.set_available(5,true,true).await.is_err());
+        b.reconcile_live(6,&g,ev("stopped"),true,true,true).await.unwrap();b.release(&g).await.unwrap();
+        let report=b.maintenance_tick(&mut vault,6,0).await.unwrap();
+        assert!(!report.deferred);assert!(report.stop_required.is_empty());assert_eq!(vault.state(&s),Some(v::State::Revoked));
     }
 }
 
