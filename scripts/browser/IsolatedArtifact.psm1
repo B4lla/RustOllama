@@ -36,7 +36,7 @@ function New-IsolatedArtifactStage {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Entry,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Files,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Hashes)
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Hashes,[switch]$Serve)
     if (-not $IsWindows) { throw 'Windows Sandbox requiere Windows.' }
     $entry = Get-ArtifactRelativePath $Entry
     if ([IO.Path]::GetExtension($entry).ToLowerInvariant() -notin @('.html','.htm') -or
@@ -63,7 +63,8 @@ function New-IsolatedArtifactStage {
 
     $stage = [IO.Directory]::CreateTempSubdirectory('RustOllama.ActiveArtifact.').FullName
     try {
-        $payload = [IO.Directory]::CreateDirectory((Join-Path $stage 'payload')).FullName
+        $mapping = [IO.Directory]::CreateDirectory((Join-Path $stage 'guest')).FullName
+        $payload = [IO.Directory]::CreateDirectory((Join-Path $mapping 'payload')).FullName
         foreach ($relative in $exact.Keys) {
             $destination = Join-Path $payload $relative
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
@@ -72,6 +73,11 @@ function New-IsolatedArtifactStage {
         }
         # The guest receives only the payload, not the original workspace or
         # host profile. No writable return channel or agent endpoint is mapped.
+        if ($Serve) {
+            $bootstrap = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'guest-static-server.ps1'))
+            if ($bootstrap.Length -lt 1 -or $bootstrap.Length -gt 32KB) { throw 'Bootstrap fuera de límite.' }
+            [IO.File]::WriteAllBytes((Join-Path $mapping 'guest-static-server.ps1'),$bootstrap)
+        }
         $config = Join-Path $stage 'preview.wsb'
         $settings = [Xml.XmlWriterSettings]::new()
         $settings.Indent = $true
@@ -86,7 +92,7 @@ function New-IsolatedArtifactStage {
             $xml.WriteElementString('MemoryInMB','2048')
             $xml.WriteStartElement('MappedFolders')
             $xml.WriteStartElement('MappedFolder')
-            $xml.WriteElementString('HostFolder',$payload)
+            $xml.WriteElementString('HostFolder',$mapping)
             $xml.WriteElementString('SandboxFolder','C:\RustOllamaArtifact')
             $xml.WriteElementString('ReadOnly','true')
             $xml.WriteEndElement()
@@ -95,12 +101,16 @@ function New-IsolatedArtifactStage {
             # Entry uses a restricted ASCII path. The default HTML handler is
             # resolved inside the guest, never on the host. If unavailable,
             # Windows Sandbox remains open for manual inspection.
-            $guestEntry = 'C:\RustOllamaArtifact\' + $entry.Replace('/','\')
-            $xml.WriteElementString('Command',('explorer.exe "' + $guestEntry + '"'))
+            $guestEntry = 'C:\RustOllamaArtifact\payload\' + $entry.Replace('/','\')
+            if ($Serve) {
+                $xml.WriteElementString('Command',('powershell.exe -NoProfile -File C:\RustOllamaArtifact\guest-static-server.ps1 -Entry "' + $entry + '"'))
+            } else {
+                $xml.WriteElementString('Command',('explorer.exe "' + $guestEntry + '"'))
+            }
             $xml.WriteEndElement()
             $xml.WriteEndElement()
         } finally { $xml.Dispose() }
-        return [pscustomobject]@{ Directory=$stage; Configuration=$config; Entry=$entry; FileCount=$exact.Count; Bytes=$size }
+        return [pscustomobject]@{ Directory=$stage; Configuration=$config; Entry=$entry; FileCount=$exact.Count; Bytes=$size; Serve=[bool]$Serve }
     } catch {
         # No VM has been launched yet. Only the directory we just created.
         [IO.Directory]::Delete($stage,$true)
@@ -110,7 +120,7 @@ function New-IsolatedArtifactStage {
 
 function Read-IsolatedArtifactBundle {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)][string]$Manifest,[Parameter(Mandatory)][string]$ManifestSha256)
+    param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)][string]$Manifest,[Parameter(Mandatory)][string]$ManifestSha256,[switch]$Serve)
     $rootPath = Get-ArtifactOrdinaryPath $Root $true
     $manifestPath = Get-ArtifactOrdinaryPath $Manifest $false
     if ($ManifestSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Hash de manifiesto requerido.' }
@@ -144,7 +154,7 @@ function Read-IsolatedArtifactBundle {
         $files.Add($relative,$bytes)
         $hashes.Add($relative,[string]$row.sha256)
     }
-    return New-IsolatedArtifactStage -Entry $review.entry -Files $files -Hashes $hashes
+    return New-IsolatedArtifactStage -Entry $review.entry -Files $files -Hashes $hashes -Serve:$Serve
 }
 
 function Start-IsolatedArtifact {
