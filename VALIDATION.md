@@ -231,3 +231,8 @@ El workflow general push 48825274276 falló en formato (job 150124700857); se ap
 ## PR21: integración de verificación de sucesoras
 
 Rama aislada `integration/pr21-successors` con los padres F23 `4983c97a5b3faea7309316f8eef607e5157b06d5` y F22 `1e046264300667fd8b8f79566ceaad5b86962d25`. Se preservan las PR originales y no se cambia develop. Se reúnen las features opt-in Arc y RPC, se mantiene un único dispatcher/lector/decoder compartido, se combinan las dependencias de ai-runtime con el lockfile TLS existente y se recupera el workflow F20/F22/F23 all-features con build, PCI Windows, CPU/RPC, SSH/iperf y Arc simulado. No se activa producto ni se afirma compilación de esta combinación hasta CI. La resolución de conflictos se puede revisar en este merge commit; no autoriza fusionarlo en develop.
+
+
+### Integración: correcciones del primer CI combinado
+
+El run 48827218963 encontró el mismo E0599 de la PR #27 (faltaba BackendRequest::Vulkan); se integra el fix de Arc `f57b2b7` preservando el segundo padre. El CI general 48827219263 pidió ordenar las declaraciones de módulos del dispatcher. Se aplica el hunk exacto, sin relajar rustfmt. Nueva ejecución pendiente.

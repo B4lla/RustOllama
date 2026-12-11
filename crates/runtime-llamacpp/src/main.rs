@@ -23,10 +23,10 @@ use tokio::{
 
 #[cfg(feature = "arc-lab")]
 mod arc_generation;
-#[cfg(any(feature = "arc-lab", feature = "rpc-lab-runner"))]
-mod reviewed_probe;
 #[cfg(feature = "rpc-lab-runner")]
 mod distributed_probe;
+#[cfg(any(feature = "arc-lab", feature = "rpc-lab-runner"))]
+mod reviewed_probe;
 
 const ALIAS: &str = "lab-local";
 const HELP: &str = "llama-probe chat <trusted-llama-server> <trusted-gguf> <private-dir> <cpu|cuda> <port> <context> <max-output> <threads> <gpu-layers> <startup-seconds> <generation-seconds> < prompt.txt\n\nLaboratory only. Inspect the pinned runtime and model first. Backend requested is not proof of actual placement. No daemon or production API. JSONL events on stdout. Timings on stderr.\n";
