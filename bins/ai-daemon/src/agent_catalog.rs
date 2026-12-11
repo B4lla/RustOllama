@@ -24,6 +24,7 @@ use std::{
     path::{Component, Path},
 };
 
+pub mod nodes;
 pub mod permissions;
 mod process;
 pub mod profiles;
@@ -66,6 +67,7 @@ pub enum Error {
     HistoryConflict,
     IntentConflict,
     ContextReadDenied,
+    NodeUnavailable,
 }
 
 impl From<io::Error> for Error {
@@ -89,6 +91,9 @@ impl fmt::Display for Error {
                 f.write_str("history already contains a different record for this run")
             }
             Self::Invalid => f.write_str("invalid catalog command or profile"),
+            Self::NodeUnavailable => {
+                f.write_str("selected CPU host is unavailable or does not match the saved profile")
+            }
             Self::ContextReadDenied => {
                 f.write_str("profile does not allow reading selected chat context")
             }

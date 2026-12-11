@@ -10,6 +10,7 @@ use ai_agent_core::delegation::{
 };
 use ai_daemon::{
     agent_catalog::{
+        nodes::{LOCAL_CPU_SLOT as NODE, cpu_route},
         permissions::require_context_read,
         profiles::{existing_model_store, open_saved_run, saved_profile},
         record_history, record_terminal_task,
@@ -38,7 +39,6 @@ const SINGLE: &[&str] = &["local-task"];
 const CHAIN: &[&str] = &["local-task", "local-followup"];
 // Budget for one worker + output + review + bounded bookkeeping.
 const STAGE_WINDOW: u64 = 70_000;
-const NODE: u64 = 1;
 const PROMPT_LIMIT: usize = 4096;
 const INPUT_WAIT: Duration = Duration::from_secs(30);
 const REVIEW_WAIT: Duration = Duration::from_secs(30);
@@ -119,6 +119,7 @@ impl LocalRun {
         scope: &Scope,
     ) -> Result<(), Failure> {
         let profile = saved_profile(catalog, scope, self.revision, &self.agent)?;
+        let local_host = cpu_route(&profile, scope)?;
         let selected = match self.context {
             Some(selection) => {
                 require_context_read(&profile)?;
@@ -248,6 +249,7 @@ impl LocalRun {
                 epoch,
                 fence: step.fence,
                 node_epoch,
+                local_host,
                 snapshot: step.snapshot,
                 weights: pin.blob_digest,
                 runtime: self.bridge_digest,
@@ -444,6 +446,7 @@ struct Launch {
     epoch: o::Digest,
     fence: o::Digest,
     node_epoch: o::Digest,
+    local_host: Option<o::Digest>,
     snapshot: o::Digest,
     weights: o::Digest,
     runtime: o::Digest,
@@ -467,6 +470,7 @@ impl Launch {
             id: NODE,
             node: NODE,
             node_epoch: self.node_epoch,
+            local_host: self.local_host,
             worker: worker::WORKER.into(),
             location: o::Location::LocalSecondary,
             backend: o::Backend::Cpu,

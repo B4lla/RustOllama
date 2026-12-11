@@ -448,6 +448,7 @@ fn placed(
         id: 1,
         node: 7,
         node_epoch: [5; 32],
+        local_host: None,
         worker: runtime.0.into(),
         location: if local {
             o::Location::LocalSecondary
@@ -3981,13 +3982,14 @@ async fn owner_cli_chain_waits_for_durable_review_and_launches_only_one_worker_a
         let lab = ModelProfileFixture::new()?;
         let model = lab.import(&gguf)?;
         good(lab.select("chat", "1", &model.manifest_sha256)?)?;
+        lab.pin_local_node("2")?;
         let journal_path = lab.catalog.path().join("dispatch-intents.v1.json");
         let index = || -> Result<Value, Box<dyn Error>> {
             Ok(serde_json::from_slice(&fs::read(&journal_path)?)?)
         };
         let mut command = lab.command("chat");
         command
-            .args(["run-local-chain", "2", "reader"])
+            .args(["run-local-chain", "3", "reader"])
             .arg(lab.store.path())
             .arg(&executable)
             .args([&hash, "32", "--confirm-isolated-cpu"])
@@ -3998,7 +4000,7 @@ async fn owner_cli_chain_waits_for_durable_review_and_launches_only_one_worker_a
         // Both task instructions must be available before the first launch.
         let mut malformed = tokio::process::Command::from(lab.command("chat"));
         malformed
-            .args(["run-local-chain", "2", "reader"])
+            .args(["run-local-chain", "3", "reader"])
             .arg(lab.store.path())
             .arg(&executable)
             .args([&hash, "32", "--confirm-isolated-cpu"])
@@ -4244,5 +4246,113 @@ fn permissions_edit_only_one_profile_and_does_not_grant_worker_tools() -> TestRe
     assert_eq!(removed["selected_context_read_configured"], false);
     assert_eq!(list()?["profiles"][1], original["profiles"][1]);
     assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+impl ModelProfileFixture {
+    fn host_key(&self) -> Result<String, Box<dyn Error>> {
+        let json = good(self.command("chat").arg("nodes").output()?)?;
+        let view: Value = serde_json::from_str(&json)?;
+        let nodes = view["nodes"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing nodes"))?;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["location"], "local_secondary");
+        assert_eq!(nodes[0]["backend"], "cpu");
+        assert_eq!(nodes[0]["slot"], 1);
+        Ok(nodes[0]["host_key"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing local host key"))?
+            .into())
+    }
+
+    fn pin_local_node(&self, revision: &str) -> Result<String, Box<dyn Error>> {
+        good(
+            self.command("chat")
+                .args([
+                    "select-node",
+                    revision,
+                    "reader",
+                    "--confirm",
+                    "local-cpu",
+                    &self.host_key()?,
+                ])
+                .output()?,
+        )
+    }
+}
+
+#[test]
+fn owner_pins_the_observed_local_installation_and_refuses_a_moved_profile() -> TestResult {
+    let lab = ModelProfileFixture::new()?;
+    let key = lab.host_key()?;
+    assert_eq!(key.len(), 64);
+    assert_eq!(key, lab.host_key()?);
+    let before = fs::read(lab.catalog.path().join(DATA))?;
+    let wrong = if key == "0".repeat(64) {
+        "1".repeat(64)
+    } else {
+        "0".repeat(64)
+    };
+    for (chat, rev, confirm, hash) in [
+        ("other", "1", "--confirm", key.as_str()),
+        ("chat", "0", "--confirm", key.as_str()),
+        ("chat", "1", "--no-confirm", key.as_str()),
+        ("chat", "1", "--confirm", wrong.as_str()),
+    ] {
+        let rejected = lab
+            .command(chat)
+            .args(["select-node", rev, "reader", confirm, "local-cpu", hash])
+            .output()?;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    }
+    assert_eq!(fs::read(lab.catalog.path().join(DATA))?, before);
+    let source: Value = serde_json::from_str(EDIT)?;
+    let saved: Value = serde_json::from_str(&lab.pin_local_node("1")?)?;
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["host_key"], key);
+    assert_eq!(saved["mode"], "local_cpu");
+    assert_eq!(saved["capacity_checked"], false);
+    assert_eq!(saved["matches_local_route"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&lab.pin_local_node("2")?)?,
+        saved
+    );
+    let list: Value = serde_json::from_str(&good(lab.command("chat").arg("list").output()?)?)?;
+    for field in ["id", "role", "tools", "local_model"] {
+        assert_eq!(list["profiles"][0][field], source[field]);
+    }
+    let mut different: Value = serde_json::from_slice(&fs::read(lab.catalog.path().join(DATA))?)?;
+    // Simulate restoring a catalog from another Linux installation, not an
+    // external host or fabricated hardware validation.
+    different["profiles"][0]["node"]["local_cpu"]["host"] = serde_json::to_value([42_u8; 32])?;
+    fs::write(
+        lab.catalog.path().join(DATA),
+        serde_json::to_vec(&different)?,
+    )?;
+    let query: Value = serde_json::from_str(&good(
+        lab.command("chat").args(["node", "2", "reader"]).output()?,
+    )?)?;
+    assert_eq!(query["matches_local_route"], false);
+    let candidate = lab
+        .command("chat")
+        .args(["run-local", "2", "reader"])
+        .arg(lab.store.path())
+        .arg("/nonexistent-f15-bridge")
+        .args([&"a".repeat(64), "8", "--confirm-isolated-cpu"])
+        .output()?;
+    assert!(!candidate.status.success() && candidate.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&candidate.stderr).contains("selected CPU host is unavailable")
+    );
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+    let reset: Value = serde_json::from_str(&good(
+        lab.command("chat")
+            .args(["select-node", "2", "reader", "--confirm", "automatic"])
+            .output()?,
+    )?)?;
+    assert_eq!(reset["mode"], "automatic");
+    assert_eq!(reset["revision"], 3);
+    assert_eq!(reset["matches_local_route"], true);
     Ok(())
 }

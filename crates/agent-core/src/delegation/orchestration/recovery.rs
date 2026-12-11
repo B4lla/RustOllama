@@ -136,5 +136,10 @@ pub(super) fn fingerprint(dispatch: &Dispatch) -> Digest {
     sha.update(dispatch.reservation.node_epoch);
     sha.update(dispatch.reservation.configuration);
     sha.update(dispatch.reservation.snapshot);
+    if let Some(host) = dispatch.candidate.local_host {
+        // Keep old dispositions byte-identical when no host pin was used.
+        sha.update(b"\0f15-local-host-v1\0");
+        sha.update(host);
+    }
     sha.finalize().into()
 }

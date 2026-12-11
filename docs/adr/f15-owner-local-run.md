@@ -13,8 +13,9 @@ La ruta exige un host Linux aislado y confirmación de su operador. Usa un
 bridge de confianza con su ruta absoluta y hash conocidos; el hash identifica
 el contenido, no su procedencia. No expongas esta orden a un modelo, a una
 aplicación web ni a un usuario remoto. El nodo CPU de laboratorio es el **1**:
-es válido un perfil automático o fijado al nodo 1; la orden no elige ni
-reemplaza el equipo automáticamente. La instancia admite una ejecución manual
+es válido un perfil automático, un perfil con la preferencia numérica
+anterior de nodo 1 o [un perfil fijado a la instalación local](f15-local-node-selection.md).
+La orden no elige ni reemplaza el equipo automáticamente. La instancia admite una ejecución manual
 a la vez y el diario protege el nodo dentro del catálogo. La comprobación de
 `MemAvailable` aplica una barrera previa (1 GiB + cuatro veces el tamaño de
 los pesos). No mide cuotas cgroup ni sustituye la admisión F21 compartida

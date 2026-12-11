@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: equipo fijado por perfil
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)
+y 14 opt-in. La CLI eligió la instalación local con revisión exacta y
+rechazó una clave incorrecta, otro ámbito y un pin trasladado de forma
+simulada antes de crear intenciones. El planificador no admitió una ruta
+remota, otro CPU o un acelerador al fijar esa instalación; dos procesos
+llama.cpp ejecutaron la cadena en la CPU fijada. Se mantiene la plaza
+durable anterior para no saltarse bloqueos. Build offline con lockfile,
+C++17 con avisos como error, formato de los Rust modificados y Clippy
+estricto correctos. No valida reinicio físico, Windows, remoto ni selección
+automática entre varios equipos.
+[Comandos](docs/adr/f15-local-node-selection.md).
+
+
 ## PR-12 F15: permisos por perfil en la CLI local
 
 Linux, Rust 1.85.1: 88 pruebas enfocadas (54 de núcleo y 34 de daemon) y

@@ -71,6 +71,7 @@ fn candidate(id: u64, node: u64, location: o::Location, time: u64) -> o::Candida
         id,
         node,
         node_epoch: [5; 32],
+        local_host: None,
         worker: format!("worker-{id}"),
         location,
         backend: o::Backend::Cpu,

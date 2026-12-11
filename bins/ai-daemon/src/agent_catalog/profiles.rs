@@ -2,7 +2,7 @@
 use super::{AgentCatalog, AgentProfile, Error, PROFILE_LIMIT, bounded_read, ceiling};
 use ai_agent_core::delegation::orchestration::{
     Coordinator,
-    catalog::{ModelPin, RunConfig},
+    catalog::{ModelPin, NodePreference, RunConfig},
 };
 use ai_model_store::{Manifest, Store};
 use ai_tool_broker::Scope;
@@ -84,15 +84,19 @@ impl ProfileChange {
                 });
             }
             Self::Create(revision, profile) => {
-                if profile.local_model.starts_with(ModelPin::PREFIX) {
+                if profile.local_model.starts_with(ModelPin::PREFIX)
+                    || matches!(profile.node, NodePreference::LocalCpu { .. })
+                {
                     return Err(Error::Invalid);
                 }
                 catalog.create(scope, revision, profile)?
             }
             Self::Update(revision, profile) => {
                 let current = catalog.profile_at(scope, revision, &profile.id)?;
-                if profile.local_model != current.local_model
-                    && profile.local_model.starts_with(ModelPin::PREFIX)
+                if (profile.local_model != current.local_model
+                    && profile.local_model.starts_with(ModelPin::PREFIX))
+                    || (profile.node != current.node
+                        && matches!(profile.node, NodePreference::LocalCpu { .. }))
                 {
                     return Err(Error::Invalid);
                 }

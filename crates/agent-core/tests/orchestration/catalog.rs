@@ -352,3 +352,54 @@ fn same_role_never_inherits_another_profiles_permissions() {
         Err(o::Error::Dag(d::Error::Denied))
     ));
 }
+
+#[test]
+fn explicit_local_host_pin_never_falls_back_to_another_cpu_or_remote_route() {
+    let scope = scope();
+    let mut catalog = AgentCatalog::new(scope.clone(), tools()).unwrap();
+    let mut pinned = profile();
+    pinned.node = NodePreference::LocalCpu { host: [19; 32] };
+    catalog.create(&scope, 0, pinned).unwrap();
+    let mut run = open(&catalog, 1);
+    submit(&mut run, vec![task("work", &[])]);
+    let mut wrong = candidate(1, 1, o::Location::LocalSecondary, 1);
+    wrong.local_host = Some([20; 32]);
+    let unknown = candidate(2, 1, o::Location::LocalSecondary, 2);
+    let mut remote = candidate(3, 1, o::Location::Remote, 1);
+    remote.local_host = Some([19; 32]);
+    let mut accelerator = candidate(4, 1, o::Location::LocalSecondary, 1);
+    accelerator.local_host = Some([19; 32]);
+    accelerator.backend = o::Backend::Vulkan;
+    let mut exact = candidate(5, 1, o::Location::LocalSecondary, 7);
+    exact.local_host = Some([19; 32]);
+    let plan = run
+        .plan(
+            &scope,
+            &parent(),
+            "work",
+            &[wrong.clone(), unknown, remote, accelerator, exact.clone()],
+            rules(),
+        )
+        .unwrap();
+    assert_eq!(plan.selected, Some(exact.clone()));
+    assert_eq!(plan.rejected.len(), 4);
+    assert!(
+        plan.rejected
+            .iter()
+            .all(|r| r.reason == o::Exclusion::ManualMismatch)
+    );
+    assert!(matches!(
+        run.start(
+            &scope,
+            &parent(),
+            "work",
+            &[wrong],
+            rules(),
+            reserve("work", &exact, 8),
+            true
+        ),
+        Err(o::Error::NoRoute)
+    ));
+    assert!(run.active(&scope, &parent()).unwrap().is_empty());
+    assert_eq!(start(&mut run, "work", &exact, 8).candidate, exact);
+}

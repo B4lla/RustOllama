@@ -64,6 +64,8 @@ pub struct Candidate {
     pub id: u64,
     pub node: u64,
     pub node_epoch: Digest,
+    /// Scoped local installation identity, only from trusted host observation.
+    pub local_host: Option<Digest>,
     pub worker: String,
     pub location: Location,
     pub backend: Backend,
@@ -533,8 +535,16 @@ impl Coordinator {
             if !seen.insert(c.id) {
                 return Err(Error::Invalid);
             }
-            if matches!(self.agent_routes.get(&agent.id), Some(NodePreference::Pinned(node)) if node.get() != c.node)
-            {
+            let matches_pin = match self.agent_routes.get(&agent.id) {
+                Some(NodePreference::Pinned(node)) => node.get() == c.node,
+                Some(NodePreference::LocalCpu { host }) => {
+                    c.location == Location::LocalSecondary
+                        && c.backend == Backend::Cpu
+                        && c.local_host.as_ref() == Some(host)
+                }
+                Some(NodePreference::Automatic) | None => true,
+            };
+            if !matches_pin {
                 rejected.push(Rejected {
                     candidate: c.id,
                     reason: Exclusion::ManualMismatch,

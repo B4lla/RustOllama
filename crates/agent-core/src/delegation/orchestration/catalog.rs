@@ -27,6 +27,8 @@ pub enum NodePreference {
     Automatic,
     /// Exact node identity from the trusted host inventory. Not an endpoint.
     Pinned(NonZeroU64),
+    /// Owner-selected local Linux installation, independent of boot epoch.
+    LocalCpu { host: Digest },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +291,7 @@ impl AgentCatalog {
 
     fn validate(&self, profile: &AgentProfile) -> Result<(), Error> {
         if !id_ok(&profile.id)
+            || matches!(profile.node, NodePreference::LocalCpu { host } if host == [0; 32])
             || !text_ok(&profile.local_model, 256)
             || profile.local_model.chars().any(char::is_control)
             || (profile.local_model.starts_with(ModelPin::PREFIX)
