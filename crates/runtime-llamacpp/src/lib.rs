@@ -12,5 +12,7 @@ pub mod rpc_journal;
 pub mod rpc_layer_trace;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_payload_proxy;
+#[cfg(all(unix, feature = "rpc-journal"))]
+pub mod rpc_store;
 pub mod rpc_supervisor;
 pub mod sse;

@@ -217,7 +217,6 @@ fn journal_status_is_read_only_and_refuses_live_or_mismatched_run() -> io::Resul
     Ok(())
 }
 
-
 fn invoke_json(root: &Path, args: &[&str], data: &serde_json::Value) -> io::Result<Output> {
     let mut child = command(root, args)
         .stdin(Stdio::piped())

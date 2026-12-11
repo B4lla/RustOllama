@@ -118,7 +118,9 @@ fn list_profiles(root: &Path, uid: u32) -> io::Result<()> {
             return Err(invalid());
         }
         let path = entry.path();
-        if path.extension().and_then(|v| v.to_str()) != Some("json") || !regular_profile(&path, uid)? {
+        if path.extension().and_then(|v| v.to_str()) != Some("json")
+            || !regular_profile(&path, uid)?
+        {
             return Err(invalid());
         }
         let raw = path.file_stem().ok_or_else(invalid)?.to_os_string();
@@ -237,10 +239,7 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
 
 fn print_recovery_queue(root: &Path) -> io::Result<()> {
     let queue = recovery_queue(root)?;
-    println!(
-        "{}",
-        serde_json::to_string(&queue).map_err(|_| invalid())?
-    );
+    println!("{}", serde_json::to_string(&queue).map_err(|_| invalid())?);
     Ok(())
 }
 

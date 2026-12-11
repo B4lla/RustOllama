@@ -93,3 +93,17 @@ participantes sin liberación; un journal ocupado, inválido o renombrado
 produce error en vez de indicar que la cola está libre. El indicador
 admission_blocked es diagnóstico: todavía no está conectado al scheduler.
 No se recupera, ejecuta, libera ni elimina un intento desde este comando.
+
+## Barrera de admisión persistente (Unix)
+
+`rpc_store::RunStore` toma un lock exclusivo cooperativo de la instancia,
+verifica todos los journals previos y prepara un directorio de intento
+persistido antes de adquirir reservas externas. `PendingRun::admit` exige
+los recibos y sesiones revisadas antes de crear el journal. Un marcador
+incompleto, journal ocupado/corrupto o intento sin liberación bloquea nuevas
+admisiones incluso tras reinicio; no se borra ni se reintenta automáticamente.
+La recuperación de journals existentes es sólo de parada/reconciliación.
+El host debe usar esta barrera de forma exclusiva y serializar su autoridad;
+no sustituye la reconciliación externa de marcadores sin journal ni la
+reserva real de memoria. El límite de 256 intentos incluye los terminales;
+falta una política de archivo seguro. El daemon todavía no inicia inferencia.

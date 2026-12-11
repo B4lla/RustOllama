@@ -83,6 +83,10 @@ pub struct ActiveSnapshot<'a> {
 }
 
 impl ReviewedPlan {
+    pub fn id(&self) -> RunId {
+        self.id
+    }
+
     pub fn candidate(&self) -> &Candidate {
         &self.candidate
     }
