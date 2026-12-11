@@ -29,6 +29,34 @@ impl Rejected {
     }
 }
 
+/// Metadata-only owner status. A terminated process is not proof of
+/// release; a terminal provider turn is not proof of checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerStatus { Active, Retained, RetirementRequired, ReconciliationRequired, Closed }
+
+fn owner_status(physical: bool, released: bool, active: bool, retained: bool) -> OwnerStatus {
+    if !physical {
+        return if released { OwnerStatus::Closed } else { OwnerStatus::ReconciliationRequired };
+    }
+    match (active, retained) {
+        (true, false) => OwnerStatus::Active,
+        (false, true) => OwnerStatus::Retained,
+        _ => OwnerStatus::RetirementRequired,
+    }
+}
+
+/// Keep long-lived journal borrows out of the temporary dispatch setup.
+/// On rejection, return only the retirement capability for the exact
+/// physical owner and never quarantine a caller-supplied different lease.
+fn reject(mut process: Process, pool: &mut Pool, now: u64, error: Error) -> Rejected {
+    let owned = process.worker();
+    if pool.worker(owned).is_ok_and(|w| w.last_run == process.start.run) {
+        let _ = pool.disconnect(now, owned);
+    }
+    let _ = process.emergency_stop(owned);
+    Rejected { error, process }
+}
+
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
     process: Option<Process>,
     transport: Option<Transport>,
@@ -39,6 +67,7 @@ pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
     negotiated: Negotiated,
     segment: Segment,
     lease: Lease,
+    release_published: bool,
 }
 impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     /// Compose the existing bootstrap result with Book, Pool and the
@@ -48,42 +77,38 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         account: AccountSnapshot, negotiated: Negotiated, link: Option<&NativeLink>,
         now: u64, frame_limit: usize,
     ) -> Result<Self, Rejected> {
-        let ReadyProcess { mut process, lease, session, generation, segment } = ready;
-        let result = (|| {
+        let ReadyProcess { process, lease, session, generation, segment } = ready;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (book, journal, store, authority, account, negotiated, link, frame_limit,
+                lease, session, generation, segment);
+            Err(reject(process, pool, now, Error::State))
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        {
             if pool.views().iter().any(|w| w.surface == crate::lifecycle::Surface::CodexAppServer
                 && w.worker != process.worker())
                 || process.worker() != lease.worker || process.connection.as_ref() != Some(session.connection())
                 || process.closed || process.interrupted_io || session.phase() != codex::Phase::Ready
-                || session.thread() != &segment.thread {
-                return Err(Error::State);
+                || session.thread() != &segment.thread || !process.has_pre_exec_gate() {
+                return Err(reject(process, pool, now, Error::State));
             }
-            #[cfg(any(target_os = "linux", windows))]
-            if !process.has_pre_exec_gate() { return Err(Error::State); }
-            #[cfg(not(any(target_os = "linux", windows)))]
-            return Err(Error::State);
-            #[cfg(any(target_os = "linux", windows))]
-            {
-                let host = JournalHost::attach(journal, store, authority, generation,
-                    segment.clone(), lease.clone(), session.connection().clone(), now)?;
-                let dispatch = CodexDispatch::open(pool, book, now, lease.clone(), session,
-                    link, &account, &negotiated, segment.policy_revision)?;
-                let transport = Transport::new(dispatch, frame_limit)?;
-                Ok((host, transport))
-            }
-        })();
-        match result {
-            Ok((host, transport)) => Ok(Self { process: Some(process), transport: Some(transport), pool, book,
-                host, account, negotiated, segment, lease }),
-            Err(error) => {
-                // Use the physical owner's identity, never an arbitrary
-                // rejected lease to quarantine a different worker.
-                let owned = process.worker();
-                if pool.worker(owned).is_ok_and(|w| w.last_run == process.start.run) {
-                    let _ = pool.disconnect(now, owned);
-                }
-                let _ = process.emergency_stop(owned);
-                Err(Rejected { error, process })
-            }
+            let host = match JournalHost::attach(journal, store, authority, generation,
+                segment.clone(), lease.clone(), session.connection().clone(), now) {
+                Ok(host) => host,
+                Err(error) => return Err(reject(process, pool, now, error.into())),
+            };
+            let dispatch = match CodexDispatch::open(pool, book, now, lease.clone(), session,
+                link, &account, &negotiated, segment.policy_revision) {
+                Ok(dispatch) => dispatch,
+                Err(error) => return Err(reject(process, pool, now, error.into())),
+            };
+            let transport = match Transport::new(dispatch, frame_limit) {
+                Ok(transport) => transport,
+                Err(error) => return Err(reject(process, pool, now, error.into())),
+            };
+            Ok(Self { process: Some(process), transport: Some(transport), pool, book,
+                host, account, negotiated, segment, lease, release_published: false })
         }
     }
 
@@ -98,10 +123,21 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn history(&self) -> Option<&wire_v2::history::Snapshot> { self.transport.as_ref()?.history() }
     pub fn authentication_fault(&self) -> Option<wire_v2::auth_events::Fault> { self.transport.as_ref()?.authentication_fault() }
     pub fn authentication_fence_reported(&self) -> Option<bool> { self.transport.as_ref()?.authentication_fence_reported() }
-    pub fn retained(&self) -> bool {
-        self.transport.is_none() && self.process.as_ref().is_some_and(Process::is_parked)
+    pub fn status(&self) -> OwnerStatus {
+        let worker = self.pool.worker(self.lease.worker).ok();
+        let process_healthy = self.process.as_ref().is_some_and(|p| !p.closed && !p.interrupted_io);
+        let active = process_healthy && self.transport.as_ref().is_some_and(|t| !t.failed())
+            && self.host.phase() == wire_v2::journal_host::Phase::Active
+            && worker.is_some_and(|w| !w.uncertain
+                && matches!(&w.state, State::Running(lease) if lease == &self.lease));
+        let retained = process_healthy && self.transport.is_none()
+            && self.process.as_ref().is_some_and(Process::is_parked)
             && self.host.phase() == wire_v2::journal_host::Phase::Retained
+            && worker.is_some_and(|w| !w.uncertain && w.last_run == self.lease.run
+                && matches!(&w.state, State::Idle { .. }));
+        owner_status(self.process.is_some(), self.release_published, active, retained)
     }
+    pub fn retained(&self) -> bool { self.status() == OwnerStatus::Retained }
 
     pub async fn open_thread(&mut self, review: wire_v2::threads::Review,
         decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
@@ -330,6 +366,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         if !self.retained() { return Err(Error::State); }
         let report = self.host.close_retained(self.pool,
             self.process.as_mut().ok_or(Error::State)?, clock).await?;
+        self.release_published = report.publication.is_ok();
         self.process.take();
         self.transport.take();
         Ok(report)
@@ -393,5 +430,19 @@ impl<A: Authority, S: AnchorStore> Drop for ActiveRun<'_, A, S> {
             let _ = self.pool.disconnect(now, self.lease.worker);
             let _ = process.emergency_stop(self.lease.worker);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn owner_status_never_confuses_physical_exit_with_durable_release() {
+        assert_eq!(owner_status(false, false, false, false), OwnerStatus::ReconciliationRequired);
+        assert_eq!(owner_status(false, true, false, false), OwnerStatus::Closed);
+        assert_eq!(owner_status(true, false, true, false), OwnerStatus::Active);
+        assert_eq!(owner_status(true, false, false, true), OwnerStatus::Retained);
+        assert_eq!(owner_status(true, false, false, false), OwnerStatus::RetirementRequired);
+        assert_eq!(owner_status(true, false, true, true), OwnerStatus::RetirementRequired);
     }
 }
