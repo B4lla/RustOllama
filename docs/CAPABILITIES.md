@@ -93,6 +93,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | General file batch F19c | Altas/bajas/binarios/modo Unix en padres existentes, backups e intent, rollback explícito | 2 pruebas escritas, no ejecutadas; estructura, cuota/GC, Windows y crash real pendientes |
 | Integridad backups F19c | Índice SHA-256 del intent, verificación previa a rollback, cuota de retención por control, lease vigente | 1 prueba escrita no ejecutada; GC, F04 común, Windows y CI pendientes |
 | Artefactos F19d | Receptor acotado Start/lease, chunks/replay, SHA-256 de streams y gate de resultado | 3 pruebas escritas no ejecutadas; transporte, almacenamiento, redacción y ejecución pendientes |
+| Artefactos durables F19d | Slot privado Unix, checkpoint monotónico, sellado de Report, lectura reverificada y retirada autorizada | 3 pruebas escritas no ejecutadas; transporte, Windows, GC y autoridad jobs pendientes |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.

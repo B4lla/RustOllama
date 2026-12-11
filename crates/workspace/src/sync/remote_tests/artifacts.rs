@@ -2,6 +2,7 @@
 //! Host authenticates every request, authorizes export and filters sensitive
 //! output before sending. No process spawning, network, persistent CAS,
 //! parser, redaction guarantee or result freshness assertion here.
+pub mod durable;
 use super::{Artifact, Error, Hash, Report, Start, MAX_OUTPUT};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeMap;

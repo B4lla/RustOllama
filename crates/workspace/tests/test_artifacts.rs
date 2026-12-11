@@ -62,3 +62,83 @@ fn aggregate_output_limit_across_streams()->Result<(),Error>{
     assert_eq!(receiver.offset(&s,Kind::Coverage,true)?,0);
     Ok(())
 }
+
+#[cfg(unix)]
+fn ok<T,E:std::fmt::Debug>(r:Result<T,E>)->T{
+    match r{Ok(v)=>v,Err(e)=>panic!("unexpected error: {e:?}")}
+}
+#[cfg(unix)]
+fn private_dir()->tempfile::TempDir{
+    use std::os::unix::fs::PermissionsExt;
+    let dir=ok(tempfile::tempdir());
+    ok(std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)));
+    dir
+}
+#[cfg(unix)]
+#[test]
+fn durable_prefix_resume_seal_reopen_and_retire(){
+    use ai_workspace::sync::remote_tests::artifacts::durable::{Store,StoreError};
+    let root=private_dir();let s=start();
+    let mut store=ok(Store::open(root.path(),true));
+    let mut receiver=ok(Receiver::new(&s,true));
+    ok(receiver.begin(&s,Kind::Logs,true));
+    ok(receiver.append(&s,Kind::Logs,0,b"ab",hash(b"ab"),true));
+    ok(store.save(&receiver,&s,true));
+    drop(store);
+    let mut store=ok(Store::open(root.path(),true));
+    assert!(matches!(store.restore(&s,true,false),Err(StoreError::Protocol(Error::Scope))));
+    let mut wrong=s.clone();wrong.lease.fence+=1;
+    assert!(matches!(store.restore(&wrong,true,true),Err(StoreError::Conflict)));
+    let Some(mut receiver)=ok(store.restore(&s,true,true)) else{panic!("missing prefix")};
+    assert_eq!(ok(receiver.offset(&s,Kind::Logs,true)),2);
+    ok(receiver.append(&s,Kind::Logs,2,b"cd",hash(b"cd"),true));
+    let r=report(&s,Some(b"abcd"));
+    let package=ok(receiver.seal(&r,true));
+    ok(store.seal(&package,&r,true));
+    drop(store);let mut store=ok(Store::open(root.path(),true));
+    assert!(matches!(store.restore(&s,true,true),Err(StoreError::Conflict)));
+    let Some(package)=ok(store.load(&r,true)) else{panic!("missing sealed package")};
+    assert_eq!(ok(package.read(&s,Kind::Logs,0,4,true)),b"abcd");
+    let mut changed=r.clone();changed.duration_ms+=1;
+    assert!(matches!(store.load(&changed,true),Err(StoreError::Conflict)));
+    assert!(matches!(store.discard(&s,true,false),Err(StoreError::Protocol(Error::Scope))));
+    assert!(ok(store.discard(&s,true,true)));
+    assert!(ok(store.load(&r,true)).is_none());
+}
+#[cfg(unix)]
+#[test]
+fn durable_slot_refuses_regression_and_other_dispatch(){
+    use ai_workspace::sync::remote_tests::artifacts::durable::{Store,StoreError};
+    let root=private_dir();let s=start();
+    let mut store=ok(Store::open(root.path(),true));
+    assert!(matches!(Store::open(root.path(),true),Err(StoreError::Storage(ai_workspace::Error::Busy))));
+    let mut rx=ok(Receiver::new(&s,true));
+    ok(rx.begin(&s,Kind::Logs,true));
+    ok(rx.append(&s,Kind::Logs,0,b"abc",hash(b"abc"),true));
+    ok(store.save(&rx,&s,true));
+    let mut regressed=ok(Receiver::new(&s,true));
+    ok(regressed.begin(&s,Kind::Logs,true));
+    ok(regressed.append(&s,Kind::Logs,0,b"a",hash(b"a"),true));
+    assert!(matches!(store.save(&regressed,&s,true),Err(StoreError::Conflict)));
+    let mut other=s.clone();other.lease.incarnation+=1;
+    let rx=ok(Receiver::new(&other,true));
+    assert!(matches!(store.save(&rx,&other,true),Err(StoreError::Conflict)));
+    let Some(rx)=ok(store.restore(&s,true,true)) else{panic!("missing prefix")};
+    assert_eq!(ok(rx.offset(&s,Kind::Logs,true)),3);
+}
+#[cfg(unix)]
+#[test]
+fn durable_corruption_never_restores_bytes(){
+    use ai_workspace::sync::remote_tests::artifacts::durable::{Store,StoreError};
+    let root=private_dir();let s=start();
+    let mut store=ok(Store::open(root.path(),true));
+    let mut rx=ok(Receiver::new(&s,true));
+    ok(rx.begin(&s,Kind::Logs,true));
+    ok(rx.append(&s,Kind::Logs,0,b"abc",hash(b"abc"),true));
+    ok(store.save(&rx,&s,true));
+    drop(store);
+    let path=root.path().join("artifacts.record");
+    let mut bytes=ok(std::fs::read(&path));
+    let last=bytes.len()-1;bytes[last]^=1;ok(std::fs::write(path,bytes));
+    assert!(matches!(Store::open(root.path(),true),Err(StoreError::Corrupt)));
+}
