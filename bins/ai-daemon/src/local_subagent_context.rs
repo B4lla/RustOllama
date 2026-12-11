@@ -1,6 +1,6 @@
 //! Bounded, exact context slice for the owner-operated local CPU route.
 //! No transcript scans, implicit attachments or cross-conversation reads.
-use ai_daemon::agent_catalog::profiles::saved_profile;
+use ai_daemon::agent_catalog::{permissions::require_context_read, profiles::saved_profile};
 use ai_persistence::Instance;
 use ai_tool_broker::Scope;
 use serde::Serialize;
@@ -144,7 +144,8 @@ impl Plan {
         catalog: &Path,
         scope: &Scope,
     ) -> Result<String, Failure> {
-        saved_profile(catalog, scope, self.revision, &self.agent)?;
+        let profile = saved_profile(catalog, scope, self.revision, &self.agent)?;
+        require_context_read(&profile)?;
         Selected::load(db, uid, scope, self.revision, &self.agent, &self.seqs)
             .await?
             .summary()

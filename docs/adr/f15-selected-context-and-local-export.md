@@ -21,7 +21,8 @@ comando conserva la ruta de prompt aislado anterior.
 ## Uso
 
 Con el perfil y el bridge de [la guía de ejecución local](f15-owner-local-run.md),
-primero prepara el plan con las secuencias que el operador ya eligió:
+primero [habilita `read` en ese perfil](f15-profile-permissions.md), y luego
+prepara el plan con las secuencias que el operador ya eligió:
 
 ```sh
 "$D" subagents "$INSTANCE" "$CHAT" "$CATALOG" context-plan "$REV" "$AGENT" 1 3

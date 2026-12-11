@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: permisos por perfil en la CLI local
+
+Linux, Rust 1.85.1: 88 pruebas enfocadas (54 de núcleo y 34 de daemon) y
+14 opt-in. La CLI cambió un perfil sin modificar el resto y rechazó otro
+chat, edición obsoleta, permisos elevados y cambios sin confirmación. El
+planificador rechazó permisos cruzados entre dos perfiles del mismo rol y
+un worker sin el permiso de la tarea. Con llama.cpp se entregó solo el
+contexto elegido tras habilitar `read`; al retirarlo no se pudo preparar
+ni ejecutar de nuevo y el diario no cambió. Build offline con lockfile,
+formato de los archivos tocados y Clippy estricto de los targets modificados
+correctos. No valida invocación de herramientas en el bridge, revocación en
+vivo, nodo remoto, Windows ni UI.
+[Comandos](docs/adr/f15-profile-permissions.md).
+
+
 ## PR-12 F15: dos tareas dependientes en la CLI local
 
 Linux, Rust 1.85.1: 86 pruebas enfocadas (53 de núcleo y 33 de daemon) y

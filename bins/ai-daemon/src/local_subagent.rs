@@ -10,6 +10,7 @@ use ai_agent_core::delegation::{
 };
 use ai_daemon::{
     agent_catalog::{
+        permissions::require_context_read,
         profiles::{existing_model_store, open_saved_run, saved_profile},
         record_history, record_terminal_task,
     },
@@ -119,11 +120,14 @@ impl LocalRun {
     ) -> Result<(), Failure> {
         let profile = saved_profile(catalog, scope, self.revision, &self.agent)?;
         let selected = match self.context {
-            Some(selection) => Some(
-                selection
-                    .materialize(db, uid, scope, self.revision, &self.agent)
-                    .await?,
-            ),
+            Some(selection) => {
+                require_context_read(&profile)?;
+                Some(
+                    selection
+                        .materialize(db, uid, scope, self.revision, &self.agent)
+                        .await?,
+                )
+            }
             None => None,
         };
         let pin = ModelPin::parse(&profile.local_model)

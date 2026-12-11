@@ -303,3 +303,52 @@ fn codec_restores_configuration_not_run_state_and_never_grants_tools() {
         Err(o::Error::Dag(d::Error::Duplicate))
     ));
 }
+
+#[test]
+fn same_role_never_inherits_another_profiles_permissions() {
+    let scope = scope();
+    let both = BTreeSet::from([ToolKind::Read, ToolKind::Search]);
+    let mut catalog = AgentCatalog::new(scope.clone(), both.clone()).unwrap();
+    assert_eq!(catalog.create(&scope, 0, profile()), Ok(1));
+    let mut scout = profile();
+    scout.id = "scout".into();
+    scout.tools = BTreeSet::from([ToolKind::Search]);
+    assert_eq!(catalog.create(&scope, 1, scout), Ok(2));
+
+    let mut spec = config();
+    spec.agent_ids.push("scout".into());
+    spec.parent_tools = both;
+    let mut run = catalog.open_run(&scope, 2, spec).unwrap();
+    let read = task("read", &[]);
+    let mut wrong = read.clone();
+    wrong.id = "wrong-profile".into();
+    wrong.agent = "scout".into();
+    assert!(matches!(
+        run.submit_batch(&scope, &parent(), vec![read.clone(), wrong]),
+        Err(o::Error::Dag(d::Error::Denied))
+    ));
+    assert_eq!(run.reserved_tokens(), 0);
+
+    let mut search = task("search", &[]);
+    search.agent = "scout".into();
+    search.tools = BTreeSet::from([ToolKind::Search]);
+    run.submit_batch(&scope, &parent(), vec![read, search.clone()])
+        .unwrap();
+    let reader = candidate(1, 1, o::Location::Remote, 5);
+    let mut searcher = reader.clone();
+    searcher.id = 2;
+    searcher.tools = search.tools.clone();
+    let plan = run
+        .plan(&scope, &parent(), "search", &[reader, searcher], rules())
+        .unwrap();
+    assert_eq!(plan.selected.unwrap().id, 2);
+    assert_eq!(plan.rejected[0].reason, o::Exclusion::Permissions);
+
+    let mut narrower = config();
+    narrower.agent_ids.push("scout".into());
+    let mut run = catalog.open_run(&scope, 2, narrower).unwrap();
+    assert!(matches!(
+        run.submit_batch(&scope, &parent(), vec![search]),
+        Err(o::Error::Dag(d::Error::Denied))
+    ));
+}

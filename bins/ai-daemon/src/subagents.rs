@@ -1,6 +1,7 @@
 //! Local owner-facing subagent configuration, not an execution endpoint.
 use crate::parse_id;
 use ai_daemon::agent_catalog::{
+    permissions::PermissionCommand,
     profiles::{ModelSelection, ProfileChange},
     status::StatusQuery,
 };
@@ -15,6 +16,8 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> remove <expected
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> status [--after <run-key> | --run <run-key> [--task <task-id>] | --agent <id> [--after <run-key> <task-id>]]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> select-model <expected-revision> <agent-id> <model-store> <manifest-sha256>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> model <expected-revision> <agent-id> <model-store>
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> permissions <revision> <agent-id>
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> set-permissions <revision> <agent-id> --confirm <none|read|search|read search>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> context-plan <revision> <agent-id> <sequence>...
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens-per-task> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
@@ -27,6 +30,7 @@ create and update read one AgentProfile JSON from stdin. No tasks are started.
 enum Action {
     Profile(ProfileChange),
     Status(StatusQuery),
+    Permissions(PermissionCommand),
     Model(ModelSelection),
     Run(crate::local_subagent::LocalRun),
     Context(crate::local_subagent_context::Plan),
@@ -55,6 +59,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
             input,
             action == "run-local-chain",
         )?)
+    } else if action == "permissions" || action == "set-permissions" {
+        Action::Permissions(PermissionCommand::parse(action, input)?)
     } else if action == "context-plan" {
         Action::Context(crate::local_subagent_context::Plan::parse(input)?)
     } else {
@@ -83,6 +89,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         let response = match action {
             Action::Profile(change) => serde_json::to_string(&change.apply(catalog, &scope)?)?,
             Action::Status(query) => query.read(catalog, &scope)?,
+            Action::Permissions(command) => {
+                serde_json::to_string(&command.apply(catalog, &scope)?)?
+            }
             Action::Model(selection) => serde_json::to_string(&selection.apply(catalog, &scope)?)?,
             Action::Context(plan) => plan.preview(&db, uid, catalog, &scope).await?,
             Action::Run(run) => {

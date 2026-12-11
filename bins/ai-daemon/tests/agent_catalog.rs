@@ -3772,7 +3772,14 @@ fn context_plan_is_scoped_exact_bounded_and_contains_no_history_bodies() -> Test
     lab.append("chat", "two", "assistant", &"á".repeat(513))?;
     lab.append("chat", "three", "assistant", "included")?;
     lab.append("other", "one", "user", "selected")?;
-    let preview = good(lab.context("chat", "1", &["1", "3"])?)?;
+    let denied = lab.context("chat", "1", &["1", "3"])?;
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr)
+            .contains("does not allow reading selected chat context")
+    );
+    good(lab.permissions("chat", "1", &["--confirm", "read"])?)?;
+    let preview = good(lab.context("chat", "2", &["1", "3"])?)?;
     assert!(!preview.contains("included"));
     let dto: Value = serde_json::from_str(&preview)?;
     assert_eq!(
@@ -3783,22 +3790,22 @@ fn context_plan_is_scoped_exact_bounded_and_contains_no_history_bodies() -> Test
         ])
     );
     assert_ne!(
-        serde_json::from_str::<Value>(&good(lab.context("chat", "1", &["1"])?)?)?["context_sha256"],
+        serde_json::from_str::<Value>(&good(lab.context("chat", "2", &["1"])?)?)?["context_sha256"],
         dto["context_sha256"],
     );
     for (chat, rev, seqs) in [
-        ("other", "1", vec!["1"]),
+        ("other", "2", vec!["1"]),
         ("chat", "0", vec!["1"]),
-        ("chat", "1", vec!["0"]),
-        ("chat", "1", vec!["1", "1"]),
-        ("chat", "1", vec!["3", "1"]),
-        ("chat", "1", vec!["2"]),
-        ("chat", "1", vec!["4"]),
+        ("chat", "2", vec!["0"]),
+        ("chat", "2", vec!["1", "1"]),
+        ("chat", "2", vec!["3", "1"]),
+        ("chat", "2", vec!["2"]),
+        ("chat", "2", vec!["4"]),
     ] {
         let rejected = lab.context(chat, rev, &seqs)?;
         assert!(!rejected.status.success() && rejected.stdout.is_empty());
     }
-    assert_eq!(good(lab.context("chat", "1", &["1", "3"])?)?, preview);
+    assert_eq!(good(lab.context("chat", "2", &["1", "3"])?)?, preview);
     good(
         Command::new(daemon_exec())
             .arg("lab-delete-chat")
@@ -3806,7 +3813,7 @@ fn context_plan_is_scoped_exact_bounded_and_contains_no_history_bodies() -> Test
             .args(["chat", "--confirm"])
             .output()?,
     )?;
-    assert!(!lab.context("chat", "1", &["1"])?.status.success());
+    assert!(!lab.context("chat", "2", &["1"])?.status.success());
     assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
     Ok(())
 }
@@ -3832,14 +3839,16 @@ async fn owner_cli_passes_only_pinned_context_and_exports_only_after_explicit_re
     lab.append("chat", "a", "user", "alpha")?;
     lab.append("chat", "b", "assistant", "unselected-secret-fixture")?;
     lab.append("chat", "c", "assistant", "omega")?;
-    let plan: Value = serde_json::from_str(&good(lab.context("chat", "2", &["1", "3"])?)?)?;
+    assert!(!lab.context("chat", "2", &["1", "3"])?.status.success());
+    good(lab.permissions("chat", "2", &["--confirm", "read", "search"])?)?;
+    let plan: Value = serde_json::from_str(&good(lab.context("chat", "3", &["1", "3"])?)?)?;
     let context_sha = plan["context_sha256"]
         .as_str()
         .ok_or_else(|| io::Error::other("missing context digest"))?;
     lab.append("chat", "d", "user", "a new unselected message")?;
-    let command = |digest: &str, seqs: &[&str]| {
+    let command = |revision: &str, digest: &str, seqs: &[&str]| {
         let mut c = lab.command("chat");
-        c.args(["run-local", "2", "reader"])
+        c.args(["run-local", revision, "reader"])
             .arg(lab.store.path())
             .arg(&executable)
             .args([
@@ -3855,13 +3864,13 @@ async fn owner_cli_passes_only_pinned_context_and_exports_only_after_explicit_re
             .stderr(Stdio::piped());
         c
     };
-    let wrong = command(&"0".repeat(64), &["1", "3"]).output()?;
+    let wrong = command("3", &"0".repeat(64), &["1", "3"]).output()?;
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
-    let wrong = command(context_sha, &["1", "2"]).output()?;
+    let wrong = command("3", context_sha, &["1", "2"]).output()?;
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
     assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
 
-    let mut child = tokio::process::Command::from(command(context_sha, &["1", "3"]))
+    let mut child = tokio::process::Command::from(command("3", context_sha, &["1", "3"]))
         .kill_on_drop(true)
         .spawn()?;
     let mut input = child
@@ -3929,6 +3938,25 @@ async fn owner_cli_passes_only_pinned_context_and_exports_only_after_explicit_re
             && !archived.contains("omega")
     );
     assert!(!archived.contains("approved_result"));
+    good(lab.permissions("chat", "3", &["--confirm", "none"])?)?;
+    assert!(!lab.context("chat", "4", &["1", "3"])?.status.success());
+    let before = fs::read(lab.catalog.path().join("dispatch-intents.v1.json"))?;
+    let revoked = command("4", context_sha, &["1", "3"]).output()?;
+    assert!(!revoked.status.success() && revoked.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&revoked.stderr)
+            .contains("does not allow reading selected chat context")
+    );
+    assert!(
+        !command("3", context_sha, &["1", "3"])
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read(lab.catalog.path().join("dispatch-intents.v1.json"))?,
+        before
+    );
     Ok(())
 }
 
@@ -4118,5 +4146,103 @@ async fn owner_cli_chain_waits_for_durable_review_and_launches_only_one_worker_a
         );
         assert!(!view.contains("approved_result") && !view.contains("bye"));
     }
+    Ok(())
+}
+
+impl ModelProfileFixture {
+    fn permissions(&self, chat: &str, rev: &str, values: &[&str]) -> io::Result<Output> {
+        let action = if values.is_empty() {
+            "permissions"
+        } else {
+            "set-permissions"
+        };
+        self.command(chat)
+            .args([action, rev, "reader"])
+            .args(values)
+            .output()
+    }
+}
+
+#[test]
+fn permissions_edit_only_one_profile_and_does_not_grant_worker_tools() -> TestResult {
+    let lab = ModelProfileFixture::new()?;
+    let mut add = lab
+        .command("chat")
+        .args(["create", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    add.stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing input"))?
+        .write_all(PROFILE.replace("reader", "second").as_bytes())?;
+    good(add.wait_with_output()?)?;
+    let permissions = |rev: &str| -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_str(&good(lab.permissions(
+            "chat",
+            rev,
+            &[],
+        )?)?)?)
+    };
+    let list = || -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_str(&good(
+            lab.command("chat").arg("list").output()?,
+        )?)?)
+    };
+    let original = list()?;
+    let props = permissions("2")?;
+    assert_eq!(props["configured"], serde_json::json!(["search"]));
+    assert_eq!(props["selected_context_read_configured"], false);
+    assert_eq!(props["local_worker_tools"], serde_json::json!([]));
+    let before = fs::read(lab.catalog.path().join(DATA))?;
+    for (chat, rev, args) in [
+        ("other", "2", vec!["--confirm", "read"]),
+        ("chat", "1", vec!["--confirm", "read"]),
+        ("chat", "2", vec!["read"]),
+        ("chat", "2", vec!["--confirm", "read", "read"]),
+        ("chat", "2", vec!["--confirm", "read", "replace"]),
+        ("chat", "2", vec!["--confirm", "search", "none"]),
+    ] {
+        let denied = lab.permissions(chat, rev, &args)?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+    }
+    assert_eq!(before, fs::read(lab.catalog.path().join(DATA))?);
+    let allowed: Value = serde_json::from_str(&good(lab.permissions(
+        "chat",
+        "2",
+        &["--confirm", "read", "search"],
+    )?)?)?;
+    assert_eq!(allowed["revision"], 3);
+    assert_eq!(allowed["configured"], serde_json::json!(["read", "search"]));
+    assert_eq!(allowed["selected_context_read_configured"], true);
+    assert_eq!(allowed["local_worker_tools"], serde_json::json!([]));
+
+    let mut expected = original.clone();
+    expected["revision"] = Value::from(3);
+    expected["profiles"][0]["tools"] = serde_json::json!(["read", "search"]);
+    assert_eq!(
+        list()?,
+        expected,
+        "the second profile and all other fields are unchanged"
+    );
+    let bytes = fs::read(lab.catalog.path().join(DATA))?;
+    let same: Value = serde_json::from_str(&good(lab.permissions(
+        "chat",
+        "3",
+        &["--confirm", "search", "read"],
+    )?)?)?;
+    assert_eq!(same, allowed);
+    assert_eq!(bytes, fs::read(lab.catalog.path().join(DATA))?);
+    let removed: Value = serde_json::from_str(&good(lab.permissions(
+        "chat",
+        "3",
+        &["--confirm", "none"],
+    )?)?)?;
+    assert_eq!(removed["revision"], 4);
+    assert_eq!(removed["configured"], serde_json::json!([]));
+    assert_eq!(removed["selected_context_read_configured"], false);
+    assert_eq!(list()?["profiles"][1], original["profiles"][1]);
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
     Ok(())
 }

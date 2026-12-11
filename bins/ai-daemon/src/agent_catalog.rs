@@ -24,6 +24,7 @@ use std::{
     path::{Component, Path},
 };
 
+pub mod permissions;
 mod process;
 pub mod profiles;
 pub mod status;
@@ -64,6 +65,7 @@ pub enum Error {
     PublicationUnknown,
     HistoryConflict,
     IntentConflict,
+    ContextReadDenied,
 }
 
 impl From<io::Error> for Error {
@@ -87,6 +89,9 @@ impl fmt::Display for Error {
                 f.write_str("history already contains a different record for this run")
             }
             Self::Invalid => f.write_str("invalid catalog command or profile"),
+            Self::ContextReadDenied => {
+                f.write_str("profile does not allow reading selected chat context")
+            }
             Self::UnsafePath => f.write_str("catalog needs a dedicated private local directory"),
             Self::Busy => f.write_str("catalog is busy"),
             Self::Limit => f.write_str("catalog input or directory exceeds its limit"),
