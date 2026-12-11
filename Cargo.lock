@@ -22,10 +22,21 @@ name = "ai-agent-core"
 version = "0.0.51"
 dependencies = [
  "ai-domain",
+ "ai-git-inspect",
+ "ai-persistence",
+ "ai-provider-gateway",
+ "ai-runtime",
+ "ai-runtime-llamacpp",
  "ai-tool-broker",
+ "ai-workspace",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -204,6 +215,12 @@ name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayvec"
@@ -2173,6 +2190,16 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yaml-rust2"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2462ea039c445496d8793d052e13787f2b90e750b833afee748e601c17621ed9"
+dependencies = [
+ "arraydeque",
+ "hashlink",
+]
 
 [[package]]
 name = "yasna"

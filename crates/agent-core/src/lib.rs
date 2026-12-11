@@ -1,10 +1,28 @@
 //! F06 laboratory: deterministic control plane only. No model, filesystem,
 //! process, network, or persistence adapter. All host inputs are trusted except
 //! model proposals and text. Never expose this as an authorization boundary.
+pub mod artifacts;
+pub mod chat_transport;
 pub mod delegation;
+pub mod driver;
+pub mod final_report;
+#[cfg(feature = "agent-history-lab")]
+pub mod history_projection;
+pub mod journal;
+#[cfg(feature = "agent-manual-tools-lab")]
+pub mod manual_tools;
 pub mod memory;
+pub mod profiles;
+pub mod prompt;
+pub mod questions;
+#[cfg(feature = "agent-resident-lab")]
+pub mod resident;
+pub mod resilience;
+pub mod response_blocks;
 pub mod scheduler;
+pub mod session;
 pub mod skills;
+mod tool_lifecycle;
 pub mod tools;
 
 use ai_domain::{EvidenceId, RunId, RunState};
@@ -78,6 +96,10 @@ pub struct Usage {
 pub enum Proposal<'a> {
     Tool(&'a str),
     Final(&'a str),
+    ReviewedFinal {
+        text: &'a str,
+        review: &'a resilience::FinalReview,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -134,10 +156,15 @@ pub struct Harness {
     repetitions: BTreeMap<(Revision, [u8; 32]), u32>,
     events: Vec<Event>,
     records: Vec<Record>,
+    tool_lifecycle: Vec<tool_lifecycle::ToolView>,
     needs_tests: bool,
     tested_revision: Option<Revision>,
     reconcile: bool,
     final_text: Option<String>,
+    review: Option<resilience::ReviewState>,
+    profiles: Option<profiles::ProfileCatalog>,
+    questions: questions::Gate,
+    delivery_in_progress: bool,
 }
 impl Harness {
     pub fn new(
@@ -184,14 +211,39 @@ impl Harness {
                 failure: None,
             }],
             records: Vec::new(),
+            tool_lifecycle: Vec::new(),
             needs_tests: require_tests,
             tested_revision: None,
             reconcile: false,
             final_text: None,
+            review: None,
+            profiles: None,
+            questions: questions::Gate::default(),
+            delivery_in_progress: false,
         })
     }
     pub fn state(&self) -> RunState {
         self.state
+    }
+    /// Install once before prepare. Entries must be built from trusted,
+    /// canonical host configuration, never supplied by a model.
+    pub fn install_profiles(&mut self, catalog: profiles::ProfileCatalog) -> Result<(), Error> {
+        if self.state != RunState::Queued
+            || self.profiles.is_some()
+            || catalog
+                .iter()
+                .any(|entry| !self.enabled.contains(&entry.kind))
+        {
+            return Err(Error::Configuration);
+        }
+        self.profiles = Some(catalog);
+        Ok(())
+    }
+    pub fn pending_profile(&self) -> Option<&profiles::Profile> {
+        let call = &self.pending.as_ref()?.call;
+        self.profiles
+            .as_ref()?
+            .resolve(call.kind(), call.external_profile()?)
     }
     pub fn events(&self) -> &[Event] {
         &self.events
@@ -208,6 +260,9 @@ impl Harness {
     pub fn needs_reconciliation(&self) -> bool {
         self.reconcile
     }
+    pub fn delivery_in_progress(&self) -> bool {
+        self.delivery_in_progress
+    }
     pub fn final_text(&self) -> Option<&str> {
         self.final_text.as_deref()
     }
@@ -222,6 +277,7 @@ impl Harness {
     }
     fn transition(&mut self, state: RunState, failure: Option<Failure>) {
         self.state = state;
+        self.project_tool_transition(state);
         self.events.push(Event {
             sequence: self.events.len() as u64 + 1,
             elapsed_ms: self.elapsed,
@@ -232,11 +288,18 @@ impl Harness {
     fn stop(&mut self, failure: Failure) -> Error {
         if self.state == RunState::RunningTool {
             self.reconcile = true;
+            self.remember_unresolved();
+        }
+        if self.delivery_in_progress {
+            self.reconcile = true;
+            self.delivery_in_progress = false;
         }
         if self.turn.take().is_some() {
             self.usage_known = false;
         }
+        self.finish_tool(tool_lifecycle::ToolStatus::Failed, Some(failure), None);
         self.pending = None;
+        self.questions.abandon(questions::Status::Failed);
         self.transition(RunState::Failed, Some(failure));
         Error::Terminal(failure)
     }
@@ -248,6 +311,9 @@ impl Harness {
             return Err(Error::Clock);
         }
         self.elapsed = elapsed_ms;
+        if self.questions.expire(elapsed_ms) {
+            return Err(self.stop(Failure::Deadline));
+        }
         if elapsed_ms >= self.limits.deadline_ms {
             return Err(self.stop(Failure::Deadline));
         }
@@ -273,7 +339,11 @@ impl Harness {
         max_output: u64,
     ) -> Result<Turn, Error> {
         self.clock(elapsed_ms)?;
-        if self.state != RunState::Model || self.turn.is_some() {
+        if self.state != RunState::Model
+            || self.turn.is_some()
+            || self.questions.blocked()
+            || self.delivery_in_progress
+        {
             return Err(Error::State);
         }
         if self.steps >= self.limits.model_steps {
@@ -321,18 +391,17 @@ impl Harness {
         self.tokens += usage.prompt_tokens + usage.output_tokens;
         match proposal {
             Proposal::Final(text) => {
-                if text.trim().is_empty()
-                    || text.len() > tools::MAX_WIRE_BYTES
-                    || text.contains('\0')
-                {
-                    return Err(self.stop(Failure::InvalidText));
-                }
-                if self.needs_tests && self.tested_revision != Some(self.revision) {
+                if self.review.is_some() {
                     return Err(self.stop(Failure::VerificationRequired));
                 }
-                // Completed means protocol completion, not verified natural-language claims.
-                self.final_text = Some(text.to_owned());
-                self.transition(RunState::Completed, None);
+                self.finish_final(text)
+            }
+            Proposal::ReviewedFinal { text, review } => {
+                if text.len() > tools::MAX_WIRE_BYTES || !self.check_final_review(text, review) {
+                    return Err(self.stop(Failure::VerificationRequired));
+                }
+                self.finish_final(text)?;
+                self.store_final_review(review.clone());
                 Ok(())
             }
             Proposal::Tool(raw) => {
@@ -348,6 +417,21 @@ impl Harness {
                 {
                     return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
                 }
+                if call.kind().requires_review() && self.review.is_none() {
+                    return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
+                }
+                let profile_fingerprint = if let Some(name) = call.external_profile() {
+                    let Some(profile) = self
+                        .profiles
+                        .as_ref()
+                        .and_then(|c| c.resolve(call.kind(), name))
+                    else {
+                        return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
+                    };
+                    Some(profile.fingerprint)
+                } else {
+                    None
+                };
                 let hash = match call.fingerprint() {
                     Ok(h) => h,
                     Err(e) => return Err(self.stop(Failure::InvalidTool(e))),
@@ -367,6 +451,12 @@ impl Harness {
                 bytes.extend_from_slice(&self.calls.to_be_bytes());
                 bytes.extend_from_slice(&self.revision);
                 bytes.extend_from_slice(&hash);
+                // The profile definition is immutable for this run. The trusted
+                // executor must revalidate its effective config before effects.
+                if let Some(profile) = profile_fingerprint {
+                    bytes.extend_from_slice(b"profile-v1");
+                    bytes.extend_from_slice(&profile);
+                }
                 let request = Request {
                     scope: self.scope.clone(),
                     action: call.action(),
@@ -381,6 +471,18 @@ impl Harness {
                 Ok(())
             }
         }
+    }
+    fn finish_final(&mut self, text: &str) -> Result<(), Error> {
+        if text.trim().is_empty() || text.len() > tools::MAX_WIRE_BYTES || text.contains('\0') {
+            return Err(self.stop(Failure::InvalidText));
+        }
+        if self.needs_tests && self.tested_revision != Some(self.revision) {
+            return Err(self.stop(Failure::VerificationRequired));
+        }
+        // Completion is protocol completion, not semantic proof of claims.
+        self.final_text = Some(text.to_owned());
+        self.transition(RunState::Completed, None);
+        Ok(())
     }
     /// Policy evaluation does not execute a tool or create an approval.
     pub fn evaluate(&mut self, elapsed_ms: u64, policy: &Policy) -> Result<Decision, Error> {
@@ -433,6 +535,17 @@ impl Harness {
         ticket: Ticket,
         result: Observation,
     ) -> Result<(), Error> {
+        if self.review.is_some() {
+            return Err(Error::State);
+        }
+        self.observe_inner(elapsed_ms, ticket, result)
+    }
+    fn observe_inner(
+        &mut self,
+        elapsed_ms: u64,
+        ticket: Ticket,
+        result: Observation,
+    ) -> Result<(), Error> {
         self.clock(elapsed_ms)?;
         if self.state != RunState::RunningTool {
             return Err(Error::State);
@@ -448,10 +561,10 @@ impl Harness {
         let Some(evidence) = result.evidence else {
             return Err(self.stop(Failure::InvalidEvidence));
         };
-        if kind != ToolKind::Replace && result.revision != self.revision {
+        if !kind.invalidates_tests() && result.revision != self.revision {
             return Err(self.stop(Failure::StaleRevision));
         }
-        if kind == ToolKind::Replace {
+        if kind.invalidates_tests() {
             self.needs_tests = true;
             self.tested_revision = None;
             self.revision = result.revision;
@@ -459,6 +572,11 @@ impl Harness {
         if kind == ToolKind::Test {
             self.tested_revision = Some(self.revision);
         }
+        self.finish_tool(
+            tool_lifecycle::ToolStatus::ObservedSuccess,
+            None,
+            Some(evidence.clone()),
+        );
         self.records.push(Record {
             call_id: ticket.id,
             kind,
@@ -479,11 +597,19 @@ impl Harness {
         self.elapsed = elapsed_ms;
         if self.state == RunState::RunningTool {
             self.reconcile = true;
+            self.remember_unresolved();
+        }
+        if self.delivery_in_progress {
+            self.reconcile = true;
+            self.delivery_in_progress = false;
         }
         if self.turn.take().is_some() {
             self.usage_known = false;
         }
+        self.finish_tool(tool_lifecycle::ToolStatus::Cancelled, None, None);
         self.pending = None;
+        self.questions.set_now(elapsed_ms);
+        self.questions.abandon(questions::Status::Cancelled);
         self.transition(RunState::Cancelled, None);
         Ok(())
     }
