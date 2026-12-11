@@ -2,6 +2,7 @@
 //! UI-owned workspace; scope is checked, not authenticated here.
 use super::{failure, receipt, search};
 mod context;
+mod tabs;
 use crate::Scope;
 use crate::web_policy::browser::local_view::Panel;
 pub use context::{ContextIntent, ContextSelection};
@@ -22,6 +23,8 @@ pub struct Workbench {
     revision: u64,
     snapshot: Option<Snapshot>,
     context: context::Gate,
+    snapshot_bytes: usize,
+    tabs: tabs::Tabs,
 }
 
 impl Workbench {
@@ -31,6 +34,8 @@ impl Workbench {
             revision: 0,
             snapshot: None,
             context: context::Gate::new(),
+            snapshot_bytes: 0,
+            tabs: tabs::Tabs::new(),
         }
     }
 
@@ -61,16 +66,7 @@ impl Workbench {
         hash: &str,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
-        let next = self.next()?;
-        let (mut panel, origin) = receipt::parse(bytes, hash)?;
-        let path = origin.metadata()["path"]
-            .as_str()
-            .ok_or_else(|| failure("missing reviewed path"))?;
-        let tab = panel.open(path).map_err(|e| failure(e.code()))?;
-        self.snapshot = Some(Snapshot::Page { panel, origin, tab });
-        self.context.cancel();
-        self.revision = next;
-        Ok(next)
+        self.navigate_snapshot(Snapshot::remote_page(bytes, hash)?, bytes.len())
     }
 
     pub fn import_search(
@@ -81,28 +77,25 @@ impl Workbench {
         hash: &str,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
-        let next = self.next()?;
-        let reviewed = search::parse(bytes, hash)?;
-        self.snapshot = Some(Snapshot::Search(reviewed));
-        self.context.cancel();
-        self.revision = next;
-        Ok(next)
+        self.navigate_snapshot(Snapshot::Search(search::parse(bytes, hash)?), bytes.len())
     }
 
+    /// Close every tab and start a fresh empty tab. Approved ledger items
+    /// already committed to the conversation are not browser history.
     pub fn close(&mut self, scope: &Scope, revision: u64) -> io::Result<u64> {
         self.check(scope, revision)?;
-        let next = self.next()?;
-        self.snapshot = None;
-        self.context.cancel();
-        self.revision = next;
-        Ok(next)
+        self.reset_tabs()
     }
 
     pub fn view(&self, scope: &Scope, revision: u64) -> io::Result<Value> {
         self.check(scope, revision)?;
         Ok(match &self.snapshot {
             None => json!({"schema":1,"type":"empty_browser_review","revision":revision}),
-            Some(Snapshot::Search(search)) => search.view(),
+            Some(Snapshot::Search(search)) => {
+                let mut value = search.view();
+                value["revision"] = json!(revision);
+                value
+            }
             Some(Snapshot::Page { origin, .. }) => json!({
                 "schema":1,"type":"imported_page_review","trust":"untrusted_data",
                 "origin":origin.metadata(),"revision":revision

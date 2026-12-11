@@ -213,3 +213,30 @@ pub fn parse(bytes: &[u8], reviewed_hash: &str) -> io::Result<(Panel, Origin)> {
         },
     ))
 }
+
+
+/// Import a caller-reviewed local source without reading a path or executing it.
+/// The host is responsible for obtaining the bytes from its authorized root.
+pub(super) fn local_source(
+    path: &str,
+    kind: RenderKind,
+    bytes: &[u8],
+    reviewed_hash: &str,
+) -> io::Result<(Panel, Origin)> {
+    let hash = sha(reviewed_hash)?;
+    let document = Document::reviewed(path.to_owned(), kind, bytes.to_vec(), hash)
+        .map_err(|e| failure(e.code()))?;
+    let panel = Panel::load(vec![document]).map_err(|e| failure(e.code()))?;
+    Ok((
+        panel,
+        Origin {
+            metadata: json!({
+                "type":"imported_local_source","trust":"untrusted_data",
+                "authenticity":"not_authenticated","path":path,
+                "render_kind":kind.label(),"document_sha256":reviewed_hash,
+                "extraction_status":"not_applicable","fragment_count":0
+            }),
+            fragments: Vec::new(),
+        },
+    ))
+}

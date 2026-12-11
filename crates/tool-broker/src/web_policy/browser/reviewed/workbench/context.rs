@@ -131,7 +131,7 @@ impl Workbench {
                     .excerpt(*tab, path, hash, start, count)
                     .map_err(|e| failure(e.code()))?;
                 json!({
-                    "schema":1,"type":"imported_remote_excerpt","trust":"untrusted_data",
+                    "schema":1,"type":if metadata["type"] == "imported_local_source" { "imported_local_excerpt" } else { "imported_remote_excerpt" },"trust":"untrusted_data",
                     "origin":metadata,"first_line":excerpt.first_line,"last_line":excerpt.last_line,
                     "start_byte":excerpt.start_byte,"end_byte":excerpt.end_byte,
                     "excerpt_sha256":hex(excerpt.excerpt_sha256),"text":excerpt.text
@@ -182,6 +182,31 @@ impl Workbench {
             payload,
         });
         Ok(intent)
+    }
+
+    /// Display the exact staged bytes to the trusted human approval UI.
+    /// This is not a grant; it never exposes bytes for another review/scope.
+    pub fn reviewed_context_payload(
+        &self,
+        scope: &Scope,
+        revision: u64,
+        intent: &ContextIntent,
+        policy_revision: [u8; 32],
+        now_ms: u64,
+    ) -> io::Result<&[u8]> {
+        self.check(scope, revision)?;
+        let pending = self.context.pending.as_ref()
+            .ok_or_else(|| failure("no pending context review"))?;
+        if pending.intent != *intent
+            || pending.policy_revision != policy_revision
+            || self.context.last_ms.is_some_and(|last| now_ms < last)
+            || now_ms < intent.issued_ms
+            || now_ms >= intent.expires_ms
+            || digest(&pending.payload) != intent.payload_sha256
+        {
+            return Err(failure("stale browser context review"));
+        }
+        Ok(&pending.payload)
     }
 
     /// The caller must display the reviewed payload/source and issue an
