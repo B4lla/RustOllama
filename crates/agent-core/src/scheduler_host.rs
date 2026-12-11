@@ -14,6 +14,8 @@ mod fence_evidence;
 mod local_approval;
 #[path="bin/scheduler_probe/vault_rotation.rs"]
 mod vault_rotation;
+#[path="bin/scheduler_probe/history_audit.rs"]
+mod history_audit;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
@@ -49,6 +51,8 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe history-audit ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json
+scheduler-probe history-audit-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json REVIEW_SHA
 scheduler-probe message-ledger-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA
 scheduler-probe message-ledger-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA REVIEW_SHA --confirm-reconcile-ledger
 scheduler-probe message-restore-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA CANDIDATE_DIR
@@ -335,6 +339,18 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("history-audit",[messages,results,mkey,msha,rkey,rsha,manifest])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let msg=sealed_result::KeySpec{path:PathBuf::from(mkey),sha256:msha.clone()};
+            let res=sealed_result::KeySpec{path:PathBuf::from(rkey),sha256:rsha.clone()};
+            history_audit::audit(&root,&scope,Path::new(messages),Path::new(results),&msg,&res,Path::new(manifest),None).await?;
+        },
+        ("history-audit-verify",[messages,results,mkey,msha,rkey,rsha,manifest,review])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let msg=sealed_result::KeySpec{path:PathBuf::from(mkey),sha256:msha.clone()};
+            let res=sealed_result::KeySpec{path:PathBuf::from(rkey),sha256:rsha.clone()};
+            history_audit::audit(&root,&scope,Path::new(messages),Path::new(results),&msg,&res,Path::new(manifest),Some(review)).await?;
         },
         ("message-ledger-preview",[src,key,sha])=>{
             let root=Root::lock(Path::new(&a[1]))?;

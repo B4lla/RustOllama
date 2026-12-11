@@ -515,16 +515,40 @@ pub(super) async fn restore_ledger_review(root:&Root,scope:&Scope,candidate:&Pat
         let id=name.strip_suffix(".sealed").or_else(||name.strip_suffix(".json")).ok_or("unexpected restore file")?;
         super::digest(id)?;
         count+=1;if count>512||meta.len()==0||meta.len()>MAX_SEALED{return Err("restore inventory limit".into());}
-        if found.insert(id.to_owned(),(name,meta.len(),union.contains_key(id))).is_some(){
+        let raw=archive_read(&item.path(),MAX_SEALED)?;
+        if raw.len() as u64!=meta.len(){return Err("restore candidate changed".into());}
+        if found.insert(id.to_owned(),(name,meta.len(),archive_hash(&raw),union.contains_key(id))).is_some(){
             return Err("duplicate restore result ID".into());
         }
     }
-    let blocked:Vec<_>=found.iter().filter(|(_,(_,_,blocked))|*blocked).map(|(id,_)|id).collect();
-    let review=archive_hash(&serde_json::to_vec(&("rustollama-restore-ledger-review-v1",&b,generation,
+    let blocked:Vec<_>=found.iter().filter(|(_,(_,_,_,blocked))|*blocked).map(|(id,_)|id).collect();
+    let review=archive_hash(&serde_json::to_vec(&("rustollama-restore-ledger-review-v2",&b,generation,
         &candidate.path,ledger_fingerprints(&union),&found))?);
     output(&serde_json::json!({"review_sha256":review,"records":count,"blocked_ids":blocked,
         "blocked_count":blocked.len(),"tombstone_conflict_free":blocked.is_empty(),
-        "payloads_verified":false,"restore_authorized":false,"cutover":false}))
+        "ciphertext_bytes_hashed":true,"payloads_verified":false,"restore_authorized":false,"cutover":false}))
+}
+/// Audit result deletion history under the external ledger lock. Both
+/// ledgers must agree; a cryptographic receipt is not worker-release proof.
+pub(super) fn audit_history(root:&Root,scope:&Scope,keys:&BTreeMap<String,Zeroizing<[u8;32]>>)->Result<serde_json::Value>{
+    let b=external_binding(&root.path,Some(scope))?.ok_or("external result ledger required")?;
+    let external=Root::lock(&b.registry)?;
+    let local=ledger_records(&root.path,&b,false)?;
+    let remote=ledger_records(&external.path,&b,true)?;
+    let union=merge_records(&local,&remote)?;
+    if local!=remote{return Err("reconcile result ledger before history audit".into());}
+    let mut dependencies:BTreeMap<String,Vec<String>>=BTreeMap::new();
+    for (id,raw) in &union{
+        let t:Tombstone=serde_json::from_slice(raw)?;
+        let key=keys.get(&t.plan.key_sha256).ok_or("missing historical result key")?;
+        if archive_hash(&key[..])!=t.plan.key_sha256{return Err("historical result key fingerprint mismatch".into());}
+        t.verify(key)?;
+        dependencies.entry(t.plan.key_sha256).or_default().push(format!("result:{id}"));
+    }
+    let hashes=ledger_fingerprints(&union);
+    let review=archive_hash(&serde_json::to_vec(&("rustollama-result-history-audit-v1",&b,&hashes,&dependencies))?);
+    Ok(serde_json::json!({"review_sha256":review,"record_hashes":hashes,"dependencies":dependencies,
+        "historical_tags_verified":true,"key_retirement_authorized":false}))
 }
 /// Structural key dependencies; never a key retirement authorization.
 pub(super) async fn ledger_keys(root:&Root,scope:&Scope)->Result<()>{

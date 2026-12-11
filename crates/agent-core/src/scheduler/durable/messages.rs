@@ -516,15 +516,42 @@ impl MessageStore{
             if n.starts_with(DELETED_PREFIX){marker_name(&n)?;continue;}
             let id=n.strip_suffix(".sealed").or_else(||n.strip_suffix(".json")).ok_or(MessageError::Invalid)?;
             if !valid_digest(id)||m.len()==0||m.len()>MAX_RECORD_BYTES+OVERHEAD{return Err(MessageError::Invalid);}
-            if files.insert(id.to_owned(),(m.len(),remote.contains_key(id))).is_some()||files.len()>MAX_RECORDS{
+            let raw=read_bytes(&e.path(),MAX_RECORD_BYTES+OVERHEAD)?;
+            if raw.len() as u64!=m.len(){return Err(MessageError::Conflict);}
+            if files.insert(id.to_owned(),(m.len(),hex(&Sha256::digest(&raw)),remote.contains_key(id))).is_some()||files.len()>MAX_RECORDS{
                 return Err(MessageError::Conflict);
             }
         }
-        let blocked:Vec<_>=files.iter().filter(|(_,(_,blocked))|*blocked).map(|(id,_)|id).collect();
-        let review=hex(&Sha256::digest(encoded(&("rustollama-message-restore-review-v1",&registry.binding,
+        let blocked:Vec<_>=files.iter().filter(|(_,(_,_,blocked))|*blocked).map(|(id,_)|id).collect();
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-restore-review-v2",&registry.binding,
             &staged.root,&files,fingerprints(&remote)))?));
         Ok(serde_json::json!({"review_sha256":review,"records":files.len(),"blocked_ids":blocked,
-            "blocked_count":blocked.len(),"payloads_verified":false,"restore_authorized":false,"cutover":false}))
+            "blocked_count":blocked.len(),"ciphertext_bytes_hashed":true,"payloads_verified":false,"restore_authorized":false,"cutover":false}))
+    }
+    /// Authenticate all available local/external deletion evidence against
+    /// exact historical key fingerprints. Missing keys block the review;
+    /// supplied keys are never serialized and no key retirement is allowed.
+    pub fn audit_deleted(&self,scope:&Scope,keys:&BTreeMap<String,Zeroizing<[u8;32]>>)->Result<serde_json::Value>{
+        self.check_scope(scope)?;
+        let s=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let registry=self.registry.as_ref().ok_or(MessageError::Denied)?;
+        let local=self.local_marker_bytes()?;
+        let remote=self.external_records()?;
+        if union_records(&local,&remote)?!=remote{return Err(MessageError::Conflict);}
+        let mut dependencies:BTreeMap<String,Vec<String>>=BTreeMap::new();
+        dependencies.entry(s.binding.key_sha256.clone()).or_default().push("active-message-vault".into());
+        for (name,raw) in &remote{
+            let t:Deleted=serde_json::from_slice(raw).map_err(|_|MessageError::Invalid)?;
+            validate_deleted(&t.plan,name,&registry.binding.scope)?;
+            let key=keys.get(&t.plan.key_sha256).ok_or(MessageError::Missing)?;
+            if hex(&Sha256::digest(&key[..]))!=t.plan.key_sha256{return Err(MessageError::Denied);}
+            t.verify(key)?;
+            dependencies.entry(t.plan.key_sha256).or_default().push(format!("message:{name}"));
+        }
+        let hashes=fingerprints(&remote);
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-history-audit-v1",&s.binding,&registry.binding,&hashes,&dependencies))?));
+        Ok(serde_json::json!({"review_sha256":review,"record_hashes":hashes,"dependencies":dependencies,
+            "external_tags_verified":true,"key_retirement_authorized":false}))
     }
     pub fn deleted_review(&self,scope:&Scope)->Result<serde_json::Value>{
         self.check_scope(scope)?;

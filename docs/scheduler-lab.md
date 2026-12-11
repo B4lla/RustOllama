@@ -128,3 +128,7 @@ Configurar `RUSTOLLAMA_SCHEDULER_TOMBSTONES` a directorio privado separado de sc
 ## Registro externo de prompts (ADR-117)
 
 Configurar `RUSTOLLAMA_SCHEDULER_MESSAGE_TOMBSTONES` a directorio privado separado de scheduler, vaults, registro de resultados y backups. `message-ledger-preview/apply` vincula y reconcilia, `message-restore-review` revisa IDs bloqueados. Rotación v2 sólo copia mensajes vigentes y conserva vínculo externo. Mantener claves históricas y autoridad/configuración fuera del rollback. No autoriza restore, cutover ni purga global. Ver `docs/adr/117-scheduler-external-prompt-registry.md`.
+
+## Auditoría histórica consolidada (ADR-118)
+
+`history-audit` exige ambos registros externos, vaults sellados y manifiesto privado de referencias `KEYS.json` con huellas exactas; `history-audit-verify` compara digest guardado independientemente. Verifica tags históricos, no closures autenticadas ni inventario global. Revisiones restore v2 incluyen hashes de bytes, no permiso de cutover. Ver `docs/adr/118-scheduler-historical-evidence-audit.md`.

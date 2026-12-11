@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-118): auditoría histórica consolidada de tombstones y autoridad con claves exactas, dependencias locales por rol, comparación de digest y revisión de restore por hash de bytes. Un test escrito no ejecutado.
+- [ ] F16 producto: autenticación de closures, autoridad global anti-rollback, inventario completo de claves/backups/cutover, broker/IPC/proveedores y validación física.
+
 - [x] F16 (ADR-117): registro externo de tombstones de prompts, unión no-clobber, publicación previa, rotación de mensajes vigentes vinculada a registro y revisión de candidatos. Un test escrito no ejecutado.
 - [ ] F16 producto: autoridad global anti-rollback y restore/cutover integrado, autenticación histórica externa, dependencias globales de claves, elegibilidad adicional de históricos, validación física y broker/IPC.
 

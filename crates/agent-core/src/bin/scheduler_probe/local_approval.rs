@@ -243,10 +243,23 @@ pub(super) fn status(root:&Root,s:&Scope,sha:&str,revoke:bool)->Result<()>{
 /// and retirement receipts are structural observations only. Retain all
 /// named keys and tickets, including closed ones (anti-replay).
 pub(super) fn retention_review(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
+    let key=sealed_result::key(spec,&[root.path.as_path()])?;
+    output(&review_authority(root,s,&spec.sha256,&key,None)?)
+}
+pub(super) fn audit_history(root:&Root,s:&Scope,keys:&std::collections::BTreeMap<String,zeroize::Zeroizing<[u8;32]>>)->Result<serde_json::Value>{
+    let p=load_policy(root)?.ok_or("launch policy missing")?;
+    let key=history_key(keys,&p.key_sha256)?;
+    review_authority(root,s,&p.key_sha256,key,Some(keys))
+}
+fn history_key<'a>(keys:&'a std::collections::BTreeMap<String,zeroize::Zeroizing<[u8;32]>>,sha:&str)->Result<&'a [u8;32]>{
+    let k=keys.get(sha).ok_or("missing historical authority key")?;
+    if hash(&k[..])!=sha{return Err("historical authority key fingerprint mismatch".into());}Ok(k)
+}
+fn review_authority(root:&Root,s:&Scope,active_sha:&str,key:&[u8;32],
+    history:Option<&std::collections::BTreeMap<String,zeroize::Zeroizing<[u8;32]>>>)->Result<serde_json::Value>{
     use std::collections::{BTreeMap,BTreeSet};
     let p=load_policy(root)?.ok_or("launch policy missing")?;
-    if p!=policy(root,s,&spec.sha256){return Err("approval review policy mismatch".into());}
-    let key=sealed_result::key(spec,&[root.path.as_path()])?;
+    if p!=policy(root,s,active_sha){return Err("approval review policy mismatch".into());}
     let mut tickets=BTreeMap::new();let mut closures=BTreeSet::new();
     let mut retirements=BTreeMap::new();let mut keys=BTreeSet::from([p.key_sha256.clone()]);
     for e in fs::read_dir(&root.path)?{
@@ -269,6 +282,9 @@ pub(super) fn retention_review(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
             digest(&r.rotation.new.key_sha256)?;
             if r.rotation.old!=policy(root,s,id)||r.rotation.new!=policy(root,s,&r.rotation.new.key_sha256)||
                 r.rotation.new.key_sha256==id{return Err("retirement inventory mismatch".into());}
+            if let Some(history)=history{
+                r.verify(&r.rotation,history_key(history,id)?,history_key(history,&r.rotation.new.key_sha256)?)?;
+            }
             keys.insert(id.to_owned());keys.insert(r.rotation.new.key_sha256.clone());
             if retirements.insert(id.to_owned(),hash(&raw)).is_some()||retirements.len()>512{return Err("retirement inventory capacity".into());}
         }else if name.starts_with("launch-")||name.starts_with("authority-retire-"){
@@ -280,7 +296,8 @@ pub(super) fn retention_review(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
     for (id,(t,fingerprint)) in &tickets{
         let retired=t.body.policy!=p;
         if retired&&!retirements.contains_key(&t.body.policy.key_sha256){return Err("retired ticket lacks evidence".into());}
-        if !retired{verify(t,&t.body,&key)?;}
+        if let Some(history)=history{verify(t,&t.body,history_key(history,&t.body.policy.key_sha256)?)?;}
+        else if !retired{verify(t,&t.body,key)?;}
         keys.insert(t.body.policy.key_sha256.clone());
         let (_,closed)=paths(root,id)?;
         let closure=read(&closed)?;
@@ -295,11 +312,12 @@ pub(super) fn retention_review(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
         };
         records.push(serde_json::json!({"config_sha256":id,"ticket_sha256":fingerprint,"closure_sha256":closure_sha,
             "authority_key_sha256":t.body.policy.key_sha256,"state":state,"expires_ms":t.body.expires_ms,
-            "tag_verified":!retired,"disposition":"retain_anti_replay"}));
+            "tag_verified":history.is_some()||!retired,"disposition":"retain_anti_replay"}));
     }
-    let review=hash(&serde_json::to_vec(&("rustollama-authority-retention-v1",&p,&records,&retirements,&keys))?);
-    output(&serde_json::json!({"review_sha256":review,"records":records,"retirement_record_hashes":retirements,
-        "required_key_fingerprints":keys,"historical_receipts_authenticated":false,"deletion_authorized":false}))
+    let review=hash(&serde_json::to_vec(&("rustollama-authority-retention-v2",&p,&records,&retirements,&keys,history.is_some()))?);
+    Ok(serde_json::json!({"review_sha256":review,"records":records,"retirement_record_hashes":retirements,
+        "required_key_fingerprints":keys,"historical_receipts_authenticated":history.is_some(),
+        "closures_authenticated":false,"deletion_authorized":false}))
 }
 #[cfg(test)]
 mod tests{
