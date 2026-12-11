@@ -413,3 +413,8 @@ Se conserva la base F20 752b150 y la configuración TLS; se recuperan las tres e
 ### F23: sincronización con F20 35b7624
 
 Se preservan los nuevos cambios de contexto de develop 599c748 y se reconcilian las entradas de transición de documentación sin sobrescribir las aportaciones F09. Sin cambios de lógica de transporte respecto de f0fdf3f. CI pendiente.
+
+
+### F23: lockfile tras integración F09
+
+Se incorpora la corrección F20 db57260 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153650027 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23, incluido TLS. Se mantienen los gates --locked. CI de compilación pendiente.
