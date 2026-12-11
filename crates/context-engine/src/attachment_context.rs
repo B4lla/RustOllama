@@ -8,7 +8,7 @@ use sha2::{Digest,Sha256};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Invalid,Denied,Stale,Capacity,Document(d::Error),Text(t::Error)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Origin{DecodedText(t::Encoding),PdfPageText(u32),PageOcr(u32),ImageOcr,ImageCaption,TerminalOutput(Stream)}
+pub enum Origin{DecodedText(t::Encoding),PdfPageText(u32),PageOcr(u32),ImageOcr,ImageCaption,TerminalOutput(Stream),GitDiff}
 /// No Debug: text is confidential. Hash and range refer to derivative UTF-8,
 /// never PDF coordinates or original UTF-16 bytes. Caption is not OCR.
 pub struct Prepared<'a>{scope:Scope,revision:u64,original:SourceRef,derivative:SourceRef,origin:Origin,provenance:Hash,text:&'a str,item:Item}
@@ -77,7 +77,7 @@ pub fn decoded_text<'a>(attachment:&'a t::TextAttachment,grant:&t::Grant<'_>,ran
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Stream { Stdout, Stderr }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Completion { Exited(i32), Cancelled, TimedOut }
+pub enum Completion { Exited(i32), Cancelled, TimedOut, OutputLimit, ExitedWithoutCode }
 pub struct TerminalCapture<'a> {
     pub source: &'a SourceRef,
     pub run: Hash,
@@ -110,6 +110,8 @@ pub fn terminal<'a>(scope: &Scope, revision: u64, capture: &TerminalCapture<'a>,
         Completion::Exited(n) => { h.update([1]); h.update(n.to_le_bytes()); }
         Completion::Cancelled => h.update([2]),
         Completion::TimedOut => h.update([3]),
+        Completion::OutputLimit => h.update([4]),
+        Completion::ExitedWithoutCode => h.update([5]),
     }
     h.update([u8::from(capture.truncated)]);
     prepare(scope, revision, capture.source, capture.source,
@@ -258,4 +260,14 @@ pub fn attach_many(ledger:&mut crate::Ledger,expected:Hash,revision:u64,
     if receipts.iter().any(|r|!authorized(&r.source)){return Err(LedgerError::Denied);}
     ledger.items=items;ledger.current=next;ledger.receipt=None;ledger.undo=None;
     Ok(receipts)
+}
+
+
+/// Convert selected verified diff hunks to local attachment metadata.
+/// Caller must first verify parser boundaries, repository identity and ACL.
+pub(crate) fn git_fragment<'a>(scope:&Scope,revision:u64,source:&SourceRef,
+    provenance:Hash,raw:&'a str,range:std::ops::Range<usize>,limit:usize,
+    evidence:EvidenceId)->Result<Prepared<'a>,Error>{
+    if provenance==[0;32]{return Err(Error::Invalid);}
+    prepare(scope,revision,source,source,Origin::GitDiff,provenance,raw,range,limit,evidence)
 }

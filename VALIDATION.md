@@ -82,3 +82,8 @@ Cinco pruebas adicionales escritas (101 acumuladas PR #22), no ejecutadas. Featu
 ### F09 — referencias y carpetas
 
 Cuatro pruebas nuevas escritas (105 acumuladas PR #22), no ejecutadas; ver docs/evidence/f09-workspace-references/closure.md. Pendiente parser/UI, CAS, autoridad y validación.
+
+
+### F09 — resultados de ejecución y Git
+
+Cuatro pruebas adicionales escritas (109 acumuladas PR #22), no ejecutadas. Adaptadores de tipos reales terminal y Git; no invocación ni transporte. Ver docs/evidence/f09-execution-attachments/closure.md.

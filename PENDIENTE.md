@@ -314,3 +314,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 
 - F09 PR #22: recorrido recursivo acotado, resolución de referencias tipadas y attach multisource implementados. Pendientes parser F08/UI, revisión de spans, CAS, receipts durables, daemon/ACL y validación.
+
+
+- F09 PR #22: puente ExecResult y name-status/hunks verificados a contexto local, pendiente captura auténtica del daemon, parser F08 completo, UI, CAS y validación.

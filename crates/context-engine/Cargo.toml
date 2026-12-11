@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+execution-attachments-lab = ["journal-lab", "dep:ai-terminal", "dep:ai-tool-broker", "dep:ai-git-inspect"]
 workspace-attachments-lab = ["dep:ai-workspace", "journal-lab", "fts-lab"]
 journal-lab = ["dep:sqlx"]
 export-lab = ["dep:ai-provider-gateway", "dep:ai-tool-broker"]
@@ -19,6 +20,7 @@ ocr-lab = ["document-lab", "image-lab"]
 document-lab = ["dep:ai-terminal", "dep:ai-tool-broker"]
 
 [dependencies]
+ai-git-inspect = { path = "../git-inspect", optional = true }
 ai-workspace = { path = "../workspace", optional = true }
 ai-domain = { path = "../domain" }
 ai-provider-gateway = { path = "../provider-gateway", optional = true }

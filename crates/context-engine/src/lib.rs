@@ -16,6 +16,8 @@ pub mod attachment_lifecycle;
 pub mod attachment_journal;
 #[cfg(feature = "workspace-attachments-lab")]
 pub mod workspace_attachments;
+#[cfg(feature = "execution-attachments-lab")]
+pub mod execution_attachments;
 #[cfg(feature = "export-lab")]
 pub mod attachment_export;
 pub mod diff_context;
