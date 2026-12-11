@@ -12,10 +12,12 @@ use ai_agent_core::delegation::{
     orchestration::{
         Digest, Dispatch,
         gateway::{self as g, ExportReview, Gateway, Handle, Live, Session},
+        history::CapturedTask,
     },
 };
 use ai_domain::EvidenceId;
 use ai_ipc::delegation::Correlation;
+use ai_tool_broker::Scope;
 use sha2::{Digest as _, Sha256};
 use std::{
     future::Future,
@@ -38,6 +40,10 @@ pub enum Error {
     Gateway(g::Error),
     Scope,
     UnconfirmedExit,
+    StopCheckpoint {
+        error: agent_catalog::Error,
+        pending: Box<PendingStop>,
+    },
 }
 
 impl From<WorkerError> for Error {
@@ -386,19 +392,60 @@ impl GatewayRun {
                 })));
             }
         }
-        if matches!(outcome, Outcome::Failed) {
-            gateway.confirm_stop(receipt, Completion::Failed)?;
-        } else {
-            gateway.abandon_reaped(receipt)?;
-        }
-        running.progress.publish(match outcome {
-            Outcome::Cancelled => Progress::Cancelled,
-            Outcome::TimedOut => Progress::TimedOut,
-            Outcome::Failed => Progress::Failed,
-            Outcome::AuthorizationLost => Progress::AuthorizationLost,
+        let (completion, phase) = match outcome {
+            Outcome::Cancelled => (Completion::Cancelled, Progress::Cancelled),
+            Outcome::TimedOut => (Completion::Cancelled, Progress::TimedOut),
+            Outcome::Failed => (Completion::Failed, Progress::Failed),
+            Outcome::AuthorizationLost => (Completion::Cancelled, Progress::AuthorizationLost),
             Outcome::AwaitingReview(_) => return Err(g::Error::State.into()),
-        });
+        };
+        let captured = gateway.settle_reaped_without_result(receipt, completion)?;
+        let pending = PendingStop {
+            catalog: self.catalog,
+            scope: self.session.scope,
+            captured,
+            phase,
+        };
+        let saved = pending.checkpoint();
+        // This is the observed live outcome, not a promise that the journal
+        // was updated. Only the exact receipt can be retried if it was not.
+        running.progress.publish(phase);
+        if let Err(error) = saved {
+            return Err(Error::StopCheckpoint {
+                error,
+                pending: Box::new(pending),
+            });
+        }
         Ok(outcome)
+    }
+}
+
+/// An exact terminal metadata receipt held only if publication failed.
+/// This is intentionally not serializable and cannot launch or stop a worker.
+pub struct PendingStop {
+    catalog: PathBuf,
+    scope: Scope,
+    captured: CapturedTask,
+    phase: Progress,
+}
+
+impl PendingStop {
+    pub fn phase(&self) -> Progress {
+        self.phase
+    }
+
+    /// Retrying writes the same row into its original catalog and does not
+    /// call the scheduler, gateway, worker, or user reviewer again.
+    pub fn checkpoint(&self) -> Result<(), agent_catalog::Error> {
+        agent_catalog::record_terminal_task(&self.catalog, &self.scope, &self.captured)
+    }
+}
+
+impl std::fmt::Debug for PendingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingStop")
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
     }
 }
 

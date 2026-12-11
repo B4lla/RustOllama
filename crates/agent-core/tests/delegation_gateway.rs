@@ -692,3 +692,52 @@ fn cancelled_dependency_does_not_run_and_discarded_output_is_not_archived() {
         o::history::Outcome::Blocked
     );
 }
+
+#[test]
+fn captures_only_an_exact_stop_while_the_run_has_unfinished_work() {
+    let s = session();
+    let mut x = gateway(s.clone());
+    let authority = live(&s);
+    let tasks = send(
+        &mut x,
+        &s,
+        "stops",
+        vec![spec("child", &[]), spec("independent", &[])],
+    );
+    let dispatch = launch(&mut x, &s, &tasks[0], 1);
+
+    let admitted = x.checkpoint_dispatch(3, &authority, &dispatch).unwrap();
+    let mut wrong = release(&dispatch, "wrong-reap");
+    wrong.reservation.fence = [51; 32];
+    assert!(
+        x.settle_reaped_without_result(wrong, d::Completion::Failed)
+            .is_err()
+    );
+    assert_eq!(
+        x.status(4, &authority, &tasks[0]).unwrap().state,
+        d::State::Running
+    );
+    let done = x
+        .settle_reaped_without_result(release(&dispatch, "reaped"), d::Completion::Failed)
+        .unwrap();
+    assert_eq!(done.record().key(), admitted.intent().run_key());
+    let [row] = done.record().tasks() else {
+        panic!("expected only the reaped task")
+    };
+    assert_eq!(row.task, tasks[0].task);
+    assert_eq!(row.outcome, o::history::Outcome::Failed);
+    assert_eq!(row.reported_tokens, None);
+    assert_eq!(row.result_evidence, None);
+    assert_eq!(
+        x.status(5, &authority, &tasks[1]).unwrap().state,
+        d::State::Queued
+    );
+    assert!(
+        x.seal_history(5, &authority).is_err(),
+        "independent work is still queued"
+    );
+    assert!(
+        x.settle_reaped_without_result(release(&dispatch, "again"), d::Completion::Failed)
+            .is_err()
+    );
+}

@@ -1141,6 +1141,31 @@ impl Gateway {
         self.confirm_stop(release, Completion::Cancelled)
     }
 
+    /// Settle and capture just the exact task whose worker the
+    /// trusted host reaped. This works even after a grant has expired or
+    /// the gateway closed; it cannot read, accept, export or retry output.
+    pub fn settle_reaped_without_result(
+        &mut self,
+        release: Release,
+        completion: Completion,
+    ) -> Result<super::history::CapturedTask, Error> {
+        let task = self
+            .coordinator
+            .released(&release)?
+            .reservation
+            .task
+            .clone();
+        match completion {
+            Completion::Cancelled => self.abandon_reaped(release)?,
+            Completion::Failed => self.confirm_stop(release, completion)?,
+        }
+        Ok(self.coordinator.capture_terminal_task(
+            &self.session.scope,
+            &self.session.parent,
+            &task,
+        )?)
+    }
+
     pub fn close(&mut self) -> Result<Vec<Dispatch>, Error> {
         self.closed = true;
         self.questions.clear();

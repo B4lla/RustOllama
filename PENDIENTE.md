@@ -35,6 +35,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: cliente nativo CLI para progreso en vivo por pipe heredado, sin resultados ni control del worker. [Prueba de integración](docs/adr/f15-native-progress-observer.md).
 - [x] PR-12, F15: enlace exacto entre progreso nativo y consulta durable por ejecución y tarea, sin reactivar trabajos. [Pruebas](docs/adr/f15-progress-history-link.md).
 - [x] PR-12, F15: reconexión en vivo a la misma tarea local desde el supervisor de laboratorio, sin otro lanzamiento ni replay. [Contrato y pruebas](docs/adr/f15-live-view-reattach.md).
+- [x] PR-12, F15: recibo durable de cancelación o fallo confirmado antes del archivo final; reintento sólo de escritura, sin relanzar ni guardar uso parcial. [Contrato y pruebas](docs/adr/f15-durable-worker-stop.md).
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 

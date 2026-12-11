@@ -1572,6 +1572,10 @@ async fn real_gateway_gguf_returns_only_the_explicitly_reviewed_parent_artifact(
             .map_err(core_error)?,
         host::Outcome::AuthorizationLost
     ));
+    // A revoked grant is not reused to settle already reaped resources.
+    let stopped = recovery(dir.path())?;
+    assert_eq!(stopped["terminal_intents"], 2);
+    assert_eq!(stopped["unresolved"].as_array().map(Vec::len), Some(0));
     assert!(next.aggregate_local(&[handle]).is_err());
     assert_eq!(
         next.close().map_err(core_error)?.len(),
@@ -2245,17 +2249,25 @@ async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage
     assert!(matches!(outcome, host::Outcome::Cancelled));
     assert_eq!(final_state.current(), Progress::Cancelled);
     assert!(!serde_json::to_string(&final_state.current())?.contains("tokens"));
-    let sealed = gateway
-        .seal_history(clock.elapsed().as_millis() as u64, &live)
-        .map_err(core_error)?;
-    agent_catalog::record_history(dir.path(), &live.session.scope, &sealed)?;
     let index = catalog_status(dir.path(), &[])?;
     let key = index["runs"][0]["run_key"]
         .as_str()
         .ok_or_else(|| io::Error::other("missing run key"))?;
-    let details = catalog_status(dir.path(), &["--run", key])?;
-    assert_eq!(details["run"]["tasks"][0]["outcome"], "cancelled");
-    assert!(details["run"]["tasks"][0]["reported_tokens"].is_null());
+    let selector = ["--run", key, "--task", "task"];
+    let receipt = catalog_status(dir.path(), &selector)?;
+    assert_eq!(receipt["task"]["source"], "task_receipt");
+    assert_eq!(receipt["task"]["outcome"], "cancelled");
+    assert!(receipt["task"]["reported_tokens"].is_null());
+    assert!(receipt["task"].get("result_evidence").is_none());
+
+    let sealed = gateway
+        .seal_history(clock.elapsed().as_millis() as u64, &live)
+        .map_err(core_error)?;
+    agent_catalog::record_history(dir.path(), &live.session.scope, &sealed)?;
+    let archived = catalog_status(dir.path(), &selector)?;
+    assert_eq!(archived["task"]["source"], "archive");
+    assert_eq!(archived["task"]["outcome"], "cancelled");
+    assert!(archived["task"]["reported_tokens"].is_null());
     Ok(())
 }
 
@@ -2599,5 +2611,87 @@ async fn real_gateway_cancellation_beats_queued_live_view() -> TestResult {
         outcome.map_err(core_error)?,
         host::Outcome::Cancelled
     ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gateway_retries_only_the_stop_receipt_when_storage_is_busy() -> TestResult {
+    use ai_daemon::{
+        agent_catalog,
+        inference_worker::{Progress, gateway as host},
+    };
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let (mut gateway, live, handle, dispatch) =
+        gateway_launch(60, runtime, model, Sha256::digest(b"hello").into())?;
+    let run = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let monitor = run
+        .subscribe_progress(&mut gateway, &live, &handle)
+        .map_err(core_error)?;
+    let journal = dir.path().join("dispatch-intents.v1.json");
+    let before = fs::read(&journal)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("agent-catalog.lock"))?;
+    FileExt::try_lock_exclusive(&lock)?;
+
+    let result = run
+        .finish(&mut gateway, &live, std::future::ready(()))
+        .await;
+    let Err(host::Error::StopCheckpoint {
+        error: agent_catalog::Error::Busy,
+        pending,
+    }) = result
+    else {
+        return Err(io::Error::other("no exact retry receipt on storage contention").into());
+    };
+    assert_eq!(pending.phase(), Progress::Cancelled);
+    assert_eq!(monitor.current(), Progress::Cancelled);
+    assert_eq!(fs::read(&journal)?, before);
+    assert!(matches!(
+        pending.checkpoint(),
+        Err(agent_catalog::Error::Busy)
+    ));
+
+    FileExt::unlock(&lock)?;
+    drop(lock);
+    let index = catalog_status(dir.path(), &[])?;
+    let key = index["runs"][0]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let selector = ["--run", key, "--task", "task"];
+    assert_eq!(
+        catalog_status(dir.path(), &selector)?["task"]["source"],
+        "dispatch_intent"
+    );
+
+    pending.checkpoint()?;
+    let saved = fs::read(&journal)?;
+    pending.checkpoint()?;
+    assert_eq!(fs::read(&journal)?, saved);
+    let saved: Value = serde_json::from_slice(&saved)?;
+    let original: Value = serde_json::from_slice(&before)?;
+    assert_eq!(saved["launches"], original["launches"]);
+    assert_eq!(saved["entries"], original["entries"]);
+    let status = catalog_status(dir.path(), &selector)?;
+    assert_eq!(status["task"]["source"], "task_receipt");
+    assert_eq!(status["task"]["outcome"], "cancelled");
+    assert!(status["task"]["reported_tokens"].is_null());
     Ok(())
 }
