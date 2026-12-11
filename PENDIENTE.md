@@ -465,3 +465,7 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - ReceiptBook acota expectativas por sesión y pines, caducidad y capacidad; consume antes de handshake, conserva tombstone ante cancelación/error y no reintenta. Suspensión irreversible del book y dos pruebas de contrato escritas. Pendiente persistencia de epochs y orquestación real de expectativas/control. Sin ejecución.
 
 - [x] F23 catálogo durable Unix de confianza TLS, generación creciente, retiro antes de revocar, admisión scoped obligatoria en host y retiro de revisiones al recuperar. Tres pruebas escritas; CI pendiente. Falta custodia/emisión TLS, autoridad autenticada, Windows y daemon.
+
+### Diario durable de recibos worker Linux
+- Journal opt-in con lease, directorio/archivos privados por UID, escritura atómica y fsync, consumo persistido antes de red y resultado antes de entrega local. Recovery suspende y cancela expectativas, conserva intentos y tombstones entre epochs; exige epoch nuevo y reconciliación explícita. Corrige feature y doble Tokio concurrente. Regresión escrita, sin ejecutar.
+- Frontera: crash-recovery local, no anti-rollback del disco/OS; host debe proteger el directorio, autenticar pins y reconciliar incertidumbre. Windows ACL y orquestación productiva pendientes.

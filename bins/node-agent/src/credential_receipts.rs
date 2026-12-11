@@ -5,6 +5,8 @@
 use ai_ipc::credential_result::{Binding, Client, Error as WireError, Hash, ResultMetadata, Route};
 use std::collections::BTreeMap;
 use tokio::net::TcpStream;
+#[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
+pub mod durable;
 
 const MAX_RECEIPTS: usize = 4096;
 const MAX_TTL_MS: u64 = 60_000;
