@@ -1979,7 +1979,7 @@ mod global_search_view_tests{
         // Root is sorted with outside.txt before src.
         assert!(apply(&mut v,WorkspaceCommand::Entry(1)));finish(&mut v)?;
         search(&mut v,"needle")?;
-        assert_eq!(v.display().rows.len(),2);assert!(v.display().rows[0].text.contains("src/a.txt:61"));
+        assert_eq!(v.display().rows.len(),2);assert!(v.display().rows[0].text.contains("\"src/a.txt\":61"));
         let old=v.revision;
         assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));assert!(!v.apply(old,WorkspaceCommand::OpenSearchHit(1),Locale::En));
         finish(&mut v)?;
@@ -2325,7 +2325,7 @@ mod global_search_view_tests{
         assert!(apply(&mut v,WorkspaceCommand::GotoDraft));
         assert!(key(&mut v,Key::Paste("3")));assert!(key(&mut v,Key::Enter));
         assert!(v.display().rows.iter().any(|r|r.code.as_ref().is_some_and(|c|c.spans.iter().any(|s|s.kind==crate::CodeKind::Keyword&&s.text=="true"))));
-        assert!(key(&mut v,Key::End));assert!(key(&mut v,Key::Paste(" ")));
+        assert!(key(&mut v,Key::Move(crate::Motion::End, false)));assert!(key(&mut v,Key::Paste(" ")));
         assert_eq!(v.code_draft().and_then(Draft::code_language),Some(crate::code_view::Language::Json));
         assert_eq!(std::fs::read_to_string(root.join("z.json"))?,text);Ok(())
     }

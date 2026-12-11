@@ -702,6 +702,9 @@
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         fixture_tree(root)?;
+        for file in 1..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "")?;
+        }
         fs::write(root.join("tree/dir-000/file-000.rs"), "fn main() {\n    let x = 1;\n    x;\n}\n")?;
         let mut m = Model::new(root.to_path_buf())?;
         assert!(m.dispatch(Action::Select(Panel::Explorer)));
@@ -1073,6 +1076,9 @@
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         fixture_tree(root)?;
+        for file in 1..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "")?;
+        }
         fs::write(root.join("tree/dir-000/file-000.rs"), "é alpha\r\n日本語 beta\n")?;
         let mut m = Model::new(root.to_path_buf())?;
         assert!(m.dispatch(Action::Select(Panel::Explorer)));
@@ -1117,6 +1123,9 @@
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         fixture_tree(root)?;
+        for file in 1..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "")?;
+        }
         fs::write(root.join("tree/dir-000/file-000.rs"), "é alpha\n日本語 beta\n")?;
         let mut m = Model::new(root.to_path_buf())?;
         assert!(m.dispatch(Action::Select(Panel::Explorer)));
@@ -1147,6 +1156,9 @@
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         fixture_tree(root)?;
+        for file in 1..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "")?;
+        }
         fs::write(root.join("tree/dir-000/file-000.rs"), "one\n")?;
         fs::write(root.join("large.rs"), "read only\n")?;
         let mut m = Model::new(root.to_path_buf())?;
@@ -2016,14 +2028,15 @@
         let temp=tempfile::tempdir()?;
         let root=temp.path();
         fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
-        let body="x".repeat(MAX_DRAFT_BYTES);
-        fs::write(root.join("messages.jsonl"),format!("{}\n",serde_json::json!({"id":0,"role":"assistant","text":body})))?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"assistant\",\"text\":\"reviewed answer\"}\n")?;
         let mut m=Model::new(root.to_path_buf())?;
         assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let retained="x".repeat(MAX_DRAFT_BYTES-8);
+        assert!(m.composer.key(Key::Paste(&retained)));
         assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
         assert!(m.chat_reuse_action(ChatReuseMode::EditUser).is_none());
         assert!(m.chat_reuse_action(ChatReuseMode::QuoteSelection).is_none());
-        assert!(m.composer.body_text().is_empty());
+        assert_eq!(m.composer.body_text(),retained);
         Ok(())
     }
 
@@ -2505,6 +2518,8 @@
         assert!(m.display.rows.iter().any(|r|r.action==Some(Action::OpenFile{folder:0,file:0})));
         assert!(m.dispatch(Action::OpenFile{folder:0,file:0}));
         assert!(m.tabs()[0].dirty);
+        assert!(m.dispatch(Action::Next));
+        assert!(m.dispatch(Action::Next));
         assert!(m.display.rows.iter().any(|r|r.text.contains("UI spike edit")));
         Ok(())
     }
@@ -3692,7 +3707,7 @@
         assert!(m.dispatch(action));let r=m.take_workspace().ok_or_else(||invalid("hit read"))?;
         assert!(m.complete_workspace(r.run()));assert_eq!(m.primary_focus_row(),Some(0));
         assert!(m.dispatch(get(&m,"workspace-back-results")?));assert!(!m.workspace_ready());
-        assert!(m.presentation_display().rows[0].text.contains("a.txt:1"));
+        assert!(m.presentation_display().rows[0].text.contains("\"a.txt\":1"));
         assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.workspace_draft_token().is_none());
         Ok(())
     }

@@ -7,11 +7,11 @@ use floem::{
     prelude::Color,
     reactive::{RwSignal, Scope, SignalWith, SignalUpdate},
     ext_event::create_ext_action,
-    views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
+    views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, v_stack_from_iter, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
     text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight, Wrap},
 };
 use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
-use floem::{ViewId, view::View};
+use floem::{View, ViewId};
 use floem::kurbo::Point;
 use floem::style::FlexWrap;
 use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
@@ -1215,37 +1215,37 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::workspace_summary), |line| line.clone(),
         |line| label(move || line.clone()),
     ).style(|s| s.row_gap(SPACE_SMALL as f64));
-    let content = v_stack((
-        label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
-        diagnostic,
-        diagnostic_controls,
-        git_controls,
-        git_summary,
-        workspace_controls,
-        workspace_tabs,
-        workspace_summary,
-        workspace_draft_input,
-        toolbar.style(move |s| if model.with(|m| m.git_capture_active() || m.workspace_active()) { s.hide() } else { s }),
-        explorer_toolbar,
-        chat_toolbar,
-        settings_toolbar,
-        panel_controls,
-        studio_toolbar,
-        library_toolbar,
-        audit_toolbar,
-        tabs,
-        tab_batch,
-        edit_toolbar,
-        keyboard_editor,
-        find_toolbar,
-        label(move || model.with(|m| m.editor_status_for(m.locale()))),
-        label(move || model.with(|m| m.localized_notice())),
-        split_toolbar,
-        diff_toolbar,
-        terminal_toolbar,
-        panes,
-        composer,
-    )).style(move |s| {
+    let content = v_stack_from_iter([
+        label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)).into_any(),
+        diagnostic.into_any(),
+        diagnostic_controls.into_any(),
+        git_controls.into_any(),
+        git_summary.into_any(),
+        workspace_controls.into_any(),
+        workspace_tabs.into_any(),
+        workspace_summary.into_any(),
+        workspace_draft_input.into_any(),
+        toolbar.style(move |s| if model.with(|m| m.git_capture_active() || m.workspace_active()) { s.hide() } else { s }).into_any(),
+        explorer_toolbar.into_any(),
+        chat_toolbar.into_any(),
+        settings_toolbar.into_any(),
+        panel_controls.into_any(),
+        studio_toolbar.into_any(),
+        library_toolbar.into_any(),
+        audit_toolbar.into_any(),
+        tabs.into_any(),
+        tab_batch.into_any(),
+        edit_toolbar.into_any(),
+        keyboard_editor.into_any(),
+        find_toolbar.into_any(),
+        label(move || model.with(|m| m.editor_status_for(m.locale()))).into_any(),
+        label(move || model.with(|m| m.localized_notice())).into_any(),
+        split_toolbar.into_any(),
+        diff_toolbar.into_any(),
+        terminal_toolbar.into_any(),
+        panes.into_any(),
+        composer.into_any(),
+    ]).style(move |s| {
         let p = model.with(|m| m.palette());
         s.flex_grow(1.).min_width(0.).min_height(0.).padding(PADDING as f64).row_gap(SPACE as f64).background(color(p.surface))
     });

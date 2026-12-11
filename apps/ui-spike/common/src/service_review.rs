@@ -18,17 +18,8 @@ pub(crate) struct Config{marketplace:Option<PathBuf>,provider:Option<PathBuf>}
 #[derive(Clone)]
 pub(crate) struct PlanningConfig{context:Option<PathBuf>,agents:Option<PathBuf>}
 impl Config{
-    #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
-    fn database_panel(&self,p:Panel)->bool{
-        #[cfg(all(target_os="linux",feature="offline-db"))]
-        { self.db.is_some() && crate::db_review::supports(p) }
-        #[cfg(not(all(target_os="linux",feature="offline-db")))]
-        { let _=p;false }
-    }
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
-        #[cfg(all(target_os="linux",feature="offline-db"))]
-        Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
+Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
 }
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--service-review").then_some(i)).collect();
@@ -233,7 +224,17 @@ fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::fr
 impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
+    fn database_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        { self.db.is_some() && crate::db_review::supports(p) }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        { let _=p;false }
+    }
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
     pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()}
@@ -251,7 +252,7 @@ impl View{
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
-            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
+            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
             Command::Rollback=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.previous.contains_key(id)&&self.installed(id).is_some()),
             Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),

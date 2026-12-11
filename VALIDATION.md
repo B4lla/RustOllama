@@ -1,5 +1,12 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+
+## PR-03 — Validación local del workbench sobre develop b9d5e52
+
+Windows x64, Rust estable 1.100.1. El modelo común con todas sus features pasó 580 pruebas. Se corrigieron la conexión de metadatos de SQLite en el estado de vista, la composición de controles de Floem y los fixtures de edición, búsqueda y presupuesto de citas. Cargo generó los lockfiles aislados del modelo común y Floem; cargo +stable check --locked --manifest-path apps/ui-spike/floem/Cargo.toml --all-features pasó.
+
+GPUI 0.2.2 exige serde ^1.0.221. La resolución se bloquea por el pin =1.0.219 de los crates compartidos. D02 y ADR-001 siguen abiertos. No se midieron DPI, lectores de pantalla, IME, rendimiento ni conexión de servicios. Floem compiló y enlazó en debug y release. El arranque debug con el fixture de 10.000 mensajes agotó la pila. El binario release mantuvo vivo el proceso durante el smoke oculto y no se pudo observar que su cola gráfica quedase lista. La aceptación de escritorio permanece abierta.
+
 ## PR-02 — Incremento pendiente de validación
 
 Se incorporan las pruebas de la cola fija local, guard temporal y selección/claim atómicos sin ejecutarlas. La evidencia histórica de 0.0.51 que sigue abajo no acredita esta PR. Tras reconciliar `develop`, quedan pendientes `cargo fmt --all -- --check`, Clippy, `cargo test --locked -p ai-persistence --test maintenance_jobs`, `cargo test --locked -p ai-daemon --test supervised_maintenance`, `cargo test --locked -p ai-daemon maintenance_clock` y `python -B scripts/validation/f01_maintenance_windows.py`. No se acredita la integración v43 ni la autoridad de producto.
