@@ -120,3 +120,7 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Requisitos de hardware y compatibilidad
 
 `model-store-probe hardware-fit ROOT OWNER_HASH LIBRARY_HASH MAX_ITEMS MANIFEST_SHA CONFIG_JSON` compara modelo local rehashado con perfiles de hasta 32 equipos. JSON estricto con `context_tokens`, `devices`, cada uno con `id`, `runtime_sha256`, `capacity` y `measurement` opcionales (ver --help). Requisitos y faltantes de RAM host/device sólo a partir de evidencia exacta aportada por operador, sin sumar pools compartidos. No mide ni detecta hardware, no reserva recursos, no recomienda cargar automáticamente.
+
+## Orquestación OAuth y descubrimiento
+
+Módulo connector_session bajo features mcp-http-lab + oauth-loopback-lab: connect, discover y publish enlazan flujo OAuth PKCE y custodia Book con transporte tools/list, revisión de schemas y modos Off. Host proporciona consentimiento real, UI privada para browser, política/clock/fence y cancelación; ninguna credencial devuelta al usuario/agent, ninguna ejecución automática. Metadata verificada y registro de cliente siguen siendo requisitos; journal de credenciales, persistencia, revocación y host productivo pendientes.

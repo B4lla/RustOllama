@@ -16,3 +16,7 @@ cargo clippy --locked -p ai-tool-broker --all-targets --all-features -- -D warni
 Tres pruebas nuevas escritas, no ejecutadas; sin token real ni conexión a proveedor. Revisión MSRV/lockfile y TLS pendiente. F17 no cerrada.
 
 El transporte tools/list añade SSE moderno acotado en `docs/evidence/f17-mcp-sse/closure.md`; token exchange continúa JSON-only y legacy sigue pendiente.
+
+## Descubrimiento desde custodia OAuth
+
+connector_session::discover obtiene token de Book con binding/account epoch/revisión y resource exactos, retira observaciones previas, pagina tools/list stateless por aprobaciones stage/DNS/POST separadas, devuelve snapshot completo sin invocación. publish cruza revisión de schemas con grants superiores y limita expiración de observación al mínimo TTL de discovery/token; herramientas Off. No fallback legacy automático, ni journal/daemon/UI. Sin ejecución de red o validación.

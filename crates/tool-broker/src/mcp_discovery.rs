@@ -143,6 +143,7 @@ pub struct Snapshot{target:Target,expires:u64,observed:u64,tools:BTreeMap<String
 pub struct ReviewedTool{pub name:String,pub schema_hash:Hash,pub action:Action}
 impl Snapshot{
     pub fn digest(&self)->Hash{self.digest}
+    pub fn expires_ms(&self)->u64{self.expires}
     pub fn candidates(&self,live:&Target,now:u64)->Result<Vec<Candidate<'_>>,Error>{
         self.check(live,now)?;
         Ok(self.tools.values().map(|t|Candidate{name:&t.name,description:t.description.as_deref(),schema_hash:t.digest}).collect())
@@ -158,7 +159,14 @@ impl Snapshot{
         if t.digest!=digest{return Err(Error::Stale);}Ok(&t.schema)
     }
     pub fn publish(&self,manager:&mut ConnectorManager,live:&Target,reviewed:&[ReviewedTool],expected:Hash,now:u64,upper_grants_verified:bool)->Result<(),Error>{
+        self.publish_until(manager,live,reviewed,expected,now,self.expires,upper_grants_verified)
+    }
+    /// Bound tool observations by the live credential lifetime as well as
+    /// the discovery TTL. No grant or invocation is inferred from this cap.
+    pub fn publish_until(&self,manager:&mut ConnectorManager,live:&Target,reviewed:&[ReviewedTool],
+        expected:Hash,now:u64,credential_expires:u64,upper_grants_verified:bool)->Result<(),Error>{
         self.check(live,now)?;
+        if credential_expires<=now{return Err(Error::Expired);}
         if !upper_grants_verified||expected!=self.digest||manager.scope()!=&self.target.scope||reviewed.len()>MAX_TOOLS{return Err(Error::Denied);}
         if !manager.installed().any(|m|m==&self.target.manifest){return Err(Error::Stale);}
         let mut seen=BTreeSet::new();let mut descriptors=Vec::new();
@@ -170,7 +178,7 @@ impl Snapshot{
                 name:r.name.clone(),version:self.target.manifest.version.clone()},description:t.description.clone().filter(|s|!s.trim().is_empty()).unwrap_or_else(||r.name.clone()),
                 schema_sha256:t.digest,action:r.action});
         }
-        manager.observe_connection(self.target.binding.clone(),descriptors,now,self.expires).map_err(|_|Error::Manager)
+        manager.observe_connection(self.target.binding.clone(),descriptors,now,self.expires.min(credential_expires)).map_err(|_|Error::Manager)
     }
 }
 /// Separate user review for exact page/target, then a DNS and POST-specific

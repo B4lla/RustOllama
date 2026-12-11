@@ -18,6 +18,8 @@ pub mod mcp_legacy;
 pub mod mcp_sse;
 #[cfg(feature="mcp-http-lab")]
 pub mod connector_http;
+#[cfg(all(feature="mcp-http-lab",feature="oauth-loopback-lab"))]
+pub mod connector_session;
 pub mod installation_journal;
 #[cfg(feature="registry-http-lab")]
 pub mod registry_http;

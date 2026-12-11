@@ -370,3 +370,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 preparación de traslado físico CAS mediante copy-library, copia no destructiva revisada y verificada. Pendiente binding/switch autoritativo y coordinación runtime; sin validación ejecutada.
 
 - [x] F17 integración CLI de requisitos y compatibilidad de modelos por equipo mediante compatibility::assess e inventario verificado. Pendiente observación autoritativa de hardware/benchmarks/runtime, reservas, daemon/UI y validación diferida.
+
+- [x] F17 integración de flujo OAuth y descubrimiento MCP desde Book con revisión por efecto y TTL de token en publicación de tools. Pendiente autoridad/journal de PR #18/#1/#13, UI/IPC, metadata y registros reales de proveedores, revocación y validación diferida.

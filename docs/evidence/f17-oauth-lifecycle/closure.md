@@ -13,3 +13,7 @@ cargo test --locked -p ai-tool-broker --features oauth-loopback-lab,mcp-http-lab
 cargo test --locked -p ai-tool-broker --all-features
 ```
 Pendiente discovery HTTP de metadata, SSE/legacy, vault/revocación remota, UI/daemon/journal y pruebas de integración reales. F17 no cerrada.
+
+## Orquestación de sesión OAuth
+
+connector_session::connect (features mcp-http-lab + oauth-loopback-lab) enlaza instalación revisada, listener, Plan PKCE, aprobación browser, callback exacto, autorización exchange, DNS/POST y admisión de Token en Book. Host real debe mantener fence autenticado, journal de intención/resultado e incertidumbre, política viva y UI de consentimiento; no se registra cliente ni se inventa metadata/credenciales. No retry automático, token no sale de Book. No integra aún el journal del broker PR #18 ni persistencia/vault; sin compilación/validación manual.
