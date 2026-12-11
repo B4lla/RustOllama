@@ -8,6 +8,8 @@ mod diagnostic;
 use ai_daemon::agent_catalog;
 #[cfg(target_os = "linux")]
 mod history;
+#[cfg(target_os = "linux")]
+mod local_subagent;
 mod maintenance_clock;
 #[cfg(target_os = "linux")]
 mod operational_log;

@@ -413,6 +413,18 @@ impl Store {
         verify_file(&self.blob(&m.blob_sha256)?, m.bytes, &m.blob_sha256)?;
         Ok(m)
     }
+    /// Return the recorded blob's local path under this store's lease.
+    /// This does not read or authenticate the weights. A runner must check
+    /// size, hash and compatibility before use, and keep the lease during use.
+    pub fn locate(&self, id: &str) -> Result<(Manifest, PathBuf)> {
+        let manifest = self.inspect(id)?;
+        let blob = self.blob(&manifest.blob_sha256)?;
+        if existing(&blob)?.len() != manifest.bytes {
+            return Err(Error::Integrity);
+        }
+        Ok((manifest, blob))
+    }
+
     /// Create-only tag. Updating/deleting references waits for lease/GC design.
     pub fn tag(&self, tag: &str, id: &str) -> Result<()> {
         let path = self.tag_path(tag)?;

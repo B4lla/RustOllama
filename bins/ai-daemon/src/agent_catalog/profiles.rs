@@ -178,8 +178,7 @@ impl ModelSelection {
             .as_deref()
             .or_else(|| existing.as_ref().map(|p| p.manifest_sha256))
             .ok_or(Error::Invalid)?;
-        super::private_directory(&self.store, uid)?;
-        let store = Store::open_existing(&self.store)?;
+        let store = existing_model_store(&self.store)?;
         let Manifest {
             blob_sha256, bytes, ..
         } = store.verify_bounded(id, crate::inference_worker::MAX_MODEL)?;
@@ -207,6 +206,25 @@ impl ModelSelection {
             runtime_validated: false,
         })
     }
+}
+
+/// Read one exact revision from the already authenticated chat.
+pub fn saved_profile(
+    dir: &Path,
+    scope: &Scope,
+    revision: u64,
+    agent: &str,
+) -> Result<AgentProfile, Error> {
+    let uid = super::kernel_uid();
+    let _lease = super::lock(dir, uid)?;
+    let catalog = super::load(dir, uid, scope)?;
+    Ok(catalog.profile_at(scope, revision, agent)?.clone())
+}
+
+/// Open only a store in a path trusted by the local owner. No creation.
+pub fn existing_model_store(dir: &Path) -> Result<Store, Box<dyn std::error::Error>> {
+    super::private_directory(dir, super::kernel_uid())?;
+    Ok(Store::open_existing(dir)?)
 }
 
 /// Make a host-side coordinator from the saved profile revision, not from

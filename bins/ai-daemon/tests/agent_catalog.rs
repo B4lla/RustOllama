@@ -3531,3 +3531,208 @@ async fn real_worker_uses_the_model_pinned_in_the_saved_profile() -> TestResult 
     );
     Ok(())
 }
+
+fn run_local_cli(
+    lab: &ModelProfileFixture,
+    chat: &str,
+    revision: &str,
+    bridge: &Path,
+    bridge_digest: &str,
+    confirmation: &str,
+) -> Command {
+    let mut command = lab.command(chat);
+    command
+        .args(["run-local", revision, "reader"])
+        .arg(lab.store.path())
+        .arg(bridge)
+        .args([bridge_digest, "8", confirmation])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[test]
+fn cli_local_run_denies_before_any_new_dispatch_if_scope_or_confirmation_is_missing() -> TestResult
+{
+    let lab = ModelProfileFixture::new()?;
+    let executable = Path::new("/nonexistent-f15-bridge");
+    let digest = "a".repeat(64);
+    for (chat, rev, confirm) in [
+        ("other", "1", "--confirm-isolated-cpu"),
+        ("chat", "0", "--confirm-isolated-cpu"),
+        ("chat", "1", "--not-confirmed"),
+        ("chat", "1", "--confirm-isolated-cpu"), // unverified legacy model
+    ] {
+        let reply = run_local_cli(&lab, chat, rev, executable, &digest, confirm).output()?;
+        assert!(!reply.status.success());
+        assert!(reply.stdout.is_empty());
+    }
+    assert!(fs::read_dir(lab.store.path())?.next().is_none());
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_launches_pinned_gguf_and_archives_only_reviewed_metadata() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+    let lab = ModelProfileFixture::new()?;
+    let model = lab.import(&gguf)?;
+    good(lab.select("chat", "1", &model.manifest_sha256)?)?;
+
+    // Wrong pin and overlong prompt must not create even a dispatch intent.
+    let bad = run_local_cli(
+        &lab,
+        "chat",
+        "2",
+        &executable,
+        &"1".repeat(64),
+        "--confirm-isolated-cpu",
+    )
+    .output()?;
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    let tokio_command = |executable: &Path, hash: &str| {
+        let command = run_local_cli(
+            &lab,
+            "chat",
+            "2",
+            executable,
+            hash,
+            "--confirm-isolated-cpu",
+        );
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        command
+    };
+    let mut malformed = tokio_command(&executable, &hash).spawn()?;
+    let mut input = malformed
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    input.write_all(&vec![b'a'; 4098]).await?;
+    drop(input);
+    let response =
+        tokio::time::timeout(Duration::from_secs(8), malformed.wait_with_output()).await??;
+    assert!(!response.status.success() && response.stdout.is_empty());
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+
+    // Only the exact challenge accepts. A previous run's challenge and
+    // EOF leave the current run rejected.
+    let mut previous = String::new();
+    for attempt in 0..3 {
+        let accept = attempt == 0;
+        let mut child = tokio_command(&executable, &hash).spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        let mut output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdout"))?,
+        );
+        input.write_all(b"hello\n").await?;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), output.read_line(&mut line)).await??;
+        let review: Value = serde_json::from_str(&line)?;
+        assert_eq!(review["status"], "awaiting_review");
+        assert_eq!(review["generation"]["text"], "aaa");
+        assert_eq!(review["generation"]["completion_tokens"], 3);
+        let current = review["review"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing challenge"))?;
+        assert_ne!(current, previous);
+        if attempt != 2 {
+            let supplied = if accept { current } else { previous.as_str() };
+            input
+                .write_all(format!("accept {supplied}\n").as_bytes())
+                .await?;
+        }
+        previous = current.to_owned();
+        drop(input);
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(10), output.read_to_string(&mut line)).await??;
+        good(child.wait_with_output().await?)?;
+        let final_result: Value = serde_json::from_str(&line)?;
+        let expected = if accept { "accepted" } else { "rejected" };
+        assert_eq!(final_result["status"], expected);
+        let key = final_result["run"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing run key"))?;
+        let status = good(
+            lab.command("chat")
+                .args(["status", "--run", key, "--task", "local-task"])
+                .output()?,
+        )?;
+        let details: Value = serde_json::from_str(&status)?;
+        assert_eq!(details["task"]["outcome"], expected);
+        assert_eq!(details["task"]["reported_tokens"], 8);
+        assert!(!status.contains("hello") && !status.contains("\"aaa\""));
+    }
+
+    // Stop a pinned fixture wrapper in its own PID to make cancellation
+    // deterministic. Its argv is unchanged and it never opens other data.
+    let shim = lab.instance.path().join("pause-test-bridge");
+    fs::write(&shim, b"#!/bin/sh\nkill -STOP \"$$\"\nexit 1\n")?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let mut child =
+        tokio_command(&shim, &format!("{:x}", Sha256::digest(fs::read(&shim)?))).spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    input.write_all(b"hello\n").await?;
+    let pid = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let data = fs::read(lab.catalog.path().join("dispatch-intents.v1.json"))?;
+            let journal: Value = serde_json::from_slice(&data)?;
+            if let Some(launches) = journal["launches"].as_array() {
+                if let Some(raw) = launches
+                    .get(3)
+                    .and_then(|v| v["process"]["worker"]["pid"].as_u64())
+                {
+                    return Ok::<u64, Box<dyn Error>>(raw);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    let live_pid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::other("missing supervisor PID"))?;
+    rustix::process::kill_process(live_pid, rustix::process::Signal::TERM)?;
+    drop(input);
+    let response =
+        good(tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await??)?;
+    let cancelled: Value = serde_json::from_str(&response)?;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(!response.contains("generation"));
+    assert!(!Path::new("/proc").join(pid.to_string()).exists());
+    let key = cancelled["run"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let status: Value = serde_json::from_str(&good(
+        lab.command("chat")
+            .args(["status", "--run", key, "--task", "local-task"])
+            .output()?,
+    )?)?;
+    assert_eq!(status["task"]["outcome"], "cancelled");
+    assert!(status["task"]["reported_tokens"].is_null());
+    Ok(())
+}

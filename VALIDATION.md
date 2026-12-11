@@ -1,5 +1,21 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: ejecución manual local desde el perfil
+
+Linux, Rust 1.85.1: 100 pruebas enfocadas (53 de núcleo, 32 de daemon y
+15 del almacén GGUF) y 12 opt-in con el bridge v3 y un GGUF sintético. Se
+generó desde el perfil guardado, se aprobó con el desafío exacto y se rechazó
+un desafío de otro run y EOF. Otro proceso consultó los estados y los tokens
+durables sin acceso al prompt ni al texto. El supervisor confirmó la salida
+de un subproceso pausado tras SIGTERM, sin publicar parcialmente ni inventar
+consumo. Confirmación ausente, otra conversación, revisión incorrecta, hash
+incorrecto y prompt demasiado largo no crearon intención. Build offline con
+lockfile, compilación C++17 con avisos como error, formato Rust y Clippy
+estricto de los targets modificados. No se validaron ejecución desde el
+agente principal, Windows, UI, F21 global ni workers remotos.
+[Comandos y límites](docs/adr/f15-owner-local-run.md).
+
+
 ## PR-12 F15: selección de modelo por subagente
 
 Linux, Rust 1.85.1: 53 tests de núcleo, 31 de daemon, 15 del almacén GGUF y 11

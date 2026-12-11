@@ -65,6 +65,7 @@ dependencies = [
  "ai-persistence",
  "ai-tool-broker",
  "fs2",
+ "getrandom 0.3.2",
  "rustix",
  "serde",
  "serde_json",

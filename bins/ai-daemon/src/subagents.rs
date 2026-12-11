@@ -15,7 +15,9 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> remove <expected
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> status [--after <run-key> | --run <run-key> [--task <task-id>] | --agent <id> [--after <run-key> <task-id>]]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> select-model <expected-revision> <agent-id> <model-store> <manifest-sha256>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> model <expected-revision> <agent-id> <model-store>
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens> --confirm-isolated-cpu
 Linux offline. Use a separate, existing private catalog directory per chat.
+run-local reads one explicit prompt line, without tools, and offers local review.
 create and update read one AgentProfile JSON from stdin. No tasks are started.
 ";
 
@@ -23,6 +25,7 @@ enum Action {
     Profile(ProfileChange),
     Status(StatusQuery),
     Model(ModelSelection),
+    Run(crate::local_subagent::LocalRun),
 }
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
@@ -43,6 +46,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         Action::Status(StatusQuery::parse(input)?)
     } else if action == "select-model" || action == "model" {
         Action::Model(ModelSelection::parse(action, input)?)
+    } else if action == "run-local" {
+        Action::Run(crate::local_subagent::LocalRun::parse(input)?)
     } else {
         Action::Profile(ProfileChange::parse(
             action,
@@ -70,11 +75,17 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
             Action::Profile(change) => serde_json::to_string(&change.apply(catalog, &scope)?)?,
             Action::Status(query) => query.read(catalog, &scope)?,
             Action::Model(selection) => serde_json::to_string(&selection.apply(catalog, &scope)?)?,
+            Action::Run(run) => {
+                run.execute(catalog, &scope).await?;
+                return Ok(None);
+            }
         };
-        Ok::<_, Box<dyn std::error::Error>>(response)
+        Ok::<_, Box<dyn std::error::Error>>(Some(response))
     }
     .await;
     db.close().await;
-    println!("{}", result?);
+    if let Some(response) = result? {
+        println!("{response}");
+    }
     Ok(true)
 }
