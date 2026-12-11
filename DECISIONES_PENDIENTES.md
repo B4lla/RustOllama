@@ -629,3 +629,61 @@ D75–D82: candidato yaml-rust2 =0.10.4 opt-in sin default features; revisar res
 ## F04/F04b/F08a — revisión local sin Git (ADR-054 workspace review)
 
 D33–D39: manifest v1 sólo metadatos de raíz canónica y filtro de laboratorio, 4096 entradas totales/64 MiB/64 niveles, 1 MiB por archivo; binarios hash-only, rutas excluidas no expuestas, no tratar observaciones incompletas como borrado. Comparación same-root y rename únicamente candidato por hash único. Búsqueda literal con hash/rango. Patch de un archivo con hasta 256 rangos originales UTF-8, preview y SHA-256 de revisión ligados a raíz/patch/resultante, confirmación y nuevo check, checkpoint previo; merge preview de envolventes conservadoras, no conflicto automático ni escritura. Sin esquema persistente paralelo, nuevos CAS o dependencia. Los caps son provisionales y no medidas. Pendientes política de ignore/secretos, identidad portable, contención OS, CAS y leases, watchers/overlays, metadata/ACL, transacción multiarchivo, revisión de hunks y merge granular, integración UI/daemon y gates. A1–A5 intactos.
+## F06/F06a — recibos, anti-loop y reconciliación (ADR-054 independiente)
+
+D47–D53: modo review explícito antes de prepare, recibos host por binding exacto y artefacto <=1 MiB, evidencia única por run, pre/post hash de replace, test exit/profile y revisión. TransientNoEffect sólo read/search con <=2 reintentos por call/revision y cap total configurable 0..16, sin auto-retry ni ampliación de permisos; ciclos de resultados exactos en sufijo de longitud 1..4 repetidos 2..4, independiente del límite de argumentos. FinalReviewed clasifica spans completos y valida refs exitosas de revisión actual y todos los perfiles exigidos, no prueba veracidad semántica. Interrupción/timeout/cancel guardan binding incierto; reconciliación manual terminal con evidencia y confirmación, sin cambiar éxito/revisión/reabrir. Todo en memoria, adapter confiable pendiente; límites candidatos, no defaults ni métricas. F00/F01/F02/F04/F05, autenticación, journal, backoff/circuit breaker, evals y verificación real abiertos. A1–A5 intactos.
+
+## Avances de PR #15 — interacción estructurada
+
+## F06c — Question Broker (ADR-054 independiente)
+
+D13/D110/D122: ask_user v1 Serde tipado y limitado, ocho preguntas max, opciones 16, texto 2 KiB, integer i64 (decimal pendiente), Other libre acotado, selector path/model/node sólo IDs previamente revisados por host, delegación sólo single/bool y review policy explícita; no secret/credential tipo ni permiso. Host debe detectar solicitudes sensibles y dirigir al flujo seguro, no escáner semántico. Pause overlay sobre RunState::Model evita cambiar enum compartido; begin_model bloqueado, usage contabilizado una vez, plazo global sigue. Draft parcial con edición/version e idempotencia de última escritura, submit explícito todos required, sin default. Key scope/run/turn/revision/policy/instance local y TTL; resume confirmado y preconditions, revision/policy drift invalida y termina, no rebase ni replay. Cancela ejecución completa del harness; F15d debe propagar sólo tasks bloqueadas y liberar recursos. No persistencia, identidad autenticada, recuperación, callbacks reales, renderer ni credential handling. A1–A5 intactos.
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.
+
+F06b/F04d (ADR-055 en rama questions): ResponseBlock v1 usa envelope host scope/run/turn/workspace revision/block/revision/event, no ID de sesión model; JSON tipado y completo, límites 64KiB/128 blocks/4MiB body+fallback/512 events, dedup event exacto y stale/conflict, invalid payload no reemplaza previo ni registra raw. Provenance example/proposal/estimated/reported/measured, evidence host ligada exact body hash/scope/revision/observed_ms. Texto fallback literal, renderer debe escapar todo y no interpretar HTML/link activo. Table typed sort/filter, chart integer domain y gaps, metric unknown, checklist presentación no prueba. Question sólo projection del Request existente, no segundo answer state. DiagramSpec flow/architecture/dependency/sequence/ER, nodes/edges/groups validados, layout preview longest-path DAG o grid cyclic, sin renderer ni semántica especializada de secuencia/ER. No SVG externo, JS, acciones, fuente navegable, persistencia ni efectos. Motor general y licencias/benchmark D2/Graphviz pendientes de decisión F04d. A1–A5 intactos.
+
+Incremento F06b/F04d: Frame host-owned recibe UTF-8 fragmentado por secuencia, límite 64 KiB/1024 chunks y TTL, sólo publica al completar; poison/cancel/timeout conserva bloque anterior y fallback constante. Orden de creación estable, pregunta activa sólo antes de expiración. SourceRef revisada por host liga bloque/body/node/root/path/rango/hash/evidencia, reutiliza validación de read y devuelve Current/Stale/Unknown sólo con permiso externo y observación exacta; no abre archivo. SVG generado con elementos fijos, texto XML escapado, sin scripts/links/recursos externos, tamaño de salida y viewport acotados, provenance visible y descripción textual; preview simple sin layout general, routing avanzado, rasterización o renderer. Seis pruebas adicionales escritas, no ejecutadas; host debe verificar fuente/evidencia, permisos, reloj, stream y renderer. Sin nuevas dependencias.
+
+### F09 — decisiones de implementación aún abiertas
+
+- Selección y fijación de release Poppler/pdftotext, licencia/distribución por OS, aislamiento de proceso real, staging y pruebas adversarias; el adaptador manual candidato no autoriza entradas no confiables. No se resuelve por suposición D68/D73.
+- D71/D72: política de búsqueda a través de fronteras de fragmentos, visualización de columna Unicode, namespace reservado y mapeo durable por página/derivado; preservar columnas de byte hasta integrar editor. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+### F09 FTS5 — implementación candidata
+
+- D69–D71: DB dedicada por scope, caché reconstruible opt-in con contenido textual. No aprobar almacenamiento sensible hasta resolver cifrado/ACL, cuotas físicas, retención y eliminación de remanentes FTS/WAL. Integrar CAS y revisiones de PR #1 sin duplicar esquema autoritativo. Ranking de subconjunto estable hasta disponer de BM25 aislado por corpus autorizado. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+### F09 símbolos y watcher — implementación candidata
+
+- D71: gramáticas fijadas opt-in (Rust/Python/JS/TS/TSX), catálogo sintáctico parcial explícito; selección de lenguajes final, MSRV/ABI/licencias/toolchain, símbolos estructurales persistentes y LSP opcional pendientes. Hints no son autoridad: definir adaptador OS, debounce, scan completo bajo ACL y transacción de aplicación/ACK; sin asumir que rename preserva identidad. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+### F09 watcher nativo candidato
+
+- notify 8.2.0 opt-in: revisar lockfile/licencias/advisories, backend Windows/Linux, raíces y ACL, límites físicos y estrategia de debounce/rescan antes de activar. Hints conservadores no sustituyen lectura autenticada ni prueba de cobertura. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+### F09 embeddings locales candidatos
+
+- D71: recepción lazy de vectores desde productor local autorizado, sin elegir modelo; norma, binding de modelo/configuración/dimensión, coseno exacto y RRF candidato. Definir modelo, pooling/prefijos, tokenizer, backend probado, privacidad/cifrado, calidad y coste antes de activar; ANN/rerank sólo si benchmark justifica. No asumir NPU ni inferencia efectiva. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.
+
+### F09 ciclo de indexación
+
+- D69/D71: namespace reservado, escaneo completo por cobertura y fence cooperativo del host para aplicar caché en una transacción. Resolver mapping PreferenceScope/WorkspaceSnapshot/uid y autoridad efectiva CAS/daemon tras integración PR #1; no interpretar ausencia en lectura fallida como retirada. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+### F09 OCR local y contexto
+
+- D68–D74: candidatos manuales pdftocairo/Tesseract, eng/spa LSTM fijado por hash, staging de host y approvals separados. Resolver versiones, licencias, aislamiento OS/dependencias dinámicas, ACL y cuota/retención antes de uso no confiable. Item de contexto LocalOnly con tokens Unknown; renderer, captioning y autorización efectiva pendientes. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+### F09 multimodal y referencias
+
+- D72–D74: payload RGBA8 bajo grant y capacidad modelo/proyector/runtime/config exacta; caption receipt local, sin productor seleccionado. Adaptar parser F08, picker/drop/clipboard y UI nativa, ACL y consentimiento export separado. Folder sólo referencia explícita. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+### F09 lifecycle y transferencia
+
+- D69/D70/D74: export-lab sólo fragmentos textuales, Ask explícito por destino/contenido exacto, nonce de host, TTL candidato 5 min y revalidación. Integrar journal durable y transporte, ACL y CAS. Aislamiento extractor continúa bloqueado para entrada no confiable; no sustituir sandbox por flags. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
+## F07a — selección y caché (ADR-054 independiente)
+
+D54–D60: Session sobre Ledger original sin summaries archivados, hints host exactos y DAG backward-only, ranking exact terms/priority/recency (no BM25), protected categories/deps, explicit exclude/restore/pin/unpin, candidate receipt medido, undo y original order, revision/policy/append/rebind invalidan previews. Stale mandatory bloquea assembly y requiere reconstrucción autorizada, no relabel. Local assembly sólo refs/grants ordenados y recibo medido, no export/provider ni permisos reales; host verifica secrets y live grants. Cache LRU por scope/model/tokenizer/template/tools/serialized fragment hash; sólo receipt medido, get devuelve Estimated no suma autoritativa. Sin tokenizer, persistence/lease, render, BM25/FTS5 ni evaluación. D57 R2: Percent usa presupuesto efectivo de entrada, no ventana bruta; no se asume provider native. A1–A5 intactos.
+
+F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.

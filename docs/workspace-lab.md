@@ -53,7 +53,7 @@ El JSON de patch es {"path":"file.txt","expected_sha256":"HASH_REAL","edits":[{"
 Los manifiestos no son snapshots atómicos ni almacenan los blobs; no usarlos como input autorizado de pruebas remotas. Excluidos no se enumeran; unobserved indica archivos no observados (por ejemplo enlaces o grandes) y bloquea diff de borrado. Sin Git obligatorio, sin auto-rename ni resolución automática de conflictos. El JSON y los hunks pueden contener código local: no enviar ni persistir fuera del laboratorio.
 
 ## Revisión global vinculada (incremento F04)
- 
+
 ```sh
 cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" revision > revision.json
 REV=$(python -c 'import json; print(json.load(open("revision.json"))["manifest_sha256"])')

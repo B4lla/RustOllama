@@ -6,9 +6,47 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+llama-http = ["dep:reqwest"]
+sqlite-store = ["dep:sqlx", "dep:tokio"]
+skill-panel = ["dep:ai-agent-core", "dep:ai-tool-broker"]
+execution-attachments-lab = ["journal-lab", "dep:ai-terminal", "dep:ai-tool-broker", "dep:ai-git-inspect"]
+workspace-attachments-lab = ["dep:ai-workspace", "journal-lab", "fts-lab"]
+journal-lab = ["dep:sqlx"]
+export-lab = ["dep:ai-provider-gateway", "dep:ai-tool-broker"]
+watcher-lab = ["dep:notify"]
+syntax-lab = ["dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep:tree-sitter-javascript", "dep:tree-sitter-typescript"]
+embedding-lab = ["fts-lab"]
+fts-lab = ["dep:sqlx"]
+image-lab = ["dep:image"]
+ocr-lab = ["document-lab", "image-lab"]
+document-lab = ["dep:ai-terminal", "dep:ai-tool-broker"]
+
 [dependencies]
+ai-agent-core = { path = "../agent-core", optional = true, features = ["skill-studio-lab"] }
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["blocking"], optional = true }
+tokio = { workspace = true, optional = true }
+ai-git-inspect = { path = "../git-inspect", optional = true }
+ai-workspace = { path = "../workspace", optional = true }
 ai-domain = { path = "../domain" }
+ai-provider-gateway = { path = "../provider-gateway", optional = true }
 sha2.workspace = true
+notify = { version = "=8.2.0", optional = true }
+tree-sitter = { version = "=0.25.10", optional = true }
+tree-sitter-rust = { version = "=0.24.2", optional = true }
+tree-sitter-python = { version = "=0.25.0", optional = true }
+tree-sitter-javascript = { version = "=0.25.0", optional = true }
+tree-sitter-typescript = { version = "=0.23.2", optional = true }
+sqlx = { workspace = true, optional = true }
+ai-terminal = { path = "../terminal", optional = true }
+ai-tool-broker = { path = "../tool-broker", optional = true }
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
