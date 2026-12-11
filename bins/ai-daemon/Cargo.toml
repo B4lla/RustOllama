@@ -6,7 +6,12 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker"]
+
 [dependencies]
+ai-context-engine = { path = "../../crates/context-engine", optional = true, features = ["browser-context-lab"] }
+ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
