@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ai_workspace::{StructureOp, StructureResult, Workspace, MAX_FILE};
+use ai_workspace::{TreeItem, StructureOp, StructureResult, Workspace, MAX_FILE};
 use std::{fs, path::PathBuf};
 
 struct Fixture { _dir: tempfile::TempDir, root: PathBuf, control: PathBuf }
@@ -198,4 +198,99 @@ fn binary_creation_uses_same_review_and_checkpoint() {
     assert_eq!(fs::read(f.root.join("x")).unwrap(), [0, 255]);
     w.undo_structure(&result.checkpoint, true).unwrap();
     assert!(!f.root.join("x").exists());
+}
+
+fn delete_tree(path: &str) -> StructureOp { StructureOp::DeleteTree { path: path.into() } }
+
+#[test]
+fn tree_delete_undo_redo_after_reopen_preserves_binary_text_and_empty_dirs() {
+    let f = Fixture::new(); let w = f.open();
+    fs::create_dir_all(f.root.join("src/nested/empty")).unwrap();
+    fs::write(f.root.join("src/nested/a"), [0, 255, 13, 10]).unwrap();
+    fs::write(f.root.join("src/text"), "café\r\n").unwrap();
+    fs::write(f.root.join("unrelated"), "keep").unwrap();
+    let before = w.structure().unwrap();
+    let op = delete_tree("src");
+    let review = w.review_structure(&before.structure_sha256, &op).unwrap();
+    assert_eq!(review.affected_paths.len(), 5);
+    let deleted = apply(&w, &op);
+    assert!(!f.root.join("src").exists());
+    assert!(!f.control.join(format!("structure-trash-{}", deleted.checkpoint)).exists());
+    drop(w);
+    let w = f.open();
+    let restored = w.undo_structure(&deleted.checkpoint, true).unwrap();
+    assert_eq!(w.structure().unwrap(), before);
+    assert_eq!(fs::read(f.root.join("src/nested/a")).unwrap(), [0, 255, 13, 10]);
+    assert!(f.root.join("src/nested/empty").is_dir());
+    w.undo_structure(&restored.checkpoint, true).unwrap();
+    assert!(!f.root.join("src").exists());
+    assert_eq!(fs::read(f.root.join("unrelated")).unwrap(), b"keep");
+}
+
+#[test]
+fn recursive_delete_refuses_nested_exclusions_and_root() {
+    let f = Fixture::new(); let w = f.open();
+    fs::create_dir_all(f.root.join("src/nested")).unwrap();
+    fs::write(f.root.join("src/nested/.env"), "private").unwrap();
+    let rev = w.structure().unwrap().structure_sha256;
+    assert!(w.review_structure(&rev, &delete_tree("src")).is_err());
+    assert!(w.review_structure(&rev, &delete_tree("")).is_err());
+    assert!(f.root.join("src/nested/.env").is_file());
+    assert_eq!(fs::read_dir(&f.control).unwrap().count(), 1);
+}
+
+#[test]
+fn tree_delete_stale_review_and_quarantine_collision_leave_source_intact() {
+    let f = Fixture::new(); let w = f.open();
+    fs::create_dir(f.root.join("src")).unwrap();
+    fs::write(f.root.join("src/a"), "one").unwrap();
+    let op = delete_tree("src");
+    let before = w.structure().unwrap().structure_sha256;
+    let review = w.review_structure(&before, &op).unwrap();
+    assert!(w.apply_structure(&before, &op, &review.approval, false).is_err());
+    fs::write(f.root.join("src/a"), "two").unwrap();
+    assert!(w.apply_structure(&before, &op, &review.approval, true).is_err());
+    fs::write(f.root.join("src/a"), "one").unwrap();
+    fs::create_dir(f.control.join(format!("structure-trash-{}", review.checkpoint))).unwrap();
+    assert!(w.apply_structure(&before, &op, &review.approval, true).is_err());
+    assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"one");
+}
+
+#[test]
+fn tree_restore_rejects_escape_missing_parent_and_case_alias() {
+    let f = Fixture::new(); let w = f.open();
+    let rev = w.structure().unwrap().structure_sha256;
+    for invalid in ["outside", "src/../escape", "src/missing/a", "src/A/x"] {
+        let entries = [("src".into(), TreeItem::Directory),
+            ("src/a".into(), TreeItem::File { bytes: vec![1] }),
+            (invalid.into(), TreeItem::File { bytes: vec![2] })].into_iter().collect();
+        assert!(w.review_structure(&rev, &StructureOp::RestoreTree { path: "src".into(), entries }).is_err());
+    }
+    let entries = [("src".into(), TreeItem::Directory),
+        ("src/a".into(), TreeItem::Directory), ("src/A".into(), TreeItem::Directory)].into_iter().collect();
+    assert!(w.review_structure(&rev, &StructureOp::RestoreTree { path: "src".into(), entries }).is_err());
+    assert!(!f.root.join("src").exists());
+}
+
+#[test]
+fn recursive_delete_enforces_aggregate_budget_before_mutation() {
+    let f = Fixture::new(); let w = f.open();
+    fs::create_dir(f.root.join("src")).unwrap();
+    for name in ["a", "b", "c"] { fs::write(f.root.join("src").join(name), vec![255; MAX_FILE]).unwrap(); }
+    let rev = w.structure().unwrap().structure_sha256;
+    assert!(w.review_structure(&rev, &delete_tree("src")).is_err());
+    assert_eq!(fs::read_dir(f.root.join("src")).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&f.control).unwrap().count(), 1);
+}
+
+#[test]
+fn tree_undo_rejects_destination_created_after_delete() {
+    let f = Fixture::new(); let w = f.open();
+    fs::create_dir(f.root.join("src")).unwrap();
+    fs::write(f.root.join("src/a"), "original").unwrap();
+    let deleted = apply(&w, &delete_tree("src"));
+    fs::create_dir(f.root.join("src")).unwrap();
+    fs::write(f.root.join("src/a"), "new").unwrap();
+    assert!(w.undo_structure(&deleted.checkpoint, true).is_err());
+    assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"new");
 }

@@ -24,7 +24,7 @@ workspace-probe <absolute-root> <absolute-control-dir> structure\n\
 workspace-probe <absolute-root> <absolute-control-dir> review-structure <structure-sha256> < operation.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> apply-structure <structure-sha256> <approval> --confirm < operation.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> undo-structure <checkpoint> --confirm\n\
-Bounded text/binary files, empty-directory deletion; one control directory per root; no hostile concurrent writers.\n\
+Bounded text/binary files, empty-directory and explicit bounded tree deletion; one control directory per root; no hostile concurrent writers.\n\
 Checkpoints contain plaintext source. No sandbox, agent or daemon integration.";
 
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {

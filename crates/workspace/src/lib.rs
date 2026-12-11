@@ -22,7 +22,7 @@ pub use syntax::{highlight, language_for_path, Language, Highlight, HighlightSpa
 pub use lsp::{LspClient, LspState, LspReply, LspPosition, read_lsp_frame, write_lsp_frame, byte_to_position, position_to_byte};
 pub use diff::{diff_text, DiffInput, TextVersion, TextDiff, DiffHunk, BufferSide};
 pub use session::{ScheduledPoll, ProjectPoll, BufferView, BufferStatus, BufferObservation, Resolution, ProjectSession, ProjectSessions, ProjectView, ProjectKind};
-pub use structure::{Structure, StructureEntry, StructureOp, StructureReview, StructureResult, StructureChange, StructureDelta, compare_structures};
+pub use structure::{Structure, StructureEntry, StructureOp, TreeItem, StructureReview, StructureResult, StructureChange, StructureDelta, compare_structures};
 pub use revision::RevisionPatchReview;
 pub use patch::{RangeEdit, Patch, Hunk, PatchReview, MergeInput, MergeOutcome, merge_preview};
 pub use tree::{Manifest, ManifestFile, FileKind, TreeHit, TreeSearch, ChangeKind, Change, RenameHint, ManifestDiff, compare_manifests, MAX_TREE_BYTES};

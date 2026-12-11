@@ -4,7 +4,7 @@ use super::{as_text, digest, plain, read_bounded, segments, sync_directory,
     valid_hash, Error, FileKind, Result, Workspace, MAX_CHECKPOINT, MAX_ENTRIES,
     MAX_FILE, MAX_TREE_BYTES};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Write}, path::PathBuf};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Write}, path::{Path, PathBuf}};
 
 const MAX_DEPTH: usize = 64;
 
@@ -33,6 +33,16 @@ pub enum StructureOp {
     Move { from: String, to: String },
     DeleteFile { path: String },
     DeleteDirectory { path: String },
+    DeleteTree { path: String },
+    RestoreTree { path: String, entries: BTreeMap<String, TreeItem> },
+}
+
+/// Exact content of one eligible tree member; no filesystem metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TreeItem {
+    Directory,
+    File { bytes: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,6 +132,68 @@ impl Structure {
     }
 }
 
+fn validate_tree(path: &str, entries: &BTreeMap<String, TreeItem>) -> Result<()> {
+    validate_path(path)?;
+    if entries.len() > MAX_ENTRIES || !matches!(entries.get(path), Some(TreeItem::Directory)) {
+        return Err(Error::InvalidCheckpoint);
+    }
+    let mut total = 0usize;
+    let mut folded = BTreeSet::new();
+    for (member, item) in entries {
+        validate_path(member)?;
+        if !within(member, path) || !folded.insert(member.to_lowercase())
+            || (member != path && !matches!(entries.get(parent(member)), Some(TreeItem::Directory))) {
+            return Err(Error::InvalidCheckpoint);
+        }
+        if let TreeItem::File { bytes } = item {
+            total = total.checked_add(bytes.len()).ok_or(Error::Limit)?;
+            if bytes.len() > MAX_FILE || total > MAX_CHECKPOINT / 4 { return Err(Error::Limit); }
+        }
+    }
+    // A restore must also be deletable under the inverse record budget.
+    // Reserve room for the record's hashes, root and envelope.
+    if serde_json::to_vec(&StructureOp::RestoreTree { path: path.into(), entries: entries.clone() })?.len()
+        > MAX_CHECKPOINT - 1024 { return Err(Error::Limit); }
+    Ok(())
+}
+
+fn tree_path(root: &Path, path: &str, member: &str) -> Result<PathBuf> {
+    if member == path { return Ok(root.to_owned()); }
+    let relative = member.strip_prefix(path).and_then(|s| s.strip_prefix('/')).ok_or(Error::UnsafePath)?;
+    validate_path(relative)?;
+    Ok(root.join(relative))
+}
+
+fn verify_tree(root: &Path, path: &str, entries: &BTreeMap<String, TreeItem>) -> Result<()> {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for member in entries.keys().filter(|m| m.as_str() != path) {
+        *counts.entry(parent(member)).or_default() += 1;
+    }
+    // Parent first: refuse links and unexpected child counts before descending.
+    for (member, item) in entries {
+        let target = tree_path(root, path, member)?;
+        let metadata = fs::symlink_metadata(&target)?;
+        plain(&metadata)?;
+        match item {
+            TreeItem::Directory if metadata.is_dir() => {
+                let expected = counts.get(member.as_str()).copied().unwrap_or(0);
+                let mut seen = 0usize;
+                for entry in fs::read_dir(&target)? {
+                    entry?;
+                    seen += 1;
+                    if seen > expected { return Err(Error::Conflict); }
+                }
+                if seen != expected { return Err(Error::Conflict); }
+            }
+            TreeItem::File { bytes } if metadata.is_file() => {
+                if read_bounded(&target, MAX_FILE)? != *bytes { return Err(Error::Conflict); }
+            }
+            _ => return Err(Error::Conflict),
+        }
+    }
+    Ok(())
+}
+
 impl Workspace {
     /// Includes empty directories, excluded counts per directory and all
     /// eligible file hashes. Excluded contents and permissions are not hashed.
@@ -178,6 +250,52 @@ impl Workspace {
         let mut state = self.require_structure(expected)?;
         let mut affected_paths = Vec::new();
         let inverse = match op {
+            StructureOp::DeleteTree { path } => {
+                validate_path(path)?;
+                if !matches!(state.entries.get(path), Some(StructureEntry::Directory { .. })) {
+                    return Err(Error::Unsupported);
+                }
+                let mut entries = BTreeMap::new();
+                let mut total = 0usize;
+                for (member, entry) in state.entries.iter().filter(|(p, _)| within(p, path)) {
+                    let item = match entry {
+                        StructureEntry::Directory { excluded: 0 } => TreeItem::Directory,
+                        StructureEntry::Directory { .. } => return Err(Error::Excluded),
+                        StructureEntry::File { sha256, bytes, file_kind } => {
+                            total = total.checked_add(*bytes as usize).ok_or(Error::Limit)?;
+                            if total > MAX_CHECKPOINT / 4 { return Err(Error::Limit); }
+                            let content = self.bytes(member)?;
+                            if content.len() as u64 != *bytes || digest(&content) != *sha256
+                                || (as_text(&content).is_ok() != (*file_kind == FileKind::Text)) {
+                                return Err(Error::Conflict);
+                            }
+                            TreeItem::File { bytes: content }
+                        }
+                    };
+                    entries.insert(member.clone(), item);
+                    affected_paths.push(member.clone());
+                }
+                validate_tree(path, &entries)?;
+                for member in entries.keys() { state.entries.remove(member); }
+                StructureOp::RestoreTree { path: path.clone(), entries }
+            }
+            StructureOp::RestoreTree { path, entries } => {
+                state.destination(path)?;
+                validate_tree(path, entries)?;
+                for (member, item) in entries {
+                    state.destination(member)?;
+                    let entry = match item {
+                        TreeItem::Directory => StructureEntry::Directory { excluded: 0 },
+                        TreeItem::File { bytes } => StructureEntry::File {
+                            sha256: digest(bytes), bytes: bytes.len() as u64,
+                            file_kind: if as_text(bytes).is_ok() { FileKind::Text } else { FileKind::Binary },
+                        },
+                    };
+                    state.entries.insert(member.clone(), entry);
+                    affected_paths.push(member.clone());
+                }
+                StructureOp::DeleteTree { path: path.clone() }
+            }
             StructureOp::CreateFile { path, text } => {
                 state.destination(path)?;
                 if text.len() > MAX_FILE { return Err(Error::Limit); }
@@ -322,8 +440,78 @@ impl Workspace {
         sync_directory(p)
     }
 
-    fn execute_structure(&self, op: &StructureOp) -> Result<()> {
+    /// Move the entire reviewed directory outside the live tree before
+    /// deleting its known members. No cross-volume copy fallback. Keep a
+    /// deterministic recovery directory if any post-rename operation fails.
+    fn delete_tree(&self, path: &str, entries: &BTreeMap<String, TreeItem>, checkpoint: &str) -> Result<()> {
+        let source = self.resolve(path)?;
+        let quarantine = self.control.join(format!("structure-trash-{checkpoint}"));
+        fs::create_dir(&quarantine)?;
+        let tree = quarantine.join("tree");
+        if let Err(e) = fs::rename(&source, &tree) {
+            fs::remove_dir(&quarantine)?;
+            return Err(e.into());
+        }
+        sync_directory(source.parent().ok_or(Error::UnsafePath)?)?;
+        sync_directory(&quarantine)?;
+        sync_directory(&self.control)?;
+        // Verify all members and child counts before any physical removal.
+        // On error the quarantined content is left for explicit recovery.
+        verify_tree(&tree, path, entries)?;
+        for (member, item) in entries.iter().rev() {
+            let target = tree_path(&tree, path, member)?;
+            match item {
+                TreeItem::Directory => fs::remove_dir(&target)?,
+                TreeItem::File { bytes } => {
+                    if read_bounded(&target, MAX_FILE)? != *bytes { return Err(Error::Conflict); }
+                    fs::remove_file(&target)?;
+                }
+            }
+            sync_directory(target.parent().ok_or(Error::UnsafePath)?)?;
+        }
+        fs::remove_dir(&quarantine)?;
+        sync_directory(&self.control)
+    }
+
+    fn restore_tree(&self, path: &str, entries: &BTreeMap<String, TreeItem>) -> Result<()> {
+        validate_tree(path, entries)?;
+        let destination = self.new_path(path)?;
+        let parent = destination.parent().ok_or(Error::UnsafePath)?;
+        let stage = tempfile::Builder::new().prefix(".workspace-tree-").tempdir_in(parent)?;
+        for (member, item) in entries {
+            if member == path { continue; }
+            let target = tree_path(stage.path(), path, member)?;
+            match item {
+                TreeItem::Directory => fs::create_dir(&target)?,
+                TreeItem::File { bytes } => {
+                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                }
+            }
+        }
+        verify_tree(stage.path(), path, entries)?;
+        for (member, item) in entries.iter().rev() {
+            if matches!(item, TreeItem::Directory) {
+                sync_directory(&tree_path(stage.path(), path, member)?)?;
+            }
+        }
+        if self.new_path(path)? != destination { return Err(Error::Conflict); }
+        fs::rename(stage.path(), &destination)?;
+        sync_directory(parent)
+    }
+
+    fn execute_structure(&self, op: &StructureOp, plan: &Plan) -> Result<()> {
         match op {
+            StructureOp::DeleteTree { path } => {
+                let record: Record = serde_json::from_slice(&plan.record)?;
+                let StructureOp::RestoreTree { path: original, entries } = record.inverse
+                    else { return Err(Error::InvalidCheckpoint); };
+                if original != *path { return Err(Error::InvalidCheckpoint); }
+                validate_tree(path, &entries)?;
+                self.delete_tree(path, &entries, &plan.review.checkpoint)?;
+            }
+            StructureOp::RestoreTree { path, entries } => self.restore_tree(path, entries)?,
             StructureOp::CreateFile { path, text } => self.create_bytes(path, text.as_bytes())?,
             StructureOp::CreateBinary { path, bytes } => self.create_bytes(path, bytes)?,
             StructureOp::CreateDirectory { path } => {
@@ -341,7 +529,7 @@ impl Workspace {
             }
             StructureOp::DeleteDirectory { path } => {
                 let source = self.resolve(path)?;
-                // Never recursive deletion: even excluded entries block it.
+                // This variant remains empty-only; DeleteTree is explicit.
                 fs::remove_dir(&source)?;
                 sync_directory(source.parent().ok_or(Error::UnsafePath)?)?;
             }
@@ -362,7 +550,7 @@ impl Workspace {
         self.require_structure(&plan.review.before)?;
         self.publish_record(plan)?;
         self.require_structure(&plan.review.before)?;
-        self.execute_structure(op)?;
+        self.execute_structure(op, plan)?;
         // An error here may mean the operation already took effect. Do not retry
         // automatically: compare the current digest against both review states.
         self.require_structure(&plan.review.after)?;
