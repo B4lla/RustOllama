@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod recall;
 pub mod panel;
 pub mod dashboard;
+pub mod panel_view;
 #[cfg(feature = "skill-panel")]
 pub mod skill_panel;
 pub mod configuration;
