@@ -116,3 +116,5 @@ F14 daemon profile maintenance: three integration test functions written, not ex
 F14 IPC review binding: three mock tests written, not executed. See docs/evidence/f14-claude-ipc-wire/review-binding.md.
 
 F14 typed IPC client: four mock tests written, not executed. See docs/evidence/f14-claude-ipc-wire/client.md.
+
+F14 profile provisioning: three tests written, not executed. See docs/evidence/f14-claude-profile-catalog/provision.md.

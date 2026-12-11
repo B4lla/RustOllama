@@ -7,9 +7,9 @@ use ai_persistence::{Instance,StoreError};
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,claude::manual::{
     journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
 }};
-use std::{ffi::OsString,io,path::Path};
+use std::{ffi::OsString,fs,io,os::unix::fs::DirBuilderExt,path::Path};
 
-pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -23,9 +23,33 @@ fn valid(command:&str,rest:&[OsString])->bool{
     match (command,rest){
         ("lab-claude-profile-list"|"lab-claude-profile-staging",[])=>true,
         ("lab-claude-profile-add",[_,_,_,_,confirm])|
-        ("lab-claude-profile-remove"|"lab-claude-profile-discard",[_,confirm])=>confirm=="--confirm",
+        ("lab-claude-profile-create"|"lab-claude-profile-remove"|"lab-claude-profile-discard",[_,confirm])=>confirm=="--confirm",
         _=>false,
     }
+}
+fn create_private(path:&Path)->Result<(),io::Error>{
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+/// Create empty isolated directories; never adopt or delete existing paths.
+/// If a subsequent write fails, preserve the directories for manual review.
+fn provision(dir:&Path,catalog:&mut Catalog,account:AccountKey)->Result<(),io::Error>{
+    if catalog.accounts().map_err(error)?.contains(&account){return Err(error("profile already registered"));}
+    let parent=dir.join("claude-profile-homes");
+    match create_private(&parent){
+        Ok(())=>{},
+        Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e),
+    }
+    let parent=ai_ipc::linux::checked_directory(&parent).map_err(error)?;
+    let home=parent.join(account.account.as_str());
+    create_private(&home)?;
+    let config=home.join("config");let temp=home.join("temp");
+    create_private(&config)?;create_private(&temp)?;
+    for path in [&home,&config,&temp]{
+        if ai_ipc::linux::checked_directory(path).map_err(error)?!=*path{return Err(error("noncanonical profile path"));}
+    }
+    let profile=Profile::new(account,&home,&config,&temp).map_err(error)?;
+    catalog.register(profile).map_err(error)
 }
 /// Accepts only fixed operations, no caller-supplied owner or credentials.
 fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::Error>{
@@ -34,12 +58,20 @@ fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::E
     match (command,rest){
         ("lab-claude-profile-list",[])=>{
             let catalog=Catalog::open(journal,owner).map_err(error)?;
-            for item in catalog.accounts().map_err(error)?{
-                println!("account={} authorization=unverified",item.account.as_str());
+            for item in catalog.status().map_err(error)?{
+                println!("account={} paths_available={} authorization=unverified",item.account.account.as_str(),item.paths_available);
             }
         }
+        ("lab-claude-profile-create",[account,_])=>{
+            let mut catalog=Catalog::open(journal,owner.clone()).map_err(error)?;
+            provision(dir,&mut catalog,key(&owner,account)?)?;
+            println!("profile_registered=true directories_created=true authorization=unverified");
+        }
         ("lab-claude-profile-add",[account,home,config,temp,_])=>{
-            let profile=Profile::new(key(&owner,account)?,Path::new(home),Path::new(config),Path::new(temp)).map_err(error)?;
+            let home=ai_ipc::linux::checked_directory(Path::new(home)).map_err(error)?;
+            let config=ai_ipc::linux::checked_directory(Path::new(config)).map_err(error)?;
+            let temp=ai_ipc::linux::checked_directory(Path::new(temp)).map_err(error)?;
+            let profile=Profile::new(key(&owner,account)?,&home,&config,&temp).map_err(error)?;
             let mut catalog=Catalog::open(journal,owner).map_err(error)?;
             catalog.register(profile).map_err(error)?;
             println!("profile_registered=true authorization=unverified");
@@ -92,7 +124,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
 #[allow(clippy::unwrap_used,clippy::expect_used)]
 mod tests{
     use super::*;
-    use std::{fs,os::unix::fs::PermissionsExt,path::PathBuf};
+    use std::{os::unix::fs::PermissionsExt,path::PathBuf};
     fn private()->tempfile::TempDir{
         let d=tempfile::tempdir().unwrap();
         fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700)).unwrap();d
@@ -102,7 +134,7 @@ mod tests{
     }
     fn profile_args(root:&Path)->(Vec<OsString>,PathBuf){
         let home=root.join("profile");let config=home.join("config");let temp=home.join("temp");
-        fs::create_dir_all(&config).unwrap();fs::create_dir_all(&temp).unwrap();
+        for path in [&home,&config,&temp]{create_private(path).unwrap();}
         (vec!["account".into(),home.as_os_str().into(),config.into_os_string(),temp.into_os_string(),"--confirm".into()],home)
     }
     #[tokio::test(flavor="current_thread")]
@@ -151,5 +183,37 @@ mod tests{
         assert!(staged.exists());
         assert!(run(&args("lab-claude-profile-discard",&root,&[token.into(),"--confirm".into()])).await.unwrap());
         assert!(!staged.exists());
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn create_from_scratch_and_remove_preserves_native_home(){
+        let d=private();let root=fs::canonicalize(d.path()).unwrap();
+        let db=Instance::initialize(&root).await.unwrap();let owner=OwnerId::parse("owner").unwrap();
+        db.bind_local_owner(ai_ipc::linux::local_uid().unwrap(),&owner).await.unwrap();db.close().await;
+        let command=args("lab-claude-profile-create",&root,&["fresh".into(),"--confirm".into()]);
+        assert!(run(&command).await.unwrap());
+        let home=root.join("claude-profile-homes/fresh");
+        for path in [&home,&home.join("config"),&home.join("temp")]{
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode()&0o077,0);
+        }
+        assert!(run(&command).await.is_err());
+        let c=Catalog::open(Journal::open(&root).unwrap(),owner.clone()).unwrap();
+        assert_eq!(c.status().unwrap().len(),1);assert!(c.status().unwrap()[0].paths_available);drop(c);
+        assert!(run(&args("lab-claude-profile-remove",&root,&["fresh".into(),"--confirm".into()])).await.unwrap());
+        assert!(home.join("config").is_dir());
+        // A removed registration does not authorize adoption of its old home.
+        assert!(run(&command).await.is_err());
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn create_refuses_existing_unregistered_home(){
+        let d=private();let root=fs::canonicalize(d.path()).unwrap();
+        let db=Instance::initialize(&root).await.unwrap();let owner=OwnerId::parse("owner").unwrap();
+        db.bind_local_owner(ai_ipc::linux::local_uid().unwrap(),&owner).await.unwrap();db.close().await;
+        let parent=root.join("claude-profile-homes");create_private(&parent).unwrap();
+        let home=parent.join("existing");create_private(&home).unwrap();
+        fs::write(home.join("sentinel"),b"preserve").unwrap();
+        assert!(run(&args("lab-claude-profile-create",&root,&["existing".into(),"--confirm".into()])).await.is_err());
+        assert_eq!(fs::read(home.join("sentinel")).unwrap(),b"preserve");
+        let c=Catalog::open(Journal::open(&root).unwrap(),owner).unwrap();assert!(c.accounts().unwrap().is_empty());
     }
 }

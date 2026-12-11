@@ -427,3 +427,5 @@ F14 perfiles: comandos offline Linux registrados en ai-daemon feature claude-pro
 F14 IPC: Intent de aprobación vincula target Verified y Preview exacto privado, revalidado tras broker; falta UI/broker nativos autenticados, no se expone por wire. Tres pruebas escritas, no ejecutadas.
 
 F14 IPC: cliente tipado UI metadata-only con framing y una petición pendiente, correlación estricta y cierre sin replay; falta transport/UI real, aprobación y validación. Cuatro pruebas escritas, no ejecutadas.
+
+F14 objetivos principales de perfiles: alta desde cero, listado, importación privada y baja offline Linux implementados, incluso perfiles con rutas desaparecidas; no marcar producto completo hasta Windows/GUI y validación. Pendiente limpieza manual de provisión interrumpida sin borrar credenciales. Tres pruebas escritas, no ejecutadas.

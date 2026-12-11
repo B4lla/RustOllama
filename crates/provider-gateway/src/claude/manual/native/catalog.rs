@@ -82,9 +82,9 @@ fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Profiles,
             for item in data.profiles{
                 let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,
                     account:AccountId::parse(&item.account).map_err(|_|Error::Corrupt)?};
-                let profile=Profile::new(key,&item.home,&item.config,&item.temp)?;
+                let profile=Profile::from_metadata(key,item.home,item.config,item.temp)?;
                 if root.starts_with(&profile.home){return Err(Error::Path);}
-                profiles.register(profile)?;
+                profiles.restore(profile)?;
             }
         }
 
@@ -152,6 +152,8 @@ impl StagingRecovery{
 /// Owns the cooperative reservation lease. A live dispatcher cannot open the
 /// same journal concurrently. Never open separate roots for the same daemon.
 /// OS ACLs and hostile same-user replacement are external security gates.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProfileStatus{pub account:AccountKey,pub paths_available:bool}
 pub struct Catalog{
     journal:Journal,owner:OwnerId,profiles:Profiles,committed:Option<[u8;32]>,fault:bool,
 }
@@ -181,6 +183,14 @@ impl Catalog{
     pub fn accounts(&self)->Result<Vec<AccountKey>,Error>{
         self.ready()?;
         Ok(self.profiles.values.iter().map(|p|p.account.clone()).collect())
+    }
+    /// Filesystem availability only, never provider authentication status.
+    /// Missing directories do not block inspection or explicit removal.
+    pub fn status(&self)->Result<Vec<ProfileStatus>,Error>{
+        self.ready()?;
+        Ok(self.profiles.values.iter().map(|p|ProfileStatus{
+            account:p.account.clone(),paths_available:p.check().is_ok(),
+        }).collect())
     }
     pub fn register(&mut self,profile:Profile)->Result<(),Error>{
         self.ready()?;self.identity(profile.account())?;
@@ -465,5 +475,23 @@ mod tests{
         fs::write(root.join(NAME),b"{").unwrap();interrupted(&root,b"stage");
         assert!(matches!(StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()),Err(Error::Corrupt)));
         assert_eq!(fs::read(root.join(STAGING)).unwrap(),b"stage");
+    }
+
+    #[test]
+    fn unavailable_profile_can_be_listed_and_forgotten_but_not_selected(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();
+        c.register(profile(&root,"second")).unwrap();drop(c);
+        fs::remove_dir(root.join("first/config")).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert_eq!(c.status().unwrap(),vec![
+            ProfileStatus{account:key("first"),paths_available:false},
+            ProfileStatus{account:key("second"),paths_available:true},
+        ]);
+        assert!(c.profiles.select(&key("first")).is_err());
+        assert!(c.profiles.select(&key("second")).is_ok());
+        c.remove(&key("first")).unwrap();assert_eq!(c.accounts().unwrap(),vec![key("second")]);
+        assert!(root.join("first/temp").is_dir());
     }
 }

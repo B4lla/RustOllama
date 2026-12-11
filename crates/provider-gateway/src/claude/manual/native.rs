@@ -81,6 +81,15 @@ impl Profile {
         let home = canonical(home, false)?;
         let config = canonical(config, false)?;
         let temp = canonical(temp, false)?;
+        Self::from_metadata(account,home,config,temp)
+    }
+    // Only catalogue restore uses this. It never grants physical admission:
+    // stale paths can be listed/removed; select still revalidates the filesystem.
+    fn from_metadata(account:AccountKey,home:PathBuf,config:PathBuf,temp:PathBuf)->Result<Self,Error>{
+        if [&home,&config,&temp].iter().any(|path|!super::valid_absolute(path)||
+            path.components().any(|part|matches!(part,std::path::Component::CurDir))){
+            return Err(Error::Path);
+        }
         if home == config || home == temp || !config.starts_with(&home) ||
             !temp.starts_with(&home) || overlap(&config, &temp) {
             return Err(Error::Overlap);
@@ -106,6 +115,9 @@ impl Profiles {
     pub fn new() -> Self { Self { values: Vec::new() } }
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         profile.check()?;
+        self.restore(profile)
+    }
+    fn restore(&mut self,profile:Profile)->Result<(),Error>{
         if profile.account.provider.as_str() != "claude" { return Err(Error::Account); }
         if self.values.iter().any(|p| p.account == profile.account) { return Err(Error::Account); }
         if self.values.iter().any(|p| overlap(&p.home, &profile.home)) { return Err(Error::Overlap); }
