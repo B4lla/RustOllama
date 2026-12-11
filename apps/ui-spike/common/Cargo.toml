@@ -12,6 +12,7 @@ license = "Apache-2.0"
 default = []
 diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
 manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
+offline-db = ["dep:ai-persistence", "dep:tokio"]
 
 [dependencies]
 ai-performance = { path = "../../../crates/performance" }
@@ -32,6 +33,7 @@ unicode-segmentation = "=1.12.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ai-ipc = { path = "../../../crates/ipc", optional = true }
+ai-persistence = { path = "../../../crates/persistence", optional = true }
 tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
 
 [dev-dependencies]

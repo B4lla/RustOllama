@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [features]
 default = []
 diagnostic-ipc = ["ai-ui-spike-common/diagnostic-ipc"]
+offline-db = ["ai-ui-spike-common/offline-db"]
 manual-pty = ["ai-ui-spike-common/manual-pty"]
 
 [dependencies]

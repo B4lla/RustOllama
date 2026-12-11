@@ -18,7 +18,17 @@ pub(crate) struct Config{marketplace:Option<PathBuf>,provider:Option<PathBuf>}
 #[derive(Clone)]
 pub(crate) struct PlanningConfig{context:Option<PathBuf>,agents:Option<PathBuf>}
 impl Config{
-    fn path(&self,p:Panel)->Option<&PathBuf>{match p{Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
+    fn database_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        { self.db.is_some() && crate::db_review::supports(p) }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        { let _=p;false }
+    }
+    fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
 }
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--service-review").then_some(i)).collect();
@@ -200,7 +210,10 @@ fn manager()->Result<ConnectorManager,Failure>{
         project:None,conversation:Some(ConversationId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?)};
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
-enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview)}
+enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    Database(ai_persistence::OfflineSnapshot),
+}
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
@@ -208,7 +221,10 @@ pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
-    config:Option<Config>,planning:Option<PlanningConfig>,revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
+    config:Option<Config>,planning:Option<PlanningConfig>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    db:Option<crate::db_review::Config>,
+    revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
@@ -247,7 +263,7 @@ impl View{
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
         if !self.visible(p){return Vec::new();}
         let mut controls=vec![
-            ("service-review-read",Text::ServiceReviewRead,Command::Read,false),
+            ("service-review-read",if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
@@ -267,10 +283,14 @@ impl View{
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
         let path=self.path(p)?.clone();self.result=None;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        let db_request=self.db.as_ref().and_then(|c|c.request(p));
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if let Some(request)=db_request{return crate::db_review::run(&path,request,&flag).map(Review::Database);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
                     Panel::Context|Panel::Agents=>crate::planning_review::MAX_BYTES,_=>return Err(Failure::Invalid)};
                 let bytes=catalog_capture::read_bytes(&path,limit,&flag)?;
@@ -333,7 +353,9 @@ impl View{
     }
     pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
         if !self.visible(p){return Vec::new();}
-        let mut rows=vec![if p==Panel::Studio{
+        let mut rows=vec![if self.database_panel(p){
+            tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
+        }else if p==Panel::Studio{
             tr(l,"Connector metadata laboratory · no packages, accounts or tools installed","Laboratorio de metadatos de conectores · sin paquetes, cuentas ni herramientas instalados")
         }else if p==Panel::Context{tr(l,"Context ledger review · declared metadata only","Revisión del ledger de contexto · solo metadatos declarados")}
         else if p==Panel::Agents{tr(l,"Delegation plan review · no runtime queue","Revisión del plan de delegación · sin cola de ejecución")}
@@ -351,6 +373,7 @@ impl View{
         }
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
+                else if self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
         if let Some((origin,result))=&self.result{if *origin==p{match result{
@@ -362,6 +385,8 @@ impl View{
                 rows.push(tr(l,"Confirm registers only this exact metadata snapshot. A newer version discards prior connection metadata.",
                     "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
             }
+            #[cfg(all(target_os="linux",feature="offline-db"))]
+            Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{
@@ -452,6 +477,24 @@ mod tests{
         tx.send(Ok(Review::Manifest(m("1")?))).map_err(|_|Failure::Io)?;
         assert!(v.apply(Panel::Providers,v.revision,Command::Poll).0);
         assert!(v.result.is_none());assert!(v.pending.is_none());assert!(v.manager.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn database_controls_only_read_poll_cancel_and_cancelled_result_is_discarded()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        for p in [Panel::Chat,Panel::Library,Panel::Settings]{
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),3);
+            assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
+        }
+        assert!(!v.visible(Panel::Studio));
+        let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Chat,cancel:Arc::clone(&cancel),rx});
+        v.navigate(Panel::Chat,Panel::Library);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(tx.send(Err(Failure::Io)).is_ok());
+        assert!(v.apply(Panel::Library,v.revision,Command::Poll).0);assert!(v.result.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;

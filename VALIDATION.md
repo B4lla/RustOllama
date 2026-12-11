@@ -180,3 +180,6 @@ La integración de la rama con `b9d5e52bf44a1078ea8ba9701d73e03b68b75762` conser
 
 
 PR-03 consolidación de estado: cuatro pruebas de regresión escritas, no ejecutadas. Sin toolchain Cargo/Rust en el entorno de esta fase. Ver matriz explícita de comandos en apps/ui-spike/README.md. No se ha generado evidencia ni lockfiles.
+
+
+PR-03/F01/F10: API de revisión SQLite offline Linux y adaptador opt-in, seis pruebas escritas (tres de persistencia, tres de UI), no ejecutadas. Sin cambios de migraciones. Lockfiles y ejecución pendientes. Windows y daemon activo permanecen bloqueados; no afirmar inmutabilidad física de sidecars. Se recalculan hashes de rutas modificadas, incluida la entrada heredada de Floem previamente discrepante.

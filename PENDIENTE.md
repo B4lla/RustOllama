@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] PR-03/F01/F10: consulta directa offline SQLite Linux de conversaciones, vista previa del historial, espacios/proyectos y preferencias heredadas. Feature opt-in, UID del kernel, binding obligatorio, lease existente exclusivo sin creación, pool read-only, APIs de persistencia y cancelación con descarte. Seis pruebas escritas, no ejecutadas.
+- [ ] **Residual persistencia UI:** IPC autenticado con daemon activo, identidad/ACL Windows, paginación dinámica, historial completo, CRUD, aplicación/persistencia de preferencias; SQLite puede gestionar auxiliares WAL/SHM. No cerrar check global de servicios.
+
 - [x] PR-03: consolidación del lifecycle de lecturas de diagnóstico/capturas/CAS con identidad de fuente tipada, errores y estados por panel, cancelación revisionada y drenaje sin contaminar otros paneles. Orden de cierre PTY posterior a la revisión válida de borradores; bloquear entrada tras stop nativo. Pruebas de regresión de fuentes y arranque combinado escritas (4), no ejecutadas.
 - [ ] **Residual de aceptación PR-03:** pruebas de los cuatro modos de build común, GPUI/Floem y features, lockfiles, ejecución física y conexión autenticada. No se ha acreditado la compilación.
 
