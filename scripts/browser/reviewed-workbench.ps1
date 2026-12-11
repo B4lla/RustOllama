@@ -93,6 +93,8 @@ try {
     $preview = New-Button $tools 'Vista fuente'
     $visual = New-Button $tools 'Vista HTML estática'
     $capture = New-Button $tools 'Capturar PNG'
+    $contextAdd = New-Button $tools 'Adjuntar contexto local'
+    $contextItems = New-Button $tools 'Contexto adjunto'
 
     $split = [Windows.Forms.SplitContainer]::new()
     $split.Dock = 'Fill'
@@ -132,6 +134,8 @@ try {
         $canPreview = $isPage -and $session.Online -and -not $state.PreviewFault
         $preview.Enabled = $canPreview
         $capture.Enabled = $canPreview
+        $contextAdd.Enabled = $isPage -and $session.Online -and $state.Total -gt 0
+        $contextItems.Enabled = $session.Online
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $openResult.Enabled = $session.Online -and $isSearch -and $results.SelectedIndex -ge 0
@@ -148,7 +152,7 @@ try {
     }
     function Send-Command([hashtable]$command) {
         # No navigation while an old view could remain visible.
-        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result')) {
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items')) {
             Close-Preview
             if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
         }
@@ -332,6 +336,30 @@ try {
         $state.Start=[int]$found['match_lines'][0]
         Show-Page
         $status.Text = 'Coincidencias: ' + ($found['match_lines'] -join ', ')
+    } })
+    $contextAdd.Add_Click({ Run-Ui {
+        $count = [Math]::Min(32,$state.Total-$state.Start+1)
+        if ($count -lt 1) { return }
+        # The backend independently stages and reviews exact bytes in its
+        # reviewed native helper; this button is not approval.
+        $inventory = Send-Command @{op='context_add_lines';start=$state.Start;count=$count}
+        $status.Text = "Contexto local adjunto ($($inventory['items'].Count) elementos). No se invocó el modelo."
+    } })
+    $contextItems.Add_Click({ Run-Ui {
+        $inventory = Send-Command @{op='context_items'}
+        $detail = [Windows.Forms.Form]::new()
+        $detail.Text = 'Ledger F07 · contexto local de laboratorio'
+        $detail.Size = [Drawing.Size]::new(740,480)
+        $detail.StartPosition = 'CenterParent'
+        try {
+            $text = [Windows.Forms.TextBox]::new()
+            $text.Dock = 'Fill'; $text.Multiline = $true; $text.ReadOnly = $true
+            $text.ScrollBars = 'Both'; $text.WordWrap = $false
+            $text.Text = "Sin modelo conectado. Tokens desconocidos. Sin exportación a proveedores.`r`n`r`n" +
+                (ConvertTo-Json -InputObject $inventory -Depth 10)
+            $detail.Controls.Add($text)
+            [void]$detail.ShowDialog($form)
+        } finally { $detail.Dispose() }
     } })
     $copy.Add_Click({ Run-Ui {
         $count = [Math]::Min(32,$state.Total-$state.Start+1)
