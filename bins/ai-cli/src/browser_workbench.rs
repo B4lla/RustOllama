@@ -19,6 +19,11 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
+#[cfg(windows)]
+mod owned;
+#[cfg(windows)]
+pub(crate) use owned::owned_session;
+
 const MAX_COMMAND: usize = 4096;
 const MAX_REQUESTS: u64 = 512;
 

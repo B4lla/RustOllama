@@ -5,11 +5,15 @@ Import-Module (Join-Path $PSScriptRoot 'RemoteSearchGui.psm1') -Force
 
 function Start-ReviewedWorkbench {
     param([Parameter(Mandatory)][string]$Cli,[Parameter(Mandatory)][string]$CliSha256,
-        [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256)
+        [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256,[string]$Daemon,[string]$DaemonSha256)
     if (-not $IsWindows) { throw 'El workbench gráfico requiere Windows.' }
     $binary = Get-ReviewedGuiExe $Cli $CliSha256
     $online = -not [string]::IsNullOrEmpty($Helper)
     if ($online -ne (-not [string]::IsNullOrEmpty($HelperSha256))) { throw 'Helper y hash deben indicarse juntos.' }
+    $owned = -not [string]::IsNullOrEmpty($Daemon)
+    if ($owned -ne (-not [string]::IsNullOrEmpty($DaemonSha256))) { throw 'Daemon y hash deben indicarse juntos.' }
+    if ($owned -and $online) { throw 'El modo daemon privado es offline; no admite helper online.' }
+    if ($owned) { $daemonBinary = Get-ReviewedGuiExe $Daemon $DaemonSha256 }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $binary.FullName
     $info.WorkingDirectory = $binary.DirectoryName
@@ -26,7 +30,7 @@ function Start-ReviewedWorkbench {
         $v = [Environment]::GetEnvironmentVariable($name)
         if ($v) { $info.Environment[$name] = $v }
     }
-    $argv = if ($online) {
+    $argv = if ($owned) { @('browser','owned-workbench',$Root,$daemonBinary.FullName,$DaemonSha256) } elseif ($online) {
         $reviewed = Get-ReviewedGuiExe $Helper $HelperSha256
         @('browser','online-workbench',$Root,$reviewed.FullName,$HelperSha256)
     } else { @('browser','reviewed-workbench',$Root) }

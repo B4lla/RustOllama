@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Cli,[Parameter(Mandatory)][string]$CliSha256,
     [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256,
-    [hashtable]$InitialLoopback,[string]$ProfileFile,[string]$ProfileSha256)
+    [hashtable]$InitialLoopback,[string]$ProfileFile,[string]$ProfileSha256,[string]$Daemon,[string]$DaemonSha256)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -17,7 +17,7 @@ if ([bool]$ProfileFile -ne [bool]$ProfileSha256) { throw 'Perfil y SHA-256 deben
 if ($ProfileFile) { $profile = Read-BrowserProfile -Path $ProfileFile -Sha256 $ProfileSha256 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256
+$session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256 -Daemon $Daemon -DaemonSha256 $DaemonSha256
 $form = [Windows.Forms.Form]::new()
 $form.Text = 'RustOllama · Navegador revisado · ' + $profile.name
 $form.Size = [Drawing.Size]::new(1060,760)

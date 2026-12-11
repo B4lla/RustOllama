@@ -74,6 +74,10 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         [command, sub, root, helper, sha] if command == "browser" && sub == "online-workbench" => {
             browser_workbench::online_session(root, helper, sha, io::stdin().lock(), &mut out)?;
         }
+        #[cfg(windows)]
+        [command, sub, root, daemon, sha] if command == "browser" && sub == "owned-workbench" => {
+            browser_workbench::owned_session(root, daemon, sha, io::stdin().lock(), &mut out)?;
+        }
         [command, sub, root] if command == "browser" && sub == "reviewed-workbench" => {
             browser_workbench::session(root, io::stdin().lock(), &mut out)?;
         }

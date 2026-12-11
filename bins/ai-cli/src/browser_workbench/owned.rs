@@ -1,0 +1,155 @@
+//! Windows parent-owned daemon bridge. No public socket, no fake UID.
+//! The existing GUI owns this process and its descendants.
+use super::{Command,Request,MAX_COMMAND,MAX_REQUESTS,checked_file};
+use crate::browser_local::{failure,root};
+use ai_ipc::browser::{self,Code,Operation,Request as Wire,Reply};
+use serde_json::{Value,json};
+use std::{ffi::OsStr,io::{self,BufRead,Read,Write},path::Path,process::{Child,ChildStdin,ChildStdout,Command as Process,Stdio}};
+
+struct Owned {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: ChildStdout,
+    sequence: u64,
+    revision: u64,
+    handle: u64,
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.input.take();
+        // This is the exact child process, not a discovered PID. No detached
+        // model/renderer is launched by this offline daemon.
+        if !matches!(self.child.try_wait(),Ok(Some(_))) {
+            let _=self.child.kill();
+        }
+        let _=self.child.wait();
+    }
+}
+impl Owned {
+    fn launch(exe:&OsStr,hash:&OsStr)->io::Result<Self>{
+        let exe=crate::browser_owner::reviewed_exe(exe,hash)?;
+        let mut command=Process::new(&exe);
+        command.arg("lab-browser-owned").stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::null()).env_clear();
+        if let Some(parent)=exe.parent(){command.current_dir(parent);}
+        for name in ["SystemRoot","WINDIR","TEMP","TMP"] {
+            if let Some(value)=std::env::var_os(name){command.env(name,value);}
+        }
+        let mut child=command.spawn()?;
+        let (Some(input),Some(output))=(child.stdin.take(),child.stdout.take()) else {
+            let _=child.kill();let _=child.wait();return Err(failure("daemon pipes unavailable"));
+        };
+        let mut owned=Self{child,input:Some(input),output,sequence:1,revision:0,handle:0};
+        let reply=owned.call(Wire{operation:Operation::Attach as i32,session:"owned-session".into(),..Default::default()})?;
+        if reply.code!=Code::Ok as i32 || reply.handle!=1 || reply.revision!=0 {
+            return Err(failure("daemon attach rejected"));
+        }
+        owned.handle=reply.handle;
+        Ok(owned)
+    }
+    fn call(&mut self,mut wire:Wire)->io::Result<Reply>{
+        wire.version=browser::VERSION;
+        wire.sequence=self.sequence;
+        wire.handle=self.handle;
+        wire.revision=self.revision;
+        browser::write_owned_request(self.input.as_mut().ok_or_else(||failure("daemon input closed"))?,&wire)
+            .map_err(io::Error::other)?;
+        let reply=browser::read_owned_reply(&mut self.output,self.sequence).map_err(io::Error::other)?;
+        self.sequence=self.sequence.checked_add(1).ok_or_else(||failure("sequence exhausted"))?;
+        if reply.code==Code::Ok as i32 && ((self.handle!=0 && reply.handle!=self.handle)
+            || reply.revision<self.revision || reply.revision>self.revision.saturating_add(1)) {
+            return Err(failure("daemon response identity mismatch"));
+        }
+        if reply.code==Code::Ok as i32 {self.revision=reply.revision;}
+        Ok(reply)
+    }
+}
+fn request(root:&Path,cmd:Command)->io::Result<Wire>{
+    let mut wire=Wire::default();
+    let op=match cmd {
+        Command::Tabs=>Operation::Tabs,
+        Command::OpenTab=>Operation::OpenTab,
+        Command::SelectTab{tab}=>{wire.tab=tab;Operation::SelectTab},
+        Command::CloseTab{tab}=>{wire.tab=tab;Operation::CloseTab},
+        Command::Back=>Operation::Back,Command::Forward=>Operation::Forward,Command::Reset=>Operation::Reset,
+        Command::Page{start,count}=>{
+            wire.start=u32::try_from(start).map_err(io::Error::other)?;
+            wire.count=u32::try_from(count).map_err(io::Error::other)?;
+            Operation::Page
+        },
+        Command::Excerpt{start,count}=>{
+            wire.start=u32::try_from(start).map_err(io::Error::other)?;
+            wire.count=u32::try_from(count).map_err(io::Error::other)?;
+            Operation::Excerpt
+        },
+        Command::FindSource{query}=>{wire.query=query;Operation::Find},
+        Command::Fragments{query}=>{wire.query=query;Operation::Fragments},
+        Command::Fragment{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::Fragment},
+        Command::SelectResult{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::SelectResult},
+        Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
+        Command::StaticFrame=>Operation::StaticFrame,
+        Command::ContextItems=>Operation::ContextInventory,
+        Command::ImportLocal{path,kind,sha256}=>{
+            wire.receipt=checked_file(root,&path,&sha256,browser::MAX_IMPORT)?;
+            wire.relative_path=path;wire.render_kind=kind;wire.sha256=sha256;Operation::ImportLocal
+        },
+        Command::ReloadLocal{path,kind,sha256}=>{
+            wire.receipt=checked_file(root,&path,&sha256,browser::MAX_IMPORT)?;
+            wire.relative_path=path;wire.render_kind=kind;wire.sha256=sha256;Operation::ReloadLocal
+        },
+        Command::ImportPage{path,sha256}=>{receipt(root,&mut wire,&path,sha256)?;Operation::ImportPage},
+        Command::ImportSearch{path,sha256}=>{receipt(root,&mut wire,&path,sha256)?;Operation::ImportSearch},
+        Command::ReloadPage{path,sha256}=>{receipt(root,&mut wire,&path,sha256)?;Operation::ReloadPage},
+        Command::ReloadSearch{path,sha256}=>{receipt(root,&mut wire,&path,sha256)?;Operation::ReloadSearch},
+        Command::OpenResult{index,path,sha256}=>{
+            wire.tab=u64::try_from(index).map_err(io::Error::other)?;
+            receipt(root,&mut wire,&path,sha256)?;Operation::OpenResult
+        },
+        _=>return Err(failure("operation not enabled in owned daemon")),
+    };
+    wire.operation=op as i32;
+    Ok(wire)
+}
+fn receipt(root:&Path,wire:&mut Wire,path:&str,hash:String)->io::Result<()>{
+    wire.receipt=checked_file(root,path,&hash,browser::MAX_IMPORT)?;
+    wire.sha256=hash;Ok(())
+}
+pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:impl BufRead,mut output:impl Write)->io::Result<()>{
+    let root=root(Path::new(root_arg))?;
+    let mut owned=Owned::launch(exe,hash)?;
+    let mut line=Vec::new();
+    for seq in 1..=MAX_REQUESTS {
+        line.clear();
+        let size=(&mut input).take(MAX_COMMAND as u64+1).read_until(b'\n',&mut line)?;
+        if size==0 {break;}
+        if size>MAX_COMMAND{return Err(failure("owned command exceeds limit"));}
+        let result=match serde_json::from_slice::<Request>(&line) {
+            Ok(request) if request.revision==owned.revision=>{
+                match request.command {
+                    Command::AccessState|Command::DisableRemote=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":"denied","site_permissions":"denied","provider_export":false})),
+                    cmd=>match self::request(&root,cmd) {
+                        Ok(wire)=>{
+                            // Transport failures terminate this bridge; never
+                            // retry a mutation after an uncertain reply.
+                            let reply=owned.call(wire)?;
+                            if reply.code==Code::Ok as i32 {
+                                Some(serde_json::from_slice::<Value>(&reply.data)?)
+                            } else {None}
+                        },
+                        Err(_)=>None,
+                    }
+                }
+            },
+            _=>None,
+        };
+        let value=match result {
+            Some(data)=>json!({"schema":1,"seq":seq,"ok":true,"revision":owned.revision,"result":data}),
+            None=>json!({"schema":1,"seq":seq,"ok":false,"revision":owned.revision,"error":"request_rejected"})
+        };
+        serde_json::to_writer(&mut output,&value)?;
+        writeln!(output)?;output.flush()?;
+    }
+    // EOF is authoritative for the private child. Drop also terminates this
+    // exact process if it did not exit yet.
+    Ok(())
+}
