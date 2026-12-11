@@ -424,7 +424,7 @@ impl Workspace {
     }
 }
 
-fn load(store: &mut impl CheckpointStore, id: &str) -> Result<CheckpointManifest> {
+pub(crate) fn load(store: &mut impl CheckpointStore, id: &str) -> Result<CheckpointManifest> {
     if !valid_hash(id) {
         return Err(Error::InvalidCheckpoint);
     }
@@ -650,7 +650,7 @@ impl Workspace {
 /// excluded extras are not silently ignored: any unlisted entry fails.
 /// Compare actual directory children, not paths supplied by the backend
 /// without parent checks. All expected parents precede their descendants.
-fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()> {
+pub(crate) fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()> {
     let root = private_dir(root)?;
     let mut children = BTreeMap::<&str, BTreeSet<&str>>::new();
     for logical in manifest.source.entries.keys() {
@@ -726,7 +726,7 @@ pub fn audit_restored_checkpoint(
     audit_summary(id, &manifest)
 }
 
-fn destination(path: &Path) -> Result<PathBuf> {
+pub(crate) fn destination(path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -746,7 +746,8 @@ fn destination(path: &Path) -> Result<PathBuf> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreReview {
     pub checkpoint: String,
     pub destination: PathBuf,
@@ -792,6 +793,17 @@ pub fn review_restore(
         return Err(Error::Unsupported);
     }
     let destination = destination(path)?;
+    restore_review_for(&manifest, checkpoint, &destination)
+}
+
+pub(crate) fn restore_review_for(
+    manifest: &CheckpointManifest,
+    checkpoint: &str,
+    destination: &Path,
+) -> Result<RestoreReview> {
+    if manifest.id()? != checkpoint || manifest.unix_modes.is_some() && !cfg!(unix) {
+        return Err(Error::Unsupported);
+    }
     let count = excluded(&manifest.source)?;
     let approval = digest(&serde_json::to_vec(&(
         "rust-ai-workspace-restore-v1",
@@ -801,7 +813,7 @@ pub fn review_restore(
     ))?);
     Ok(RestoreReview {
         checkpoint: checkpoint.to_owned(),
-        destination,
+        destination: destination.to_owned(),
         entries: manifest.source.entries.len(),
         excluded: count,
         modified_files: manifest.modified.as_ref().map_or(0, BTreeMap::len),
@@ -866,10 +878,42 @@ pub fn restore_checkpoint(
     let stage = tempfile::Builder::new()
         .prefix(".workspace-restore-")
         .tempdir_in(parent)?;
+    let total = materialize_checkpoint(store, &manifest, stage.path())?;
+    destination(&review.destination)?;
+    fs::rename(stage.path(), &review.destination)?;
+    // The old staging name no longer exists; TempDir cleanup is harmless.
+    // If syncing parent fails, destination may already be published.
+    sync_directory(parent)?;
+    Ok(restore_receipt(review, total))
+}
+
+pub(crate) fn restore_receipt(review: &RestoreReview, total: u64) -> RestoreReceipt {
+    RestoreReceipt {
+        checkpoint: review.checkpoint.clone(),
+        destination: review.destination.clone(),
+        entries: review.entries,
+        bytes: total,
+        excluded: review.excluded,
+        modified_files: review.modified_files,
+        modified_directories: review.modified_directories,
+        unix_mode_entries: review.unix_mode_entries,
+    }
+}
+
+/// Caller owns the private, empty staging directory. Never publish here.
+pub(crate) fn materialize_checkpoint(
+    store: &mut impl CheckpointStore,
+    manifest: &CheckpointManifest,
+    stage: &Path,
+) -> Result<u64> {
+    manifest.id()?;
+    if private_dir(stage)? != stage || fs::read_dir(stage)?.next().is_some() {
+        return Err(Error::Conflict);
+    }
     let mut total = 0_u64;
     // BTreeMap order places a parent before its descendants.
     for (logical, entry) in &manifest.source.entries {
-        let path = stage.path().join(logical);
+        let path = stage.join(logical);
         match entry {
             StructureEntry::Directory { .. } => fs::create_dir(&path)?,
             StructureEntry::File { sha256, bytes, .. } => {
@@ -895,7 +939,7 @@ pub fn restore_checkpoint(
     // Sync children before parents. No original data is removed on failure.
     for (logical, entry) in manifest.source.entries.iter().rev() {
         if matches!(entry, StructureEntry::Directory { .. }) {
-            let path = stage.path().join(logical);
+            let path = stage.join(logical);
             if let Some(modified) = &manifest.directory_modified {
                 let timestamp = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
                 set_directory_modified(&path, *timestamp)?;
@@ -908,23 +952,8 @@ pub fn restore_checkpoint(
             sync_directory(&path)?;
         }
     }
-    sync_directory(stage.path())?;
-    // Verify actual staging topology and bytes before publication, not
-    // merely the bytes returned by the backend before each write.
-    verify_materialized(stage.path(), &manifest)?;
-    destination(&review.destination)?;
-    fs::rename(stage.path(), &review.destination)?;
-    // The old staging name no longer exists; TempDir cleanup is harmless.
-    // If syncing parent fails, destination may already be published.
-    sync_directory(parent)?;
-    Ok(RestoreReceipt {
-        checkpoint: review.checkpoint.clone(),
-        destination: review.destination.clone(),
-        entries: review.entries,
-        bytes: total,
-        excluded: review.excluded,
-        modified_files: review.modified_files,
-        modified_directories: review.modified_directories,
-        unix_mode_entries: review.unix_mode_entries,
-    })
+    sync_directory(stage)?;
+    // Verify actual staging topology and bytes before publication.
+    verify_materialized(stage, manifest)?;
+    Ok(total)
 }

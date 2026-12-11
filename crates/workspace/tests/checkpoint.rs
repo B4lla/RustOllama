@@ -2,7 +2,9 @@
 use ai_workspace::{
     CheckpointStore, Error, ProjectSessions, Result, Workspace, digest, restore_checkpoint,
     review_restore, audit_checkpoint, audit_restored_checkpoint, compare_checkpoints, inspect_checkpoint,
-    compare_checkpoint_metadata, compare_checkpoint_manifests,
+    compare_checkpoint_metadata, compare_checkpoint_manifests, FolderBindings,
+    FolderOrigin, ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview,
+    RestoreRecoveryState,
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -775,4 +777,226 @@ fn v4_review_is_not_silently_downgraded_on_non_unix_platforms() {
     let w = f.open();
     assert!(w.review_unix_metadata_checkpoint().is_err());
     assert!(w.review_tree_metadata_checkpoint().is_ok());
+}
+
+#[derive(Default)]
+struct RestoreAuthority { calls: usize, deny: bool }
+impl RestoreRecoveryAuthority for RestoreAuthority {
+    fn verify_quiescent(&mut self, _: &RestoreRecoveryReview) -> Result<()> {
+        self.calls += 1;
+        if self.deny { Err(Error::Conflict) } else { Ok(()) }
+    }
+}
+
+fn restore_registry(f: &Fixture) -> PathBuf {
+    let path = f.root.with_file_name("registry");
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+// Inject a recorded crash boundary without claiming a physical power-loss test.
+fn write_intent(registry: &std::path::Path, review: &ManagedRestoreReview, phase: &str) {
+    fs::write(registry.join("checkpoint-restore-intent.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "review": review, "phase": phase,
+        })).unwrap()).unwrap();
+}
+
+#[test]
+fn managed_restore_success_and_protected_destinations() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let binding = b.review("w", "p", &f.root, &f.control, FolderOrigin::Folder).unwrap();
+    b.register(&binding, true).unwrap();
+    for target in [f.root.join("nested"), f.control.join("nested"), registry.join("nested")] {
+        assert!(b.review_managed_restore(&mut s, &id, &target).is_err());
+    }
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    assert!(!r.staging.exists());
+    assert!(b.restore_managed(&mut s, &r, false).is_err());
+    let receipt = b.restore_managed(&mut s, &r, true).unwrap();
+    assert_eq!(receipt.entries, 5);
+    assert!(!r.staging.exists());
+    assert!(!registry.join("checkpoint-restore-intent.json").exists());
+    assert!(audit_restored_checkpoint(&mut s, &id, &f.target).is_ok());
+    assert_eq!(b.list().len(), 1);
+}
+
+#[test]
+fn managed_restore_rejects_stale_review_and_existing_stage() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    fs::create_dir(&r.staging).unwrap();
+    assert!(b.restore_managed(&mut s, &r, true).is_err());
+    fs::remove_dir(&r.staging).unwrap();
+    let binding = b.review("w", "p", &f.root, &f.control, FolderOrigin::Folder).unwrap();
+    b.register(&binding, true).unwrap();
+    assert!(b.restore_managed(&mut s, &r, true).is_err());
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn managed_restore_failed_object_retains_partial_stage_and_intent() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    s.objects.clear();
+    assert!(b.restore_managed(&mut s, &r, true).is_err());
+    drop(b);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let recovered = b.review_managed_restore_recovery(&mut s).unwrap();
+    assert_eq!(recovered.state, RestoreRecoveryState::PartialStage);
+    let mut authority = RestoreAuthority::default();
+    assert!(b.recover_managed_restore(&mut s, &recovered, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    assert!(r.staging.is_dir());
+    assert!(!f.target.exists());
+    assert!(b.review("w", "partial", &r.staging, &f.control, FolderOrigin::Folder).is_err());
+    assert!(b.review_managed_restore(&mut s, &id, &f.target).is_err());
+}
+
+#[test]
+fn ready_stage_can_publish_without_object_reads_after_reopen() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    // The staging name is internal and deliberately excluded from the
+    // public restore destination policy. Build a verified fixture at a
+    // permitted sibling and inject the recorded rename boundary.
+    let temporary_path = f.target.with_file_name("stage-fixture");
+    let temporary = review_restore(&mut s, &id, &temporary_path).unwrap();
+    restore_checkpoint(&mut s, &temporary, true).unwrap();
+    fs::rename(&temporary_path, &r.staging).unwrap();
+    write_intent(&registry, &r, "ready");
+    drop(b);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let recovery = b.review_managed_restore_recovery(&mut s).unwrap();
+    assert_eq!(recovery.state, RestoreRecoveryState::ReadyToPublish);
+    let reads = s.reads;
+    s.objects.clear();
+    let mut authority = RestoreAuthority { deny: true, ..Default::default() };
+    assert!(b.recover_managed_restore(&mut s, &recovery, true, &mut authority).is_err());
+    authority.deny = false;
+    assert!(b.recover_managed_restore(&mut s, &recovery, false, &mut authority).is_err());
+    let result = b.recover_managed_restore(&mut s, &recovery, true, &mut authority).unwrap().unwrap();
+    assert_eq!(result.destination, f.target);
+    assert_eq!(s.reads, reads);
+    assert!(!r.staging.exists());
+    assert!(!registry.join("checkpoint-restore-intent.json").exists());
+}
+
+#[test]
+fn published_restore_is_acknowledged_without_rewriting() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    restore_checkpoint(&mut s, &r.restore, true).unwrap();
+    write_intent(&registry, &r, "ready");
+    let recovery = b.review_managed_restore_recovery(&mut s).unwrap();
+    assert_eq!(recovery.state, RestoreRecoveryState::Published);
+    let reads = s.reads;
+    b.recover_managed_restore(&mut s, &recovery, true, &mut RestoreAuthority::default()).unwrap().unwrap();
+    assert_eq!(s.reads, reads);
+    assert!(f.target.is_dir());
+    assert!(!registry.join("checkpoint-restore-intent.json").exists());
+}
+
+#[test]
+fn prepared_without_artifacts_can_abandon_but_not_replay() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    write_intent(&registry, &r, "prepared");
+    let recovery = b.review_managed_restore_recovery(&mut s).unwrap();
+    assert_eq!(recovery.state, RestoreRecoveryState::NoArtifacts);
+    assert!(b.recover_managed_restore(&mut s, &recovery, true, &mut RestoreAuthority::default()).unwrap().is_none());
+    assert!(!f.target.exists());
+    assert!(b.review_managed_restore(&mut s, &id, &f.target).is_ok());
+}
+
+#[test]
+fn ready_stage_drift_or_double_presence_blocks_recovery() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    // The staging name is internal and deliberately excluded from the
+    // public restore destination policy. Build a verified fixture at a
+    // permitted sibling and inject the recorded rename boundary.
+    let temporary_path = f.target.with_file_name("stage-fixture");
+    let temporary = review_restore(&mut s, &id, &temporary_path).unwrap();
+    restore_checkpoint(&mut s, &temporary, true).unwrap();
+    fs::rename(&temporary_path, &r.staging).unwrap();
+    write_intent(&registry, &r, "ready");
+    let recovery = b.review_managed_restore_recovery(&mut s).unwrap();
+    fs::create_dir(&f.target).unwrap();
+    assert!(b.review_managed_restore_recovery(&mut s).is_err());
+    fs::remove_dir(&f.target).unwrap();
+    fs::write(r.staging.join("copy"), "tampered").unwrap();
+    let mut authority = RestoreAuthority::default();
+    assert!(b.recover_managed_restore(&mut s, &recovery, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    assert!(r.staging.exists());
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn restore_recovery_rechecks_registry_revision_and_blocks_other_creations() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let mut b = FolderBindings::open(&registry).unwrap();
+    let r = b.review_managed_restore(&mut s, &id, &f.target).unwrap();
+    write_intent(&registry, &r, "prepared");
+    let recovery = b.review_managed_restore_recovery(&mut s).unwrap();
+    let req = ai_workspace::CloneRequest {
+        workspace_id: "w".into(), project_id: "p".into(),
+        remote: "https://github.com/example/repo.git".into(),
+        destination: f.target.clone(), control: f.control.clone(),
+        commit_oid: "a".repeat(40),
+    };
+    assert!(b.review_clone(&req).is_err());
+    let binding = b.review("w", "p", &f.root, &f.control, FolderOrigin::Folder).unwrap();
+    b.register(&binding, true).unwrap();
+    let mut authority = RestoreAuthority::default();
+    assert!(b.recover_managed_restore(&mut s, &recovery, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    let fresh = b.review_managed_restore_recovery(&mut s).unwrap();
+    b.recover_managed_restore(&mut s, &fresh, true, &mut authority).unwrap();
+}
+
+#[test]
+fn corrupt_restore_intent_is_preserved_and_blocks_new_restore() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let registry = restore_registry(&f);
+    let b = FolderBindings::open(&registry).unwrap();
+    let path = registry.join("checkpoint-restore-intent.json");
+    fs::write(&path, "broken").unwrap();
+    assert!(b.review_managed_restore(&mut s, &id, &f.target).is_err());
+    assert!(b.review_managed_restore_recovery(&mut s).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"broken");
 }

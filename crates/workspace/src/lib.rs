@@ -18,7 +18,7 @@ mod tree;
 mod watch;
 pub use watch::{WatchSignal, WatchWake};
 pub use binding::{
-    BindingReview, CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, RemoteCloner, FolderBinding, FolderBindings, FolderOrigin, GitHead, GitRoot, WorktreeCreateRequest, WorktreeCreateReview, WorktreeCreator, WorktreeRecoveryAuthority, WorktreeRecoveryReview, WorktreeRecoveryState, inspect_git_root, inspect_git_worktree,
+    BindingReview, ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState, CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, RemoteCloner, FolderBinding, FolderBindings, FolderOrigin, GitHead, GitRoot, WorktreeCreateRequest, WorktreeCreateReview, WorktreeCreator, WorktreeRecoveryAuthority, WorktreeRecoveryReview, WorktreeRecoveryState, inspect_git_root, inspect_git_worktree,
 };
 mod checkpoint;
 mod diff;

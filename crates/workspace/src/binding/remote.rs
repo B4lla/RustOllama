@@ -137,6 +137,7 @@ impl FolderBindings {
     pub fn review_clone(&self, request: &CloneRequest) -> Result<CloneReview> {
         absent(&self.directory.join(INTENT_FILE))?;
         absent(&self.directory.join(CLONE_INTENT))?;
+        absent(&self.directory.join(super::restore::RESTORE_INTENT))?;
         if self.registry.bindings.contains_key(&request.project_id) {
             return Err(Error::Conflict);
         }

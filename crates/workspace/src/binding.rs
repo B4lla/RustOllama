@@ -20,6 +20,8 @@ const MAX_POINTER: usize = 4096;
 const MAX_INTENT: usize = 64 * 1024;
 const INTENT_FILE: &str = "worktree-create-intent.json";
 mod remote;
+mod restore;
+pub use restore::{ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState};
 pub use remote::{CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, RemoteCloner};
 
 fn valid_id(id: &str) -> bool {
@@ -546,6 +548,7 @@ impl FolderBindings {
         }
         let root = private_dir(root)?;
         let control = private_dir(control)?;
+        self.protect_pending_restore(&root, &control)?;
         if overlaps(&root, &control)
             || overlaps(&root, &self.directory)
             || overlaps(&control, &self.directory)
@@ -623,6 +626,7 @@ impl FolderBindings {
         // registry. An interrupted attempt is not automatically replayed.
         absent(&self.directory.join(INTENT_FILE))?;
         absent(&self.directory.join(remote::CLONE_INTENT))?;
+        absent(&self.directory.join(restore::RESTORE_INTENT))?;
         if !valid_id(&request.workspace_id)
             || !valid_id(&request.project_id)
             || !commit_oid_valid(&request.commit_oid)
