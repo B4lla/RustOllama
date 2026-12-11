@@ -141,3 +141,6 @@ Seis pruebas nuevas escritas, no ejecutadas. Readiness, claim y fence, cancelaci
 
 ## F17 recuperación offline y contratos HTTP
 Seis pruebas escritas, no ejecutadas. Recuperación por inventario exacto, rechazo de corrupción y cancelación, headers/rango/ETag, límites y redirect/retry. No servidor real, ni daemon/IPC/UI. Ver `docs/evidence/f17-download-retry/closure.md`.
+
+## F17 publicación revisada e inventario de versiones
+Cuatro pruebas nuevas escritas, no ejecutadas. Confirmación/TTL, dedup idempotente, rechazo de bytes alterados y lista de aliases/retirados. Sin pruebas runtime/daemon/UI. Ver `docs/evidence/f17-model-download/closure.md`.

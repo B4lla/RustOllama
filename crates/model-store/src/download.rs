@@ -350,9 +350,55 @@ impl<'a> Session<'a>{
             if t<last||t>=e{return false;}last=t;progress(n)
         })
     }
-    fn install_inner(&self,limits:Limits,confirmed:bool,mut progress:impl FnMut(u64)->bool)->Result<Imported>{
-        if !confirmed{return Err(Error::Denied);}
+    /// Exact inert publication preview. A completed byte count is not
+    /// proof of integrity or a grant to activate the model.
+    pub fn preview_install(&self,limits:Limits,now:u64,nonce:Hash,authorized:bool)->Result<InstallReview>{
+        if !authorized||now==0||nonce==[0;32]{return Err(Error::Denied);}
+        if self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e)||self.quota.is_none(){return Err(Error::Denied);}
+        let manifest=self.install_manifest(limits)?;
+        let raw=serde_json::to_vec(&manifest).map_err(|_|Error::Integrity)?;
+        let manifest_id=hex(hash(&raw));
+        let expires=now.checked_add(60_000).ok_or(Error::Capacity)?;
+        let expires=self.spec.upstream_window.map_or(expires,|(_,e)|expires.min(e));
+        let checkpoint=hash(&serde_json::to_vec(&self.c).map_err(|_|Error::Integrity)?);
+        let mut h=Sha256::new();h.update(b"f17-download-install-review-v1");h.update(self.spec.owner);
+        field(&mut h,self.spec.id.as_bytes());h.update(self.spec.entry_digest);h.update(checkpoint);
+        field(&mut h,manifest_id.as_bytes());h.update(limits.max_import_bytes.to_le_bytes());
+        h.update(limits.max_committed_blob_bytes.to_le_bytes());h.update(limits.metadata_bytes.to_le_bytes());
+        h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);
+        let window=self.spec.upstream_window;
+        if let Some((i,e))=window{h.update([1]);h.update(i.to_le_bytes());h.update(e.to_le_bytes());}else{h.update([0]);}
+        Ok(InstallReview{owner:self.spec.owner,job:self.spec.id.clone(),entry:self.spec.entry_digest,
+            checkpoint,manifest_id,manifest,limits,window,issued:now,expires,fingerprint:h.finalize().into()})
+    }
+    /// Consumes the exact review and persists a new generation before
+    /// copying. CAS publication is inert; the partial remains recoverable.
+    /// Host must hold the live authorization fence through publication.
+    pub fn apply_install(&mut self,review:InstallReview,confirmed:Hash,now:u64,authorized:bool,
+        mut current:impl FnMut()->Option<u64>,mut progress:impl FnMut(u64)->bool)->Result<Imported>{
+        if !authorized||confirmed!=review.fingerprint||now<review.issued||now>=review.expires
+            ||review.owner!=self.spec.owner||review.job!=self.spec.id||review.entry!=self.spec.entry_digest
+            ||review.window!=self.spec.upstream_window||self.quota.is_none(){return Err(Error::Denied);}
+        if hash(&serde_json::to_vec(&self.c).map_err(|_|Error::Integrity)?)!=review.checkpoint
+            ||self.install_manifest(review.limits)?!=review.manifest{return Err(Error::Stale);}
+        let t=current().ok_or(Error::Denied)?;
+        if t<now||t>=review.expires||!progress(0){return Err(Error::Cancelled);}
+        self.fence_dispatch()?;
+        let mut last=t;
+        let imported=self.install_inner(review.limits,true,|n|{
+            let Some(t)=current()else{return false;};
+            if t<last||t>=review.expires{return false;}
+            last=t;progress(n)
+        })?;
+        if imported.manifest_sha256!=review.manifest_id||imported.manifest!=review.manifest{return Err(Error::Integrity);}
+        Ok(imported)
+    }
+    /// Derive the deterministic manifest without writing CAS. The importer
+    /// must still rehash staged bytes and match the exact expected digest.
+    fn install_manifest(&self,limits:Limits)->Result<super::Manifest>{
         if self.failed||self.c.received!=self.c.total{return Err(Error::Incomplete);}
+        if read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
+        if self.c.total>limits.max_import_bytes||limits.max_committed_blob_bytes==0||limits.metadata_bytes<25{return Err(Error::Capacity);}
         if hex(self.c.prefix)!=self.spec.entry.blob_sha256{return Err(Error::Integrity);}
         let path=self.dir.join("part");
         if super::existing(&path)?.len()!=self.c.total{return Err(Error::Integrity);}
@@ -363,8 +409,15 @@ impl<'a> Session<'a>{
         self.check_quota()?;
         if fs2::available_space(&self.dir)?<self.c.total{return Err(Error::Capacity);}
         let source=format!("{}/{}/{}@{}",e.key.model,e.key.version,e.key.variant,e.source_revision);
-        let imported=self.store.import(&path,Some(&source),Some(&e.blob_sha256),limits,&mut progress)?;
-        if imported.manifest.bytes!=self.c.total{return Err(Error::Integrity);}Ok(imported)
+        Ok(super::Manifest{schema:super::SCHEMA,blob_sha256:e.blob_sha256.clone(),bytes:self.c.total,
+            metadata:m,source:Some(source),matched_expected_checksum:true})
+    }
+    fn install_inner(&self,limits:Limits,confirmed:bool,mut progress:impl FnMut(u64)->bool)->Result<Imported>{
+        if !confirmed{return Err(Error::Denied);}
+        let manifest=self.install_manifest(limits)?;
+        let path=self.dir.join("part");
+        let imported=self.store.import(&path,manifest.source.as_deref(),Some(&manifest.blob_sha256),limits,&mut progress)?;
+        if imported.manifest!=manifest{return Err(Error::Integrity);}Ok(imported)
     }
     /// Explicit restart review for a changed representation. Never reset
     /// merely because the remote returned 200, 416 or a new ETag.
@@ -415,6 +468,16 @@ impl<'a> Session<'a>{
     }
 }
 
+/// Private, single-use preview, no URL or credential exposed.
+pub struct InstallReview{
+    owner:Hash,job:String,entry:Hash,checkpoint:Hash,manifest_id:String,manifest:super::Manifest,
+    limits:Limits,window:Option<(u64,u64)>,issued:u64,expires:u64,fingerprint:Hash,
+}
+impl InstallReview{
+    pub fn fingerprint(&self)->Hash{self.fingerprint}
+    pub fn manifest_id(&self)->&str{&self.manifest_id}
+    pub fn manifest(&self)->&super::Manifest{&self.manifest}
+}
 pub struct RestartReview{owner:Hash,job:String,checkpoint:Checkpoint,issued:u64,expires:u64,generation:u64,fingerprint:Hash}
 impl RestartReview{pub fn fingerprint(&self)->Hash{self.fingerprint}pub fn discarded_bytes(&self)->u64{self.checkpoint.received}}
 

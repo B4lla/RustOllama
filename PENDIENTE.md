@@ -336,3 +336,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 D30 coordinación pull-based de descargas existentes por inventario/owner/generación, claim explícito con cuota y ventana, cancelación durable pre-append y reanudación revisada con presupuesto conservado; seis pruebas escritas no ejecutadas. Sin daemon/IPC/UI, fixture HTTP, reloj host persistente ni autoridad OS.
 
 - [x] F17 D30 recuperación offline revisada de crash tail/part vacío con rehash previo, fence de generación y conservación de reserva/retry, parser HTTP estricto compartido y fixtures de headers. Seis pruebas escritas no ejecutadas; sin servidor HTTP/TLS real ni daemon/IPC/UI. Resolución library/owner staged pendiente.
+
+- [x] F17 D28/D30 instalación inerte revisada por manifest/checkpoint/owner y cuota, fence durable, rehash y resultado exacto, inventario acotado de versiones activas/retiradas y legacy; cuatro pruebas escritas no ejecutadas. Sin daemon/UI, autoridad runtime ni GC destructivo.

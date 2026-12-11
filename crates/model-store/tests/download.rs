@@ -257,3 +257,50 @@ fn recovery_missing_empty_part_requires_current_confirmation(){
     let h=a.fingerprint();assert_eq!(a.apply(&mut store,h,12,true,||false).unwrap().received,0);
     assert_eq!(fs::metadata(&part).unwrap().len(),0);
 }
+
+#[test]
+fn reviewed_install_fences_duplicate_review_and_preserves_partial(){
+    use ai_model_store::volume_quota::Policy;
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut s=Session::open_with_quota(&mut store,spec(&bytes),budget(),quota,true,|_|true).unwrap();
+    while s.progress().received<s.progress().total{append(&mut s,&bytes);}
+    let a=s.preview_install(limits(),10,[1;32],true).unwrap();
+    let stale=s.preview_install(limits(),10,[2;32],true).unwrap();
+    let expected=a.manifest_id().to_owned();let h=a.fingerprint();
+    let installed=s.apply_install(a,h,11,true,||Some(11),|_|true).unwrap();
+    assert_eq!(installed.manifest_sha256,expected);assert_eq!(s.checkpoint_generation(),1);
+    let h=stale.fingerprint();assert!(s.apply_install(stale,h,12,true,||Some(12),|_|true).is_err());
+    let a=s.preview_install(limits(),12,[3;32],true).unwrap();let h=a.fingerprint();
+    let again=s.apply_install(a,h,13,true,||Some(13),|_|true).unwrap();
+    assert!(again.reused_blob);assert_eq!(again.manifest_sha256,expected);
+    drop(s);assert_eq!(store.verify(&expected).unwrap().bytes,bytes.len() as u64);
+    assert_eq!(store.pending_downloads([1;32],2,true,||false).unwrap().jobs.len(),1);
+}
+#[test]
+fn reviewed_install_rejects_missing_quota_wrong_confirmation_and_expiry(){
+    use ai_model_store::volume_quota::Policy;
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    while s.progress().received<s.progress().total{append(&mut s,&bytes);}
+    assert!(s.preview_install(limits(),10,[1;32],true).is_err());drop(s);
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut s=Session::open_with_quota(&mut store,spec(&bytes),budget(),quota,true,|_|true).unwrap();
+    let a=s.preview_install(limits(),10,[1;32],true).unwrap();
+    assert!(s.apply_install(a,[0;32],11,true,||Some(11),|_|true).is_err());
+    let a=s.preview_install(limits(),10,[2;32],true).unwrap();let h=a.fingerprint();
+    assert!(s.apply_install(a,h,60010,true,||Some(60010),|_|true).is_err());
+    assert_eq!(s.checkpoint_generation(),0);drop(s);assert_eq!(store.committed_bytes().unwrap(),0);
+}
+#[test]
+fn reviewed_install_detects_tampered_payload_and_requires_fresh_review(){
+    use ai_model_store::volume_quota::Policy;
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();let mut store=Store::open(d.path()).unwrap();
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut s=Session::open_with_quota(&mut store,sp,budget(),quota,true,|_|true).unwrap();
+    while s.progress().received<s.progress().total{append(&mut s,&bytes);}
+    let a=s.preview_install(limits(),10,[1;32],true).unwrap();let h=a.fingerprint();
+    let mut changed=bytes.clone();let last=changed.len()-1;changed[last]^=1;fs::write(path(d.path(),&id),changed).unwrap();
+    assert!(s.apply_install(a,h,11,true,||Some(11),|_|true).is_err());
+    drop(s);assert_eq!(store.committed_bytes().unwrap(),0);
+}

@@ -66,3 +66,17 @@ fn tampered_tag_fails_inventory_and_missing_rollback_is_rejected(){
     assert!(s.storage_inventory(100,||false).is_err());
     assert!(s.tag_history(identity(),"model",true).is_err());
 }
+
+#[test]
+fn named_models_list_retired_and_legacy_without_claiming_runtime(){
+    let(_d,mut s,a,b)=setup();
+    s.tag("legacy",&a).unwrap();
+    apply(&mut s,Change::Create(a),1);apply(&mut s,Change::Update(b),2);apply(&mut s,Change::Retire,3);
+    let rows=s.named_models(identity(),10,true,||false).unwrap();
+    assert_eq!(rows.len(),2);assert_eq!(rows[0].tag,"legacy");assert!(rows[0].legacy);
+    assert_eq!(rows[1].tag,"model");assert!(rows[1].current.is_none());assert_eq!(rows[1].versions.len(),3);
+    assert!(s.named_models(identity(),1,true,||false).is_err());
+    assert!(s.named_models(identity(),10,false,||false).is_err());
+    assert!(s.named_models(identity(),10,true,||true).is_err());
+    let mut other=identity();other.library=[9;32];assert!(s.named_models(other,10,true,||false).is_err());
+}

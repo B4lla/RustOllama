@@ -109,3 +109,4 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+| F17 publicación revisada de modelos | Preview determinista de manifest, fence de generación, quota y checksum, inventario de aliases/versiones | Cuatro pruebas escritas; sin activación runtime ni GC destructivo |

@@ -13,3 +13,7 @@ cargo test --locked -p ai-model-store --test download
 cargo test --locked -p ai-model-store --features download-http-lab
 ```
 Pendiente integración con daemon/scheduler/UI, catálogo proveedores/redirects revisados, leases, GC y validación TLS/disk crash/Windows.
+
+## Publicación inerte revisada e inventario de versiones
+
+Preview de instalación con cuota obligatoria, owner/job/entry/checkpoint exactos, manifest determinista GGUF, límites, nonce y TTL candidato 60 s acotado por ventana upstream. No prueba hash completo en preview; apply consume revisión, revalida manifest y checkpoint, persiste fence de generación antes de copiar, rehash con Store.import y checksum, comprueba resultado exacto y preserva partial. Publicación CAS inerte idempotente por manifest; un fallo tras fence requiere nueva revisión, no activa runtime ni cambia alias automáticamente. Host mantiene autoridad viva hasta publicación; no rollback de un blob ya publicado ni recibo transaccional autoritativo PR #1. APIs legacy quedan lab. Inventario named_models acotado, ordenado y owner/library revisado, conserva aliases legacy explícitos e historial de retirados, rechaza referencias faltantes e identidad extranjera; no declara blobs rehashados ni runtime activo. Cuatro pruebas escritas, no ejecutadas; faltan daemon, UI, autoridad de refs/leases y GC destructivo.

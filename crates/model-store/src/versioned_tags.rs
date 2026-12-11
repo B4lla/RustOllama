@@ -115,6 +115,29 @@ impl Review{
     }
 }
 impl Store{
+    /// Read all named versions in the private library, including retired
+    /// aliases. Legacy aliases are explicitly unbound; foreign versioned
+    /// identity rejects the whole projection instead of silently omitting.
+    pub fn named_models(&self,identity:Identity,max:usize,authorized:bool,
+        mut cancelled:impl FnMut()->bool)->Result<Vec<Snapshot>>{
+        if !authorized||!identity.valid(){return Err(Error::Integrity);}
+        if !(1..=32768).contains(&max){return Err(Error::Limit);}
+        super::private_dir(&self.root.join("tags"))?;
+        let mut out=Vec::new();
+        for item in std::fs::read_dir(self.root.join("tags"))?{
+            if cancelled(){return Err(Error::Cancelled);}
+            if out.len()>=max{return Err(Error::Limit);}
+            let item=item?;let name=item.file_name();let name=name.to_str().ok_or(Error::InvalidTag)?;
+            let tag=name.strip_prefix("tag-").ok_or(Error::InvalidTag)?;
+            let s=self.tag_history(identity,tag,true)?;
+            if s.revision==0&&!s.legacy{return Err(Error::Integrity);}
+            if let Some(id)=&s.current{self.inspect(id)?;}
+            for v in &s.versions{if let Some(id)=&v.target{self.inspect(id)?;}}
+            out.push(s);
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        out.sort_by(|a,b|a.tag.cmp(&b.tag));Ok(out)
+    }
     pub fn tag_history(&self,identity:Identity,tag:&str,authorized:bool)->Result<Snapshot>{
         if !authorized||!identity.valid(){return Err(Error::Integrity);}
         let(e,d)=read(self,tag)?;

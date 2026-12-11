@@ -717,3 +717,6 @@ Review de claim candidato 60 s; selección explícita sin prioridad automática 
 
 ### F17 D30 recovery offline
 Review candidata 60 s sin Spec ni red, sólo partial existente con tail no comprometido o archivo vacío ausente; rehash y fence antes de efecto. No deriva ruta/identidad de input no confiable; integración daemon requiere binding de biblioteca/owner del host y schema PR #1. Validación de servidor HTTP/TLS y Windows pendiente.
+
+### F17 D28/D30 instalación revisada
+TTL candidato 60 s limitado por upstream, cuota obligatoria, manifest determinista y fence de generación previo a publicación inerte. Actualización/rollback de alias requieren revisión separada ya existente; autoridad de referencias/leases y GC siguen bloqueados. No borrar partial automáticamente.
