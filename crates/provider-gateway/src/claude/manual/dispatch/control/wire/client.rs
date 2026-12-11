@@ -84,12 +84,12 @@ impl Client{
         let session=raw.session.map(WireKey::parse).transpose()?;
         if self.snapshot.as_ref().is_some_and(|s|raw.sampled_at_ms<s.sampled_at_ms){return Err(Error::Clock);}
         if raw.disconnected{return Err(Error::Closed);}
-        if (matches!(stage,Stage::Idle|Stage::RecoveryRequired)&&session.is_some())||
+        if (stage==Stage::Idle&&session.is_some())||
             (matches!(stage,Stage::Review|Stage::Preparing|Stage::Suspended|Stage::Interactive|Stage::Stopping)&&session.is_none())||
             (raw.can_confirm&&(stage!=Stage::Review||session.is_none()))||
             (raw.can_resume&&(stage!=Stage::Suspended||session.is_none()))||
             (raw.human_input_observed&&(stage!=Stage::Interactive||session.is_none()))||
-            (raw.can_stop&&session.is_none())||
+            (raw.can_stop&&(session.is_none()||matches!(stage,Stage::Idle|Stage::Stopping)))||
             (stage==Stage::Review&&raw.preview_expires_at_ms.is_none())||
             (raw.can_confirm&&raw.preview_expires_at_ms.is_none_or(|t|t<=raw.sampled_at_ms)){
             return Err(Error::Frame);

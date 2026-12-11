@@ -482,3 +482,5 @@ F14: broker Linux de admisión por UID/PID de kernel y proceso/ejecutable fijado
 F14: composición pinned del servicio Linux con broker real de proceso fijado, reloj monotónico compartido, revocación en EOF/error y cierre explícito de admisión con limpieza independiente; faltan NativeUi real, AtomicLauncher, Painter y login proveedor. Sólo desarrollo sin pruebas/build.
 
 F14: aprobación pendiente no bloqueante con intent exacto de un uso, polling físico independiente, cancelación EOF/revocación, deadlines separados y revisión Open hasta 120s limitada por evidencia. Falta NativeUi real y lanzador. No compilar/pruebas.
+
+F14: corrección de cierre local tras fallo latched, parcial de tecla cierra sin replay, flags correlacionados con etapa y cleanup de aprobación pendiente; tres funciones de regresión escritas sin ejecutar. Aún falta launcher/NativeUi real, Windows y validación general.

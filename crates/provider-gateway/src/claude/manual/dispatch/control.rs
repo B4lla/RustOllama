@@ -222,12 +222,14 @@ impl<H:Host> Control<H>{
         let s=self.dispatcher.status();
         let stage=self.stage(s);
         let connected=self.session.as_ref().is_some_and(|s|!s.disconnected)&&!self.fault;
-        let review=stage==Stage::Review&&connected;
+        let review=stage==Stage::Review&&connected&&self.session.as_ref()
+            .is_some_and(|session|self.last_now<session.ticket.expires_at_ms());
         let active=self.session.as_ref().is_some_and(|s|s.confirmed)&&connected;
+        let stoppable=active&&self.dispatcher.active.is_some()&&s.stop==Stop::NotRequested;
         Ok(Snapshot{session:self.session.as_ref().map(|s|s.key.clone()),stage,sampled_at_ms:self.last_now,
             preview_expires_at_ms:self.session.as_ref().filter(|s|!s.confirmed).map(|s|s.ticket.expires_at_ms()),
-            human_input_observed:active&&s.can_accept_human_input,can_confirm:review,
-            can_resume:active&&s.awaiting_resume,can_stop:review||active,
+            human_input_observed:active&&stage==Stage::Interactive&&s.can_accept_human_input,can_confirm:review,
+            can_resume:active&&stage==Stage::Suspended&&s.awaiting_resume,can_stop:review||stoppable,
             disconnected:self.session.as_ref().is_some_and(|s|s.disconnected)})
     }
     fn stage(&self,s:SupervisorStatus)->Stage{

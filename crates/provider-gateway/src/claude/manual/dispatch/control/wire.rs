@@ -288,12 +288,21 @@ impl Connection{
     /// framed Worker; never block or retry a pending request here.
     pub fn handle<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
         ->Result<Vec<u8>,Error>{
-        match self.begin(control,authority,raw)?{
-            Some(reply)=>Ok(reply),
-            None=>{
+        match self.begin(control,authority,raw){
+            Ok(Some(reply))=>Ok(reply),
+            Ok(None)=>{
                 let _=authority.connection_closed(&self.principal);
                 let _=self.disconnect(control);
                 Err(Error::Busy)
+            }
+            Err(e)=>{
+                // A failed pending poll may have left an active native dialog.
+                // The immediate-only adapter has no owner to cancel it later.
+                if self.pending.is_some(){
+                    let _=authority.connection_closed(&self.principal);
+                    let _=self.disconnect(control);
+                }
+                Err(e)
             }
         }
     }

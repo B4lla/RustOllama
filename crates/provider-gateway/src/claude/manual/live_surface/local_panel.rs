@@ -79,7 +79,16 @@ impl<T:Transport,C:Clock> Panel<T,C>{
     pub fn key(&mut self,binding:&Binding,sequence:u64,key:Key)->Result<WriteProgress,Error>{
         let mut buf=[0u8;8];
         let result=match key.encode(&mut buf){
-            Ok(bytes)=>self.surface.submit(HumanGesture{binding,sequence,bytes}),
+            Ok(bytes)=>{
+                let expected=bytes.len();
+                match self.surface.submit(HumanGesture{binding,sequence,bytes}){
+                    // A partial UTF-8/control sequence could affect the next
+                    // gesture. Never send its tail or admit further input.
+                    Ok(WriteProgress::Accepted(n)) if n!=expected=>
+                        Err(self.surface.fail(Error::Uncertain)),
+                    other=>other,
+                }
+            },
             Err(e)=>Err(e),
         };
         buf.fill(0);
@@ -109,6 +118,22 @@ impl<T:Transport,C:Clock> Panel<T,C>{
             return Err(self.surface.fail(Error::Renderer));
         }
         Ok(self.surface.status())
+    }
+    /// Observe local closure even after a latched input/renderer failure.
+    /// This does not reset the fault, grant input or establish native
+    /// terminal/tree absence. A separate custodian still must prove release.
+    pub(in crate::claude::manual) fn closed_for_release(&mut self,binding:&Binding,painter:&mut impl Painter)->Result<bool,Error>{
+        if binding!=&self.surface.binding{return Err(Error::Correlation);}
+        let _=self.surface.revoke(binding);
+        // Retry only independent observations and idempotent view clearing;
+        // never retry a write, native close request or provider action.
+        let _=self.surface.poll();
+        if !self.surface.view_cleared{
+            self.surface.view_cleared=self.surface.view.clear().is_ok();
+        }
+        let visible_cleared=painter.clear().is_ok();
+        let state=self.surface.status();
+        Ok(state.eof&&state.transport_closed&&state.view_cleared&&visible_cleared)
     }
     /// Close on disconnect, revocation or owner loss. Clear the actual
     /// painter independently of the in-memory screen and native close ACK.

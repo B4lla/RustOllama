@@ -229,9 +229,7 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
             return Err(BackendError::UnknownEffect);
         }
         if let (Some(panel),Some(binding))=(&mut a.panel,&a.binding){
-            panel.revoke(binding,&mut self.painter).map_err(|_|BackendError::UnknownEffect)?;
-            let state=panel.tick(&mut self.painter).map_err(|_|BackendError::UnknownEffect)?;
-            if state.phase!=Phase::Closed||!state.transport_closed||!state.view_cleared{
+            if !panel.closed_for_release(binding,&mut self.painter).map_err(|_|BackendError::UnknownEffect)?{
                 return Ok(Observation::Unknown);
             }
         }else{self.painter.clear().map_err(|_|BackendError::UnknownEffect)?;}

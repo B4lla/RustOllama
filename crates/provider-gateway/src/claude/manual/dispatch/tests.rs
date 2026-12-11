@@ -272,11 +272,17 @@ mod ipc_wire{
     use super::*;
     use super::super::control::{Control,Principal,wire as w};
     type Controller=Control<AuthorizedHost<Mock,Source>>;
-    struct Auth{now:Rc<Cell<u64>>,count:usize,denied:bool,foreign:bool,expired:bool,replay:bool,wrong_epoch:bool,wrong_account:bool,wrong_review:bool,last_intent:Option<w::Intent>}
+    struct Auth{now:Rc<Cell<u64>>,count:usize,denied:bool,foreign:bool,expired:bool,replay:bool,wrong_epoch:bool,wrong_account:bool,wrong_review:bool,last_intent:Option<w::Intent>,defer:Rc<Cell<bool>>,closed:Rc<Cell<usize>>}
     impl w::Authority for Auth{
         fn now_ms(&self)->Result<u64,w::Error>{Ok(self.now.get())}
         fn authenticate_local_human(&mut self,_:&Principal)->Result<(),w::Error>{
             if self.denied{Err(w::Error::Denied)}else{Ok(())}
+        }
+        fn poll_authorize(&mut self,intent:&w::Intent)->Result<Option<w::Grant>,w::Error>{
+            if self.defer.get(){Ok(None)}else{self.authorize(intent).map(Some)}
+        }
+        fn connection_closed(&mut self,_:&Principal)->Result<(),w::Error>{
+            self.closed.set(self.closed.get()+1);Ok(())
         }
         fn authorize(&mut self,intent:&w::Intent)->Result<w::Grant,w::Error>{
             self.count+=1;
@@ -303,7 +309,7 @@ mod ipc_wire{
         let p=Principal{owner:account().verified.account.key.owner,connection:ev("local-connection")};
         let c=Control::new(f.dispatcher,EpochId::parse("wire-epoch").unwrap(),1).unwrap();
         let connection=w::Connection::new(p,1);
-        let auth=Auth{now,count:0,denied:false,foreign:false,expired:false,replay:false,wrong_epoch:false,wrong_account:false,wrong_review:false,last_intent:None};
+        let auth=Auth{now,count:0,denied:false,foreign:false,expired:false,replay:false,wrong_epoch:false,wrong_account:false,wrong_review:false,last_intent:None,defer:Rc::new(Cell::new(false)),closed:Rc::new(Cell::new(0))};
         (f._d,c,connection,auth,f.state)
     }
     fn message(seq:u64,action:serde_json::Value)->Vec<u8>{
@@ -477,6 +483,68 @@ mod ipc_wire{
             let mut worker=Worker::new(c,a);
             worker.attach(Stream(io.clone()),principal("transport")).unwrap();
             (d,worker,now,state,io)
+        }
+        fn deferred_fixture()->(tempfile::TempDir,W,Rc<Cell<u64>>,Rc<RefCell<State>>,Rc<RefCell<Io>>,Rc<Cell<bool>>,Rc<Cell<usize>>){
+            let (d,c,_,a,state)=setup_wire();let now=a.now.clone();
+            let defer=a.defer.clone();let closed=a.closed.clone();
+            let io=Rc::new(RefCell::new(Io::default()));
+            let mut worker=Worker::new(c,a);
+            worker.attach(Stream(io.clone()),principal("deferred-transport")).unwrap();
+            (d,worker,now,state,io,defer,closed)
+        }
+        fn consume_input(worker:&mut W,io:&Rc<RefCell<Io>>){
+            for _ in 0..8192{
+                if io.borrow().input.is_empty(){return;}
+                worker.tick().unwrap();
+            }
+            panic!("fixture input not consumed");
+        }
+        #[test]
+        fn approval_wait_does_not_execute_and_later_grant_is_single_use(){
+            let (_d,mut worker,now,state,io,defer,_closed)=deferred_fixture();
+            now.set(2);defer.set(true);
+            send(&io,1,serde_json::json!({"op":"open"}));
+            consume_input(&mut worker,&io);
+            for _ in 0..4{assert_eq!(worker.tick().unwrap(),Progress::Pending);}
+            assert!(io.borrow().output.is_empty());assert_eq!(state.borrow().prepare,0);
+            defer.set(false);
+            let key=reply(&mut worker,&io)["snapshot"]["session"].clone();
+            now.set(3);defer.set(true);
+            send(&io,2,serde_json::json!({"op":"confirm","session":key}));
+            consume_input(&mut worker,&io);
+            assert_eq!(worker.tick().unwrap(),Progress::Pending);
+            assert_eq!(state.borrow().prepare,0);
+            defer.set(false);
+            assert_eq!(reply(&mut worker,&io)["snapshot"]["stage"],"suspended");
+            assert_eq!(state.borrow().prepare,1);
+        }
+        #[test]
+        fn deferred_confirmation_eof_cancels_without_prepare(){
+            let (_d,mut worker,now,state,io,defer,closed)=deferred_fixture();
+            now.set(2);send(&io,1,serde_json::json!({"op":"open"}));
+            let key=reply(&mut worker,&io)["snapshot"]["session"].clone();
+            now.set(3);defer.set(true);
+            send(&io,2,serde_json::json!({"op":"confirm","session":key}));
+            consume_input(&mut worker,&io);
+            io.borrow_mut().eof=true;
+            assert_eq!(worker.tick().unwrap(),Progress::Disconnected);
+            assert_eq!(closed.get(),1);assert_eq!(state.borrow().prepare,0);
+            assert!(worker.quiescent());
+        }
+        #[test]
+        fn deferred_confirmation_expiry_and_pipelining_are_fail_closed(){
+            for expired in [true,false]{
+                let (_d,mut worker,now,state,io,defer,closed)=deferred_fixture();
+                now.set(2);send(&io,1,serde_json::json!({"op":"open"}));
+                let key=reply(&mut worker,&io)["snapshot"]["session"].clone();
+                now.set(3);defer.set(true);
+                send(&io,2,serde_json::json!({"op":"confirm","session":key}));
+                consume_input(&mut worker,&io);
+                if expired{now.set(20);}else{io.borrow_mut().input.push_back(1);}
+                assert!(worker.tick().is_err());
+                assert_eq!(closed.get(),1);assert_eq!(state.borrow().prepare,0);
+                assert!(!worker.connected());
+            }
         }
         fn send(io:&Rc<RefCell<Io>>,seq:u64,action:serde_json::Value){
             let body=message(seq,action);let mut s=io.borrow_mut();
