@@ -8,6 +8,7 @@ pub mod patch;
 pub mod snapshot;
 pub mod journal;
 pub mod blob_store;
+pub mod changes;
 use sha2::{Digest as _, Sha256};
 use std::{collections::{BTreeMap, BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 static NEXT_MIRROR: AtomicU64=AtomicU64::new(1);

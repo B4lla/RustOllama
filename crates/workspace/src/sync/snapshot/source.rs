@@ -171,6 +171,7 @@ impl Capture {
 /// Read-only access for the host to map configured roots to local paths.
 /// No path received from a remote peer may be passed as a root.
 impl Source {
+    pub fn scope(&self) -> &Scope { &self.scope }
     pub fn root(&self, id: &str) -> Option<&Path> {
         self.roots.get(id).map(PathBuf::as_path)
     }

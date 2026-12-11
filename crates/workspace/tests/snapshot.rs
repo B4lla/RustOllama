@@ -431,3 +431,63 @@ fn scoped_store_quota_failure_leaves_stage_uncertain() {
     assert_eq!(ok(store.usage()),(0,0));
     assert_eq!(m.uncertain_stage(),Some(&stage));
 }
+
+#[test]
+fn change_batches_keep_events_during_capture_and_require_publication() {
+    use ai_workspace::sync::changes::{Coordinator,Event};
+    use snapshot::source::Source as LocalSource;
+    let a=dir();
+    ok(fs::write(a.path().join("a"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),a.path().to_path_buf())]),vec![],true));
+    let mut c=ok(Coordinator::new(scope(),vec!["code".into()],None,0,10,30,20));
+    assert_eq!(c.due_at(),Some(10));
+    assert!(ok(c.take_due(9)).is_none());
+    let Some(ticket)=ok(c.take_due(10)) else {panic!("missing ticket")};
+    assert!(ticket.full_rescan());
+    let first=ok(c.capture(&ticket,&source,None,[20;32],true));
+    ok(c.event(11,1,Event::Changed(Path{root:"code".into(),relative:"a".into()})));
+    ok(c.event(12,2,Event::Changed(Path{root:"code".into(),relative:"a".into()})));
+    assert!(c.due_at().is_none());
+    assert_eq!(c.acknowledge(13,&ticket,&first,first.revision().hash(),false),Err(Error::Evidence));
+    ok(c.acknowledge(14,&ticket,&first,first.revision().hash(),true));
+    assert_eq!(c.due_at(),Some(22));
+    ok(fs::write(a.path().join("a"),b"next"));
+    let Some(next)=ok(c.take_due(22)) else {panic!("missing second ticket")};
+    assert!(!next.full_rescan());
+    assert_eq!(next.paths().len(),1);
+    let capture=ok(c.capture(&next,&source,Some(first.revision()),[21;32],true));
+    assert_eq!(capture.delta().map(|d|d.changes.len()),Some(1));
+    ok(c.acknowledge(23,&next,&capture,capture.revision().hash(),true));
+    assert_eq!(c.head(),Some(capture.revision().hash()));
+    assert!(c.due_at().is_none());
+}
+#[test]
+fn change_gap_overflow_and_retry_require_full_observation() {
+    use ai_workspace::sync::changes::{Coordinator,Event};
+    let mut c=ok(Coordinator::new(scope(),vec!["code".into()],None,0,10,30,20));
+    let Some(first)=ok(c.take_due(10)) else {panic!("missing ticket")};
+    assert_eq!(c.retry(11,&first,false),Err(Error::Evidence));
+    ok(c.retry(12,&first,true));
+    assert_eq!(c.due_at(),Some(32));
+    ok(c.event(13,3,Event::Overflow));
+    assert_eq!(c.event(14,3,Event::Reconnected),Err(Error::Stale));
+    assert!(ok(c.take_due(31)).is_none());
+    let Some(next)=ok(c.take_due(32)) else {panic!("missing retry")};
+    assert!(next.full_rescan());
+    assert_eq!(c.retry(33,&first,true),Err(Error::Stale));
+    ok(c.watcher_restarted(34));
+    ok(c.event(35,1,Event::Reconnected));
+    ok(c.retry(36,&next,true));
+    assert_eq!(c.due_at(),Some(56));
+}
+#[test]
+fn change_debounce_is_bounded_under_continuous_events() {
+    use ai_workspace::sync::changes::{Coordinator,Event};
+    let mut c=ok(Coordinator::new(scope(),vec!["code".into()],None,0,10,30,20));
+    for n in 1..=4 {
+        ok(c.event(n*7,n,Event::Changed(Path{root:"code".into(),relative:"a".into()})));
+    }
+    assert_eq!(c.due_at(),Some(30));
+    assert!(ok(c.take_due(29)).is_none());
+    assert!(ok(c.take_due(30)).is_some());
+}
