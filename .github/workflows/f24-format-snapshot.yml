@@ -1,0 +1,64 @@
+name: F24 complete rustfmt snapshot
+on:
+  push:
+    branches: [feature/f24-experiment-campaign]
+    paths: ['.github/workflows/f24-format-snapshot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: 1
+            paths: '["crates/performance/src/experiments/campaign/adapter.rs","crates/performance/src/experiments/campaign/backend.rs","crates/performance/src/experiments/campaign/capacity.rs","crates/performance/src/experiments/campaign/codec.rs"]'
+          - group: 2
+            paths: '["crates/performance/src/experiments/campaign/collector.rs","crates/performance/src/experiments/campaign/integration.rs","crates/performance/src/experiments/campaign/provenance.rs"]'
+          - group: 3
+            paths: '["crates/performance/src/experiments/campaign/registry.rs","crates/performance/src/experiments/campaign/runner.rs","crates/performance/src/experiments/campaign/sqlite.rs"]'
+          - group: 4
+            paths: '["crates/performance/src/experiments/campaign/trial.rs","crates/performance/src/experiments/campaign.rs"]'
+          - group: 5
+            paths: '["crates/performance/src/experiments/strategy_state/data_parallel.rs","crates/performance/src/experiments/strategy_state/draft_selection.rs","crates/performance/src/experiments/strategy_state/kv_execution.rs","crates/performance/src/experiments/strategy_state/moe_cache.rs"]'
+          - group: 6
+            paths: '["crates/performance/src/experiments/strategy_state/moe_routing.rs","crates/performance/src/experiments/strategy_state/pipeline.rs","crates/performance/src/experiments/strategy_state/placement.rs"]'
+          - group: 7
+            paths: '["crates/performance/src/experiments/strategy_state/prefill_decode.rs","crates/performance/src/experiments/strategy_state/spec_execution.rs","crates/performance/src/experiments/strategy_state.rs","crates/performance/src/experiments.rs"]'
+          - group: 8
+            paths: '["crates/performance/tests/experiment_campaign_registry.rs"]'
+          - group: 9
+            paths: '["crates/performance/tests/experiment_strategy_state.rs","crates/performance/tests/experiments.rs"]'
+          - group: 10
+            paths: '["bins/ai-daemon/src/f24_startup.rs","crates/persistence/src/f24.rs","crates/runtime-llamacpp/src/f24_receipts/hybrid.rs"]'
+          - group: 11
+            paths: '["crates/runtime-llamacpp/src/f24_receipts/independent.rs","crates/runtime-llamacpp/src/f24_receipts/specialized.rs","crates/runtime-llamacpp/src/f24_receipts.rs","crates/runtime-llamacpp/src/lib.rs"]'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned rustfmt
+        run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt
+      - name: Format disposable checkout
+        run: cargo +1.85.1 fmt --all
+      - name: Export complete source files with independent SHA-256
+        env:
+          F24_PATHS: ${{ matrix.paths }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib
+          for name in json.loads(os.environ["F24_PATHS"]):
+              path = pathlib.Path(name)
+              data = path.read_bytes()
+              encoded = base64.b64encode(data).decode("ascii")
+              chunks = [encoded[i:i+768] for i in range(0, len(encoded), 768)]
+              print(f"F24_BEGIN {name} {len(data)} {hashlib.sha256(data).hexdigest()} {len(chunks)}")
+              for i, chunk in enumerate(chunks):
+                  print(f"F24_CHUNK {i} {chunk}")
+              print(f"F24_END {name}")
+          PY
+      - name: Verify rustfmt in disposable checkout
+        run: cargo +1.85.1 fmt --all -- --check
