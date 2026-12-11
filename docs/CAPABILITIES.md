@@ -130,3 +130,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: CLI acquire enlaza consulta, selección/consentimiento, cuota, job estable, reanudación explícita, rangos con redirects revisados y publicación CAS inerte; no scheduler/daemon/UI/validación real.
 
 - F17: preparación de traslado CAS no destructiva con copia verificada y CLI interactiva, preserva identidad/versiones; switch autoritativo y runtime pendientes.
+
+- F17: CLI hardware-fit con requisitos host/device de evidencia exacta, comparación por equipo, contexto y faltantes, resultado condicional; sin benchmark/probe ni reserva real.

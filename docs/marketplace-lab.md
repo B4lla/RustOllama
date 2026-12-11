@@ -116,3 +116,7 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Preparación de cambio de almacenamiento
 
 `model-store-probe copy-library SOURCE DEST OWNER_HASH LIBRARY_HASH MAX_ITEMS MAX_BYTES MIN_FREE_BYTES NONCE_SHA` revisa y copia una biblioteca privada a destino vacío/subconjunto exacto, bajo ambos locks, preservando manifests y tags. Terminal interactiva; origen intacto, ningún cambio de binding. Requiere consumidores externos quiescentes, no staging/descargas activos ni ledger GC; se permite nueva revisión de copia parcial tras fallo. El cambio efectivo de ubicación requiere autoridad host/PR #1.
+
+## Requisitos de hardware y compatibilidad
+
+`model-store-probe hardware-fit ROOT OWNER_HASH LIBRARY_HASH MAX_ITEMS MANIFEST_SHA CONFIG_JSON` compara modelo local rehashado con perfiles de hasta 32 equipos. JSON estricto con `context_tokens`, `devices`, cada uno con `id`, `runtime_sha256`, `capacity` y `measurement` opcionales (ver --help). Requisitos y faltantes de RAM host/device sólo a partir de evidencia exacta aportada por operador, sin sumar pools compartidos. No mide ni detecta hardware, no reserva recursos, no recomienda cargar automáticamente.
