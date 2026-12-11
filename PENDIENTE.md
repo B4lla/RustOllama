@@ -417,3 +417,5 @@ F14 worker recovery: privileged offline recovery path and fail-closed admission 
 
 ### F14 perfiles — validación
 - Cuatro pruebas escritas, no ejecutadas; ver docs/evidence/f14-claude-profile-catalog/closure.md.
+
+F14 perfiles: fencing de snapshot persistido y exclusión de home que englobe Journal; pruebas de selección, drift/gasto y reserva pendiente escritas, no ejecutadas.

@@ -106,3 +106,5 @@ F14 Linux human endpoint: three native local socket test functions written, not 
 F14 worker recovery/time follow-up: two mock tests written, not executed. See docs/evidence/f14-claude-linux-endpoint/recovery.md.
 
 F14 profile catalogue: four persistence/identity tests written, not executed. No real login/daemon/UI. See docs/evidence/f14-claude-profile-catalog/closure.md.
+
+F14 profile selection: four additional test functions written, not executed. See docs/evidence/f14-claude-profile-catalog/selection.md.

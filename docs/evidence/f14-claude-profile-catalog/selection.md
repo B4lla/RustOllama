@@ -1,0 +1,3 @@
+
+# F14: profile selection validation and metadata fencing
+The catalogue detects changed committed metadata before mutation/selection and refuses a profile home containing the journal root. Selection tests exercise exact preflight with a nonexecuted file fixture, double native observation and transfer of the cooperative lease; negative tests cover charge, account generation drift, metadata replacement and pending reservation. Four test functions written, not executed. No new dependencies/SQL. Same-user races, ACL, native authorization and Windows durability remain external. Test: cargo test -p ai-provider-gateway --lib claude::manual::native::catalog.

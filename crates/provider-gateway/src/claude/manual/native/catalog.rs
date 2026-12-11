@@ -8,6 +8,7 @@ use super::super::{EpochId,authorization::{self,Authority,Pin},config_review,
 use ai_domain::OwnerId;
 use crate::{AccountId,AccountKey,ProviderId,Scope};
 use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
 
 const NAME:&str="claude-profiles-v1.json";
@@ -57,6 +58,16 @@ fn checked_file(root:&Path,path:&Path)->Result<bool,Error>{
     }
     Ok(true)
 }
+fn read_catalog(root:&Path)->Result<Option<Vec<u8>>,Error>{
+    let path=root.join(NAME);
+    if !checked_file(root,&path)?{return Ok(None);}
+    let mut raw=Vec::new();
+    File::open(&path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
+        .read_to_end(&mut raw).map_err(|_|Error::Io)?;
+    if raw.is_empty()||raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+    Ok(Some(raw))
+}
+fn fingerprint(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
 fn available(journal:&Journal)->Result<(),Error>{
     match journal.pending(){
         Ok(false)=>Ok(()),Ok(true)=>Err(Error::Busy),Err(_)=>Err(Error::Uncertain),
@@ -66,35 +77,35 @@ fn available(journal:&Journal)->Result<(),Error>{
 /// same journal concurrently. Never open separate roots for the same daemon.
 /// OS ACLs and hostile same-user replacement are external security gates.
 pub struct Catalog{
-    journal:Journal,owner:OwnerId,profiles:Profiles,fault:bool,
+    journal:Journal,owner:OwnerId,profiles:Profiles,committed:Option<[u8;32]>,fault:bool,
 }
 impl Catalog{
     pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
         available(&journal)?;
         let root=journal.root();root_check(root)?;
         if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
-        let mut profiles=Profiles::new();let path=root.join(NAME);
-        if checked_file(root,&path)?{
-            let mut raw=Vec::new();
-            File::open(&path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
-                .read_to_end(&mut raw).map_err(|_|Error::Io)?;
-            if raw.is_empty()||raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
-            let data:Document=serde_json::from_slice(&raw).map_err(|_|Error::Corrupt)?;
+        let mut profiles=Profiles::new();let raw=read_catalog(root)?;
+        if let Some(raw)=raw.as_ref(){
+            let data:Document=serde_json::from_slice(raw).map_err(|_|Error::Corrupt)?;
             if data.version!=1||data.profiles.len()>MAX_PROFILES{return Err(Error::Corrupt);}
             if data.owner!=owner.as_str(){return Err(Error::Identity);}
             for item in data.profiles{
                 let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,
                     account:AccountId::parse(&item.account).map_err(|_|Error::Corrupt)?};
-                profiles.register(Profile::new(key,&item.home,&item.config,&item.temp)?)?;
+                let profile=Profile::new(key,&item.home,&item.config,&item.temp)?;
+                if root.starts_with(&profile.home){return Err(Error::Path);}
+                profiles.register(profile)?;
             }
         }
-        Ok(Self{journal,owner,profiles,fault:false})
+        let committed=raw.as_deref().map(fingerprint);
+        Ok(Self{journal,owner,profiles,committed,fault:false})
     }
     fn ready(&self)->Result<(),Error>{
         if self.fault{return Err(Error::Uncertain);}
         available(&self.journal)?;
         root_check(self.journal.root())?;
         if checked_file(self.journal.root(),&self.journal.root().join(STAGING))?{return Err(Error::Uncertain);}
+        if read_catalog(self.journal.root())?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
         Ok(())
     }
     fn identity(&self,key:&AccountKey)->Result<(),Error>{
@@ -108,6 +119,7 @@ impl Catalog{
     }
     pub fn register(&mut self,profile:Profile)->Result<(),Error>{
         self.ready()?;self.identity(profile.account())?;
+        if self.journal.root().starts_with(&profile.home){return Err(Error::Path);}
         let mut next=self.profiles.clone();next.register(profile)?;
         self.commit(next)
     }
@@ -137,7 +149,7 @@ impl Catalog{
             file.write_all(&raw).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;
             drop(file);
             root_check(root)?;
-            checked_file(root,&path)?;
+            if read_catalog(root)?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
             if !checked_file(root,&staged)?{return Err(Error::Uncertain);}
             fs::rename(&staged,&path).map_err(|_|Error::Io)?;
             #[cfg(unix)]
@@ -146,7 +158,7 @@ impl Catalog{
             Ok(())
         })();
         if let Err(e)=result{self.fault=true;return Err(e);}
-        self.profiles=next;Ok(())
+        self.committed=Some(fingerprint(&raw));self.profiles=next;Ok(())
     }
     /// Explicit exact selection from a fresh trusted native observation.
     /// No account rotation, saved login state, API or extra-charge fallback.
@@ -253,5 +265,87 @@ mod tests{
         opts.open(root.join(NAME)).unwrap().write_all(b"{").unwrap();
         assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Corrupt)));
         assert_eq!(fs::read(root.join(NAME)).unwrap(),b"{");
+    }
+
+    fn observed(root:&Path)->authorization::AccountObservation{
+        use super::super::super::{Target,Verified};
+        use crate::{AccountSnapshot,AccountState,Billing};
+        use ai_domain::{ConversationId,EvidenceId,WorkspaceId};
+        let exe=root.join("claude.exe");fs::write(&exe,b"not executed fixture").unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let workspace=root.join("workspace");fs::create_dir(&workspace).unwrap();
+        let evidence=|s:&str|EvidenceId::parse(s).unwrap();
+        let scope=Scope{owner:owner(),workspace:WorkspaceId::parse("workspace").unwrap(),
+            project:None,conversation:ConversationId::parse("conversation").unwrap()};
+        let target=Target::new(exe.clone(),workspace,"fixture".into(),super::super::binary_sha256(&exe).unwrap(),[2;32]).unwrap();
+        let verified=Verified{target,account:AccountSnapshot{key:key("first"),scope,state:AccountState::Active,
+            billing:Billing::Subscription,valid_until_ms:100},
+            official_binary:evidence("binary"),permitted_interactive_use:evidence("terms"),
+            subscription_no_extra_charge:evidence("billing"),effective_config_review:evidence("config"),
+            workspace_review:evidence("workspace-review"),observed_at_ms:1,valid_until_ms:80};
+        authorization::AccountObservation{verified,generation:1,login_binding:evidence("login"),
+            isolation_evidence:evidence("isolation"),login:authorization::NativeLogin::OfficialIsolated,
+            charge:authorization::Charge::VerifiedNoExtraCharge,observed_at_ms:1,valid_until_ms:80}
+    }
+    struct Source{observation:authorization::AccountObservation,calls:usize,drift:bool}
+    impl Authority for Source{
+        fn current(&mut self,_:&AccountKey,_:&Scope)->Result<authorization::AccountObservation,authorization::Error>{
+            self.calls+=1;
+            let mut v=self.observation.clone();
+            if self.drift&&self.calls>1{v.generation+=1;}
+            Ok(v)
+        }
+    }
+    #[test]
+    fn exact_selection_retains_lease_and_rechecks_authorization(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();
+        let v=observed(&root);let scope=v.verified.account.scope.clone();
+        let selected=c.select(&key("first"),&scope,Source{observation:v,calls:0,drift:false},||Ok(2)).unwrap();
+        assert_eq!(selected.account(),&key("first"));assert_eq!(selected.authority.calls,2);
+        assert!(Journal::open(&root).is_err());drop(selected);
+        assert!(Journal::open(&root).is_ok());
+    }
+    #[test]
+    fn selection_refuses_authorization_drift_and_extra_charge(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();
+        let mut v=observed(&root);let scope=v.verified.account.scope.clone();
+        assert!(matches!(c.select(&key("first"),&scope,Source{observation:v.clone(),calls:0,drift:true},||Ok(2)),
+            Err(Error::Authorization(authorization::Error::Identity))));
+        let c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        v.charge=authorization::Charge::AdditionalCharge;
+        assert!(matches!(c.select(&key("first"),&scope,Source{observation:v,calls:0,drift:false},||Ok(2)),
+            Err(Error::Authorization(authorization::Error::Billing))));
+    }
+    #[test]
+    fn changed_committed_metadata_cannot_be_overwritten(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();
+        let mut changed=fs::read(root.join(NAME)).unwrap();changed.push(b' ');
+        fs::write(root.join(NAME),&changed).unwrap();
+        assert_eq!(c.remove(&key("first")),Err(Error::Uncertain));
+        assert_eq!(fs::read(root.join(NAME)).unwrap(),changed);
+    }
+    #[test]
+    fn pending_session_blocks_catalog_and_ancestor_profile_is_rejected(){
+        use super::super::super::{Review,AttemptId};
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let config=root.join("config");let temp=root.join("temp");
+        fs::create_dir(&config).unwrap();fs::create_dir(&temp).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert_eq!(c.register(Profile::new(key("first"),&root,&config,&temp).unwrap()),Err(Error::Path));
+        drop(c);
+        let mut journal=Journal::open(&root).unwrap();
+        let review=Review{epoch:EpochId::parse("epoch").unwrap(),attempt:AttemptId::parse("attempt").unwrap(),
+            serial:1,verified:observed(&root).verified,expires_at_ms:20};
+        journal.reserve(&review).unwrap();drop(journal);
+        assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Busy)));
     }
 }
