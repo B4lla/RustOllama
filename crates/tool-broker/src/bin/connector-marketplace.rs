@@ -2,12 +2,13 @@
 //! tool execution. Registry network effects are feature-gated, interactive
 //! and explicitly reviewed per DNS and HTTPS request.
 use ai_domain::{ConversationId,OwnerId,ProjectId,WorkspaceId};
-use ai_tool_broker::{Scope,connectors::INITIAL_CATALOG,marketplace_catalog::{self as m,Catalog,Filter,Origin,Channel,Risk,Freshness}};
+use ai_tool_broker::{Scope,marketplace_catalog::{self as m,Catalog,Filter,Origin,Channel,Risk,Freshness}};
 use serde_json::{Value,json};
 use std::{error::Error,io::{self,Read},process::ExitCode,time::{SystemTime,UNIX_EPOCH}};
 type Result<T>=std::result::Result<T,Box<dyn Error>>;
 const HELP:&str="\
 connector-marketplace initial\n\
+connector-marketplace initial-draft ID\n\
 connector-marketplace catalog OWNER WORKSPACE PROJECT|- CONVERSATION SHA256 FETCHED_MS EXPIRES_MS [filters] (JSON stdin)\n\
   --query TEXT --origin curated|registry|imported --channel remote-http|local-stdio --risk read-only|may-write|destructive|unknown\n\
 connector-marketplace registry OWNER WORKSPACE PROJECT|- CONVERSATION SEARCH (feature registry-http-lab; interactive)\n\
@@ -129,8 +130,13 @@ fn run()->Result<Option<Value>>{
     match args.as_slice(){
         []=>{println!("{HELP}");Ok(None)},
         [cmd] if cmd=="--help"=>{println!("{HELP}");Ok(None)},
-        [cmd] if cmd=="initial"=>Ok(Some(json!({"source":"initial_labels","entries":INITIAL_CATALOG.iter().map(|id|
-            json!({"id":id,"setup_required":true,"endpoint":null,"trust":"unverified","installation":"unknown","connection":"unknown"})).collect::<Vec<_>>()}))),
+        [cmd] if cmd=="initial"=>Ok(Some(json!({"source":"documented_initial_profiles","entries":m::initial::PROFILES.iter().map(|p|
+            json!({"profile":p,"setup_required":true,"trust":"unverified","installation":"unknown","connection":"unknown"})).collect::<Vec<_>>()}))),
+        [cmd,id] if cmd=="initial-draft"=>{
+            let entry=m::initial::draft(id).map_err(catalog_error)?;
+            Ok(Some(json!({"entry":entry,"digest":hex(m::entry_digest(&entry).map_err(catalog_error)?),
+                "trust":"unverified","installation":"unknown","connection":"unknown","review_required":true})))
+        },
         [cmd,rest @ ..] if cmd=="catalog"=>Ok(Some(catalog(rest)?)),
         [cmd,rest @ ..] if cmd=="registry"=>{
             #[cfg(feature="registry-http-lab")]
