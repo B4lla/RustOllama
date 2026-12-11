@@ -5,7 +5,7 @@
 use crate::{
     rpc_admission::{self, ActiveSnapshot, NodeAllocation, ReservationReceipt, ReviewedPlan},
     rpc_journal::{self, Journal},
-    rpc_supervisor::{NodeState, Phase, Policy, RunId},
+    rpc_supervisor::{End, NodeState, Phase, Policy, RunId},
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -240,6 +240,13 @@ pub struct ScheduleBinding {
     pub model: crate::distributed::Digest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledOutcome {
+    Success,
+    Failed,
+    Cancelled,
+}
+
 fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -440,6 +447,37 @@ impl RunStore {
 
     pub fn schedule(&self, id: RunId) -> Result<Option<ScheduleBinding>, Error> {
         inspect_schedule(&self.runs.join(component(id)?), id)
+    }
+
+    /// Recover only a durable, fully released historical result. Neither an
+    /// absent journal nor a timeout counts as completion. The partial
+    /// acquisition release path has no successful inference outcome.
+    pub fn schedule_completion(
+        &self,
+        id: RunId,
+    ) -> Result<(ScheduleBinding, ScheduledOutcome), Error> {
+        let path = self.runs.join(component(id)?);
+        let binding = inspect_schedule(&path, id)?.ok_or(Error::Invalid)?;
+        if inspect_release(&path, id)?.is_some() {
+            return Ok((binding, ScheduledOutcome::Failed));
+        }
+        let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
+        if view.id != id
+            || view.phase != Phase::Terminal
+            || view
+                .nodes
+                .iter()
+                .any(|node| node.state != NodeState::Absent || node.absence.is_none())
+        {
+            return Err(Error::Unresolved);
+        }
+        let outcome = match view.end {
+            Some(End::Completed) => ScheduledOutcome::Success,
+            Some(End::Cancelled) => ScheduledOutcome::Cancelled,
+            Some(_) => ScheduledOutcome::Failed,
+            None => return Err(Error::Invalid),
+        };
+        Ok((binding, outcome))
     }
 
     /// Persist the attempt marker *before* any external reservation. An

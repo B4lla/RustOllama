@@ -215,3 +215,11 @@ incluidos terminales y reconciliados: no admite otro run para la misma
 ocurrencia. La identidad no constituye permiso ni restaura todo el scheduler.
 Una interrupción durante escritura deja intento bloqueado; archivos inválidos
 se rechazan. El host conserva la obligación de restaurar estado F16 y autoridad.
+
+La consulta schedule_completion sólo devuelve un resultado cuando la totalidad
+está liberada: journal terminal con evidencia positiva o manifiesto de
+liberación completo (fallo, nunca éxito). reconcile_recovered permite
+restaurar la ocurrencia terminal en un scheduler reconstruido con el mismo
+scope, revisión, política y modelo, sin recuperar permisos ni relanzar.
+Rechaza otras leases/revisiones y permite repetición idempotente. Se añade
+regresión de adquisición interrumpida, liberación y reconstrucción del scheduler.

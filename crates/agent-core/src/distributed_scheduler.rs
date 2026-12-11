@@ -8,8 +8,8 @@ use ai_runtime_llamacpp::{
     rpc_admission::{Peer, ReservationReceipt, ReviewedPlan},
     rpc_journal::{DispatchUnconfirmed, DriveReport, Event},
     rpc_node_control::{self, ManagedRun, RemoteReceipt},
-    rpc_store::{self, PendingRun, RunStore, ScheduleBinding},
-    rpc_supervisor::{Absence, End, Intent, NodeState, Phase, Policy, View},
+    rpc_store::{self, PendingRun, RunStore, ScheduleBinding, ScheduledOutcome},
+    rpc_supervisor::{Absence, End, Intent, NodeState, Phase, Policy, RunId, View},
 };
 use ai_tool_broker::Scope;
 use sha2::{Digest as _, Sha256};
@@ -263,4 +263,27 @@ impl ScheduledRun {
         };
         Ok(scheduler.reconcile(&self.scope, &self.lease, outcome, true)?)
     }
+}
+
+
+/// Restore a released occurrence into a reconstructed scheduler. Requires
+/// the exact authenticated scope, historical job revision and model pin.
+/// Does not resume a live run or confer any permission to dispatch it.
+pub fn reconcile_recovered(
+    store: &RunStore,
+    scheduler: &mut Scheduler,
+    scope: &Scope,
+    id: RunId,
+    model: Digest,
+) -> Result<(), Error> {
+    let (binding, outcome) = store.schedule_completion(id)?;
+    if binding.scope != scope_digest(scope) || binding.model != model {
+        return Err(Error::Binding);
+    }
+    let outcome = match outcome {
+        ScheduledOutcome::Success => Outcome::Success,
+        ScheduledOutcome::Failed => Outcome::Failure,
+        ScheduledOutcome::Cancelled => Outcome::Cancelled,
+    };
+    Ok(scheduler.restore_distributed_result(scope, &binding, outcome)?)
 }

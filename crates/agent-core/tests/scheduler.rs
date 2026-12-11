@@ -324,7 +324,7 @@ fn running_authorization_never_renews_and_rejects_stale_lease() {
 #[cfg(all(unix, feature = "agent-distributed-lab"))]
 mod distributed {
     use super::*;
-    use ai_agent_core::distributed_scheduler::{Claim, ScheduledAdmission};
+    use ai_agent_core::distributed_scheduler::{Claim, ScheduledAdmission, reconcile_recovered};
     use ai_runtime_llamacpp::{
         distributed::{Backend, LinkReceipt, Workload},
         placement_search::{
@@ -332,7 +332,7 @@ mod distributed {
             TrafficEstimate,
         },
         rpc_admission::{Inputs, Peer, ReviewedPlan, review},
-        rpc_store::RunStore,
+        rpc_store::{ReleasedAllocation, ReservationRelease, RunStore},
         rpc_supervisor::RunId,
     };
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -488,5 +488,55 @@ mod distributed {
             ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan).is_err()
         );
         assert_eq!(q.state(&s, "a", 10), Ok(State::Unknown));
+    }
+
+    #[test]
+    fn released_occurrence_cannot_replay_after_scheduler_restart() {
+        let (s, mut q, j) = setup();
+        q.advance(10).unwrap();
+        let a = auth(&s, &j);
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let plan = plan();
+        let admission =
+            ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan).unwrap();
+        drop(admission);
+        let binding = store.schedule(plan.id()).unwrap().unwrap();
+        assert_eq!(binding.job, "a");
+        assert_eq!(binding.due_ms, 10);
+        assert!(store.schedule_completion(plan.id()).is_err());
+        let release = ReservationRelease {
+            version: 1,
+            id: plan.id(),
+            review: plan.review(),
+            released: plan
+                .allocations()
+                .iter()
+                .map(|allocation| ReleasedAllocation {
+                    allocation: allocation.clone(),
+                    reservation_absence: [50; 32],
+                    grant_absence: [51; 32],
+                    acquisition_fenced: [52; 32],
+                })
+                .collect(),
+        };
+        store.reconcile_pending(&release).unwrap();
+        drop(store);
+        let mut store = RunStore::open(root.path()).unwrap();
+        let (s, mut fresh, j) = setup();
+        fresh.advance(10).unwrap();
+        let a = auth(&s, &j);
+        assert!(store.check_admission().is_ok());
+        assert!(
+            ScheduledAdmission::prepare(&mut store, &mut fresh, &s, claim([1; 32]), &a, &plan)
+                .is_err()
+        );
+        assert_eq!(fresh.state(&s, "a", 10), Ok(State::Pending));
+        assert!(reconcile_recovered(&store, &mut fresh, &s, plan.id(), [99; 32]).is_err());
+        reconcile_recovered(&store, &mut fresh, &s, plan.id(), [1; 32]).unwrap();
+        reconcile_recovered(&store, &mut fresh, &s, plan.id(), [1; 32]).unwrap();
+        assert_eq!(fresh.state(&s, "a", 10), Ok(State::Failed));
+        assert!(fresh.ready(&s).unwrap().is_empty());
     }
 }
