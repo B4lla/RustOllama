@@ -154,3 +154,5 @@ F14 scoped supervisor custody journal integration implemented; no tests/build ex
 F14 single-use cgroup launch capability and PTY stdio ownership implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/launch-custody.md.
 
 F14 Linux platform composition implemented; no tests/build executed by request. Atomic launcher remains unimplemented. See docs/evidence/f14-claude-ipc-wire/linux-platform.md.
+
+F14 supervisor local typed terminal action path implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/local-supervisor-input.md.

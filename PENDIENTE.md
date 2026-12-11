@@ -472,3 +472,5 @@ F14: journal de custodia acotado prestado por Supervisor en prepare/observe dura
 F14: capacidad de lanzamiento cgroup de un solo uso, stop ante ACK de spawn perdido y comprobación de miembro vivo; slave PTY entrega stdio por ownership. Falta lanzador atómico y delegación exclusiva comprobada; no confundir con spawn real. Sin pruebas/build.
 
 F14 Linux: Platform opt-in compone PTY+cgroup+journal+Panel, prepare/resume/grant/revoke/stop/observe con correlación y liberación independiente. Falta implementador AtomicLauncher real (spawn suspendido, controlling tty, delegación), autenticación, entrada UI real y ConPTY. Sólo desarrollo sin pruebas/build.
+
+F14: ruta local tipada supervisor/host/Platform para tecla y resize, preflight y grant exactos y fallo conservador; pendiente conexión al worker con autenticación de evento nativo y UI, AtomicLauncher real. No compilar/pruebas por petición explícita.

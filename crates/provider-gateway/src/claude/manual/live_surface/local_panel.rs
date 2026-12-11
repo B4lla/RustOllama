@@ -12,6 +12,24 @@ pub enum Key{
     Text(char),Enter,Backspace,Tab,Escape,Up,Down,Left,Right,
     Home,End,Delete,PageUp,PageDown,Interrupt,EndOfInput,
 }
+/// Trusted in-process events only. Deliberately no serde or Debug: a key
+/// may contain sensitive login input. The broker authenticates the native
+/// event before any of these values may be passed to the supervisor.
+pub enum LocalAction {
+    Key(Key),
+    Resize { rows:u16, cols:u16 },
+}
+impl LocalAction {
+    pub fn valid(&self)->bool {
+        match self {
+            Self::Key(Key::Text(c))=>!c.is_control(),
+            Self::Key(_)=>true,
+            Self::Resize{rows,cols}=>*rows>0&&*rows<=80&&*cols>0&&*cols<=240,
+        }
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum LocalResult { Key(WriteProgress), Resized }
 impl Key{
     fn encode(self,buf:&mut [u8;8])->Result<&[u8],Error>{
         let fixed:&[u8]=match self{

@@ -6,7 +6,7 @@ use super::{End,Handoff,ProcessRef,Review,SpawnProof,Verified};
 use super::host::Platform;
 use super::journal::{CustodyJournal,Lifecycle};
 use super::linux_cgroup::{Custody,Population};
-use super::live_surface::{Clock,Phase,WriteProgress,local_panel::{Key,Panel,Painter},
+use super::live_surface::{Clock,Phase,WriteProgress,local_panel::{Key,Panel,Painter,LocalAction,LocalResult},
     linux_pty::{Master,Pair,Size,Slave}};
 use super::native::Prepared;
 use super::supervisor::{BackendError,Isolation,Launch,Observation};
@@ -59,14 +59,14 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> LinuxPlatform<L,C,V>{
     }
     /// Trusted local input only. Physical authentication is a prerequisite,
     /// not something a sequence number or this Rust API establishes.
-    pub fn human_key(&mut self,binding:&Binding,sequence:u64,key:Key)->Result<WriteProgress,BackendError>{
+    fn human_key(&mut self,binding:&Binding,sequence:u64,key:Key)->Result<WriteProgress,BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
         if a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
         a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
         a.panel.as_mut().ok_or(BackendError::Unavailable)?.key(binding,sequence,key)
             .map_err(|_|BackendError::UnknownEffect)
     }
-    pub fn resize(&mut self,binding:&Binding,size:Size)->Result<(),BackendError>{
+    fn resize(&mut self,binding:&Binding,size:Size)->Result<(),BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
         if a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
         a.panel.as_mut().ok_or(BackendError::Unavailable)?.resize(binding,size,&mut self.painter)
@@ -179,6 +179,17 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
         a.panel.as_mut().ok_or(BackendError::Unavailable)?.grant(binding,until_ms)
             .map_err(|_|BackendError::UnknownEffect)
+    }
+    fn local_terminal(&mut self,binding:&Binding,sequence:u64,action:LocalAction)
+        ->Result<LocalResult,BackendError>{
+        match action{
+            LocalAction::Key(key)=>self.human_key(binding,sequence,key).map(LocalResult::Key),
+            LocalAction::Resize{rows,cols}=>{
+                let size=Size::new(rows,cols).map_err(|_|BackendError::Unavailable)?;
+                self.resize(binding,size)?;
+                Ok(LocalResult::Resized)
+            }
+        }
     }
     fn terminal_revoke(&mut self,review:&Review)->Result<(),BackendError>{self.close_panel(review)}
     fn stop(&mut self,review:&Review,process:Option<&ProcessRef>)->Result<(),BackendError>{

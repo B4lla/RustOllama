@@ -6,6 +6,7 @@ use super::{AttemptId, Confirmation, End, EpochId, Error as GateError, Gate, Han
 use ai_domain::EvidenceId;
 use super::journal::{self, Journal, CustodyJournal};
 use super::terminal_access::{self as terminal, Binding, Access};
+use super::live_surface::local_panel::{LocalAction,LocalResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Gate(GateError), Backend, Isolation, Correlation, Busy, Clock, Uncertain, Journal(journal::Error), RecoveryRequired }
@@ -101,6 +102,10 @@ pub trait Host {
     fn terminal_revoke(&mut self, _review: &Review) -> Result<(), BackendError> {
         Err(BackendError::Unavailable)
     }
+    /// Trusted local terminal gesture; not an IPC, tool, or model action.
+    /// The caller must already authenticate the native event. Default deny.
+    fn local_terminal(&mut self, _binding:&Binding, _sequence:u64, _action:LocalAction)
+        -> Result<LocalResult,BackendError> { Err(BackendError::Unavailable) }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
     /// Recovery receives historical identity, never an authorization to adopt
     /// or signal that PID. Native host must verify its OS/boot/tree identity.
@@ -516,6 +521,45 @@ impl<H: Host> Supervisor<H> {
             }
         }
         Ok(())
+    }
+    /// Only the current confirmed interactive preview may receive a local
+    /// terminal gesture. Re-check live authorization/configuration and
+    /// exact native binding before each effect. Never return terminal bytes.
+    pub(super) fn local_terminal(&mut self, preview:&Preview, sequence:u64,
+        action:LocalAction, now:u64)->Result<LocalResult,Error>{
+        if sequence==0||!action.valid(){return Err(Error::Correlation);}
+        self.clock(now).map_err(|e|self.fail_stage(e))?;
+        if !self.terminal_required||!self.status().can_accept_human_input{
+            return Err(Error::Busy);
+        }
+        let (binding,until)={
+            let a=self.active.as_ref().ok_or(Error::Correlation)?;
+            if &a.preview!=preview{return Err(Error::Correlation);}
+            match (&a.terminal,a.terminal_access){
+                (Some(b),Some(Access::HumanOnly{until_ms}))=>(b.clone(),until_ms),
+                _=>return Err(Error::Isolation),
+            }
+        };
+        let live=match self.host.inspect(&preview.review.verified){
+            Ok(i) if i.valid()&&i==preview.isolation=>i,
+            _=>return Err(self.fail_stage(Error::Isolation)),
+        };
+        let now=self.staged_clock(now).map_err(|e|self.fail_stage(e))?;
+        if now>=until||self.gate.revalidate(&live.verified,now).is_err(){
+            return Err(self.fail_stage(Error::Isolation));
+        }
+        if !matches!(self.host.terminal_status(&preview.review),Ok(o) if o.granted(&binding,until)){
+            return Err(self.fail_stage(Error::Isolation));
+        }
+        let now=self.staged_clock(now).map_err(|e|self.fail_stage(e))?;
+        if now>=until{return Err(self.fail_stage(Error::Isolation));}
+        let result=match self.host.local_terminal(&binding,sequence,action){
+            Ok(result)=>result,
+            Err(_)=>return Err(self.fail_stage(Error::Uncertain)),
+        };
+        let now=self.staged_clock(now).map_err(|e|self.fail_stage(e))?;
+        if now>=until{return Err(self.fail_stage(Error::Uncertain));}
+        Ok(result)
     }
     fn terminal_sealed(&mut self, review: &Review) -> bool {
         let Some(binding) = self.active.as_ref().and_then(|a| a.terminal.clone()) else { return false; };

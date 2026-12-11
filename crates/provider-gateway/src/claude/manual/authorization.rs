@@ -3,6 +3,7 @@
 //! Only a trusted, authenticated local host may supply these observations.
 use super::{Handoff,ProcessRef,Review,SpawnProof,Verified};
 use super::journal::{Lifecycle,CustodyJournal};
+use super::live_surface::local_panel::{LocalAction,LocalResult};
 use super::supervisor::{BackendError,Host,Isolation,Launch,Observation};
 use super::terminal_access::{self as terminal,Binding};
 use ai_domain::EvidenceId;
@@ -192,6 +193,12 @@ impl<H:Host,A:Authority> Host for AuthorizedHost<H,A>{
         Ok(result)
     }
     fn terminal_revoke(&mut self,r:&Review)->Result<(),BackendError>{self.inner.terminal_revoke(r)}
+    fn local_terminal(&mut self,b:&Binding,sequence:u64,action:LocalAction)->Result<LocalResult,BackendError>{
+        self.check(&b.review.verified)?;
+        let result=self.inner.local_terminal(b,sequence,action)?;
+        self.check(&b.review.verified).map_err(|_|BackendError::UnknownEffect)?;
+        Ok(result)
+    }
     fn observe(&mut self,r:&Review)->Result<Observation,BackendError>{self.inner.observe(r)}
     fn observe_durable(&mut self,r:&Review,custody:&mut CustodyJournal<'_>)->Result<Observation,BackendError>{
         self.inner.observe_durable(r,custody)

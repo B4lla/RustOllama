@@ -3,6 +3,7 @@ use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::native::{Prepared, Profiles};
 use super::config_review;
 use super::journal::{Lifecycle,CustodyJournal};
+use super::live_surface::local_panel::{LocalAction,LocalResult};
 use super::terminal_access::{self as terminal, Binding};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
 
@@ -32,6 +33,8 @@ pub trait Platform {
     fn terminal_grant(&mut self, _binding: &Binding, _until_ms: u64)
         -> Result<terminal::Observation, BackendError> { Err(BackendError::Unavailable) }
     fn terminal_revoke(&mut self, _review: &Review) -> Result<(), BackendError> { Err(BackendError::Unavailable) }
+    fn local_terminal(&mut self,_binding:&Binding,_sequence:u64,_action:LocalAction)
+        ->Result<LocalResult,BackendError>{Err(BackendError::Unavailable)}
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
     fn reconcile(&mut self, review: &Review, _history: &Lifecycle) -> Result<Observation, BackendError> {
         self.observe(review)
@@ -152,6 +155,10 @@ impl<P: Platform> Host for PreparedHost<P> {
     }
     fn terminal_revoke(&mut self, review: &Review) -> Result<(), BackendError> {
         self.platform.terminal_revoke(review)
+    }
+    fn local_terminal(&mut self,binding:&Binding,sequence:u64,action:LocalAction)
+        ->Result<LocalResult,BackendError>{
+        self.platform.local_terminal(binding,sequence,action)
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         let result = self.platform.observe(review)?;
