@@ -169,6 +169,18 @@ impl SqliteAuthorityJournal {
         Ok((revision, Checkpoint::decode(&data)?))
     }
 
+    /// Read-only validation before opening the OS backend or changing the
+    /// persisted authority. Open repeats validation under the same lease.
+    pub(crate) async fn preflight(&self, expected_revision: u64, epoch: Hash, now: u64) -> Result<(), JournalError> {
+        if self.anchor.is_none() { return Err(JournalError::Anchor); }
+        let (revision, checkpoint) = self.load().await?;
+        if expected_revision != revision || now < checkpoint.clock_ms || checkpoint.epochs.contains(&epoch) {
+            return Err(JournalError::Stale);
+        }
+        if !valid(epoch) || checkpoint.epochs.len() >= MAX_EPOCHS { return Err(JournalError::Invalid); }
+        Ok(())
+    }
+
     async fn insert(&self, c: &Checkpoint) -> Result<(), JournalError> {
         let data = c.encode()?;
         if let Some(anchor) = &self.anchor {
@@ -217,7 +229,17 @@ pub struct DurableBroker {
 
 impl DurableBroker {
     pub async fn initialize(journal: SqliteAuthorityJournal, epoch: Hash, now: u64) -> Result<Self, JournalError> {
-        let broker = Broker::new(epoch, now)?;
+        Self::initialize_with_availability(journal, epoch, now, true).await
+    }
+
+    /// The product startup path never persists an initially enabled broker.
+    pub(crate) async fn initialize_suspended(journal: SqliteAuthorityJournal, epoch: Hash, now: u64) -> Result<Self, JournalError> {
+        Self::initialize_with_availability(journal, epoch, now, false).await
+    }
+
+    async fn initialize_with_availability(journal: SqliteAuthorityJournal, epoch: Hash, now: u64, available: bool) -> Result<Self, JournalError> {
+        let mut broker = Broker::new(epoch, now)?;
+        broker.available = available;
         let epochs = vec![epoch];
         journal.insert(&Checkpoint::capture(&broker, &epochs, None)).await?;
         Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None, push_outcome: None, native_terminal: None, flight: None })
@@ -226,13 +248,23 @@ impl DurableBroker {
     /// Requires a trusted expected revision and a fresh random epoch.
     /// No grant, nonce, process or review is reconstructed across restarts.
     pub async fn open(journal: SqliteAuthorityJournal, expected_revision: u64, epoch: Hash, now: u64) -> Result<Self, JournalError> {
+        Self::open_with_availability(journal, expected_revision, epoch, now, false).await
+    }
+
+    /// Persist the fresh epoch and disabled authority in the SAME CAS.
+    /// No intermediate enabled checkpoint, even if startup is interrupted.
+    pub(crate) async fn open_suspended(journal: SqliteAuthorityJournal, expected_revision: u64, epoch: Hash, now: u64) -> Result<Self, JournalError> {
+        Self::open_with_availability(journal, expected_revision, epoch, now, true).await
+    }
+
+    async fn open_with_availability(journal: SqliteAuthorityJournal, expected_revision: u64, epoch: Hash, now: u64, suspend: bool) -> Result<Self, JournalError> {
         let (revision, c) = journal.load().await?;
         if expected_revision != revision || now < c.clock_ms || c.epochs.contains(&epoch) {
             return Err(JournalError::Stale);
         }
         if c.epochs.len() >= MAX_EPOCHS { return Err(JournalError::Invalid); }
         let mut broker = Broker::new(epoch, now)?;
-        broker.available = c.available.unwrap_or(true);
+        broker.available = !suspend && c.available.unwrap_or(true);
         broker.revoked_nodes = c.nodes.into_iter().collect();
         broker.revoked_credentials = c.credentials.into_iter().collect();
         broker.revoked_jobs = c.jobs.into_iter().collect();

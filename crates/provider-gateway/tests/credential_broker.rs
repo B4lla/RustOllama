@@ -861,6 +861,59 @@ mod durable_vault_tests {
     }
 
     #[tokio::test]
+    async fn startup_authenticates_both_journals_before_opening_os_store() {
+        use c::startup::Started;
+        for table in ["credential_authority","credential_registry"] {
+            let p=pool().await;let anchor=AnchorFixture::default();let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+            let Started::Suspended(service)=startup_config(&p,&anchor,&path).provision(&HostClock(1),true,||Ok(Store::default())).await.unwrap()
+                else {panic!("unexpected recovery");};
+            let before=service.revisions();drop(service);
+            // Static allowlist above, no caller-supplied SQL identifiers.
+            sqlx::query(&format!("UPDATE {table} SET revision=revision+1,snapshot=snapshot||' '")).execute(&p).await.unwrap();
+            let cfg=startup_config(&p,&anchor,&path);
+            assert!(cfg.reopen(&HostClock(2),||->Result<Store,v::BackendError>{panic!("OS probe before authentication")}).await.is_err());
+            let actual:i64=sqlx::query_scalar("SELECT revision FROM credential_authority").fetch_one(&p).await.unwrap();
+            assert_eq!(actual,before.0 as i64+if table=="credential_authority"{1}else{0});
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_persists_suspension_with_initial_and_reopened_epoch() {
+        use c::startup::Started;
+        let p=pool().await;let anchor=AnchorFixture::default();let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+        let Started::Suspended(mut service)=startup_config(&p,&anchor,&path).provision(&HostClock(1),true,||Ok(Store::default())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        assert_eq!(service.revisions(),(0,0));assert!(!service.available());
+        let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["available"],false);
+        service.set_available(2,true,true).await.unwrap();
+        let before=service.revisions();drop(service);
+        let Started::Suspended(service)=startup_config(&p,&anchor,&path).reopen(&HostClock(3),||Ok(Store::default())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        assert_eq!(service.revisions(),(before.0+1,before.1));assert!(!service.available());
+        let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["available"],false);
+    }
+
+    struct RegressingClock(std::cell::Cell<u64>);
+    impl c::host::Clock for RegressingClock {
+        fn now_ms(&self)->Result<u64,c::host::Error>{let n=self.0.get();self.0.set(n.saturating_sub(1));Ok(n)}
+    }
+    #[tokio::test]
+    async fn startup_clock_regression_during_os_probe_does_not_write_journals() {
+        let p=pool().await;let anchor=AnchorFixture::default();let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(matches!(cfg.provision(&RegressingClock(std::cell::Cell::new(10)),true,||Ok(Store::default())).await,
+            Err(c::startup::Error::Host(c::host::Error::Clock))));
+        let ar:i64=sqlx::query_scalar("SELECT COUNT(*) FROM credential_authority").fetch_one(&p).await.unwrap();
+        let vr:i64=sqlx::query_scalar("SELECT COUNT(*) FROM credential_registry").fetch_one(&p).await.unwrap();
+        assert_eq!((ar,vr),(0,0));
+    }
+
+    #[tokio::test]
     async fn anchored_journals_reopen_and_reject_modified_snapshot() {
         use c::{anchor::Kind,journal as authority};
         let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();

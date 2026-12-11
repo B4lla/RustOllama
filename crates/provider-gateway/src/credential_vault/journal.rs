@@ -183,6 +183,16 @@ impl SqliteJournal {
         Ok((revision, Snapshot::decode(&value, &self.owner)?))
     }
 
+    /// Authenticate and decode the persisted registry without opening the
+    /// OS credential store. Rechecked by DurableVault::open.
+    pub(crate) async fn preflight(&self, expected_revision: u64, now: u64) -> Result<(), Error> {
+        if self.anchor.is_none() { return Err(Error::Anchor); }
+        let (revision, snapshot) = self.load().await?;
+        if revision != expected_revision || now < snapshot.clock_ms { return Err(Error::Stale); }
+        snapshot.validate(&self.owner)?;
+        Ok(())
+    }
+
     async fn insert(&self, snapshot: &Snapshot) -> Result<(), Error> {
         let value = snapshot.encode(&self.owner)?;
         if let Some(anchor) = &self.anchor {

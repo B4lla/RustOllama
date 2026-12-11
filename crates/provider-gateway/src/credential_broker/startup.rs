@@ -108,12 +108,30 @@ impl Configuration {
         let (aj,vj) = self.journals(a,v)?;
         let now = clock.now_ms().map_err(Error::Host)?;
         let epoch = fresh_epoch()?;
+        // Backend::open may perform a real OS probe. Authenticate BOTH
+        // journals before that side effect, not merely their revisions.
+        aj.preflight(ar,epoch,now).await?;
+        vj.preflight(vr,now).await?;
         let backend = LeasedStore { backend: backend().map_err(|_| Error::Backend)?, _lease: self.lease };
-        let vault = DurableVault::open(backend,vj,vr,now).await?;
-        let mut authority = DurableBroker::open(aj,ar,epoch,now).await?;
-        let now = clock.now_ms().map_err(Error::Host)?;
-        authority.set_available(now,false,false).await?;
+        let fresh = clock.now_ms().map_err(Error::Host)?;
+        if fresh < now { return Err(Error::Host(host::Error::Clock)); }
+        let vault = DurableVault::open(backend,vj,vr,fresh).await?;
+        let authority = DurableBroker::open_suspended(aj,ar,epoch,fresh).await?;
         classify(authority,vault).await
+    }
+
+    /// Windows product entrypoint: the OS store opens only after the
+    /// same preflight and while the cooperative lease is already owned.
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    pub async fn reopen_windows(self, clock: &impl host::Clock)
+        -> Result<Started<crate::credential_vault::windows_store::WindowsStore>, Error> {
+        self.reopen(clock, crate::credential_vault::windows_store::WindowsStore::open).await
+    }
+
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    pub async fn provision_windows(self, clock: &impl host::Clock, confirmed: bool)
+        -> Result<Started<crate::credential_vault::windows_store::WindowsStore>, Error> {
+        self.provision(clock, confirmed, crate::credential_vault::windows_store::WindowsStore::open).await
     }
 
     /// Explicit first installation only. Both external stamps and both
@@ -137,10 +155,10 @@ impl Configuration {
         let now = clock.now_ms().map_err(Error::Host)?;
         let epoch = fresh_epoch()?;
         let backend = LeasedStore { backend: backend().map_err(|_| Error::Backend)?, _lease: self.lease };
-        let vault = DurableVault::initialize(backend,vj,now).await?;
-        let mut authority = DurableBroker::initialize(aj,epoch,now).await?;
-        let now = clock.now_ms().map_err(Error::Host)?;
-        authority.set_available(now,false,false).await?;
+        let fresh = clock.now_ms().map_err(Error::Host)?;
+        if fresh < now { return Err(Error::Host(host::Error::Clock)); }
+        let vault = DurableVault::initialize(backend,vj,fresh).await?;
+        let authority = DurableBroker::initialize_suspended(aj,epoch,fresh).await?;
         classify(authority,vault).await
     }
 }
