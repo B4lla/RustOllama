@@ -236,3 +236,8 @@ Rama aislada `integration/pr21-successors` con los padres F23 `4983c97a5b3faea73
 ### Integración: correcciones del primer CI combinado
 
 El run 48827218963 encontró el mismo E0599 de la PR #27 (faltaba BackendRequest::Vulkan); se integra el fix de Arc `f57b2b7` preservando el segundo padre. El CI general 48827219263 pidió ordenar las declaraciones de módulos del dispatcher. Se aplica el hunk exacto, sin relajar rustfmt. Nueva ejecución pendiente.
+
+
+### F22/F02: Vulkan no habilita el pool residente
+
+CI 48827643104 y 48827725550 detectó E0004 tras recuperar BackendRequest::Vulkan. El pool F02 admite sólo CPU y CUDA con memoria dedicada; se rechaza Vulkan explícitamente tanto en identidad (gate existente) como en validación de memoria. Regresión de admisión con y sin dispositivo dedicado, sin reserva ni arranque. No se amplía la política de producto. CI nuevo pendiente.

@@ -96,6 +96,18 @@ fn exit(p: &mut Pool, now: u64, runner: RunnerId) {
     .unwrap();
 }
 #[test]
+fn vulkan_is_not_admitted_to_cpu_cuda_resident_pool() {
+    let mut p = pool(100, 100);
+    for (device, vram) in [(None, 0), (Some(GPU), 60)] {
+        let mut r = req(20, device, 30, vram, Priority::Interactive);
+        r.key.backend = BackendRequest::Vulkan;
+        assert_eq!(p.enqueue(1, r), Err(Error::Invalid));
+    }
+    assert_eq!(p.dispatch(1), Ok(Dispatch::Idle));
+    assert_eq!(p.reserved().unwrap().ram, 0);
+}
+
+#[test]
 fn exact_warm_reuse_does_not_double_reserve() {
     let mut p = pool(100, 100);
     let r = req(20, Some(GPU), 30, 70, Priority::Interactive);
