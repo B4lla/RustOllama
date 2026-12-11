@@ -281,3 +281,38 @@ async fn local_setup_is_review_bound_and_single_attempt(){
     assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,10,"wrong",90).await.is_err());
     assert!(local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&setup,None).await.is_err());
 }
+
+#[tokio::test]
+async fn recurring_control_reserves_finite_budget_and_manages_without_reset(){
+    use ai_agent_core::scheduler::durable::local_setup::{self,SeriesSetup,OccurrenceGrant,Manage,ManageAction};
+    let s=scope();let mut j=job();j.recurring=true;
+    j.occurrences=vec![Occurrence{due_ms:10,latest_start_ms:20},Occurrence{due_ms:30,latest_start_ms:40},
+        Occurrence{due_ms:50,latest_start_ms:60}];
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();drop(q);
+    let g=|due_ms,id:&str|OccurrenceGrant{due_ms,grant:id.into(),valid_from_ms:0,valid_until_ms:90};
+    let series=SeriesSetup{job:j.id.clone(),revision:j.revision,max_total_attempts:2,grants:vec![g(10,"g1"),g(30,"g2")]};
+    let r=local_setup::setup_series(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&series,None).await.unwrap();
+    assert_eq!(r.budget.total_tokens,2*j.max_tokens);
+    local_setup::setup_series(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&series,Some((r.generation,&r.review_sha256))).await.unwrap();
+    let change=|change|Manage{job:j.id.clone(),revision:j.revision,change};
+    let too_many=change(ManageAction::AddGrants{grants:vec![g(50,"g3")]});
+    assert!(local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&too_many,None).await.is_err());
+    let revoke=change(ManageAction::Revoke{grant:"g2".into()});
+    let r=local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&revoke,None).await.unwrap();
+    local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&revoke,Some((r.generation,&r.review_sha256))).await.unwrap();
+    let r=local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&too_many,None).await.unwrap();
+    local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&too_many,Some((r.generation,&r.review_sha256))).await.unwrap();
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,30,"g2",90).await.is_err());
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,50,"g3",90).await.is_ok());
+    let pause=change(ManageAction::Pause);
+    let r=local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&pause,None).await.unwrap();
+    local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&pause,Some((r.generation,&r.review_sha256))).await.unwrap();
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,10,"g1",90).await.is_err());
+    let resume=change(ManageAction::Resume);
+    let r=local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&resume,None).await.unwrap();
+    let applied=local_setup::manage(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&resume,Some((r.generation,&r.review_sha256))).await.unwrap();
+    assert_eq!(applied.budget.total_tokens,2*j.max_tokens);assert_eq!(applied.epoch,0);
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,10,"g1",90).await.is_ok());
+}

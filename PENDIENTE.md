@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-123): recurrencia finita controlada con presupuesto fijo y referencias por fecha, gestión offline revisada (pause/resume/cancel/revoke/add/extend), lanzamiento exacto por ocurrencia y preflight de sesión/capacidad. Un test escrito no ejecutado.
+- [ ] F16 producto: loop recurrente autónomo, gestión online autenticada, recuperación de intentos controlados con evidencia de release independiente, integración proveedor/daemon/IPC y validaciones físicas.
+
 - [x] F16 (ADR-122): setup revisado de control one-shot, diario inicializable y consumidor foreground local controlado con aprobación exacta, liveness separada de medición, resultado cifrado y observación live de fence; un test escrito no ejecutado.
 - [ ] F16 producto: validar compilación/ejecución física, límites del runtime y cancelación, recuperación controlada, recurrentes, transporte e identidades independientes, proveedor/daemon/IPC y autoridad de retención/backup.
 

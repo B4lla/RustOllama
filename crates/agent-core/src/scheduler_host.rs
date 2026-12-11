@@ -88,6 +88,10 @@ scheduler-probe approval-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_
 scheduler-probe approval-issue ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-issue
 scheduler-probe approval-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA
 scheduler-probe approval-revoke ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA --confirm-revoke
+scheduler-probe controlled-series-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SERIES.json
+scheduler-probe controlled-series-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SERIES.json GENERATION REVIEW_SHA --confirm-controlled-setup
+scheduler-probe controlled-manage-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MANAGE.json
+scheduler-probe controlled-manage-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MANAGE.json GENERATION REVIEW_SHA --confirm-controlled-manage
 scheduler-probe controlled-local-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json
 scheduler-probe controlled-local-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json GENERATION REVIEW_SHA --confirm-controlled-setup
 scheduler-probe worker-journal-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA --confirm-empty-journal
@@ -528,6 +532,22 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("approval-revoke",[sha,c]) if c=="--confirm-revoke"=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_approval::status(&root,&scope,sha,true)?;
+        },
+        ("controlled-series-preview",[setup])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::manage(&root,&scope,Path::new(setup),true,None).await?;
+        },
+        ("controlled-series-apply",[setup,g,review,c]) if c=="--confirm-controlled-setup"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::manage(&root,&scope,Path::new(setup),true,Some((n(g)?,review))).await?;
+        },
+        ("controlled-manage-preview",[setup])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::manage(&root,&scope,Path::new(setup),false,None).await?;
+        },
+        ("controlled-manage-apply",[setup,g,review,c]) if c=="--confirm-controlled-manage"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::manage(&root,&scope,Path::new(setup),false,Some((n(g)?,review))).await?;
         },
         ("controlled-local-preview",[setup])=>{
             let root=Root::lock(Path::new(&a[1]))?;

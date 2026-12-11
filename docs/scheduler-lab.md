@@ -148,3 +148,7 @@ API `scheduler::durable::worker_protocol`: host provisiona clave de sesión y di
 ## Ejecución local controlada (ADR-122)
 
 Preparar one-shot con `controlled-local-preview/apply`, inicializar `worker-journal-init`, configurar `controlled` con due_ms, grant y worker_key distinta, `result_key` como clave host de journal. Revisar configuración y emitir aprobación para MESSAGE_DIR/JOURNAL. `serve-controlled-local` requiere fence físico y aprobación de lanzamiento, espera una ocurrencia, conserva resultado cifrado en journal. Liveness local no mide tokens; uso real final obligatorio. No integración producto ni pruebas físicas. Ver ADR-122.
+
+## Recurrencia controlada y gestión (ADR-123)
+
+`controlled-series-preview/apply` prepara referencias por fecha con presupuesto fijo. `controlled-manage-preview/apply` permite pause/resume/cancel/revoke/add_grants/extend offline; exige generación y digest. `serve-controlled-local` selecciona una fecha de serie con nueva aprobación y clave distinta, no ejecuta todas automáticamente. Detener servicio antes de edición; no reset de cargas, no liberar Unknown. Ver ADR-123.

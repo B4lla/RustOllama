@@ -128,6 +128,23 @@ impl WorkerJournal{
         }
         let j=Self{root,scope:ScopeWire::from(scope),key,_lease:lease};j.capacity(0)?;Ok(j)
     }
+    /// Same-process local adapters must not reuse a session key already
+    /// present in this journal. Call before consuming the launch ticket.
+    pub(crate) fn check_fresh_worker_key(&self,key:&[u8;32])->Result<()>{
+        let fingerprint=hash(key);
+        if fingerprint==hash(&self.key[..]){return Err(WorkerError::Denied);}
+        self.capacity(MAX_EVENTS as usize+4)?;
+        for item in fs::read_dir(&self.root)?{
+            let item=item?;let name=item.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+            if name.starts_with("attempt-")&&name.ends_with("-intent.json"){
+                let raw=messages::read_bytes(&item.path(),MAX_RECORD)?;
+                let prior:Signed<Intent>=serde_json::from_slice(&raw).map_err(|_|WorkerError::Invalid)?;
+                prior.verify("rustollama-worker-intent-v1",&self.key)?;
+                if prior.body.worker_key_sha256==fingerprint{return Err(WorkerError::Conflict);}
+            }
+        }
+        Ok(())
+    }
     fn capacity(&self,additional:usize)->Result<()>{
         let mut count=0usize;
         for e in fs::read_dir(&self.root)?{
@@ -350,18 +367,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         let job=self.broker_fenced_job(scope,f)?;
         if journal.scope!=ScopeWire::from(scope)||self.state(scope,&f.lease.job,f.lease.due_ms)?!=State::Claimed||
             hash(&key[..])==hash(&journal.key[..])||expires_ms<=now||expires_ms>job.expires_ms{return Err(WorkerError::Denied);}
-        if local_cap.is_some(){
-            let fingerprint=hash(&key[..]);
-            for item in fs::read_dir(&journal.root)?{
-                let item=item?;let name=item.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
-                if name.starts_with("attempt-")&&name.ends_with("-intent.json"){
-                    let raw=messages::read_bytes(&item.path(),MAX_RECORD)?;
-                    let prior:Signed<Intent>=serde_json::from_slice(&raw).map_err(|_|WorkerError::Invalid)?;
-                    prior.verify("rustollama-worker-intent-v1",&journal.key)?;
-                    if prior.body.worker_key_sha256==fingerprint{return Err(WorkerError::Conflict);}
-                }
-            }
-        }
+        if local_cap.is_some(){journal.check_fresh_worker_key(&key)?;}
         let attempt=attempt_id(&journal.scope,f)?;
         let ticket=WorkerTicket{attempt,challenge:randomness()?,worker:f.lease.worker.clone(),session:f.session.clone(),expires_ms};
         let intent=Intent{version:1,scope:journal.scope.clone(),fence:f.clone(),ticket,

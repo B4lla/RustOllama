@@ -148,3 +148,5 @@ F16 worker protocol ADR-120: dos tests escritos no ejecutados; `cargo test -p ai
 F16 stream y checkpoint review ADR-121: dos tests nuevos y uno ampliado, no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib worker_transport`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib fence_evidence`. No compilación, transporte real ni validación física.
 
 F16 local controlado ADR-122: un test nuevo escrito no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib worker_protocol`. No compilación, prueba física, medición intermedia ni ejecución de modelo acreditada.
+
+F16 recurrencia controlada ADR-123: un test de integración escrito no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No compilación, ejecución física ni loop recurrente autónomo acreditados.

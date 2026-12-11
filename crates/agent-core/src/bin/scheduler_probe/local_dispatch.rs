@@ -570,6 +570,7 @@ pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journ
     let worker_key=super::sealed_result::key(&profile.worker_key,&roots)?;
     let messages=sealed_message_store(&root,&msg,&scope,message_spec,false)?;
     let journal=WorkerJournal::open(&journal_path,&scope,host_key,false).map_err(error)?;
+    journal.check_fresh_worker_key(&worker_key).map_err(error)?;
     let binding={
         let mut conn=root.connect(false,true).await?;
         let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,&scope,&c).await?;
@@ -630,6 +631,7 @@ pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journ
             let proof=run.local_proof(WorkerEvent::Result{tokens,payload_sha256}).map_err(error)?;
             let sample=clock.sample()?;
             q.worker_result(&scope,&mut run,proof,&sample,payload).await.map_err(error)?;
+            let sample=clock.sample()?;
             let req=q.worker_completion_request(&scope,&run,&sample,live(),evidence).map_err(error)?;
             q.worker_complete(&scope,&mut run,&sample,live(),evidence,&exact_allow(&req),None).await.map_err(error)?;
             output(&serde_json::json!({"state":"completed","fence":f,"result_in_worker_journal":true}))

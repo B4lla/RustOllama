@@ -1,6 +1,6 @@
 use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output,digest,
     sealed_result::{self,KeySpec}};
-use crate::scheduler::durable::{local_setup::{self,LocalSetup},sqlite::SqliteCheckpointStore,worker_protocol::WorkerJournal};
+use crate::scheduler::durable::{local_setup::{self,LocalSetup,SeriesSetup,Manage},sqlite::SqliteCheckpointStore,worker_protocol::WorkerJournal};
 use sqlx::Connection;
 pub(super) async fn setup(root:&Root,scope:&Scope,path:&Path,expected:Option<(u64,&str)>)->Result<()>{
     if let Some((_,h))=expected{digest(h)?;}
@@ -12,6 +12,24 @@ pub(super) async fn setup(root:&Root,scope:&Scope,path:&Path,expected:Option<(u6
     let s:LocalSetup=serde_json::from_slice(&raw)?;
     let mut conn=root.connect(false,expected.is_none()).await?;
     let review=local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope,&s,expected).await.map_err(error)?;
+    conn.close().await?;output(&review)
+}
+pub(super) async fn manage(root:&Root,scope:&Scope,path:&Path,series:bool,expected:Option<(u64,&str)>)->Result<()>{
+    if let Some((_,h))=expected{digest(h)?;}
+    directory(path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(path)?;
+    if m.len()==0||m.len()>65536{return Err("controlled management manifest size".into());}
+    let mut raw=Vec::new();File::open(path)?.take(65537).read_to_end(&mut raw)?;
+    if raw.len() as u64!=m.len(){return Err("controlled manifest changed".into());}
+    let mut conn=root.connect(false,expected.is_none()).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let review=if series{
+        let s:SeriesSetup=serde_json::from_slice(&raw)?;
+        local_setup::setup_series(store,scope,&s,expected).await.map_err(error)?
+    }else{
+        let s:Manage=serde_json::from_slice(&raw)?;
+        local_setup::manage(store,scope,&s,expected).await.map_err(error)?
+    };
     conn.close().await?;output(&review)
 }
 pub(super) async fn init_journal(root:&Root,scope:&Scope,path:&Path,spec:&KeySpec)->Result<()>{
