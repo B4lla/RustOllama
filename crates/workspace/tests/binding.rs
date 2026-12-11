@@ -321,3 +321,130 @@ fn linked_worktree_rejects_symlink_admin_and_head() {
     std::os::unix::fs::symlink(f.root.join("a"), admin.join("HEAD")).unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
 }
+
+fn relative_worktree(f: &Fixture) -> PathBuf {
+    let admin = worktree(f);
+    fs::write(f.root.join(".git"), "gitdir: ../main/.git/worktrees/linked\n").unwrap();
+    fs::write(admin.join("gitdir"), "../../../../root/.git\n").unwrap();
+    admin
+}
+
+#[test]
+fn relative_worktree_can_register_and_reopen() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    let mut store = f.store();
+    let review = store.review_worktree("w", "relative", &f.root, &f.control, &admin).unwrap();
+    assert_eq!(review.git.as_ref().unwrap().head, GitHead::Symbolic { reference: "refs/heads/feature".into() });
+    store.register(&review, true).unwrap();
+    drop(store);
+    let store = f.store();
+    let mut sessions = ProjectSessions::default();
+    store.reopen("w", "relative", &mut sessions).unwrap();
+    assert_eq!(sessions.project_mut("relative").unwrap().open_buffer("a").unwrap().text, "hello");
+}
+
+#[test]
+fn relative_worktree_accepts_optional_dot_and_mixed_absolute_pointer() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    fs::write(f.root.join(".git"), "gitdir: ./../main/.git/worktrees/linked\r\n").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_ok());
+    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_ok());
+}
+
+#[test]
+fn relative_worktree_refuses_detours_and_nonmatching_paths() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    for marker in [
+        "../main/.git/worktrees/other",
+        "../main/.git/worktrees/unknown/../linked",
+        "../main/./.git/worktrees/linked",
+        "../main//.git/worktrees/linked",
+        "../../main/.git/worktrees/linked",
+        "../main/.git/worktrees/linked/.",
+        "C:main/.git/worktrees/linked",
+    ] {
+        fs::write(f.root.join(".git"), format!("gitdir: {marker}\n")).unwrap();
+        assert!(inspect_git_worktree(&f.root, &admin).is_err(), "{marker}");
+    }
+    fs::write(f.root.join(".git"), "gitdir: ../main/.git/worktrees/linked\n").unwrap();
+    fs::write(admin.join("gitdir"), "../../../../root/elsewhere/../.git\n").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_pointer_never_follows_symlink_detour() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    let alias = f.root.parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(f.root.parent().unwrap().join("main"), &alias).unwrap();
+    fs::write(f.root.join(".git"), "gitdir: ../alias/.git/worktrees/linked\n").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn relative_worktree_accepts_windows_separators() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    fs::write(f.root.join(".git"), r"gitdir: ..\main\.git\worktrees\linked").unwrap();
+    fs::write(admin.join("gitdir"), r"..\..\..\..\root\.git").unwrap();
+    fs::write(admin.join("commondir"), r"..\..").unwrap();
+    assert!(inspect_git_worktree(&f.root, &admin).is_ok());
+}
+
+#[test]
+fn entire_common_git_directory_is_protected_from_control_and_registry() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    let common = admin.parent().unwrap().parent().unwrap();
+    let control = common.join("control");
+    fs::create_dir(&control).unwrap();
+    let store = f.store();
+    assert!(store.review_worktree("w", "p", &f.root, &control, &admin).is_err());
+    let other = FolderBindings::open(&control).unwrap();
+    assert!(other.review_worktree("w", "p", &f.root, &f.control, &admin).is_err());
+}
+
+#[test]
+fn registering_worktree_protects_common_git_directory_from_later_bindings() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    let common = admin.parent().unwrap().parent().unwrap();
+    let mut store = f.store();
+    let review = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    store.register(&review, true).unwrap();
+    let other = f.root.parent().unwrap().join("other");
+    let bad_control = common.join("control");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&bad_control).unwrap();
+    assert!(store.review("w", "q", &other, &bad_control, FolderOrigin::Folder).is_err());
+    let safe_control = f.root.parent().unwrap().join("safe-control");
+    fs::create_dir(&safe_control).unwrap();
+    assert!(store.review("w", "q", &bad_control, &safe_control, FolderOrigin::Folder).is_err());
+    let main = common.parent().unwrap();
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let r = store.review("w", "main", main, &safe_control, FolderOrigin::ExistingGit).unwrap();
+    store.register(&r, true).unwrap();
+    drop(store);
+    assert_eq!(f.store().list().len(), 2);
+}
+
+#[test]
+fn existing_control_inside_common_git_blocks_worktree_registration() {
+    let f = Fixture::new();
+    let admin = relative_worktree(&f);
+    let common = admin.parent().unwrap().parent().unwrap();
+    let other = f.root.parent().unwrap().join("other");
+    let bad_control = common.join("control");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&bad_control).unwrap();
+    let mut store = f.store();
+    let r = store.review("w", "q", &other, &bad_control, FolderOrigin::Folder).unwrap();
+    store.register(&r, true).unwrap();
+    assert!(store.review_worktree("w", "p", &f.root, &f.control, &admin).is_err());
+}

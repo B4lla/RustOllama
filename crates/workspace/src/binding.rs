@@ -111,7 +111,7 @@ fn read_git_head(git: &Path) -> Result<GitRoot> {
 /// On Windows Git normally writes a drive path, whereas canonicalize
 /// returns a verbatim drive path. Normalize just that spelling, not case,
 /// aliases, UNC or arbitrary devices. Never resolve a pointer from disk.
-fn pointer_matches(pointer: &str, expected: &Path) -> bool {
+fn absolute_pointer_matches(pointer: &str, expected: &Path) -> bool {
     use std::path::Component;
     let path = Path::new(pointer);
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
@@ -134,37 +134,100 @@ fn pointer_matches(pointer: &str, expected: &Path) -> bool {
     false
 }
 
+/// Generate the one relative path implied by already-approved locations.
+/// Never canonicalize, open or traverse a path supplied by a Git marker.
+/// A direct lexical comparison rejects detours through unapproved paths,
+/// including a symlink followed by "..". Only an optional leading "./"
+/// and the platform's separator spelling are accepted.
+fn relative_pointer_matches(pointer: &str, base: &Path, expected: &Path) -> bool {
+    use std::path::Component;
+    let base: Vec<_> = base.components().collect();
+    let expected: Vec<_> = expected.components().collect();
+    let common = base.iter().zip(&expected).take_while(|(a, b)| a == b).count();
+    if common == 0
+        || base[common..].iter().any(|c| !matches!(c, Component::Normal(_)))
+        || expected[common..].iter().any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return false;
+    }
+    let mut parts = vec![".."; base.len() - common];
+    for component in &expected[common..] {
+        let Component::Normal(name) = component else { return false; };
+        let Some(name) = name.to_str() else { return false; };
+        parts.push(name);
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let relative = parts.join("/");
+    #[cfg(windows)]
+    let normalized = pointer.replace('\\', "/");
+    #[cfg(windows)]
+    let pointer = normalized.as_str();
+    pointer == relative || pointer.strip_prefix("./") == Some(relative.as_str())
+}
+
+fn pointer_matches(pointer: &str, base: &Path, expected: &Path) -> bool {
+    use std::path::Component;
+    let path = Path::new(pointer);
+    if path.is_absolute() {
+        absolute_pointer_matches(pointer, expected)
+    } else if path.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+        false
+    } else {
+        relative_pointer_matches(pointer, base, expected)
+    }
+}
+
+/// Common metadata is a larger protected region than one worktree's admin.
+fn worktree_common(admin: &Path) -> Result<&Path> {
+    let worktrees = admin.parent().ok_or(Error::UnsafePath)?;
+    let common = worktrees.parent().ok_or(Error::UnsafePath)?;
+    if worktrees.file_name().and_then(|s| s.to_str()) != Some("worktrees")
+        || common.file_name().and_then(|s| s.to_str()) != Some(".git")
+    {
+        return Err(Error::UnsafePath);
+    }
+    Ok(common)
+}
+
 /// Inspect an existing linked worktree using an explicitly selected
 /// administrative directory under a standard repository's .git/worktrees.
 /// No arbitrary gitdir resolution, remote, config, hooks, refs or Git process.
 pub fn inspect_git_worktree(root: &Path, admin: &Path) -> Result<GitRoot> {
     let root = private_dir(root)?;
     let admin = private_dir(admin)?;
-    let worktrees = admin.parent().ok_or(Error::UnsafePath)?;
-    let common = worktrees.parent().ok_or(Error::UnsafePath)?;
-    if worktrees.file_name().and_then(|s| s.to_str()) != Some("worktrees")
-        || common.file_name().and_then(|s| s.to_str()) != Some(".git")
-        || overlaps(&root, common)
-    {
+    let common = worktree_common(&admin)?;
+    if overlaps(&root, common) {
         return Err(Error::UnsafePath);
     }
     let marker = root.join(".git");
     let forward = read_bounded(&marker, MAX_POINTER)?;
     let target = single_line(&forward)?.strip_prefix("gitdir: ").ok_or(Error::Unsupported)?;
-    if !pointer_matches(target, &admin) {
+    if !pointer_matches(target, &root, &admin) {
         return Err(Error::Conflict);
     }
     // Git's standard linked worktree layout has a reverse pointer and
     // commondir containing ../..; no other indirection is accepted.
     let backward = read_bounded(&admin.join("gitdir"), MAX_POINTER)?;
-    if !pointer_matches(single_line(&backward)?, &marker) {
+    if !pointer_matches(single_line(&backward)?, &admin, &marker) {
         return Err(Error::Conflict);
     }
     let common_pointer = read_bounded(&admin.join("commondir"), MAX_POINTER)?;
-    if single_line(&common_pointer)? != "../.." {
+    if !relative_pointer_matches(single_line(&common_pointer)?, &admin, common) {
         return Err(Error::Unsupported);
     }
-    read_git_head(&admin)
+    let head = read_git_head(&admin)?;
+    // Detect ordinary marker drift during inspection. This is not a
+    // hostile-writer isolation primitive; all roots must remain quiescent.
+    if read_bounded(&marker, MAX_POINTER)? != forward
+        || read_bounded(&admin.join("gitdir"), MAX_POINTER)? != backward
+        || read_bounded(&admin.join("commondir"), MAX_POINTER)? != common_pointer
+        || read_git_head(&admin)? != head
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(head)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,8 +279,12 @@ fn validate_binding(key: &str, b: &FolderBinding) -> Result<()> {
         return Err(Error::InvalidCheckpoint);
     }
     match (b.origin, &b.worktree_admin) {
-        (FolderOrigin::ExistingGitWorktree, Some(admin)) if admin.is_absolute()
-            && !overlaps(admin, &b.root) && !overlaps(admin, &b.control) => {}
+        (FolderOrigin::ExistingGitWorktree, Some(admin)) if admin.is_absolute() => {
+            let common = worktree_common(admin)?;
+            if overlaps(common, &b.root) || overlaps(common, &b.control) {
+                return Err(Error::InvalidCheckpoint);
+            }
+        }
         (FolderOrigin::Folder | FolderOrigin::ExistingGit, None) => {}
         _ => return Err(Error::InvalidCheckpoint),
     }
@@ -296,8 +363,10 @@ impl FolderBindings {
         // but never inside a writable control directory or the registry.
         for binding in self.registry.bindings.values() {
             if let Some(admin) = &binding.worktree_admin {
-                if overlaps(admin, &self.directory)
-                    || self.registry.bindings.values().any(|b| overlaps(admin, &b.control))
+                let common = worktree_common(admin)?;
+                if overlaps(common, &self.directory)
+                    || self.registry.bindings.values().any(|b| overlaps(common, &b.control)
+                        || b.root.starts_with(common))
                     || self.registry.bindings.values().any(|b| b.project_id != binding.project_id
                         && b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
                 {
@@ -384,16 +453,23 @@ impl FolderBindings {
             }
         }
         let worktree_admin = admin.map(private_dir).transpose()?;
-        if self.registry.bindings.values().any(|b| b.worktree_admin.as_ref().is_some_and(|p| overlaps(p, &control))) {
-            return Err(Error::Conflict);
+        for existing in self.registry.bindings.values() {
+            if let Some(admin) = &existing.worktree_admin {
+                let common = worktree_common(admin)?;
+                if overlaps(common, &control) || root.starts_with(common) {
+                    return Err(Error::Conflict);
+                }
+            }
         }
         let git = match (origin, &worktree_admin) {
             (FolderOrigin::Folder, None) => None,
             (FolderOrigin::ExistingGit, None) => Some(inspect_git_root(&root)?),
             (FolderOrigin::ExistingGitWorktree, Some(admin)) => {
-                if overlaps(admin, &control)
-                    || overlaps(admin, &self.directory)
-                    || self.registry.bindings.values().any(|b| overlaps(admin, &b.control)
+                let common = worktree_common(admin)?;
+                if overlaps(common, &control)
+                    || overlaps(common, &self.directory)
+                    || self.registry.bindings.values().any(|b| overlaps(common, &b.control)
+                        || b.root.starts_with(common)
                         || b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
                 {
                     return Err(Error::Conflict);
