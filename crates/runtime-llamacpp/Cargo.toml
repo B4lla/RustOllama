@@ -6,7 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+f24-experiments = ["dep:ai-performance"]
+
 [dependencies]
+ai-performance = { path = "../performance", optional = true }
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
 serde_json.workspace = true

@@ -150,6 +150,7 @@ name = "ai-runtime-llamacpp"
 version = "0.0.51"
 dependencies = [
  "ai-gguf-format",
+ "ai-performance",
  "ai-runtime",
  "getrandom",
  "reqwest",

@@ -27,6 +27,9 @@ jobs:
           git diff --exit-code HEAD -- Cargo.lock
       - name: Test F24 experimental contracts
         run: cargo +1.85.1 test --locked -p ai-performance --features sqlite-experiments
+      - name: Test F24 runtime receipt bridge
+        if: always()
+        run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features f24-experiments f24_receipts::tests
       - name: Test F24 persistence bridge
         if: always()
         run: cargo +1.85.1 test --locked -p ai-persistence --features f24-experiments f24::tests
