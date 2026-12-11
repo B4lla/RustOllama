@@ -105,3 +105,70 @@ fn consumer_failure_propagates() {
     });
     assert!(matches!(error, Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
 }
+
+fn terminal_measurement(generated: u64) -> serde_json::Value {
+    serde_json::json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 8, "completion_tokens": generated, "total_tokens": 8 + generated},
+        "timings": {"cache_n": 0, "prompt_n": 8, "prompt_ms": 20.25,
+                    "predicted_n": generated, "predicted_ms": 4.0}
+    })
+}
+
+fn measured_frame(usage: serde_json::Value) -> String {
+    format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+    )
+}
+
+#[test]
+fn pinned_phase_rates_exclude_first_token_from_decode_iterations() -> io::Result<()> {
+    for generated in [1, 3] {
+        let mut decoder = Decoder::with_pinned_timings();
+        let data = measured_frame(terminal_measurement(generated));
+        for part in data.as_bytes().chunks(3) {
+            decoder.push(part, |_| Ok(()))?;
+        }
+        let timing = decoder.finish_measured()?;
+        assert_eq!(timing.prefill_ms, 20.25);
+        assert_eq!(timing.decode_ms, 4.0);
+        assert_eq!(
+            timing.decode_tokens_per_second(),
+            (generated == 3).then_some(500.0)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_phase_samples_reject_cache_usage_mismatch_and_unbounded_timings() {
+    for (field, bad) in [
+        ("cache_n", serde_json::json!(1)),
+        ("prompt_n", serde_json::json!(9)),
+        ("predicted_ms", serde_json::json!(0.0)),
+        ("predicted_ms", serde_json::json!(1e-310)),
+        ("prompt_ms", serde_json::json!(1800001)),
+        ("draft_n", serde_json::json!(1)),
+    ] {
+        let mut data = terminal_measurement(3);
+        data["timings"][field] = bad;
+        let mut d = Decoder::with_pinned_timings();
+        assert!(d.push(measured_frame(data).as_bytes(), |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn ordinary_sse_does_not_require_private_vendor_timings() -> io::Result<()> {
+    let mut data = terminal_measurement(3);
+    data["timings"] = serde_json::Value::Null;
+    let data = measured_frame(data);
+    let mut general = Decoder::default();
+    general.push(data.as_bytes(), |_| Ok(()))?;
+    general.finish()?;
+    assert!(
+        Decoder::with_pinned_timings()
+            .push(data.as_bytes(), |_| Ok(()))
+            .is_err()
+    );
+    Ok(())
+}

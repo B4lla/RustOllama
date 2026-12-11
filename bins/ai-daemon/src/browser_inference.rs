@@ -5,7 +5,9 @@ use crate::browser_host::{BrowserHost, ModelLease, SessionHandle};
 use ai_agent_core::driver::Driver;
 use ai_agent_core::journal::JournalSink;
 use ai_agent_core::prompt::{ContextInput, Tokenizer};
-use ai_agent_core::resident::{BrowserSelection, Error as ResidentError, ResidentTurn, State};
+mod admission;
+use admission::{BrowserSelection, enqueue_browser};
+use ai_agent_core::resident::{Error as ResidentError, ResidentTurn, State};
 use ai_persistence::Instance;
 use ai_runtime::resident::{Pool, Request};
 use std::io;
@@ -40,7 +42,7 @@ impl BrowserInference {
     ) -> Result<Self, Error> {
         let lease = host.begin_model(db, uid, handle, now).await?;
         let result = match host.model_context(db, uid, &lease, now).await {
-            Ok(context) => ResidentTurn::enqueue_browser(driver, pool, now, origin_ms,
+            Ok(context) => enqueue_browser(driver, pool, now, origin_ms,
                 input, tokenizer, BrowserSelection {context,snapshot,ids}, effective,admission)
                 .map_err(Error::Resident),
             Err(error) => Err(Error::Host(error)),

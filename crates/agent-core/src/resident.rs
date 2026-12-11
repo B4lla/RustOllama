@@ -95,11 +95,7 @@ pub struct ResidentTurn {
     deadline_ms: u64,
     state: State,
 }
-#[cfg(feature = "agent-browser-local-lab")]
-mod browser;
 
-#[cfg(feature = "agent-browser-local-lab")]
-pub use browser::{browser_binding, BrowserSelection};
 
 impl ResidentTurn {
     pub fn enqueue<S: JournalSink>(

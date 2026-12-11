@@ -39,9 +39,11 @@ pub mod pdf_extractor;
 pub mod persistent_retrieval;
 pub mod policy;
 pub mod retrieval;
+pub mod selection;
 #[cfg(feature = "syntax-lab")]
 pub mod structural_retrieval;
 pub mod text_attachments;
+pub mod token_cache;
 #[cfg(feature = "workspace-attachments-lab")]
 pub mod workspace_attachments;
 pub type Hash = [u8; 32];
@@ -60,6 +62,7 @@ pub enum Error {
     NoReduction,
     OverBudget,
     Missing,
+    Storage,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
