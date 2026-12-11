@@ -216,3 +216,62 @@ fn rebuilt_mirror_rejects_old_stage_and_lease() {
     assert_ne!(old.incarnation,new.incarnation);
     assert_eq!(next.release(4,release(old)),Err(s::Error::Stale));assert_eq!(next.held(),vec![new]);
 }
+
+#[test]
+fn artifact_reports_cannot_bypass_verified_bytes(){
+    use t::artifacts::{Kind,Receiver};
+    use sha2::{Digest,Sha256};
+    let mut m=mirror();let a=initial(&mut m);let mut j=job(&mut m,&a);
+    let mut r=report(&j);
+    let bytes=b"test logs";
+    let digest:s::Hash=Sha256::digest(bytes).into();
+    r.logs=Some(t::Artifact{sha256:digest,bytes:bytes.len() as u64});
+    let cleanup=release(j.dispatch().lease.clone());
+    assert_eq!(j.finish(&mut m,5,r.clone(),cleanup.clone()),Err(s::Error::Evidence));
+    assert_eq!(m.held().len(),1);
+    let mut rx=Receiver::new(j.dispatch(),true).unwrap();
+    rx.begin(j.dispatch(),Kind::Logs,true).unwrap();
+    rx.append(j.dispatch(),Kind::Logs,0,bytes,digest,true).unwrap();
+    let package=rx.seal(&r,true).unwrap();
+    let mut wrong=r.clone();
+    wrong.logs=Some(t::Artifact{sha256:[99;32],bytes:bytes.len() as u64});
+    assert_eq!(j.finish_verified(&mut m,5,wrong,cleanup.clone(),&package),Err(s::Error::Evidence));
+    assert_eq!(m.held().len(),1);
+    j.finish_verified(&mut m,5,r,cleanup,&package).unwrap();
+    assert!(m.held().is_empty());
+    assert!(j.view(&m,Some(&a)).unwrap().certifies_current);
+}
+#[cfg(unix)]
+#[test]
+fn durable_result_completion_requires_exact_sealed_report(){
+    use t::artifacts::{Kind,Receiver,durable::{Store,StoreError}};
+    use sha2::{Digest,Sha256};
+    use std::{fs,os::unix::fs::PermissionsExt};
+    let root=tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)).unwrap();
+    let mut m=mirror();let a=initial(&mut m);let mut j=job(&mut m,&a);
+    let mut r=report(&j);
+    let bytes=b"test logs";let digest:s::Hash=Sha256::digest(bytes).into();
+    r.logs=Some(t::Artifact{sha256:digest,bytes:bytes.len() as u64});
+    let cleanup=release(j.dispatch().lease.clone());
+    let mut store=Store::open(root.path(),true).unwrap();
+    assert!(matches!(j.finish_durable(&mut m,5,r.clone(),cleanup.clone(),&store,true),Err(StoreError::Protocol(s::Error::Evidence))));
+    let mut rx=Receiver::new(j.dispatch(),true).unwrap();
+    rx.begin(j.dispatch(),Kind::Logs,true).unwrap();
+    rx.append(j.dispatch(),Kind::Logs,0,bytes,digest,true).unwrap();
+    store.save(&rx,j.dispatch(),true).unwrap();
+    assert!(matches!(j.finish_durable(&mut m,5,r.clone(),cleanup.clone(),&store,true),Err(StoreError::Conflict)));
+    let package=rx.seal(&r,true).unwrap();
+    store.seal(&package,&r,true).unwrap();
+    drop(store);let store=Store::open(root.path(),true).unwrap();
+    assert!(matches!(j.finish_durable(&mut m,5,r.clone(),cleanup.clone(),&store,false),Err(StoreError::Protocol(s::Error::Scope))));
+    let mut wrong=r.clone();wrong.evidence=[98;32];
+    assert!(matches!(j.finish_durable(&mut m,5,wrong,cleanup.clone(),&store,true),Err(StoreError::Conflict)));
+    assert_eq!(m.held().len(),1);
+    j.cancel().unwrap();
+    j.finish_durable(&mut m,5,r.clone(),cleanup,&store,true).unwrap();
+    assert!(m.held().is_empty());
+    assert_eq!(j.view(&m,Some(&a)).unwrap().outcome,t::Outcome::Inconclusive);
+    assert!(!j.view(&m,Some(&a)).unwrap().certifies_current);
+    assert!(store.load(&r,true).unwrap().is_some());
+}

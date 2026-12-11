@@ -139,7 +139,13 @@ impl Job {
     }
     /// Result accepted only with exact start binding and confirmed cleanup.
     /// Late success following timeout/cancel/disconnect cannot certify head.
+    /// Metadata-only completion is allowed only if no artifact is declared.
+    /// Artifact-bearing reports must use finish_verified or finish_durable.
     pub fn finish(&mut self,mirror:&mut Mirror,now:u64,report:Report,release:Release)->Result<(),Error> {
+        self.finish_inner(mirror,now,report,release,false)
+    }
+    fn finish_inner(&mut self,mirror:&mut Mirror,now:u64,report:Report,release:Release,
+        artifacts_verified:bool)->Result<(),Error> {
         self.tick(mirror,now)?;
         if self.phase==Phase::Finished||report.start!=self.start||release.lease!=self.start.lease
             ||!valid(report.evidence)||report.evidence==release.evidence
@@ -150,6 +156,9 @@ impl Job {
             if !valid(a.sha256) { return Err(Error::Evidence); }
             bytes=bytes.checked_add(a.bytes).ok_or(Error::Overflow)?;
             if bytes>MAX_OUTPUT { return Err(Error::Limit); }
+        }
+        if !artifacts_verified && (report.logs.is_some() || report.junit.is_some() || report.coverage.is_some()) {
+            return Err(Error::Evidence);
         }
         let outcome=match report.termination {
             Termination::Timeout=>Outcome::Timeout,
@@ -173,7 +182,20 @@ impl Job {
     pub fn finish_verified(&mut self,mirror:&mut Mirror,now:u64,report:Report,
         release:Release,package:&artifacts::Package)->Result<(),Error>{
         package.verify(&report)?;
-        self.finish(mirror,now,report,release)
+        self.finish_inner(mirror,now,report,release,true)
+    }
+    /// Require the exact sealed report and reverify its retained bytes
+    /// before releasing the lease. A missing, conflicting or corrupt record
+    /// leaves the job unfinished; no implicit deletion or result replay.
+    pub fn finish_durable(&mut self,mirror:&mut Mirror,now:u64,report:Report,
+        release:Release,store:&artifacts::durable::Store,authorized:bool)
+        ->Result<(),artifacts::durable::StoreError>{
+        if !authorized || report.start!=self.start || release.lease!=self.start.lease {
+            return Err(Error::Scope.into());
+        }
+        let package=store.load(&report,true)?.ok_or(Error::Evidence)?;
+        self.finish_verified(mirror,now,report,release,&package)?;
+        Ok(())
     }
     /// Staleness is evaluated against current head, never frozen when the
     /// result arrives. No automatic reuse for a different profile or input.
