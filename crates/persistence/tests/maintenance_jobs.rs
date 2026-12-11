@@ -2008,6 +2008,7 @@ async fn live_writer_failure_seals_attempt_until_recovery() -> TestResult {
 
 #[tokio::test]
 async fn guarded_maintenance_rejects_future_run_floor_at_each_entry() -> TestResult {
+    use ai_persistence::CheckWindow;
     use ai_domain::{
         CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version,
     };
