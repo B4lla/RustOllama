@@ -32,6 +32,7 @@ version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-git-inspect",
+ "ai-node-agent",
  "ai-persistence",
  "ai-provider-gateway",
  "ai-runtime",
@@ -91,7 +92,10 @@ dependencies = [
  "ai-domain",
  "ai-ipc",
  "ai-persistence",
+ "ai-runtime-llamacpp",
  "fs2",
+ "serde",
+ "serde_json",
  "suspend-time",
  "tempfile",
  "tokio",
@@ -181,10 +185,14 @@ name = "ai-runtime-llamacpp"
 version = "0.0.52"
 dependencies = [
  "ai-gguf-format",
+ "ai-node-agent",
  "ai-runtime",
+ "fs2",
  "getrandom",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

@@ -13,7 +13,10 @@ ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", features = ["rpc-journal"] }
 fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.

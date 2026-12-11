@@ -4,6 +4,8 @@
 pub mod artifacts;
 pub mod chat_transport;
 pub mod delegation;
+#[cfg(all(unix, feature = "agent-distributed-lab"))]
+pub mod distributed_scheduler;
 pub mod driver;
 pub mod final_report;
 #[cfg(feature = "agent-history-lab")]

@@ -432,3 +432,62 @@ F07 UI montaje de workbench: WorkbenchSource sustituye fuente autorizada de chat
 F07 UI: CI 48844711276 (3602b9a) completó check Windows y Linux, build/link Linux y apertura Xvfb (720x860, IsViewable, preview.log vacío). Artefacto 16554114941 incluye captura real del resumen con fixture explícito, ventana efectiva 3456 y recuento/descripción runtime desconocidos. Inspección visual del resumen correcta. Se amplía smoke a navegación archivos/skills y captura separada, con comparación raster como señal mínima, no validación semántica. Último montaje f940421 aún en CI al escribir; no se afirma aceptación producto.
 
 Cierre de desarrollo local de los cuatro objetivos D60/F07: ocupación exacta/desconocida/excedida y límites del modelo/slot/cap/reserva; archivos incluidos con rutas/líneas y skills/instrucciones/versiones mediante proyección autorizada. Código nativo Floem y WorkbenchContext embebible con attach/detach/refresh, sin datos sintéticos en la lógica de la vista. CI 48845107744 (f940421): 152 tests F07 y 225 all-features correctos, incluidos ocupación desconocida/50%/125%, paginación, procedencia SQLite F09 y F10 revisado, revocación y sustitución de chat. CI 48845107791 (f940421): cargo check --locked Windows/Linux y build/arranque Linux Xvfb correctos, lockfiles intactos; captura del resumen de 3602b9a inspeccionada. Fixture de preview explícita, sin modelo real. Se cierran las cuatro implementaciones locales en el checklist principal, conforme al alcance local de los otros once; NO se da por aceptada la integración de producto, antes indicada como gate de los cuatro objetivos. PR #3 sigue separada y su workbench todavía no está conectado al host F07. Se mantienen pendientes montaje y notificaciones de chat en workbench #3, autoridad/lease F01/F06, modelo GGUF/proveedor real, interacción visual completa de las pestañas (CI 142cef4), Clippy y rustfmt y CI global. No merge ni cambio de toolkit definitivo.
+
+## F20: coordinación extraída
+
+Linux, Rust 1.85.1: 61 pruebas del crate con `rpc-journal,rpc-layer-trace`,
+build, formato y Clippy estricto. Incluye contratos de placement,
+supervisor, inspección offline y recuperación del journal. La ejecución
+en dos hosts y sus transportes no se validan en esta extracción.
+
+
+### F20: extracción de timings y SSE
+
+Se trasladan desde `0c0386c` el decodificador SSE, las medidas nativas prefill/decode, los límites del bucle de generación y los tests de streaming. Se mantiene la CLI local; no se habilita el launcher de dos hosts ni el de Arc en esta extracción. CI pendiente, sin ejecución local.
+
+
+### F20: extracción del launcher RPC
+
+Runner worker/coordinador y comparación local/distribuida desde `0c0386c`, con trazas previas al prompt y cierre gestionado. Se promueve el proxy loopback de la PR #29 como dependencia mínima del runner, sin cambiar su contenido. `rpc-lab-runner` opt-in. La PR #29 sigue siendo propietaria de las extensiones de transporte y fixtures SSH. No se ha compilado ni probado esta extracción.
+
+
+### F20: fixtures del runner extraído
+
+Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, la guía y el job reproducible de CI con revisión upstream fijada. No se han ejecutado durante la edición. No prueba dos máquinas físicas ni integración con el daemon.
+
+
+### F20: corrección de CI y ADR de origen
+
+En la rama apilada #29, Actions 48824368732 confirmó las suites Rust F20 en Linux y Windows; Clippy falló por el cfg `arc-lab` residual en `reviewed_probe.rs`. Se elimina únicamente el método exclusivo de Arc en F20. Se aplican las sugerencias exactas de rustfmt del job 150121461167 al lector GGUF compartido. Se recuperan los ADR y documentación de coordinación originales; sus declaraciones de evidencia son históricas. Nueva ejecución de CI pendiente.
+
+### F20: conciliación con develop
+
+Se conserva la base e2052a9 y se integra exclusivamente la extracción F20 de 0806381, con su historial. Los fixtures nativos CPU/RPC y la matriz Linux/Windows ya pasaron en las ramas apiladas #29 e integración anterior; se exige repetir CI sobre esta rama actualizada. Sin soporte físico ni integración UI/daemon.
+
+### F20: sincronización con develop 599c748
+
+Se incorporan los 20 commits concurrentes de contexto/adjuntos/retrieval, sin modificar esos módulos. Se reaplican las 31 rutas de F20, resolviendo VALIDATION y el manifiesto sin descartar los cambios de otras áreas. CI pendiente sobre este head; los contratos de 752b150 ya pasaron en Linux y Windows.
+
+
+### F20: lockfile tras integración F09
+
+CI 48832079344 falló con Cargo --locked porque develop 599c748 incorporó las dependencias opcionales F09 sin resolver su lockfile. Se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649257 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden 38 paquetes requeridos por notify/image/tree-sitter y sus transitivas; ninguna versión previamente fijada desaparece. Se mantienen los gates --locked. CI de compilación pendiente.
+
+
+### Formato mecánico heredado de F09
+
+Tras resolver Cargo.lock, el CI general 48833737333 (job 150154758001) señaló 281 hunks de rustfmt en 41 archivos de ai-context-engine incorporados de develop. Se aplican exactamente esas sugerencias, comprobando los blobs originales y regenerando SHA256SUMS. No se modifica la lógica de F09 ni se relajan controles. CI nuevo pendiente.
+
+
+### F09: compatibilidad Clippy en la integración F20
+
+El job 150158959433 superó rustfmt y detectó cinco diagnósticos Clippy en F09. Se compila git_fragment únicamente con execution-attachments-lab, su consumidor existente. Se mantienen los argumentos explícitos de cuatro contratos de procedencia, autorización y presupuesto con excepciones locales de too_many_arguments; no se cambian firmas, lógica ni gates globales. CI nuevo pendiente.
+
+
+### F09: lifetime redundante de test
+
+CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
+
+### F20: integración de develop 01952a9
+
+Se incorporan los cambios F07 de develop, incluidos los ajustes de spawned y lifetime de adjuntos F09, el panel nativo y sus dependencias. Se conservan las dependencias de daemon/runtime F20 en Cargo.lock y las nuevas de context-engine/reqwest de develop. Sin eliminación de rutas ni cambio de gates. CI y regeneración completa del manifiesto pendientes.

@@ -502,6 +502,31 @@ impl Scheduler {
         r.state = State::Running;
         Ok(())
     }
+    /// Revalidate a live dispatch without extending deadlines or leases.
+    /// The host must stop effects on any error and reconcile before reuse.
+    pub fn authorize_running(
+        &mut self,
+        scope: &Scope,
+        lease: &Lease,
+        auth: &Authorization,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked {
+            return Err(Error::Clock);
+        }
+        self.refresh();
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        if e.paused || !Self::authorized(scope, e, auth, self.now) {
+            return Err(Error::Denied);
+        }
+        let r = Self::record_mut(e, lease)?;
+        if r.state != State::Running {
+            return Err(Error::State);
+        }
+        r.run_until = r.run_until.min(auth.valid_until_ms);
+        Ok(())
+    }
+
     /// Renew an unexpired lease with fresh host authorization. A stale or
     /// quarantined lease cannot be resurrected. Runtime deadline never extends.
     pub fn renew(
@@ -590,6 +615,59 @@ impl Scheduler {
         }
         Ok(())
     }
+    /// Restore a positively released distributed occurrence after restart.
+    /// Only the F20 durable completion adapter may call this. A different
+    /// revision, live lease or prior attempt is not silently overwritten.
+    #[cfg(all(unix, feature = "agent-distributed-lab"))]
+    pub(crate) fn restore_distributed_result(
+        &mut self,
+        scope: &Scope,
+        binding: &ai_runtime_llamacpp::rpc_store::ScheduleBinding,
+        outcome: Outcome,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
+        let entry = self.jobs.get_mut(&binding.job).ok_or(Error::Missing)?;
+        if entry.job.revision != binding.revision
+            || entry.job.policy != binding.policy
+            || !matches!(&entry.job.target, Target::Local { .. })
+            || binding.attempt == 0
+            || binding.attempt > entry.job.max_attempts
+        {
+            return Err(Error::Stale);
+        }
+        let record = entry
+            .records
+            .get_mut(&binding.due_ms)
+            .ok_or(Error::Missing)?;
+        let terminal = match outcome {
+            Outcome::Success => State::Succeeded,
+            Outcome::Failure => State::Failed,
+            Outcome::Cancelled => State::Cancelled,
+        };
+        if record.state == terminal && record.attempt == binding.attempt && record.lease.is_none() {
+            return Ok(());
+        }
+        let restored = record.attempt == 0
+            && record.lease.is_none()
+            && matches!(
+                record.state,
+                State::Pending | State::Skipped | State::Expired
+            );
+        let exact_lease = record.lease.as_ref().is_some_and(|lease| {
+            lease.job == binding.job
+                && lease.due_ms == binding.due_ms
+                && lease.attempt == binding.attempt
+                && lease.worker == binding.worker
+        }) && record.state.occupies_slot();
+        if !restored && !exact_lease {
+            return Err(Error::State);
+        }
+        record.attempt = binding.attempt;
+        record.state = terminal;
+        record.lease = None;
+        Ok(())
+    }
+
     /// Host must prove worker exit/release and outcome for this exact lease.
     pub fn reconcile(
         &mut self,
