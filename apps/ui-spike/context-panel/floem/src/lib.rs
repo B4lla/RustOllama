@@ -3,7 +3,7 @@
 //! No product toolkit selection or background read is implied.
 use ai_context_engine::selection::{
     dashboard::ContextStatus,
-    panel_view::{List,PanelModel,PanelSource,presentation::{number,category,title}},
+    panel_view::{List,PanelModel,PanelSource,WorkbenchSource,presentation::{number,category,title}},
 };
 pub use ai_context_engine::selection::panel_view::presentation::{Language,Palette};
 use floem::{
@@ -184,5 +184,39 @@ impl<S:PanelSource+'static> ContextPanel<S>{
             paging,
         )).style(move |s|model.with(|m|s.width_full().height_full().padding(14.).row_gap(10.)
             .background(color(m.palette.canvas)).color(color(m.palette.text))))
+    }
+}
+
+
+/// Embeddable workbench mount with a replaceable authenticated source.
+/// The owning workbench calls attach on chat selection and detach on
+/// logout, lease loss or scope change. Refresh only after host publication.
+pub struct WorkbenchContext {
+    panel: ContextPanel<WorkbenchSource>,
+}
+impl WorkbenchContext {
+    pub fn new(language: Language, palette: Palette) -> Self {
+        Self { panel: ContextPanel::new(WorkbenchSource::default(), language, palette) }
+    }
+    pub fn attach(&self, source: impl PanelSource + 'static) -> Result<(), ai_context_engine::Error> {
+        let mut result = Ok(());
+        self.panel.state.update(|state| {
+            state.tab = Tab::Overview;
+            result = state.model.switch_source(&mut state.source, WorkbenchSource::attached(source));
+        });
+        result
+    }
+    pub fn detach(&self) {
+        self.panel.state.update(|state| {
+            state.tab = Tab::Overview;
+            let _ = state.model.switch_source(&mut state.source, WorkbenchSource::default());
+        });
+    }
+    pub fn refresh(&self) { self.panel.refresh(); }
+    pub fn set_presentation(&self, language: Language, palette: Palette) {
+        self.panel.set_presentation(language, palette);
+    }
+    pub fn view(&self) -> impl IntoView + use<> {
+        self.panel.view()
     }
 }

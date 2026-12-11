@@ -49,6 +49,30 @@ pub trait PanelSource {
     ) -> Result<PageResult, Error>;
 }
 
+/// Mount point for a workbench's currently authorized chat. Dropping the
+/// source also drops its cached grants/cursor state. No source is an
+/// explicit unavailable state, never an empty synthetic context.
+#[derive(Default)]
+pub struct WorkbenchSource {
+    source: Option<Box<dyn PanelSource>>,
+}
+impl WorkbenchSource {
+    pub fn attached(source: impl PanelSource + 'static) -> Self {
+        Self { source: Some(Box::new(source)) }
+    }
+    pub fn is_attached(&self) -> bool {
+        self.source.is_some()
+    }
+}
+impl PanelSource for WorkbenchSource {
+    fn capture(&mut self, limit: usize) -> Result<IncludedCapture, Error> {
+        self.source.as_mut().ok_or(Error::Missing)?.capture(limit)
+    }
+    fn page(&mut self, snapshot: Hash, revision: u64, list: List, cursor: Option<Cursor>, limit: usize) -> Result<PageResult, Error> {
+        self.source.as_mut().ok_or(Error::Missing)?.page(snapshot, revision, list, cursor, limit)
+    }
+}
+
 /// Direct read-only source for an already authorized host Session. A live
 /// durable host can implement PanelSource itself while retaining ownership.
 /// This adapter does not create grants, open files or make runtime requests.
@@ -192,6 +216,17 @@ impl PanelModel {
         self.visible = None;
         self.error = Some(error);
         error
+    }
+    /// Atomically invalidate the old view before attaching the new chat.
+    /// No metadata from a previous scope survives a failed refresh.
+    pub fn switch_source(&mut self, slot: &mut WorkbenchSource, next: WorkbenchSource) -> Result<(), Error> {
+        self.invalidate();
+        *slot = next;
+        if slot.is_attached() {
+            self.refresh(slot)
+        } else {
+            Ok(())
+        }
     }
     pub fn refresh(&mut self, source: &mut impl PanelSource) -> Result<(), Error> {
         self.invalidate();

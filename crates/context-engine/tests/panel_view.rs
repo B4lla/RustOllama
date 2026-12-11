@@ -189,3 +189,68 @@ fn replacement_with_identical_snapshot_does_not_reuse_previous_cursor(){
     assert_eq!(model.move_page(&mut source,List::Files,false),Err(c::Error::Stale));
     assert!(model.header().is_none());
 }
+
+
+#[test]
+fn workbench_switch_discards_previous_chat_and_denied_source(){
+    use s::panel_view::WorkbenchSource;
+    let (a,_)=source(PAGE_SIZE+3);
+    let (b,deny)=source(2);
+    let mut slot=WorkbenchSource::default();
+    let mut model=PanelModel::default();
+    model.switch_source(&mut slot,WorkbenchSource::attached(a)).unwrap();
+    model.move_page(&mut slot,List::Files,true).unwrap();
+    assert!(model.has_previous(List::Files));
+    deny.set(true);
+    assert_eq!(model.switch_source(&mut slot,WorkbenchSource::attached(b)),Err(c::Error::Protected));
+    assert!(model.header().is_none());
+    assert!(model.page(List::Files).is_none());
+    assert!(!model.has_previous(List::Files));
+    let (c,_)=source(2);
+    model.switch_source(&mut slot,WorkbenchSource::attached(c)).unwrap();
+    assert_eq!(model.range(List::Files),Some((1,2,2)));
+    model.switch_source(&mut slot,WorkbenchSource::default()).unwrap();
+    assert!(!slot.is_attached());
+    assert!(model.header().is_none());
+    assert_eq!(model.refresh(&mut slot),Err(c::Error::Missing));
+}
+#[test]
+fn occupancy_and_model_limits_distinguish_measured_unknown_and_over_budget(){
+    use s::dashboard::{CapacityReport,ContextStatus};
+    use s::panel_view::presentation::{Language,number,title};
+    let mut model=PanelModel::default();
+    let deny=Rc::new(Cell::new(false));
+    let make=|count:Option<u64>| {
+        let mut session=session(1,[4;32]);
+        if let Some(value)=count {
+            session.record_count(c::Receipt{snapshot:session.current().fingerprint(),serialized_prompt:[7;32],
+                total:Observation::Measured{value,evidence:ev("fixture-tokenizer")}}).unwrap();
+        }
+        let report=CapacityReport{binding:c::Binding{model:[1;32],tokenizer:[2;32],template_and_tools:[3;32]},
+            budget:c::Budget{window:1000,output_reserve:100,margin:20},reported_slot_tokens:2048,
+            declared_model_tokens:Some(4096),configured_cap:1000,runtime_evidence:ev("fixture-runtime"),
+            declared_evidence:Some(ev("fixture-gguf"))};
+        SessionSource::new(session,scope(),Access{deny:deny.clone(),revision:[4;32]},Some(report))
+    };
+    for (count,status,basis,available,excess) in [
+        (None,ContextStatus::Unknown,None,None,None),
+        (Some(440),ContextStatus::WithinBudget,Some("5000"),Some(440),None),
+        (Some(1100),ContextStatus::OverBudget,Some("12500"),None,Some(220)),
+    ]{
+        model.refresh(&mut make(count)).unwrap();
+        let h=model.header().unwrap();
+        assert_eq!(h.context.status,status);
+        assert_eq!(h.context.occupancy_basis_points.as_deref(),basis);
+        assert_eq!(h.context.available_input,available);
+        assert_eq!(h.context.excess_input,excess);
+        assert_eq!(h.context.declared_model_window,Some(4096));
+        assert_eq!(h.context.reported_runtime_window,Some(2048));
+        assert_eq!(h.context.configured_cap,Some(1000));
+        assert_eq!(h.context.effective_input,880);
+        let files=model.page(List::Files).unwrap();
+        assert_eq!(title(&files.entries[0],Language::Spanish),"src/file-000.rs:2–3");
+        let instructions=model.page(List::Instructions).unwrap();
+        assert!(instructions.entries.iter().any(|e|title(e,Language::English)=="review · 1.0"));
+    }
+    assert_eq!(number(None,Language::Spanish),"Desconocido");
+}
