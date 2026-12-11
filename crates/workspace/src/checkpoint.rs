@@ -64,6 +64,8 @@ pub struct MetadataCheckpointReview {
     pub modified: BTreeMap<String, FileModified>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory_modified: Option<BTreeMap<String, FileModified>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unix_modes: Option<BTreeMap<String, u32>>,
     pub approval: String,
 }
 
@@ -77,6 +79,8 @@ pub struct CheckpointManifest {
     pub modified: Option<BTreeMap<String, FileModified>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_modified: Option<BTreeMap<String, FileModified>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_modes: Option<BTreeMap<String, u32>>,
 }
 
 impl CheckpointManifest {
@@ -89,10 +93,13 @@ impl CheckpointManifest {
         if checked != self.source {
             return Err(Error::InvalidCheckpoint);
         }
-        match (self.version, &self.modified, &self.directory_modified) {
-            (1, None, None) => {}
-            (2, Some(_), None) | (3, Some(_), Some(_)) => {}
+        match (self.version, &self.modified, &self.directory_modified, &self.unix_modes) {
+            (1, None, None, None) | (2, Some(_), None, None)
+            | (3, Some(_), Some(_), None) | (4, Some(_), Some(_), Some(_)) => {}
             _ => return Err(Error::InvalidCheckpoint),
+        }
+        if let Some(modes) = &self.unix_modes {
+            validate_modes(&self.source, modes)?;
         }
         if let Some(modified) = &self.modified {
             validate_modified_map(&self.source, modified, false)?;
@@ -150,6 +157,64 @@ fn validate_modified_map(
     Ok(())
 }
 
+/// Only ordinary Unix mode bits, never setuid, setgid or sticky.
+/// Files must remain owner-readable for audit; directories must remain
+/// owner-rwx so staging can be traversed and cleaned after failure.
+/// This is deliberately not a full permission/ACL backup.
+fn validate_mode(mode: u32, directory: bool) -> Result<()> {
+    let required = if directory { 0o700 } else { 0o400 };
+    if mode & !0o777 != 0 || mode & required != required {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+fn validate_modes(state: &Structure, modes: &BTreeMap<String, u32>) -> Result<()> {
+    if modes.keys().ne(state.entries.keys()) {
+        return Err(Error::InvalidCheckpoint);
+    }
+    for (path, entry) in &state.entries {
+        validate_mode(modes[path], matches!(entry, StructureEntry::Directory { .. }))?;
+    }
+    Ok(())
+}
+
+fn unix_mode(path: &Path, directory: bool) -> Result<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path)?;
+        plain(&meta)?;
+        if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(Error::Conflict);
+        }
+        // Keep special bits for validation rather than silently dropping them.
+        let mode = meta.permissions().mode() & 0o7777;
+        validate_mode(mode, directory)?;
+        Ok(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, directory);
+        Err(Error::Unsupported)
+    }
+}
+
+fn apply_unix_mode(file: &fs::File, mode: u32, directory: bool) -> Result<()> {
+    validate_mode(mode, directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(Error::Unsupported)
+    }
+}
+
 fn verify_object(entry: &StructureEntry, bytes: &[u8]) -> Result<()> {
     let StructureEntry::File {
         sha256,
@@ -179,7 +244,7 @@ impl Workspace {
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
-        self.capture_checkpoint(expected, None, None, confirmed, store)
+        self.capture_checkpoint(expected, None, confirmed, store)
     }
 
     fn observe_modified(&self, state: &Structure, directory: bool) -> Result<BTreeMap<String, FileModified>> {
@@ -197,16 +262,34 @@ impl Workspace {
     /// Opt-in metadata review: no writes to the store or source.
     /// No timestamps of excluded entries, directories or root are captured.
     pub fn review_metadata_checkpoint(&self) -> Result<MetadataCheckpointReview> {
-        self.review_modified(false)
+        self.review_modified(false, false)
     }
 
     /// V3 opt-in adds modification times of eligible directories.
     /// Root and excluded entries are not captured.
     pub fn review_tree_metadata_checkpoint(&self) -> Result<MetadataCheckpointReview> {
-        self.review_modified(true)
+        self.review_modified(true, false)
     }
 
-    fn review_modified(&self, directories: bool) -> Result<MetadataCheckpointReview> {
+    /// V4 is explicit opt-in to ordinary Unix mode bits and timestamps.
+    /// Unsupported platforms and special/restrictive modes fail closed.
+    pub fn review_unix_metadata_checkpoint(&self) -> Result<MetadataCheckpointReview> {
+        self.review_modified(true, true)
+    }
+
+    fn observe_modes(&self, state: &Structure) -> Result<BTreeMap<String, u32>> {
+        if !cfg!(unix) {
+            return Err(Error::Unsupported);
+        }
+        let mut modes = BTreeMap::new();
+        for (path, entry) in &state.entries {
+            modes.insert(path.clone(), unix_mode(&self.resolve(path)?,
+                matches!(entry, StructureEntry::Directory { .. }))?);
+        }
+        Ok(modes)
+    }
+
+    fn review_modified(&self, directories: bool, permissions: bool) -> Result<MetadataCheckpointReview> {
         let state = self.structure()?;
         let modified = self.observe_modified(&state, false)?;
         let directory_modified = if directories {
@@ -214,14 +297,21 @@ impl Workspace {
         } else {
             None
         };
+        let unix_modes = if permissions { Some(self.observe_modes(&state)?) } else { None };
         if self.structure()? != state
             || self.observe_modified(&state, false)? != modified
             || directories && Some(self.observe_modified(&state, true)?) != directory_modified
+            || permissions && Some(self.observe_modes(&state)?) != unix_modes
         {
             return Err(Error::Conflict);
         }
         // Keep V2 approval bytes unchanged.
-        let approval = if let Some(dirs) = &directory_modified {
+        let approval = if let Some(modes) = &unix_modes {
+            digest(&serde_json::to_vec(&(
+                "rust-ai-workspace-metadata-checkpoint-v4",
+                &state.structure_sha256, &modified, &directory_modified, modes,
+            ))?)
+        } else if let Some(dirs) = &directory_modified {
             digest(&serde_json::to_vec(&(
                 "rust-ai-workspace-metadata-checkpoint-v3",
                 &state.structure_sha256,
@@ -239,11 +329,12 @@ impl Workspace {
             structure_sha256: state.structure_sha256,
             modified,
             directory_modified,
+            unix_modes,
             approval,
         })
     }
 
-    /// Capture V2/V3 only after an exact review of selected timestamps.
+    /// Capture V2/V3/V4 only after an exact review of selected metadata.
     /// Any ordinary drift invalidates the review before publication.
     pub fn create_metadata_checkpoint(
         &self,
@@ -251,23 +342,17 @@ impl Workspace {
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
-        if !confirmed || self.review_modified(review.directory_modified.is_some())? != *review {
+        if !confirmed || self.review_modified(review.directory_modified.is_some(),
+            review.unix_modes.is_some())? != *review {
             return Err(Error::Conflict);
         }
-        self.capture_checkpoint(
-            &review.structure_sha256,
-            Some(&review.modified),
-            review.directory_modified.as_ref(),
-            true,
-            store,
-        )
+        self.capture_checkpoint(&review.structure_sha256, Some(review), true, store)
     }
 
     fn capture_checkpoint(
         &self,
         expected: &str,
-        modified: Option<&BTreeMap<String, FileModified>>,
-        directory_modified: Option<&BTreeMap<String, FileModified>>,
+        metadata: Option<&MetadataCheckpointReview>,
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
@@ -278,13 +363,42 @@ impl Workspace {
         if state.structure_sha256 != expected {
             return Err(Error::Conflict);
         }
-        for (directory, expected_modified) in [(false, modified), (true, directory_modified)] {
-            if let Some(expected_modified) = expected_modified {
-                if &self.observe_modified(&state, directory)? != expected_modified {
+        let modified = metadata.map(|r| &r.modified);
+        let directory_modified = metadata.and_then(|r| r.directory_modified.as_ref());
+        let unix_modes = metadata.and_then(|r| r.unix_modes.as_ref());
+        let check_metadata = || -> Result<()> {
+            for (directory, expected_modified) in [(false, modified), (true, directory_modified)] {
+                if let Some(expected_modified) = expected_modified {
+                    if &self.observe_modified(&state, directory)? != expected_modified {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+            if let Some(expected_modes) = unix_modes {
+                if &self.observe_modes(&state)? != expected_modes {
                     return Err(Error::Conflict);
                 }
             }
-        }
+            Ok(())
+        };
+        check_metadata()?;
+        // Validate the complete manifest and serialized size before the first
+        // CAS write, not after potentially publishing attempt references.
+        let hashes: BTreeSet<_> = state.entries.values().filter_map(|entry| match entry {
+            StructureEntry::File { sha256, .. } => Some(sha256.clone()),
+            _ => None,
+        }).collect();
+        let manifest = CheckpointManifest {
+            version: if unix_modes.is_some() { 4 } else if directory_modified.is_some() { 3 }
+                else if modified.is_some() { 2 } else { 1 },
+            source: state.clone(),
+            objects: hashes.into_iter().collect(),
+            modified: modified.cloned(),
+            directory_modified: directory_modified.cloned(),
+            unix_modes: unix_modes.cloned(),
+        };
+        let id = manifest.id()?;
+        let bytes = serde_json::to_vec(&manifest)?;
         let mut objects = BTreeSet::new();
         for (path, entry) in &state.entries {
             if let StructureEntry::File { sha256, .. } = entry {
@@ -298,25 +412,13 @@ impl Workspace {
         if self.structure()? != state {
             return Err(Error::Conflict);
         }
-        for (directory, expected_modified) in [(false, modified), (true, directory_modified)] {
-            if let Some(expected_modified) = expected_modified {
-                if &self.observe_modified(&state, directory)? != expected_modified {
-                    return Err(Error::Conflict);
-                }
-            }
-        }
-        if modified.is_some() && self.structure()? != state {
+        check_metadata()?;
+        if metadata.is_some() && self.structure()? != state {
             return Err(Error::Conflict);
         }
-        let manifest = CheckpointManifest {
-            version: if directory_modified.is_some() { 3 } else if modified.is_some() { 2 } else { 1 },
-            source: state,
-            objects: objects.into_iter().collect(),
-            modified: modified.cloned(),
-            directory_modified: directory_modified.cloned(),
-        };
-        let id = manifest.id()?;
-        let bytes = serde_json::to_vec(&manifest)?;
+        if objects.iter().ne(manifest.objects.iter()) {
+            return Err(Error::InvalidCheckpoint);
+        }
         store.publish_manifest(&id, &bytes, &manifest.objects)?;
         Ok(manifest)
     }
@@ -357,6 +459,7 @@ pub struct CheckpointAudit {
     pub excluded: usize,
     pub modified_files: usize,
     pub modified_directories: usize,
+    pub unix_mode_entries: usize,
 }
 
 fn audit_summary(id: &str, manifest: &CheckpointManifest) -> Result<CheckpointAudit> {
@@ -386,6 +489,7 @@ fn audit_summary(id: &str, manifest: &CheckpointManifest) -> Result<CheckpointAu
         excluded: excluded(&manifest.source)?,
         modified_files: manifest.modified.as_ref().map_or(0, BTreeMap::len),
         modified_directories: manifest.directory_modified.as_ref().map_or(0, BTreeMap::len),
+        unix_mode_entries: manifest.unix_modes.as_ref().map_or(0, BTreeMap::len),
     })
 }
 
@@ -442,10 +546,31 @@ pub struct TimestampChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnixModeChange {
+    pub path: String,
+    pub before: Option<u32>,
+    pub after: Option<u32>,
+}
+
+fn mode_changes(
+    before: Option<&BTreeMap<String, u32>>,
+    after: Option<&BTreeMap<String, u32>>,
+) -> Option<Vec<UnixModeChange>> {
+    let (before, after) = (before?, after?);
+    let paths: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    Some(paths.into_iter().filter_map(|path| {
+        let a = before.get(path).copied();
+        let b = after.get(path).copied();
+        (a != b).then(|| UnixModeChange { path: path.clone(), before: a, after: b })
+    }).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckpointMetadataDelta {
     pub structure: super::StructureDelta,
     pub files: Option<Vec<TimestampChange>>,
     pub directories: Option<Vec<TimestampChange>>,
+    pub unix_modes: Option<Vec<UnixModeChange>>,
 }
 
 fn timestamp_changes(
@@ -473,6 +598,7 @@ pub fn compare_checkpoint_manifests(
         structure: super::compare_structures(&before.source, &after.source)?,
         files: timestamp_changes(before.modified.as_ref(), after.modified.as_ref()),
         directories: timestamp_changes(before.directory_modified.as_ref(), after.directory_modified.as_ref()),
+        unix_modes: mode_changes(before.unix_modes.as_ref(), after.unix_modes.as_ref()),
     })
 }
 
@@ -503,9 +629,11 @@ impl Workspace {
         let directories = if before.directory_modified.is_some() {
             Some(self.observe_modified(&state, true)?)
         } else { None };
+        let modes = if before.unix_modes.is_some() { Some(self.observe_modes(&state)?) } else { None };
         if self.structure()? != state
             || files.is_some() && Some(self.observe_modified(&state, false)?) != files
             || directories.is_some() && Some(self.observe_modified(&state, true)?) != directories
+            || modes.is_some() && Some(self.observe_modes(&state)?) != modes
         {
             return Err(Error::Conflict);
         }
@@ -513,6 +641,7 @@ impl Workspace {
             structure,
             files: timestamp_changes(before.modified.as_ref(), files.as_ref()),
             directories: timestamp_changes(before.directory_modified.as_ref(), directories.as_ref()),
+            unix_modes: mode_changes(before.unix_modes.as_ref(), modes.as_ref()),
         })
     }
 }
@@ -552,6 +681,12 @@ fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()>
     verify_directory(&root, "")?;
     for (logical, entry) in &manifest.source.entries {
         let path = root.join(logical);
+        if let Some(modes) = &manifest.unix_modes {
+            let expected = modes.get(logical).ok_or(Error::InvalidCheckpoint)?;
+            if unix_mode(&path, matches!(entry, StructureEntry::Directory { .. }))? != *expected {
+                return Err(Error::Conflict);
+            }
+        }
         match entry {
             StructureEntry::Directory { .. } => {
                 verify_directory(&path, logical)?;
@@ -619,6 +754,7 @@ pub struct RestoreReview {
     pub excluded: usize,
     pub modified_files: usize,
     pub modified_directories: usize,
+    pub unix_mode_entries: usize,
     pub approval: String,
 }
 
@@ -631,6 +767,7 @@ pub struct RestoreReceipt {
     pub excluded: usize,
     pub modified_files: usize,
     pub modified_directories: usize,
+    pub unix_mode_entries: usize,
 }
 
 fn excluded(source: &Structure) -> Result<usize> {
@@ -651,6 +788,9 @@ pub fn review_restore(
     path: &Path,
 ) -> Result<RestoreReview> {
     let manifest = load(store, checkpoint)?;
+    if manifest.unix_modes.is_some() && !cfg!(unix) {
+        return Err(Error::Unsupported);
+    }
     let destination = destination(path)?;
     let count = excluded(&manifest.source)?;
     let approval = digest(&serde_json::to_vec(&(
@@ -666,6 +806,7 @@ pub fn review_restore(
         excluded: count,
         modified_files: manifest.modified.as_ref().map_or(0, BTreeMap::len),
         modified_directories: manifest.directory_modified.as_ref().map_or(0, BTreeMap::len),
+        unix_mode_entries: manifest.unix_modes.as_ref().map_or(0, BTreeMap::len),
         approval,
     })
 }
@@ -711,7 +852,7 @@ fn set_directory_modified(path: &Path, timestamp: FileModified) -> Result<()> {
 /// Trusted, quiescent parent only: portable rename is not atomic no-clobber
 /// against an external writer racing the final check. V2 restores regular-file
 /// modification times; V3 additionally restores eligible directory times.
-/// No permission, ownership or ACL changes.
+/// V4 restores reviewed ordinary Unix modes only. No owner or ACL changes.
 pub fn restore_checkpoint(
     store: &mut impl CheckpointStore,
     review: &RestoreReview,
@@ -743,6 +884,9 @@ pub fn restore_checkpoint(
                     let timestamp = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
                     file.set_modified(timestamp.to_time()?)?;
                 }
+                if let Some(modes) = &manifest.unix_modes {
+                    apply_unix_mode(&file, *modes.get(logical).ok_or(Error::InvalidCheckpoint)?, false)?;
+                }
                 file.sync_all()?;
                 total = total.checked_add(*bytes).ok_or(Error::Limit)?;
             }
@@ -755,6 +899,11 @@ pub fn restore_checkpoint(
             if let Some(modified) = &manifest.directory_modified {
                 let timestamp = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
                 set_directory_modified(&path, *timestamp)?;
+            }
+            if let Some(modes) = &manifest.unix_modes {
+                let file = fs::File::open(&path)?;
+                apply_unix_mode(&file, *modes.get(logical).ok_or(Error::InvalidCheckpoint)?, true)?;
+                file.sync_all()?;
             }
             sync_directory(&path)?;
         }
@@ -776,5 +925,6 @@ pub fn restore_checkpoint(
         excluded: review.excluded,
         modified_files: review.modified_files,
         modified_directories: review.modified_directories,
+        unix_mode_entries: review.unix_mode_entries,
     })
 }

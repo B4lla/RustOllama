@@ -646,3 +646,133 @@ fn tree_metadata_review_rejects_dirty_session_and_comparison_preserves_buffer() 
     assert!(delta.files.unwrap().is_empty());
     assert_eq!(p.buffer_view("copy").unwrap().text, "unsaved");
 }
+
+#[cfg(unix)]
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+#[test]
+fn v4_restores_exact_ordinary_modes_and_distinct_duplicate_metadata() {
+    let f = Fixture::new();
+    chmod(&f.root.join("copy"), 0o400);
+    chmod(&f.root.join("src/a"), 0o755);
+    chmod(&f.root.join("src"), 0o750);
+    chmod(&f.root.join("src/empty"), 0o700);
+    let w = f.open();
+    let r = w.review_unix_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    let m = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    assert_eq!(m.version, 4);
+    assert_eq!(s.puts, 2);
+    let id = m.id().unwrap();
+    let restore = review_restore(&mut s, &id, &f.target).unwrap();
+    assert_eq!(restore.unix_mode_entries, 5);
+    assert_eq!(restore_checkpoint(&mut s, &restore, true).unwrap().unix_mode_entries, 5);
+    for path in ["copy", "src/a", "src", "src/empty", "binary"] {
+        assert_eq!(mode(&f.target.join(path)), mode(&f.root.join(path)));
+    }
+    assert_eq!(audit_restored_checkpoint(&mut s, &id, &f.target).unwrap().unix_mode_entries, 5);
+    chmod(&f.target.join("copy"), 0o600);
+    assert!(audit_restored_checkpoint(&mut s, &id, &f.target).is_err());
+    assert_eq!(mode(&f.target.join("copy")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn v4_rejects_special_bits_and_modes_that_block_audit_or_cleanup() {
+    let f = Fixture::new();
+    let w = f.open();
+    for invalid in [0o4644, 0o2644, 0o1644, 0o200] {
+        chmod(&f.root.join("copy"), invalid);
+        assert!(w.review_unix_metadata_checkpoint().is_err());
+        chmod(&f.root.join("copy"), 0o600);
+    }
+    chmod(&f.root.join("src/empty"), 0o500);
+    assert!(w.review_unix_metadata_checkpoint().is_err());
+    chmod(&f.root.join("src/empty"), 0o700);
+    assert!(w.review_unix_metadata_checkpoint().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn v4_mode_drift_blocks_capture_and_is_reported_separately() {
+    let f = Fixture::new();
+    chmod(&f.root.join("copy"), 0o600);
+    let w = f.open();
+    let r = w.review_unix_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    let a = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    chmod(&f.root.join("copy"), 0o700);
+    let puts = s.puts;
+    assert!(w.create_metadata_checkpoint(&r, true, &mut s).is_err());
+    assert_eq!(s.puts, puts);
+    let b = w.create_metadata_checkpoint(&w.review_unix_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    let d = compare_checkpoint_manifests(&a, &b).unwrap();
+    assert!(d.structure.changes.is_empty());
+    assert_eq!(d.unix_modes.as_ref().unwrap().len(), 1);
+    let change = &d.unix_modes.as_ref().unwrap()[0];
+    assert_eq!(change.path, "copy");
+    assert_eq!(change.before, Some(0o600));
+    assert_eq!(change.after, Some(0o700));
+    assert_eq!(w.metadata_changes_since_checkpoint(&mut s, &a.id().unwrap()).unwrap(), d);
+}
+
+#[cfg(unix)]
+#[test]
+fn v4_rejects_incomplete_or_forged_permission_map_and_v3_has_no_coverage() {
+    let f = Fixture::new();
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let old = w.create_metadata_checkpoint(&w.review_tree_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    let m = w.create_metadata_checkpoint(&w.review_unix_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    assert!(compare_checkpoint_manifests(&old, &m).unwrap().unix_modes.is_none());
+    let mut bad = m.clone();
+    bad.unix_modes.as_mut().unwrap().remove("copy");
+    assert!(bad.id().is_err());
+    let mut bad = m.clone();
+    bad.unix_modes.as_mut().unwrap().insert("copy".into(), 0o4755);
+    assert!(bad.id().is_err());
+    let mut bad = m.clone();
+    bad.unix_modes.as_mut().unwrap().insert("unknown".into(), 0o600);
+    assert!(bad.id().is_err());
+    let mut bad = m;
+    bad.version = 3;
+    assert!(bad.id().is_err());
+    let raw = &s.manifests[&old.id().unwrap()];
+    assert!(serde_json::from_slice::<serde_json::Value>(raw).unwrap().get("unix_modes").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn v4_session_rejects_dirty_buffer_and_does_not_change_permissions() {
+    let f = Fixture::new();
+    chmod(&f.root.join("copy"), 0o600);
+    let mut sessions = ProjectSessions::default();
+    sessions.open_folder("p", &f.root, &f.control).unwrap();
+    let p = sessions.project_mut("p").unwrap();
+    let review = p.review_unix_metadata_checkpoint().unwrap();
+    let b = p.open_buffer("copy").unwrap();
+    p.edit("copy", &b.text_sha256, "unsaved".into()).unwrap();
+    let mut s = MemoryStore::default();
+    assert!(p.review_unix_metadata_checkpoint().is_err());
+    assert!(p.create_metadata_checkpoint(&review, true, &mut s).is_err());
+    assert_eq!(s.puts, 0);
+    assert_eq!(mode(&f.root.join("copy")), 0o600);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn v4_review_is_not_silently_downgraded_on_non_unix_platforms() {
+    let f = Fixture::new();
+    let w = f.open();
+    assert!(w.review_unix_metadata_checkpoint().is_err());
+    assert!(w.review_tree_metadata_checkpoint().is_ok());
+}

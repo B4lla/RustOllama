@@ -272,7 +272,7 @@ pub fn capture_session(project:&ProjectSession,root:&Path,options:CaptureOptions
     capture_with(root,options,|a|project.create_checkpoint(expected,true,a))
 }
 
-/// Capture V2 or V3 through the same CAS namespace and snapshot mechanism.
+/// Capture V2, V3 or V4 through the same CAS namespace and snapshot mechanism.
 /// Check the exact metadata review before opening CAS, then check it again
 /// during capture. No new schema, object format or retention authority.
 pub fn capture_workspace_metadata(
@@ -283,7 +283,9 @@ pub fn capture_workspace_metadata(
     confirmed: bool,
 ) -> Result<CheckpointHandle> {
     preflight(&workspace.structure()?, &review.structure_sha256, confirmed)?;
-    let fresh = if review.directory_modified.is_some() {
+    let fresh = if review.unix_modes.is_some() {
+        workspace.review_unix_metadata_checkpoint()?
+    } else if review.directory_modified.is_some() {
         workspace.review_tree_metadata_checkpoint()?
     } else {
         workspace.review_metadata_checkpoint()?
@@ -302,7 +304,9 @@ pub fn capture_session_metadata(
     confirmed: bool,
 ) -> Result<CheckpointHandle> {
     preflight(&project.structure()?, &review.structure_sha256, confirmed)?;
-    let fresh = if review.directory_modified.is_some() {
+    let fresh = if review.unix_modes.is_some() {
+        project.review_unix_metadata_checkpoint()?
+    } else if review.directory_modified.is_some() {
         project.review_tree_metadata_checkpoint()?
     } else {
         project.review_metadata_checkpoint()?
@@ -340,7 +344,7 @@ pub fn audit(root: &Path, scope: Scope, handle: &CheckpointHandle) -> Result<Che
     with_reader(root, scope, handle, |a| audit_checkpoint(a, &handle.manifest_sha256))
 }
 
-/// Audit a caller-authorized isolated restored tree, including V2/V3 times.
+/// Audit a caller-authorized isolated restored tree, including V2/V3 times and V4 Unix modes.
 /// Reads manifest, not object payloads; never modifies the target.
 pub fn audit_materialized(
     root: &Path, scope: Scope, handle: &CheckpointHandle, destination: &Path,

@@ -229,3 +229,5 @@ F04 checkpoints V2 con mtime: siete pruebas nuevas (186 acumuladas, 5 de integra
 F04 checkpoints V3 y comparación de metadata: ocho pruebas nuevas (194 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Validar handles de directorios, rango/precisión y fallos de sync en NTFS/ext4; no prueba de ACL ni durabilidad física. V1/V2 compatibilidad por serialización, adaptador CAS pendiente de compilar.
 
 F04 adaptador CAS ampliado: cinco pruebas de integración nuevas (199 acumuladas, 189 núcleo + 10 integración), no ejecutadas. `cargo test --manifest-path integrations/workspace-cas/Cargo.toml` tras integrar #5 y reconciliar dependencias/lockfile. Firmas de #5 inspeccionadas estáticamente, no se afirma compatibilidad compilada.
+
+F04 V4 permisos Unix y preflight: siete casos nuevos escritos, no ejecutados (206 acumulados: 195 núcleo + 11 integración CAS; casos condicionados por plataforma). `cargo test --locked -p ai-workspace --test checkpoint`; integración tras reconciliar #5. Validar chmod/ACL heredadas, exactitud mtime y cleanup en filesystem real. No prueba de Windows ACL ni ownership.

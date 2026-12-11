@@ -511,6 +511,13 @@ impl ProjectSession {
         self.workspace.review_tree_metadata_checkpoint()
     }
 
+    pub fn review_unix_metadata_checkpoint(&self) -> Result<super::MetadataCheckpointReview> {
+        if self.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.review_unix_metadata_checkpoint()
+    }
+
     pub fn create_metadata_checkpoint(
         &self,
         review: &super::MetadataCheckpointReview,

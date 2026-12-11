@@ -223,3 +223,20 @@ fn v3_manifest_roundtrip_and_v1_metadata_coverage() {
     assert!(d.structure.changes.is_empty());
     assert!(d.files.is_none() && d.directories.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn v4_permissions_roundtrip_through_existing_cas() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    fs::set_permissions(f.root.join("copy"), fs::Permissions::from_mode(0o400)).unwrap();
+    let w = f.open();
+    let r = w.review_unix_metadata_checkpoint().unwrap();
+    let h = capture_workspace_metadata(&w, &f.cas, f.options(), &r, true).unwrap();
+    assert_eq!(inspect(&f.cas, f.scope(), &h).unwrap().version, 4);
+    assert_eq!(audit(&f.cas, f.scope(), &h).unwrap().unix_mode_entries, 5);
+    let restore_review = review(&f.cas, f.scope(), &h, &f.target).unwrap();
+    restore(&f.cas, f.scope(), &h, &restore_review, true).unwrap();
+    assert_eq!(fs::metadata(f.target.join("copy")).unwrap().permissions().mode() & 0o7777, 0o400);
+    assert_eq!(audit_materialized(&f.cas, f.scope(), &h, &f.target).unwrap().unix_mode_entries, 5);
+}
