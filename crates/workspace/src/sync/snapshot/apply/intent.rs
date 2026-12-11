@@ -1,11 +1,11 @@
 //! Durable local apply intent for crash inspection. It does not roll back
 //! or retry automatically, and it is not the F01 durable job authority.
-use super::{ApplyError, Outcome, apply_text_updates};
+use super::{ApplyError, Outcome, Receipt, apply_text_updates, hex, lock_roots, recovery};
 use crate::sync::{Change, Delta, Encoding, Error, Hash, Revision, Scope, valid};
 use crate::sync::snapshot::{Snapshot, source::Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{self,Write}, path::{Path,PathBuf}};
+use std::{collections::{BTreeMap,BTreeSet}, fs::{self, File, OpenOptions}, io::{self,Write}, path::{Path,PathBuf}};
 
 const MAX_RECORD:usize=64*1024;
 const MAGIC:&[u8;8]=b"RUSTAP01";
@@ -177,6 +177,54 @@ impl Journal {
             }
         }
         Ok(State::Mixed)
+    }
+
+    /// Recover checkpoints for the exact applied subset and roll it back
+    /// after explicit approval. Preflight *all* applied paths and verify
+    /// their checkpoints before the first write. Hold F04 locks throughout.
+    /// No automatic retry or rollback of a divergent source. The intent
+    /// remains pending until finish(Before) succeeds separately.
+    pub fn rollback(&mut self,source:&Source,before:&Revision,after:&Revision,
+        controls:&BTreeMap<String,PathBuf>,evidence:Hash,approved:bool,writers_stopped:bool)->Result<Outcome>{
+        if !approved || !writers_stopped || !valid(evidence){return Err(Error::Scope.into());}
+        self.bind(source,before,after)?;
+        let delta=Delta::between(before,after)?;
+        let roots:BTreeSet<_>=delta.changes.iter().filter_map(|change|match change {
+            Change::Put{after,..}=>Some(after.path.root.clone()),
+            Change::Remove{..}=>None,
+        }).collect();
+        for control in controls.values(){
+            if super::overlap(&crate::private_dir(control)?,&self.root){return Err(Error::Scope.into());}
+        }
+        let locked=lock_roots(source,before,&roots,controls,None)?;
+        let state=self.inspect(source,before,after,evidence,true,true)?;
+        if state==State::Diverged{return Err(Error::Conflict.into());}
+        if state==State::Before{return Ok(Outcome::Applied{receipts:vec![]});}
+        let observed=source.capture(Some(before),evidence,true).map_err(|e|IntentError::Apply(e.into()))?;
+        let actual:BTreeMap<_,_>=observed.revision().manifest().files().map(|f|(&f.path,f)).collect();
+        let mut recovered=Vec::<Receipt>::new();
+        for change in delta.changes {
+            let Change::Put{before:Some(old),after:new}=change else{return Err(IntentError::Unsupported);};
+            let file=actual.get(&new.path).copied().ok_or(Error::Conflict)?;
+            if file==&old{continue;}
+            if file!=&new{return Err(Error::Conflict.into());}
+            let workspace=locked.get(&new.path.root).ok_or(Error::Scope)?;
+            recovered.push(recovery::recover(workspace,source.scope(),&new.path,&hex(old.sha256),&hex(new.sha256))?);
+        }
+        let mut receipts=Vec::new();
+        for receipt in recovered.into_iter().rev(){
+            let workspace=locked.get(&receipt.path.root).ok_or(Error::Scope)?;
+            match workspace.rollback(receipt.checkpoint()){
+                Ok(result)=>receipts.push(Receipt{scope:receipt.scope,path:receipt.path,
+                    before:result.before,after:result.after,checkpoint:result.checkpoint}),
+                Err(error)=>return Ok(Outcome::Partial{receipts,uncertain:receipt.path,error}),
+            }
+        }
+        match source.capture(Some(before),evidence,true){
+            Ok(capture) if capture.unchanged()=>Ok(Outcome::Applied{receipts}),
+            Ok(_)=>Ok(Outcome::Unverified{receipts,error:Error::Conflict.into()}),
+            Err(error)=>Ok(Outcome::Unverified{receipts,error:error.into()}),
+        }
     }
 
     /// Clear only an explicitly acknowledged, fully observed terminal state.

@@ -736,9 +736,46 @@ fn recorded_apply_reopens_and_classifies_mixed_diverged_and_terminal_states() {
     assert!(matches!(journal.finish(&source,base,target,State::After,[29;32],true,true),Err(IntentError::Protocol(Error::Conflict))));
     ok(fs::write(local.path().join("b"),b"unrelated"));
     assert_eq!(ok(journal.inspect(&source,base,target,[30;32],true,true)),State::Diverged);
-    ok(fs::write(local.path().join("a"),b"abc"));
     ok(fs::write(local.path().join("b"),b"abc"));
+    assert_eq!(ok(journal.inspect(&source,base,target,[31;32],true,true)),State::Mixed);
+    let Outcome::Applied{receipts}=ok(journal.rollback(&source,base,target,&controls,[31;32],true,true)) else {panic!("expected rollback")};
+    assert_eq!(receipts.len(),1);
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"abc");
     assert_eq!(ok(journal.inspect(&source,base,target,[31;32],true,true)),State::Before);
     ok(journal.finish(&source,base,target,State::Before,[32;32],true,true));
     assert!(!ok(journal.pending()));
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_rollback_preflights_every_checkpoint_before_mutation(){
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::{Outcome,intent::{Journal,State}}};
+    let local=dir();let staging=dir();let control=dir();let intents=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100));receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"abc"),b"abc".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::write(overlay.path().join("code/a"),b"new"));
+    ok(fs::write(overlay.path().join("code/b"),b"next"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let target=candidate.revision();
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let mut journal=ok(Journal::open(intents.path()));
+    let Outcome::Applied{receipts}=ok(journal.apply(&source,base,&candidate,base.hash(),target.hash(),&controls,[25;32],true,true)) else {panic!("expected application")};
+    ok(fs::remove_file(control.path().join(format!("{}.json",receipts[1].checkpoint()))));
+    drop(journal);let mut journal=ok(Journal::open(intents.path()));
+    assert!(journal.rollback(&source,base,target,&controls,[26;32],true,true).is_err());
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"new");
+    assert_eq!(ok(fs::read(local.path().join("b"))),b"next");
+    assert_eq!(ok(journal.inspect(&source,base,target,[27;32],true,true)),State::After);
+    assert!(ok(journal.pending()));
 }

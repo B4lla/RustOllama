@@ -146,6 +146,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] F18 producto/F18a: F02 abierta; completar APIs Windows/Linux, hardware, backends, recursos, instalación limitada Windows y Debian LXC, supervisor real, medición y aceptación. D142–D150.
 
 - [x] F19 laboratorio: registro en memoria de huellas, desafíos consumibles, epochs, heartbeats y métricas opcionales, rutas tipadas con mediciones bidireccionales, TTL y selección por objetivo, lease independiente y cuarentena exacta. 14 tests escritos, no ejecutados.
+- [x] F19c laboratorio: recuperar checkpoints F04 de lote UTF-8 y rollback explícito del subconjunto aplicado con preflight/postflight; una prueba nueva y una ampliada, no ejecutadas.
+- [ ] Validación PR14: regenerar Cargo.lock con Cargo y revisar graph de dependencias; CI run 48821218768 falla antes de compilar en Windows/Ubuntu.
 - [x] F19c laboratorio: intent durable de aplicación y clasificación de estados tras reabrir, cierre explícito Before/After; una prueba escrita no ejecutada. Sin recuperación automática ni journal de batch completo.
 - [x] F19c laboratorio: aplicar reemplazos UTF-8 existentes al source con locks/checkpoints F04 y rollback explícito; dos pruebas escritas no ejecutadas. Add/delete/binario, atomicidad multi-file y Windows pendientes.
 - [x] F19c laboratorio: publicación de tickets y bundles aprobados en head durable local, sin edición de fuente; dos pruebas escritas no ejecutadas. Falta autoridad y aplicación live.

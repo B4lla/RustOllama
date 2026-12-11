@@ -3,6 +3,7 @@
 //! No multi-file atomic transaction, no automatic rollback, no add/delete.
 //! A failed replacement may have taken effect; stop and inspect before retry.
 pub mod intent;
+mod recovery;
 use super::{Snapshot, SnapshotError, source::Source};
 use crate::{Workspace, sync::{Change, Delta, Encoding, Error, Hash, Path as LogicalPath, Revision, Scope, valid}};
 use std::{collections::{BTreeMap,BTreeSet}, path::{Path,PathBuf}};
@@ -141,6 +142,7 @@ pub fn rollback_text_update(source:&Source,receipt:&Receipt,control:&Path,
     let workspace=Workspace::open(root,&control)?;
     let observed=workspace.read(&receipt.path.relative,0,0)?;
     if observed.sha256!=receipt.after { return Err(Error::Conflict.into()); }
+    recovery::validate_checkpoint(&workspace,&receipt.checkpoint,&receipt.path.relative,&receipt.before,&receipt.after)?;
     let result=workspace.rollback(&receipt.checkpoint)?;
     if result.before!=receipt.after || result.after!=receipt.before {
         return Err(Error::Evidence.into());
