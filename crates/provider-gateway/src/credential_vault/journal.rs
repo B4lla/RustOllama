@@ -333,6 +333,49 @@ impl<B: OsStore> DurableVault<B> {
         self.persist().await
     }
     pub fn pending(&self) -> Option<IntentKind> { self.pending.as_ref().map(|i| i.kind) }
+    pub(crate) fn recovered_intent(&self) -> Result<Option<crate::credential_broker::recovery::Intent>, Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        match &self.pending {
+            None => Ok(None),
+            Some(i) if self.recovered && self.live_grant.is_none() =>
+                Ok(Some(crate::credential_broker::recovery::Intent { kind: i.kind, slot: i.slot.checked(&self.journal.owner)? })),
+            _ => Err(Error::Recovery),
+        }
+    }
+    pub(crate) fn slot_for_locator(&self, locator: Hash) -> Option<Slot> {
+        self.vault.records.get(&locator).map(|r| r.slot.clone())
+    }
+    pub(crate) fn recovery_evidence_available(&self, evidence: &EvidenceId) -> bool {
+        self.last_recovery.as_deref() != Some(evidence.as_str())
+    }
+    /// When authority recorded a vault dependency but the Use intent was
+    /// not written or was already cleared, retire its exact local slot.
+    /// No backend read/write/delete or secret resurrection.
+    pub(crate) async fn quarantine_interrupted_slot(&mut self, now: u64, slot: &Slot, evidence: EvidenceId)
+        -> Result<(), Error> {
+        if !self.recovered || !self.recovery_evidence_available(&evidence) { return Err(Error::Recovery); }
+        self.ready(now, slot)?;
+        let record = self.vault.records.get_mut(&slot.locator).ok_or(Error::Invalid)?;
+        if &record.slot != slot { return Err(Error::Invalid); }
+        if matches!(record.state, State::Deleted | State::Revoked) { return Ok(()); }
+        if record.state != State::Active { return Err(Error::Recovery); }
+        record.state = State::Revoked;
+        self.last_recovery = Some(evidence.as_str().to_owned());
+        self.persist().await
+    }
+    /// Completion may ignore only its own exact in-flight Use intent.
+    /// A missing/expired slot, a different grant, or any other intent
+    /// fails closed even when a caller asserts credential_current.
+    pub(crate) fn current_for_completion(&self, credential: &CredentialRef, grant: &Grant, now: u64) -> bool {
+        if self.poisoned || credential.account.owner != self.journal.owner || !self.vault.is_current(credential, now) {
+            return false;
+        }
+        match &self.pending {
+            None => true,
+            Some(i) => i.kind == IntentKind::Use && i.slot.locator == credential.id
+                && self.live_grant.as_ref() == Some(grant),
+        }
+    }
     pub fn state(&self, slot: &Slot) -> Option<State> { self.vault.state(slot) }
     pub fn is_current(&self, credential: &CredentialRef, now: u64) -> bool {
         !self.poisoned && self.pending.is_none() && credential.account.owner == self.journal.owner

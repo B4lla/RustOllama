@@ -292,6 +292,23 @@ impl DurableBroker {
         Ok(stops)
     }
     pub fn recovery_required(&self) -> bool { self.hold.is_some() && self.live.is_none() }
+    pub(crate) fn recovered_effect(&self) -> Option<super::recovery::Effect> {
+        if !self.recovery_required() { return None; }
+        let h = self.hold.as_ref()?;
+        let (account, service, generation) = self.broker.locator_accounts.get(&h.locator)?;
+        if account != &h.account || *service != h.service.service() { return None; }
+        Some(super::recovery::Effect { epoch: h.epoch, grant_id: h.grant_id, node: h.node,
+            job: JobId::parse(&h.job).ok()?, locator: h.locator, generation: *generation,
+            account: AccountKey { owner: OwnerId::parse(&account.0).ok()?,
+                provider: ProviderId::parse(&account.1).ok()?, account: AccountId::parse(&account.2).ok()? },
+            service: *service, vault_use: h.vault_use })
+    }
+    pub(crate) fn recovery_evidence_available(&self, evidence: &EvidenceId) -> bool {
+        !self.broker.evidence.contains(evidence.as_str()) && self.broker.evidence.len() < MAX_EVIDENCE
+    }
+    pub(crate) fn locator_revoked(&self, locator: Hash) -> bool {
+        self.broker.revoked_credentials.contains(&locator)
+    }
     pub fn dispatch_held(&self) -> bool { self.hold.is_some() }
     pub fn phase(&self, g: &Grant) -> Option<Phase> { self.broker.phase(g) }
     pub fn stop_required(&self) -> Vec<Grant> { self.broker.stop_required() }

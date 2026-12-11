@@ -26,6 +26,7 @@ pub struct Service<B> {
     vault: DurableVault<B>,
     emergency: Vec<Grant>,
     requested: Vec<Grant>,
+    git_outcome: Option<(Grant, Outcome)>,
 }
 
 impl<B: OsStore> Service<B> {
@@ -33,7 +34,7 @@ impl<B: OsStore> Service<B> {
         if !broker.anchored() || !vault.anchored() { return Err(Error::Unanchored); }
         broker.check_pair(&vault)?;
         if broker.recovery_required() || vault.pending().is_some() { return Err(Error::Recovery); }
-        Ok(Self { broker, vault, emergency: Vec::new(), requested: Vec::new() })
+        Ok(Self { broker, vault, emergency: Vec::new(), requested: Vec::new(), git_outcome: None })
     }
 
     pub fn shared(self) -> Arc<Mutex<Self>> { Arc::new(Mutex::new(self)) }
@@ -89,14 +90,18 @@ impl<B: OsStore> Service<B> {
     pub async fn redeem(&mut self, now: u64, grant: Grant, peer: Node, live: &Live) -> Result<Dispatch, Error> {
         self.verify().await?;
         self.admit(now, &live.access)?;
-        Ok(self.broker.redeem(now, grant, peer, live).await?)
+        let dispatch = self.broker.redeem(now, grant, peer, live).await?;
+        self.git_outcome = None;
+        Ok(dispatch)
     }
     pub async fn execute_git(&mut self, now: u64, d: &Dispatch, live: &Live, repo: &git_adapter::Repository,
         request: &git_adapter::Request, host: &git_adapter::HostObservation, adapter: &mut impl git_adapter::LocalGitAdapter)
         -> Result<Outcome, Error> {
         self.verify().await?;
         self.admit(now, d.access())?;
-        Ok(self.broker.execute_git(now, d, live, repo, request, host, adapter)?)
+        let outcome = self.broker.execute_git(now, d, live, repo, request, host, adapter)?;
+        self.git_outcome = Some((d.grant(), outcome));
+        Ok(outcome)
     }
     pub async fn execute_connector(&mut self, now: u64, d: &Dispatch, live: &Live, request: &connector_adapter::Request,
         host: &connector_adapter::HostObservation, adapter: &mut impl connector_adapter::LocalConnectorAdapter) -> Result<Outcome, Error> {
@@ -114,12 +119,17 @@ impl<B: OsStore> Service<B> {
     pub async fn complete(&mut self, now: u64, d: Dispatch, evidence: EvidenceId, result: remote_result::Completion, live: &Live)
         -> Result<remote_result::PendingReceipt, Error> {
         self.verify().await?;
-        // A connector's own durable Use intent legitimately makes
-        // is_current false until release. Check expiry/identity using the
-        // broker's live observation, then close both journals.
         let grant = d.grant();
+        if (!matches!(&d.access().operation, Operation::Native(_))
+                && !self.vault.current_for_completion(&d.access().credential, &grant, now))
+            || (matches!(&d.access().operation, Operation::Git(_))
+                && self.git_outcome != Some((grant, result.outcome))) {
+            self.broker.interrupt(now, &grant)?;
+            return Err(JournalError::Broker(BrokerError::Evidence).into());
+        }
         let receipt = self.broker.complete_remote(now, d, evidence, result, live).await?;
         self.broker.close_dispatch(&mut self.vault, &grant).await?;
+        self.git_outcome = None;
         Ok(receipt)
     }
     pub async fn publish(&mut self, now: u64, receipt: remote_result::PendingReceipt, peer: Node, live: &Live)
@@ -167,6 +177,7 @@ impl<B: OsStore> Service<B> {
         self.verify().await?;
         self.broker.reconcile_live(now, grant, evidence, confirmed, effects_resolved, zero_additional_cost).await?;
         self.broker.close_dispatch(&mut self.vault, grant).await?;
+        self.git_outcome = None;
         Ok(())
     }
     pub async fn set_available(&mut self, now: u64, available: bool, confirmed: bool) -> Result<Vec<Grant>, Error> {

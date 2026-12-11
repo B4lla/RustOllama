@@ -850,6 +850,101 @@ mod durable_vault_tests {
         assert!(maintain(shared.clone(),&HostClock(4),&mut stopper,Schedule::new(100,0).unwrap(),rx).await.is_err());
         assert_eq!(stopper.grants,vec![g]);let h=shared.lock().await;assert!(!h.available());assert!(h.dispatch_held());
     }
+
+    fn authority_journal(p:&sqlx::SqlitePool, a:&AnchorFixture)->c::journal::SqliteAuthorityJournal {
+        c::journal::SqliteAuthorityJournal::anchored(p.clone(),scope("chat").owner,binding(a,c::anchor::Kind::Authority)).unwrap()
+    }
+    fn vault_journal(p:&sqlx::SqlitePool, a:&AnchorFixture)->j::SqliteJournal {
+        j::SqliteJournal::anchored(p.clone(),scope("chat").owner,binding(a,c::anchor::Kind::Vault)).unwrap()
+    }
+    fn approval(plan:c::recovery::Plan)->c::recovery::Approval {
+        c::recovery::Approval {plan,evidence:ev("recovered"),confirmed:true,effects_stopped:true,locator_owned:true,zero_additional_cost:true}
+    }
+    #[tokio::test]
+    async fn recovery_correlates_connector_use_and_keeps_service_suspended() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        h.create(1,s.clone(),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+        let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();let d=h.redeem(3,g,a.node,&l).await.unwrap();
+        let mut adapter=ConnectorFixture{calls:0,outcome:c::Outcome::Completed};
+        h.execute_connector(4,&d,&l,&req,&connector_host(&a,&req),&mut adapter).await.unwrap();
+        let (ar,vr)=h.revisions();drop(h);
+        let b=c::journal::DurableBroker::open(authority_journal(&p,&anchor),ar,[12;32],5).await.unwrap();
+        let vault=j::DurableVault::open(store.clone(),vault_journal(&p,&anchor),vr,5).await.unwrap();
+        let recovery=c::recovery::Session::new(b,vault).unwrap();let plan=recovery.plan().await.unwrap();
+        assert_eq!(plan.effect.as_ref().unwrap().locator,s.locator);
+        assert_eq!(plan.intent.as_ref().unwrap().kind,j::IntentKind::Use);
+        let mut h=recovery.reconcile(5,approval(plan)).await.unwrap();
+        assert!(!h.available());assert!(!h.dispatch_held());assert_eq!(store.0.borrow().len(),1);
+        assert_eq!(h.inspect(5,0).unwrap()[0].health,v::lifecycle::Health::Revoked);
+        h.set_available(6,true,true).await.unwrap();
+        assert!(h.review(6,a,&l,ev("new"),20).await.is_err());
+    }
+    #[tokio::test]
+    async fn recovery_rejects_stale_plan_and_missing_cleanup_or_cost() {
+        for case in 0..3 {
+            let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+            let (a,_)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+            let mut h=anchored_service(&p,&anchor,store.clone()).await;
+            h.create(1,s,secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+            let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();let _d=h.redeem(3,g,a.node,&l).await.unwrap();
+            let (ar,vr)=h.revisions();drop(h);
+            let b=c::journal::DurableBroker::open(authority_journal(&p,&anchor),ar,[12;32],4).await.unwrap();
+            let vault=j::DurableVault::open(store.clone(),vault_journal(&p,&anchor),vr,4).await.unwrap();
+            let recovery=c::recovery::Session::new(b,vault).unwrap();let mut a=approval(recovery.plan().await.unwrap());
+            match case {0=>a.plan.authority_revision+=1,1=>a.effects_stopped=false,_=>a.zero_additional_cost=false}
+            assert!(recovery.reconcile(4,a).await.is_err());
+            assert_eq!(store.0.borrow().len(),1);
+        }
+    }
+    #[tokio::test]
+    async fn standalone_interrupted_create_is_quarantined_without_replaying() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let fail=Rc::new(std::cell::Cell::new(true));
+        let backend=||FailReplacement{store:store.clone(),fail:fail.clone()};
+        let b=c::journal::DurableBroker::initialize(authority_journal(&p,&anchor),[10;32],0).await.unwrap();
+        let mut vault=j::DurableVault::initialize(backend(),vault_journal(&p,&anchor),0).await.unwrap();
+        let a=access();let s=slot(&a);
+        assert!(vault.create(1,s.clone(),secret(),true).await.is_err());
+        let vr=vault.revision();drop(vault);
+        let vault=j::DurableVault::open(backend(),vault_journal(&p,&anchor),vr,2).await.unwrap();
+        let recovery=c::recovery::Session::new(b,vault).unwrap();let plan=recovery.plan().await.unwrap();
+        assert_eq!(plan.intent.as_ref().unwrap().kind,j::IntentKind::Create);
+        let mut h=recovery.reconcile(2,approval(plan)).await.unwrap();
+        assert!(!h.available());assert_eq!(h.inspect(2,0).unwrap()[0].health,v::lifecycle::Health::Revoked);
+        h.set_available(3,true,true).await.unwrap();
+        assert!(h.review(3,a.clone(),&live(&a),ev("new"),20).await.is_err());
+        h.remove(3,&s,true).await.unwrap();assert!(store.0.borrow().is_empty());
+    }
+    #[tokio::test]
+    async fn host_does_not_finish_git_without_adapter_or_after_slot_expiry() {
+        for expiry in [false,true] {
+            let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+            let mut h=anchored_service(&p,&anchor,store).await;let a=access();let l=live(&a);
+            let mut s=slot(&a);if expiry {s.expires_ms=4;}
+            h.create(1,s,secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+            let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();let d=h.redeem(3,g,a.node,&l).await.unwrap();
+            let result=c::remote_result::Completion {outcome:c::Outcome::Completed,tokens:None,
+                zero_additional_cost:true,effects_resolved:true};
+            assert!(h.complete(4,d,ev("done"),result,&l).await.is_err());
+            assert!(h.dispatch_held());
+        }
+    }
+    #[tokio::test]
+    async fn host_connector_completion_denies_expired_slot_even_with_live_claim() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;s.expires_ms=5;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=h.redeem(3,g,a.node,&l).await.unwrap();let mut adapter=ConnectorFixture{calls:0,outcome:c::Outcome::Completed};
+        h.execute_connector(4,&d,&l,&req,&connector_host(&a,&req),&mut adapter).await.unwrap();
+        let result=c::remote_result::Completion{outcome:c::Outcome::Completed,tokens:None,zero_additional_cost:true,effects_resolved:true};
+        assert!(h.complete(5,d,ev("done"),result,&l).await.is_err());assert!(h.dispatch_held());
+    }
 }
 
 mod durable_broker_tests {
