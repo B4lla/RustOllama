@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-110): política local de aprobación, ticket autenticado ligado a config/scope/raíces y consumo de un solo lanzamiento, revocación previa y rechazo de fallback. Dos tests escritos, no ejecutados.
+- [ ] F16 producto: autenticación real worker/broker, proveedores, IPC, rotación/retención, revisión de dependencia Windows, validación física y compilación/lockfile.
+
 - [x] F16 (ADR-109): adaptador Windows Job Objects opt-in con API segura, intención/observación durable de fencing, revisión Linux tras reinicio y bloqueo de recuperación si grupo observado vivo. Tres pruebas escritas (una ignorada), no ejecutadas.
 - [ ] F16 producto: revisión win32job/lockfile, prueba física Linux/Windows, recovery acreditada, broker/worker autenticado, proveedores, IPC, rotación y retención de claves.
 

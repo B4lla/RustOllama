@@ -10,6 +10,8 @@ mod linux_fence;
 mod windows_fence;
 #[path="bin/scheduler_probe/fence_evidence.rs"]
 mod fence_evidence;
+#[path="bin/scheduler_probe/local_approval.rs"]
+mod local_approval;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
@@ -45,6 +47,10 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe approval-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA --confirm-require-approval
+scheduler-probe approval-issue ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-issue
+scheduler-probe approval-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA
+scheduler-probe approval-revoke ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA --confirm-revoke
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
 scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
 scheduler-probe service-request ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR SESSION_SHA drain|cancel --confirm-stop
@@ -284,6 +290,28 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("approval-init",[key,sha,c]) if c=="--confirm-require-approval"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=crate::scheduler::durable::recovery::RecoverySession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_approval::init(&root,&scope,&spec)?;
+        },
+        ("approval-issue",[messages,results,config,sha,c]) if c=="--confirm-issue"=>{
+            digest(sha)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_dispatch::issue_approval(&root,&scope,Path::new(messages),Path::new(results),Path::new(config),sha).await?;
+        },
+        ("approval-status",[sha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_approval::status(&root,&scope,sha,false)?;
+        },
+        ("approval-revoke",[sha,c]) if c=="--confirm-revoke"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_approval::status(&root,&scope,sha,true)?;
         },
         ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
             digest(sha)?;

@@ -29,6 +29,8 @@ struct Config{
     result_key:Option<KeySpec>,
     #[serde(default)]
     message_key:Option<KeySpec>,
+    #[serde(default)]
+    approval_key:Option<KeySpec>,
     #[cfg(target_os="linux")]
     #[serde(default)]
     cgroup_parent:Option<PathBuf>,
@@ -62,6 +64,10 @@ fn read_config(p:&Path,expected:Option<&str>)->Result<(Config,String)>{
     if let Some(key)=&c.message_key{
         if c.result_key.as_ref().is_none_or(|r|r.sha256==key.sha256){return Err("sealed prompts require a distinct sealed result key".into());}
     }
+    if let Some(key)=&c.approval_key{
+        digest(&key.sha256)?;
+        if [&c.message_key,&c.result_key].into_iter().flatten().any(|k|k.sha256==key.sha256){return Err("approval key must be separate".into());}
+    }
     Ok((c,sha))
 }
 fn validate_binding(c:&Config,b:&JobBinding,at:u64)->Result<()>{
@@ -81,8 +87,17 @@ pub(super) async fn review(root:&Root,scope:&Scope,path:&Path)->Result<()>{
     validate_binding(&c,&binding,now()?)?;
     output(&serde_json::json!({"config_sha256":sha,"binding":binding,"model_sha256":c.model_sha256,
         "backend":c.backend,"max_runs":c.max_runs,"valid_until_ms":c.valid_until_ms,
-        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"sealed_messages_requested":c.message_key.is_some(),"authorization":"operator_review_only"}))?;
+        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"sealed_messages_requested":c.message_key.is_some(),"approval_key_requested":c.approval_key.is_some(),"authorization":"operator_review_only"}))?;
     conn.close().await?;Ok(())
+}
+pub(super) async fn issue_approval(root:&Root,scope:&Scope,messages:&Path,results:&Path,path:&Path,sha:&str)->Result<()>{
+    let (c,_)=read_config(path,Some(sha))?;
+    let key=c.approval_key.as_ref().ok_or("approval key required")?;
+    let mut conn=root.connect(false,true).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let b=inspect_binding(store,scope,&c.job).await.map_err(error)?;
+    let at=now()?;validate_binding(&c,&b,at)?;conn.close().await?;
+    super::local_approval::issue(root,scope,key,sha,&c.binding_sha256,messages,results,c.valid_until_ms,c.max_runs,at)
 }
 fn verify_file(p:&Path,expected:&str)->Result<PathBuf>{
     // Existing probe only trusts canonical pre-provisioned files; no symlink
@@ -334,7 +349,7 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
     let roots=[&root.path,&result_root.path,&dir,&msg];
     for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct roots required".into());}}}
-    for spec in [&c.result_key,&c.message_key].into_iter().flatten(){
+    for spec in [&c.result_key,&c.message_key,&c.approval_key].into_iter().flatten(){
         let mut key_roots:Vec<&Path>=roots.iter().map(|p|p.as_path()).collect();
         let control_path=c.control_dir.as_ref().map(|p|directory(p)).transpose()?;
         if let Some(ctl)=&control_path{key_roots.push(ctl.as_path());}
@@ -342,6 +357,8 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     }
     #[cfg(target_os="linux")]
     let fence=c.cgroup_parent.as_ref().map(|p|super::linux_fence::Parent::prepare(p)).transpose()?;
+    super::local_approval::authorize(&root,&scope,c.approval_key.as_ref(),sha,&c.binding_sha256,
+        &msg,&result_root.path,c.valid_until_ms,c.max_runs,now()?,false)?;
     let vault=Vault::open(&root,&result_root,&scope,c.result_key.as_ref())?;
     let control=if let Some(path)=&c.control_dir{
         let ctl=directory(path)?;
@@ -388,6 +405,10 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         conn.close().await?;
     }
     if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
+    // Consume the exact approval once, after preflight and before Restore.
+    // No rollback/reissue on uncertain checkpoint or process outcome.
+    super::local_approval::authorize(&root,&scope,worker.c.approval_key.as_ref(),sha,&worker.c.binding_sha256,
+        &msg,&result_root.path,worker.c.valid_until_ms,worker.c.max_runs,now()?,true)?;
     let mut conn=root.connect(false,false).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let mut q=DurableScheduler::restore(store,scope.clone(),now()?).await.map_err(error)?;

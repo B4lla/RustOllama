@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Aprobación local de lanzamiento F16 (lab) | Política opt-in permanente, tag AEAD, scope/config/raíces, consumo durable y revocación previa | 2 Rust escritas, no ejecutadas; sin identidad de worker ni broker de producto |
 | Fencing Windows F16 (lab) | Job Object anónimo por intento, handle vivo, kill-on-close, registro común, observación Linux tras reinicio | 3 pruebas escritas (1 ignorada), no ejecutadas; sin prueba física, recovery autenticado ni producto |
 | Fencing Linux F16 (lab) | cgroup delegado por intento, attach antes de prompt, kill/empty y preflight de host | 3 Rust escritas, no ejecutadas; sin prueba física, Windows Job Object, broker ni protección hostil |
 | Vault prompts F16 (lab) | AEAD por revisión/scope, material antes de CAS, claves separadas, keyring OS opt-in | 2 Rust escritas, no ejecutadas; sin prueba keyring, ACL ni integración producto |
