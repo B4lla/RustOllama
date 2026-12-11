@@ -144,3 +144,6 @@ Seis pruebas escritas, no ejecutadas. Recuperación por inventario exacto, recha
 
 ## F17 publicación revisada e inventario de versiones
 Cuatro pruebas nuevas escritas, no ejecutadas. Confirmación/TTL, dedup idempotente, rechazo de bytes alterados y lista de aliases/retirados. Sin pruebas runtime/daemon/UI. Ver `docs/evidence/f17-model-download/closure.md`.
+
+## F17 inventario local y rehash seleccionado
+Dos pruebas nuevas escritas, no ejecutadas. Alias actuales/históricos/legacy, dedup, selección y rechazo de inventario obsoleto o corrupción de igual tamaño. Sin UI/IPC ni lease runtime.

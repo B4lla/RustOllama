@@ -720,3 +720,6 @@ Review candidata 60 s sin Spec ni red, sólo partial existente con tail no compr
 
 ### F17 D28/D30 instalación revisada
 TTL candidato 60 s limitado por upstream, cuota obligatoria, manifest determinista y fence de generación previo a publicación inerte. Actualización/rollback de alias requieren revisión separada ya existente; autoridad de referencias/leases y GC siguen bloqueados. No borrar partial automáticamente.
+
+### F17 inventario local
+Proyección observada de CAS privado, no catálogo remoto ni estado cargado; verificación puntual con fingerprint e identidad host, sin persistir evidencia como autorización. Mantener separación entre bytes lógicos, huérfanos y cuota real.

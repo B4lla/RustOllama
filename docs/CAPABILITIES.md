@@ -104,9 +104,9 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | F17 recuperación de descargas | Retry/checkpoint durable, pausa/cancel/resume, claim y reparación offline revisados, contrato HTTP compartido | Veintiséis pruebas escritas; sin daemon/IPC/UI ni red real |
 | F17 descarga upstream/CDN | Origen inmutable revisado, GET Range por salto, cuota, ETag y renovación de review | Cuatro pruebas escritas; sin red real, auth ni Xet |
 | F17 fuentes de modelos | HF búsqueda/revisión, Ollama manifiesto, GET opt-in, cache offline y merge | Siete pruebas escritas; sin red real ni descarga de proveedores |
+| F17 publicación revisada de modelos | Preview determinista, fence, cuota y checksum, inventario de versiones y modelos locales, verificación puntual | Seis pruebas escritas; sin activación runtime ni GC destructivo |
 | F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
-| F17 publicación revisada de modelos | Preview determinista de manifest, fence de generación, quota y checksum, inventario de aliases/versiones | Cuatro pruebas escritas; sin activación runtime ni GC destructivo |

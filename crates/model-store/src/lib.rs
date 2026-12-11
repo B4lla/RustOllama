@@ -6,6 +6,7 @@ pub mod download;
 pub mod download_retry;
 pub mod download_dispatch;
 pub mod storage;
+pub mod installed;
 pub mod gc_marks;
 pub mod volume_quota;
 pub mod versioned_tags;
