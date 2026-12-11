@@ -695,8 +695,13 @@ impl<H: Host> Supervisor<H> {
             }
         } else { self.host.observe(&p.review) };
         if self.staged { now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?; }
-        if self.terminal_required && self.active.as_ref().is_some_and(|a|
-            matches!(a.terminal_access, Some(Access::HumanOnly { until_ms }) if now >= until_ms)) {
+        // An expired input grant must prevent all future input, but it
+        // must not discard a physical release already observed on this tick.
+        // accept_release independently checks terminal absence, ownership
+        // and durable cleanup, without granting any new authorization.
+        if !matches!(&observation,Ok(Observation::Released(_))) &&
+            self.terminal_required && self.active.as_ref().is_some_and(|a|
+                matches!(a.terminal_access, Some(Access::HumanOnly { until_ms }) if now >= until_ms)) {
             return Err(self.fail_stage(Error::Isolation));
         }
         match observation {

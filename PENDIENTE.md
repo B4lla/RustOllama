@@ -494,3 +494,5 @@ F14 Windows: identidad WinSafe retenida por handle durante IPC, cliente/servidor
 F14: journal retiene raíz/lock, compara inode/dev/UID Linux, rechaza hardlinks y reparse Windows, no-delete sharing, nuevo modo 0600 Unix y comprobaciones alrededor de I/O; rutas DOS reservadas y componentes de cuenta inválidos rechazados. Falta DACL, identidad física Windows y durabilidad de directorio. No compilar/pruebas.
 
 F14: catálogo y staging usan opciones privadas y checks de handle del journal; verificación de bytes exactos antes/después de publicar y preservación de catálogo al descartar. Pendiente ACL/SID y durabilidad Windows; sin compilaciones/pruebas.
+
+F14: conservar recibo de liberación física exacto después de retirada durable; expiración de entrada no descarta release observado; grant/tecla/resize requieren ACK de resume y membresía antes/después; revocación local previa a parada. Falta lanzador y UI reales. Sin pruebas/build.

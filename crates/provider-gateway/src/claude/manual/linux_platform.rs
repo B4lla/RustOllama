@@ -2,7 +2,7 @@
 //! supervisor hooks. A real, independently reviewed atomic launcher and
 //! exclusive delegation are mandatory. No std::process::Command fallback,
 //! automatic login, shell, headless mode, or model-facing terminal route.
-use super::{End,Handoff,ProcessRef,Review,SpawnProof,Verified};
+use super::{End,Handoff,ProcessRef,ReleaseProof,Review,SpawnProof,Verified};
 use super::host::Platform;
 use super::journal::{CustodyJournal,Lifecycle};
 use super::linux_cgroup::{Custody,Population};
@@ -38,7 +38,7 @@ pub trait AtomicLauncher {
 
 struct Active<C:Clock+Clone>{
     review:Review,group:Custody,proof:Option<SpawnProof>,binding:Option<Binding>,
-    panel:Option<Panel<Master<C>,C>>,resume_attempted:bool,stop_attempted:bool,
+    panel:Option<Panel<Master<C>,C>>,resume_attempted:bool,resume_acknowledged:bool,stop_attempted:bool,
 }
 /// Exactly one live reservation, no automatic reselect. The trusted local
 /// UI supplies a Painter and authenticated physical key events; the daemon
@@ -46,10 +46,11 @@ struct Active<C:Clock+Clone>{
 pub struct LinuxPlatform<L:AtomicLauncher,C:Clock+Clone,V:Painter>{
     launcher:L,clock:C,painter:V,parent:PathBuf,size:Size,
     active:Option<Active<C>>,absence:Option<terminal::Observation>,
+    released:Option<ReleaseProof>,
 }
 impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> LinuxPlatform<L,C,V>{
     pub fn new(launcher:L,clock:C,painter:V,parent:PathBuf,size:Size)->Self{
-        Self{launcher,clock,painter,parent,size,active:None,absence:None}
+        Self{launcher,clock,painter,parent,size,active:None,absence:None,released:None}
     }
     fn now(&self)->u64{self.clock.now_ms().unwrap_or(u64::MAX)}
     fn live(&self,review:&Review)->Result<&Active<C>,BackendError>{
@@ -61,16 +62,20 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> LinuxPlatform<L,C,V>{
     /// not something a sequence number or this Rust API establishes.
     fn human_key(&mut self,binding:&Binding,sequence:u64,key:Key)->Result<WriteProgress,BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
-        if a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
+        if !a.resume_acknowledged||a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
         a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
-        a.panel.as_mut().ok_or(BackendError::Unavailable)?.key(binding,sequence,key)
-            .map_err(|_|BackendError::UnknownEffect)
+        let result=a.panel.as_mut().ok_or(BackendError::Unavailable)?.key(binding,sequence,key)
+            .map_err(|_|BackendError::UnknownEffect)?;
+        a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
+        Ok(result)
     }
     fn resize(&mut self,binding:&Binding,size:Size)->Result<(),BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
-        if a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
+        if !a.resume_acknowledged||a.stop_attempted||a.binding.as_ref()!=Some(binding){return Err(BackendError::Unavailable);}
+        a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
         a.panel.as_mut().ok_or(BackendError::Unavailable)?.resize(binding,size,&mut self.painter)
-            .map_err(|_|BackendError::UnknownEffect)
+            .map_err(|_|BackendError::UnknownEffect)?;
+        a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)
     }
     fn close_panel(&mut self,review:&Review)->Result<(),BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
@@ -109,14 +114,16 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         }
         review.verified.check(self.now()).map_err(|_|BackendError::Unavailable)?;
         if self.now()>=review.expires_at_ms{return Err(BackendError::Unavailable);}
-        self.absence=None;
+        // A prior physical release is usable only for its own review. The
+        // supervisor holds a new durable reservation before entering here.
+        self.absence=None;self.released=None;
         // Allocate before the durable group effect; an allocation failure
         // does not expose a child. On later failure the master is dropped.
         let (master,slave)=Pair::allocate(self.clock.clone(),self.size)
             .map_err(|_|BackendError::Unavailable)?.split();
         let group=Custody::create(&self.parent,review,journal).map_err(|_|BackendError::UnknownEffect)?;
         self.active=Some(Active{review:review.clone(),group,proof:None,binding:None,panel:None,
-            resume_attempted:false,stop_attempted:false});
+            resume_attempted:false,resume_acknowledged:false,stop_attempted:false});
         // Recheck after filesystem/receipt effects, before the one launch.
         review.verified.check(self.now()).map_err(|_|BackendError::UnknownEffect)?;
         if self.now()>=review.expires_at_ms{return Err(BackendError::UnknownEffect);}
@@ -155,6 +162,7 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
             return Err(BackendError::UnknownEffect);
         }
         a.group.verify_member(&proof.review,&proof.process).map_err(|_|BackendError::UnknownEffect)?;
+        a.resume_acknowledged=true;
         Ok(ack)
     }
     fn terminal_status(&mut self,review:&Review)->Result<terminal::Observation,BackendError>{
@@ -173,7 +181,7 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
     }
     fn terminal_grant(&mut self,binding:&Binding,until_ms:u64)->Result<terminal::Observation,BackendError>{
         let a=self.active.as_mut().ok_or(BackendError::Unavailable)?;
-        if a.binding.as_ref()!=Some(binding)||!a.resume_attempted||a.stop_attempted{
+        if a.binding.as_ref()!=Some(binding)||!a.resume_acknowledged||a.stop_attempted{
             return Err(BackendError::Unavailable);
         }
         a.group.verify_member(&binding.review,&binding.process).map_err(|_|BackendError::UnknownEffect)?;
@@ -197,12 +205,15 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         if &a.review!=review||process.is_some_and(|p|a.proof.as_ref().is_none_or(|s|&s.process!=p))||
             a.stop_attempted{return Err(BackendError::UnknownEffect);}
         a.stop_attempted=true;
-        let group=if a.group.launch_attempted(){a.group.request_stop(review).map_err(|_|BackendError::UnknownEffect)}
-            else{Ok(())};
-        // Attempt both group termination and retained-child cleanup even
-        // if the other fails; neither ACK means release.
-        let native=self.launcher.stop(review);
+        // Close local input first even if the caller did not manage to
+        // revoke. Retained group/native cleanup remain independent.
+        let group=if a.group.launch_attempted(){Some(())}else{None};
         let panel=self.close_panel(review);
+        let group=if group.is_some(){
+            self.active.as_mut().ok_or(BackendError::UnknownEffect)?.group.request_stop(review)
+                .map_err(|_|BackendError::UnknownEffect)
+        }else{Ok(())};
+        let native=self.launcher.stop(review);
         group.and(native).and(panel)
     }
     fn observe(&mut self,review:&Review)->Result<Observation,BackendError>{
@@ -216,6 +227,19 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
     fn observe_durable(&mut self,review:&Review,journal:&mut CustodyJournal<'_>)
         ->Result<Observation,BackendError>{
         if journal.review()!=review{return Err(BackendError::Unavailable);}
+        if let Some(proof)=&self.released{
+            // A physical release may have reached the supervisor just as
+            // an expiry, clock or observation check rejected its receipt.
+            // Retain the same observation, not a second unlink/stop/launch.
+            let history=journal.history().map_err(|_|BackendError::UnknownEffect)?;
+            if self.active.is_some()||&proof.review!=review||
+                history.group_plan.is_none()||history.group_created.is_none()||!history.group_removed||
+                !self.absence.as_ref().is_some_and(|o|
+                    o.absent(review,&proof.evidence,proof.reconciliation.as_ref())){
+                return Err(BackendError::UnknownEffect);
+            }
+            return Ok(Observation::Released(proof.clone()));
+        }
         self.live(review)?;
         let observation=self.launcher.observe(review)?;
         let Observation::Released(proof)=observation else{return Ok(observation);};
@@ -241,7 +265,7 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
             return Ok(Observation::Unknown);
         }
         a.group.remove_empty(review,journal).map_err(|_|BackendError::UnknownEffect)?;
-        self.absence=Some(absence);self.active=None;
+        self.absence=Some(absence);self.released=Some(proof.clone());self.active=None;
         Ok(Observation::Released(proof))
     }
     fn reconcile(&mut self,review:&Review,history:&Lifecycle)->Result<Observation,BackendError>{
