@@ -24,6 +24,8 @@ pub struct CompletionEvidence{
     pub cumulative_tokens:u64,
     pub result_persisted:bool,
     pub worker_released:bool,
+    /// Optional independent host evidence digest (required by worker protocol).
+    pub release_evidence_sha256:Option<[u8;32]>,
 }
 fn exact_request<T:Serialize>(scope:&Scope,j:&Job,generation:u64,phase:&str,evidence:&T)->Result<Request>{
     // No implicit live conversation, snapshot, native agent or tool access.
@@ -51,7 +53,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         if e.control.is_none(){return Err(BrokerError::Denied);}
         Ok(e.job.clone())
     }
-    fn broker_fenced_job(&self,scope:&Scope,f:&Fence)->Result<Job>{
+    pub(super) fn broker_fenced_job(&self,scope:&Scope,f:&Fence)->Result<Job>{
         let job=self.broker_job(scope,&f.lease.job)?;
         self.state.exact_fence(f).map_err(DurableError::Scheduler)?;
         Ok(job)
@@ -129,7 +131,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         result:&CompletionEvidence)->Result<Request>{
         let job=self.broker_fenced_job(scope,f)?;
         if !permits(&job,e)||clock.session!=f.session||!result.result_persisted||!result.worker_released||
-            result.result_sha256==[0;32]||result.cumulative_tokens>job.max_tokens||
+            result.result_sha256==[0;32]||result.release_evidence_sha256==Some([0;32])||result.cumulative_tokens>job.max_tokens||
             self.state(scope,&f.lease.job,f.lease.due_ms)?!=State::Running{return Err(BrokerError::Denied);}
         exact_request(scope,&job,self.generation,"complete",&(f,clock,e,result))
     }

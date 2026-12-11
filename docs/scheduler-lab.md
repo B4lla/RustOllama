@@ -136,3 +136,7 @@ Configurar `RUSTOLLAMA_SCHEDULER_MESSAGE_TOMBSTONES` a directorio privado separa
 ## Dispatch controlado con broker (ADR-119)
 
 API `scheduler::durable::broker_dispatch`: construir request exacto de host, revisar política/confirmación, consumir autorización en Claim/Start/heartbeat/Complete. Sólo model-only sin coste extra observado, no permite asumir identidad de cuenta ni liberación física. Las observaciones deben proceder de adaptadores confiables; no es IPC ni adaptador de proveedor. Ver `docs/adr/119-scheduler-broker-controlled-dispatch.md`.
+
+## Protocolo worker (ADR-120)
+
+API `scheduler::durable::worker_protocol`: host provisiona clave de sesión y diario privado con clave distinta, Claim broker, worker_begin, Ready/Start, Heartbeat, Result cifrado, Complete con digest de evidencia independiente de liberación. Audit offline no autoriza resume ni prueba liberación física. No transporte ni proveedor real; diario aún fuera de integración retención/backup. Ver `docs/adr/120-scheduler-worker-protocol-journal.md`.

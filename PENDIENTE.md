@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-120): protocolo autenticado por clave de sesión, diario host independiente, intento/seq/ticket exactos, resultado cifrado, recibo de liberación independiente y finalización, auditoría offline sin replay. Dos tests escritos no ejecutados.
+- [ ] F16 producto: transporte autenticado/provisión de identidades, adaptador de evidencia física de liberación, integración proveedor/daemon/IPC, incluir diario de worker en autoridad de retención/backup y pruebas físicas.
+
 - [x] F16 (ADR-119): puente API de dispatch controlado con Request y autorización lineal real de ai-tool-broker, Claim/Start/heartbeat/Complete por generación/fence/scope y cuarentena. Tres tests escritos no ejecutados.
 - [ ] F16 producto: protocolo autenticado de workers, recibos persistentes de resultado/liberación, proveedor real y daemon/IPC. Control y API previos de laboratorio no son autoridad global.
 

@@ -1,0 +1,361 @@
+//! F16 trusted-host worker protocol. Pre-provisioned per-session secret
+//! authenticates frames; a distinct host key authenticates journal records.
+//! Not a transport, peer discovery, or proof of OS/process release.
+use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,
+    broker_dispatch::{BrokerError,CompletionEvidence},messages::{self,MessageStore,ResolvedMessage,MessageError}};
+use crate::scheduler::{State,control::{Fence,ClockSample,LiveEvidence,TokenUsage}};
+use ai_tool_broker::{Scope,Policy,Approval,Request};
+use serde::{Serialize,Deserialize};
+use sha2::{Sha256,Digest};
+use zeroize::Zeroizing;
+use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
+use std::{fs::{self,File,OpenOptions},path::{Path,PathBuf}};
+
+const LOCK:&str="worker-journal.lock";
+const ANCHOR:&str="worker-journal.v1";
+const MAX_RECORD:u64=64*1024;
+const MAX_RESULT:usize=1024*1024;
+const MAX_FILES:usize=8192;
+const MAX_EVENTS:u64=256;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WorkerError{Denied,Invalid,Conflict,Limit,Io,Uncertain,Broker(BrokerError),Scheduler(DurableError),Storage(MessageError)}
+impl From<BrokerError> for WorkerError{fn from(e:BrokerError)->Self{Self::Broker(e)}}
+impl From<DurableError> for WorkerError{fn from(e:DurableError)->Self{Self::Scheduler(e)}}
+impl From<MessageError> for WorkerError{fn from(e:MessageError)->Self{Self::Storage(e)}}
+impl From<std::io::Error> for WorkerError{fn from(_:std::io::Error)->Self{Self::Io}}
+pub type Result<T>=std::result::Result<T,WorkerError>;
+fn bytes<T:Serialize>(v:&T)->Result<Vec<u8>>{serde_json::to_vec(v).map_err(|_|WorkerError::Invalid)}
+fn hash(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
+fn hex(raw:&[u8])->String{raw.iter().map(|b|format!("{b:02x}")).collect()}
+fn randomness<const N:usize>()->Result<[u8;N]>{let mut r=[0;N];getrandom::fill(&mut r).map_err(|_|WorkerError::Io)?;Ok(r)}
+fn cipher(key:&[u8;32])->Result<XChaCha20Poly1305>{
+    XChaCha20Poly1305::new_from_slice(key).map_err(|_|WorkerError::Invalid)
+}
+fn tag<T:Serialize>(domain:&str,body:&T,key:&[u8;32],nonce:&[u8;24])->Result<[u8;16]>{
+    cipher(key)?.encrypt(XNonce::from_slice(nonce),Payload{msg:&[],aad:&bytes(&(domain,body))?})
+        .map_err(|_|WorkerError::Denied)?.try_into().map_err(|_|WorkerError::Invalid)
+}
+fn verify<T:Serialize>(domain:&str,body:&T,key:&[u8;32],nonce:&[u8;24],tag:&[u8;16])->Result<()>{
+    let raw=cipher(key)?.decrypt(XNonce::from_slice(nonce),Payload{msg:tag,aad:&bytes(&(domain,body))?})
+        .map_err(|_|WorkerError::Denied)?;
+    if !raw.is_empty(){return Err(WorkerError::Invalid);}Ok(())
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signed<T>{body:T,nonce:[u8;24],tag:[u8;16]}
+impl<T:Serialize> Signed<T>{
+    fn new(domain:&str,body:T,key:&[u8;32])->Result<Self>{
+        let nonce=randomness()?;let tag=tag(domain,&body,key,&nonce)?;Ok(Self{body,nonce,tag})
+    }
+    fn verify(&self,domain:&str,key:&[u8;32])->Result<()>{verify(domain,&self.body,key,&self.nonce,&self.tag)}
+}
+#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Anchor{version:u32,root:PathBuf,scope:ScopeWire,host_key_sha256:[u8;32]}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerTicket{
+    pub attempt:[u8;32],pub challenge:[u8;32],pub worker:String,pub session:String,pub expires_ms:u64,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum WorkerEvent{Ready,Heartbeat{tokens:u64},Result{tokens:u64,payload_sha256:[u8;32]}}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frame{ticket:WorkerTicket,sequence:u64,event:WorkerEvent}
+/// An authenticated, versioned frame. Keys are never serialized.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerProof{frame:Frame,nonce:[u8;24],tag:[u8;16]}
+impl WorkerProof{
+    pub fn sign(ticket:&WorkerTicket,sequence:u64,event:WorkerEvent,key:&[u8;32])->Result<Self>{
+        if sequence==0||sequence>MAX_EVENTS{return Err(WorkerError::Limit);}
+        let frame=Frame{ticket:ticket.clone(),sequence,event};
+        let nonce=randomness()?;let tag=tag("rustollama-worker-frame-v1",&frame,key,&nonce)?;
+        Ok(Self{frame,nonce,tag})
+    }
+    fn verify(&self,ticket:&WorkerTicket,sequence:u64,key:&[u8;32])->Result<()>{
+        if &self.frame.ticket!=ticket||self.frame.sequence!=sequence||sequence==0||sequence>MAX_EVENTS{
+            return Err(WorkerError::Conflict);
+        }
+        verify("rustollama-worker-frame-v1",&self.frame,key,&self.nonce,&self.tag)
+    }
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent{
+    version:u32,scope:ScopeWire,fence:Fence,ticket:WorkerTicket,
+    job_sha256:[u8;32],worker_key_sha256:[u8;32],generation:u64,max_tokens:u64,
+}
+fn attempt_id(scope:&ScopeWire,f:&Fence)->Result<[u8;32]>{
+    Ok(hash(&bytes(&("rustollama-worker-attempt-v1",scope,f))?))
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accepted{attempt:[u8;32],proof:WorkerProof,observed_ms:u64}
+#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Release{attempt:[u8;32],result_sha256:[u8;32],ciphertext_sha256:[u8;32],
+    tokens:u64,host_evidence_sha256:[u8;32]}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completed{attempt:[u8;32],release_sha256:[u8;32],generation:u64}
+fn filename(id:&[u8;32],part:&str)->String{format!("attempt-{}-{part}",hex(id))}
+pub struct WorkerJournal{root:PathBuf,scope:ScopeWire,key:Zeroizing<[u8;32]>,_lease:File}
+impl WorkerJournal{
+    /// Explicit empty-root initialization or exact existing anchor. The key
+    /// must be supplied by a trusted host; not the worker or a model.
+    pub fn open(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>,initialize:bool)->Result<Self>{
+        let root=messages::directory(root)?;let lock=root.join(LOCK);messages::present(&lock)?;
+        let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+        let lease=opts.open(&lock)?;messages::checked_file(&lock)?;
+        fs2::FileExt::try_lock_exclusive(&lease).map_err(|_|WorkerError::Conflict)?;
+        let binding=Anchor{version:1,root:root.clone(),scope:ScopeWire::from(scope),host_key_sha256:hash(&key[..])};
+        let marker=root.join(ANCHOR);
+        if initialize{
+            for e in fs::read_dir(&root)?{if e?.file_name()!=LOCK{return Err(WorkerError::Conflict);}}
+            let signed=Signed::new("rustollama-worker-anchor-v1",binding,&key)?;
+            messages::write_new(&root,&marker,&bytes(&signed)?)?;
+        }else{
+            let signed:Signed<Anchor>=serde_json::from_slice(&messages::read_bytes(&marker,MAX_RECORD)?).map_err(|_|WorkerError::Invalid)?;
+            signed.verify("rustollama-worker-anchor-v1",&key)?;
+            if signed.body!=binding{return Err(WorkerError::Denied);}
+        }
+        let j=Self{root,scope:ScopeWire::from(scope),key,_lease:lease};j.capacity(0)?;Ok(j)
+    }
+    fn capacity(&self,additional:usize)->Result<()>{
+        let mut count=0usize;
+        for e in fs::read_dir(&self.root)?{
+            let e=e?;messages::checked_file(&e.path())?;
+            let n=e.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+            if n==LOCK||n==ANCHOR{continue;}
+            if !n.starts_with("attempt-"){return Err(WorkerError::Conflict);}
+            count+=1;if count>MAX_FILES{return Err(WorkerError::Limit);}
+        }
+        if count.checked_add(additional).is_none_or(|n|n>MAX_FILES){return Err(WorkerError::Limit);}Ok(())
+    }
+    fn write<T:Serialize>(&self,id:&[u8;32],part:&str,domain:&str,body:T)->Result<[u8;32]>{
+        self.capacity(1)?;
+        let raw=bytes(&Signed::new(domain,body,&self.key)?)?;
+        if raw.len() as u64>MAX_RECORD{return Err(WorkerError::Limit);}
+        messages::write_new(&self.root,&self.root.join(filename(id,part)),&raw)?;
+        Ok(hash(&raw))
+    }
+    fn read<T:Serialize+serde::de::DeserializeOwned>(&self,id:&[u8;32],part:&str,domain:&str)->Result<(T,[u8;32])>{
+        let raw=messages::read_bytes(&self.root.join(filename(id,part)),MAX_RECORD)?;
+        let signed:Signed<T>=serde_json::from_slice(&raw).map_err(|_|WorkerError::Invalid)?;
+        signed.verify(domain,&self.key)?;Ok((signed.body,hash(&raw)))
+    }
+    fn persist_result(&self,id:&[u8;32],payload:&[u8],expected:[u8;32])->Result<[u8;32]>{
+        if payload.is_empty()||payload.len()>MAX_RESULT||hash(payload)!=expected{return Err(WorkerError::Invalid);}
+        self.capacity(1)?;
+        let nonce:[u8;24]=randomness()?;
+        let aad=bytes(&("rustollama-worker-result-v1",&self.scope,id,expected))?;
+        let ct=cipher(&self.key)?.encrypt(XNonce::from_slice(&nonce),Payload{msg:payload,aad:&aad}).map_err(|_|WorkerError::Denied)?;
+        let mut raw=Vec::with_capacity(24+ct.len());raw.extend_from_slice(&nonce);raw.extend_from_slice(&ct);
+        messages::write_new(&self.root,&self.root.join(filename(id,"result.sealed")),&raw)?;
+        let digest=hash(&raw);
+        self.verify_result(id,expected,digest)?;Ok(digest)
+    }
+    fn verify_result(&self,id:&[u8;32],expected:[u8;32],ciphertext:[u8;32])->Result<()>{
+        let raw=messages::read_bytes(&self.root.join(filename(id,"result.sealed")),(MAX_RESULT+40) as u64)?;
+        if raw.len()<=40||hash(&raw)!=ciphertext{return Err(WorkerError::Conflict);}
+        let aad=bytes(&("rustollama-worker-result-v1",&self.scope,id,expected))?;
+        let plain=Zeroizing::new(cipher(&self.key)?.decrypt(XNonce::from_slice(&raw[..24]),Payload{msg:&raw[24..],aad:&aad})
+            .map_err(|_|WorkerError::Denied)?);
+        if hash(&plain)!=expected{return Err(WorkerError::Conflict);}Ok(())
+    }
+    /// Read-only audit of a known attempt. Never resumes an old session,
+    /// never returns payloads, and never authorizes a scheduler transition.
+    pub fn audit(&self,scope:&Scope,fence:&Fence,worker_key:&[u8;32])->Result<serde_json::Value>{
+        if self.scope!=ScopeWire::from(scope){return Err(WorkerError::Denied);}
+        let id=attempt_id(&self.scope,fence)?;
+        let (intent,_):(Intent,_)=self.read(&id,"intent.json","rustollama-worker-intent-v1")?;
+        if intent.version!=1||intent.scope!=self.scope||&intent.fence!=fence||intent.ticket.attempt!=id||
+            intent.ticket.worker!=fence.lease.worker||intent.ticket.session!=fence.session||
+            intent.worker_key_sha256!=hash(worker_key)||hash(worker_key)==hash(&self.key[..]){
+            return Err(WorkerError::Denied);
+        }
+        let mut count=0;let mut result=None;let mut tokens=0;let mut last_ms=0;
+        for seq in 1..=MAX_EVENTS{
+            let part=format!("event-{seq:03}.json");
+            if !messages::present(&self.root.join(filename(&id,&part)))?{break;}
+            let (event,_):(Accepted,_)=self.read(&id,&part,"rustollama-worker-accepted-v1")?;
+            if event.attempt!=id||event.observed_ms<last_ms||event.observed_ms>=intent.ticket.expires_ms{return Err(WorkerError::Conflict);}
+            event.proof.verify(&intent.ticket,seq,worker_key)?;
+            match event.proof.frame.event{
+                WorkerEvent::Ready if seq==1=>{},
+                WorkerEvent::Heartbeat{tokens:n} if seq>1&&result.is_none()&&n>=tokens&&n<=intent.max_tokens=>tokens=n,
+                WorkerEvent::Result{tokens:n,payload_sha256} if seq>1&&result.is_none()&&n>=tokens&&n<=intent.max_tokens=>{
+                    tokens=n;result=Some(payload_sha256);
+                },
+                _=>return Err(WorkerError::Conflict),
+            }
+            last_ms=event.observed_ms;count=seq;
+        }
+        // Reject gaps or extra events, including malformed names.
+        let prefix=filename(&id,"event-");
+        for e in fs::read_dir(&self.root)?{
+            let n=e?.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+            if let Some(s)=n.strip_prefix(&prefix){
+                let seq=s.strip_suffix(".json").and_then(|v|v.parse::<u64>().ok()).ok_or(WorkerError::Invalid)?;
+                if seq==0||seq>count||s!=format!("{seq:03}.json"){return Err(WorkerError::Conflict);}
+            }
+        }
+        let result_present=messages::present(&self.root.join(filename(&id,"result.sealed")))?;
+        let release_present=messages::present(&self.root.join(filename(&id,"release.json")))?;
+        let completed_present=messages::present(&self.root.join(filename(&id,"completed.json")))?;
+        let mut payload_authenticated=false;
+        if let Some(expected)=result{
+            let raw=messages::read_bytes(&self.root.join(filename(&id,"result.sealed")),(MAX_RESULT+40) as u64)?;
+            self.verify_result(&id,expected,hash(&raw))?;payload_authenticated=true;
+        }
+        if release_present{
+            let (r,rsha):(Release,_)=self.read(&id,"release.json","rustollama-worker-release-v1")?;
+            if r.attempt!=id||result!=Some(r.result_sha256)||r.tokens!=tokens||r.host_evidence_sha256==[0;32]{return Err(WorkerError::Conflict);}
+            self.verify_result(&id,r.result_sha256,r.ciphertext_sha256)?;
+            if completed_present{
+                let (c,_):(Completed,_)=self.read(&id,"completed.json","rustollama-worker-completed-v1")?;
+                if c.attempt!=id||c.release_sha256!=rsha||c.generation<=intent.generation{return Err(WorkerError::Conflict);}
+            }
+        }else if completed_present{return Err(WorkerError::Conflict);}
+        Ok(serde_json::json!({"attempt":hex(&id),"accepted_events":count,"worker_tags_verified":true,
+            "result_present":result_present,"result_authenticated":payload_authenticated,"host_release_record":release_present,
+            "completion_record":completed_present,"physical_release_proven":false,"scheduler_reconciled_by_audit":false,
+            "resume_authorized":false}))
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Stage{Claimed,Running,Result,Closed,Uncertain}
+pub struct WorkerRun<'a>{
+    journal:&'a WorkerJournal,intent:Intent,key:Zeroizing<[u8;32]>,next:u64,stage:Stage,tokens:u64,last_ms:u64,
+    result:Option<([u8;32],[u8;32])>,
+}
+impl WorkerRun<'_>{
+    pub fn ticket(&self)->&WorkerTicket{&self.intent.ticket}
+    fn check(&self,scope:&Scope,clock:&ClockSample,proof:&WorkerProof,stage:Stage)->Result<()>{
+        if self.stage!=stage||self.journal.scope!=ScopeWire::from(scope)||clock.session!=self.intent.fence.session||
+            clock.wall_ms<self.last_ms||clock.wall_ms>=self.intent.ticket.expires_ms{return Err(WorkerError::Denied);}
+        proof.verify(&self.intent.ticket,self.next,&self.key)
+    }
+    fn record(&mut self,proof:WorkerProof,now:u64)->Result<()>{
+        self.journal.write(&self.intent.ticket.attempt,&format!("event-{:03}.json",self.next),
+            "rustollama-worker-accepted-v1",Accepted{attempt:self.intent.ticket.attempt,proof,observed_ms:now})?;
+        self.next=self.next.checked_add(1).ok_or(WorkerError::Limit)?;self.last_ms=now;Ok(())
+    }
+    fn completion(&self,host_evidence:[u8;32])->Result<(CompletionEvidence,Release)>{
+        if self.stage!=Stage::Result||host_evidence==[0;32]{return Err(WorkerError::Denied);}
+        let (result,ciphertext)=self.result.ok_or(WorkerError::Invalid)?;
+        self.journal.verify_result(&self.intent.ticket.attempt,result,ciphertext)?;
+        Ok((CompletionEvidence{result_sha256:result,cumulative_tokens:self.tokens,result_persisted:true,worker_released:true,release_evidence_sha256:Some(host_evidence)},
+            Release{attempt:self.intent.ticket.attempt,result_sha256:result,ciphertext_sha256:ciphertext,
+                tokens:self.tokens,host_evidence_sha256:host_evidence}))
+    }
+}
+impl<S:CheckpointStore> DurableScheduler<S>{
+    /// Creates a single durable intent for an already claimed fence. The
+    /// trusted host must provision a fresh worker key on a secure channel.
+    /// No resume constructor: after loss use broker_lost and recovery review.
+    pub fn worker_begin<'a>(&self,scope:&Scope,f:&Fence,journal:&'a WorkerJournal,
+        key:Zeroizing<[u8;32]>,now:u64,expires_ms:u64)->Result<WorkerRun<'a>>{
+        let job=self.broker_fenced_job(scope,f)?;
+        if journal.scope!=ScopeWire::from(scope)||self.state(scope,&f.lease.job,f.lease.due_ms)?!=State::Claimed||
+            hash(&key[..])==hash(&journal.key[..])||expires_ms<=now||expires_ms>job.expires_ms{return Err(WorkerError::Denied);}
+        let attempt=attempt_id(&journal.scope,f)?;
+        let ticket=WorkerTicket{attempt,challenge:randomness()?,worker:f.lease.worker.clone(),session:f.session.clone(),expires_ms};
+        let intent=Intent{version:1,scope:journal.scope.clone(),fence:f.clone(),ticket,
+            job_sha256:hash(&bytes(&job)?),worker_key_sha256:hash(&key[..]),generation:self.generation()?,max_tokens:job.max_tokens};
+        journal.write(&attempt,"intent.json","rustollama-worker-intent-v1",&intent)?;
+        Ok(WorkerRun{journal,intent,key,next:1,stage:Stage::Claimed,tokens:0,last_ms:now,result:None})
+    }
+    async fn worker_uncertain(&mut self,scope:&Scope,run:&mut WorkerRun<'_>)->Result<()>{
+        run.stage=Stage::Uncertain;
+        if self.healthy().is_ok(){self.broker_lost(scope,&run.intent.fence).await?;}Ok(())
+    }
+    pub async fn worker_start(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,proof:WorkerProof,
+        clock:&ClockSample,e:LiveEvidence,messages:&MessageStore,policy:&Policy,approval:Option<Approval>)->Result<ResolvedMessage>{
+        self.broker_fenced_job(scope,&run.intent.fence)?;
+        // Unauthenticated or replayed frames are rejected without changing
+        // scheduler state; the host decides when to quarantine the peer.
+        run.check(scope,clock,&proof,Stage::Claimed)?;
+        if proof.frame.event!=WorkerEvent::Ready{return Err(WorkerError::Conflict);}
+        if let Err(err)=run.record(proof,clock.wall_ms){self.worker_uncertain(scope,run).await?;return Err(err);}
+        run.stage=Stage::Uncertain;
+        let message=self.broker_start(scope,&run.intent.fence,clock,e,messages,policy,approval).await?;
+        run.stage=Stage::Running;Ok(message)
+    }
+    pub async fn worker_heartbeat(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,proof:WorkerProof,
+        clock:&ClockSample,e:LiveEvidence,policy:&Policy,approval:Option<Approval>)->Result<()>{
+        self.broker_fenced_job(scope,&run.intent.fence)?;
+        run.check(scope,clock,&proof,Stage::Running)?;
+        let WorkerEvent::Heartbeat{tokens}=&proof.frame.event else{return Err(WorkerError::Conflict);};
+        let tokens=*tokens;
+        if tokens<run.tokens||tokens>run.intent.max_tokens{self.worker_uncertain(scope,run).await?;return Err(WorkerError::Denied);}
+        if let Err(err)=run.record(proof,clock.wall_ms){self.worker_uncertain(scope,run).await?;return Err(err);}
+        run.stage=Stage::Uncertain;
+        self.broker_heartbeat(scope,&run.intent.fence,clock,e,TokenUsage::Known(tokens),policy,approval).await?;
+        run.tokens=tokens;run.stage=Stage::Running;Ok(())
+    }
+    /// A frame binds payload hash and cumulative usage. Encrypt and
+    /// authenticate persisted bytes before allowing completion review.
+    pub async fn worker_result(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,proof:WorkerProof,
+        clock:&ClockSample,payload:Zeroizing<Vec<u8>>)->Result<()>{
+        self.broker_fenced_job(scope,&run.intent.fence)?;
+        run.check(scope,clock,&proof,Stage::Running)?;
+        let WorkerEvent::Result{tokens,payload_sha256}=&proof.frame.event else{return Err(WorkerError::Conflict);};
+        let (tokens,payload_sha256)=(*tokens,*payload_sha256);
+        if self.state(scope,&run.intent.fence.lease.job,run.intent.fence.lease.due_ms)?!=State::Running||
+            tokens<run.tokens||tokens>run.intent.max_tokens||hash(&payload)!=payload_sha256{
+            self.worker_uncertain(scope,run).await?;return Err(WorkerError::Denied);
+        }
+        let persisted=(||{
+            let ct=run.journal.persist_result(&run.intent.ticket.attempt,&payload,payload_sha256)?;
+            run.record(proof,clock.wall_ms)?;Ok(ct)
+        })();
+        let ct=match persisted{Ok(ct)=>ct,Err(err)=>{self.worker_uncertain(scope,run).await?;return Err(err);}};
+        run.result=Some((payload_sha256,ct));run.tokens=tokens;run.stage=Stage::Result;Ok(())
+    }
+    /// Trusted host supplies the digest of independently verified release
+    /// evidence. A worker frame can NEVER create this host receipt.
+    pub fn worker_completion_request(&self,scope:&Scope,run:&WorkerRun<'_>,clock:&ClockSample,e:LiveEvidence,
+        host_evidence:[u8;32])->Result<Request>{
+        if run.journal.scope!=ScopeWire::from(scope)||clock.wall_ms<run.last_ms||clock.wall_ms>=run.intent.ticket.expires_ms{
+            return Err(WorkerError::Denied);
+        }
+        let (result,_)=run.completion(host_evidence)?;
+        Ok(self.broker_completion_request(scope,&run.intent.fence,clock,e,&result)?)
+    }
+    /// Persist independent host release observation, reconcile through
+    /// the broker, then append completion receipt. An interrupted write
+    /// cannot grant another attempt; audit exposes incomplete evidence.
+    pub async fn worker_complete(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,clock:&ClockSample,e:LiveEvidence,
+        host_evidence:[u8;32],policy:&Policy,approval:Option<Approval>)->Result<()>{
+        self.worker_completion_request(scope,run,clock,e,host_evidence)?;
+        let (result,release)=run.completion(host_evidence)?;
+        let receipt=match run.journal.write(&run.intent.ticket.attempt,"release.json","rustollama-worker-release-v1",release){
+            Ok(d)=>d,Err(err)=>{self.worker_uncertain(scope,run).await?;return Err(err);}
+        };
+        run.stage=Stage::Uncertain;
+        self.broker_complete(scope,&run.intent.fence,clock,e,&result,policy,approval).await?;
+        run.journal.write(&run.intent.ticket.attempt,"completed.json","rustollama-worker-completed-v1",
+            Completed{attempt:run.intent.ticket.attempt,release_sha256:receipt,generation:self.generation()?})?;
+        run.stage=Stage::Closed;Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_ticket_sequence_and_payload_are_authenticated()->Result<()>{
+        let ticket=WorkerTicket{attempt:[1;32],challenge:[2;32],worker:"worker".into(),session:"session".into(),expires_ms:100};
+        let mut proof=WorkerProof::sign(&ticket,1,WorkerEvent::Ready,&[3;32])?;
+        proof.verify(&ticket,1,&[3;32])?;
+        assert!(proof.verify(&ticket,2,&[3;32]).is_err());
+        assert!(proof.verify(&ticket,1,&[4;32]).is_err());
+        let mut other=ticket.clone();other.challenge=[4;32];assert!(proof.verify(&other,1,&[3;32]).is_err());
+        proof.frame.event=WorkerEvent::Heartbeat{tokens:1};assert!(proof.verify(&ticket,1,&[3;32]).is_err());Ok(())
+    }
+}

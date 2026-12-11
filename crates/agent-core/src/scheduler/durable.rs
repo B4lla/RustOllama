@@ -21,6 +21,8 @@ pub mod messages;
 pub mod dispatch;
 #[cfg(feature="scheduler-lab-operator")]
 pub mod broker_dispatch;
+#[cfg(feature="scheduler-lab-operator")]
+pub mod worker_protocol;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod recovery;
 

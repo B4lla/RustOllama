@@ -142,3 +142,5 @@ F16 registro externo de prompts (ADR-117): un test de integración escrito no ej
 F16 auditoría histórica ADR-118: un test escrito no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib history_audit`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`. No claves reales leídas ni restore, compilación/lockfile/validación física pendientes.
 
 F16 broker dispatch ADR-119: tres tests de integración escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No ejecución física, autenticación de peer, proveedor, compilación ni lockfile acreditados.
+
+F16 worker protocol ADR-120: dos tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib worker_protocol`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No worker físico, transporte, proveedor, compilación o lockfile acreditados.

@@ -162,30 +162,30 @@ fn no_link(m:&fs::Metadata)->Result<()>{
     #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if m.file_attributes()&0x400!=0{return Err(MessageError::Denied);}}
     Ok(())
 }
-fn directory(p:&Path)->Result<PathBuf>{
+pub(super) fn directory(p:&Path)->Result<PathBuf>{
     let p=std::path::absolute(p)?;
     if p.components().any(|c|matches!(c,Component::ParentDir)){return Err(MessageError::Denied);}
     for a in p.ancestors(){if !a.has_root(){continue;}let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err(MessageError::Denied);}}
     #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if fs::symlink_metadata(&p)?.mode()&0o077!=0{return Err(MessageError::Denied);}}
     Ok(p.canonicalize()?)
 }
-fn checked_file(p:&Path)->Result<fs::Metadata>{
+pub(super) fn checked_file(p:&Path)->Result<fs::Metadata>{
     let m=fs::symlink_metadata(p)?;no_link(&m)?;
     if !m.is_file(){return Err(MessageError::Denied);}
     #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if m.nlink()!=1||m.mode()&0o077!=0{return Err(MessageError::Denied);}}
     Ok(m)
 }
-fn present(p:&Path)->Result<bool>{
+pub(super) fn present(p:&Path)->Result<bool>{
     match fs::symlink_metadata(p){Ok(_)=>{checked_file(p)?;Ok(true)},Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
-fn read_bytes(p:&Path,max:u64)->Result<Vec<u8>>{
+pub(super) fn read_bytes(p:&Path,max:u64)->Result<Vec<u8>>{
     let m=checked_file(p)?;
     if m.len()==0||m.len()>max{return Err(MessageError::Limit);}
     let mut raw=Vec::new();File::open(p)?.take(max+1).read_to_end(&mut raw)?;
     if raw.len() as u64!=m.len()||raw.len() as u64>max{return Err(MessageError::Invalid);}
     Ok(raw)
 }
-fn write_new(root:&Path,path:&Path,raw:&[u8])->Result<()>{
+pub(super) fn write_new(root:&Path,path:&Path,raw:&[u8])->Result<()>{
     let mut tmp=NamedTempFile::new_in(root)?;
     tmp.write_all(raw)?;tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path).map_err(|_|MessageError::Conflict)?;

@@ -156,7 +156,7 @@ async fn broker_controlled_message_requires_exact_approval_at_each_phase(){
     let a=p.approve(&req,11,20).unwrap();
     q.broker_heartbeat(&s,&f,&clock,live,usage,&p,Some(a)).await.unwrap();
     let clock=controlled_clock(13);
-    let evidence=CompletionEvidence{result_sha256:[9;32],cumulative_tokens:6,result_persisted:true,worker_released:true};
+    let evidence=CompletionEvidence{result_sha256:[9;32],cumulative_tokens:6,result_persisted:true,worker_released:true,release_evidence_sha256:None};
     let req=q.broker_completion_request(&s,&f,&clock,live,&evidence).unwrap();let p=exact_ask(&req);
     let a=p.approve(&req,12,20).unwrap();
     q.broker_complete(&s,&f,&clock,live,&evidence,&p,Some(a)).await.unwrap();
@@ -202,4 +202,50 @@ async fn broker_provider_requires_no_extra_cost_and_exact_network_scope(){
     let request=q.broker_claim_request(&s,&claim).unwrap();assert_eq!(request.action,Action::Network);
     claim.worker="different".into();assert_ne!(q.broker_claim_request(&s,&claim).unwrap().fingerprint,request.fingerprint);
     claim.evidence.cost=CostEvidence::Billable;assert!(q.broker_claim_request(&s,&claim).is_err());
+}
+
+#[tokio::test]
+async fn authenticated_worker_journal_binds_result_and_independent_release(){
+    use ai_agent_core::scheduler::control::*;
+    use ai_agent_core::scheduler::durable::worker_protocol::{WorkerJournal,WorkerProof,WorkerEvent};
+    use sha2::{Digest,Sha256};
+    let s=scope();let j=job();let d=tempfile::tempdir().unwrap();let journal_dir=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;
+        for p in [d.path(),journal_dir.path()]{std::fs::set_permissions(p,std::fs::Permissions::from_mode(0o700)).unwrap();}}
+    let m=MessageStore::open(d.path()).unwrap();m.publish(&s,&j,"message",true).unwrap();
+    let journal=WorkerJournal::open(journal_dir.path(),&s,zeroize::Zeroizing::new([8;32]),true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    q.enable_control(&s,&j.id,j.revision,Budget{total_tokens:100,total_runtime_ms:10}).await.unwrap();
+    q.add_grant_ref(&s,&j.id,GrantRef{id:"g".into(),due_ms:10,revision:j.revision,policy:j.policy,target:j.target.clone(),
+        valid_from_ms:0,valid_until_ms:90}).await.unwrap();
+    let claim=ClaimRequest{job:j.id.clone(),due_ms:10,worker:"w".into(),grant:"g".into(),clock:controlled_clock(10),evidence:controlled_live()};
+    let req=q.broker_claim_request(&s,&claim).unwrap();let p=exact_ask(&req);
+    let a=p.approve(&req,9,20).unwrap();let f=q.broker_claim(&s,claim,None,&m,&p,Some(a)).await.unwrap();
+    let mut run=q.worker_begin(&s,&f,&journal,zeroize::Zeroizing::new([7;32]),10,90).unwrap();
+    assert!(q.worker_begin(&s,&f,&journal,zeroize::Zeroizing::new([7;32]),10,90).is_err());
+    let clock=controlled_clock(11);let live=controlled_live();
+    let req=q.broker_start_request(&s,&f,&clock,live).unwrap();let p=exact_ask(&req);
+    let proof=WorkerProof::sign(run.ticket(),1,WorkerEvent::Ready,&[6;32]).unwrap();
+    let a=p.approve(&req,10,20).unwrap();
+    assert!(q.worker_start(&s,&mut run,proof,&clock,live,&m,&p,Some(a)).await.is_err());
+    let proof=WorkerProof::sign(run.ticket(),1,WorkerEvent::Ready,&[7;32]).unwrap();
+    let a=p.approve(&req,10,20).unwrap();
+    let msg=q.worker_start(&s,&mut run,proof,&clock,live,&m,&p,Some(a)).await.unwrap();
+    assert_eq!(msg.text(),"message");drop(msg);
+    let payload=b"fixture result".to_vec();let digest=Sha256::digest(&payload).into();
+    let proof=WorkerProof::sign(run.ticket(),2,WorkerEvent::Result{tokens:4,payload_sha256:digest},&[7;32]).unwrap();
+    let clock=controlled_clock(12);q.worker_result(&s,&mut run,proof,&clock,zeroize::Zeroizing::new(payload)).await.unwrap();
+    assert!(q.worker_completion_request(&s,&run,&clock,live,[0;32]).is_err());
+    let req=q.worker_completion_request(&s,&run,&clock,live,[9;32]).unwrap();
+    assert_ne!(req.fingerprint,q.worker_completion_request(&s,&run,&clock,live,[10;32]).unwrap().fingerprint);
+    let p=exact_ask(&req);let a=p.approve(&req,11,20).unwrap();
+    q.worker_complete(&s,&mut run,&clock,live,[9;32],&p,Some(a)).await.unwrap();
+    assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Succeeded);
+    drop(run);drop(journal);
+    let journal=WorkerJournal::open(journal_dir.path(),&s,zeroize::Zeroizing::new([8;32]),false).unwrap();
+    let r=journal.audit(&s,&f,&[7;32]).unwrap();
+    assert_eq!(r["result_authenticated"],true);assert_eq!(r["completion_record"],true);
+    assert_eq!(r["physical_release_proven"],false);assert!(journal.audit(&s,&f,&[6;32]).is_err());
 }
