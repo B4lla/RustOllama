@@ -945,6 +945,93 @@ mod durable_vault_tests {
         let result=c::remote_result::Completion{outcome:c::Outcome::Completed,tokens:None,zero_additional_cost:true,effects_resolved:true};
         assert!(h.complete(5,d,ev("done"),result,&l).await.is_err());assert!(h.dispatch_held());
     }
+
+    struct ConnectorLaunch { calls: usize, handle: c::Hash, fail: bool }
+    impl c::supervised::ConnectorSupervisor for ConnectorLaunch {
+        fn launch(&mut self,_:&c::Grant,p:&c::connector_adapter::Prepared,secret:&[u8])->Result<c::Hash,c::supervised::LaunchError>{
+            self.calls+=1;assert_eq!(p.account().provider.as_str(),"vercel");assert_eq!(secret,b"fixture-only-secret");
+            if self.fail {Err(c::supervised::LaunchError::Uncertain)}else{Ok(self.handle)}
+        }
+    }
+    #[tokio::test]
+    async fn split_connector_launch_terminal_and_release_are_one_shot() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=h.redeem(3,g,a.node,&l).await.unwrap();let host=connector_host(&a,&req);
+        let mut supervisor=ConnectorLaunch{calls:0,handle:[73;32],fail:false};
+        let ticket=h.launch_connector(4,&d,&l,&req,&host,&mut supervisor).await.unwrap();
+        assert!(h.launch_connector(4,&d,&l,&req,&host,&mut supervisor).await.is_err());assert_eq!(supervisor.calls,1);
+        let event=c::supervised::Observation{grant:g,handle:[73;32],terminal:c::supervised::Terminal::Connector{
+            outcome:c::Outcome::Completed,effects_resolved:true,zero_additional_cost:true}};
+        assert_eq!(h.accept_terminal(5,&d,&l,ticket,event).await.unwrap(),c::Outcome::Completed);
+        let completion=c::remote_result::Completion{outcome:c::Outcome::Completed,tokens:None,zero_additional_cost:true,effects_resolved:true};
+        let receipt=h.complete(6,d,ev("done"),completion,&l).await.unwrap();
+        assert!(!h.dispatch_held());assert_eq!(h.publish(7,receipt,a.node,&l).await.unwrap(),
+            br#"{"version":1,"action":"connector_read","status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn split_effect_can_be_revoked_while_supervisor_owns_execution() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=h.redeem(3,g,a.node,&l).await.unwrap();let shared=h.shared();
+        let mut supervisor=ConnectorLaunch{calls:0,handle:[73;32],fail:false};
+        let ticket=shared.lock().await.launch_connector(4,&d,&l,&req,&connector_host(&a,&req),&mut supervisor).await.unwrap();
+        // The launch returned; another task can obtain the same mutex
+        // before any terminal event. No physical stop is simulated.
+        assert_eq!(shared.lock().await.revoke_account(5,&a.credential.account).await.unwrap(),vec![g]);
+        let event=c::supervised::Observation{grant:g,handle:[73;32],terminal:c::supervised::Terminal::Connector{
+            outcome:c::Outcome::Completed,effects_resolved:true,zero_additional_cost:true}};
+        assert!(shared.lock().await.accept_terminal(6,&d,&l,ticket,event).await.is_err());
+        assert!(shared.lock().await.dispatch_held());
+        shared.lock().await.reconcile(7,&g,ev("stopped"),true,true,true).await.unwrap();
+        assert!(!shared.lock().await.dispatch_held());
+    }
+    #[tokio::test]
+    async fn split_terminal_rejects_wrong_handle_kind_and_unresolved_effects() {
+        for case in 0..3 {
+            let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+            let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+            let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+            let d=h.redeem(3,g,a.node,&l).await.unwrap();let mut supervisor=ConnectorLaunch{calls:0,handle:[73;32],fail:false};
+            let ticket=h.launch_connector(4,&d,&l,&req,&connector_host(&a,&req),&mut supervisor).await.unwrap();
+            let terminal=if case==1 {c::supervised::Terminal::Git{outcome:c::Outcome::Completed,effects_resolved:true}}
+                else {c::supervised::Terminal::Connector{outcome:c::Outcome::Completed,effects_resolved:case!=2,zero_additional_cost:true}};
+            let event=c::supervised::Observation{grant:g,handle:if case==0 {[74;32]}else{[73;32]},terminal};
+            assert!(h.accept_terminal(5,&d,&l,ticket,event).await.is_err());assert!(h.dispatch_held());
+        }
+    }
+    #[tokio::test]
+    async fn split_launch_uncertainty_never_retries_or_releases() {
+        for fail in [false,true] {
+            let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+            let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+            let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+            let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+            let d=h.redeem(3,g,a.node,&l).await.unwrap();let mut supervisor=ConnectorLaunch{calls:0,handle:[0;32],fail};
+            assert!(h.launch_connector(4,&d,&l,&req,&connector_host(&a,&req),&mut supervisor).await.is_err());
+            assert!(h.launch_connector(5,&d,&l,&req,&connector_host(&a,&req),&mut supervisor).await.is_err());
+            assert_eq!(supervisor.calls,1);assert!(h.dispatch_held());
+        }
+    }
+    #[tokio::test]
+    async fn split_deadline_is_tightened_to_local_slot_and_host() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let (a,req)=connector_access();let l=live(&a);let mut s=slot(&a);s.purpose=v::Purpose::Connector;s.expires_ms=8;
+        let mut h=anchored_service(&p,&anchor,store).await;h.create(1,s,secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=h.redeem(3,g,a.node,&l).await.unwrap();let mut host=connector_host(&a,&req);host.valid_until_ms=7;
+        let mut supervisor=ConnectorLaunch{calls:0,handle:[73;32],fail:false};
+        let ticket=h.launch_connector(4,&d,&l,&req,&host,&mut supervisor).await.unwrap();assert_eq!(ticket.deadline_ms(),7);
+        let event=c::supervised::Observation{grant:g,handle:[73;32],terminal:c::supervised::Terminal::Connector{
+            outcome:c::Outcome::Completed,effects_resolved:true,zero_additional_cost:true}};
+        assert!(h.accept_terminal(7,&d,&l,ticket,event).await.is_err());assert!(h.dispatch_held());
+    }
 }
 
 mod durable_broker_tests {

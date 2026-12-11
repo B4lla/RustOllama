@@ -366,6 +366,11 @@ impl<B: OsStore> DurableVault<B> {
     /// Completion may ignore only its own exact in-flight Use intent.
     /// A missing/expired slot, a different grant, or any other intent
     /// fails closed even when a caller asserts credential_current.
+    pub(crate) fn current_deadline(&self, credential: &CredentialRef, now: u64) -> Option<u64> {
+        if !self.is_current(credential, now) { return None; }
+        self.vault.records.get(&credential.id).map(|r| r.slot.expires_ms)
+    }
+
     pub(crate) fn current_for_completion(&self, credential: &CredentialRef, grant: &Grant, now: u64) -> bool {
         if self.poisoned || credential.account.owner != self.journal.owner || !self.vault.is_current(credential, now) {
             return false;

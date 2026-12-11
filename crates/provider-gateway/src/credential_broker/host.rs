@@ -5,7 +5,7 @@
 //! Do not expose this service directly as IPC; callers must authenticate
 //! users, peers and live observations before invoking it.
 use super::{Access, Dispatch, Error as BrokerError, Grant, Hash, Live, Node, Operation, Outcome, Review,
-    connector_adapter, git_adapter, native_adapter, maintenance, remote_result,
+    connector_adapter, git_adapter, native_adapter, maintenance, remote_result, supervised,
     journal::{DurableBroker, JournalError}};
 use crate::credential_vault::{OsStore, Slot, Secret, journal::DurableVault, lifecycle::Rotation};
 use ai_domain::{EvidenceId, JobId};
@@ -94,6 +94,7 @@ impl<B: OsStore> Service<B> {
         self.git_outcome = None;
         Ok(dispatch)
     }
+    /// Synchronous laboratory adapter; does not support concurrent stops.
     pub async fn execute_git(&mut self, now: u64, d: &Dispatch, live: &Live, repo: &git_adapter::Repository,
         request: &git_adapter::Request, host: &git_adapter::HostObservation, adapter: &mut impl git_adapter::LocalGitAdapter)
         -> Result<Outcome, Error> {
@@ -103,12 +104,14 @@ impl<B: OsStore> Service<B> {
         self.git_outcome = Some((d.grant(), outcome));
         Ok(outcome)
     }
+    /// Synchronous laboratory adapter; use launch_connector for supervision.
     pub async fn execute_connector(&mut self, now: u64, d: &Dispatch, live: &Live, request: &connector_adapter::Request,
         host: &connector_adapter::HostObservation, adapter: &mut impl connector_adapter::LocalConnectorAdapter) -> Result<Outcome, Error> {
         self.verify().await?;
         self.admit(now, d.access())?;
         Ok(self.broker.execute_connector(&mut self.vault, now, d, live, request, host, adapter).await?)
     }
+    /// Synchronous laboratory adapter; use launch_native for supervision.
     pub async fn execute_native(&mut self, now: u64, d: &Dispatch, live: &Live, request: &[u8],
         host: &native_adapter::HostObservation, adapter: &mut impl native_adapter::LocalNativeAdapter)
         -> Result<native_adapter::Terminal, Error> {
@@ -116,6 +119,46 @@ impl<B: OsStore> Service<B> {
         self.admit(now, d.access())?;
         Ok(self.broker.execute_native(now, d, live, request, host, adapter)?)
     }
+    /// Preferred production-facing contract: launch briefly under the
+    /// service lock, then let the external supervisor run independently.
+    /// The caller must release the mutex after each launch/terminal call.
+    pub async fn launch_git(&mut self, now: u64, d: &Dispatch, live: &Live, repo: &git_adapter::Repository,
+        request: &git_adapter::Request, host: &git_adapter::HostObservation, supervisor: &mut impl supervised::GitSupervisor)
+        -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now).ok_or(JournalError::Vault)?;
+        Ok(self.broker.launch_git(now, d, live, repo, request, host, deadline, supervisor)?)
+    }
+    pub async fn launch_connector(&mut self, now: u64, d: &Dispatch, live: &Live, request: &connector_adapter::Request,
+        host: &connector_adapter::HostObservation, supervisor: &mut impl supervised::ConnectorSupervisor)
+        -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        let deadline = self.vault.current_deadline(&d.access().credential, now).ok_or(JournalError::Vault)?;
+        Ok(self.broker.launch_connector(&mut self.vault, now, d, live, request, host, deadline, supervisor).await?)
+    }
+    pub async fn launch_native(&mut self, now: u64, d: &Dispatch, live: &Live, request: &[u8],
+        host: &native_adapter::HostObservation, supervisor: &mut impl supervised::NativeSupervisor)
+        -> Result<supervised::Ticket, Error> {
+        self.verify().await?;
+        self.admit(now, d.access())?;
+        Ok(self.broker.launch_native(now, d, live, request, host, supervisor)?)
+    }
+    pub async fn accept_terminal(&mut self, now: u64, d: &Dispatch, live: &Live, ticket: supervised::Ticket,
+        event: supervised::Observation) -> Result<Outcome, Error> {
+        self.verify().await?;
+        let grant = d.grant();
+        if !matches!(&d.access().operation, Operation::Native(_))
+            && !self.vault.current_for_completion(&d.access().credential, &grant, now) {
+            self.broker.interrupt(now, &grant)?;
+            return Err(JournalError::Broker(BrokerError::Evidence).into());
+        }
+        let result = self.broker.accept_terminal(now, d, live, ticket, event)?;
+        if matches!(&d.access().operation, Operation::Git(_)) { self.git_outcome = Some((grant, result)); }
+        Ok(result)
+    }
+
     pub async fn complete(&mut self, now: u64, d: Dispatch, evidence: EvidenceId, result: remote_result::Completion, live: &Live)
         -> Result<remote_result::PendingReceipt, Error> {
         self.verify().await?;
