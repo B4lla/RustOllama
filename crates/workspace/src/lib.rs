@@ -26,7 +26,8 @@ mod lsp;
 mod lsp_transport;
 mod syntax;
 pub use checkpoint::{
-    CheckpointAudit, CheckpointManifest, CheckpointStore, RestoreReceipt, RestoreReview,
+    CheckpointAudit, CheckpointManifest, CheckpointStore, FileModified, MetadataCheckpointReview,
+    RestoreReceipt, RestoreReview,
     audit_checkpoint, audit_restored_checkpoint, compare_checkpoints, inspect_checkpoint,
     restore_checkpoint, review_restore,
 };

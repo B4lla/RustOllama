@@ -496,6 +496,26 @@ impl ProjectSession {
         self.workspace.create_checkpoint(expected, confirmed, store)
     }
 
+    /// Review/capture V2 remains disk-only and rejects dirty buffers.
+    pub fn review_metadata_checkpoint(&self) -> Result<super::MetadataCheckpointReview> {
+        if self.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.review_metadata_checkpoint()
+    }
+
+    pub fn create_metadata_checkpoint(
+        &self,
+        review: &super::MetadataCheckpointReview,
+        confirmed: bool,
+        store: &mut impl super::CheckpointStore,
+    ) -> Result<super::CheckpointManifest> {
+        if self.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.create_metadata_checkpoint(review, confirmed, store)
+    }
+
     /// This comparison is disk-only; dirty buffers remain untouched and
     /// must be displayed separately by the host.
     pub fn changes_since_checkpoint(

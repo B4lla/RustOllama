@@ -223,3 +223,5 @@ F04 intención durable y recuperación de creación de worktrees: ocho pruebas n
 F04 clonación remota revisada: nueve pruebas nuevas (170 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test remote_binding`. Fixtures no acreditan red, credenciales, checkout real ni supervisor. Pendientes política host y validación física.
 
 F04 auditoría y comparación de checkpoints: nueve pruebas nuevas (179 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test checkpoint`. MemoryStore de prueba no acredita almacenamiento durable, ACL ni integración F03/F01. Verificar staging/restore en Windows/Linux.
+
+F04 checkpoints V2 con mtime: siete pruebas nuevas (186 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Validar precisión y rangos NTFS/ext4, set_modified, fallos de sync y compatibilidad adaptador CAS; no prueba de ACL ni durabilidad física.

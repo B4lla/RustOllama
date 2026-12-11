@@ -344,3 +344,135 @@ fn session_checkpoint_comparison_preserves_dirty_buffer() {
     assert_eq!(p.buffer_view("copy").unwrap().text, "unsaved");
     assert_eq!(fs::read(f.root.join("copy")).unwrap(), "café\r\n".as_bytes());
 }
+
+// Whole-second fixtures avoid assuming nanosecond precision on all filesystems.
+fn set_mtime(path: &std::path::Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+}
+
+#[test]
+fn metadata_checkpoint_roundtrip_preserves_distinct_file_times_for_same_object() {
+    let f = Fixture::new();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    set_mtime(&f.root.join("src/a"), 1_700_000_002);
+    set_mtime(&f.root.join("binary"), 1_700_000_004);
+    let w = f.open();
+    let review = w.review_metadata_checkpoint().unwrap();
+    assert_eq!(review.modified.len(), 3);
+    assert_ne!(review.modified["copy"], review.modified["src/a"]);
+    let mut store = MemoryStore::default();
+    let m = w.create_metadata_checkpoint(&review, true, &mut store).unwrap();
+    assert_eq!(m.version, 2);
+    assert_eq!(m.modified.as_ref(), Some(&review.modified));
+    assert_eq!(store.puts, 2);
+    let id = m.id().unwrap();
+    let r = review_restore(&mut store, &id, &f.target).unwrap();
+    assert_eq!(r.modified_files, 3);
+    let done = restore_checkpoint(&mut store, &r, true).unwrap();
+    assert_eq!(done.modified_files, 3);
+    assert_eq!(audit_restored_checkpoint(&mut store, &id, &f.target).unwrap().modified_files, 3);
+    for path in ["copy", "src/a", "binary"] {
+        assert_eq!(fs::metadata(f.root.join(path)).unwrap().modified().unwrap(),
+            fs::metadata(f.target.join(path)).unwrap().modified().unwrap());
+    }
+}
+
+#[test]
+fn old_checkpoint_format_keeps_original_serialized_shape_and_digest() {
+    let f = Fixture::new();
+    let mut s = MemoryStore::default();
+    let id = f.capture(&mut s);
+    let raw = &s.manifests[&id];
+    let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    assert_eq!(json["version"], 1);
+    assert!(json.get("modified").is_none());
+    let m = inspect_checkpoint(&mut s, &id).unwrap();
+    assert_eq!(m.id().unwrap(), id);
+    assert!(m.modified.is_none());
+    let r = review_restore(&mut s, &id, &f.target).unwrap();
+    assert_eq!(r.modified_files, 0);
+    restore_checkpoint(&mut s, &r, true).unwrap();
+}
+
+#[test]
+fn metadata_only_drift_invalidates_capture_before_object_writes() {
+    let f = Fixture::new();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    let w = f.open();
+    let r = w.review_metadata_checkpoint().unwrap();
+    set_mtime(&f.root.join("copy"), 1_700_000_002);
+    assert_eq!(w.structure().unwrap().structure_sha256, r.structure_sha256);
+    let mut s = MemoryStore::default();
+    assert!(w.create_metadata_checkpoint(&r, true, &mut s).is_err());
+    assert_eq!(s.puts, 0);
+    assert!(s.manifests.is_empty());
+}
+
+#[test]
+fn metadata_review_requires_confirmation_and_exact_approval() {
+    let f = Fixture::new();
+    let w = f.open();
+    let r = w.review_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    assert!(w.create_metadata_checkpoint(&r, false, &mut s).is_err());
+    let mut forged = r.clone();
+    forged.modified.remove("copy");
+    assert!(w.create_metadata_checkpoint(&forged, true, &mut s).is_err());
+    assert!(s.objects.is_empty());
+}
+
+#[test]
+fn metadata_manifest_rejects_missing_extra_and_invalid_timestamp_fields() {
+    let f = Fixture::new();
+    let w = f.open();
+    let r = w.review_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    let m = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    let mut bad = m.clone();
+    bad.modified.as_mut().unwrap().remove("copy");
+    assert!(bad.id().is_err());
+    let mut bad = m.clone();
+    let v = bad.modified.as_ref().unwrap()["copy"];
+    bad.modified.as_mut().unwrap().insert("src/empty".into(), v);
+    assert!(bad.id().is_err());
+    let mut bad = m.clone();
+    bad.modified.as_mut().unwrap().get_mut("copy").unwrap().nanos = 1_000_000_000;
+    assert!(bad.id().is_err());
+    let mut bad = m.clone();
+    bad.version = 1;
+    assert!(bad.id().is_err());
+    let mut bad = m;
+    bad.modified = None;
+    assert!(bad.id().is_err());
+}
+
+#[test]
+fn restored_audit_detects_metadata_only_drift() {
+    let f = Fixture::new();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    let w = f.open();
+    let r = w.review_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    let id = w.create_metadata_checkpoint(&r, true, &mut s).unwrap().id().unwrap();
+    let restore = review_restore(&mut s, &id, &f.target).unwrap();
+    restore_checkpoint(&mut s, &restore, true).unwrap();
+    set_mtime(&f.target.join("copy"), 1_700_000_002);
+    assert!(audit_restored_checkpoint(&mut s, &id, &f.target).is_err());
+    assert_eq!(fs::read(f.target.join("copy")).unwrap(), "café\r\n".as_bytes());
+}
+
+#[test]
+fn metadata_checkpoint_session_rechecks_dirty_buffers_after_review() {
+    let f = Fixture::new();
+    let mut sessions = ProjectSessions::default();
+    sessions.open_folder("p", &f.root, &f.control).unwrap();
+    let p = sessions.project_mut("p").unwrap();
+    let r = p.review_metadata_checkpoint().unwrap();
+    let b = p.open_buffer("copy").unwrap();
+    p.edit("copy", &b.text_sha256, "unsaved".into()).unwrap();
+    let mut s = MemoryStore::default();
+    assert!(p.review_metadata_checkpoint().is_err());
+    assert!(p.create_metadata_checkpoint(&r, true, &mut s).is_err());
+    assert!(s.objects.is_empty());
+}
