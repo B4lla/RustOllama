@@ -6,7 +6,7 @@ use ai_context_engine::{Binding, Budget};
 use ai_domain::SessionId;
 use ai_ipc::browser::{self, Code, Operation, Reply, Request};
 use ai_persistence::Instance;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io;
 
 pub struct BrowserRpc {
@@ -45,47 +45,7 @@ impl BrowserRpc {
         }
         let handle = SessionHandle::from_wire(request.handle);
         let (revision, data) = self.host.with_rpc(db,uid,handle,now,request.sequence, |workbench,context,scope| {
-            let current = workbench.revision();
-            // Tabs is a read-only resynchronization operation; mutations
-            // and page/context reads require the exact last known revision.
-            if op != Operation::Tabs && request.revision != current { return Err(denied()); }
-            let rev = current;
-            let value: Value = match op {
-                Operation::Tabs => workbench.tabs_view(scope, rev)?,
-                Operation::Page => workbench.page(scope,rev,request.start as usize,request.count as usize)?,
-                Operation::Excerpt => workbench.excerpt(scope,rev,request.start as usize,request.count as usize)?,
-                Operation::Find => workbench.find_source(scope,rev,&request.query)?,
-                Operation::SelectResult => workbench.select_result(scope,rev,request.tab as usize)?,
-                Operation::ContextInventory => {
-                    let snapshot = context.snapshot();
-                    let items = context.items(scope,snapshot)?.into_iter().map(|item| json!({
-                        "id":item.id,"sha256":item.content,"bytes":item.bytes,
-                        "confidentiality":"local_only","tokens":"unknown"
-                    })).collect::<Vec<_>>();
-                    json!({"type":"browser_context_inventory","snapshot":snapshot,"items":items,
-                        "provider_export_authorized":false,"model_invoked":false})
-                }
-                Operation::Close => json!({"type":"browser_detached"}),
-                _ => {
-                    let next = match op {
-                        Operation::OpenTab => workbench.open_tab(scope,rev)?,
-                        Operation::SelectTab => workbench.select_tab(scope,rev,request.tab)?,
-                        Operation::CloseTab => workbench.close_tab(scope,rev,request.tab)?,
-                        Operation::Back => workbench.back(scope,rev)?,
-                        Operation::Forward => workbench.forward(scope,rev)?,
-                        Operation::ImportPage => workbench.import_page(scope,rev,&request.receipt,&request.sha256)?,
-                        Operation::ImportSearch => workbench.import_search(scope,rev,&request.receipt,&request.sha256)?,
-                        Operation::ReloadPage => workbench.reload_page(scope,rev,&request.receipt,&request.sha256)?,
-                        Operation::ReloadSearch => workbench.reload_search(scope,rev,&request.receipt,&request.sha256)?,
-                        Operation::OpenResult => workbench.open_result_page(scope,rev,request.tab as usize,&request.receipt,&request.sha256)?,
-                        _ => return Err(denied()),
-                    };
-                    workbench.tabs_view(scope,next)?
-                }
-            };
-            let data = serde_json::to_vec(&value)?;
-            if data.len() > browser::MAX_FRAME - 128 { return Err(denied()); }
-            Ok((workbench.revision(),data))
+            crate::browser_operations::apply(workbench,context,scope,op,&request)
         }).await?;
         if op == Operation::Close { self.host.close(db,uid,handle,now).await?; }
         Ok((handle.wire(),revision,data))

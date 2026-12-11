@@ -78,6 +78,15 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(windows, feature = "browser-session-lab"))]
+    if matches!(args, [cmd] if cmd == "lab-browser-owned") {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+            return Err(std::io::Error::other("owned browser requires redirected pipes").into());
+        }
+        ai_daemon::browser_owned::run(std::io::stdin().lock(),std::io::stdout().lock())?;
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
     if browser_serve::run(args).await? { return Ok(true); }
     #[cfg(target_os = "linux")]

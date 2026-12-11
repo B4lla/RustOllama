@@ -31,6 +31,13 @@ pub enum Operation {
     Excerpt = 16,
     SelectResult = 17,
     OpenResult = 18,
+    ImportLocal = 19,
+    ReloadLocal = 20,
+    Reset = 21,
+    Fragments = 22,
+    Fragment = 23,
+    PreviewFrame = 24,
+    StaticFrame = 25,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]
@@ -65,6 +72,10 @@ pub struct Request {
     pub receipt: Vec<u8>,
     #[prost(string, tag="12")]
     pub sha256: String,
+    #[prost(string, tag="13")]
+    pub relative_path: String,
+    #[prost(string, tag="14")]
+    pub render_kind: String,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Reply {
@@ -95,15 +106,18 @@ pub fn validate_request(request: &Request) -> Result<Operation, ControlError> {
         return Err(ControlError::Invalid);
     }
     let needs_tab = matches!(op, Operation::SelectTab | Operation::CloseTab);
-    let needs_index = matches!(op, Operation::SelectResult | Operation::OpenResult);
+    let needs_index = matches!(op, Operation::SelectResult | Operation::OpenResult | Operation::Fragment);
     let needs_page = matches!(op, Operation::Page | Operation::Excerpt);
-    let needs_query = op == Operation::Find;
-    let needs_receipt = matches!(op, Operation::ImportPage | Operation::ImportSearch | Operation::ReloadPage | Operation::ReloadSearch | Operation::OpenResult);
+    let needs_query = matches!(op, Operation::Find | Operation::Fragments);
+    let needs_local = matches!(op, Operation::ImportLocal | Operation::ReloadLocal);
+    let needs_receipt = matches!(op, Operation::ImportPage | Operation::ImportSearch | Operation::ReloadPage | Operation::ReloadSearch | Operation::OpenResult | Operation::ImportLocal | Operation::ReloadLocal);
     if needs_index {
         if request.tab > 127 { return Err(ControlError::Invalid); }
     } else if needs_tab != (request.tab > 0) { return Err(ControlError::Invalid); }
     if needs_page {
         if request.start == 0 || !(1..=32).contains(&request.count) { return Err(ControlError::Invalid); }
+    } else if op == Operation::PreviewFrame {
+        if request.start == 0 || request.count != 0 { return Err(ControlError::Invalid); }
     } else if request.start != 0 || request.count != 0 { return Err(ControlError::Invalid); }
     if needs_query {
         if request.query.is_empty() || request.query.len() > 256 || request.query.chars().any(char::is_control) {
@@ -116,6 +130,15 @@ pub fn validate_request(request: &Request) -> Result<Operation, ControlError> {
             return Err(ControlError::Invalid);
         }
     } else if !request.receipt.is_empty() || !request.sha256.is_empty() { return Err(ControlError::Invalid); }
+    if needs_local {
+        if request.relative_path.is_empty() || request.relative_path.len() > 1024
+            || request.relative_path.chars().any(char::is_control)
+            || !matches!(request.render_kind.as_str(), "text" | "markdown_source" | "code_source") {
+            return Err(ControlError::Invalid);
+        }
+    } else if !request.relative_path.is_empty() || !request.render_kind.is_empty() {
+        return Err(ControlError::Invalid);
+    }
     Ok(op)
 }
 
@@ -158,3 +181,49 @@ pub async fn send_request(writer: &mut (impl AsyncWrite + Unpin), request: &Requ
 }
 pub async fn receive_reply(reader: &mut (impl AsyncRead + Unpin)) -> Result<Reply, ControlError> { receive(reader).await }
 pub async fn send_reply(writer: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<(), ControlError> { send(writer, reply).await }
+
+// Synchronous framing over inherited pipes; no public endpoint.
+// The parent owns deadlines and process lifetime.
+fn read_sync<M: Message + Default>(reader: &mut impl std::io::Read) -> Result<Option<M>, ControlError> {
+    let mut header = [0; 4];
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    reader.read_exact(&mut header[1..])?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_FRAME { return Err(ControlError::Invalid); }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    M::decode(bytes.as_slice()).map(Some).map_err(|_| ControlError::Invalid)
+}
+fn write_sync<M: Message>(writer: &mut impl std::io::Write, message: &M) -> Result<(), ControlError> {
+    let len = message.encoded_len();
+    if len == 0 || len > MAX_FRAME { return Err(ControlError::Invalid); }
+    writer.write_all(&(len as u32).to_be_bytes())?;
+    writer.write_all(&message.encode_to_vec())?;
+    writer.flush()?;
+    Ok(())
+}
+pub fn read_owned_request(reader: &mut impl std::io::Read) -> Result<Option<Request>, ControlError> {
+    let request: Option<Request> = read_sync(reader)?;
+    if let Some(ref r) = request { validate_request(r)?; }
+    Ok(request)
+}
+pub fn write_owned_request(writer: &mut impl std::io::Write, request: &Request) -> Result<(), ControlError> {
+    validate_request(request)?;
+    write_sync(writer, request)
+}
+pub fn read_owned_reply(reader: &mut impl std::io::Read, sequence: u64) -> Result<Reply, ControlError> {
+    let reply: Reply = read_sync(reader)?.ok_or(ControlError::Unavailable)?;
+    validate_reply(sequence, &reply)?;
+    Ok(reply)
+}
+pub fn write_owned_reply(writer: &mut impl std::io::Write, reply: &Reply) -> Result<(), ControlError> {
+    validate_reply(reply.sequence, reply)?;
+    write_sync(writer, reply)
+}
