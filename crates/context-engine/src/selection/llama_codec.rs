@@ -491,11 +491,13 @@ struct Completion {
     tokens_evaluated: u64,
     truncated: bool,
 }
+type SummaryMessages = (Vec<Value>, Vec<(String, Hash)>);
+
 fn summary_messages(
     sources: &[Fragment],
     max: usize,
     roles: &mut impl Roles,
-) -> Result<(Vec<Value>, Vec<(String, Hash)>), Error> {
+) -> Result<SummaryMessages, Error> {
     use std::collections::BTreeSet;
     if sources.is_empty() || sources.len() > crate::MAX_ITEMS {
         return Err(Error::Invalid);
