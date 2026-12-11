@@ -15,7 +15,7 @@ use crate::credential_vault::{
 use ai_domain::OwnerId;
 use sqlx::SqlitePool;
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     path::Path,
     sync::Arc,
 };
@@ -50,7 +50,8 @@ impl From<crate::credential_vault::journal::Error> for Error {
 /// unlink or replace it at runtime. Reject symlinks, relative paths and
 /// non-regular files; this is not a race-proof path check without ACLs.
 pub struct Lease {
-    _file: File,
+    // The guard owns the canonical writer lease, directly or through F01.
+    _guard: Box<dyn Send + Sync>,
 }
 impl Lease {
     pub fn acquire(path: &Path) -> Result<Self, Error> {
@@ -70,7 +71,19 @@ impl Lease {
             return Err(Error::Lease);
         }
         fs2::FileExt::try_lock_exclusive(&file).map_err(|_| Error::Lease)?;
-        Ok(Self { _file: file })
+        Ok(Self { _guard: Box::new(file) })
+    }
+
+    /// Transfer ownership of the already acquired canonical host lease.
+    /// Trusted in-process composition only: the guard MUST own the same
+    /// exclusive instance lock used by all SQLite writers, and its last
+    /// drop must release that lock. Never pass a request, marker, or bool
+    /// as proof. This function does not authenticate a principal or acquire
+    /// a lock; F01 validates the principal and owns the locked instance.
+    pub fn retain_host_guard<T: Send + Sync + 'static>(guard: Arc<T>) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
     }
 }
 
