@@ -9,6 +9,7 @@ use super::{
     RevisionPatchReview, TreeSearch, Workspace, as_text, digest, merge_preview, private_dir,
     segments,
 };
+use crate::watch::{WatchInbox, WatchSignal, WatchWake};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -711,6 +712,21 @@ struct PollSchedule {
     debounce: Duration,
     due: Option<Instant>,
     failures: u32,
+    inbox: Option<WatchInbox>,
+}
+
+impl PollSchedule {
+    fn hint(&mut self, now: Instant, overflow: bool) -> Result<()> {
+        if self.failures == 0 {
+            let due = if overflow {
+                now
+            } else {
+                now.checked_add(self.debounce).ok_or(Error::Limit)?
+            };
+            self.due = Some(self.due.map_or(due, |old| old.min(due)));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -742,9 +758,45 @@ impl ProjectSessions {
             debounce,
             due: Some(now),
             failures: 0,
+            inbox: None,
         });
         self.last_schedule_time = Some(now);
         Ok(())
+    }
+
+    /// Register a callback bridge with the initial baseline scheduled.
+    /// The host owns the actual OS watcher and its lifetime; no paths are
+    /// accepted from callbacks. A new registration gets a new capability.
+    pub fn enable_watch_hints(
+        &mut self,
+        id: &str,
+        now: Instant,
+        debounce: Duration,
+        wake: &WatchWake,
+    ) -> Result<WatchSignal> {
+        self.enable_polling(id, now, debounce)?;
+        let (inbox, signal) = wake.registration();
+        let schedule = self.project_mut(id)?.schedule.as_mut().ok_or(Error::Unsupported)?;
+        schedule.inbox = Some(inbox);
+        Ok(signal)
+    }
+
+    /// Drain all callback mailboxes before computing the next deadline.
+    /// Only the owning host thread can change schedules or run observations.
+    pub fn drain_watch_hints(&mut self, now: Instant) -> Result<usize> {
+        self.check_schedule_time(now)?;
+        // Validate arithmetic before consuming any pending hint.
+        now.checked_add(MAX_DEBOUNCE).ok_or(Error::Limit)?;
+        let mut count = 0;
+        for project in self.sessions.values_mut() {
+            let Some(schedule) = project.schedule.as_mut() else { continue; };
+            let Some(overflow) = schedule.inbox.as_ref().and_then(WatchInbox::take)
+                else { continue; };
+            schedule.hint(now, overflow)?;
+            count += 1;
+        }
+        self.last_schedule_time = Some(now);
+        Ok(count)
     }
 
     pub fn disable_polling(&mut self, id: &str) -> Result<()> {
@@ -763,20 +815,14 @@ impl ProjectSessions {
             .schedule
             .as_mut()
             .ok_or(Error::Unsupported)?;
-        if schedule.failures == 0 {
-            let due = if overflow {
-                now
-            } else {
-                now.checked_add(schedule.debounce).ok_or(Error::Limit)?
-            };
-            schedule.due = Some(schedule.due.map_or(due, |old| old.min(due)));
-        }
+        schedule.hint(now, overflow)?;
         self.last_schedule_time = Some(now);
         Ok(())
     }
 
     /// Host may sleep until this deadline or wake early on a watcher hint.
     /// None means idle; a successful scan does not schedule another scan.
+    /// Call drain_watch_hints first to incorporate callback mailboxes.
     pub fn next_poll_deadline(&self) -> Option<Instant> {
         self.sessions
             .values()
@@ -795,6 +841,7 @@ impl ProjectSessions {
         }
         // Verify representability before any scan can advance a baseline.
         now.checked_add(MAX_RETRY).ok_or(Error::Limit)?;
+        self.drain_watch_hints(now)?;
         let mut due: Vec<_> = self
             .sessions
             .iter()
