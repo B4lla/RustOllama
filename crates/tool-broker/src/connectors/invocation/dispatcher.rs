@@ -2,6 +2,7 @@
 //! product integration, network or credentials. Journal and transport adapters
 //! must satisfy their contracts before this is wired to product execution.
 pub mod sqlite;
+pub mod mcp;
 use super::{Error as GateError, Gate, Outcome, Output, Phase, Review};
 use crate::{Action, Approval, Decision, Policy, Rule, Scope,
     connectors::{Binding, ConnectorManager}, toolset::{PromptSnapshot, ToolKey, ToolRegistry}};
@@ -109,11 +110,24 @@ pub trait Journal {
     fn complete(&mut self, intent: &Intent, output: &Output) -> Result<(), JournalError>;
 }
 
+/// Borrowed only for one authorized transport call; construction is private.
 pub struct Invocation<'a> {
-    pub binding: &'a Binding,
-    pub key: &'a ToolKey,
-    pub fingerprint: [u8;32],
-    pub canonical_arguments: &'a str,
+    binding: &'a Binding,
+    key: &'a ToolKey,
+    fingerprint: [u8;32],
+    canonical_arguments: &'a str,
+    schema_sha256: [u8;32],
+    arguments_sha256: [u8;32],
+    deadline_ms: u64,
+}
+impl<'a> Invocation<'a> {
+    pub fn binding(&self) -> &'a Binding { self.binding }
+    pub fn key(&self) -> &'a ToolKey { self.key }
+    pub fn fingerprint(&self) -> [u8;32] { self.fingerprint }
+    pub fn canonical_arguments(&self) -> &'a str { self.canonical_arguments }
+    pub fn schema_sha256(&self) -> [u8;32] { self.schema_sha256 }
+    pub fn arguments_sha256(&self) -> [u8;32] { self.arguments_sha256 }
+    pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
 }
 pub struct Report {
     pub outcome: Outcome,
@@ -272,8 +286,14 @@ impl<J: Journal> Dispatcher<J> {
             return Err(e.into());
         }
         if let Err(e) = self.current_policy() { self.uncertain(); return Err(e); }
+        // Policy reload itself may take time; recheck after it too.
+        if let Err(e) = self.gate.revalidate(manager, registry, binding, &policy, clock()) {
+            self.uncertain(); return Err(e.into());
+        }
         let report = match transport.invoke(Invocation { binding, key: &intent.key,
-            fingerprint: review.request.fingerprint, canonical_arguments: ticket.canonical_arguments() }) {
+            fingerprint: review.request.fingerprint, canonical_arguments: ticket.canonical_arguments(),
+            schema_sha256: review.schema_sha256, arguments_sha256: review.arguments_sha256,
+            deadline_ms: review.deadline_ms.min(intent.approval_expires_ms) }) {
             Ok(report) => report,
             Err(_) => { self.uncertain(); return Err(Error::Transport); }
         };

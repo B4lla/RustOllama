@@ -307,9 +307,9 @@ mod dispatcher_contract {
     impl dp::Transport for TransportFixture {
         fn invoke(&mut self, call: dp::Invocation<'_>) -> Result<dp::Report, dp::TransportError> {
             self.events.borrow_mut().push("invoke");
-            assert_eq!(call.canonical_arguments, r#"{"name":"x"}"#);
-            assert_eq!(call.key.name, "fixture");
-            assert_eq!(call.binding.key.account, "a");
+            assert_eq!(call.canonical_arguments(), r#"{"name":"x"}"#);
+            assert_eq!(call.key().name, "fixture");
+            assert_eq!(call.binding().key.account, "a");
             if self.fail { return Err(dp::TransportError); }
             Ok(dp::Report { outcome: i::Outcome::Completed, output: b"fixture".to_vec(),
                 evidence: ev("transport-result"), effects_resolved: true })
@@ -425,5 +425,120 @@ mod dispatcher_contract {
         assert!(dispatch.blocked());
         assert!(dispatch.journal().pending.is_some());
         assert_eq!(dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 5, 20), Err(dp::Error::Unresolved));
+    }
+}
+
+mod mcp_contract {
+    use super::*;
+    use i::dispatcher::{self as dp, mcp};
+    use std::{cell::{Cell, RefCell}, rc::Rc};
+
+    struct SessionFixture {
+        session: mcp::Session,
+        calls: Rc<Cell<usize>>,
+        quarantines: Rc<Cell<usize>>,
+        mode: u8,
+    }
+    impl mcp::SdkSession for SessionFixture {
+        fn live(&self) -> Result<mcp::Session, mcp::Error> { Ok(self.session.clone()) }
+        fn call_once(&mut self, call: mcp::Call<'_>) -> Result<mcp::Reply, mcp::Error> {
+            self.calls.set(self.calls.get()+1);
+            assert_eq!(call.name,"fixture");
+            assert_eq!(call.arguments,r#"{"name":"x"}"#);
+            assert_eq!(call.deadline_ms,10);
+            assert_eq!(call.max_output_bytes,i::MAX_OUTPUT_BYTES);
+            if self.mode == 1 { return Err(mcp::Error::Closed); }
+            let request_id = if self.mode == 2 { [9;32] } else { call.request_id };
+            let incarnation = if self.mode == 3 { [9;32] } else { call.session.incarnation };
+            let output = if self.mode == 4 { vec![0;i::MAX_OUTPUT_BYTES+1] } else { b"result".to_vec() };
+            if self.mode == 5 { self.session.incarnation = [8;32]; }
+            Ok(mcp::Reply { incarnation, request_id,
+                kind: if self.mode == 6 { mcp::ReplyKind::Uncertain } else { mcp::ReplyKind::Result { is_error: self.mode == 7, output } },
+                evidence: ev("sdk-result"), effects_resolved: self.mode != 8 })
+        }
+        fn quarantine(&mut self, _: [u8;32]) { self.quarantines.set(self.quarantines.get()+1); }
+    }
+    #[derive(Default)]
+    struct Journal { permissions: Option<dp::Permissions>, pending: Option<dp::Intent>, terminal: RefCell<Vec<i::Output>> }
+    impl dp::Journal for Journal {
+        fn load_permissions(&self,s: &Scope) -> Result<dp::Permissions,dp::JournalError> {
+            Ok(self.permissions.clone().unwrap_or_else(||dp::Permissions::new(s.clone())))
+        }
+        fn save_permissions(&mut self,expected:u64,next:&dp::Permissions) -> Result<(),dp::JournalError> {
+            if self.permissions.as_ref().map_or(0,dp::Permissions::revision)!=expected { return Err(dp::JournalError); }
+            self.permissions=Some(next.clone()); Ok(())
+        }
+        fn is_clear(&self,_:&Scope) -> Result<bool,dp::JournalError> { Ok(self.pending.is_none()) }
+        fn begin(&mut self,intent:&dp::Intent) -> Result<(),dp::JournalError> {
+            if self.pending.is_some() { return Err(dp::JournalError); }
+            self.pending=Some(intent.clone()); Ok(())
+        }
+        fn complete(&mut self,intent:&dp::Intent,output:&i::Output) -> Result<(),dp::JournalError> {
+            if self.pending.as_ref()!=Some(intent) { return Err(dp::JournalError); }
+            self.terminal.borrow_mut().push(output.clone()); self.pending=None; Ok(())
+        }
+    }
+    fn session(b:&c::Binding)->mcp::Session {
+        mcp::Session { binding:b.clone(), incarnation:[7;32], protocol_revision:"fixture-revision".into() }
+    }
+    fn sdk(s:&mcp::Session,mode:u8)->SessionFixture {
+        SessionFixture { session:s.clone(),calls:Rc::new(Cell::new(0)),quarantines:Rc::new(Cell::new(0)),mode }
+    }
+    #[test]
+    fn exact_call_through_dispatcher_and_uncertain_responses() {
+        for mode in 0..=8 {
+            let (mut m,mut r,b,d)=fixture();
+            let s=session(&b);
+            let backend=sdk(&s,mode);
+            let calls=backend.calls.clone(); let quarantines=backend.quarantines.clone();
+            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256}]).unwrap();
+            let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
+            dispatch.replace_permissions(0,vec![dp::ScopedRule {scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();
+            let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+            let snapshot=r.snapshot(1,vec![(h,SCHEMA.into())],1024,3).unwrap();
+            dispatch.begin_turn(&mut r,snapshot,3).unwrap();
+            let review=dispatch.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20).unwrap();
+            let approval=dispatch.confirm(&review,true,3,10).unwrap();
+            let result=dispatch.execute(&mut m,&mut r,&b,approval,&mut adapter,||4);
+            assert_eq!(calls.get(),1);
+            if mode==0 || mode==7 {
+                assert_eq!(result.unwrap().outcome,if mode==7 {i::Outcome::FailedClean} else {i::Outcome::Completed});
+                assert!(!adapter.is_closed()); assert_eq!(quarantines.get(),0);
+            } else {
+                assert_eq!(result,Err(dp::Error::Transport));
+                assert!(adapter.is_closed()); assert_eq!(quarantines.get(),1);
+                assert!(dispatch.blocked()); assert_eq!(dispatch.phase(),i::Phase::Unknown);
+            }
+        }
+    }
+    #[test]
+    fn wrong_session_account_or_duplicate_catalog_rejected() {
+        let (_,_,b,d)=fixture();
+        let s=session(&b);
+        let tool=mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256};
+        assert!(mcp::McpTransport::new(sdk(&s,0),s.clone(),vec![tool.clone(),tool.clone()]).is_err());
+        let mut foreign=tool.clone(); foreign.key.account="other".into();
+        assert!(mcp::McpTransport::new(sdk(&s,0),s.clone(),vec![foreign]).is_err());
+        let mut stale=s.clone(); stale.incarnation=[8;32];
+        assert!(mcp::McpTransport::new(sdk(&s,0),stale,vec![tool]).is_err());
+    }
+    #[test]
+    fn schema_mismatch_or_invalidated_session_never_sends() {
+        for invalidated in [false,true] {
+            let (mut m,mut r,b,d)=fixture();
+            let s=session(&b); let backend=sdk(&s,0); let calls=backend.calls.clone();
+            let digest=if invalidated {d.schema_sha256} else {[9;32]};
+            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:digest}]).unwrap();
+            if invalidated {adapter.invalidate();}
+            let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
+            dispatch.replace_permissions(0,vec![dp::ScopedRule {scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();
+            let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+            let snapshot=r.snapshot(1,vec![(h,SCHEMA.into())],1024,3).unwrap();
+            dispatch.begin_turn(&mut r,snapshot,3).unwrap();
+            let review=dispatch.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20).unwrap();
+            let approval=dispatch.confirm(&review,true,3,10).unwrap();
+            assert_eq!(dispatch.execute(&mut m,&mut r,&b,approval,&mut adapter,||4),Err(dp::Error::Transport));
+            assert_eq!(calls.get(),0); assert!(dispatch.blocked());
+        }
     }
 }
