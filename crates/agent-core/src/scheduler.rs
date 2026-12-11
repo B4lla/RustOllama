@@ -644,13 +644,15 @@ impl Scheduler {
             Outcome::Failure => State::Failed,
             Outcome::Cancelled => State::Cancelled,
         };
-        if record.state == terminal && record.attempt == binding.attempt && record.lease.is_none()
-        {
+        if record.state == terminal && record.attempt == binding.attempt && record.lease.is_none() {
             return Ok(());
         }
         let restored = record.attempt == 0
             && record.lease.is_none()
-            && matches!(record.state, State::Pending | State::Skipped | State::Expired);
+            && matches!(
+                record.state,
+                State::Pending | State::Skipped | State::Expired
+            );
         let exact_lease = record.lease.as_ref().is_some_and(|lease| {
             lease.job == binding.job
                 && lease.due_ms == binding.due_ms

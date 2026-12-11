@@ -223,3 +223,11 @@ restaurar la ocurrencia terminal en un scheduler reconstruido con el mismo
 scope, revisión, política y modelo, sin recuperar permisos ni relanzar.
 Rechaza otras leases/revisiones y permite repetición idempotente. Se añade
 regresión de adquisición interrumpida, liberación y reconstrucción del scheduler.
+
+## Inventario offline de ocurrencias
+
+schedule_history enumera bindings durables bajo la exclusión del host,
+ordenados por run ID, con resultado sólo si hay liberación completa.
+Rechaza duplicados de scope/job/due, ficheros inválidos y journal ocupado;
+no crea ficheros ni reactiva ejecuciones. Se comparte la lectura de
+resultados con la reconciliación del scheduler. Límite de 256 directorios.

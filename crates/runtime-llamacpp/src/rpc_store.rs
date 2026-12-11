@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_RUNS: usize = 256;
+pub const MAX_RUNS: usize = 256;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
 const MARKER: &str = "reservation-intent.json";
 const RELEASE: &str = "reservation-release.json";
@@ -240,7 +240,7 @@ pub struct ScheduleBinding {
     pub model: crate::distributed::Digest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ScheduledOutcome {
     Success,
     Failed,
@@ -294,6 +294,78 @@ pub fn inspect_schedule(path: &Path, id: RunId) -> Result<Option<ScheduleBinding
         return Err(Error::Invalid);
     }
     Ok(Some(binding))
+}
+
+/// Read-only, fully released historical result, including partial acquisition
+/// failure. Busy, missing, inconsistent or nonterminal journals never count.
+pub fn inspect_schedule_completion(
+    path: &Path,
+    id: RunId,
+) -> Result<(ScheduleBinding, ScheduledOutcome), Error> {
+    let binding = inspect_schedule(path, id)?.ok_or(Error::Invalid)?;
+    if inspect_release(path, id)?.is_some() {
+        return Ok((binding, ScheduledOutcome::Failed));
+    }
+    let (_, view) = rpc_journal::inspect(path).map_err(Error::Journal)?;
+    if view.id != id
+        || view.phase != Phase::Terminal
+        || view
+            .nodes
+            .iter()
+            .any(|node| node.state != NodeState::Absent || node.absence.is_none())
+    {
+        return Err(Error::Unresolved);
+    }
+    let outcome = match view.end {
+        Some(End::Completed) => ScheduledOutcome::Success,
+        Some(End::Cancelled) => ScheduledOutcome::Cancelled,
+        Some(_) => ScheduledOutcome::Failed,
+        None => return Err(Error::Invalid),
+    };
+    Ok((binding, outcome))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleHistoryEntry {
+    pub binding: ScheduleBinding,
+    pub outcome: Option<ScheduledOutcome>,
+}
+
+/// Offline inventory. No directories or lock files are created. The caller
+/// must hold the host's exclusive instance lease, and must not run a writer
+/// concurrently. Unknown or invalid state fails closed.
+pub fn schedule_history(runs: &Path) -> Result<Vec<ScheduleHistoryEntry>, Error> {
+    match fs::symlink_metadata(runs) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => private_dir(runs)?,
+    }
+    let mut result = Vec::new();
+    let mut occurrences = std::collections::BTreeSet::new();
+    for (index, entry) in fs::read_dir(runs)?.enumerate() {
+        if index >= MAX_RUNS {
+            return Err(Error::Limit);
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let id = parse(name.to_str().ok_or(Error::Invalid)?)?;
+        let path = entry.path();
+        private_dir(&path)?;
+        let Some(binding) = inspect_schedule(&path, id)? else {
+            continue;
+        };
+        if !occurrences.insert((binding.scope, binding.job.clone(), binding.due_ms)) {
+            return Err(Error::Invalid);
+        }
+        let outcome = match inspect_schedule_completion(&path, id) {
+            Ok((_, outcome)) => Some(outcome),
+            Err(Error::Unresolved | Error::Journal(rpc_journal::Error::Missing)) => None,
+            Err(error) => return Err(error),
+        };
+        result.push(ScheduleHistoryEntry { binding, outcome });
+    }
+    result.sort_by_key(|entry| (entry.binding.id.incarnation, entry.binding.id.job));
+    Ok(result)
 }
 
 fn scan(runs: &Path) -> Result<usize, Error> {
@@ -456,28 +528,7 @@ impl RunStore {
         &self,
         id: RunId,
     ) -> Result<(ScheduleBinding, ScheduledOutcome), Error> {
-        let path = self.runs.join(component(id)?);
-        let binding = inspect_schedule(&path, id)?.ok_or(Error::Invalid)?;
-        if inspect_release(&path, id)?.is_some() {
-            return Ok((binding, ScheduledOutcome::Failed));
-        }
-        let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
-        if view.id != id
-            || view.phase != Phase::Terminal
-            || view
-                .nodes
-                .iter()
-                .any(|node| node.state != NodeState::Absent || node.absence.is_none())
-        {
-            return Err(Error::Unresolved);
-        }
-        let outcome = match view.end {
-            Some(End::Completed) => ScheduledOutcome::Success,
-            Some(End::Cancelled) => ScheduledOutcome::Cancelled,
-            Some(_) => ScheduledOutcome::Failed,
-            None => return Err(Error::Invalid),
-        };
-        Ok((binding, outcome))
+        inspect_schedule_completion(&self.runs.join(component(id)?), id)
     }
 
     /// Persist the attempt marker *before* any external reservation. An

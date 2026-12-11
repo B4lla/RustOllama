@@ -265,7 +265,6 @@ impl ScheduledRun {
     }
 }
 
-
 /// Restore a released occurrence into a reconstructed scheduler. Requires
 /// the exact authenticated scope, historical job revision and model pin.
 /// Does not resume a live run or confer any permission to dispatch it.
