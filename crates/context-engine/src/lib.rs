@@ -15,7 +15,7 @@ pub const MAX_ITEMS: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid, Duplicate, Capacity, Overflow, Stale, Busy, Protected,
-    UnknownCount, NoReduction, OverBudget, Missing,
+    UnknownCount, NoReduction, OverBudget, Missing, Storage,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {

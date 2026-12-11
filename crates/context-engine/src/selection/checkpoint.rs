@@ -342,3 +342,15 @@ impl Session {
         Ok(session)
     }
 }
+
+#[cfg(feature = "sqlite-store")]
+pub(super) fn verify_storage_record(record: &Record, scope: &Scope) -> Result<(), Error> {
+    if record.as_bytes().len() > MAX_CHECKPOINT_BYTES { return Err(Error::Capacity); }
+    if digest(record.as_bytes()) != record.head.digest { return Err(Error::Stale); }
+    let wire: Wire = serde_json::from_slice(record.as_bytes()).map_err(|_| Error::Invalid)?;
+    if wire.version != VERSION || wire.revision == 0 || wire.revision != record.head.revision {
+        return Err(Error::Invalid);
+    }
+    if wire.scope != scope_fields(scope) { return Err(Error::Protected); }
+    Ok(())
+}

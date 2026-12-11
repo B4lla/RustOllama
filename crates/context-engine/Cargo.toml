@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 llama-http = ["dep:reqwest"]
+sqlite-store = ["dep:sqlx", "dep:tokio"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
@@ -15,6 +16,9 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["blocking"], optional = true }
+
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [lints]
 workspace = true

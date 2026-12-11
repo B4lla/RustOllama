@@ -74,3 +74,14 @@ Referencia de interfaz (rama mutable, no prueba de compatibilidad): https://gith
 cargo test --locked -p ai-context-engine --features llama-http
 cargo clippy --locked -p ai-context-engine --all-targets --features llama-http -- -D warnings
 ```
+
+## Adaptador SQLite opt-in
+
+F07a SQLite opt-in: adaptador concreto Store + AttemptJournal sobre conexión privada suministrada por host y runtime worker, snapshots inmutables por scope/revisión, latest por revisión, CAS de head completo con INSERT SELECT atómico, lectura histórica sin reactivar revisiones, reserva durable por revisión/hash y cooldown por turno. SQL propuesta aislada fuera de migraciones F01; no aplica DDL automáticamente. Dos pruebas Rust SQLite en memoria escritas no ejecutadas; falta integración del esquema único F01, ACL, tombstones, retención, backup y validación con reinicio real. SQLx/Tokio opcionales del workspace. Error Storage no filtra contenido SQL.
+
+Los SQL en crates/context-engine/sql/ son propuesta/fixture para reconciliar con la migración única de F01. No aplicar al producto sin inventario, FK/scope, borrado autorizado, retención, permisos y backup restore. El adaptador recibe conexión privada ya abierta y runtime; llamar fuera del executor async. INSERT condicionado por head exacto preserva snapshots y rechaza stale, no modifica versiones anteriores. Journal conserva intentos fallidos y exige monotonicidad; excepción manual de cooldown no permite repetir revisión. Sin autorización ni borrado automático.
+
+```sh
+cargo test --locked -p ai-context-engine --features sqlite-store --test sqlite_context
+cargo test --locked -p ai-context-engine --all-features
+```
