@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod gateway;
 pub mod history;
+pub mod recovery;
 use catalog::NodePreference;
 use super::{Access, Completion, Delegation, Error as DagError, Model, Placement, ResultRecord, State, Task};
 use crate::{Revision, tools::ToolKind};
@@ -213,6 +214,7 @@ pub struct Coordinator {
     agent_routes: BTreeMap<String, NodePreference>,
     catalog_revision: Option<u64>,
     last_node: BTreeMap<String, u64>,
+    intent_fingerprints: BTreeMap<String, Digest>,
 }
 impl Coordinator {
     pub fn new(dag: Delegation, epoch: Digest) -> Result<Self, Error> {
@@ -220,7 +222,7 @@ impl Coordinator {
         if !nonzero(epoch) || !dag.entries.is_empty() || dag.stopped { return Err(Error::Invalid); }
         Ok(Self { dag, epoch, dispatches: BTreeMap::new(), reports: BTreeMap::new(),
             used_fences: BTreeSet::new(), used_evidence: BTreeSet::new(),
-            agent_routes: BTreeMap::new(), catalog_revision: None, last_node: BTreeMap::new() })
+            agent_routes: BTreeMap::new(), catalog_revision: None, last_node: BTreeMap::new(), intent_fingerprints: BTreeMap::new() })
     }
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
         self.dag.advance(now)?;
@@ -391,6 +393,7 @@ impl Coordinator {
         self.used_evidence.insert(reservation.evidence.as_str().to_owned());
         let dispatch = Dispatch { reservation, candidate: c };
         self.last_node.insert(id.to_owned(), dispatch.candidate.node);
+        self.intent_fingerprints.insert(id.to_owned(), recovery::fingerprint(&dispatch));
         self.dispatches.insert(id.to_owned(), dispatch.clone());
         Ok(dispatch)
     }

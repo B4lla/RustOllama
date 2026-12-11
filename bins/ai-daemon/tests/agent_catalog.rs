@@ -210,10 +210,10 @@ fn host_scope() -> Result<ai_tool_broker::Scope, Box<dyn Error>> {
     })
 }
 
-fn capture(
+fn queued(
     epoch: u8,
     token_budget: u64,
-) -> Result<ai_agent_core::delegation::orchestration::history::CapturedRun, Box<dyn Error>> {
+) -> Result<ai_agent_core::delegation::orchestration::Coordinator, Box<dyn Error>> {
     use ai_agent_core::delegation::{
         Access, Agent, Delegation, Limits, Model, Role, Task, orchestration::Coordinator,
     };
@@ -265,6 +265,16 @@ fn capture(
             }],
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok(coordinator)
+}
+
+fn capture(
+    epoch: u8,
+    token_budget: u64,
+) -> Result<ai_agent_core::delegation::orchestration::history::CapturedRun, Box<dyn Error>> {
+    let scope = host_scope()?;
+    let parent = ai_domain::RunId::parse("review-run")?;
+    let mut coordinator = queued(epoch, token_budget)?;
     coordinator
         .cancel_all(&scope, &parent)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -289,10 +299,14 @@ fn archived_run_is_idempotent_and_visible_from_a_fresh_cli_process() -> TestResu
     record_history(dir, &scope, &archive)?;
     record_history(dir, &scope, &archive)?;
     let conflict = capture(1, 12)?;
-    assert!(matches!(
-        record_history(dir, &scope, &conflict),
-        Err(ai_daemon::agent_catalog::Error::HistoryConflict)
-    ));
+    let conflict_result = record_history(dir, &scope, &conflict);
+    assert!(
+        matches!(
+            conflict_result,
+            Err(ai_daemon::agent_catalog::Error::HistoryConflict)
+        ),
+        "{conflict_result:?}"
+    );
     record_history(dir, &scope, &capture(2, 20)?)?;
     let view = good(result(dir, "history", "owner", &[], None)?)?;
     let json: Value = serde_json::from_str(&view)?;
@@ -336,5 +350,243 @@ fn corrupted_archive_is_not_silently_discarded_or_overwritten() -> TestResult {
     assert!(!result(dir, "history", "owner", &[], None)?.status.success());
     assert!(record_history(dir, &scope, &capture(2, 10)?).is_err());
     assert_eq!(fs::read(path)?, br#"{"version":50,"runs":[]}"#);
+    Ok(())
+}
+
+fn launched_intent(
+    epoch: u8,
+    fence: u8,
+) -> Result<
+    (
+        ai_agent_core::delegation::orchestration::Coordinator,
+        ai_agent_core::delegation::orchestration::Dispatch,
+    ),
+    Box<dyn Error>,
+> {
+    use ai_agent_core::delegation::{Model, orchestration as o};
+    use ai_domain::{EvidenceId, RunId};
+    use std::collections::BTreeSet;
+
+    let scope = host_scope()?;
+    let parent = RunId::parse("review-run")?;
+    let mut coordinator = queued(epoch, 10)?;
+    let candidate = o::Candidate {
+        id: 1,
+        node: 7,
+        node_epoch: [5; 32],
+        worker: "case-worker".into(),
+        location: o::Location::Remote,
+        backend: o::Backend::Cpu,
+        model: Model::Local {
+            model: "fixture".into(),
+        },
+        model_digest: [6; 32],
+        runtime_digest: [7; 32],
+        configuration: [8; 32],
+        policy_revision: [3; 32],
+        quality_policy: [4; 32],
+        evidence: EvidenceId::parse("candidate")?,
+        observed_ms: 0,
+        context_tokens: 32,
+        quality_accepted: true,
+        snapshot: [1; 32],
+        snapshot_available: true,
+        tools: BTreeSet::new(),
+        isolated_write: false,
+        ready: true,
+        resources_available: true,
+        principal_protected: false,
+        estimated_ms: o::Timing {
+            generation: 1,
+            queue: 0,
+            sync: 0,
+            load: 0,
+            prefill: 0,
+            tools: 0,
+            verification: 0,
+            rework: 0,
+        },
+    };
+    let reservation = o::Reservation {
+        epoch: [epoch; 32],
+        scope: scope.clone(),
+        parent: parent.clone(),
+        task: "task".into(),
+        snapshot: [1; 32],
+        candidate: candidate.id,
+        candidate_evidence: candidate.evidence.clone(),
+        node: candidate.node,
+        node_epoch: candidate.node_epoch,
+        worker: candidate.worker.clone(),
+        backend: candidate.backend,
+        quality_policy: candidate.quality_policy,
+        model_digest: candidate.model_digest,
+        runtime_digest: candidate.runtime_digest,
+        configuration: candidate.configuration,
+        policy_revision: candidate.policy_revision,
+        fence: [fence; 32],
+        deadline_ms: 80,
+        evidence: EvidenceId::parse("reservation-evidence")?,
+    };
+    let rules = o::Constraints {
+        choice: o::Choice::RemoteFirst,
+        allow_local_secondary: false,
+        allow_principal: false,
+        policy_revision: candidate.policy_revision,
+        quality_policy: candidate.quality_policy,
+        context_tokens: 1,
+        max_observation_age_ms: 20,
+    };
+    let dispatch = coordinator
+        .start(
+            &scope,
+            &parent,
+            "task",
+            &[candidate],
+            rules,
+            reservation,
+            true,
+        )
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok((coordinator, dispatch))
+}
+
+fn recovery(dir: &Path) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_str(&good(result(
+        dir,
+        "recovery",
+        "owner",
+        &[],
+        None,
+    )?)?)?)
+}
+
+#[test]
+fn intent_recovery_child_fixture() -> TestResult {
+    let Some(dir) = std::env::var_os("RUSTOLLAMA_F15_TEST_RECOVERY_DIR") else {
+        return Ok(());
+    };
+    let scope = host_scope()?;
+    let parent = ai_domain::RunId::parse("review-run")?;
+    let (coordinator, dispatch) = launched_intent(1, 10)?;
+    let captured = coordinator
+        .checkpoint_dispatch(&scope, &parent, &dispatch)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    ai_daemon::agent_catalog::record_dispatch_intent(Path::new(&dir), &scope, &captured)?;
+    println!("\nF15::intent persisted");
+    io::stdout().flush()?;
+    loop {
+        std::thread::park();
+    }
+}
+
+#[test]
+fn killing_the_intent_writer_leaves_only_an_unresolved_review_record() -> TestResult {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    good(result(dir, "init", "owner", &[], None)?)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "intent_recovery_child_fixture", "--nocapture"])
+        .env("RUSTOLLAMA_F15_TEST_RECOVERY_DIR", dir)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let reader = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("stdout"))?;
+    let saved = BufReader::new(reader)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.trim().ends_with("F15::intent persisted"));
+    child.kill()?;
+    let status = child.wait()?;
+    assert_eq!(status.signal(), Some(9));
+    assert!(saved);
+
+    let view = recovery(dir)?;
+    assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(1));
+    assert_eq!(view["unresolved"][0]["task"], "task");
+    assert_eq!(view["terminal_intents"], 0);
+    assert_eq!(view["replay_allowed"], false);
+    assert!(!view.to_string().contains("case-worker"));
+    assert_eq!(recovery(dir)?, view);
+    Ok(())
+}
+
+#[test]
+fn only_history_with_the_exact_dispatch_accounts_for_an_intent() -> TestResult {
+    use ai_agent_core::delegation::{Completion, orchestration::Release};
+    use ai_daemon::agent_catalog::{Error as HostError, record_dispatch_intent, record_history};
+    use ai_domain::{EvidenceId, RunId};
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    good(result(dir, "init", "owner", &[], None)?)?;
+    let scope = host_scope()?;
+    let parent = RunId::parse("review-run")?;
+    let (mut original, dispatch) = launched_intent(1, 10)?;
+    let captured = original
+        .checkpoint_dispatch(&scope, &parent, &dispatch)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    record_dispatch_intent(dir, &scope, &captured)?;
+    assert!(matches!(
+        record_dispatch_intent(dir, &scope, &captured),
+        Err(HostError::IntentConflict)
+    ));
+
+    let finalize = |mut coordinator: ai_agent_core::delegation::orchestration::Coordinator,
+                    dispatch: ai_agent_core::delegation::orchestration::Dispatch|
+     -> Result<_, Box<dyn Error>> {
+        coordinator
+            .cancel_all(&scope, &parent)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        coordinator
+            .confirm_stop(
+                &scope,
+                &parent,
+                Release {
+                    reservation: dispatch.reservation,
+                    evidence: EvidenceId::parse("terminal-evidence")?,
+                    resources_released: true,
+                    effects_resolved: true,
+                },
+                Completion::Cancelled,
+            )
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        Ok(coordinator
+            .seal_history(&scope, &parent)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?)
+    };
+
+    let (next_run, next_dispatch) = launched_intent(2, 12)?;
+    let next_capture = next_run
+        .checkpoint_dispatch(&scope, &parent, &next_dispatch)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    assert!(matches!(
+        record_dispatch_intent(dir, &scope, &next_capture),
+        Err(HostError::IntentConflict)
+    ));
+    let (wrong, wrong_dispatch) = launched_intent(1, 11)?;
+    assert!(matches!(
+        record_history(dir, &scope, &finalize(wrong, wrong_dispatch)?),
+        Err(HostError::IntentConflict)
+    ));
+    assert_eq!(recovery(dir)?["terminal_intents"], 0);
+    assert!(original.seal_history(&scope, &parent).is_err());
+    let closed = finalize(original, dispatch)?;
+    record_history(dir, &scope, &closed)?;
+    let view = recovery(dir)?;
+    assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(0));
+    assert_eq!(view["terminal_intents"], 1);
+    assert_eq!(view["replay_allowed"], false);
+    assert!(record_dispatch_intent(dir, &scope, &captured).is_err());
+    record_dispatch_intent(dir, &scope, &next_capture)?;
+    assert_eq!(
+        recovery(dir)?["unresolved"].as_array().map(Vec::len),
+        Some(1)
+    );
     Ok(())
 }

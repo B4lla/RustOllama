@@ -1,5 +1,14 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12: intentos durables y diagnóstico de interrupción
+
+Linux: 88 pruebas de ai-agent-core y 16 del daemon (1 omitida por la suite;
+una de las 16 es el auxiliar que se activa al ejecutar el caso SIGKILL);
+build correcto. Rechaza duplicados, reserva alterada, expiración y cierre
+con otra huella; confirma reapertura sin reejecución.
+[Comandos y alcance](docs/adr/f15-dispatch-intent-recovery.md).
+
+
 ## PR-12: historial de delegaciones finalizadas
 
 Linux: 87 pruebas de ai-agent-core, 13 de daemon (1 omitida por la suite)

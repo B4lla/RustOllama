@@ -34,7 +34,7 @@ en memoria; no hay comando CLI para inyectar historial. La prueba escribe
 desde el host, consulta desde otro proceso y verifica que el catálogo no
 altere el historial.
 
-No es un journal de intentos activos. No cubre recuperación anterior a la
-captura, reanudación, arranque de workers, backup general, ACL Windows o
+El [registro previo de intentos](f15-dispatch-intent-recovery.md) se guarda por separado.
+Este historial no reanuda tareas ni arranca workers. No cubre backup general, ACL Windows o
 protección ante otro proceso hostil con el mismo UID. No se declara cerrado
 el historial de producto antes de conectar el supervisor real (D119/D120).

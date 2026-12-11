@@ -79,3 +79,41 @@ fn archive_waits_for_release_and_review_and_then_seals_the_run() {
     let wrong: o::history::RunHistory = serde_json::from_str(&wrong).unwrap();
     assert_eq!(wrong.validate_for(&scope()), Err(o::Error::Invalid));
 }
+
+#[test]
+fn intent_rejects_modified_reservations_other_scope_and_expiry() {
+    let mut coordinator = coordinator();
+    submit(&mut coordinator, vec![task("target", &[])]);
+    let dispatch = start(
+        &mut coordinator,
+        "target",
+        &candidate(1, 1, o::Location::Remote, 5),
+        10,
+    );
+    let mut altered = dispatch.clone();
+    altered.reservation.fence = [17; 32];
+    assert!(matches!(
+        coordinator.checkpoint_dispatch(&scope(), &parent(), &altered),
+        Err(o::Error::Stale)
+    ));
+    let other = Scope {
+        owner: OwnerId::parse("different").unwrap(),
+        ..scope()
+    };
+    assert!(matches!(
+        coordinator.checkpoint_dispatch(&other, &parent(), &dispatch),
+        Err(o::Error::Dag(d::Error::Scope))
+    ));
+    let intent = coordinator
+        .checkpoint_dispatch(&scope(), &parent(), &dispatch)
+        .unwrap();
+    assert_eq!(intent.intent().task(), "target");
+    coordinator
+        .advance(dispatch.reservation.deadline_ms)
+        .unwrap();
+    assert!(matches!(
+        coordinator.checkpoint_dispatch(&scope(), &parent(), &dispatch),
+        Err(o::Error::Stale)
+    ));
+    assert!(coordinator.seal_history(&scope(), &parent()).is_err());
+}

@@ -153,6 +153,16 @@ impl Gateway {
             answered_intents:BTreeSet::new(),next_question:0,waits:BTreeMap::new(),resume_pending:BTreeMap::new()})
     }
     pub fn instance(&self)->u64{self.instance}
+    /// Host-only pre-launch checkpoint. Persist it before invoking a worker.
+    pub fn checkpoint_dispatch(
+        &mut self, now: u64, live: &Live, dispatch: &Dispatch,
+    ) -> Result<super::recovery::CapturedIntent, Error> {
+        self.live(live, now)?;
+        if self.waiting(&dispatch.reservation.task) {
+            return Err(Error::Busy);
+        }
+        Ok(self.coordinator.checkpoint_dispatch(&self.session.scope, &self.session.parent, dispatch)?)
+    }
     /// Host-only archive; no provider wire request can invoke it.
     pub fn seal_history(&mut self, now: u64, live: &Live) -> Result<super::history::CapturedRun, Error> {
         self.live(live, now)?;

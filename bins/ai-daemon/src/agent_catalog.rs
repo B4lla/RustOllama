@@ -5,6 +5,7 @@ use ai_agent_core::{
         Error as CoreError,
         catalog::{AgentCatalog, AgentProfile, MAX_SNAPSHOT_BYTES},
         history::{CapturedRun, RunHistory},
+        recovery::{CapturedIntent, DispatchIntent},
     },
     tools::ToolKind,
 };
@@ -23,6 +24,10 @@ use std::{
 };
 
 const DATA: &str = "agent-catalog.v1.json";
+const INTENTS: &str = "dispatch-intents.v1.json";
+const INTENT_VERSION: u16 = 1;
+const MAX_INTENTS: usize = 1024;
+const MAX_INTENT_BYTES: usize = 1024 * 1024;
 const HISTORY: &str = "delegation-history.v1.json";
 const HISTORY_VERSION: u16 = 1;
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
@@ -34,6 +39,7 @@ const PROFILE_LIMIT: usize = 4096;
 const HELP: &str = "ai-daemon lab-agent-catalog init <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog show <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog history <private-dir> <owner> <workspace> <project> <chat>
+ai-daemon lab-agent-catalog recovery <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog create|update <private-dir> <owner> <workspace> <project> <chat> <expected-revision>
 ai-daemon lab-agent-catalog remove <private-dir> <owner> <workspace> <project> <chat> <expected-revision> <agent-id> --confirm
 create and update accept one AgentProfile JSON on stdin. Linux only; no tasks are started.
@@ -49,6 +55,7 @@ pub enum Error {
     Io(io::Error),
     PublicationUnknown,
     HistoryConflict,
+    IntentConflict,
 }
 
 impl From<io::Error> for Error {
@@ -65,6 +72,9 @@ impl From<CoreError> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IntentConflict => {
+                f.write_str("dispatch intent does not match the saved record or terminal history")
+            }
             Self::HistoryConflict => {
                 f.write_str("history already contains a different record for this run")
             }
@@ -149,6 +159,7 @@ fn check_layout(dir: &Path, uid: u32) -> Result<(), Error> {
         let name = entry.file_name();
         if name != DATA
             && name != HISTORY
+            && name != INTENTS
             && name != LOCK
             && !name.to_str().is_some_and(|s| s.starts_with(STAGING_PREFIX))
         {
@@ -159,7 +170,18 @@ fn check_layout(dir: &Path, uid: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn lock(dir: &Path, uid: u32) -> Result<File, Error> {
+struct CatalogLease(File);
+
+impl Drop for CatalogLease {
+    fn drop(&mut self) {
+        // Release even if another thread briefly inherited the description
+        // while spawning a subprocess. Closing this descriptor alone may
+        // leave its cooperative flock held until that subprocess execs.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn lock(dir: &Path, uid: u32) -> Result<CatalogLease, Error> {
     private_directory(dir, uid)?;
     check_layout(dir, uid)?;
     let path = dir.join(LOCK);
@@ -179,8 +201,9 @@ fn lock(dir: &Path, uid: u32) -> Result<File, Error> {
             e.into()
         }
     })?;
+    let lease = CatalogLease(file);
     check_layout(dir, uid)?;
-    Ok(file)
+    Ok(lease)
 }
 
 fn bounded_read(reader: impl Read, max: usize) -> Result<Vec<u8>, Error> {
@@ -280,6 +303,17 @@ pub fn record_history(dir: &Path, scope: &Scope, captured: &CapturedRun) -> Resu
     let uid = kernel_uid();
     let _lease = lock(dir, uid)?;
     load(dir, uid, scope)?;
+    if let Some(intents) = read_intents(dir, uid, scope)? {
+        for intent in intents
+            .entries
+            .iter()
+            .filter(|intent| intent.run_key() == record.key())
+        {
+            if !intent.covered_by(record) {
+                return Err(Error::IntentConflict);
+            }
+        }
+    }
     let stored = read_history(dir, uid, scope)?;
     let create = stored.is_none();
     let mut history = stored.unwrap_or_else(|| HistoryFile {
@@ -307,6 +341,118 @@ pub fn record_history(dir: &Path, scope: &Scope, captured: &CapturedRun) -> Resu
     publish(dir, &dir.join(HISTORY), uid, &bytes, create)
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IntentFile {
+    version: u16,
+    entries: Vec<DispatchIntent>,
+}
+
+fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile>, Error> {
+    let Some(bytes) = read_private(&dir.join(INTENTS), uid, MAX_INTENT_BYTES)? else {
+        return Ok(None);
+    };
+    let store: IntentFile = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if store.version != INTENT_VERSION || store.entries.len() > MAX_INTENTS {
+        return Err(Error::Invalid);
+    }
+    let mut keys = BTreeSet::new();
+    for intent in &store.entries {
+        intent.validate_for(scope)?;
+        if !keys.insert((intent.run_key(), intent.task())) {
+            return Err(Error::IntentConflict);
+        }
+    }
+    Ok(Some(store))
+}
+
+/// Persist before contacting a worker. On any error, do not launch. No
+/// launch or release operation lives in this adapter.
+pub fn record_dispatch_intent(
+    dir: &Path,
+    scope: &Scope,
+    captured: &CapturedIntent,
+) -> Result<(), Error> {
+    let intent = captured.intent();
+    intent.validate_for(scope)?;
+    let uid = kernel_uid();
+    let _lease = lock(dir, uid)?;
+    load(dir, uid, scope)?;
+    let history = read_history(dir, uid, scope)?;
+    if terminal_record(&history, intent).is_some() {
+        return Err(Error::IntentConflict);
+    }
+    let stored = read_intents(dir, uid, scope)?;
+    let create = stored.is_none();
+    let mut store = stored.unwrap_or_else(|| IntentFile {
+        version: INTENT_VERSION,
+        entries: Vec::new(),
+    });
+    if store
+        .entries
+        .iter()
+        .any(|old| old.run_key() == intent.run_key() && old.task() == intent.task())
+    {
+        // An existing intent may already have launched a worker. Never
+        // return another success that a caller could interpret as permission
+        // to launch again, even if the contents are byte-identical.
+        return Err(Error::IntentConflict);
+    }
+    for old in &store.entries {
+        match terminal_record(&history, old) {
+            Some(run) if !old.covered_by(run) => return Err(Error::IntentConflict),
+            None if old.node() == intent.node() => return Err(Error::IntentConflict),
+            _ => {}
+        }
+    }
+    if store.entries.len() >= MAX_INTENTS {
+        return Err(Error::Limit);
+    }
+    store.entries.push(intent.clone());
+    let bytes = serde_json::to_vec(&store).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX_INTENT_BYTES {
+        return Err(Error::Limit);
+    }
+    publish(dir, &dir.join(INTENTS), uid, &bytes, create)
+}
+
+#[derive(Serialize)]
+struct RecoveryView {
+    unresolved: Vec<DispatchIntent>,
+    terminal_intents: usize,
+    replay_allowed: bool,
+}
+
+fn terminal_record<'a>(
+    history: &'a Option<HistoryFile>,
+    intent: &DispatchIntent,
+) -> Option<&'a RunHistory> {
+    history
+        .as_ref()?
+        .runs
+        .iter()
+        .find(|run| run.key() == intent.run_key())
+}
+
+fn recovery_view(dir: &Path, uid: u32, scope: &Scope) -> Result<RecoveryView, Error> {
+    let mut view = RecoveryView {
+        unresolved: Vec::new(),
+        terminal_intents: 0,
+        replay_allowed: false,
+    };
+    let history = read_history(dir, uid, scope)?;
+    if let Some(store) = read_intents(dir, uid, scope)? {
+        for intent in store.entries {
+            match terminal_record(&history, &intent) {
+                Some(run) if intent.covered_by(run) => view.terminal_intents += 1,
+                Some(_) => return Err(Error::IntentConflict),
+                None => view.unresolved.push(intent),
+            }
+        }
+    }
+    Ok(view)
+}
+
 fn ceiling() -> BTreeSet<ToolKind> {
     BTreeSet::from([ToolKind::Read, ToolKind::Search])
 }
@@ -326,6 +472,7 @@ enum Change {
     Init,
     Show,
     History,
+    Recovery,
     Create(u64, AgentProfile),
     Update(u64, AgentProfile),
     Remove(u64, String),
@@ -358,6 +505,7 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
         (Some("init"), []) => Change::Init,
         (Some("show"), []) => Change::Show,
         (Some("history"), []) => Change::History,
+        (Some("recovery"), []) => Change::Recovery,
         (Some("create" | "update"), [expected]) => {
             let expected = revision(expected)?;
             let bytes = bounded_read(io::stdin().lock(), PROFILE_LIMIT)?;
@@ -379,7 +527,7 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
     let uid = kernel_uid();
     let _lease = lock(dir, uid)?;
     if matches!(change, Change::Init) {
-        if exists_private(&dir.join(HISTORY), uid)? {
+        if exists_private(&dir.join(HISTORY), uid)? || exists_private(&dir.join(INTENTS), uid)? {
             return Err(Error::HistoryConflict);
         }
         let catalog = AgentCatalog::new(scope.clone(), ceiling())?;
@@ -401,6 +549,14 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
             let history = read_history(dir, uid, &scope)?;
             let runs = history.map(|stored| stored.runs).unwrap_or_default();
             println!("{}", serde_json::json!({ "runs": runs }));
+            return Ok(true);
+        }
+        Change::Recovery => {
+            let view = recovery_view(dir, uid, &scope)?;
+            println!(
+                "{}",
+                serde_json::to_string(&view).map_err(|_| Error::Invalid)?
+            );
             return Ok(true);
         }
         Change::Create(expected, profile) => catalog.create(&scope, expected, profile)?,

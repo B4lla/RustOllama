@@ -43,6 +43,8 @@ pub struct ClosedTask {
     pub token_budget: u64,
     pub reported_tokens: Option<u64>,
     pub result_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_fingerprint: Option<Digest>,
 }
 
 /// Observational DTO. Parsing a saved record cannot construct a live run or a
@@ -89,6 +91,9 @@ impl RunHistory {
             if !id_ok(&task.task)
                 || !id_ok(&task.agent)
                 || task.node == Some(0)
+                || task
+                    .intent_fingerprint
+                    .is_some_and(|fingerprint| fingerprint == [0; 32] || task.node.is_none())
                 || task.token_budget == 0
                 || task
                     .reported_tokens
@@ -127,11 +132,6 @@ impl Coordinator {
             return Err(Error::Busy);
         }
         let scope_hash = scope_digest(scope)?;
-        let mut sha = Sha256::new();
-        sha.update(b"rustollama/f15/closed-run/v1");
-        sha.update(scope_hash);
-        sha.update(self.epoch);
-        sha.update(parent.as_str().as_bytes());
         let mut tasks = Vec::with_capacity(progress.tasks.len());
         for task in progress.tasks {
             let outcome = Outcome::from_state(task.state)?;
@@ -140,6 +140,7 @@ impl Coordinator {
                 .get(&task.task)
                 .map(|report| report.report.result.evidence.as_str().to_owned());
             tasks.push(ClosedTask {
+                intent_fingerprint: self.intent_fingerprints.get(&task.task).copied(),
                 task: task.task,
                 agent: task.agent,
                 role: task.role,
@@ -153,7 +154,7 @@ impl Coordinator {
         let record = RunHistory {
             version: VERSION,
             scope: scope_hash,
-            key: sha.finalize().into(),
+            key: run_key(scope_hash, self.epoch, parent),
             run: parent.as_str().into(),
             catalog_revision: progress.catalog_revision,
             tasks,
@@ -162,4 +163,13 @@ impl Coordinator {
         self.dag.stopped = true;
         Ok(CapturedRun(record))
     }
+}
+
+pub(super) fn run_key(scope: Digest, epoch: Digest, parent: &RunId) -> Digest {
+    let mut sha = Sha256::new();
+    sha.update(b"rustollama/f15/closed-run/v1");
+    sha.update(scope);
+    sha.update(epoch);
+    sha.update(parent.as_str().as_bytes());
+    sha.finalize().into()
 }
