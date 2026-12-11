@@ -8,9 +8,9 @@ use s::{
     assembly::{ContentSource, Fragment, Limits, PromptCodec, Rendered},
     compaction::LocalGenerator,
     llama_codec::{
-        CompletionStop, CountEvidence, DispatchAuthorization, GenerationEvidence, GenerationRecord,
-        LlamaCodec, LlamaGenerator, Role, Roles, RuntimeAuthorization, RuntimeWindow,
-        SpecialTokenPolicy, SummaryAuthorization, SummaryOptions, TokenOptions,
+        CodecRuntime, CompletionStop, CountEvidence, DispatchAuthorization, GenerationEvidence,
+        GenerationRecord, LlamaCodec, LlamaGenerator, Role, Roles, RuntimeAuthorization,
+        RuntimeWindow, SpecialTokenPolicy, SummaryAuthorization, SummaryOptions, TokenOptions,
     },
 };
 use serde_json::{Value, json};
@@ -190,31 +190,68 @@ impl CountEvidence for Evidence {
         Ok(ev("fixture-count"))
     }
 }
-fn codec(port: u16) -> LlamaCodec<FixtureRoles, Evidence> {
-    LlamaCodec::new(
+fn token_options() -> TokenOptions {
+    TokenOptions {
+        add_special: false,
+        parse_special: true,
+        max_tokens: 128,
+        max_prompt_bytes: 512,
+        max_response_bytes: 4096,
+        timeout: Duration::from_secs(4),
+    }
+}
+fn runtime(port: u16, verified_runtime: bool) -> CodecRuntime {
+    CodecRuntime {
         port,
-        KEY.into(),
+        key: KEY.into(),
+        binding: binding(),
+        verified_runtime,
+    }
+}
+fn special_policy() -> SpecialTokenPolicy {
+    SpecialTokenPolicy::new(
         binding(),
-        TokenOptions {
-            add_special: false,
-            parse_special: true,
-            max_tokens: 128,
-            max_prompt_bytes: 512,
-            max_response_bytes: 4096,
-            timeout: Duration::from_secs(4),
-        },
-        FixtureRoles,
-        Evidence,
-        SpecialTokenPolicy::new(
-            binding(),
-            ev("special-catalog"),
-            vec!["<role>".into()],
-            true,
-        )
-        .unwrap(),
+        ev("special-catalog"),
+        vec!["<role>".into()],
         true,
     )
     .unwrap()
+}
+fn codec(port: u16) -> LlamaCodec<FixtureRoles, Evidence> {
+    LlamaCodec::new(
+        runtime(port, true),
+        token_options(),
+        FixtureRoles,
+        Evidence,
+        special_policy(),
+    )
+    .unwrap()
+}
+#[test]
+fn codec_runtime_configuration_fails_closed_before_transport() {
+    let construct = |runtime| {
+        LlamaCodec::new(
+            runtime,
+            token_options(),
+            FixtureRoles,
+            Evidence,
+            special_policy(),
+        )
+    };
+    assert!(matches!(
+        construct(runtime(8080, false)),
+        Err(c::Error::Protected)
+    ));
+    let mut stale = runtime(8080, true);
+    stale.binding.model = [9; 32];
+    assert!(matches!(construct(stale), Err(c::Error::Stale)));
+    assert!(matches!(
+        construct(runtime(80, true)),
+        Err(c::Error::Invalid)
+    ));
+    let mut empty_key = runtime(8080, true);
+    empty_key.key.clear();
+    assert!(matches!(construct(empty_key), Err(c::Error::Invalid)));
 }
 struct Guard {
     deny: bool,

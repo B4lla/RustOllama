@@ -147,6 +147,15 @@ pub struct TokenOptions {
     pub max_response_bytes: usize,
     pub timeout: Duration,
 }
+/// Host-provided identity and endpoint of the dedicated local runtime.
+/// Never infer verification from a successful HTTP request.
+// No Debug implementation: the endpoint bearer must not be logged.
+pub struct CodecRuntime {
+    pub port: u16,
+    pub key: String,
+    pub binding: Binding,
+    pub verified_runtime: bool,
+}
 pub struct LlamaCodec<R, E> {
     client: Client,
     port: u16,
@@ -212,15 +221,18 @@ impl<R: Roles, E: CountEvidence> LlamaCodec<R, E> {
     /// The caller attests the live local process and its binding; a loopback
     /// address or successful HTTP response alone is not model identity.
     pub fn new(
-        port: u16,
-        key: String,
-        binding: Binding,
+        runtime: CodecRuntime,
         options: TokenOptions,
         roles: R,
         evidence: E,
         special_tokens: SpecialTokenPolicy,
-        verified_runtime: bool,
     ) -> Result<Self, Error> {
+        let CodecRuntime {
+            port,
+            key,
+            binding,
+            verified_runtime,
+        } = runtime;
         if !verified_runtime {
             return Err(Error::Protected);
         }
@@ -829,16 +841,24 @@ struct Props {
 pub trait RuntimeAuthorization {
     fn verify_runtime(&mut self, binding: Binding) -> Result<EvidenceId, Error>;
 }
+struct WindowLimits {
+    configured_cap: u64,
+    output_reserve: u64,
+    margin: u64,
+}
 fn resolve_window(
     binding: Binding,
     props: Props,
     slots: &[Slot],
     declared: Option<&DeclaredWindow>,
-    configured_cap: u64,
-    output_reserve: u64,
-    margin: u64,
+    limits: WindowLimits,
     runtime_evidence: EvidenceId,
 ) -> Result<RuntimeWindow, Error> {
+    let WindowLimits {
+        configured_cap,
+        output_reserve,
+        margin,
+    } = limits;
     if props.total_slots != 1 || slots.len() != 1 {
         return Err(Error::Protected);
     }
@@ -903,9 +923,11 @@ impl<R: Roles, E: CountEvidence> LlamaCodec<R, E> {
             props,
             &slots,
             declared,
-            configured_cap,
-            output_reserve,
-            margin,
+            WindowLimits {
+                configured_cap,
+                output_reserve,
+                margin,
+            },
             after,
         )
     }
@@ -1084,9 +1106,11 @@ mod window_tests {
             props(4096, 1),
             &[slot(4096, false)],
             Some(&meta),
-            2048,
-            256,
-            128,
+            WindowLimits {
+                configured_cap: 2048,
+                output_reserve: 256,
+                margin: 128,
+            },
             evidence(),
         )
         .unwrap();
@@ -1099,9 +1123,11 @@ mod window_tests {
             props(16384, 1),
             &[slot(16384, false)],
             Some(&meta),
-            16384,
-            256,
-            128,
+            WindowLimits {
+                configured_cap: 16384,
+                output_reserve: 256,
+                margin: 128,
+            },
             evidence(),
         )
         .unwrap();
@@ -1115,9 +1141,11 @@ mod window_tests {
                 props(4096, 2),
                 &[slot(4096, false)],
                 None,
-                4096,
-                64,
-                32,
+                WindowLimits {
+                    configured_cap: 4096,
+                    output_reserve: 64,
+                    margin: 32,
+                },
                 evidence()
             ),
             Err(Error::Protected)
@@ -1128,9 +1156,11 @@ mod window_tests {
                 props(4096, 1),
                 &[slot(4096, true)],
                 None,
-                4096,
-                64,
-                32,
+                WindowLimits {
+                    configured_cap: 4096,
+                    output_reserve: 64,
+                    margin: 32,
+                },
                 evidence()
             ),
             Err(Error::Busy)
@@ -1141,9 +1171,11 @@ mod window_tests {
                 props(4096, 1),
                 &[slot(2048, false)],
                 None,
-                4096,
-                64,
-                32,
+                WindowLimits {
+                    configured_cap: 4096,
+                    output_reserve: 64,
+                    margin: 32,
+                },
                 evidence()
             ),
             Err(Error::Stale)
@@ -1154,9 +1186,11 @@ mod window_tests {
                 props(0, 1),
                 &[slot(0, false)],
                 None,
-                4096,
-                64,
-                32,
+                WindowLimits {
+                    configured_cap: 4096,
+                    output_reserve: 64,
+                    margin: 32,
+                },
                 evidence()
             ),
             Err(Error::UnknownCount)
@@ -1167,9 +1201,11 @@ mod window_tests {
                 props(64, 1),
                 &[slot(64, false)],
                 None,
-                4096,
-                64,
-                32,
+                WindowLimits {
+                    configured_cap: 4096,
+                    output_reserve: 64,
+                    margin: 32,
+                },
                 evidence()
             ),
             Err(Error::Invalid)
