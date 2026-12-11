@@ -376,3 +376,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 integración de refresh y desconexión RFC7009 con custodia local y estado incierto por token; preflight login antes de red. Pendiente broker durable PR #18, vault/autoridad host/UI y validación diferida.
 
 - [x] F17 integración daemon de edición individual, proyección de ejecución heredada y consulta owner de mantenimiento/bibliotecas. Pendiente schema PR #1, consumo runtime/scheduler y UI; no segundo escritor autostart ni activación de backups. Validación diferida.
+
+- [x] F17 preferencia de modelo predeterminado no portable con revisión/clear y consumidor daemon; schema staged pendiente coordinación PR #1 y verificación de inventario/runtime/UI.
+- [x] F17 consumo de límite de concurrencia en Scheduler (próximos claims, leases intactos); integración host/scheduler productivo y UI pendientes. Sin validación ejecutada.

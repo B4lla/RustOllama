@@ -16,3 +16,7 @@ Siete pruebas nuevas escritas, no ejecutadas; sin cambio de migración, dependen
 ## Requisitos y compatibilidad por equipo en CLI
 
 hardware-fit selecciona un modelo instalado, verifica su manifest/blob y compara hasta 32 perfiles de equipo con benchmark exacto (manifest/runtime/context/evidence) y capacidad independiente aportada por operador. Proyecta contexto máximo, requisitos host/device, faltantes por pool y resultado condicional mediante compatibility::assess; sin sumar memoria compartida, sin inferir requisitos por tamaño y sin atribuir capacidad a un perfil diferente. Ausencia de evidencia devuelve Unknown salvo contexto excedido; no autentica benchmark ni reserva recursos. No realiza benchmark/probe, daemon/runtime/UI ni validación ejecutada.
+
+## Preferencia de modelo predeterminado
+
+Módulo default_model y fragmento SQL no numerado: selección no portable de biblioteca y manifest exactos, herencia session/project/workspace/global, revisiones monotónicas incluso al volver a heredar, fingerprint de estado previo/proyectado y revisión de biblioteca, owner/UID y transacción CAS. Biblioteca registrada y habilitada al seleccionar; si se deshabilita después, resolución muestra ese estado sin sustituir el modelo. Comandos daemon lab-show/preview/apply-default-model. No prueba existencia del manifest, no concede lease ni selección activa; runtime debe consultar inventario autoritativo PR #1 y verificar binding/hash/admisión. Schema staged, no activado. Sin compilación/validación manual.

@@ -95,6 +95,21 @@ impl Scheduler {
         if !(1..=32).contains(&parallel) { return Err(Error::Limit); }
         Ok(Self { scope, now, parallel, clock_blocked: false, jobs: BTreeMap::new() })
     }
+    /// Apply a host-resolved concurrency preference at the next claim.
+    /// Existing leases (including Unknown) keep their slots; lowering the
+    /// cap neither cancels nor releases them. No job permission is granted.
+    pub fn set_parallel_limit(&mut self,scope:&Scope,requested:usize,host_ceiling:usize,host_authorized:bool)->Result<(),Error>{
+        self.check(scope)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if self.clock_blocked{return Err(Error::Clock);}
+        if !(1..=16).contains(&requested)||!(1..=32).contains(&host_ceiling)||requested>host_ceiling{return Err(Error::Limit);}
+        self.parallel=requested;Ok(())
+    }
+    pub fn parallel_limit(&self,scope:&Scope)->Result<(usize,usize),Error>{
+        self.check(scope)?;
+        let occupied=self.jobs.values().flat_map(|e|e.records.values()).filter(|r|r.state.occupies_slot()).count();
+        Ok((self.parallel,occupied))
+    }
     fn check(&self, scope: &Scope) -> Result<(), Error> { if self.scope != *scope { Err(Error::Scope) } else { Ok(()) } }
     pub fn register(&mut self, scope: &Scope, job: Job) -> Result<(), Error> {
         self.check(scope)?;

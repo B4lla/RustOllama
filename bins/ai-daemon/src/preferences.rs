@@ -28,6 +28,7 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    if default_model_command(args).await? { return Ok(true); }
     if operational_command(args).await? { return Ok(true); }
     if profile_command(args).await? { return Ok(true); }
     if portable_command(args).await? { return Ok(true); }
@@ -390,6 +391,41 @@ async fn operational_command(args:&[OsString])->Result<bool,Box<dyn std::error::
                 }
             },
         }
+        Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+
+async fn default_model_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    use ai_persistence::default_model as m;
+    let [cmd,dir,kind,id,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-show-default-model"|"lab-preview-default-model"|"lab-apply-default-model"){return Ok(false);}
+    let scope=scope(kind,id).map_err(|_|rejected())?;
+    let request=match (command,rest){
+        ("lab-show-default-model",[])=>None,
+        ("lab-preview-default-model",[rev,inherit])|("lab-apply-default-model",[rev,inherit,_]) if inherit=="inherit"=>
+            Some((revision(rev)?,None,rest.get(2).map(fingerprint).transpose()?)),
+        ("lab-preview-default-model",[rev,library,manifest])|("lab-apply-default-model",[rev,library,manifest,_])=>
+            Some((revision(rev)?,Some(m::Selection{library:fingerprint(library)?,manifest:fingerprint(manifest)?}),
+                rest.get(3).map(fingerprint).transpose()?)),
+        _=>return Err(rejected().into()),
+    };
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;let uid=ai_ipc::linux::local_uid()?;
+    let mut db=Instance::open(&dir).await?;
+    let result=async{
+        if let Some((rev,selection,confirmation))=request{
+            let review=db.preview_default_model(uid,&scope,rev,selection).await.map_err(|_|rejected())?;
+            if let Some(h)=confirmation{
+                let s=db.apply_default_model(uid,review,h,true).await.map_err(|_|rejected())?;
+                println!("saved=true snapshot={s:?}");
+            }else{
+                println!("fingerprint={} previous={:?} requested={:?} projected={:?}",hex(review.fingerprint()),review.previous(),review.requested(),review.projected());
+            }
+        }else{
+            println!("snapshot={:?}",db.default_model(uid,&scope).await.map_err(|_|rejected())?);
+        }
+        println!("installed_verified=false runtime_activated=false fallback_authorized=false");
         Ok::<(),io::Error>(())
     }.await;
     db.close().await;result?;Ok(true)

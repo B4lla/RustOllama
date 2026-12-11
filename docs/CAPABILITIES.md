@@ -138,3 +138,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: orquestación refresh/disconnect desde Book, invalidación de exposición, fence de login incierto y revocación por token sin replay; journal/vault/host productivo pendientes.
 
 - F17: edición directa de preferencias por ámbito y preview de ejecución desde daemon autenticado por UID local; consulta de políticas mantenimiento/bibliotecas, sin runtime/OS/backup activo.
+
+- F17: preferencia no portable de modelo exacto por scope con revisión/clear-herencia, daemon offline y schema staged; no selección activa. Scheduler admite cambio por host del límite de claims sin cancelar jobs ocupados.
