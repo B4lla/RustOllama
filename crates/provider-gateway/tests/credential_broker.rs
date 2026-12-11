@@ -1680,6 +1680,45 @@ mod durable_vault_tests {
         .unwrap()
     }
 
+
+    #[tokio::test]
+    async fn startup_retains_canonical_host_guard_across_service_clones() {
+        use c::startup::{Lease, Started};
+        use std::sync::Arc;
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.lock");
+        std::fs::File::create(&path).unwrap();
+        let host = Arc::new(Lease::acquire(&path).unwrap());
+        let observer = Arc::downgrade(&host);
+        let cfg = c::startup::Configuration::new(
+            p.clone(),
+            scope("chat").owner,
+            [90; 32],
+            Arc::new(anchor),
+            Lease::retain_host_guard(host.clone()),
+        )
+        .unwrap();
+        drop(host);
+        assert!(observer.upgrade().is_some());
+        assert!(Lease::acquire(&path).is_err());
+        let Started::Suspended(service) = cfg
+            .provision(&HostClock(1), true, || Ok(Store::default()))
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected recovery");
+        };
+        let shared = service.shared();
+        let retained = shared.clone();
+        drop(shared);
+        assert!(Lease::acquire(&path).is_err());
+        drop(retained);
+        assert!(observer.upgrade().is_none());
+        assert!(Lease::acquire(&path).is_ok());
+    }
+
     #[tokio::test]
     async fn startup_explicit_provision_reopen_and_lease_lifetime() {
         use c::startup::{Lease, Started};
