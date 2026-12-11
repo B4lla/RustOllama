@@ -171,3 +171,7 @@ Límite opt-in de bytes/s por stream y dirección en relay, y dial coordinador m
 ### F23 — sesiones gestionadas
 
 Registro local por interfaz revisada, reserva de tasas de payload agregadas y revocación de grant/ruta/peer integrada en admisión mTLS. Seis pruebas escritas, CI pendiente. No es autoridad durable, shaping físico, cleanup remoto ni supervisor de producto.
+
+### F23 — inventario de interfaces
+
+Colectores de diagnóstico mediante ip Linux y PowerShell Windows, CLI Rust de importación acotada y revalidación de dos observaciones Linux vinculadas a la admisión mTLS. Cinco pruebas escritas, CI pendiente. Windows no acredita ruta TCP específica, sin colector autenticado integrado ni aceptación física.

@@ -4,6 +4,7 @@
 //! firewall changes, durable authorization or claim of upstream RPC safety.
 use crate::{
     distributed::Digest,
+    rpc_inventory::{self, Observation, Query},
     rpc_relay::{
         self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel, Side,
     },
@@ -54,6 +55,7 @@ pub enum Error {
     Io,
     Relay(rpc_relay::Error),
     Session(rpc_sessions::Error),
+    Inventory(rpc_inventory::Error),
 }
 impl From<rpc_relay::Error> for Error {
     fn from(e: rpc_relay::Error) -> Self {
@@ -422,6 +424,37 @@ impl Issuer {
         admission.rate = Some(rate);
         admission.session = Some(lease);
         Ok(admission)
+    }
+
+    /// Managed path with two matching, recent host observations of the
+    /// exact TCP tuple. The host still authenticates collector provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_observed(
+        &mut self,
+        request: Request,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        budget: &Budget,
+        registry: &Registry,
+        rate: RateLimits,
+        reviewed: &Observation,
+        latest: &Observation,
+        max_observation_age: u64,
+    ) -> Result<Admission, Error> {
+        reviewed
+            .revalidate(
+                latest,
+                selected,
+                Query {
+                    local: request.route.local,
+                    peer: request.route.peer,
+                },
+                request.now_ms,
+                max_observation_age,
+            )
+            .map_err(Error::Inventory)?;
+        self.issue_managed(request, routes, policy, selected, budget, registry, rate)
     }
 }
 enum Credential<'a> {

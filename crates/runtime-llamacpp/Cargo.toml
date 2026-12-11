@@ -40,5 +40,10 @@ name = "rpc-journal-inspect"
 path = "src/bin/rpc-journal-inspect.rs"
 required-features = ["rpc-journal"]
 
+[[bin]]
+name = "rpc-network-inspect"
+path = "src/bin/rpc-network-inspect.rs"
+required-features = ["rpc-transport"]
+
 [lints]
 workspace = true

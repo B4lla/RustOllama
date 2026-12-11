@@ -444,3 +444,7 @@ Cinco pruebas escritas de tasas/idle, contabilidad bidireccional, cancelación d
 ### F23 — sesiones gestionadas y tasas agregadas
 
 Seis pruebas escritas para cuotas direccionales, duplicados, revocación de ruta/peer/grant, cierre/caída del dueño y propagación al dial gestionado. No ejecutadas localmente. El head previo b200d75 mantiene el bloqueo Cargo.lock de #18 (F23 48848375758, route-contracts PASS, contratos Rust bloqueados por --locked). Sin dependencias nuevas, sin validación física.
+
+### F23 — inventario local y observación de ruta
+
+Cinco pruebas escritas para importación Linux/Windows, direcciones no utilizables, duplicados, rutas erróneas, caducidad y cambio de MTU, con límites de captura. No ejecutadas localmente; no se modifica lockfile ni se afirma detección continua o física. El CI de 924a742 pasó route-contracts y falló contratos/migración; pendientes diagnósticos completos.

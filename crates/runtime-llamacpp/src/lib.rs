@@ -3,6 +3,8 @@ pub mod distributed;
 pub mod gguf;
 pub mod phase_timings;
 pub mod placement_search;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_inventory;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
 #[cfg(feature = "rpc-layer-trace")]
