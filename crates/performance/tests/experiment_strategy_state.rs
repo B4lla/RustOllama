@@ -447,7 +447,7 @@ fn kv_rebuild_rejects_reuse_of_any_previous_reservation()->Result<(),Error>{
     c.stop()?;c.release(l.session,d(100),d(101),true)?;
     let mut next=l;next.session.generation+=1;
     let r=c.rebuild(next,d(105),d(106),10,100,120)?;
-    let a=c.allocate(0,64)?;c.allocated(ke::Allocated{request:a,page:page(0),receipt:d(107)})?;
+    let a=c.allocate_rebuild(0,64,101)?;c.allocated_rebuild(ke::Allocated{request:a,page:page(0),receipt:d(107)},102)?;
     c.rebuilt(ke::Rebuilt{request:r,history:next.history,replayed_tokens:10,elapsed_micros:50,
         receipt:d(108),quality_receipt:d(109)},110)?;
     c.stop()?;c.release(next.session,d(105),d(110),true)?;
