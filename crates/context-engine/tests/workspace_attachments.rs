@@ -104,3 +104,90 @@ async fn changed_file_and_revoked_file_abort_entire_index_batch(){
     assert_eq!(session.index_selected(&d,r,&files,&mut log,rev,&mut db,0,mode, |_|true,||true,||false).await.err(),Some(w::Error::Journal(j::Error::Denied)));
     assert!(db.inventory(&s,0).await.unwrap().is_empty());
 }
+
+
+#[test]
+fn recursive_listing_is_explicit_bounded_and_excludes_denied_subtrees(){
+    let (temp,ws)=fixture();let s=scope("chat");
+    fs::create_dir(temp.path().join("root/src/nested")).unwrap();
+    fs::write(temp.path().join("root/src/nested/c.rs"),"fn gamma() {}").unwrap();
+    let session=w::Session::new(&ws,s.clone(),1,label("workspace"),[1;32],limits(),true).unwrap();
+    let walk=w::WalkLimits{depth:2,directories:2,entries:16};
+    let tree=session.walk(&s,1,[1;32],&label("src"),walk, |_|true,||true,||false).unwrap();
+    assert_eq!(tree.directories,2);
+    assert!(tree.files.iter().any(|e|e.relative==label("src/nested/c.rs")));
+    let tree=session.walk(&s,1,[1;32],&label("src"),walk,
+        |p|p.is_some_and(|p|p.as_str()!="src/nested"),||true,||false).unwrap();
+    assert_eq!(tree.directories,1);
+    assert!(!tree.files.iter().any(|e|e.relative==label("src/nested/c.rs")));
+    assert_eq!(session.walk(&s,1,[1;32],&label("src"),w::WalkLimits{depth:1,..walk},
+        |_|true,||true,||false).err(),Some(w::Error::Capacity));
+}
+#[test]
+fn reference_resolution_uses_exact_paths_lines_and_budget(){
+    let (temp,ws)=fixture();let s=scope("chat");
+    fs::write(temp.path().join("root/src/a.rs"),"α\r\nbeta\nlast").unwrap();
+    let session=w::Session::new(&ws,s.clone(),1,label("workspace"),[1;32],limits(),true).unwrap();
+    let files=vec![session.capture(&s,1,[1;32],&label("src/a.rs"),None, |_|true, |_|true,||true,||false).unwrap()];
+    let target=w::Target::Lines{file:label("src/a.rs"),first:2,last:2};
+    let plan=session.resolve(&[target.clone()],&files,16, |_|true,||false).unwrap();
+    assert_eq!(plan.bytes(),5);assert_eq!(plan.fragments()[0].range(),4..9);
+    assert_eq!(session.resolve(&[target.clone()],&files,4, |_|true,||false).err(),Some(w::Error::Capacity));
+    assert_eq!(session.resolve(&[target,w::Target::Folder(label("src"))],&files,64, |_|true,||false).err(),Some(w::Error::Invalid));
+    assert_eq!(session.resolve(&[w::Target::Folder(label("sr"))],&files,64, |_|true,||false).err(),Some(w::Error::Invalid));
+    assert_eq!(session.resolve(&[w::Target::File(label("src/a.rs"))],&files,64, |_|false,||false).err(),Some(w::Error::Denied));
+}
+fn ref_review(s:&Scope,captures:&[w::Captured])->(d::Draft,d::Reviewed){
+    let model=d::Model{binding:[2;32],verified_local_vision:false};
+    let mut draft=d::Draft::new(s.clone(),1,model,512).unwrap();
+    let mut t=draft.refresh(s,draft.token(),1,model,captures.iter().map(w::Captured::candidate).collect()).unwrap();
+    for c in captures{t=draft.choose(s,t,c.relative(),d::Intent::Reference).unwrap();}
+    let reviewed=draft.review(s,t).unwrap();(draft,reviewed)
+}
+#[tokio::test]
+async fn reviewed_folder_references_commit_atomically_and_can_be_detached_by_source(){
+    use ai_context_engine::{Ledger,Binding,Budget,Activity,attachment_lifecycle as life,attachment_context as c};
+    use ai_domain::EvidenceId;
+    let (temp,ws)=fixture();let s=scope("chat");let mut log=journal(&temp,&s).await;
+    let session=w::Session::new(&ws,s.clone(),1,label("workspace"),[1;32],limits(),true).unwrap();
+    let cap=|name:&str|session.capture(&s,1,[1;32],&label(name),None, |_|true, |_|true,||true,||false).unwrap();
+    let files=vec![cap("src/a.rs"),cap("src/b.rs")];
+    let mut reg=life::Registry::new(s.clone(),8).unwrap();
+    for f in &files{reg.register(&s,reg.epoch(),f.source().clone(),true).unwrap();}
+    let mut ledger=Ledger::new(s.clone(),Binding{model:[1;32],tokenizer:[2;32],template_and_tools:[3;32]},
+        Budget{window:1024,output_reserve:128,margin:32},vec![]).unwrap();
+    let make_plan=||session.resolve(&[w::Target::Folder(label("src"))],&files,64, |_|true,||false).unwrap();
+    let (d,r)=ref_review(&s,&files);let before=ledger.current().fingerprint();
+    let receipts=session.attach_references(make_plan(),&d,r,&files,&mut log,0,&reg,&mut ledger,before,
+        Activity::Idle,EvidenceId::parse("review").unwrap(), |_|true,||true,||false).await.unwrap();
+    assert_eq!(receipts.len(),2);assert_eq!(ledger.current().active().len(),2);
+    let ticket=reg.revoke(&s,reg.epoch(),files[0].source()).unwrap();
+    let now=ledger.current().fingerprint();
+    assert!(c::detach(&mut ledger,now,&reg,&ticket,&receipts[0],Activity::Idle).unwrap());
+    assert_eq!(ledger.current().active().len(),1);
+    let (d,r)=ref_review(&s,&files);let now=ledger.current().fingerprint();
+    assert!(session.attach_references(make_plan(),&d,r,&files,&mut log,0,&reg,&mut ledger,now,
+        Activity::Idle,EvidenceId::parse("review").unwrap(), |_|true,||true,||false).await.is_err());
+    assert_eq!(ledger.current().fingerprint(),now);
+}
+#[tokio::test]
+async fn changed_reference_never_partially_commits(){
+    use ai_context_engine::{Ledger,Binding,Budget,Activity,attachment_lifecycle as life};
+    use ai_domain::EvidenceId;
+    let (temp,ws)=fixture();let s=scope("chat");let mut log=journal(&temp,&s).await;
+    let session=w::Session::new(&ws,s.clone(),1,label("workspace"),[1;32],limits(),true).unwrap();
+    let cap=|name:&str|session.capture(&s,1,[1;32],&label(name),None, |_|true, |_|true,||true,||false).unwrap();
+    let files=vec![cap("src/a.rs"),cap("src/b.rs")];
+    let mut reg=life::Registry::new(s.clone(),8).unwrap();
+    for f in &files{reg.register(&s,reg.epoch(),f.source().clone(),true).unwrap();}
+    let plan=session.resolve(&[w::Target::Folder(label("src"))],&files,64, |_|true,||false).unwrap();
+    let (d,r)=ref_review(&s,&files);
+    let mut ledger=Ledger::new(s.clone(),Binding{model:[1;32],tokenizer:[2;32],template_and_tools:[3;32]},
+        Budget{window:1024,output_reserve:128,margin:32},vec![]).unwrap();
+    let before=ledger.current().fingerprint();
+    fs::write(temp.path().join("root/src/b.rs"),"fn changed() {}").unwrap();
+    assert_eq!(session.attach_references(plan,&d,r,&files,&mut log,0,&reg,&mut ledger,before,
+        Activity::Idle,EvidenceId::parse("review").unwrap(), |_|true,||true,||false).await.err(),Some(w::Error::Stale));
+    assert_eq!(ledger.current().fingerprint(),before);
+    assert!(ledger.current().active().is_empty());
+}

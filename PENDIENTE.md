@@ -311,3 +311,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 
 - F09 PR #22: listado explícito no recursivo y captura real UTF-8 de ai-workspace, materialización con journal y lote FTS transaccional revisado implementados. Pendientes autoridad real, fence daemon, CAS de PR #1, lectura binaria, UI, cobertura watcher y validación. No cerrar aún objetivos de producto.
+
+
+- F09 PR #22: recorrido recursivo acotado, resolución de referencias tipadas y attach multisource implementados. Pendientes parser F08/UI, revisión de spans, CAS, receipts durables, daemon/ACL y validación.

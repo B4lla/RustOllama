@@ -77,3 +77,8 @@ Cinco pruebas adicionales escritas (96 acumuladas en PR #22), no ejecutadas. SQL
 ### F09 — adaptador real de workspace
 
 Cinco pruebas adicionales escritas (101 acumuladas PR #22), no ejecutadas. Feature workspace-attachments-lab conecta ai-workspace, journal y FTS; ver docs/evidence/f09-workspace-attachments/closure.md. Pendiente Cargo/CI, CAS F01 y wiring daemon/UI.
+
+
+### F09 — referencias y carpetas
+
+Cuatro pruebas nuevas escritas (105 acumuladas PR #22), no ejecutadas; ver docs/evidence/f09-workspace-references/closure.md. Pendiente parser/UI, CAS, autoridad y validación.

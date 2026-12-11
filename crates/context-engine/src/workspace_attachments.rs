@@ -1,7 +1,7 @@
 //! Explicit workspace attachment adapter over the existing F04 workspace API.
 //! Only private, quiescent workspaces supported by that API. The trusted host
 //! must authenticate scope/root identity, hold a workspace/authority fence,
-//! and supply live per-file decisions. No OS sandbox, recursive discovery,
+//! and supply live per-file decisions. No OS sandbox, automatic discovery,
 //! raw binary reads, CAS writes, auto-indexing or provider transport.
 use sha2::Digest;
 use crate::{Scope, Hash, attachment_draft as draft, attachment_journal as journal,
@@ -15,7 +15,7 @@ const MAX_FILE: usize = ai_workspace::MAX_FILE;
 const MAX_TOTAL: usize = 16 * 1024 * 1024;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Invalid, Denied, Stale, Capacity, Cancelled, Workspace, Journal(journal::Error),
-    Index(index::Error), Text(text::Error), Draft(draft::Error) }
+    Index(index::Error), Text(text::Error), Draft(draft::Error), Context(crate::attachment_context::LedgerError) }
 #[derive(Debug,Clone,Copy)]
 pub struct Limits { pub files: usize, pub file_bytes: usize, pub total_bytes: usize }
 impl Limits {
@@ -201,5 +201,186 @@ impl<'a> Session<'a>{
         gate(&mut cancelled,&mut live)?;
         db.reconcile_scan(index_rev,index::Scan{scope:&self.scope,namespace:&self.namespace,batch:&batch,snapshots:&snapshots},
             ||live()&&captures.iter().all(|c|approved(&c.source)),&mut cancelled).await.map_err(Error::Index)
+    }
+}
+
+ 
+/// Bounded, explicit recursive discovery of metadata only. Every returned
+/// file remains a separate candidate requiring path/hash review.
+#[derive(Debug,Clone,Copy)]
+pub struct WalkLimits { pub depth: usize, pub directories: usize, pub entries: usize }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Tree { pub files: Vec<Entry>, pub directories: usize, pub omitted: usize }
+
+/// Typed targets from the host reference parser, not free-form prompt text.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum Target {
+    File(Label),
+    Folder(Label),
+    Lines { file:Label, first:usize, last:usize },
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Fragment {
+    source:SourceRef, relative:Label, range:std::ops::Range<usize>,
+}
+impl Fragment {
+    pub fn source(&self)->&SourceRef { &self.source }
+    pub fn relative(&self)->&Label { &self.relative }
+    pub fn range(&self)->std::ops::Range<usize> { self.range.clone() }
+}
+/// Non-serializable review plan: no read grant or automatic file discovery.
+pub struct ReferencePlan {
+    scope:Scope, revision:u64, root_binding:Hash, fragments:Vec<Fragment>, bytes:usize,
+}
+impl ReferencePlan {
+    pub fn fragments(&self)->&[Fragment] { &self.fragments }
+    pub fn bytes(&self)->usize { self.bytes }
+}
+fn beneath(folder:&Label,file:&Label)->bool {
+    file.as_str().strip_prefix(folder.as_str()).is_some_and(|tail|tail.starts_with('/'))
+}
+fn line_range(text:&str,first:usize,last:usize)->Result<std::ops::Range<usize>,Error>{
+    if first==0||last<first{return Err(Error::Invalid);}
+    let mut pos=0;let mut start=None;
+    for (i,line) in text.split_inclusive('\n').enumerate(){
+        if i+1==first{start=Some(pos);}
+        pos+=line.len();
+        if i+1==last{return Ok(start.ok_or(Error::Invalid)?..pos);}
+    }
+    Err(Error::Invalid)
+}
+impl Session<'_>{
+    /// Explicit bounded walk, without reading files or inferring authority
+    /// from folder approval. Incomplete/denied children count as omitted;
+    /// limit or I/O errors return no result, never a FullRescan.
+    pub fn walk(&self,scope:&Scope,revision:u64,root_binding:Hash,folder:&Label,
+        limits:WalkLimits,mut approved:impl FnMut(Option<&Label>)->bool,
+        mut live:impl FnMut()->bool,mut cancelled:impl FnMut()->bool)->Result<Tree,Error>{
+        self.check(scope,revision,root_binding)?;
+        if !(1..=16).contains(&limits.depth)||!(1..=128).contains(&limits.directories)
+            ||!(1..=4096).contains(&limits.entries){return Err(Error::Invalid);}
+        let mut pending=vec![(folder.clone(),0usize)];
+        let mut seen=BTreeSet::new();
+        let mut tree=Tree{files:Vec::new(),directories:0,omitted:0};
+        let mut entries=0usize;
+        while let Some((dir,depth))=pending.pop(){
+            gate(&mut cancelled,&mut live)?;
+            if depth>=limits.depth||tree.directories>=limits.directories{return Err(Error::Capacity);}
+            if !seen.insert(dir.clone()){return Err(Error::Invalid);}
+            let listing=self.directory(scope,revision,root_binding,Some(&dir),
+                &mut approved,&mut live,&mut cancelled)?;
+            tree.directories+=1;
+            entries=entries.checked_add(listing.entries.len()).and_then(|n|n.checked_add(listing.omitted))
+                .ok_or(Error::Capacity)?;
+            if entries>limits.entries{return Err(Error::Capacity);}
+            tree.omitted=tree.omitted.checked_add(listing.omitted).ok_or(Error::Capacity)?;
+            for e in listing.entries{
+                gate(&mut cancelled,&mut live)?;
+                if !beneath(&dir,&e.relative){return Err(Error::Invalid);}
+                if e.directory { pending.push((e.relative,depth+1)); }
+                else{
+                    if tree.files.len()>=self.limits.files{return Err(Error::Capacity);}
+                    tree.files.push(e);
+                }
+            }
+        }
+        tree.files.sort_by(|a,b|a.relative.cmp(&b.relative));
+        gate(&mut cancelled,&mut live)?;
+        Ok(tree)
+    }
+    /// Resolve file/folder/line targets against the reviewed candidate
+    /// snapshot only. No globs, filesystem reads, or implicit folder expansion.
+    /// Overlapping references are rejected rather than silently duplicating
+    /// text or choosing an ambiguous precedence.
+    pub fn resolve(&self,targets:&[Target],captures:&[Captured],max_bytes:usize,
+        mut approved:impl FnMut(&SourceRef)->bool,mut cancelled:impl FnMut()->bool)
+        ->Result<ReferencePlan,Error>{
+        if targets.is_empty()||targets.len()>MAX_FILES||captures.is_empty()
+            ||captures.len()>self.limits.files||max_bytes==0||max_bytes>self.limits.total_bytes{
+            return Err(Error::Capacity);
+        }
+        let mut by_path=std::collections::BTreeMap::new();
+        for c in captures{
+            self.current(c)?;
+            if by_path.insert(&c.relative,c).is_some(){return Err(Error::Invalid);}
+        }
+        let mut plan=ReferencePlan{scope:self.scope.clone(),revision:self.revision,
+            root_binding:self.root_binding,fragments:Vec::new(),bytes:0};
+        for target in targets{
+            if cancelled(){return Err(Error::Cancelled);}
+            let selected:Vec<_>=match target{
+                Target::File(f)|Target::Lines{file:f,..}=>vec![*by_path.get(f).ok_or(Error::Invalid)?],
+                Target::Folder(f)=>by_path.values().copied().filter(|c|beneath(f,&c.relative)).collect(),
+            };
+            if selected.is_empty(){return Err(Error::Invalid);}
+            for c in selected{
+                if cancelled(){return Err(Error::Cancelled);}
+                if !approved(&c.source){return Err(Error::Denied);}
+                let range=match target{
+                    Target::Lines{first,last,..}=>line_range(&c.text,*first,*last)?,
+                    _=>0..c.text.len(),
+                };
+                if range.is_empty(){return Err(Error::Invalid);}
+                if plan.fragments.iter().any(|f|f.source==c.source
+                    &&f.range.start<range.end&&range.start<f.range.end){return Err(Error::Invalid);}
+                plan.bytes=plan.bytes.checked_add(range.len()).ok_or(Error::Capacity)?;
+                if plan.bytes>max_bytes||plan.fragments.len()>=MAX_FILES{return Err(Error::Capacity);}
+                plan.fragments.push(Fragment{source:c.source.clone(),relative:c.relative.clone(),range});
+            }
+        }
+        Ok(plan)
+    }
+    /// Review is an exact UI draft with Reference intent for each source.
+    /// Materialize only the selected spans after fresh file/ACL/journal
+    /// checks; commit all source groups to the ledger or none.
+    pub async fn attach_references(&self,plan:ReferencePlan,draft:&draft::Draft,reviewed:draft::Reviewed,
+        captures:&[Captured],log:&mut journal::Journal,journal_rev:u64,
+        registry:&crate::attachment_lifecycle::Registry,ledger:&mut crate::Ledger,
+        expected:Hash,activity:crate::Activity,evidence:ai_domain::EvidenceId,
+        mut approved:impl FnMut(&SourceRef)->bool,mut live:impl FnMut()->bool,
+        mut cancelled:impl FnMut()->bool)->Result<Vec<crate::attachment_context::Attached>,Error>{
+        use crate::attachment_context as context;
+        self.check(&plan.scope,plan.revision,plan.root_binding)?;
+        gate(&mut cancelled,&mut live)?;
+        if reviewed.token().revision!=self.revision{return Err(Error::Stale);}
+        let choices=draft.consume(&self.scope,reviewed,|x|approved(&x.candidate.source))
+            .map_err(Error::Draft)?;
+        if captures.len()>self.limits.files{return Err(Error::Capacity);}
+        let mut selected=Vec::new();let mut seen=BTreeSet::new();
+        for f in &plan.fragments{
+            if !seen.insert(f.relative.clone()){continue;}
+            let mut matching=captures.iter().filter(|c|c.relative==f.relative);
+            let c=matching.next().ok_or(Error::Stale)?;
+            if matching.next().is_some()||c.source!=f.source{return Err(Error::Stale);}
+            if !choices.iter().any(|x|x.intent==draft::Intent::Reference&&x.candidate==c.candidate()){
+                return Err(Error::Denied);
+            }
+            selected.push(c);
+        }
+        if selected.len()!=choices.len(){return Err(Error::Invalid);}
+        let mut materialized=Vec::new();let mut leases=Vec::new();
+        for c in &selected{
+            gate(&mut cancelled,&mut live)?;
+            let lease=registry.lease(&self.scope,&c.source).map_err(|_|Error::Denied)?;
+            log.check_lease(&self.scope,journal_rev,registry,&lease,approved(&c.source))
+                .await.map_err(Error::Journal)?;
+            materialized.push(self.materialize(c,log,journal_rev,&mut approved,&mut live,&mut cancelled).await?);
+            leases.push(lease);
+        }
+        // Preserve reference order even when ranges from a source interleave.
+        let mut parts=Vec::new();
+        for f in &plan.fragments{
+            gate(&mut cancelled,&mut live)?;
+            let i=selected.iter().position(|c|c.relative==f.relative&&c.source==f.source)
+                .ok_or(Error::Stale)?;
+            let g=text::Grant{scope:&self.scope,revision:self.revision,original:&f.source,
+                admission:Admission::ApprovedLocalText};
+            let p=context::decoded_text(&materialized[i],&g,f.range.clone(),plan.bytes,evidence.clone())
+                .map_err(|_|Error::Invalid)?;
+            parts.push((&leases[i],p));
+        }
+        gate(&mut cancelled,&mut live)?;
+        context::attach_many(ledger,expected,self.revision,registry,parts,activity,
+            |source|!cancelled()&&live()&&approved(source)).map_err(Error::Context)
     }
 }

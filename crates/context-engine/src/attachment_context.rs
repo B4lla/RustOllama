@@ -217,3 +217,45 @@ pub fn detach(ledger: &mut crate::Ledger, expected: Hash,
     ledger.receipt = None; ledger.undo = None;
     Ok(true)
 }
+
+ 
+/// Multi-source atomic local attachment commit. Preserves caller order in
+/// the context, returns one receipt per original for exact later withdrawal.
+/// Every fragment has a live lease and a final per-source authority check.
+/// Host must hold a fence across journal checks and this synchronous commit.
+pub fn attach_many(ledger:&mut crate::Ledger,expected:Hash,revision:u64,
+    registry:&crate::attachment_lifecycle::Registry,
+    parts:Vec<(&crate::attachment_lifecycle::Lease,Prepared<'_>)>,activity:crate::Activity,
+    mut authorized:impl FnMut(&SourceRef)->bool)->Result<Vec<Attached>,LedgerError>{
+    crate::idle(activity).map_err(LedgerError::Context)?;
+    if ledger.current.fingerprint!=expected{return Err(LedgerError::Stale);}
+    if parts.is_empty(){return Err(LedgerError::Invalid);}
+    if ledger.items.len().checked_add(parts.len()).is_none_or(|n|n>crate::MAX_ITEMS){
+        return Err(LedgerError::Context(crate::Error::Capacity));
+    }
+    let mut items=ledger.items.clone();let mut active=ledger.current.active.clone();
+    let mut receipts:Vec<Attached>=Vec::new();
+    for (lease,p) in parts{
+        registry.validate(&ledger.scope,lease).map_err(LedgerError::Lifecycle)?;
+        if p.scope!=ledger.scope||p.revision!=revision||&p.original!=lease.source()
+            ||p.item.confidentiality!=Confidentiality::LocalOnly||p.item.category!=Category::Attachment
+            ||!crate::valid_item(&p.item){return Err(LedgerError::Stale);}
+        let item=p.into_item();
+        let key=(item.id.clone(),item.content);
+        active.push(item.id.clone());
+        if items.insert(item.id.clone(),item).is_some(){
+            return Err(LedgerError::Context(crate::Error::Duplicate));
+        }
+        if let Some(r)=receipts.iter_mut().find(|r|&r.source==lease.source()){
+            r.items.push(key);
+        }else{
+            receipts.push(Attached{scope:ledger.scope.clone(),source:lease.source().clone(),items:vec![key]});
+        }
+    }
+    let next=crate::snapshot(&ledger.scope,ledger.binding,ledger.budget,
+        ledger.next_revision().map_err(LedgerError::Context)?,active,&items,None)
+        .map_err(LedgerError::Context)?;
+    if receipts.iter().any(|r|!authorized(&r.source)){return Err(LedgerError::Denied);}
+    ledger.items=items;ledger.current=next;ledger.receipt=None;ledger.undo=None;
+    Ok(receipts)
+}
