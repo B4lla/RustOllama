@@ -159,3 +159,8 @@ Se trasladan desde `0c0386c` el decodificador SSE, las medidas nativas prefill/d
 ### F20: extracción del launcher RPC
 
 Runner worker/coordinador y comparación local/distribuida desde `0c0386c`, con trazas previas al prompt y cierre gestionado. Se promueve el proxy loopback de la PR #29 como dependencia mínima del runner, sin cambiar su contenido. `rpc-lab-runner` opt-in. La PR #29 sigue siendo propietaria de las extensiones de transporte y fixtures SSH. No se ha compilado ni probado esta extracción.
+
+
+### F20: fixtures del runner extraído
+
+Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, la guía y el job reproducible de CI con revisión upstream fijada. No se han ejecutado durante la edición. No prueba dos máquinas físicas ni integración con el daemon.
