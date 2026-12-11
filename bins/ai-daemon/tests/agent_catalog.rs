@@ -545,6 +545,50 @@ fn catalog_status(dir: &Path, args: &[&str]) -> Result<Value, Box<dyn Error>> {
     )?)?)?)
 }
 
+fn bound_status_instance() -> Result<tempfile::TempDir, Box<dyn Error>> {
+    let dir = directory()?;
+    for (verb, args) in [
+        ("init", vec![]),
+        ("bind-local-owner", vec!["owner"]),
+        ("lab-create-workspace", vec!["workspace"]),
+        ("lab-create-project", vec!["project", "workspace"]),
+        ("lab-create-chat", vec!["chat"]),
+        ("lab-create-chat", vec!["other"]),
+        ("lab-bind-project", vec!["chat", "project"]),
+        ("lab-bind-project", vec!["other", "project"]),
+    ] {
+        good(
+            Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+                .arg(verb)
+                .arg(dir.path())
+                .args(args)
+                .output()?,
+        )?;
+    }
+    Ok(dir)
+}
+
+fn owner_status(instance: &Path, chat: &str, catalog: &Path, args: &[&str]) -> io::Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("subagents")
+        .arg(instance)
+        .arg(chat)
+        .arg(catalog)
+        .arg("status")
+        .args(args)
+        .output()
+}
+
+fn owner_status_json(
+    instance: &Path,
+    catalog: &Path,
+    args: &[&str],
+) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_str(&good(owner_status(
+        instance, "chat", catalog, args,
+    )?)?)?)
+}
+
 #[test]
 fn status_is_paginated_scoped_and_contains_only_archive_metadata() -> TestResult {
     use ai_daemon::agent_catalog::record_history;
@@ -2309,6 +2353,7 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
 
+    let instance = bound_status_instance()?;
     let dir = directory()?;
     good(result(dir.path(), "init", "owner", &[], None)?)?;
     let (files, runtime, model) = crash_gguf_files()?;
@@ -2364,7 +2409,16 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
         .find_map(|line| line.strip_prefix("Task: "))
         .ok_or_else(|| io::Error::other("native client did not receive a task id"))?;
     let selector = ["--run", run_key, "--task", task_id];
-    let detail = catalog_status(dir.path(), &selector)?;
+    let detail = owner_status_json(instance.path(), dir.path(), &selector)?;
+    assert_eq!(detail, catalog_status(dir.path(), &selector)?);
+    let intent = owner_status_json(instance.path(), dir.path(), &["--agent", "reader"])?;
+    assert_eq!(intent["tasks"][0]["source"], "dispatch_intent");
+    assert!(intent["tasks"][0]["reported_tokens"].is_null());
+    assert!(
+        !owner_status(instance.path(), "other", dir.path(), &selector)?
+            .status
+            .success()
+    );
     assert_eq!(detail["view"], "task");
     assert_eq!(detail["task"]["source"], "dispatch_intent");
     assert!(detail["task"]["outcome"].is_null());
@@ -2395,13 +2449,24 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     output
         .checkpoint_reviewed(&mut gateway, now(), &live)
         .map_err(core_error)?;
-    let reviewed = catalog_status(dir.path(), &selector)?;
+    let reviewed = owner_status_json(instance.path(), dir.path(), &selector)?;
+    let thread = owner_status_json(instance.path(), dir.path(), &["--agent", "reader"])?;
+    assert_eq!(thread["tasks"][0]["run_key"], run_key);
+    assert_eq!(thread["tasks"][0]["source"], "task_receipt");
+    assert_eq!(thread["tasks"][0]["reported_tokens"], 8);
+    assert_eq!(thread["usage"]["reported_tokens"], 8);
+    assert_eq!(thread["usage"]["tasks_with_reported_tokens"], 1);
     assert_eq!(reviewed["task"]["source"], "task_receipt");
     assert_eq!(reviewed["task"]["reported_tokens"], 8);
     assert_eq!(reviewed["task"]["outcome"], "accepted");
     let archive = gateway.seal_history(now(), &live).map_err(core_error)?;
     agent_catalog::record_history(dir.path(), &live.session.scope, &archive)?;
-    let archived = catalog_status(dir.path(), &selector)?;
+    let archived = owner_status_json(instance.path(), dir.path(), &selector)?;
+    let thread = owner_status_json(instance.path(), dir.path(), &["--agent", "reader"])?;
+    assert_eq!(thread["tasks"][0]["source"], "archive");
+    assert_eq!(thread["usage"]["reported_tokens"], 8);
+    assert_eq!(thread["usage"]["tasks_with_reported_tokens"], 1);
+    assert!(thread["tasks"][0].get("result_evidence").is_none());
     assert_eq!(archived["task"]["source"], "archive");
     assert_eq!(archived["task"]["reported_tokens"], 8);
     assert!(archived["task"].get("result_evidence").is_none());
@@ -2953,5 +3018,143 @@ fn bound_conversation_can_create_change_and_remove_subagent_profiles() -> TestRe
     );
     assert!(!change("other", &["list"], None)?.status.success());
     assert!(!profiles.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+#[test]
+fn bound_agent_history_pages_within_one_run_without_a_current_profile() -> TestResult {
+    use ai_agent_core::delegation::{
+        Access, Agent, Delegation, Limits, Model, Role, Task, orchestration::Coordinator,
+    };
+    use ai_daemon::agent_catalog::record_history;
+    use ai_domain::RunId;
+    use std::collections::BTreeSet;
+
+    let instance = bound_status_instance()?;
+    let dir = directory()?;
+    let catalog = dir.path();
+    good(result(catalog, "init", "owner", &[], None)?)?;
+    let scope = host_scope()?;
+    let run = RunId::parse("many-tasks")?;
+    let dag = Delegation::new(
+        scope.clone(),
+        run.clone(),
+        Limits {
+            tasks: 40,
+            parallel: 2,
+            tokens: 100,
+            deadline_ms: 100,
+            result_bytes: 256,
+        },
+        BTreeSet::new(),
+        Access::ReadOnly,
+        ["reader", "other"]
+            .into_iter()
+            .map(|id| Agent {
+                id: id.into(),
+                role: Role::Reviewer,
+                model: Model::Local {
+                    model: "fixture".into(),
+                },
+                tools: BTreeSet::new(),
+                access: Access::ReadOnly,
+            })
+            .collect(),
+    )
+    .map_err(core_error)?;
+    let mut coordinator = Coordinator::new(dag, [63; 32]).map_err(core_error)?;
+    // The test represents reviewed history, not live provider tasks.
+    for i in 0..35 {
+        coordinator
+            .submit_batch(
+                &scope,
+                &run,
+                vec![Task {
+                    id: format!("task_{i:02}"),
+                    agent: if i == 16 { "other" } else { "reader" }.into(),
+                    goal: "private task text".into(),
+                    acceptance: "private criteria".into(),
+                    snapshot: [7; 32],
+                    dependencies: vec![],
+                    tools: BTreeSet::new(),
+                    access: Access::ReadOnly,
+                    tokens: 1,
+                    deadline_ms: 80,
+                }],
+            )
+            .map_err(core_error)?;
+    }
+    coordinator.cancel_all(&scope, &run).map_err(core_error)?;
+    let archive = coordinator.seal_history(&scope, &run).map_err(core_error)?;
+    record_history(catalog, &scope, &archive)?;
+    let before = fs::read(catalog.join("delegation-history.v1.json"))?;
+
+    let first = owner_status_json(instance.path(), catalog, &["--agent", "reader"])?;
+    let key = first["next_after"]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run cursor"))?;
+    let task = first["next_after"]["task"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing task cursor"))?;
+    let second = owner_status_json(
+        instance.path(),
+        catalog,
+        &["--agent", "reader", "--after", key, task],
+    )?;
+    assert_eq!(first["view"], "agent");
+    assert_eq!(first["tasks"].as_array().map(Vec::len), Some(32));
+    assert_eq!(first["tasks"][31]["task"], "task_32");
+    assert_eq!(second["tasks"].as_array().map(Vec::len), Some(2));
+    assert_eq!(second["tasks"][0]["task"], "task_33");
+    assert_eq!(second["tasks"][1]["task"], "task_34");
+    assert!(second["next_after"].is_null());
+    assert_eq!(first["usage"], second["usage"]);
+    assert_eq!(first["usage"]["tasks_without_reported_tokens"], 34);
+    assert_eq!(first["usage"]["tasks_with_reported_tokens"], 0);
+    assert!(first["usage"]["reported_tokens"].is_null());
+    assert_eq!(
+        owner_status_json(instance.path(), catalog, &["--agent", "other"])?["tasks"][0]["task"],
+        "task_16",
+    );
+    let all: BTreeSet<_> = [&first, &second]
+        .into_iter()
+        .filter_map(|view| view["tasks"].as_array())
+        .flatten()
+        .filter_map(|row| row["task"].as_str())
+        .collect();
+    assert_eq!(all.len(), 34);
+    assert!(!all.contains("task_16"));
+    assert!(!first.to_string().contains("private task text"));
+    assert!(
+        !owner_status(
+            instance.path(),
+            "chat",
+            catalog,
+            &["--agent", "reader", "--after", key]
+        )?
+        .status
+        .success()
+    );
+    assert!(
+        !owner_status(instance.path(), "other", catalog, &["--agent", "reader"])?
+            .status
+            .success()
+    );
+    good(
+        Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg("lab-delete-chat")
+            .arg(instance.path())
+            .args(["chat", "--confirm"])
+            .output()?,
+    )?;
+    assert!(
+        !owner_status(instance.path(), "chat", catalog, &["--agent", "reader"])?
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read(catalog.join("delegation-history.v1.json"))?,
+        before
+    );
     Ok(())
 }

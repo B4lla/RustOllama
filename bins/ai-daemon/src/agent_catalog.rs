@@ -26,7 +26,7 @@ use std::{
 
 mod process;
 pub mod profiles;
-mod status;
+pub mod status;
 use process::{Observation, ProcessPair};
 
 const DATA: &str = "agent-catalog.v1.json";
@@ -46,7 +46,7 @@ const HELP: &str = "ai-daemon lab-agent-catalog init <private-dir> <owner> <work
 ai-daemon lab-agent-catalog show <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog history <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog recovery <private-dir> <owner> <workspace> <project> <chat>
-ai-daemon lab-agent-catalog status <private-dir> <owner> <workspace> <project> <chat> [--after <run-key> | --run <run-key> [--task <task-id>]]
+ai-daemon lab-agent-catalog status <private-dir> <owner> <workspace> <project> <chat> [--after <run-key> | --run <run-key> [--task <task-id>] | --agent <id> [--after <run-key> <task-id>]]
 ai-daemon lab-agent-catalog reconcile-reboot <private-dir> <owner> <workspace> <project> <chat> <challenge> --confirm-previous-host-stopped
 ai-daemon lab-agent-catalog create|update <private-dir> <owner> <workspace> <project> <chat> <expected-revision>
 ai-daemon lab-agent-catalog remove <private-dir> <owner> <workspace> <project> <chat> <expected-revision> <agent-id> --confirm
@@ -772,7 +772,7 @@ enum Change {
     Profiles(profiles::ProfileChange),
     History,
     Recovery,
-    Status(status::Query),
+    Status(status::StatusQuery),
     ReconcileReboot(String),
 }
 
@@ -806,21 +806,7 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
         ),
         (Some("history"), []) => Change::History,
         (Some("recovery"), []) => Change::Recovery,
-        (Some("status"), []) => Change::Status(status::Query::Index(None)),
-        (Some("status"), [flag, key]) if flag == "--after" => {
-            Change::Status(status::Query::Index(Some(status::key(key)?)))
-        }
-        (Some("status"), [run_flag, key, task_flag, task])
-            if run_flag == "--run" && task_flag == "--task" =>
-        {
-            Change::Status(status::Query::Task(
-                status::key(key)?,
-                status::task_id(task)?,
-            ))
-        }
-        (Some("status"), [flag, key]) if flag == "--run" => {
-            Change::Status(status::Query::Run(status::key(key)?))
-        }
+        (Some("status"), _) => Change::Status(status::StatusQuery::parse(input)?),
         (Some("reconcile-reboot"), [challenge, flag])
             if flag == "--confirm-previous-host-stopped" =>
         {
@@ -868,7 +854,7 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
             Ok(true)
         }
         Change::Status(query) => {
-            status::print(dir, uid, &scope, query)?;
+            println!("{}", query.render(dir, uid, &scope)?);
             Ok(true)
         }
         Change::ReconcileReboot(challenge) => {

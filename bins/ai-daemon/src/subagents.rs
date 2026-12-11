@@ -1,6 +1,6 @@
 //! Local owner-facing subagent configuration, not an execution endpoint.
 use crate::parse_id;
-use ai_daemon::agent_catalog::profiles::ProfileChange;
+use ai_daemon::agent_catalog::{profiles::ProfileChange, status::StatusQuery};
 use ai_domain::Conversation;
 use ai_persistence::{Instance, StoreError};
 use ai_tool_broker::Scope;
@@ -9,9 +9,15 @@ use std::{ffi::OsString, path::Path};
 const HELP: &str = "ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> init|list
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> create|update <expected-revision>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> remove <expected-revision> <agent-id> --confirm
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> status [--after <run-key> | --run <run-key> [--task <task-id>] | --agent <id> [--after <run-key> <task-id>]]
 Linux offline. Use a separate, existing private catalog directory per chat.
 create and update read one AgentProfile JSON from stdin. No tasks are started.
 ";
+
+enum Action {
+    Profile(ProfileChange),
+    Status(StatusQuery),
+}
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [cmd, args @ ..] = args else {
@@ -27,7 +33,15 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     let [dir, chat, catalog, action, input @ ..] = args else {
         return Err(StoreError::InvalidEvent.into());
     };
-    let change = ProfileChange::parse(action, input, std::io::stdin().lock())?;
+    let action = if action == "status" {
+        Action::Status(StatusQuery::parse(input)?)
+    } else {
+        Action::Profile(ProfileChange::parse(
+            action,
+            input,
+            std::io::stdin().lock(),
+        )?)
+    };
     let chat = parse_id::<Conversation>(chat)?;
     let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
     let uid = ai_ipc::linux::local_uid()?;
@@ -43,8 +57,12 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
             project: Some(project.project),
             conversation: Some(chat),
         };
-        let response = change.apply(Path::new(catalog), &scope)?;
-        Ok::<_, Box<dyn std::error::Error>>(serde_json::to_string(&response)?)
+        let catalog = Path::new(catalog);
+        let response = match action {
+            Action::Profile(change) => serde_json::to_string(&change.apply(catalog, &scope)?)?,
+            Action::Status(query) => query.read(catalog, &scope)?,
+        };
+        Ok::<_, Box<dyn std::error::Error>>(response)
     }
     .await;
     db.close().await;
