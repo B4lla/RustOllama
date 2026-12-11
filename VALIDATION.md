@@ -418,3 +418,8 @@ Se preservan los nuevos cambios de contexto de develop 599c748 y se reconcilian 
 ### F23: lockfile tras integración F09
 
 Se incorpora la corrección F20 db57260 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153650027 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23, incluido TLS. Se mantienen los gates --locked. CI de compilación pendiente.
+
+
+### Integración: formato y Clippy heredados de F09
+
+Se propaga íntegramente el formato mecánico de 41 archivos de F09 (3f0cb93) y el ajuste Clippy de F20 (3e81f7a), sin cambiar APIs ni gates globales. Se cotejan los manifiestos de origen antes del traslado y se actualizan los hashes. El helper Git solo se compila con su feature consumidora; cuatro excepciones locales de too_many_arguments conservan explícitos los argumentos de los contratos de confianza. CI pendiente.
