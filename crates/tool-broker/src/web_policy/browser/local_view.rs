@@ -116,6 +116,10 @@ impl Document {
         })
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.content.len()
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }

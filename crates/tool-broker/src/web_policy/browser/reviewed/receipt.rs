@@ -240,3 +240,35 @@ pub(super) fn local_source(
         },
     ))
 }
+
+/// Host-reported loopback capture. The actual TCP owner check is the host's
+/// responsibility; this metadata does not authenticate a process or grant I/O.
+pub(super) fn loopback_source(
+    panel: Panel, port: u16, pid: u32, started: u64,
+) -> io::Result<(Panel, Origin, usize)> {
+    if port < 1024 || pid == 0 || pid > i32::MAX as u32
+        || started == 0 || started > i64::MAX as u64 {
+        return Err(failure("invalid loopback source identity"));
+    }
+    let mut documents = panel.documents();
+    let doc = documents.next().ok_or_else(|| failure("missing loopback source"))?;
+    if documents.next().is_some() {
+        return Err(failure("loopback capture must contain one source"));
+    }
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(64);
+    for b in doc.hash() {
+        let _ = write!(hash, "{b:02x}");
+    }
+    let bytes = doc.byte_len();
+    let metadata = json!({
+        "type":"imported_loopback_source","trust":"untrusted_data",
+        "authenticity":"host_reported_not_authenticated",
+        "url":format!("http://127.0.0.1:{port}/{}",doc.path()),
+        "path":doc.path(),"render_kind":doc.kind().label(),"port":port,
+        "pid":pid,"started_utc_ticks":started,"document_sha256":hash,
+        "extraction_status":"not_applicable","fragment_count":0
+    });
+    drop(documents);
+    Ok((panel, Origin { metadata, fragments: Vec::new() }, bytes))
+}

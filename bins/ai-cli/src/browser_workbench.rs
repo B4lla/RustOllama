@@ -5,7 +5,7 @@ use crate::browser_local::{failure, read_file, root, sha};
 use ai_domain::{ConversationId, OwnerId, WorkspaceId};
 use ai_tool_broker::Scope;
 use ai_tool_broker::web_policy::browser::{
-    local_view::{MAX_FILE_BYTES, RenderKind},
+    local_view::{MAX_FILE_BYTES, Panel, RenderKind},
     reviewed::{MAX_RECEIPT_BYTES, workbench::Workbench},
 };
 use serde::Deserialize;
@@ -51,6 +51,10 @@ enum Command {
     OnlineSearch { endpoint: String, query: String },
     OnlineResult { index: usize },
     OnlineReload,
+    OwnedLocalhost { port: u16, route: String, pid: u32, started_utc_ticks: u64, sha256: String },
+    ReloadLocalhost { sha256: String },
+    PreviewFrame { start: usize },
+    StaticFrame,
 }
 
 fn checked_file(root: &Path, path: &str, hash: &str, limit: usize) -> io::Result<Vec<u8>> {
@@ -64,6 +68,9 @@ fn kind(label: &str) -> io::Result<RenderKind> {
 
 // The session owner chooses this transport at startup, not through JSONL.
 trait Transport {
+    fn loopback(&mut self, _: u16, _: &str, _: u32, _: u64, _: &str) -> io::Result<Panel> {
+        Err(failure("owned localhost not enabled"))
+    }
     fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>>;
     fn search(&mut self, endpoint: &str, query: &str) -> io::Result<Vec<u8>>;
 }
@@ -84,6 +91,11 @@ struct Graphical<'a> {
 }
 #[cfg(windows)]
 impl Transport for Graphical<'_> {
+    fn loopback(&mut self, port: u16, route: &str, pid: u32, started: u64, hash: &str) -> io::Result<Panel> {
+        let review = crate::browser_loopback::Review::new(OsStr::new(&port.to_string()), OsStr::new(route), OsStr::new(hash))?;
+        let owner = crate::browser_owner::OwnerCheck::new(self.exe, self.hash, OsStr::new(&pid.to_string()), OsStr::new(&started.to_string()))?;
+        review.capture_owned(&owner)
+    }
     fn page(&mut self, url: &str, media: &str) -> io::Result<Vec<u8>> {
         let html = match media {
             "text/html" => true,
@@ -160,6 +172,8 @@ fn dispatch(
     }
     let next = match request.command {
         Tabs => return model.tabs_view(scope, rev),
+        PreviewFrame { start } => return model.preview_frame(scope, rev, start),
+        StaticFrame => return model.static_frame(scope, rev),
         Page { start, count } => return model.page(scope, rev, start, count),
         FindSource { query } => return model.find_source(scope, rev, &query),
         Excerpt { start, count } => return model.excerpt(scope, rev, start, count),
@@ -197,6 +211,25 @@ fn dispatch(
             let kind = kind(&label)?;
             let bytes = checked_file(root, &path, &sha256, MAX_FILE_BYTES)?;
             model.reload_local(scope, rev, &path, kind, &bytes, &sha256)?
+        }
+        OwnedLocalhost { port, route, pid, started_utc_ticks, sha256 } => {
+            let panel = transport.loopback(port, &route, pid, started_utc_ticks, &sha256)?;
+            model.import_loopback(scope, rev, panel, port, pid, started_utc_ticks)?
+        }
+        ReloadLocalhost { sha256 } => {
+            let view = model.view(scope, rev)?;
+            let origin = &view["origin"];
+            if origin["type"] != "imported_loopback_source" {
+                return Err(failure("no owned localhost source to reload"));
+            }
+            let port = origin["port"].as_u64().and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| failure("missing loopback port"))?;
+            let pid = origin["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| failure("missing loopback owner"))?;
+            let started = origin["started_utc_ticks"].as_u64()
+                .ok_or_else(|| failure("missing loopback owner start"))?;
+            let panel = transport.loopback(port, field(origin, "path")?, pid, started, &sha256)?;
+            model.reload_loopback(scope, rev, panel, port, pid, started)?
         }
         OnlinePage { url, media } => {
             let (bytes, hash) = page_receipt(transport, &url, &media)?;

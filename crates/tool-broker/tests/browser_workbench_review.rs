@@ -173,3 +173,30 @@ fn context_handoff_requires_exact_single_use_ask_and_current_revision()
     );
     Ok(())
 }
+
+#[test]
+fn loopback_history_and_static_frames_keep_origin_and_revision() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_tool_broker::web_policy::browser::local_view::{Document, Panel, RenderKind};
+    let scope = scope("alpha")?;
+    let make = |text: &str| -> Result<Panel, io::Error> {
+        let doc = Document::reviewed("index.html".into(), RenderKind::CodeSource,
+            text.as_bytes().to_vec(), digest(text.as_bytes())).map_err(|e| io::Error::other(e.code()))?;
+        Panel::load(vec![doc]).map_err(|e| io::Error::other(e.code()))
+    };
+    let mut model = Workbench::new(scope.clone());
+    let rev = model.import_loopback(&scope, 0, make("<p>one</p>")?, 8080, 42, 100)?;
+    assert_eq!(model.view(&scope, rev)?["origin"]["url"], "http://127.0.0.1:8080/index.html");
+    assert_eq!(model.excerpt(&scope, rev, 1, 1)?["type"], "imported_loopback_excerpt");
+    assert_eq!(model.preview_frame(&scope, rev, 1)?["type"], "inert_local_source");
+    assert_eq!(model.static_frame(&scope, rev)?["source"], "<p>one</p>");
+    assert!(model.reload_loopback(&scope, rev, make("<p>two</p>")?, 8080, 43, 100).is_err());
+    assert_eq!(model.revision(), rev);
+    let next = model.reload_loopback(&scope, rev, make("<p>two</p>")?, 8080, 42, 100)?;
+    assert!(model.preview_frame(&scope, rev, 1).is_err());
+    assert_eq!(model.static_frame(&scope, next)?["source"], "<p>two</p>");
+    let other = model.import_local(&scope, next, "index.html", RenderKind::CodeSource,
+        b"<p>local</p>", &hex(b"<p>local</p>"))?;
+    let back = model.back(&scope, other)?;
+    assert_eq!(model.view(&scope, back)?["origin"]["pid"], 42);
+    Ok(())
+}

@@ -80,6 +80,10 @@ impl Snapshot {
                 let m = origin.metadata();
                 if m["type"] == "imported_local_source" {
                     json!({"kind":"local","path":m["path"],"render_kind":m["render_kind"]})
+                } else if m["type"] == "imported_loopback_source" {
+                    json!({"kind":"loopback","url":m["url"],"path":m["path"],
+                        "render_kind":m["render_kind"],"pid":m["pid"],
+                        "started_utc_ticks":m["started_utc_ticks"]})
                 } else {
                     json!({"kind":"remote","url":m["url"],"media":m["media"]})
                 }
@@ -302,6 +306,27 @@ impl Workbench {
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
         self.navigate_snapshot(Snapshot::local_page(path, kind, bytes, hash)?, bytes.len())
+    }
+
+    /// Import a bounded capture from the trusted host. No socket I/O here.
+    pub fn import_loopback(
+        &mut self, scope: &Scope, revision: u64,
+        panel: crate::web_policy::browser::local_view::Panel,
+        port: u16, pid: u32, started: u64,
+    ) -> io::Result<u64> {
+        self.check(scope, revision)?;
+        let (panel, origin, bytes) = receipt::loopback_source(panel, port, pid, started)?;
+        self.navigate_snapshot(Snapshot::from_page(panel, origin)?, bytes)
+    }
+
+    pub fn reload_loopback(
+        &mut self, scope: &Scope, revision: u64,
+        panel: crate::web_policy::browser::local_view::Panel,
+        port: u16, pid: u32, started: u64,
+    ) -> io::Result<u64> {
+        self.check(scope, revision)?;
+        let (panel, origin, bytes) = receipt::loopback_source(panel, port, pid, started)?;
+        self.reload_snapshot(Snapshot::from_page(panel, origin)?, bytes)
     }
 
     pub fn reload_local(

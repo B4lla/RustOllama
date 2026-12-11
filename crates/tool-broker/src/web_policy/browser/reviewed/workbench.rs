@@ -124,6 +124,51 @@ impl Workbench {
         }))
     }
 
+    /// Frame for the isolated presentation process; no URL or host authority.
+    pub fn preview_frame(&self, scope: &Scope, revision: u64, start: usize) -> io::Result<Value> {
+        self.check(scope, revision)?;
+        let Some(Snapshot::Page { panel, tab, .. }) = &self.snapshot else {
+            return Err(failure("no reviewed page"));
+        };
+        let page = panel.page(*tab, start, 32).map_err(|e| failure(e.code()))?;
+        let frame = json!({
+            "schema":1,"type":"inert_local_source","path":page.path,
+            "kind":page.kind.label(),"total_lines":page.total_lines,
+            "lines":page.lines.into_iter().map(|l|json!({
+                "line":l.number,"text":l.text,"clipped":l.clipped
+            })).collect::<Vec<_>>()
+        });
+        if serde_json::to_vec(&frame)?.len() > 262_000 {
+            return Err(failure("preview frame too large"));
+        }
+        Ok(frame)
+    }
+
+    /// Only local files and host-owned loopback captures qualify for the
+    /// restricted static renderer. Remote receipt HTML remains source-only.
+    pub fn static_frame(&self, scope: &Scope, revision: u64) -> io::Result<Value> {
+        self.check(scope, revision)?;
+        let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
+            return Err(failure("no reviewed page"));
+        };
+        let metadata = origin.metadata();
+        if metadata["type"] != "imported_local_source"
+            && metadata["type"] != "imported_loopback_source" {
+            return Err(failure("remote receipt is source only"));
+        }
+        let path = metadata["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
+        let hash = metadata["document_sha256"].as_str()
+            .ok_or_else(|| failure("missing source digest"))?;
+        let source = panel.static_source(*tab, path, super::sha(hash)?)
+            .map_err(|e| failure(e.code()))?;
+        let frame = json!({"schema":1,"type":"reviewed_static_html",
+            "path":path,"sha256":hash,"source":source});
+        if serde_json::to_vec(&frame)?.len() > 262_000 {
+            return Err(failure("preview frame too large"));
+        }
+        Ok(frame)
+    }
+
     /// Search the exact inert source, including local HTML, without evaluating it.
     pub fn find_source(&self, scope: &Scope, revision: u64, query: &str) -> io::Result<Value> {
         self.check(scope, revision)?;
@@ -160,6 +205,8 @@ impl Workbench {
         Ok(json!({
             "schema":1,"type":if metadata["type"] == "imported_local_source" {
                 "imported_local_excerpt"
+            } else if metadata["type"] == "imported_loopback_source" {
+                "imported_loopback_excerpt"
             } else {
                 "imported_remote_excerpt"
             },"trust":"untrusted_data","origin":metadata,
