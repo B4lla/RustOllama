@@ -17,6 +17,7 @@ mod run_sessions;
 mod settings;
 mod sessions;
 mod storage;
+mod structured_history;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
@@ -34,6 +35,7 @@ pub use sessions::SessionSummary;
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
+pub use structured_history::{StructuredArchive,StructuredArchiveKey,MAX_STRUCTURED_ARCHIVE_BYTES};
 
 use std::{error::Error, fmt, io};
 
