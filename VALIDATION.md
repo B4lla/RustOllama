@@ -155,3 +155,8 @@ en dos hosts y sus transportes no se validan en esta extracción.
 Linux, Rust 1.85.1: 92 pruebas del crate incluyendo F20 y los
 contratos de relay/mTLS en loopback, build, formato y Clippy estricto.
 Sin SSH real, red física ni medición de throughput en esta extracción.
+
+
+### F23: extracción de campaña de enlace
+
+Trasladados desde `0c0386c` el script de campaña, sus pruebas offline y la documentación; CI Linux ejecutará el contrato Python. El fixture de integración OpenSSH/CPU y el launcher que consume la herramienta siguen en #21. Sin ejecución de pruebas en esta extracción ni evidencia de LAN física.
