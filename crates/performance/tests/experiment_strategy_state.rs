@@ -325,7 +325,7 @@ fn kv_execution_rebuild_requires_replayed_history_and_new_generation()->Result<(
     let mut next=l;next.session.generation+=1;next.history=d(104);
     let r=c.rebuild(next,d(105),d(106),10,100,120)?;
     assert_eq!(c.lookup(0),Err(Error::Busy));
-    let a=c.allocate(0,64)?;c.allocated(ke::Allocated{request:a,page:page(0),receipt:d(107)})?;
+    let a=c.allocate_rebuild(0,64,101)?;c.allocated_rebuild(ke::Allocated{request:a,page:page(0),receipt:d(107)},102)?;
     c.rebuilt(ke::Rebuilt{request:r,history:next.history,replayed_tokens:10,elapsed_micros:50,
         receipt:d(108),quality_receipt:d(109)},110)?;
     assert_eq!(c.state(),ke::State::Open);assert_eq!(c.lookup(0)?,Some(page(0)));Ok(())
@@ -540,4 +540,46 @@ fn authenticated_pipeline_expiry_and_unauthenticated_commit_do_not_release_logit
     let t=p.dispatch(102,&mut a)?.ok_or(Error::Unknown)?;
     assert!(p.expire(120));assert!(!p.expire(121));assert_eq!(p.pending(),vec![t]);
     assert_eq!(p.complete(stage_receipt(t,100),121,&mut a),Err(Error::WrongState));Ok(())
+}
+
+#[test]
+fn kv_rebuild_expiry_retains_pending_pages_and_blocks_untimed_calls()->Result<(),Error>{
+    let l=layout();let mut c=ke::Controller::new(l,d(100))?;c.stop()?;
+    c.release(l.session,d(100),d(101),true)?;
+    let mut next=l;next.session.generation+=1;next.history=d(104);
+    let r=c.rebuild(next,d(105),d(106),10,100,120)?;
+    assert_eq!(c.allocate(0,64),Err(Error::WrongState));
+    let a=c.allocate_rebuild(0,64,101)?;
+    assert_eq!(c.expire_rebuild(120),Some(r));assert_eq!(c.expire_rebuild(121),None);
+    assert_eq!(c.pending_operations(),(vec![a],vec![],Some(r)));
+    assert_eq!(c.reserved_bytes()?,64);
+    assert_eq!(c.allocated_rebuild(ke::Allocated{request:a,page:page(0),receipt:d(107)},121),Err(Error::WrongState));
+    c.release(next.session,d(105),d(108),true)?;
+    assert_eq!(c.reserved_bytes()?,0);Ok(())
+}
+#[test]
+fn speculative_cycle_completion_requires_resync_and_expiry_fences()->Result<(),Error>{
+    let mut auth=SpecAuthority(true);
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),3,100,120)?;
+    let r=c.begin(100)?;let mut p=proposal();p.tokens.truncate(2);
+    c.drafted(se::Draft{request:r,proposal:p.clone(),receipt:d(101)},&mut auth,101)?;
+    let v=verification();
+    c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(102)},&mut auth,102)?;
+    assert!(c.expire(120));assert_eq!(c.pending(),Some(r));
+    assert!(matches!(c.into_completed(),Err(Error::Unconfirmed)));
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),3,100,120)?;
+    let r=c.begin(100)?;
+    c.drafted(se::Draft{request:r,proposal:p,receipt:d(101)},&mut auth,101)?;
+    c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(102)},&mut auth,102)?;
+    c.resynced(se::Resync{request:r,target_receipt:d(102),history:v.next_history,receipt:d(103)},&mut auth,103)?;
+    let done=c.into_completed()?;assert_eq!(done.counters().committed,3);
+    assert_eq!(done.reservation(),d(100));Ok(())
+}
+#[test]
+fn moe_verified_routing_requires_original_router_evidence()->Result<(),Error>{
+    let p=moe::Plan::new(moe_config(),&layers(),&pools(),&experts())?;
+    let r=routes();let c=route_context();
+    assert!(matches!(mr::verify_routing(&p,c,10,&r,&r,&observations(),&mut RouterAuthority(false)),Err(Error::Unconfirmed)));
+    let v=mr::verify_routing(&p,c,10,&r,&r,&observations(),&mut RouterAuthority(true))?;
+    assert_eq!(v.context(),c);assert_eq!(v.summary().report.activations,10);Ok(())
 }

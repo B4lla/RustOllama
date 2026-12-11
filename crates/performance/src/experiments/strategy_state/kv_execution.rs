@@ -46,11 +46,33 @@ impl Controller {
             seen:BTreeSet::new(),reservations:BTreeSet::from([reservation]),rebuild:None,state:State::Open})
     }
     pub fn state(&self)->State{self.state}
+    /// A missing callback never extends the reviewed reconstruction lease.
+    pub fn expire_rebuild(&mut self,now:u64)->Option<Rebuild>{
+        let r=self.rebuild?;
+        if self.state==State::Rebuilding&&(now<r.started_at||now>=r.deadline){
+            self.quarantine();return Some(r);
+        }
+        None
+    }
+    /// Exact outstanding operations for host reconciliation, never a release.
+    pub fn pending_operations(&self)->(Vec<Allocation>,Vec<Eviction>,Option<Rebuild>){
+        (self.pending.values().copied().collect(),self.evictions.values().copied().collect(),self.rebuild)
+    }
     pub fn reserved_bytes(&self)->Result<u64,Error>{
         self.lease.used_bytes().checked_add(self.pending_bytes).ok_or(Error::Overflow)
     }
     fn open_for_allocation(&self)->bool{matches!(self.state,State::Open|State::Rebuilding)}
     pub fn allocate(&mut self,index:u32,max_bytes:u64)->Result<Allocation,Error>{
+        // Untimed callers may allocate only in an already open generation.
+        if self.state!=State::Open{return Err(Error::WrongState);}
+        self.allocate_inner(index,max_bytes)
+    }
+    pub fn allocate_rebuild(&mut self,index:u32,max_bytes:u64,now:u64)->Result<Allocation,Error>{
+        if self.expire_rebuild(now).is_some(){return Err(Error::Unconfirmed);}
+        if self.state!=State::Rebuilding{return Err(Error::WrongState);}
+        self.allocate_inner(index,max_bytes)
+    }
+    fn allocate_inner(&mut self,index:u32,max_bytes:u64)->Result<Allocation,Error>{
         if !self.open_for_allocation(){return Err(Error::WrongState);}
         if max_bytes<self.layout.page_bytes||self.pending.contains_key(&index)
             ||self.lease.lookup(self.layout.session,self.layout.format,index)?.is_some(){
@@ -68,6 +90,15 @@ impl Controller {
         self.serial=serial;self.pending.insert(index,a);Ok(a)
     }
     pub fn allocated(&mut self,r:Allocated)->Result<(),Error>{
+        if self.state!=State::Open{return Err(Error::WrongState);}
+        self.ack_allocation(r)
+    }
+    pub fn allocated_rebuild(&mut self,r:Allocated,now:u64)->Result<(),Error>{
+        if self.expire_rebuild(now).is_some(){return Err(Error::Unconfirmed);}
+        if self.state!=State::Rebuilding{return Err(Error::WrongState);}
+        self.ack_allocation(r)
+    }
+    fn ack_allocation(&mut self,r:Allocated)->Result<(),Error>{
         if !self.open_for_allocation(){return Err(Error::WrongState);}
         let result=self.allocated_inner(r);
         if result.is_err(){self.quarantine();}
@@ -83,6 +114,15 @@ impl Controller {
     }
     /// Confirmed no-effect is distinct from a timeout. No replayed serial.
     pub fn allocation_absent(&mut self,a:Allocation,receipt:Digest)->Result<(),Error>{
+        if self.state!=State::Open{return Err(Error::WrongState);}
+        self.absent_inner(a,receipt)
+    }
+    pub fn allocation_absent_rebuild(&mut self,a:Allocation,receipt:Digest,now:u64)->Result<(),Error>{
+        if self.expire_rebuild(now).is_some(){return Err(Error::Unconfirmed);}
+        if self.state!=State::Rebuilding{return Err(Error::WrongState);}
+        self.absent_inner(a,receipt)
+    }
+    fn absent_inner(&mut self,a:Allocation,receipt:Digest)->Result<(),Error>{
         if !self.open_for_allocation(){return Err(Error::WrongState);}
         if self.pending.get(&a.index)!=Some(&a){self.quarantine();return Err(Error::Drift);}
         if !present(receipt)||self.seen.contains(&receipt){self.quarantine();return Err(Error::Unconfirmed);}

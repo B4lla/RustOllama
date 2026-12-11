@@ -65,3 +65,20 @@ pub fn compare(plan:&moe::Plan,c:Context,tokens:u64,reference:&[Route],candidate
     Ok(Summary{report,distinct_activated_experts:counts.len() as u64,
         per_token_weight_streaming:observations.iter().any(|o|o.per_token_remote_weights)})
 }
+
+/// Non-clone authenticated routing evidence; unlike Summary, callers cannot
+/// construct this directly from aggregate counts. No physical cleanup claim.
+#[derive(Debug)]
+pub struct VerifiedRouting {
+    context:Context,summary:Summary,target_1gbe:bool,
+}
+impl VerifiedRouting {
+    pub fn context(&self)->Context{self.context}
+    pub fn summary(&self)->Summary{self.summary}
+    pub fn target_1gbe(&self)->bool{self.target_1gbe}
+}
+pub fn verify_routing(plan:&moe::Plan,c:Context,tokens:u64,reference:&[Route],candidate:&[Route],
+    observations:&[moe::Observation],authority:&mut impl Authority)->Result<VerifiedRouting,Error>{
+    let summary=compare(plan,c,tokens,reference,candidate,observations,authority)?;
+    Ok(VerifiedRouting{context:c,summary,target_1gbe:plan.target_1gbe()})
+}

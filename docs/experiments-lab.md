@@ -216,3 +216,7 @@ El Controller data parallel ahora retiene IDs de request además de session/rese
 ### Pipeline y microbatching autenticados
 
 `pipeline::Authenticated` encapsula Scheduler sin referencia mutable externa. Revalida autoridad de reserva, plazo y reloj en cada operación, autentica input/dispatch/receipts/target commit/cleanup y expone pending/expire para detener tareas exactas. No libera activaciones/logits ante revocación, expiración ni recibos no autenticados. El Scheduler de bajo nivel sigue disponible para contratos offline. Tres pruebas escritas; nueve pruebas nuevas contando híbrido y prefill/decode, pendientes de CI. No existe aún ejecutor upstream de etapas en esta rama.
+
+### KV, speculative y MoE: evidencia de ejecución
+
+Durante reconstrucción KV se exige allocate_rebuild/allocated_rebuild/allocation_absent_rebuild con reloj del host; expire_rebuild fencea sin callback y pending_operations conserva operaciones exactas. Los métodos sin reloj se limitan a generación abierta. Cycle::into_completed entrega evidencia no construible externamente sólo tras target commit y draft resync completos; expire invalida ciclo pendiente y se conservan intents. moe_routing::verify_routing retorna evidencia no construible externamente del router original. Ninguna prueba acredita ejecución física. Tres tests nuevos escritos; CI anterior 46576a7 195 pruebas correctas por plataforma.

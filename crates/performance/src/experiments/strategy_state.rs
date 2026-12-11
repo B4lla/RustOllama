@@ -401,6 +401,7 @@ pub mod moe {
         }
         pub(super) fn cache_expert(&self, id: ExpertId) -> Option<Expert> { self.experts.get(&id).copied() }
         pub(super) fn cache_session(&self) -> Session { self.config.session }
+        pub(super) fn target_1gbe(&self)->bool { self.config.target_1gbe }
         pub(super) fn routing_layers(&self) -> Vec<Layer> { self.layers.values().copied().collect() }
         pub fn weight_bytes(&self, pool: Digest) -> Option<u64> {
             self.weight_bytes.get(&pool).copied()

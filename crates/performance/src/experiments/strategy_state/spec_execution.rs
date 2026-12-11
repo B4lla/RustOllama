@@ -30,6 +30,17 @@ pub trait Authority{
     fn target(&mut self,t:&Target)->bool;
     fn resync(&mut self,r:&Resync)->bool;
 }
+/// Produced only after all target-verified output was delivered following draft resync.
+#[derive(Debug)]
+pub struct Completed {
+    config:core::Configuration,reservation:Digest,history:Digest,counters:core::Counters,
+}
+impl Completed {
+    pub fn configuration(&self)->core::Configuration{self.config}
+    pub fn reservation(&self)->Digest{self.reservation}
+    pub fn history(&self)->Digest{self.history}
+    pub fn counters(&self)->core::Counters{self.counters}
+}
 pub struct Cycle{
     config:core::Configuration,core:core::Coordinator,reservation:Digest,history:Digest,
     output_limit:u64,deadline:u64,next:u64,state:State,pending:Option<Request>,
@@ -51,9 +62,28 @@ impl Cycle{
     pub fn counters(&self)->core::Counters{self.core.counters()}
     /// Tokens actually released by resynced(), not merely target-committed.
     pub fn delivered_tokens(&self)->u64{self.delivered}
+    pub fn expire(&mut self,now:u64)->bool{
+        if matches!(self.state,State::Ready|State::Drafting|State::Verifying|State::Resyncing)
+            &&(now<self.last_clock||now>=self.deadline){
+            let _=self.core.stop();self.state=State::Unknown;self.verified=None;return true;
+        }
+        false
+    }
+    pub fn pending(&self)->Option<Request>{self.pending}
+    /// Consume the cycle: a partial, lost or unresynced cycle is never evidence
+    /// of successful speculative decoding. Physical cleanup is still external.
+    pub fn into_completed(self)->Result<Completed,Error>{
+        let counters=self.core.counters();
+        if self.state!=State::Complete||self.pending.is_some()||self.verified.is_some()
+            ||self.delivered==0||self.delivered!=counters.committed||counters.proposed==0
+            ||counters.accepted>counters.proposed||counters.coordination_micros==0{
+            return Err(Error::Unconfirmed);
+        }
+        Ok(Completed{config:self.config,reservation:self.reservation,history:self.history,counters})
+    }
     pub fn begin(&mut self,now:u64)->Result<Request,Error>{
         if self.state!=State::Ready{return Err(Error::Busy);}
-        if now<self.last_clock||now>=self.deadline{return Err(Error::WrongState);}
+        if self.expire(now){return Err(Error::WrongState);}
         let remaining=self.output_limit.checked_sub(self.core.counters().committed).ok_or(Error::Overflow)?;
         if remaining==0{self.state=State::Complete;return Err(Error::WrongState);}
         // Reserve room for target correction/bonus; a target may omit bonus.
@@ -66,7 +96,7 @@ impl Cycle{
         if self.state!=State::Drafting{return Err(Error::WrongState);}
         if self.pending!=Some(d.request)||now<self.last_clock||now>=self.deadline||d.proposal.tokens.len()>d.request.max_proposal
             ||!present(d.receipt)||!present(d.proposal.evidence)||self.seen.contains(&d.receipt)
-            ||self.seen.contains(&d.proposal.evidence)||!authority.draft(&d){
+            ||d.receipt==d.proposal.evidence||self.seen.contains(&d.proposal.evidence)||!authority.draft(&d){
             self.state=State::Unknown;return Err(Error::Unconfirmed);
         }
         let p=d.proposal;
@@ -81,7 +111,7 @@ impl Cycle{
             .ok_or(Error::Overflow)?;
         if self.pending!=Some(t.request)||now<self.last_clock||now>=self.deadline||count==0||count>t.request.remaining
             ||!present(t.target_receipt)||!present(t.verification.receipt)||self.seen.contains(&t.target_receipt)
-            ||self.seen.contains(&t.verification.receipt)||!authority.target(&t){
+            ||t.target_receipt==t.verification.receipt||self.seen.contains(&t.verification.receipt)||!authority.target(&t){
             self.state=State::Unknown;return Err(Error::Unconfirmed);
         }
         let next_history=t.verification.next_history;
