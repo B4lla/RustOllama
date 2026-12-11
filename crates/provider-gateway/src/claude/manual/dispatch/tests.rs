@@ -272,7 +272,7 @@ mod ipc_wire{
     use super::*;
     use super::super::control::{Control,Principal,wire as w};
     type Controller=Control<AuthorizedHost<Mock,Source>>;
-    struct Auth{now:Rc<Cell<u64>>,count:usize,denied:bool,foreign:bool,expired:bool,replay:bool,wrong_epoch:bool,wrong_account:bool}
+    struct Auth{now:Rc<Cell<u64>>,count:usize,denied:bool,foreign:bool,expired:bool,replay:bool,wrong_epoch:bool,wrong_account:bool,wrong_review:bool,last_intent:Option<w::Intent>}
     impl w::Authority for Auth{
         fn now_ms(&self)->Result<u64,w::Error>{Ok(self.now.get())}
         fn authenticate_local_human(&mut self,_:&Principal)->Result<(),w::Error>{
@@ -280,7 +280,14 @@ mod ipc_wire{
         }
         fn authorize(&mut self,intent:&w::Intent)->Result<w::Grant,w::Error>{
             self.count+=1;
+            self.last_intent=Some(intent.clone());
             let mut bound=intent.clone();
+            if self.wrong_review{
+                match &mut bound.reviewed{
+                    w::ReviewedTarget::Proposed(v)=>v.valid_until_ms-=1,
+                    w::ReviewedTarget::Session(p)=>p.review.expires_at_ms-=1,
+                }
+            }
             if self.foreign{bound.sequence+=1;}
             if self.wrong_epoch{bound.worker_epoch=EpochId::parse("different-worker").unwrap();}
             if self.wrong_account{bound.account.account=AccountId::parse("different-account").unwrap();}
@@ -296,7 +303,7 @@ mod ipc_wire{
         let p=Principal{owner:account().verified.account.key.owner,connection:ev("local-connection")};
         let c=Control::new(f.dispatcher,EpochId::parse("wire-epoch").unwrap(),1).unwrap();
         let connection=w::Connection::new(p,1);
-        let auth=Auth{now,count:0,denied:false,foreign:false,expired:false,replay:false,wrong_epoch:false,wrong_account:false};
+        let auth=Auth{now,count:0,denied:false,foreign:false,expired:false,replay:false,wrong_epoch:false,wrong_account:false,wrong_review:false,last_intent:None};
         (f._d,c,connection,auth,f.state)
     }
     fn message(seq:u64,action:serde_json::Value)->Vec<u8>{
@@ -389,6 +396,35 @@ mod ipc_wire{
         a.wrong_epoch=false;a.wrong_account=true;
         assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"open"})),Err(w::Error::Denied));
         assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn broker_sees_exact_private_target_and_review(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        let opened=a.last_intent.as_ref().unwrap();
+        assert!(matches!(&opened.reviewed,w::ReviewedTarget::Proposed(v) if v==&account().verified));
+        a.now.set(3);
+        call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})).unwrap();
+        let confirmed=a.last_intent.as_ref().unwrap();
+        assert!(matches!(&confirmed.reviewed,w::ReviewedTarget::Session(p) if
+            p.review.verified==account().verified&&p.review.expires_at_ms==20&&p.isolation.evidence==ev("platform")));
+        a.now.set(4);
+        call(&mut c,&mut conn,&mut a,3,serde_json::json!({"op":"resume","session":key})).unwrap();
+        assert!(matches!(&a.last_intent.as_ref().unwrap().reviewed,w::ReviewedTarget::Session(p) if p.review.verified==account().verified));
+        assert_eq!(state.borrow().resume,1);
+    }
+    #[test]
+    fn modified_private_review_is_not_an_authorization(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(3);a.wrong_review=true;
+        assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})),Err(w::Error::Denied));
+        assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn expired_review_never_invokes_confirmation_broker(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(20);
+        assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})),Err(w::Error::Expired));
+        assert_eq!(a.count,1);assert_eq!(state.borrow().prepare,0);
     }
     #[test]
     fn status_withdraws_expired_preview_without_claiming_input(){

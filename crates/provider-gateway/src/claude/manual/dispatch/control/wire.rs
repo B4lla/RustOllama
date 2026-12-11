@@ -5,7 +5,8 @@
 //! scheduled or remote-node messages to this adapter.
 use super::{Control,Error as ControlError,Principal,SessionKey,Snapshot,Stage};
 use super::super::Host;
-use super::super::super::{AttemptId,EpochId};
+use super::super::super::{AttemptId,EpochId,Verified};
+use super::super::super::supervisor::Preview;
 use ai_domain::EvidenceId;
 use crate::{AccountKey,Scope};
 use serde::{Deserialize,Serialize};
@@ -65,11 +66,23 @@ impl From<Snapshot> for WireSnapshot{
 struct Response{version:u16,sequence:u64,snapshot:WireSnapshot}
 #[derive(Clone,PartialEq,Eq)]
 pub enum Action{Open,Confirm(SessionKey),Resume(SessionKey)}
+/// Private broker-only view of the exact reviewed target. Never serialized
+/// in wire replies, diagnostics or model-visible output. An authenticated
+/// native approval UI must display the actual target and scope, and explain
+/// the action; a session key alone is insufficient consent.
+#[derive(Clone,PartialEq,Eq)]
+pub enum ReviewedTarget { Proposed(Verified), Session(Preview) }
+impl ReviewedTarget{
+    pub fn verified(&self)->&Verified{
+        match self{Self::Proposed(v)=>v,Self::Session(p)=>&p.review.verified}
+    }
+}
 /// Trusted server-side correlation, never deserialized from a client.
 #[derive(Clone,PartialEq,Eq)]
 pub struct Intent {
     pub principal:Principal,pub account:AccountKey,pub scope:Scope,
     pub worker_epoch:EpochId,pub sequence:u64,pub action:Action,
+    pub reviewed:ReviewedTarget,
 }
 #[derive(Clone)]
 pub struct OpenGrant{pub attempt:AttemptId,pub review_expires_at_ms:u64}
@@ -118,24 +131,34 @@ impl Connection{
         }
         self.sample(control,authority)
     }
-    fn grant<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,
-        sequence:u64,action:Action)->Result<(Grant,u64),Error>{
-        let intent=Intent{principal:self.principal.clone(),account:control.dispatcher.selected().clone(),
-            scope:control.dispatcher.selected_scope().clone(),worker_epoch:control.epoch.clone(),sequence,action};
-        // Check the bound connection and exact session before any approval UI.
-        match &intent.action{
+    fn reviewed<H:Host>(&self,control:&Control<H>,action:&Action,now:u64)->Result<ReviewedTarget,Error>{
+        if control.fault{return Err(Error::Busy);}
+        match action{
             Action::Open=>{
                 if !control.dispatcher.can_reselect()||control.session.is_some(){return Err(Error::Busy);}
                 control.principal(&self.principal).map_err(Self::map)?;
+                let verified=control.dispatcher.pin.verified();
+                verified.check(now).map_err(|_|Error::Expired)?;
+                Ok(ReviewedTarget::Proposed(verified.clone()))
             }
             Action::Confirm(key)|Action::Resume(key)=>{
                 control.key(&self.principal,key).map_err(Self::map)?;
                 let state=control.snapshot(&self.principal).map_err(Self::map)?;
-                if !(match &intent.action{Action::Confirm(_)=>state.can_confirm,Action::Resume(_)=>state.can_resume,_=>false}){
-                    return Err(Error::Busy);
-                }
+                let allowed=match action{Action::Confirm(_)=>state.can_confirm,Action::Resume(_)=>state.can_resume,_=>false};
+                if !allowed{return Err(Error::Busy);}
+                let session=control.session.as_ref().ok_or(Error::Session)?;
+                let preview=&session.ticket.preview;
+                if now>=preview.review.expires_at_ms{return Err(Error::Expired);}
+                preview.review.verified.check(now).map_err(|_|Error::Expired)?;
+                Ok(ReviewedTarget::Session(preview.clone()))
             }
         }
+    }
+    fn grant<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,
+        sequence:u64,action:Action)->Result<(Grant,u64),Error>{
+        let reviewed=self.reviewed(control,&action,self.last_now)?;
+        let intent=Intent{principal:self.principal.clone(),account:control.dispatcher.selected().clone(),
+            scope:control.dispatcher.selected_scope().clone(),worker_epoch:control.epoch.clone(),sequence,action,reviewed};
         if self.receipts.len()>=MAX_RECEIPTS{return Err(Error::Limit);}
         let grant=authority.authorize(&intent)?;
         let now=self.authenticate(control,authority)?;
@@ -143,9 +166,13 @@ impl Connection{
             self.receipts.contains(&grant.evidence)||
             !control.dispatcher.pin.separate(&grant.evidence){return Err(Error::Denied);}
         if now>=grant.valid_until_ms{return Err(Error::Expired);}
+        // Authorization may have waited for a gesture. Reject expiry or
+        // change to the actual review, not merely to the session key.
+        if self.reviewed(control,&intent.action,now)?!=intent.reviewed{return Err(Error::Denied);}
         match (&intent.action,&grant.open){
             (Action::Open,Some(open)) if open.review_expires_at_ms>now &&
                 open.review_expires_at_ms<=grant.valid_until_ms &&
+                open.review_expires_at_ms<=intent.reviewed.verified().valid_until_ms &&
                 open.review_expires_at_ms-now<=MAX_REVIEW_MS=>{},
             (Action::Confirm(_)|Action::Resume(_),None)=>{},
             _=>return Err(Error::Denied),

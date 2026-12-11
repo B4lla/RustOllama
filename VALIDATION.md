@@ -112,3 +112,5 @@ F14 profile selection: four additional test functions written, not executed. See
 F14 profile staging recovery: four test functions written, not executed. See docs/evidence/f14-claude-profile-catalog/staging.md.
 
 F14 daemon profile maintenance: three integration test functions written, not executed. See docs/evidence/f14-claude-profile-catalog/daemon.md.
+
+F14 IPC review binding: three mock tests written, not executed. See docs/evidence/f14-claude-ipc-wire/review-binding.md.
