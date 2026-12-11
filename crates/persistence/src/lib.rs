@@ -6,6 +6,7 @@ mod backup_rotation;
 mod catalog;
 mod cursors;
 mod events;
+mod harness_history;
 mod history;
 mod local_owner;
 mod maintenance;
@@ -29,6 +30,7 @@ pub use backup_rotation::{
 };
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
+pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
 pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
@@ -93,7 +95,6 @@ impl fmt::Display for StoreError {
             Self::UnsupportedSchema(v) => write!(f, "unsupported schema version: {v}"),
             Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
             Self::JobCheckFailed => f.write_str("maintenance integrity check did not succeed"),
-            Self::MaintenanceClock => f.write_str("maintenance clock discontinuity; stop and inspect durable job status"),
             Self::HistoryUnavailable => f.write_str("conversation unavailable or duplicate identity"),
             Self::SessionUnavailable => f.write_str("session transition unavailable"),
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
@@ -105,6 +106,7 @@ impl fmt::Display for StoreError {
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences, schedules or tombstones present"),
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::InvalidJobBatch => f.write_str("invalid maintenance job batch: expected 1–16 distinct IDs"),
+            Self::MaintenanceClock => f.write_str("maintenance clock discontinuity; stop and inspect durable job status"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
