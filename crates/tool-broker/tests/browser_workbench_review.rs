@@ -200,3 +200,34 @@ fn loopback_history_and_static_frames_keep_origin_and_revision() -> Result<(), B
     assert_eq!(model.view(&scope, back)?["origin"]["pid"], 42);
     Ok(())
 }
+
+#[test]
+fn isolated_html_frame_is_exact_offline_and_separate_from_static_renderer() -> Result<(),Box<dyn std::error::Error>> {
+    use ai_tool_broker::web_policy::browser::local_view::RenderKind;
+    let a=scope("alpha")?;
+    let b=scope("beta")?;
+    let mut model=Workbench::new(a.clone());
+    let text="<html><script>document.title='demo';</script></html>";
+    let bytes=serde_json::to_vec(&json!({
+        "schema":1,"type":"reviewed_remote_html_source","trust":"untrusted_data","media":"text/html",
+        "url":"https://example.com/a","sha256":hex(text.as_bytes()),"text":text,
+        "body_bytes":text.len(),"http_bytes":text.len()+120,"transport_evidence":"1".repeat(64),
+        "extraction":{"status":"unsupported_markup","more":false,"runs":[]}
+    }))?;
+    let rev=model.import_page(&a,0,&bytes,&hex(&bytes))?;
+    assert!(model.static_frame(&a,rev).is_err());
+    let frame=model.isolated_html_frame(&a,rev)?;
+    assert_eq!(frame["type"],"reviewed_offline_html");
+    assert_eq!(frame["source"],text);
+    assert_eq!(frame["sha256"],hex(text.as_bytes()));
+    assert_eq!(frame["origin"]["authenticity"],"not_authenticated");
+    assert_eq!(frame["network_authorized"],false);
+    assert_eq!(frame["host_execution_authorized"],false);
+    assert!(model.isolated_html_frame(&b,rev).is_err());
+    let local=model.import_local(&a,rev,"index.htm",RenderKind::CodeSource,text.as_bytes(),&hex(text.as_bytes()))?;
+    assert!(model.isolated_html_frame(&a,rev).is_err());
+    assert_eq!(model.isolated_html_frame(&a,local)?["path"],"index.htm");
+    let plain=model.import_local(&a,local,"index.html",RenderKind::Text,b"text",&hex(b"text"))?;
+    assert!(model.isolated_html_frame(&a,plain).is_err());
+    Ok(())
+}

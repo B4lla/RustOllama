@@ -550,7 +550,12 @@ try {
     $activeBundle.Add_Click({ Run-Ui {
         if (-not $browserProfile.active_artifact_ask -or $null -ne $state.ActiveStage -or
             $state.Origin['type'] -cne 'imported_local_source') { throw 'Vista activa no disponible.' }
-        $frame = Send-Command @{op='static_frame'}
+        $frame = Send-Command @{op='isolated_html_frame'}
+        if ($frame['type'] -cne 'reviewed_offline_html' -or $frame['revision'] -ne $session.Revision -or
+            $frame['origin']['type'] -cne 'imported_local_source' -or
+            $frame['network_authorized'] -ne $false -or $frame['host_execution_authorized'] -ne $false) {
+            throw 'Marco de artefacto aislado no válido.'
+        }
         $entry = [string]$frame['path']
         $dialog = [Windows.Forms.OpenFileDialog]::new()
         $dialog.InitialDirectory = $Root

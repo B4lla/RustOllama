@@ -216,6 +216,15 @@ function Assert-RegisteredArtifactTree($Record) {
     }
     if ($seen.Count -ne $Record.Expected.Count) { throw 'Faltan archivos revisados.' }
 }
+# Read-only preflight, also available to the operator without launching a VM.
+function Test-IsolatedArtifactStage {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Stage)
+    $record=Get-RegisteredArtifactStage $Stage
+    if ($record.Attempted) { throw 'Lanzamiento ya solicitado.' }
+    Assert-RegisteredArtifactTree $record
+    return $true
+}
 function Start-IsolatedArtifact {
     param([Parameter(Mandatory)]$Stage)
     $record=Get-RegisteredArtifactStage $Stage
@@ -301,4 +310,4 @@ function New-ReviewedArtifactSelection {
     }
     return [pscustomobject]@{ Entry=$Entry; Files=$files; Hashes=$hashes; Bytes=$size }
 }
-Export-ModuleMember -Function New-IsolatedArtifactStage,Read-IsolatedArtifactBundle,Start-IsolatedArtifact,Remove-IsolatedArtifactStage,New-ReviewedArtifactSelection
+Export-ModuleMember -Function New-IsolatedArtifactStage,Read-IsolatedArtifactBundle,Test-IsolatedArtifactStage,Start-IsolatedArtifact,Remove-IsolatedArtifactStage,New-ReviewedArtifactSelection
