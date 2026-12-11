@@ -221,3 +221,106 @@ fn native_unknown_cost_blocks_other_accounts_globally() {
     nl.access=next.clone();let r=b.review(5,next,&nl,ev("other-review"),20).unwrap();
     assert_eq!(b.issue(5,r,&nl,[12;32],true,false),Err(c::Error::Busy));
 }
+
+mod vault_tests {
+    use super::*;
+    use ai_provider_gateway::credential_vault as v;
+    use std::{collections::BTreeMap, cell::Cell, rc::Rc};
+
+    #[derive(Default)]
+    struct Store {
+        values: BTreeMap<String, Vec<u8>>,
+        fail_delete: Rc<Cell<bool>>,
+        fail_write: bool,
+    }
+    impl v::OsStore for Store {
+        fn read(&mut self, target: &str) -> Result<Vec<u8>, v::BackendError> {
+            self.values.get(target).cloned().ok_or(v::BackendError::NotFound)
+        }
+        fn write(&mut self, target: &str, value: &[u8]) -> Result<(), v::BackendError> {
+            self.values.insert(target.to_owned(), value.to_vec());
+            if self.fail_write { Err(v::BackendError::Failed) } else { Ok(()) }
+        }
+        fn delete(&mut self, target: &str) -> Result<(), v::BackendError> {
+            if self.fail_delete.get() { return Err(v::BackendError::Unavailable); }
+            self.values.remove(target).map(|_| ()).ok_or(v::BackendError::NotFound)
+        }
+    }
+    fn slot(a: &c::Access) -> v::Slot {
+        v::Slot { locator: a.credential.id, generation: a.credential.generation,
+            account: a.credential.account.clone(), purpose: v::Purpose::Git, expires_ms: 100 }
+    }
+    fn secret() -> v::Secret { v::Secret::from_bytes(b"fixture-only-secret".to_vec()).unwrap() }
+
+    #[test]
+    fn exact_dispatch_one_read_and_no_secret_debug() {
+        let a=access();let l=live(&a);let mut b=broker();
+        let mut vault=v::Vault::new(Store::default(),0);
+        let s=slot(&a);
+        assert_eq!(format!("{:?}",secret()),"Secret([REDACTED])");
+        vault.create(0,s.clone(),secret(),true).unwrap();
+        assert_eq!(vault.state(&s),Some(v::State::Active));
+        let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+        vault.with_dispatched_secret(4,&mut b,&d,&l,|bytes| {
+            assert_eq!(bytes,b"fixture-only-secret");Ok(())
+        }).unwrap();
+        assert_eq!(vault.with_dispatched_secret(5,&mut b,&d,&l,|_| panic!("replay")),Err(v::Error::Denied));
+        b.finish(6,d,result(g),&l).unwrap();
+    }
+
+    #[test]
+    fn expiry_and_cross_account_deny_without_secret() {
+        let a=access();let mut b=broker();let l=live(&a);
+        let mut vault=v::Vault::new(Store::default(),0);
+        let mut s=slot(&a);s.account=account("different");
+        vault.create(0,s,secret(),true).unwrap();
+        let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+        assert_eq!(vault.with_dispatched_secret(4,&mut b,&d,&l,|_| panic!("cross account")),Err(v::Error::Denied));
+        assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+        let mut vault=v::Vault::new(Store::default(),0);
+        let mut s=slot(&a);s.expires_ms=4;
+        vault.create(0,s,secret(),true).unwrap();
+        let mut b=broker();let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+        assert_eq!(vault.with_dispatched_secret(4,&mut b,&d,&l,|_| panic!("expired")),Err(v::Error::Denied));
+    }
+
+    #[test]
+    fn revoke_waits_for_reconciliation_then_delete_and_rotate() {
+        let a=access();let l=live(&a);let mut b=broker();
+        let mut vault=v::Vault::new(Store::default(),0);let s=slot(&a);
+        vault.create(0,s.clone(),secret(),true).unwrap();
+        let g=issue(&mut b,&a,&l,"review",11);let _d=b.redeem(3,g,a.node,&l).unwrap();
+        assert_eq!(vault.remove(4,&mut b,&s,true),Err(v::Error::Busy));
+        assert_eq!(vault.remove(5,&mut b,&s,true),Err(v::Error::Busy));
+        assert_eq!(vault.state(&s),Some(v::State::Revoked));
+        b.reconcile(6,&g,ev("reconciled"),true,true,true).unwrap();
+        vault.remove(7,&mut b,&s,true).unwrap();
+        let mut next=s.clone();next.locator=[41;32];
+        assert_eq!(vault.create(8,next.clone(),secret(),true),Err(v::Error::Invalid));
+        next.generation+=1;
+        vault.create(8,next,secret(),true).unwrap();
+        assert_eq!(vault.state(&s),Some(v::State::Deleted));
+    }
+
+    #[test]
+    fn ambiguous_backend_write_blocks_reuse_and_delete_failure_is_closed() {
+        let a=access();let mut b=broker();let s=slot(&a);
+        let fail=Rc::new(Cell::new(true));
+        let mut vault=v::Vault::new(Store{fail_write:true,fail_delete:fail.clone(),..Store::default()},0);
+        assert_eq!(vault.create(0,s.clone(),secret(),true),Err(v::Error::Uncertain));
+        assert!(!vault.is_current(&a.credential,1));
+        assert_eq!(vault.remove(1,&mut b,&s,true),Err(v::Error::Uncertain));
+        fail.set(false);vault.remove(2,&mut b,&s,true).unwrap();
+        assert_eq!(vault.state(&s),Some(v::State::Deleted));
+    }
+
+    #[test]
+    fn explicit_confirmation_and_connector_cannot_be_used_as_git() {
+        let a=access();let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut vault=v::Vault::new(Store::default(),0);
+        assert_eq!(vault.create(0,s.clone(),secret(),false),Err(v::Error::Denied));
+        vault.create(0,s,secret(),true).unwrap();
+        assert!(!vault.is_current(&a.credential,0));
+        assert_eq!(v::LogStatus::Suppressed.public_message(),"credential-bearing output suppressed");
+    }
+}

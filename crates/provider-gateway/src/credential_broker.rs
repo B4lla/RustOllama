@@ -171,7 +171,7 @@ pub struct Audit {
 struct Entry {
     grant:Grant,review:Review,phase:Phase,
     effect_deadline:Option<u64>,live_deadline:u64,
-    observed_ms:u64,live_evidence:EvidenceId,
+    observed_ms:u64,live_evidence:EvidenceId,local_secret_claimed:bool,
 }
 pub struct Broker {
     epoch:Hash,instance:u64,now:u64,available:bool,next:u64,
@@ -256,7 +256,7 @@ impl Broker {
         self.locator_accounts.insert(r.access.credential.id,(account_index(&r.access.credential.account),
             r.access.credential.service,r.access.credential.generation));
         let entry=Entry{grant,review:r,phase:Phase::Issued,effect_deadline:None,live_deadline:live.valid_until_ms,
-            observed_ms:live.observed_ms,live_evidence:live.evidence.clone()};
+            observed_ms:live.observed_ms,live_evidence:live.evidence.clone(),local_secret_claimed:false};
         self.audit.push(Self::audit(&entry,now,Some(entry.review.evidence.clone()),None));
         self.entries.insert(grant.id,entry);Ok(grant)
     }
@@ -398,6 +398,18 @@ impl Broker {
         if available&&!confirmed { return Err(Error::Denied); }
         self.available=available;
         if available { Ok(Vec::new()) } else { self.revoke_matching(|_|true) }
+    }
+    /// Local secret access is an additional one-shot latch, not a grant.
+    pub(crate) fn claim_local_secret(&mut self,now:u64,d:&Dispatch)->Result<bool,Error> {
+        self.advance(now)?;
+        let e=self.entries.get_mut(&d.grant.id).filter(|e|e.grant==d.grant).ok_or(Error::Stale)?;
+        if e.phase!=Phase::Dispatched||e.review.access!=d.access { return Err(Error::State); }
+        if e.local_secret_claimed { return Ok(false); }
+        e.local_secret_claimed=true;Ok(true)
+    }
+    pub fn has_unresolved_credential(&self,credential:Hash)->bool {
+        self.entries.values().any(|e|e.review.access.credential.id==credential
+            &&matches!(e.phase,Phase::Dispatched|Phase::Unknown))
     }
     pub fn stop_required(&self)->Vec<Grant> {
         self.entries.values().filter(|e|e.phase==Phase::Unknown).map(|e|e.grant).collect()
