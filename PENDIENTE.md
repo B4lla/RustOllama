@@ -29,7 +29,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: unir gateway e inferencia local, devolver al padre solo el resultado exacto revisado y archivar cancelaciones tras cierre físico. [Comandos y límites](docs/adr/f15-gateway-gguf-results.md).
 - [x] PR-12, F15: ejecutar tareas dependientes en un mismo nodo CPU Linux, con revisión de la primera y recibo terminal durable antes de reutilizarlo. [Pruebas y alcance](docs/adr/f15-sequential-delegation.md).
 - [x] PR-12, F15: recuperar la plaza del bridge GGUF después de morir el supervisor de Linux, sin reactivar la tarea perdida. [Pruebas y alcance](docs/adr/f15-local-worker-crash-recovery.md).
-- [ ] PR-12, F15: conciliar procesos tras reinicio del sistema, en Windows y en nodos remotos; conservar el bloqueo cuando no hay prueba física suficiente.
+- [x] PR-12, F15: conciliación manual de una plaza GGUF en Linux tras cambio de arranque; un run nuevo puede usarla sin repetir el anterior. [Alcance](docs/adr/f15-reboot-reconciliation.md).
+- [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).

@@ -13,6 +13,7 @@ use ai_domain::Id;
 use ai_tool_broker::Scope;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -43,6 +44,7 @@ const HELP: &str = "ai-daemon lab-agent-catalog init <private-dir> <owner> <work
 ai-daemon lab-agent-catalog show <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog history <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog recovery <private-dir> <owner> <workspace> <project> <chat>
+ai-daemon lab-agent-catalog reconcile-reboot <private-dir> <owner> <workspace> <project> <chat> <challenge> --confirm-previous-host-stopped
 ai-daemon lab-agent-catalog create|update <private-dir> <owner> <workspace> <project> <chat> <expected-revision>
 ai-daemon lab-agent-catalog remove <private-dir> <owner> <workspace> <project> <chat> <expected-revision> <agent-id> --confirm
 create and update accept one AgentProfile JSON on stdin. Linux only; no tasks are started.
@@ -356,6 +358,8 @@ struct IntentFile {
     closed: Vec<RunHistory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<LocalLaunch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reboot_receipts: Vec<RebootReceipt>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -363,6 +367,28 @@ struct IntentFile {
 struct LocalLaunch {
     intent: DispatchIntent,
     process: ProcessPair,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RebootReceipt {
+    run_key: [u8; 32],
+    task: String,
+    new_boot: String,
+    challenge: String,
+}
+
+fn reboot_challenge(launch: &LocalLaunch, new_boot: &str) -> Result<String, Error> {
+    let mut digest = Sha256::new();
+    digest.update(b"rustollama/f15/confirmed-local-reboot/v1");
+    digest.update(new_boot.as_bytes());
+    digest.update(serde_json::to_vec(launch).map_err(|_| Error::Invalid)?);
+    let mut hex = String::new();
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        write!(&mut hex, "{byte:02x}").map_err(|_| Error::Invalid)?;
+    }
+    Ok(hex)
 }
 
 fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile>, Error> {
@@ -374,6 +400,7 @@ fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile
         || store.entries.len() > MAX_INTENTS
         || store.closed.len() > store.entries.len()
         || store.launches.len() > store.entries.len()
+        || store.reboot_receipts.len() > store.launches.len()
     {
         return Err(Error::Invalid);
     }
@@ -406,15 +433,81 @@ fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile
             return Err(Error::IntentConflict);
         }
     }
+    let mut reboot_keys = BTreeSet::new();
+    for receipt in &store.reboot_receipts {
+        let launch = store
+            .launches
+            .iter()
+            .find(|row| {
+                row.intent.run_key() == receipt.run_key && row.intent.task() == receipt.task
+            })
+            .ok_or(Error::IntentConflict)?;
+        if !reboot_keys.insert((receipt.run_key, receipt.task.as_str()))
+            || !launch.process.valid_replacement_boot(&receipt.new_boot)
+            || reboot_challenge(launch, &receipt.new_boot)? != receipt.challenge
+        {
+            return Err(Error::IntentConflict);
+        }
+    }
     Ok(Some(store))
 }
 
-fn local_launch<'a>(store: &'a IntentFile, intent: &DispatchIntent) -> Option<&'a ProcessPair> {
+fn local_launch<'a>(store: &'a IntentFile, intent: &DispatchIntent) -> Option<&'a LocalLaunch> {
+    store.launches.iter().find(|row| row.intent == *intent)
+}
+
+fn reboot_receipt<'a>(store: &'a IntentFile, intent: &DispatchIntent) -> Option<&'a RebootReceipt> {
     store
-        .launches
+        .reboot_receipts
         .iter()
-        .find(|row| row.intent == *intent)
-        .map(|row| &row.process)
+        .find(|row| row.run_key == intent.run_key() && row.task == intent.task())
+}
+
+fn local_observation(store: &IntentFile, launch: &LocalLaunch) -> Observation {
+    if reboot_receipt(store, &launch.intent).is_some() && launch.process.different_boot().is_some()
+    {
+        Observation::OperatorAttestedExit
+    } else {
+        launch.process.observe()
+    }
+}
+
+// Call only after scope authentication with the catalog lease held. This
+// is an operator attestation, not automatic detection of host identity.
+fn reconcile_reboot(dir: &Path, uid: u32, scope: &Scope, challenge: &str) -> Result<(), Error> {
+    let history = read_history(dir, uid, scope)?;
+    let mut store = read_intents(dir, uid, scope)?.ok_or(Error::IntentConflict)?;
+    let mut receipt = None;
+    for launch in &store.launches {
+        let Some(new_boot) = launch.process.different_boot() else {
+            continue;
+        };
+        if reboot_challenge(launch, &new_boot)? != challenge {
+            continue;
+        }
+        let intent = &launch.intent;
+        if receipt.is_some() || settled(&store, &history, intent)? {
+            return Err(Error::IntentConflict);
+        }
+        if let Some(old) = reboot_receipt(&store, intent) {
+            if old.challenge != challenge {
+                return Err(Error::IntentConflict);
+            }
+            return File::open(dir)?
+                .sync_all()
+                .map_err(|_| Error::PublicationUnknown);
+        }
+        receipt = Some(RebootReceipt {
+            run_key: intent.run_key(),
+            task: intent.task().into(),
+            new_boot,
+            challenge: challenge.into(),
+        });
+    }
+    store
+        .reboot_receipts
+        .push(receipt.ok_or(Error::IntentConflict)?);
+    write_intents(dir, uid, &store, false)
 }
 
 /// Store the exact direct child before the inference adapter can send any
@@ -468,6 +561,7 @@ pub fn record_dispatch_intent(
         entries: Vec::new(),
         closed: Vec::new(),
         launches: Vec::new(),
+        reboot_receipts: Vec::new(),
     });
     if store
         .entries
@@ -485,8 +579,10 @@ pub fn record_dispatch_intent(
             // Recover only local physical capacity, for a different run.
             // Lost tasks remain unresolved and their outputs are never reused.
             if old.run_key() == intent.run_key()
-                || local_launch(&store, old).map(ProcessPair::observe)
-                    != Some(Observation::ExitedWithoutResult)
+                || !matches!(
+                    local_launch(&store, old).map(|launch| local_observation(&store, launch)),
+                    Some(Observation::ExitedWithoutResult | Observation::OperatorAttestedExit)
+                )
             {
                 return Err(Error::IntentConflict);
             }
@@ -601,6 +697,8 @@ struct LocalObservation {
     run_key: [u8; 32],
     task: String,
     state: Observation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reboot_challenge: Option<String>,
 }
 
 fn terminal_record<'a>(
@@ -627,11 +725,22 @@ fn recovery_view(dir: &Path, uid: u32, scope: &Scope) -> Result<RecoveryView, Er
             if settled(&store, &history, intent)? {
                 view.terminal_intents += 1;
             } else {
-                if let Some(process) = local_launch(&store, intent) {
+                if let Some(launch) = local_launch(&store, intent) {
+                    let state = local_observation(&store, launch);
+                    let reboot_challenge = if reboot_receipt(&store, intent).is_none() {
+                        launch
+                            .process
+                            .different_boot()
+                            .map(|boot| reboot_challenge(launch, &boot))
+                            .transpose()?
+                    } else {
+                        None
+                    };
                     view.local_processes.push(LocalObservation {
                         run_key: intent.run_key(),
                         task: intent.task().into(),
-                        state: process.observe(),
+                        state,
+                        reboot_challenge,
                     });
                 }
                 view.unresolved.push(intent.clone());
@@ -661,6 +770,7 @@ enum Change {
     Show,
     History,
     Recovery,
+    ReconcileReboot(String),
     Create(u64, AgentProfile),
     Update(u64, AgentProfile),
     Remove(u64, String),
@@ -694,6 +804,19 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
         (Some("show"), []) => Change::Show,
         (Some("history"), []) => Change::History,
         (Some("recovery"), []) => Change::Recovery,
+        (Some("reconcile-reboot"), [challenge, flag])
+            if flag == "--confirm-previous-host-stopped" =>
+        {
+            let code = challenge.to_str().ok_or(Error::Invalid)?;
+            if code.len() != 64
+                || !code
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::Invalid);
+            }
+            Change::ReconcileReboot(code.into())
+        }
         (Some("create" | "update"), [expected]) => {
             let expected = revision(expected)?;
             let bytes = bounded_read(io::stdin().lock(), PROFILE_LIMIT)?;
@@ -745,6 +868,11 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
                 "{}",
                 serde_json::to_string(&view).map_err(|_| Error::Invalid)?
             );
+            return Ok(true);
+        }
+        Change::ReconcileReboot(challenge) => {
+            reconcile_reboot(dir, uid, &scope, &challenge)?;
+            println!("operator_attested_exit");
             return Ok(true);
         }
         Change::Create(expected, profile) => catalog.create(&scope, expected, profile)?,

@@ -1833,6 +1833,20 @@ async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> 
         recovery(dir)?["local_processes"][0]["state"],
         "supervisor_present"
     );
+    assert!(recovery(dir)?["local_processes"][0]["reboot_challenge"].is_null());
+    let confirmation = "--confirm-previous-host-stopped";
+    let incorrect = "f".repeat(64);
+    assert!(
+        !result(
+            dir,
+            "reconcile-reboot",
+            "owner",
+            &[&incorrect, confirmation],
+            None
+        )?
+        .status
+        .success()
+    );
     let journal = dir.join("dispatch-intents.v1.json");
     let clean = fs::read(&journal)?;
     let raw: Value = serde_json::from_slice(&clean)?;
@@ -1877,14 +1891,83 @@ async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> 
 
     let mut wrong_boot = raw.clone();
     wrong_boot["launches"][0]["process"]["kernel"]["boot"] =
-        serde_json::json!("00000000-0000-0000-0000-000000000000");
+        serde_json::json!("00000000-0000-4000-8000-000000000001");
     fs::write(&journal, serde_json::to_vec(&wrong_boot)?)?;
     assert_eq!(recovery(dir)?["local_processes"][0]["state"], "unverified");
     assert!(matches!(
         ai_daemon::agent_catalog::record_dispatch_intent(dir, scope, &next_capture),
         Err(JournalError::IntentConflict)
     ));
-    let mut wrong_intent = raw;
+    // Controlled fixture: the real child is already gone. Model a previous
+    // kernel boot in its saved identity without rebooting the test machine.
+    let view = recovery(dir)?;
+    let challenge = view["local_processes"][0]["reboot_challenge"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing reboot challenge"))?;
+    let before = fs::read(&journal)?;
+    let mut switched = wrong_boot;
+    switched["launches"][0]["process"]["kernel"]["boot"] =
+        serde_json::json!("00000000-0000-4000-8000-000000000002");
+    let switched = serde_json::to_vec(&switched)?;
+    fs::write(&journal, &switched)?;
+    assert!(
+        !result(
+            dir,
+            "reconcile-reboot",
+            "owner",
+            &[challenge, confirmation],
+            None
+        )?
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(&journal)?, switched);
+    fs::write(&journal, &before)?;
+    for (owner, args) in [
+        ("other", vec![challenge, confirmation]),
+        ("owner", vec![challenge]),
+        ("owner", vec![incorrect.as_str(), confirmation]),
+    ] {
+        assert!(
+            !result(dir, "reconcile-reboot", owner, &args, None)?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&journal)?, before);
+    }
+    let confirm = || {
+        result(
+            dir,
+            "reconcile-reboot",
+            "owner",
+            &[challenge, confirmation],
+            None,
+        )
+    };
+    assert_eq!(good(confirm()?)?.trim(), "operator_attested_exit");
+    let attested = fs::read(&journal)?;
+    assert_eq!(good(confirm()?)?.trim(), "operator_attested_exit");
+    assert_eq!(fs::read(&journal)?, attested);
+    let status = recovery(dir)?;
+    assert_eq!(
+        status["local_processes"][0]["state"],
+        "operator_attested_exit"
+    );
+    assert!(status["local_processes"][0]["reboot_challenge"].is_null());
+    assert_eq!(status["terminal_intents"], 0);
+    assert_eq!(status["replay_allowed"], false);
+    assert_eq!(status["unresolved"].as_array().map(Vec::len), Some(1));
+
+    let mut bad_receipt: Value = serde_json::from_slice(&attested)?;
+    bad_receipt["reboot_receipts"][0]["challenge"] = serde_json::json!(incorrect);
+    fs::write(&journal, serde_json::to_vec(&bad_receipt)?)?;
+    assert!(
+        !result(dir, "recovery", "owner", &[], None)?
+            .status
+            .success()
+    );
+
+    let mut wrong_intent: Value = serde_json::from_slice(&attested)?;
     wrong_intent["launches"][0]["intent"]["fingerprint"][0] = serde_json::json!(
         u8::try_from(
             wrong_intent["launches"][0]["intent"]["fingerprint"][0]
@@ -1898,7 +1981,7 @@ async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> 
             .status
             .success()
     );
-    fs::write(&journal, clean)?;
+    fs::write(&journal, attested)?;
 
     let (mut old, old_live, _, old_dispatch) = gateway_launch(51, runtime, model, snapshot)?;
     let replay = old

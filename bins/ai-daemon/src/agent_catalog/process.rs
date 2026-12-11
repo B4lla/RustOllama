@@ -42,6 +42,7 @@ pub(super) enum Observation {
     SupervisorPresent,
     WorkerPresent,
     ExitedWithoutResult,
+    OperatorAttestedExit,
     Unverified,
 }
 
@@ -181,6 +182,17 @@ impl ProcessPair {
             && self.worker.pid > 0
             && self.supervisor.pid != self.worker.pid
             && self.supervisor.start <= self.worker.start
+    }
+
+    /// A different boot is evidence of a different kernel context, not
+    /// proof of a restart on the host that originally ran this process.
+    pub(super) fn different_boot(&self) -> Option<String> {
+        let current = Kernel::current().ok()?;
+        (self.kernel.boot != current.boot).then_some(current.boot)
+    }
+
+    pub(super) fn valid_replacement_boot(&self, boot: &str) -> bool {
+        boot_valid(boot) && boot != self.kernel.boot
     }
 
     pub(super) fn observe(&self) -> Observation {

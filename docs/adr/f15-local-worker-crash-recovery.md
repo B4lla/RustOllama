@@ -37,8 +37,9 @@ dependencia.
 La garantía se limita al bridge directo sin descendientes, el catálogo
 privado administrado por el host confiable y la misma sesión de arranque
 de Linux. No sustituye a un ledger global, no restaura resultados y no
-mueve trabajos entre máquinas. Siguen pendientes la conciliación tras
-reiniciar el sistema, Windows, workers remotos y conexión al producto.
+mueve trabajos entre máquinas. Para un cambio de arranque se añadió una
+[ruta de confirmación manual](f15-reboot-reconciliation.md); quedan la
+validación con reinicio físico, Windows, workers remotos y producto.
 
 ## Cómo verificar
 
