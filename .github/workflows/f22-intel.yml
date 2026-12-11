@@ -1,10 +1,15 @@
 name: F22 Intel laboratory contracts
 on:
+  push:
+    branches: [feature/f22-intel-arc-npu]
   pull_request:
     paths:
       - '.github/workflows/f22-intel.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'scripts/validation/f22_*pci*.ps1'
+      - 'scripts/validation/f22_openvino_ir_fixture.py'
       - 'crates/runtime/**'
       - 'crates/runtime-llamacpp/**'
       - 'crates/gguf-format/**'
@@ -27,10 +32,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
-      - run: cargo +1.85.1 test --locked -p ai-runtime --features native-probe-lab
-      - run: cargo +1.85.1 clippy --locked -p ai-runtime --features native-probe-lab --all-targets -- -D warnings
-      - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp -p ai-gguf-format --features arc-lab
-      - run: cargo +1.85.1 clippy --locked -p ai-runtime-llamacpp --features arc-lab --all-targets -- -D warnings
+      - run: cargo +1.85.1 test --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features
+      - run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
+      - run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
+      - name: Verify the Windows Intel PCI collector contract
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f22_intel_pci_fixture.ps1
   cpu-reference:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

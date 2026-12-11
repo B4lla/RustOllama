@@ -167,3 +167,8 @@ Runner Arc, trazas de placement, metadata GGUF, SSE y timings trasladados desde 
 ### F22: formato compartido y documentación original
 
 Se aplica al lector GGUF la misma corrección de formato que F20 (`0806381`), derivada de la salida de rustfmt del CI apilado. Se trasladan ADR de caché y guía de aceleradores, conservando su evidencia histórica. No hay nueva ejecución F22 confirmada.
+
+
+### F22: gates de CI recuperados
+
+El workflow general push 48825274276 falló en formato (job 150124700857); se aplican los hunks exactos de rustfmt a arc_probe y main. El workflow de área ejecuta ahora test, Clippy y build de todos los crates runtime/gguf y todas sus features disponibles, con contrato PCI en Windows, disparo push sobre la rama de área y rutas de fixture completas. CI nuevo pendiente; no evidencia de hardware Intel.
