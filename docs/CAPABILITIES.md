@@ -56,7 +56,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Claude Agent SDK | Contrato host-side de query API, permiso, correlación, cancelación y uso | 14 tests escritos; sin Rust, SDK, sidecar, login ni autorización efectiva |
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
-| Contexto/compactación local | Ledger, selección opt-in por dependencias, ranking, pins/exclude/restore/undo, grants referenciales locales, caché de fragmentos y contrato de materialización/ocupación y codec checkpoint V1 + Store CAS | Pruebas escritas, no ejecutadas; sin codec/tokenizer real, backend CAS/SQLite ni UI |
+| Contexto/compactación local | Ledger, selección opt-in por dependencias, ranking, pins/exclude/restore/undo, grants referenciales locales, caché de fragmentos y contrato de materialización/ocupación y codec checkpoint V1 + Store CAS y coordinador local de compactación D55/D57 | Pruebas escritas, no ejecutadas; sin codec/tokenizer real, backend CAS/SQLite ni UI |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |

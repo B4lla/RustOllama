@@ -245,3 +245,115 @@ fn checkpoint_semantically_rejects_forged_active_order_even_with_new_digest() {
     let forged = Record::from_parts(head,bytes);
     assert!(matches!(s::Session::recover_checkpoint(&forged,&recovery(head),c::Activity::Idle),Err(c::Error::Invalid)));
 }
+
+use s::compaction::{Attempt, AttemptJournal, Generated, LocalGenerator, Reviewer, Settings, SummaryStore, Threshold, Trigger};
+impl SummaryStore for Source {
+    fn stage(&mut self, s: &c::Scope, item: &c::Item, bytes: &[u8]) -> Result<(), c::Error> {
+        assert_eq!(s,&scope());
+        assert_eq!(item.content,hash(bytes));
+        self.data.insert(item.id.clone(),bytes.to_vec());
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Journal { last: Option<(c::Hash,u64)>, attempts: usize }
+impl AttemptJournal for Journal {
+    fn reserve(&mut self, attempt: &Attempt) -> Result<(), c::Error> {
+        assert_eq!(attempt.scope,scope());
+        if let Some((snapshot,turn)) = self.last {
+            if snapshot == attempt.snapshot || attempt.turn < turn ||
+                (attempt.trigger == Trigger::Automatic && attempt.turn - turn < attempt.cooldown_turns) {
+                return Err(c::Error::Stale);
+            }
+        }
+        self.last = Some((attempt.snapshot,attempt.turn)); self.attempts += 1;
+        Ok(())
+    }
+}
+struct Generator { output: Vec<u8>, calls: usize }
+impl LocalGenerator for Generator {
+    fn summarize(&mut self, s: &c::Scope, sources: &[Fragment], _: usize) -> Result<Generated,c::Error> {
+        assert_eq!(s,&scope());
+        assert_eq!(sources.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),vec!["history"]);
+        self.calls += 1;
+        Ok(Generated { bytes: self.output.clone(), generation_evidence: ev("generation") })
+    }
+}
+struct ReviewSummary { deny: bool }
+impl Reviewer for ReviewSummary {
+    fn review(&mut self, _: &c::Scope, _: &[Fragment], _: &Generated) -> Result<EvidenceId,c::Error> {
+        if self.deny { Err(c::Error::Protected) } else { Ok(ev("semantic-review")) }
+    }
+}
+fn compact_fixture() -> (s::Session,Source,Codec) {
+    let (mut session,mut source,mut codec) = fixture();
+    let recent = item("recent",c::Category::History,b"latest");
+    let hint = s::Hint { id: recent.id.clone(), content: recent.content, revision: None,
+        priority: s::Priority::Normal, last_used_turn: 2, dependencies: vec![], terms: vec![],
+        may_exclude: true, evidence: ev("classify") };
+    source.data.insert("recent".into(),b"latest".to_vec());
+    session.append(recent,hint,2,c::Activity::Idle).unwrap();
+    let rendered = session.render_current(&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.record_rendered(&rendered,c::Activity::Idle).unwrap();
+    (session,source,codec)
+}
+fn settings() -> Settings { Settings::local_candidate(1,8,128,64) }
+const LOCAL: c::policy::Authority = c::policy::Authority::Local;
+#[test]
+fn compaction_threshold_uses_effective_budget_and_keeps_recent_history() {
+    let (session,_,_) = compact_fixture();
+    assert!(session.plan_compaction(settings(),Trigger::Automatic,LOCAL,c::Activity::Idle).unwrap().is_none());
+    let mut config = settings(); config.threshold = Threshold::Absolute(25);
+    let plan = session.plan_compaction(config,Trigger::Automatic,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    assert_eq!(plan.sources(),&["history"]);
+    assert_eq!(plan.minimum_reduction(),5);
+    assert!(matches!(session.plan_compaction(config,Trigger::Manual,c::policy::Authority::ProviderNative,c::Activity::Idle),Err(c::Error::Protected)));
+    assert!(matches!(session.plan_compaction(config,Trigger::Manual,LOCAL,c::Activity::Model),Err(c::Error::Busy)));
+}
+#[test]
+fn compact_generation_review_staging_and_actual_reduction() {
+    let (mut session,mut source,mut codec) = compact_fixture();
+    let plan = session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    let mut journal = Journal::default();
+    let mut generator = Generator { output: b"tiny".to_vec(), calls: 0 };
+    let mut reviewer = ReviewSummary { deny: false };
+    let prepared = session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle).unwrap();
+    assert_eq!(generator.calls,1);
+    assert_eq!(journal.attempts,1);
+    assert!(session.item("sum").is_none());
+    let event = session.finish_compaction(prepared,&mut source,&mut codec,limits(),true,c::Activity::Idle).unwrap();
+    assert_eq!(event.summary.as_deref(),Some("sum"));
+    assert_eq!(session.current().active(),&["system","sum","recent"]);
+    assert!(session.item("history").is_some());
+}
+#[test]
+fn rejected_review_consumes_attempt_and_never_mutates_session() {
+    let (session,mut source,_) = compact_fixture();
+    let mut journal = Journal::default();
+    let mut generator = Generator { output: b"tiny".to_vec(), calls: 0 };
+    let mut reviewer = ReviewSummary { deny: true };
+    for expected in [c::Error::Protected,c::Error::Stale] {
+        let plan = session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+        assert!(matches!(session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle),Err(e) if e == expected));
+    }
+    assert_eq!(generator.calls,1);
+    assert!(!source.data.contains_key("sum"));
+    assert_eq!(session.current().active(),&["system","history","recent"]);
+}
+#[test]
+fn generated_summary_must_reduce_measured_prompt_and_stale_plan_is_rejected() {
+    let (mut session,mut source,mut codec) = compact_fixture();
+    let plan = session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    let mut journal = Journal::default();
+    let mut generator = Generator { output: b"long history".to_vec(), calls: 0 };
+    let mut reviewer = ReviewSummary { deny: false };
+    let prepared = session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle).unwrap();
+    assert!(matches!(session.finish_compaction(prepared,&mut source,&mut codec,limits(),true,c::Activity::Idle),Err(c::Error::NoReduction)));
+    assert!(session.item("sum").is_none());
+    let plan = session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    let mut receipt = session.render_current(&mut source,&mut codec,limits(),c::Activity::Idle).unwrap().receipt().clone();
+    receipt.total = Observation::Measured { value: 30, evidence: ev("different-count") };
+    session.record_count(receipt).unwrap();
+    assert!(matches!(session.prepare_compaction(plan,"other".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle),Err(c::Error::Stale)));
+    assert_eq!(generator.calls,1);
+}
