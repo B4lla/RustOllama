@@ -71,3 +71,7 @@ la consulta `lab-rpc-status <dir> <incarnation> <job>` lee sólo metadata de
 un journal cerrado en `rpc-runs/<incarnation>-<job>`. No crea journals ni
 libera reservas. No incorpora aún perfiles/journals en backup SQLite,
 API IPC activa, scheduler, Windows ni autoridad de nodos.
+
+Los tests CLI comprueban persistencia entre procesos, autorización por owner,
+rechazo de nombres fuera del directorio y symlinks, borrado confirmado y
+consulta de journal sin mutaciones ni acceso mientras está bloqueado.
