@@ -348,3 +348,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 integración daemon de perfiles nombrados con preview/apply y lectura efectiva por ámbito. Desarrollo conectado; pendiente migración PR #1 y consumo UI/IPC/Windows. Validación diferida a petición del usuario.
 
 - [x] F17 integración de model-store-probe con catálogo offline/filtrado, inventario de modelos, verificación seleccionada, historial y preview/apply de alias versionados. Pendiente binding host, daemon/UI/IPC y red real; validación diferida por petición del usuario.
+
+- [x] F17 integración CLI de catálogo de conectores inicial/offline y búsqueda Registry por adaptador HTTPS opt-in con confirmaciones explícitas. Pendiente UI/daemon autenticado, instalación/procedencia y OAuth/MCP, validación diferida.

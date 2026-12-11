@@ -16,3 +16,7 @@ cargo test --locked -p ai-tool-broker --features registry-http-lab
 cargo clippy --locked -p ai-tool-broker --all-targets --all-features -- -D warnings
 ```
 Ocho pruebas nuevas escritas, no ejecutadas; pendiente integración real de caché/discovery UI, TLS/DNS y firma, journal de instalaciones, OAuth/MCP, sandbox y dependencias, modelos/descargas, settings schema/IPC. F17 no cerrada.
+
+## Integración de búsqueda del Registry
+
+El binario connector-marketplace feature registry-http-lab enlaza Session, RemotePolicy, DNS y GET TLS existentes. Terminal interactiva obligatoria; usuario confirma fingerprint exacto por cada efecto, scope y URL visibles, deadline acotado, respuesta procesada únicamente mediante receipt del transporte, resultado completo o error. No red ejecutada durante el desarrollo; sin persistencia de confianza, instalación ni OAuth. No nuevo paquete/dependencia.

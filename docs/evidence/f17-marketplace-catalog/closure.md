@@ -12,3 +12,7 @@ cargo test --locked -p ai-tool-broker
 cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
 ```
 Seis pruebas escritas, no ejecutadas; pendiente integración duradera y firma real, registro oficial, conectores sandbox y UI. No cerrar F17.
+
+## Consumidor CLI de catálogo
+
+connector-marketplace lista seeds y consulta snapshots offline filtrables con SHA/TTL originales, paginación interna, JSON y trust/instalación/conexión explícitamente desconocidos. No infiere endpoints o licencias de seeds. Sin credenciales, instalación ni autorización por hashes; operador local. Desarrollo sin compilación/validación solicitada.
