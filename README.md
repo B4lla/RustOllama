@@ -4,7 +4,10 @@
 
 RustOllama nace para reunir en una aplicación de escritorio nativa el uso de modelos de IA locales, asistentes de programación como Codex y Claude, herramientas de desarrollo y recursos de varios ordenadores. El objetivo es que puedas trabajar con tus proyectos, controlar qué información recibe cada modelo y decidir dónde se ejecuta cada tarea, sin depender exclusivamente de servicios en la nube.
 
-**Estado:** desarrollo activo · versión del workspace `0.0.51` · licencia Apache-2.0.
+**Estado:** desarrollo activo · versión del workspace `0.0.52` · licencia Apache-2.0.
+
+- **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+- **PR-04:** recuperación común de runs y checks, control temporal antes de admitir trabajo y clasificación de claims inciertos sin reejecución. Ver [ADR del guard temporal](docs/adr/054-maintenance-clock-guard.md).
 
 > [!IMPORTANT]
 > RustOllama todavía es un proyecto experimental. El repositorio incluye módulos Rust, herramientas CLI y contratos de laboratorio; no ofrece aún una aplicación de escritorio de chat lista para uso diario. Las funcionalidades objetivo descritas abajo no equivalen a integraciones de producto terminadas. No usar datos sensibles en las pruebas.

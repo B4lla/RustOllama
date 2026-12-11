@@ -226,6 +226,30 @@ F06a — streaming observable: Driver::stream_preview presta texto acotado y cor
 
 F06a — preparación de merge: confirmado CI completo exitoso de 5ee2b6a5b9f0e14382567fba2e5e2759bad4ae8e (Rust checks 48778888702, Windows/Linux con features F06 y clippy/build; PTY 48778888649). HEAD dd700dc96d3d54c1ad3ecc361f8939f409707820 tuvo únicamente dos diferencias rustfmt observadas en run 48779926526; PTY 48779926538 exitoso. Se aplican exactamente ambos cambios de formato. Nuevo HEAD necesita CI verde antes de merge. La integración de núcleo opt-in no cierra aceptación de producto F06; permanecen pendientes escritura/ejecución aisladas, autoridad F01/F04/F05, tokenizer real, supervisor físico, UI/IPC y persistencia live. No se modifican gates ni checks.
 
+## PR-04 — Revalidación tras integrar la PR-07
+
+Candidato 40c1e75 actualizado hasta develop b9d5e52. Se conservaron las dos entradas de decisiones y se regeneró el manifiesto. El formato del workspace incluye ajustes mecánicos necesarios para el gate de rustfmt tras integrar el código de Skills.
+
+Rust 1.85.1. cargo clippy --locked --workspace --all-targets -- -D warnings y cargo test --workspace --locked --no-fail-fast pasaron en Windows x64 (568 pruebas y dos fixtures ignorados) y Linux x64 (604 y dos), este último bajo Docker Desktop/WSL2 con UID 10001. cargo build --workspace --release --locked pasó en Windows. Quedan la suspensión física, la aceptación de productores externos y la CI del commit que se publique.
+
+
+## PR-04 — Reconciliación de cola y recuperación
+
+Candidato sobre develop ece818e y PR-04 93a2186. Rust 1.85.1. El fallo remoto de Ubuntu y Windows en la ejecución 48645284477 fue la ausencia de Cargo.lock antes de compilar. El lockfile de develop se actualizó con Cargo para la dependencia fijada de Windows.
+
+| Comprobación | Resultado |
+|---|---|
+| cargo fmt --all -- --check y cargo clippy --workspace --all-targets --locked -- -D warnings | PASS en Windows x64 y Linux x64 (Debian Bookworm bajo Docker Desktop/WSL2, UID 10001). |
+| cargo test --workspace --locked | PASS en ambos entornos. Windows informó 564 pruebas aprobadas y 2 fixtures marcados como ignorados. La terminación forzada del daemon, los supervisores concurrentes y la no reejecución pasaron en ambos. |
+| cargo build --workspace --locked | PASS en Linux x64. |
+| python -B scripts/validation/f01_maintenance_windows.py | PASS, 6 pruebas. |
+| python -B scripts/validation/f25_preflight_contract.py | PASS con los bytes LF de referencia. El checkout Windows con core.autocrlf=true altera el hash físico de PLAN.md. En LF pasaron 12 casos y se omitió el de symlink. |
+
+Pendientes de aceptación: suspensión/reanudación física, autoridad y fencing de productores externos, integración del scheduler y validación de CI sobre el commit publicado. PR-01 mueve la persistencia a v43. PR-05 mantiene su scheduler y CAS en revisión independiente. Las comprobaciones anteriores acreditan la integración local con PR-02 y el esquema v12.
+
+## PR-04 + PR-09 — reconciliación de ramas
+
+Base develop `b8b208b97e3124214caf0ceb5bf11ae74ea99fb4`; cabeza previa de PR-04 `f64a06a27313c67ec9c20497dbc238e7e5795873`. Se conservan las pruebas y el importador terminal de historial de PR-09, así como el código de Skills ya presente en develop. La lista de dependencias del paquete local ai-agent-core se toma de su lockfile en develop; se conserva la resolución previa de Windows y la versión de workspace 0.0.52 de PR-04. No se inventan entradas del registro ni checksums, pero el resultado combinado no se ha resuelto ni comprobado con Cargo en este entorno. Ejecutar cargo metadata --locked --format-version 1, los scripts oficiales Linux/Windows y sus features F06, más los tests de recuperación. El CI exitoso anterior de f6c00af no acredita esta reconciliación ni el incremento f64a06a. Gates físicos y de autoridad de #1/#5 pendientes.
 ## Avances de PR #15 — interacción estructurada
 
 F06c questions: 17 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Gate in-memory y pausa del harness; no UI, auth, journal, scheduler, provider callback, model, permisos efectivos ni detección de secretos. Ver `docs/evidence/f06c-question-broker/closure.md`.
