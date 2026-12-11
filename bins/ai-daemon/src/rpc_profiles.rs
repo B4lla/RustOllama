@@ -81,6 +81,9 @@ fn profile_command(command: &str, root: &Path, raw_name: &OsString, uid: u32) ->
         println!("saved={name} authority=none");
     } else if !exists {
         return Err(io::Error::new(io::ErrorKind::NotFound, "profile not found"));
+    } else if command == "lab-preview-rpc-profile" {
+        let profile = Profile::load(&path).map_err(|_| invalid())?;
+        crate::rpc_preview::run(&profile)?;
     } else if command == "lab-get-rpc-profile" {
         let profile = Profile::load(&path).map_err(|_| invalid())?;
         println!(
@@ -91,6 +94,41 @@ fn profile_command(command: &str, root: &Path, raw_name: &OsString, uid: u32) ->
         fs::remove_file(&path)?;
         println!("removed={name}");
     }
+    Ok(())
+}
+
+const MAX_PROFILE_ENTRIES: usize = 256;
+
+fn list_profiles(root: &Path, uid: u32) -> io::Result<()> {
+    let path = root.join("rpc-profiles");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("[]");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let folder = private_subdir(root, "rpc-profiles", false)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if names.len() >= MAX_PROFILE_ENTRIES {
+            return Err(invalid());
+        }
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json")
+            || !regular_profile(&path, uid)?
+        {
+            return Err(invalid());
+        }
+        let raw = path.file_stem().ok_or_else(invalid)?.to_os_string();
+        let value = name(&raw)?;
+        Profile::load(&path).map_err(|_| invalid())?;
+        names.push(value.to_owned());
+    }
+    names.sort();
+    println!("{}", serde_json::to_string(&names).map_err(|_| invalid())?);
     Ok(())
 }
 
@@ -129,7 +167,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         return Ok(false);
     };
     match (command, rest) {
-        ("lab-set-rpc-profile" | "lab-get-rpc-profile", [_]) => {}
+        ("lab-set-rpc-profile" | "lab-get-rpc-profile" | "lab-preview-rpc-profile", [_]) => {}
+        ("lab-list-rpc-profiles", []) => {}
         ("lab-clear-rpc-profile", [_, confirm]) if confirm == "--confirm" => {}
         ("lab-rpc-status", [_, _]) => {}
         _ => return Ok(false),
@@ -144,6 +183,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         }
         match (command, rest) {
             ("lab-rpc-status", [incarnation, job]) => journal_status(&root, incarnation, job)?,
+            ("lab-list-rpc-profiles", []) => list_profiles(&root, uid)?,
             (_, [name] | [name, _]) => profile_command(command, &root, name, uid)?,
             _ => return Err(invalid().into()),
         }

@@ -89,6 +89,7 @@ dependencies = [
  "ai-persistence",
  "ai-runtime-llamacpp",
  "fs2",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

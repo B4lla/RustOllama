@@ -22,6 +22,8 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct Budget {
     pub pool: Pool,
     pub node: Node,
@@ -31,6 +33,8 @@ pub struct Budget {
     pub observed_at: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct LayerCost {
     pub weights: u64,
     pub kv: u64,
@@ -49,6 +53,8 @@ impl LayerCost {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct DeviceCost {
     pub id: Device,
     pub node: Node,
@@ -63,6 +69,8 @@ pub struct DeviceCost {
     pub layers: Vec<LayerCost>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct RouteCost {
     pub remote: Node,
     pub evidence: Digest,
@@ -73,12 +81,16 @@ pub struct RouteCost {
     pub round_trip_us: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct TrafficEstimate {
     pub send_bytes: u64,
     pub receive_bytes: u64,
     pub round_trips: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct RemoteOverhead {
     pub remote: Node,
     /// Host calibration for this exact remote segment, not a pure pipeline assumption.
@@ -90,6 +102,8 @@ pub struct RemoteOverhead {
     pub evidence: Digest,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct Policy {
     pub coordinator: Node,
     pub now: u64,
@@ -100,6 +114,8 @@ pub struct Policy {
     pub top_k: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct Candidate {
     pub ranges: Vec<LayerRange>,
     pub pools: Vec<(Pool, u64)>,

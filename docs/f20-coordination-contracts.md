@@ -75,3 +75,14 @@ API IPC activa, scheduler, Windows ni autoridad de nodos.
 Los tests CLI comprueban persistencia entre procesos, autorización por owner,
 rechazo de nombres fuera del directorio y symlinks, borrado confirmado y
 consulta de journal sin mutaciones ni acceso mientras está bloqueado.
+
+## Vista previa y catálogo de perfiles
+
+`lab-list-rpc-profiles <dir>` enumera hasta 256 perfiles válidos, ordenados;
+si detecta archivos inesperados, inseguros o corruptos falla sin ocultarlos.
+`lab-preview-rpc-profile <dir> <name>` usa un snapshot JSON explícito por
+stdin (2 MiB, máximo 100000 evaluaciones) con workload, devices, budgets,
+routes, overhead y policy. Devuelve un candidato local/distribuido,
+capas, pools y tiempos estimados, marcado authority=none y execution_enabled=false.
+El reloj y las observaciones son de fixture, no evidencia de disponibilidad
+real; el resultado no admite reservas ni ejecuta procesos. No modifica perfiles.
