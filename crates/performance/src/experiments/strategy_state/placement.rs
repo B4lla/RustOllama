@@ -157,6 +157,11 @@ impl Placement {
         &self.reservation.demands
     }
 
+    /// The shortest reviewed evidence, reservation or link lifetime.
+    pub fn valid_until(&self) -> u64 {
+        self.valid_until
+    }
+
     #[cfg(feature = "sqlite-experiments")]
     pub(crate) fn binding(&self) -> Binding {
         self.binding

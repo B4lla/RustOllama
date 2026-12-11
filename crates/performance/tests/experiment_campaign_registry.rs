@@ -594,6 +594,36 @@ fn upstream_only_is_trial_not_activation() -> Result<(), String> {
     Ok(())
 }
 #[test]
+fn legacy_scheduler_and_driver_refuse_unbound_hybrid_or_tensor() -> Result<(), String> {
+    for kind in [Kind::HybridPlacement, Kind::Tensor] {
+        let mut m = manifest(Goal::Capacity);
+        m.key.kind = kind;
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::ReviewedUse)?;
+        let reg = r::Registry::open(Memory::default()).map_err(|e| format!("{e:?}"))?;
+        let mut sched = i::Scheduler::new(reg, ledger()?, d(81)).map_err(|e| format!("{e:?}"))?;
+        let p = plan(m, 60, 1, s.revision());
+        assert_eq!(
+            sched.admit(&c, &s, m, review(m, 60, 61), &p, 100, 20),
+            Err(i::Error::Unsupported)
+        );
+        assert_eq!(sched.available(1), Ok(80));
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        assert!(matches!(
+            ad::Driver::new(
+                FixtureAdapter {
+                    unknown: false,
+                    no_effect: false,
+                    wrong: false,
+                },
+                campaign(m, &c, &s)?,
+            ),
+            Err(ad::Error::Invalid)
+        ));
+    }
+    Ok(())
+}
+#[test]
 fn scheduler_reserves_real_f21_ledger_and_releases_only_after_cleanup() -> Result<(), String> {
     let m = manifest(Goal::Speed);
     let c = catalog(m)?;
@@ -1831,7 +1861,7 @@ mod backend_tests {
     #[tokio::test]
     async fn hybrid_cannot_use_generic_launch_and_valid_launch_is_time_bound() -> Result<(), String>
     {
-        for bypass in [true, false] {
+        for (bypass, ack_at) in [(true, 102), (false, 110), (false, 100)] {
             let p = pool().await?;
             let mut m = manifest(Goal::Speed);
             m.key.kind = Kind::HybridPlacement;
@@ -1896,7 +1926,7 @@ mod backend_tests {
                     plan.digest().map_err(|e| format!("{e:?}"))?
                 );
                 assert_eq!(
-                    b.confirm_started(permit, d(87), &mut sup, 110).await,
+                    b.confirm_started(permit, d(87), &mut sup, ack_at).await,
                     Err(be::Error::Unauthorized)
                 );
                 assert_eq!(
@@ -2562,6 +2592,10 @@ mod trial_supervisor_tests {
         }
     }
     fn placement_for(p: &tr::Plan) -> Result<place::Placement, String> {
+        placement_for_with_age(p, 20)
+    }
+
+    fn placement_for_with_age(p: &tr::Plan, max_age: u64) -> Result<place::Placement, String> {
         let binding = place::Binding {
             key: p.manifest.key,
             snapshot: p.pool_snapshot,
@@ -2648,10 +2682,56 @@ mod trial_supervisor_tests {
             topology,
             review,
             100,
-            20,
+            max_age,
             &mut PlacementAuthority(true),
         )
         .map_err(|e| format!("{e:?}"))
+    }
+
+    #[tokio::test]
+    async fn trial_deadline_cannot_exceed_effective_topology_lifetime() -> Result<(), String> {
+        let p = pool().await?;
+        let mut m = manifest(Goal::Capacity);
+        m.key.kind = Kind::HybridPlacement;
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let mut plan = plan(&run);
+        plan.placement = Some(d(180));
+        let reviewed = placement_for_with_age(&plan, 12)?;
+        assert_eq!(reviewed.valid_until(), 107);
+        let j = tr::Journal::new(p, m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
+        let mut sup = tr::Supervisor::new(
+            j,
+            run,
+            Runtime {
+                unknown: false,
+                stopped: false,
+            },
+            d(92),
+            d(141),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut l = ledger()?;
+        assert_eq!(
+            sup.start_placement(
+                &mut l,
+                &c,
+                &s,
+                m,
+                plan,
+                reviewed,
+                &mut PlacementAuthority(true),
+                &mut Authority(true),
+                100,
+                20,
+            )
+            .await,
+            Err(tr::Error::Expired)
+        );
+        assert!(sup.active().is_none());
+        assert_eq!(l.available(1), Ok(80));
+        Ok(())
     }
 
     #[tokio::test]

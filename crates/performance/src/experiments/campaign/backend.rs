@@ -138,6 +138,7 @@ pub struct LaunchPermit {
     attempt: Digest,
     launch: Digest,
     reservation: Reservation,
+    prepared_at: u64,
     expires_at: u64,
 }
 impl LaunchPermit {
@@ -582,6 +583,7 @@ impl Coordinator {
             attempt: id,
             launch,
             reservation: h.reservation,
+            prepared_at: now,
             expires_at: permit.expires_at(),
         })
     }
@@ -606,7 +608,8 @@ impl Coordinator {
         {
             return Err(Error::Drift);
         }
-        if now >= permit.expires_at
+        if now < permit.prepared_at
+            || now >= permit.expires_at
             || !super::present(execution)
             || !supervisor.confirm_started(
                 permit.attempt,

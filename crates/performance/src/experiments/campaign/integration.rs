@@ -303,6 +303,14 @@ impl<S: Store> Scheduler<S> {
         now: u64,
         max_age: u64,
     ) -> Result<registry::Admission, Error> {
+        // The legacy synchronous path cannot persist or revalidate topology
+        // through launch. Require the durable backend for these strategies.
+        if matches!(
+            current.key.kind,
+            super::Kind::HybridPlacement | super::Kind::Tensor
+        ) {
+            return Err(Error::Unsupported);
+        }
         if self.reload || self.unresolved()? {
             return Err(Error::RecoveryRequired);
         }

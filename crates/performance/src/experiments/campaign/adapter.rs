@@ -59,6 +59,14 @@ impl<A: Adapter> Driver<A> {
         if campaign.state() != runner::State::Ready || !campaign.receipts().is_empty() {
             return Err(Error::Invalid);
         }
+        // Only the durable trial supervisor consumes authenticated placement.
+        // This legacy driver cannot bind a topology to its reservation.
+        if matches!(
+            campaign.spec().manifest.key.kind,
+            super::Kind::HybridPlacement | super::Kind::Tensor
+        ) {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             adapter,
             campaign,

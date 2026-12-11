@@ -752,6 +752,9 @@ impl<A: Adapter> Supervisor<A> {
         {
             return Err(Error::Drift);
         }
+        if plan.deadline > placement.valid_until() {
+            return Err(Error::Expired);
+        }
         let reservation = placement
             .into_reservation(now, placement_authority)
             .map_err(Error::Placement)?;
