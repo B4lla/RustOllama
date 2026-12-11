@@ -37,12 +37,17 @@ struct Entry {
     last_used: u64,
     model: Option<u64>,
     revoked: bool,
+    rpc_sequence: u64,
 }
 
 /// Opaque in-process handle, not a bearer grant. Access always re-resolves
 /// the OS principal and exact catalog session, including revocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionHandle(u64);
+impl SessionHandle {
+    pub(crate) fn from_wire(value: u64) -> Self { Self(value) }
+    pub(crate) fn wire(self) -> u64 { self.0 }
+}
 
 /// Retained while the actual supervised runtime may still use the context.
 /// Closing or expiry cannot silently erase the active model's lease.
@@ -89,7 +94,7 @@ impl BrowserHost {
         let id = Self::generation()?;
         self.entries.insert(id, Entry {
             uid, row, scope: scope.clone(), browser: Workbench::new(scope),
-            context, last_used: now, model: None, revoked: false,
+            context, last_used: now, model: None, revoked: false, rpc_sequence: 1,
         });
         Ok(SessionHandle(id))
     }
@@ -117,6 +122,18 @@ impl BrowserHost {
     ) -> io::Result<T> {
         let entry = self.checked(db, uid, handle, now).await?;
         if entry.model.is_some() { return Err(rejected()); }
+        apply(&mut entry.browser, &mut entry.context, &entry.scope)
+    }
+
+    /// One RPC is serialized under the registry. Gaps are allowed after
+    /// timeout; duplicate or regressing sequence numbers cannot mutate.
+    pub(crate) async fn with_rpc<T>(&mut self, db: &Instance, uid: u32,
+        handle: SessionHandle, now: u64, sequence: u64,
+        apply: impl FnOnce(&mut Workbench, &mut BrowserContext, &Scope) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let entry = self.checked(db, uid, handle, now).await?;
+        if entry.model.is_some() || sequence <= entry.rpc_sequence { return Err(rejected()); }
+        entry.rpc_sequence = sequence;
         apply(&mut entry.browser, &mut entry.context, &entry.scope)
     }
 

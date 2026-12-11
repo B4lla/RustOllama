@@ -26,6 +26,11 @@ pub enum Operation {
     Page = 11,
     Find = 12,
     ContextInventory = 13,
+    ReloadPage = 14,
+    ReloadSearch = 15,
+    Excerpt = 16,
+    SelectResult = 17,
+    OpenResult = 18,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]
@@ -85,15 +90,18 @@ pub fn validate_request(request: &Request) -> Result<Operation, ControlError> {
     if op == Operation::Unspecified { return Err(ControlError::Unsupported); }
     if op == Operation::Attach {
         SessionId::parse(&request.session).map_err(|_| ControlError::Invalid)?;
-        if request.handle != 0 || request.revision != 0 { return Err(ControlError::Invalid); }
+        if request.handle != 0 || request.revision != 0 || request.sequence != 1 { return Err(ControlError::Invalid); }
     } else if request.handle == 0 || !request.session.is_empty() {
         return Err(ControlError::Invalid);
     }
     let needs_tab = matches!(op, Operation::SelectTab | Operation::CloseTab);
-    let needs_page = op == Operation::Page;
+    let needs_index = matches!(op, Operation::SelectResult | Operation::OpenResult);
+    let needs_page = matches!(op, Operation::Page | Operation::Excerpt);
     let needs_query = op == Operation::Find;
-    let needs_receipt = matches!(op, Operation::ImportPage | Operation::ImportSearch);
-    if needs_tab != (request.tab > 0) { return Err(ControlError::Invalid); }
+    let needs_receipt = matches!(op, Operation::ImportPage | Operation::ImportSearch | Operation::ReloadPage | Operation::ReloadSearch | Operation::OpenResult);
+    if needs_index {
+        if request.tab > 127 { return Err(ControlError::Invalid); }
+    } else if needs_tab != (request.tab > 0) { return Err(ControlError::Invalid); }
     if needs_page {
         if request.start == 0 || !(1..=32).contains(&request.count) { return Err(ControlError::Invalid); }
     } else if request.start != 0 || request.count != 0 { return Err(ControlError::Invalid); }

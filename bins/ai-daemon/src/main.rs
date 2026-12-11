@@ -2,6 +2,8 @@
 //! commands require the same exclusive directory lease as serve.
 #[cfg(target_os = "linux")]
 mod catalog;
+#[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
+mod browser_serve;
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
@@ -76,6 +78,8 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
+    if browser_serve::run(args).await? { return Ok(true); }
     #[cfg(target_os = "linux")]
     if history::run(args).await? {
         return Ok(true);

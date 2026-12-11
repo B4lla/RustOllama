@@ -4,3 +4,6 @@ pub mod browser_host;
 
 #[cfg(all(target_os = "linux", feature = "browser-inference-lab"))]
 pub mod browser_inference;
+
+#[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
+pub mod browser_rpc;
