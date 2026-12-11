@@ -27,3 +27,20 @@ cargo test --workspace --locked
 ## Pendiente
 
 Integrar runner local/mock y harness real, budgets en ejecución, autorización dinámica y verificación; modelo pequeño real y evidencia. F15a scheduler/leases y F19b ejecución remota real, F15b routing, F15c gateway autorizado, F15d orquestación/preguntas/contexto; worktrees, conflictos, persistencia, memoria con consentimiento durable, UI y pruebas de seguridad. D115–D123. No se ha ejecutado inferencia, no se ha conectado proveedor ni transferido información.
+
+## Coordinador F15a y selección F15b
+
+`delegation::orchestration::Coordinator` encapsula DAG vacío. `submit_batch` admite tareas en orden de dependencias y revierte todas las altas del batch si falla. `plan` filtra candidatos host por modelo exacto del agente, policy/quality, snapshot, contexto, herramientas, freshness, capacidad y tiempo total estimado; remote-first y fallback local explícito, principal protegido, manual sin fallback. No selecciona cloud ni calcula RAM compartida. `start` recalcula plan, exige reserva externa exacta, fence único y confirmación; si falla, host debe reconciliar/release la reserva externa. No inicia modelo. `revalidate/expire/lost/cancel_all` retienen slots y devuelven intents/rechazos, no señales. `report/confirm_stop` requieren release físico y efectos resueltos; resultado sólo del run activo, sin replay. Artefactos y evidence únicos y acotados, patch sólo IsolatedWrite. `review` exige confirmación y referencias exactas; `aggregate` sólo accepted y snapshot común, no inyecta resúmenes ni fusiona patches. El host autentica datos y evidencia. Ver ADR y evidencia. Sin integración de ledger ni autoridad real.
+
+```sh
+cargo test --locked -p ai-agent-core --test orchestration --test delegation
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
+
+Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candidato, worker, backend y quality policy; cancel individual sin detener tareas independientes; advance aplica vencimiento de reserva aun sin expire explícito, conserva slot hasta release. Tres pruebas adicionales escritas, no ejecutadas.
+
+## F15c/d — puente de delegación
+
+`orchestration::gateway::Gateway` consume Coordinator vacío y sesión exacta, no expone acceso mutable al DAG. `Submission::parse` JSON v1 strict, `submit` batch atómico y request-id/hash idempotente, modelos locales registrados, policy Off/Manual/Suggest/AutoLowRisk; auto sólo read/search con revisión externa. Binding exacto y autorización host por llamada, A2. Surface Blocking limita a un job pendiente, Jobs permite fan-out. `await_task/wake` contrato de espera acotada y callback host, timeout no cancela job. `test_profile` sólo ID revisado para TestRunner aislado, no ejecuta comando. `aggregate_local` sólo host; `export_range` revisa resultado accepted, artifact exacto/rango, confirmación y redacción, no exporta bytes, patches denegados. `ask/answer` consolida intent/spec de la sesión, checkpoint y handle exactos; queued no despacha, running safe point confirmado mantiene slot y bloquea revalidate/report. No promete liberar KV ni pausa transparente; answer requiere host F06c validado y devuelve hash/references, no grants. Timeout cancela sólo miembros y dependientes, independientes siguen. `close/confirm_stop` conserva cleanup. Sin MCP/SDK/runner/IPC/persistencia/identidad real ni transferencia. Ver ADR-055 y evidencia.
+
+Endurecimiento F15c/d: instancia monotónica local en handles/admission/answer, rechaza reviews de gateway anterior; respuesta válida deja resume pendiente hasta receipt exacto de contexto materializado, deadline original sin extensión y cancelación selectiva si expira. Notificación de pérdida conserva reserva y blocking surface no abre otro job hasta cleanup. Export range incluye sesión/handle/result/artefact evidence/expiry y deniega digest ambiguo. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de materializar contexto, autenticar, persistir y efectuar parada/transferencia.

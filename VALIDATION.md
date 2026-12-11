@@ -1,5 +1,268 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: diario remoto por conversación
+
+No se ejecutaron compilación, validadores ni pruebas para este incremento.
+Se ampliaron los dos recorridos SSH de loopback para consultar el cierre
+manual por intento y, en selección automática, observar el cierre normal,
+la pérdida de respuesta y el bloqueo de un nuevo envío al endpoint con
+resultado incierto. La ejecución positiva entre instalaciones distintas
+sigue pendiente. [Contrato y comandos](docs/adr/f15-remote-history.md).
+
+## PR-12 F15: aceptación remota con guardia de instalaciones distintas
+
+Linux, Rust 1.85.1: 96 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 4 de contrato SSH), 20 opt-in y dos recorridos con OpenSSH real en
+loopback. En el recorrido manual se ejecutó el perfil y luego se comprobó
+que el script de aceptación entre instalaciones rechaza el mismo
+loopback antes de crear otro intento. Los tests del contrato rechazan
+identidades iguales o ausentes, loopback IPv4/IPv6, direcciones iguales,
+pruebas cambiadas en el recibo y enlaces a otro intento. Build offline
+con lockfile, C++17 con avisos como error, formato y Clippy estricto de
+targets modificados correctos. No se ejecutó la aceptación positiva entre
+dos máquinas distintas. [Procedimiento](docs/adr/f15-two-host-acceptance.md).
+
+
+## PR-12 F15: selección automática por disponibilidad SSH
+
+Linux, Rust 1.85.1: 95 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 3 de contrato SSH), 20 opt-in y dos pruebas con OpenSSH real en loopback.
+Se comprobó que la selección respeta prioridad, descarta una plaza ocupada,
+no lanza nada si no hay plaza y no reenvía el prompt cuando una sesión
+pierde su resultado después del despacho. La oferta v2 no contiene la
+huella sin secreto del prompt. El intento elegido generó 3 tokens después
+de 5 de entrada con llama.cpp. Build offline con lockfile, formato y Clippy
+estricto de targets modificados correctos. Los endpoints son procesos
+SSH distintos en la misma máquina: no se acredita comunicación entre
+dos equipos físicos ni admisión global F21.
+[Comandos](docs/adr/f15-automatic-ssh-selection.md).
+
+
+## PR-12 F15: perfil remoto GGUF con SSH fijado
+
+Linux, Rust 1.85.1: 94 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 2 del contrato SSH) y 20 opt-in. Además se ejecutó OpenSSH real en
+loopback por un comando forzado. El cliente de perfil local comprobó host,
+endpoint y modelo fijados; llama.cpp procesó cinco tokens y generó tres,
+con el marcador activo liberado tras reap. Se rechazaron una clave de host
+incorrecta, otro endpoint, sustituir un perfil fijado, un prompt cambiado,
+replay y una plaza que seguía sin conciliar. Build offline con lockfile,
+Clippy estricto y formato de los Rust modificados correctos.
+No se acreditan dos equipos físicos, selección automática, instalación
+del servicio en el nodo del usuario ni historial remoto F15.
+[Comandos](docs/adr/f15-remote-gguf-ssh.md).
+
+
+## PR-12 F15: dos workers simultáneos en un host CPU aislado
+
+Linux, Rust 1.85.1: 93 pruebas enfocadas (56 de núcleo, 36 del daemon
+y una del encuadre del principal) y 19 opt-in. La prueba local observó dos
+procesos vivos simultáneamente en el mismo nodo, sobre dos reservas de
+núcleos reportados distintos. Al continuarlos, ambos completaron con
+llama.cpp y su afinidad verificada por el bridge. Se revisaron y cerraron
+por separado. El núcleo rechazó un núcleo hermano, reserva de nodo completo,
+host distinto y una reserva que no coincidía con la partición solicitada.
+Compilación C++17 con avisos como error, build offline con lockfile, formato
+y Clippy estricto de targets modificados correctos. No se midió escalado ni
+se validaron paralelo remoto, F21 global, Windows o UI.
+[Comandos](docs/adr/f15-local-parallel-cpu.md).
+
+
+## PR-12 F15: propuesta de delegación iniciada por el principal
+
+Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 de daemon y
+una del encuadre del principal) y 18 de integración optativas. Con llama.cpp
+y el bridge recompilado se verificó la propuesta de un solo token, el
+recibo durable antes del segundo worker y el prompt exacto de la tarea
+aprobada. Una confirmación ordinaria o antigua no despachó. Una variante
+sintética con salida `b` decidió no delegar y no creó una segunda intención.
+C++17 con avisos como error, build offline con lockfile, formato y Clippy
+estricto de los targets modificados correctos. No valida propuestas libres,
+calidad del modelo, UI, Windows, concurrencia ni nodos remotos.
+[Comandos](docs/adr/f15-local-principal-proposal.md).
+
+
+## PR-12 F15: recepción revisada en el perfil principal local
+
+Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 del daemon
+y una unitaria del encuadre del principal) y 17 opt-in. Se ejecutaron
+dos perfiles distintos con llama.cpp y GGUF sintético. Se comprobó el
+SHA-256 del encuadre entregado al principal, la revisión independiente
+y el perfil correcto en historial. Aceptar sin transferir, dar una clave
+incorrecta, repetir perfil o no fijar el modelo principal impidió el segundo
+despacho. Build offline con lockfile, formato y Clippy estricto de los
+targets modificados correctos.
+
+Dos pruebas de sockets del binario completo,
+`idle_listener_returns_and_cleans_up` y
+`replay_through_authenticated_listener_requires_explicit_grant`, devolvieron
+`Operation not permitted` también en la base `49c3eae` reconstruida con
+sus fuentes verificadas en el mismo entorno. No se declaran verdes.
+No se ejecutaron UI, Windows, remoto ni integración con proveedores.
+[Comandos](docs/adr/f15-local-parent-result.md).
+
+
+## PR-12 F15: cancelación dirigida por la CLI local
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)
+y 16 opt-in de integración. Una cadena completó una tarea real con llama.cpp
+y pausó un segundo subproceso para validar la cancelación exacta. La clave
+anterior y la tarea incorrecta no lo detuvieron. La orden exacta confirmó
+salida y recibo para la segunda sin publicar texto ni registrar tokens,
+conservando la primera aceptada. Otra prueba cerró la entrada sin cancelar
+llama.cpp ni aprobar el resultado. Build offline con lockfile, formato y
+Clippy estricto de los targets modificados correctos. No valida UI,
+proveedores, Windows, cancelación entre sesiones ni workers remotos.
+[Comandos](docs/adr/f15-local-targeted-cancellation.md).
+
+
+## PR-12 F15: equipo fijado por perfil
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)
+y 14 opt-in. La CLI eligió la instalación local con revisión exacta y
+rechazó una clave incorrecta, otro ámbito y un pin trasladado de forma
+simulada antes de crear intenciones. El planificador no admitió una ruta
+remota, otro CPU o un acelerador al fijar esa instalación; dos procesos
+llama.cpp ejecutaron la cadena en la CPU fijada. Se mantiene la plaza
+durable anterior para no saltarse bloqueos. Build offline con lockfile,
+C++17 con avisos como error, formato de los Rust modificados y Clippy
+estricto correctos. No valida reinicio físico, Windows, remoto ni selección
+automática entre varios equipos.
+[Comandos](docs/adr/f15-local-node-selection.md).
+
+
+## PR-12 F15: permisos por perfil en la CLI local
+
+Linux, Rust 1.85.1: 88 pruebas enfocadas (54 de núcleo y 34 de daemon) y
+14 opt-in. La CLI cambió un perfil sin modificar el resto y rechazó otro
+chat, edición obsoleta, permisos elevados y cambios sin confirmación. El
+planificador rechazó permisos cruzados entre dos perfiles del mismo rol y
+un worker sin el permiso de la tarea. Con llama.cpp se entregó solo el
+contexto elegido tras habilitar `read`; al retirarlo no se pudo preparar
+ni ejecutar de nuevo y el diario no cambió. Build offline con lockfile,
+formato de los archivos tocados y Clippy estricto de los targets modificados
+correctos. No valida invocación de herramientas en el bridge, revocación en
+vivo, nodo remoto, Windows ni UI.
+[Comandos](docs/adr/f15-profile-permissions.md).
+
+
+## PR-12 F15: dos tareas dependientes en la CLI local
+
+Linux, Rust 1.85.1: 86 pruebas enfocadas (53 de núcleo y 33 de daemon) y
+14 opt-in. La prueba de `run-local-chain` lanzó dos workers reales de
+llama.cpp con GGUF sintético. Antes de revisar había una intención y el
+primer proceso había salido. Al abrir la segunda revisión, constaba el
+recibo durable de la primera. Se rechazó el envío sin un segundo prompt,
+el rechazo de la primera dejó la segunda bloqueada, y un diario ocupado
+no permitió un segundo despacho. El archivo reflejó ambos resultados sin
+guardar los textos, y solo se exportó la tarea aprobada explícitamente
+para exportación. Build offline con lockfile, formato y Clippy estricto
+de los targets modificados correctos. No valida paralelo, F21 global,
+agente principal, Windows ni remoto.
+[Comandos](docs/adr/f15-owner-local-chain.md).
+
+
+## PR-12 F15: contexto elegido y entrega local revisada
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (53 de núcleo, 33 de daemon, 5 de
+historial SQLite) y 13 opt-in de integración. Una ejecución real con el
+bridge v3 de llama.cpp comprobó el SHA-256 del encuadre que contiene solo
+los mensajes 1 y 3; ni el intermedio ni uno añadido tras preparar el plan
+forman parte del encuadre. Confirmó el artefacto exacto después de aceptar la
+exportación y verificó que el historial no almacena los cuerpos. Hash
+incorrecto, selección diferente, otro ámbito, revisión obsoleta, duplicados,
+límites en bytes y chat borrado se rechazaron. Build y tests offline con
+lockfile, Clippy estricto y formato de los Rust modificados correctos.
+No acredita entrega al agente principal, proveedores, UI ni Windows.
+[Comandos](docs/adr/f15-selected-context-and-local-export.md).
+
+
+## PR-12 F15: ejecución manual local desde el perfil
+
+Linux, Rust 1.85.1: 100 pruebas enfocadas (53 de núcleo, 32 de daemon y
+15 del almacén GGUF) y 12 opt-in con el bridge v3 y un GGUF sintético. Se
+generó desde el perfil guardado, se aprobó con el desafío exacto y se rechazó
+un desafío de otro run y EOF. Otro proceso consultó los estados y los tokens
+durables sin acceso al prompt ni al texto. El supervisor confirmó la salida
+de un subproceso pausado tras SIGTERM, sin publicar parcialmente ni inventar
+consumo. Confirmación ausente, otra conversación, revisión incorrecta, hash
+incorrecto y prompt demasiado largo no crearon intención. Build offline con
+lockfile, compilación C++17 con avisos como error, formato Rust y Clippy
+estricto de los targets modificados. No se validaron ejecución desde el
+agente principal, Windows, UI, F21 global ni workers remotos.
+[Comandos y límites](docs/adr/f15-owner-local-run.md).
+
+
+## PR-12 F15: selección de modelo por subagente
+
+Linux, Rust 1.85.1: 53 tests de núcleo, 31 de daemon, 15 del almacén GGUF y 11
+opt-in con bridge llama.cpp v3. La CLI cambió entre dos modelos, preservó rol,
+nodo y preferencias de herramientas, y rechazó la revisión obsoleta, otra
+conversación y pesos alterados con tamaño idéntico. En laboratorio, un run desde
+el perfil persistido rechazó pesos distintos para el mismo identificador y
+generó 3 tokens después de 5 de entrada con el blob importado fijado, quedando
+pendiente de revisión. Build offline con lockfile, C++17 con avisos como error,
+formato de los archivos Rust modificados y Clippy estricto en los targets del
+bloque. La prueba no acredita un supervisor de producto, Windows, UI, remotos
+ni compatibilidad de un modelo distinto. [Comandos](docs/adr/f15-subagent-model-selection.md).
+
+
+
+## PR-12 — CPU, RAM y tokens por tarea local
+
+Linux, Rust 1.85.1: 53 pruebas de núcleo, 30 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se leyó CPU y máximo de RAM del bridge exacto desde el recibo y el archivo, sin cambiar el artefacto exportado. Se rechazó un reporte de despacho remoto con métricas locales; las tareas canceladas y los archivos previos conservan ausencia de datos. Protocolo v3, build con lockfile, C++17 con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-local-task-resource-accounting.md). Muestra del bridge sintético: 4.610 µs de CPU de usuario, 4.777 µs de CPU de sistema y 11.255.808 bytes de pico residente. No acredita recursos en vivo, GPU/NPU, UI gráfica, Windows ni remoto.
+
+## PR-12 — Estado, historial y tokens por subagente en la CLI local
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 30 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se paginaron 34 tareas de un mismo agente dentro del mismo run, se filtró otro agente y se rechazaron otra conversación y un chat borrado. Un worker real confirmó la transición de intención a recibo y archivo y que no se cuentan dos veces sus tokens. Build con lockfile, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-owner-status-and-history.md). No acredita métricas de recursos, UI gráfica, Windows ni remoto.
+
+## PR-12 — Gestión local de perfiles por conversación
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 29 del daemon y diez opt-in con llama.cpp y GGUF sintético. Procesos separados hicieron alta, cambio de rol y baja por la CLI contra SQLite y el catálogo privados. Se rechazaron otra conversación, una edición obsoleta, una herramienta fuera del límite y operaciones tras borrar el chat. No se crearon intenciones de ejecución. Build con lockfile, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-local-profile-management.md). Sin acreditar UI, Windows, backup integrado ni selección desde el inventario real.
+
+## PR-12 — Cancelación confirmada desde el host local
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 28 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se rechazó cancelar sin confirmación, con otra cuenta, con otro handle o después del cierre. Una petición retirada no detuvo el worker; la petición correcta esperó a que saliera y la CLI de sólo lectura recibió el cierre. La prueba con el catálogo bloqueado distinguió salida confirmada de recibo no guardado. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-host-cancel-control.md). Sin integrar al cliente gráfico, al daemon de producto o a plataformas remotas.
+
+## PR-12 — Recibo de cierre sin resultado antes del archivo final
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 28 del daemon y nueve opt-in con llama.cpp y GGUF sintético. Se confirmó la salida al cancelar durante generación y tras revocar el permiso. La CLI de otro proceso vio una tarea cancelada antes de archivar el run, sin uso parcial. Con el catálogo bloqueado, el recibo exacto pudo publicarse después sin otro lanzamiento ni cambios en el trabajo pendiente. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-durable-worker-stop.md). No acredita Windows, remoto ni integración del daemon de producto.
+
+## PR-12 — Reconexión al progreso vivo del mismo worker
+
+Linux, Rust 1.85.1: 49 pruebas enfocadas de daemon, IPC y CLI y ocho opt-in con llama.cpp y GGUF sintético. Se desconectó una vista con el bridge aún activo, se volvió a ocupar su plaza y una CLI independiente recibió la misma clave y los contadores de revisión. No se añadió ningún lanzamiento. Se rechazaron otra cuenta, otro handle, una vista adicional y una solicitud pendiente al cancelar. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-live-view-reattach.md). No acredita UI gráfica, daemon de producto, Windows ni remoto.
+
+## PR-12 — Referencia exacta del progreso al historial
+
+Linux, Rust 1.85.1: 17 pruebas enfocadas de IPC, cuatro de CLI, 28 del daemon y seis opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. La CLI obtuvo la referencia del trabajador real y otro proceso consultó el estado sin cierre, el recibo de revisión y el archivo final; una generación con los mismos nombres no lo sustituyó, y se rechazaron otro ámbito y un encabezado malformado. [Comandos y límites](docs/adr/f15-progress-history-link.md). No se acredita reconexión en vivo, UI gráfica, Windows ni remoto.
+
+## PR-12 — Progreso en el cliente nativo de terminal
+
+Linux, Rust 1.85.1: 17 pruebas de IPC (biblioteca y control), tres de la CLI, 28 del daemon y seis opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. La nueva integración ejecutó `ai-cli` y llama.cpp en procesos reales: la CLI vio contadores, no el prompt ni el resultado; desconectar el lector no detuvo la inferencia. [Reproducción](docs/adr/f15-native-progress-observer.md). La suite aparte `linux_diagnostic` obtuvo dos pases y cinco fallos `Operation not permitted` al operar sobre sockets Unix; los mismos cinco se reproducen sin el cambio, con el archivo de entrada del módulo IPC verificado contra el manifiesto base. Esta ruta no usa sockets. Interfaz gráfica, Windows y remoto no validados.
+
+## PR-12 — Progreso del bridge y recibos del resultado revisado
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 28 del daemon y cinco opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. Las integraciones observaron contadores reales antes de la revisión, probaron dos tareas consecutivas con recibos exactos y verificaron que cancelar durante generación no guarda uso parcial. Se rechazaron el protocolo antiguo sin progreso, secuencias inválidas, salida truncada, contadores contradictorios y bytes sobrantes. [Comandos y límites](docs/adr/f15-live-progress.md). No se acredita UI, proveedor real, Windows ni remoto.
+
+## PR-12 — Vista de estado durable de delegaciones
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 27 del daemon y cuatro opt-in con llama.cpp y GGUF sintético. Formato de archivos modificados, Clippy estricto y build correctos. La CLI devuelve 34 runs en dos páginas sin duplicados, rechaza ámbito ajeno y registros contradictorios; los casos GGUF distinguen recibo parcial, archivo completo y salida física sin resultado, sin mostrar prompts, contenido, evidencias ni desafíos. [Uso y reproducción](docs/adr/f15-delegation-status.md). No se acredita UI, telemetría continua, Windows ni remoto.
+
+## PR-12 — Conciliación manual después de cambio de arranque
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 26 del daemon y cuatro opt-in con llama.cpp y GGUF sintético; comprobación de formato, Clippy estricto y build correctos. La prueba de caída usa un supervisor y un bridge reales, después cambia la identidad de arranque guardada en el fixture para validar la CLI sin reiniciar el equipo. Otro proceso confirma el intento exacto; se rechazan una confirmación obsoleta o incompleta, un ámbito ajeno y un recibo alterado. Otra tarea usa la plaza recuperada y genera; la original no se repite ni añade historial. [Comandos y límites](docs/adr/f15-reboot-reconciliation.md). No se acredita un reinicio físico ni integración Windows/remota.
+
+## PR-12 — Recuperación de plaza GGUF tras caída del supervisor
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 26 del daemon y cuatro pruebas opt-in con llama.cpp y GGUF sintético. Formato de los archivos Rust modificados, Clippy estricto y build del daemon correctos. La nueva prueba mata al supervisor con el bridge vivo, comprueba el rechazo mientras está activo, recupera la plaza para otro run tras verificar ambas salidas y vuelve a generar sin relanzar el intento anterior ni publicar historial para él. Se rechazaron una identidad de arranque ajena y una huella alterada. [Reproducción y límites](docs/adr/f15-local-worker-crash-recovery.md). No se valida reinicio del host, Windows, remoto ni integración de producto.
+
+## PR-12 — Núcleo de delegación local reconciliado
+
+Candidato de 1ddef60 sobre develop b9d5e52, que incluye el pool de PR-10 y Skills de PR-07. Se resolvieron los conflictos de CLI y se conservaron los contratos de catálogo y arranque del worker local junto con los comandos de mantenimiento. Cargo resolvió el lockfile a partir de develop. El formato mecánico de la base acompaña al gate de CI.
+
+Rust 1.85.1. Las suites de ai-agent-core, ai-daemon y ai-node-agent pasaron con cargo test --locked --no-fail-fast en Windows x64 (151 pruebas, un fixture ignorado) y Linux x64 (189, dos fixtures ignorados). También pasó Clippy estricto de los tres crates en ambos entornos. Las dos firmas de start conservan visibles los datos de colocación, la reserva exacta y la confirmación de admisión.
+
+Quedan gateway y UI de producto, reconciliación de intentos tras reinicio y workers remotos. El GGUF sintético del ensayo histórico F15 no se volvió a ejecutar en este candidato.
 
 ## PR-06 — Workspace reconciliado y puente CAS de laboratorio
 
@@ -73,6 +336,71 @@ NOT RUN en esta ronda: validación en Linux, smoke de producto, hardware, UI y C
 ## Evidencia anterior a la reanudación
 
 El incremento 0.0.51 se entregó inicialmente con las comprobaciones de ejecución diferidas.
+
+## PR-12: delegación GGUF secuencial en un nodo
+
+Linux: 51 pruebas del núcleo, 24 del daemon y tres integraciones con
+GGUF real. Dos procesos sucesivos en el mismo nodo, solo tras revisión y
+cierre durable de la primera tarea. [Comandos](docs/adr/f15-sequential-delegation.md).
+
+## PR-12: devolver resultados GGUF desde el gateway local
+
+Linux: 50 pruebas enfocadas de núcleo, 24 del daemon y dos integraciones
+opt-in con GGUF real. Clippy estricto y build del daemon correctos. La
+salida se publica solo después de revisión y autorización exactas;
+revocar deja únicamente historial terminal tras cerrar el hijo.
+[Comandos y alcance](docs/adr/f15-gateway-gguf-results.md).
+
+## PR-12: inferencia local GGUF delegada
+
+Linux: 88 pruebas de núcleo, 24 de daemon en suites enfocadas y build.
+Prueba opt-in adicional con CPU/llama.cpp: 5 tokens de prompt y 3 de
+generación; cancelación y falta de presupuesto no publican resultados.
+[Comandos y alcance](docs/adr/f15-local-gguf-delegation.md).
+
+## PR-12: ciclo físico del worker local de solo lectura
+
+Linux: 88 pruebas del núcleo y 23 del daemon en las suites enfocadas,
+una omitida por la suite; build correcto. Worker real de inspección de
+texto, sin modelo. La suite general del binario conserva los mismos
+nueve fallos observados en la base. [Comandos y alcance](docs/adr/f15-local-inspection-worker.md).
+
+## PR-12: intentos durables y diagnóstico de interrupción
+
+Linux: 88 pruebas de ai-agent-core y 16 del daemon (1 omitida por la suite;
+una de las 16 es el auxiliar que se activa al ejecutar el caso SIGKILL);
+build correcto. Rechaza duplicados, reserva alterada, expiración y cierre
+con otra huella; confirma reapertura sin reejecución.
+[Comandos y alcance](docs/adr/f15-dispatch-intent-recovery.md).
+
+
+## PR-12: historial de delegaciones finalizadas
+
+Linux: 87 pruebas de ai-agent-core, 13 de daemon (1 omitida por la suite)
+y build de ai-daemon. Se verificó cierre solo tras liberar plaza y revisar
+resultados, lectura en otro proceso, deduplicación, conflicto y corrupción.
+[Comandos y límites](docs/adr/f15-terminal-delegation-history.md).
+
+
+## PR-12: persistencia offline del catálogo F15
+
+Linux: 85 pruebas de ai-agent-core; 3 pruebas nuevas de comandos entre
+procesos, 7 smoke y 1 de recuperación del daemon pasan (otra omitida por la
+suite); build del daemon correcto. Sin prueba Windows ni datos reales.
+[Uso, comandos y límites](docs/adr/f15-durable-agent-catalog.md).
+
+
+## PR-12: catálogo y estado de subagentes
+
+Validación del núcleo de F15 en Linux: 84 pruebas de `ai-agent-core` (78
+existentes, 6 nuevas), build del crate. El lockfile se generó offline para
+esta rama histórica que no lo versiona. Clippy estricto de la rama señala
+más de siete argumentos en las dos funciones `start` preexistentes.
+Sin pruebas de integración nativa, proveedor real ni ejecución en nodos.
+[Comandos y alcance](docs/adr/f15-agent-catalog-and-progress.md).
+
+
+**Base histórica 0.0.51, desarrollo sin ejecución.** No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
 | Bloque | Evidencia actual |
 |---|---|
@@ -198,6 +526,13 @@ Integración solicitada en develop: se conservan resultados históricos de otras
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
 
+F15/F15a/F15b orchestration: 15 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Coordinador lógico sobre DAG y recibos de reserva externa; no nodo, runner, red, CAS, persistencia ni autorización efectiva. Ver `docs/evidence/f15-delegation-orchestration/closure.md`.
+
+Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candidato, worker, backend y quality policy; cancel individual sin detener tareas independientes; advance aplica vencimiento de reserva aun sin expire explícito, conserva slot hasta release. Tres pruebas adicionales escritas, no ejecutadas.
+
+F15c/d: 13 pruebas Rust adicionales escritas, no ejecutadas; 28 nuevas en PR #12 acumuladas. No MCP, SDK, provider, ejecución, transferencia, suspensión física o persistencia. Ver docs/evidence/f15-delegation-gateway/closure.md.
+
+Endurecimiento F15c/d: instancia monotónica local en handles/admission/answer, rechaza reviews de gateway anterior; respuesta válida deja resume pendiente hasta receipt exacto de contexto materializado, deadline original sin extensión y cancelación selectiva si expira. Notificación de pérdida conserva reserva y blocking surface no abre otro job hasta cleanup. Export range incluye sesión/handle/result/artefact evidence/expiry y deniega digest ambiguo. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de materializar contexto, autenticar, persistir y efectuar parada/transferencia.
 F04/F04b/F08a (ADR-054 workspace review): 12 pruebas Rust escritas (una Unix-only), no ejecutadas. Manifiestos, búsqueda global, diff, patch por rangos y merge preview sin dependencias nuevas. No se declaran fases cerradas. Ver `docs/evidence/f04-workspace-review/closure.md`.
 
 F04 incremento revisión global: siete pruebas adicionales escritas (19 en review.rs), cinco comandos opt-in; no ejecutados. No implica integración de producto ni cierre del gate.

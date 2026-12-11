@@ -1,5 +1,6 @@
 //! F15 laboratory, single supervisor, no I/O. Host must authenticate callers,
 //! enforce F05 and isolate worktrees. IDs and evidence are correlation only.
+pub mod orchestration;
 use crate::{Revision, tools::ToolKind};
 use ai_domain::{EvidenceId, RunId};
 use ai_tool_broker::Scope;
@@ -18,7 +19,8 @@ pub enum Error {
     Clock,
     Dependency,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     Explorer,
     Researcher,

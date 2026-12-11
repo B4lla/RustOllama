@@ -100,13 +100,20 @@ dependencies = [
 name = "ai-daemon"
 version = "0.0.52"
 dependencies = [
+ "ai-agent-core",
  "ai-domain",
+ "ai-gguf-format",
  "ai-ipc",
+ "ai-model-store",
  "ai-persistence",
  "ai-runtime-llamacpp",
+ "ai-tool-broker",
  "fs2",
+ "getrandom 0.3.2",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "suspend-time",
  "tempfile",
  "tokio",
