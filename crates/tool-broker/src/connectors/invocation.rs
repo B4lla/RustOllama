@@ -1,6 +1,7 @@
 //! F10b/F17b exact invocation admission. No network, OAuth, secret, server,
 //! sandbox or actual invocation. Trusted host must serialize checks + effect,
 //! authenticate observations and durably persist intent before dispatch.
+pub mod dispatcher;
 use super::{Binding, ConnectorManager, Exposure};
 use crate::{Action, Approval, Decision, Policy, Request, Scope, schema, toolset::{Handle, PromptSnapshot, ToolKey, ToolRegistry}};
 use ai_domain::{EvidenceId, RunId};

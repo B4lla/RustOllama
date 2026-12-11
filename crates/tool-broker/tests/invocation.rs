@@ -259,3 +259,162 @@ fn snapshot_from_other_scope_is_not_callable() {
     assert_eq!(g.begin_turn(&mut foreign,snapshot,3),Err(i::Error::Scope));
     assert_eq!(g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20),Err(i::Error::State));
 }
+
+mod dispatcher_contract {
+    use super::*;
+    use i::dispatcher as dp;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct JournalFixture {
+        pending: Option<dp::Intent>,
+        terminal: Vec<i::Output>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fail_begin: bool,
+        fail_complete: bool,
+    }
+    impl dp::Journal for JournalFixture {
+        fn is_clear(&self, _: &Scope) -> Result<bool, dp::JournalError> { Ok(self.pending.is_none()) }
+        fn begin(&mut self, intent: &dp::Intent) -> Result<(), dp::JournalError> {
+            self.events.borrow_mut().push("intent");
+            if self.fail_begin || self.pending.is_some() || self.terminal.iter().any(|o| o.fingerprint == intent.review.request.fingerprint) {
+                return Err(dp::JournalError);
+            }
+            self.pending = Some(intent.clone());
+            Ok(())
+        }
+        fn complete(&mut self, intent: &dp::Intent, output: &i::Output) -> Result<(), dp::JournalError> {
+            self.events.borrow_mut().push("terminal");
+            if self.fail_complete || self.pending.as_ref() != Some(intent) { return Err(dp::JournalError); }
+            self.terminal.push(output.clone());
+            self.pending = None;
+            Ok(())
+        }
+    }
+    struct TransportFixture {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fail: bool,
+    }
+    impl dp::Transport for TransportFixture {
+        fn invoke(&mut self, call: dp::Invocation<'_>) -> Result<dp::Report, dp::TransportError> {
+            self.events.borrow_mut().push("invoke");
+            assert_eq!(call.canonical_arguments, r#"{"name":"x"}"#);
+            assert_eq!(call.key.name, "fixture");
+            assert_eq!(call.binding.key.account, "a");
+            if self.fail { return Err(dp::TransportError); }
+            Ok(dp::Report { outcome: i::Outcome::Completed, output: b"fixture".to_vec(),
+                evidence: ev("transport-result"), effects_resolved: true })
+        }
+    }
+    fn rule(s: Scope, d: &ToolDescriptor, decision: Decision) -> dp::ScopedRule {
+        dp::ScopedRule { scope: s, key: d.key.clone(), action: d.action, decision }
+    }
+    fn setup(journal: JournalFixture, m: &c::ConnectorManager, r: &mut ToolRegistry, d: &ToolDescriptor)
+        -> dp::Dispatcher<JournalFixture> {
+        let mut dispatch = dp::Dispatcher::new(m, RunId::parse("dispatcher").unwrap(), journal).unwrap();
+        dispatch.replace_permissions(0, vec![rule(scope("chat"), d, Decision::Allow)], 3).unwrap();
+        let h = r.search("fixture", 1, 3).unwrap().remove(0).handle;
+        let snapshot = r.snapshot(1, vec![(h, SCHEMA.into())], 1024, 3).unwrap();
+        dispatch.begin_turn(r, snapshot, 3).unwrap();
+        dispatch
+    }
+    fn confirm(dispatch: &mut dp::Dispatcher<JournalFixture>, m: &mut c::ConnectorManager,
+        r: &mut ToolRegistry, b: &c::Binding, d: &ToolDescriptor) -> dp::Confirmation {
+        let review = dispatch.prepare(m, r, b, &d.key, r#"{"name":"x"}"#, 3, 20).unwrap();
+        dispatch.confirm(&review, true, 3, 10).unwrap()
+    }
+    #[test]
+    fn permission_hierarchy_is_exact_and_deny_wins() {
+        let (_, _, _, d) = fixture();
+        let mut chat = scope("chat");
+        chat.project = Some(ai_domain::ProjectId::parse("project").unwrap());
+        let mut project = chat.clone();
+        project.conversation = None;
+        let mut root = project.clone();
+        root.project = None;
+        let mut p = dp::Permissions::new(root.clone());
+        assert_eq!(p.decide(&chat, &d.key, d.action), Decision::Deny);
+        p.replace(0, vec![rule(root.clone(), &d, Decision::Allow), rule(project.clone(), &d, Decision::Ask),
+            rule(chat.clone(), &d, Decision::Allow)]).unwrap();
+        assert_eq!(p.decide(&chat, &d.key, d.action), Decision::Ask);
+        let other = scope("other");
+        assert_eq!(p.decide(&other, &d.key, d.action), Decision::Allow);
+        p.replace(1, vec![rule(root.clone(), &d, Decision::Allow), rule(project, &d, Decision::Deny),
+            rule(chat.clone(), &d, Decision::Allow)]).unwrap();
+        assert_eq!(p.decide(&chat, &d.key, d.action), Decision::Deny);
+        let mut foreign = chat.clone();
+        foreign.owner = OwnerId::parse("foreign").unwrap();
+        assert_eq!(p.decide(&foreign, &d.key, d.action), Decision::Deny);
+        assert_eq!(p.replace(2, vec![rule(foreign, &d, Decision::Allow)]), Err(dp::Error::Invalid));
+        assert_eq!(p.replace(1, vec![]), Err(dp::Error::Stale));
+        assert_eq!(p.revision(), 2);
+    }
+    #[test]
+    fn write_ahead_and_terminal_wrap_exactly_one_effect() {
+        let (mut m, mut r, b, d) = fixture();
+        let journal = JournalFixture::default();
+        let mut transport = TransportFixture { events: journal.events.clone(), fail: false };
+        let mut dispatch = setup(journal, &m, &mut r, &d);
+        let approval = confirm(&mut dispatch, &mut m, &mut r, &b, &d);
+        let result = dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || 4).unwrap();
+        assert_eq!(result.outcome, i::Outcome::Completed);
+        assert_eq!(&*transport.events.borrow(), &["intent", "invoke", "terminal"]);
+        assert_eq!(dispatch.journal().terminal.len(), 1);
+        assert!(!dispatch.blocked());
+    }
+    #[test]
+    fn denied_confirmation_or_revision_change_never_calls_transport() {
+        let (mut m, mut r, b, d) = fixture();
+        let journal = JournalFixture::default();
+        let mut transport = TransportFixture { events: journal.events.clone(), fail: false };
+        let mut dispatch = setup(journal, &m, &mut r, &d);
+        let review = dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 3, 20).unwrap();
+        assert!(matches!(dispatch.confirm(&review, false, 3, 10), Err(dp::Error::Denied)));
+        let approval = confirm(&mut dispatch, &mut m, &mut r, &b, &d);
+        dispatch.replace_permissions(1, vec![rule(scope("chat"), &d, Decision::Deny)], 4).unwrap();
+        assert!(matches!(dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || 4), Err(dp::Error::Stale)));
+        assert_eq!(dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 4, 20), Err(dp::Error::Denied));
+        assert!(transport.events.borrow().is_empty());
+    }
+    #[test]
+    fn failed_intent_or_expired_approval_after_intent_prevents_effect() {
+        for fail_begin in [false, true] {
+            let (mut m, mut r, b, d) = fixture();
+            let journal = JournalFixture { fail_begin, ..Default::default() };
+            let mut transport = TransportFixture { events: journal.events.clone(), fail: false };
+            let mut dispatch = setup(journal, &m, &mut r, &d);
+            let approval = confirm(&mut dispatch, &mut m, &mut r, &b, &d);
+            let mut ticks = [4, 10].into_iter();
+            assert!(dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || ticks.next().unwrap()).is_err());
+            assert_eq!(&*transport.events.borrow(), &["intent"]);
+            assert!(dispatch.blocked());
+        }
+    }
+    #[test]
+    fn uncertain_transport_requires_reconciliation_no_replay() {
+        let (mut m, mut r, b, d) = fixture();
+        let journal = JournalFixture::default();
+        let mut transport = TransportFixture { events: journal.events.clone(), fail: true };
+        let mut dispatch = setup(journal, &m, &mut r, &d);
+        let approval = confirm(&mut dispatch, &mut m, &mut r, &b, &d);
+        assert_eq!(dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || 4), Err(dp::Error::Transport));
+        assert!(dispatch.blocked());
+        assert_eq!(dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 5, 20), Err(dp::Error::Unresolved));
+        let result = dispatch.reconcile(ev("manual"), true, true, 5).unwrap();
+        assert_eq!(result.outcome, i::Outcome::Ambiguous);
+        assert_eq!(&*transport.events.borrow(), &["intent", "invoke", "terminal"]);
+        assert!(!dispatch.blocked());
+    }
+    #[test]
+    fn terminal_write_failure_blocks_new_calls_even_if_gate_is_idle() {
+        let (mut m, mut r, b, d) = fixture();
+        let journal = JournalFixture { fail_complete: true, ..Default::default() };
+        let mut transport = TransportFixture { events: journal.events.clone(), fail: false };
+        let mut dispatch = setup(journal, &m, &mut r, &d);
+        let approval = confirm(&mut dispatch, &mut m, &mut r, &b, &d);
+        assert_eq!(dispatch.execute(&mut m, &mut r, &b, approval, &mut transport, || 4), Err(dp::Error::Journal));
+        assert!(dispatch.blocked());
+        assert!(dispatch.journal().pending.is_some());
+        assert_eq!(dispatch.prepare(&mut m, &mut r, &b, &d.key, r#"{"name":"x"}"#, 5, 20), Err(dp::Error::Unresolved));
+    }
+}
