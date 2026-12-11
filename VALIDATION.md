@@ -461,3 +461,8 @@ Se conserva el árbol funcional combinado de 7fee2d3, que ya incluye develop e20
 ### F22: sincronización con F23 04364b4
 
 Se conserva la base F09 de develop 599c748 y se reaplica el incremento Arc íntegro, sin alterar código de contexto ni de transportes. Los archivos añadidos de F20, F23 y F22 se reconstruyeron desde sus diffs y se comprobaron contra sus manifiestos SHA-256. Los gates de laboratorio no sustituyen integración física ni de producto. CI del nuevo head pendiente.
+
+
+### F22: lockfile tras integración F09
+
+Se incorpora la corrección F23 122fa11 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649902 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23/F22. Se mantienen los gates --locked. CI de compilación pendiente.
