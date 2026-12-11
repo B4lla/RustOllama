@@ -11,6 +11,7 @@ cargo test --locked -p ai-runtime-llamacpp --features rpc-journal,rpc-layer-trac
 cargo clippy --locked -p ai-runtime-llamacpp --features rpc-journal,rpc-layer-trace --all-targets -- -D warnings
 ```
 
-Siguen preservados en #21 el launcher de dos hosts, timings/SSE y sus
-fixtures de ejecución real. La electrónica Intel y la red tienen
+Se han trasladado timings de prefill/decode, decodificador SSE estricto,
+streaming local y sus tests. Siguen en #21 el launcher de dos hosts y
+sus fixtures de ejecución real. La electrónica Intel y la red tienen
 su propio alcance; no se habilita generación distribuida en el daemon.

@@ -149,3 +149,8 @@ Linux, Rust 1.85.1: 61 pruebas del crate con `rpc-journal,rpc-layer-trace`,
 build, formato y Clippy estricto. Incluye contratos de placement,
 supervisor, inspección offline y recuperación del journal. La ejecución
 en dos hosts y sus transportes no se validan en esta extracción.
+
+
+### F20: extracción de timings y SSE
+
+Se trasladan desde `0c0386c` el decodificador SSE, las medidas nativas prefill/decode, los límites del bucle de generación y los tests de streaming. Se mantiene la CLI local; no se habilita el launcher de dos hosts ni el de Arc en esta extracción. CI pendiente, sin ejecución local.
