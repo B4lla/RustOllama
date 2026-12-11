@@ -130,3 +130,7 @@ connector_session::refresh y disconnect consumen custodia viva; rotación y revo
 ## Ajustes operativos offline Linux
 
 `lab-preview-setting DIR SCOPE ID FIELD VALUE` y `lab-apply-setting DIR SCOPE ID FIELD VALUE FINGERPRINT` editan individualmente campos allowlisted, con impacto y diff heredado. `lab-preview-execution-settings` resuelve perfil efectivo y proyecta runtime/budget/contexto a partir de baseline y techos explícitos (ver --help); no arranca runtime. `lab-show-maintenance-policy DIR` y `lab-list-model-libraries DIR` muestran política owner y bindings opacos; no activan servicios ni cambian almacenamiento. Schema avanzado coordinado requerido para esas operaciones. Sin nueva dependencia.
+
+## Preferencias restrictivas de herramientas
+
+`ai_daemon::operational_policy::Settings` (feature credential-marketplace) aplica restricciones al Policy vigente y al RemotePolicy ya configurado; no concede permisos. Terminal `execute_reviewed` exige límites host, aprobación exacta y scope. `RemotePolicy::narrow` no amplía allowlist o presupuesto. Git local continúa sujeto al adapter real y política no-auto-push. Host debe re-resolver autoridad antes de cada efecto; sin UI, persistencia de settings ni transporte nuevo.

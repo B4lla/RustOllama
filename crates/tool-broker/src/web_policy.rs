@@ -138,6 +138,27 @@ impl RemotePolicy {
         }
         Ok(Self { scope, domains, limits, enabled: false })
     }
+    /// Apply requested browser settings to this already configured policy.
+    /// It is impossible to add a domain, re-enable a disabled policy, or
+    /// raise a budget through this operation. Existing transport still has
+    /// to recheck DNS, peer and broker approval at every effect.
+    pub fn narrow(&mut self,scope:&Scope,enabled:bool,domains:Vec<String>,limits:Limits,
+        host_authorized:bool)->Result<(),Error>{
+        if !host_authorized||scope!=&self.scope{return Err(Error::Scope);}
+        if domains.len()>MAX_DOMAINS||domains.iter().any(|d|!valid_domain(d)||!self.domains.contains(d))
+            ||limits.redirects>self.limits.redirects||limits.wire_bytes==0||limits.wire_bytes>self.limits.wire_bytes
+            ||limits.decoded_bytes==0||limits.decoded_bytes>self.limits.decoded_bytes{
+            return Err(Error::InvalidPolicy);
+        }
+        let unique:std::collections::BTreeSet<_>=domains.iter().collect();
+        if unique.len()!=domains.len(){return Err(Error::InvalidPolicy);}
+        if enabled&&!self.enabled{return Err(Error::Disabled);}
+        self.domains=domains;self.limits=limits;self.enabled=enabled;Ok(())
+    }
+    pub fn settings(&self,scope:&Scope,host_authorized:bool)->Result<(bool,&[String],Limits),Error>{
+        if !host_authorized||scope!=&self.scope{return Err(Error::Scope);}
+        Ok((self.enabled,&self.domains,self.limits))
+    }
     /// Trusted host only. Does not grant broker permission or authenticate the caller.
     pub fn set_enabled(&mut self, enabled: bool) { self.enabled = enabled; }
     /// Check BEFORE DNS (including for every redirect). No DNS is performed here.

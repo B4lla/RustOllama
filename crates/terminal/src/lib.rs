@@ -1,5 +1,5 @@
 //! F05 trusted, manual process laboratory. No shell, no agent execution, no sandbox.
-use ai_tool_broker::{Action, Authorized, Request, Scope};
+use ai_tool_broker::{Action, Approval, Authorized, Decision, Policy, Request, Scope};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs::{self, File}, future::Future, io::{self, Read}, path::{Path, PathBuf}, process::Stdio, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -27,6 +27,11 @@ impl From<io::Error> for ExecError { fn from(value: io::Error) -> Self { Self::I
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits { pub timeout_ms: u64, pub output_bytes: usize }
 impl Limits {
+    pub fn restrict(self, ceiling:Self)->Result<Self,ExecError>{
+        self.validate()?;ceiling.validate()?;
+        if self.timeout_ms>ceiling.timeout_ms||self.output_bytes>ceiling.output_bytes{return Err(ExecError::InvalidSpec);}
+        Ok(self)
+    }
     fn validate(self) -> Result<(), ExecError> {
         if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS || self.output_bytes == 0 || self.output_bytes > MAX_OUTPUT { return Err(ExecError::InvalidSpec); }
         Ok(())
@@ -86,6 +91,8 @@ impl PreparedCommand {
         Ok(Self { executable, cwd, argv, expected, limits, request })
     }
     pub fn request(&self) -> &Request { &self.request }
+    /// Expose only limits, never argv, paths or executable contents.
+    pub fn limits(&self)->Limits{self.limits}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +107,19 @@ fn capture(target: &mut Vec<u8>, other_len: usize, bytes: &[u8], cap: usize) -> 
     let remaining = cap.saturating_sub(target.len().saturating_add(other_len));
     target.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
     bytes.len() <= remaining
+}
+
+/// Trusted host entry point for terminal settings. Recheck live limits,
+/// exact scope, current broker policy and single-use approval before spawn.
+/// Existing direct-child laboratory caveats remain; no agent sandbox.
+pub async fn execute_reviewed<C:Future<Output=()>>(spec:PreparedCommand,scope:&Scope,ceiling:Limits,
+    policy:&Policy,approval:Approval,host_authorized:bool,cancel:C)->Result<ExecResult,ExecError>{
+    if !host_authorized||&spec.request.scope!=scope||policy.decide(&spec.request)!=Decision::Ask{
+        return Err(ExecError::Unauthorized);
+    }
+    spec.limits.restrict(ceiling)?;
+    let auth=policy.authorize(&spec.request,Some(approval),unix_ms()?).map_err(|_|ExecError::Unauthorized)?;
+    execute_trusted(spec,auth,cancel).await
 }
 
 /// Only for operator-approved trusted binaries in a disposable private directory.
