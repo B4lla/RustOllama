@@ -180,3 +180,37 @@ fn older_checkpoint_without_generation_remains_readable(){
     let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
     assert_eq!(s.checkpoint_generation(),0);assert_eq!(s.progress().received,64);
 }
+
+#[test]
+fn pause_survives_reopen_and_resume_fences_old_ranges(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    append(&mut s,&bytes);
+    let p=s.progress();let old=s.next().unwrap();let g=s.checkpoint_generation();
+    s.set_paused(p,g,true,true).unwrap();
+    assert!(s.is_paused());assert!(s.next().is_err());assert!(s.validate_range(&old).is_err());
+    drop(s);
+    let inventory=store.pending_downloads([1;32],2,true,||false).unwrap();
+    assert!(inventory.jobs[0].paused);assert_eq!(inventory.jobs[0].progress,p);
+    drop(store);
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert!(s.is_paused());assert_eq!(s.progress(),p);
+    assert!(s.set_paused(p,g,false,true).is_err());
+    s.set_paused(p,s.checkpoint_generation(),false,true).unwrap();
+    assert!(!s.is_paused());assert!(s.validate_range(&old).is_err());
+    append(&mut s,&bytes);assert_eq!(s.progress().received,128);
+}
+#[test]
+fn pause_requires_confirmation_and_exact_generation(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    let p=s.progress();let g=s.checkpoint_generation();
+    assert!(s.set_paused(p,g,true,false).is_err());
+    assert!(s.set_paused(p,g+1,true,true).is_err());
+    assert!(!s.is_paused());
+    s.set_paused(p,g,true,true).unwrap();
+    assert!(s.set_paused(p,g+1,true,true).is_err());
+    assert!(s.set_paused(p,g,false,true).is_err());
+    assert!(s.is_paused());assert_eq!(s.progress(),p);
+}

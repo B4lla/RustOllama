@@ -10,7 +10,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F17 vault OS opt-in de conectores OAuth, transferencia de custodia Park/Take/Erase, locator y review exactos, comprobación readback/ausencia y estado Parked; cinco pruebas escritas no ejecutadas. Host journal/identidad/no roaming/lockfile/validación real pendientes. Ver `docs/evidence/f17-connector-vault/closure.md`.
 
-- [x] F17 D30 gate retry por checkpoint con tres reintentos transitorios, backoff/jitter, intentos nuevos DNS/Ask y restart explícito de parcial con recovery, generación durable e inventario de descargas; nueve pruebas escritas no ejecutadas. Sin scheduler/daemon, retry durable ni pruebas red. Ver `docs/evidence/f17-download-retry/closure.md`.
+- [x] F17 D30 gate retry por checkpoint con tres reintentos transitorios, backoff/jitter, intentos nuevos DNS/Ask y restart explícito de parcial con recovery, generación durable e inventario de descargas; nueve pruebas escritas no ejecutadas. Sin scheduler/daemon ni pruebas red. Ver `docs/evidence/f17-download-retry/closure.md`.
+- [x] F17 D30 snapshot retry durable en checkpoint v1, fence InFlight tras reapertura, pausa/resume exactos sin perder partial ni presupuesto, inventario de estado. Cinco pruebas escritas no ejecutadas; sin scheduler/daemon/UI ni validación HTTP/Windows.
 
 - [x] F17 D29/D30 review de descarga por origen HF/Ollama exacto, rango ligado a licencia/review, redirecciones HTTPS explícitas por salto con DNS/Ask/peer y cuota previa, renovación exacta de ventana y separación de APIs legacy; cuatro pruebas escritas no ejecutadas. Sin red real, auth, Xet nativo o retry. Ver `docs/evidence/f17-upstream-download/closure.md`.
 

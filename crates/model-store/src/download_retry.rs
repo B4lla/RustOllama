@@ -2,6 +2,7 @@
 //! intent, never a replay of a previous approval or local write.
 use crate::download::Progress;
 use sha2::{Digest,Sha256};
+use serde::{Deserialize,Serialize};
 pub type Hash=[u8;32];
 pub const MAX_RETRIES:u8=3;
 const MAX_WAIT_MS:u64=120_000;
@@ -9,7 +10,7 @@ const MAX_WAIT_MS:u64=120_000;
 pub enum Failure{Timeout,TransientStatus{status:u16,retry_after_ms:Option<u64>},Other}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Stop{Denied,Stale,Busy,TooEarly,Terminal,Invalid}
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 pub enum State{Ready,InFlight{attempt:u8},Waiting{retry:u8,not_before_ms:u64},Stopped,Complete}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Attempt{pub(crate) id:Hash,pub(crate) number:u8}
@@ -21,12 +22,44 @@ pub fn retry_after_ms(raw:&str)->Result<u64,Stop>{
     if raw.is_empty()||raw.len()>6||!raw.bytes().all(|b|b.is_ascii_digit()){return Err(Stop::Invalid);}
     raw.parse::<u64>().ok().and_then(|n|n.checked_mul(1000)).filter(|n|*n<=MAX_WAIT_MS).ok_or(Stop::Invalid)
 }
+/// Private durable checkpoint projection. No authorization or URL is stored.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    checkpoint: Progress,
+    observed: u64,
+    state: State,
+    nonces: Vec<Hash>,
+}
 pub(crate) struct Gate{
     checkpoint:Option<Progress>,observed:u64,state:State,attempt:Option<Attempt>,nonces:Vec<Hash>,
 }
 impl Default for Gate{fn default()->Self{Self{checkpoint:None,observed:0,state:State::Ready,attempt:None,nonces:Vec::new()}}}
 impl Gate{
     pub(crate) fn state(&self)->State{self.state}
+    /// An interrupted network attempt is uncertain: never replay it.
+    /// The caller must persist a new explicit restart before trying again.
+    pub(crate) fn restore(progress:Progress,snapshot:Option<&Snapshot>)->Result<Self,Stop>{
+        let Some(s)=snapshot else{return Ok(Self::default());};
+        if s.checkpoint!=progress||s.observed==0||progress.received>=progress.total
+            ||s.nonces.is_empty()||s.nonces.len()>usize::from(MAX_RETRIES)+1
+            ||s.nonces.iter().enumerate().any(|(i,n)|*n==[0;32]||s.nonces[..i].contains(n)){
+            return Err(Stop::Invalid);
+        }
+        let state=match s.state{
+            State::InFlight{attempt} if usize::from(attempt)+1==s.nonces.len()=>State::Stopped,
+            State::Waiting{retry,not_before_ms} if retry>0&&retry<=MAX_RETRIES
+                &&usize::from(retry)==s.nonces.len()&&not_before_ms>s.observed
+                &&not_before_ms-s.observed<=MAX_WAIT_MS=>s.state,
+            State::Stopped=>State::Stopped,
+            _=>return Err(Stop::Invalid),
+        };
+        Ok(Self{checkpoint:Some(progress),observed:s.observed,state,attempt:None,nonces:s.nonces.clone()})
+    }
+    pub(crate) fn snapshot(&self)->Option<Snapshot>{
+        if matches!(self.state,State::Ready|State::Complete){return None;}
+        self.checkpoint.map(|checkpoint|Snapshot{checkpoint,observed:self.observed,state:self.state,nonces:self.nonces.clone()})
+    }
     pub(crate) fn begin(&mut self,progress:Progress,now:u64,nonce:Hash)->Result<Attempt,Stop>{
         if nonce==[0;32]||now==0||now<self.observed||progress.received>=progress.total{return Err(Stop::Invalid);}
         if self.checkpoint.is_some_and(|p|p!=progress){return Err(Stop::Stale);}
@@ -121,6 +154,36 @@ mod tests{
         g.committed(a,p(),next,11).unwrap();
         assert_eq!(g.check(a,p(),12),Err(Stop::Stale));
         let b=g.begin(next,12,[2;32]).unwrap();assert_eq!(b.number(),0);
+    }
+    #[test]
+    fn durable_wait_keeps_deadline_budget_and_nonces(){
+        let mut g=Gate::default();let a=g.begin(p(),10,[1;32]).unwrap();
+        let State::Waiting{not_before_ms,..}=g.fail(a,p(),11,Failure::Timeout).unwrap()else{panic!("wait")};
+        let raw=serde_json::to_vec(&g.snapshot()).unwrap();
+        let saved:Option<Snapshot>=serde_json::from_slice(&raw).unwrap();
+        let mut restored=Gate::restore(p(),saved.as_ref()).unwrap();
+        assert_eq!(restored.begin(p(),not_before_ms-1,[2;32]),Err(Stop::TooEarly));
+        assert_eq!(restored.begin(p(),not_before_ms,[1;32]),Err(Stop::Invalid));
+        let next=restored.begin(p(),not_before_ms,[2;32]).unwrap();
+        assert_eq!(next.number(),1);assert_ne!(next,a);
+    }
+    #[test]
+    fn interrupted_attempt_and_terminal_state_cannot_replay(){
+        let mut g=Gate::default();g.begin(p(),10,[1;32]).unwrap();
+        let mut restored=Gate::restore(p(),g.snapshot().as_ref()).unwrap();
+        assert_eq!(restored.state(),State::Stopped);
+        assert_eq!(restored.begin(p(),20,[2;32]),Err(Stop::Terminal));
+        let mut again=Gate::restore(p(),restored.snapshot().as_ref()).unwrap();
+        assert_eq!(again.begin(p(),30,[3;32]),Err(Stop::Terminal));
+        again.reset(31);assert_eq!(again.begin(p(),31,[4;32]).unwrap().number(),0);
+    }
+    #[test]
+    fn corrupt_or_mismatched_retry_snapshot_is_rejected(){
+        let mut g=Gate::default();g.begin(p(),10,[1;32]).unwrap();
+        let mut saved=g.snapshot().unwrap();saved.nonces.push([1;32]);
+        assert!(Gate::restore(p(),Some(&saved)).is_err());
+        let next=Progress{received:128,..p()};
+        assert!(Gate::restore(next,g.snapshot().as_ref()).is_err());
     }
     #[test]
     fn cancellation_and_overflow_never_retry(){

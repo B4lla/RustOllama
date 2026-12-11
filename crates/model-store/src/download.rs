@@ -54,9 +54,11 @@ pub struct Budget{pub reserved_bytes:u64,pub jobs:usize,pub chunk_bytes:u64}
 impl Budget{fn valid(self)->bool{self.reserved_bytes>0&&(1..=MAX_JOBS).contains(&self.jobs)&&(1..=MAX_RANGE).contains(&self.chunk_bytes)}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint{version:u32,id:String,owner:Hash,total:u64,received:u64,prefix:Hash,etag:Option<String>,#[serde(default)] generation:u64}
+struct Checkpoint{version:u32,id:String,owner:Hash,total:u64,received:u64,prefix:Hash,etag:Option<String>,#[serde(default)] generation:u64,#[serde(default)] paused:bool,#[serde(default)] retry:Option<super::download_retry::Snapshot>}
 impl Checkpoint{
     fn valid(&self)->bool{self.version==1&&super::id_valid(&self.id)&&self.owner!=[0;32]&&self.total>0&&self.received<=self.total
+        &&(!self.paused||self.received<self.total)
+        &&super::download_retry::Gate::restore(Progress{received:self.received,total:self.total,checkpoint:self.prefix},self.retry.as_ref()).is_ok()
         &&if self.received==0{self.etag.is_none()&&self.prefix==hash(b"")}else{self.etag.as_deref().is_some_and(etag_valid)}}
 }
 fn read_checkpoint(dir:&Path)->Result<Checkpoint>{
@@ -89,7 +91,8 @@ fn reserve(root:&Path,owner:Hash,spec:&Spec,b:Budget)->Result<()>{
     if !exists{jobs+=1;total=total.checked_add(spec.bytes()).ok_or(Error::Capacity)?;}
     if jobs>b.jobs||total>b.reserved_bytes{return Err(Error::Capacity);}Ok(())
 }
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Progress{pub received:u64,pub total:u64,pub checkpoint:Hash}
 /// Exact range request; ETag is private to the adapter and never logged.
 pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash,upstream_window:Option<(u64,u64)>,generation:u64}
@@ -124,9 +127,9 @@ impl<'a> Session<'a>{
         reserve(&root,spec.owner,&spec,budget)?;
         let dir=root.join(&spec.id);
         let present=match fs::symlink_metadata(&dir){Ok(_)=>{super::private_dir(&dir)?;true},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into())};
-        let c=if present{read_checkpoint(&dir)?}else{
+        let mut c=if present{read_checkpoint(&dir)?}else{
             super::ensure_dir(&dir)?;
-            let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None,generation:0};
+            let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None,generation:0,paused:false,retry:None};
             save(&dir,&c,true)?;c
         };
         if c.owner!=spec.owner||c.total!=spec.bytes(){return Err(Error::Denied);}
@@ -148,7 +151,10 @@ impl<'a> Session<'a>{
         if prefix!=c.prefix{return Err(Error::Integrity);}
         if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
         #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
-        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None,retry:super::download_retry::Gate::default()})
+        let retry=super::download_retry::Gate::restore(Progress{received:c.received,total:c.total,checkpoint:c.prefix},c.retry.as_ref()).map_err(|_|Error::Integrity)?;
+        let normalized=retry.snapshot();
+        if normalized!=c.retry{c.retry=normalized;save(&dir,&c,false)?;}
+        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None,retry})
     }
     /// Product candidate: reserve the outstanding partial and second
     /// staging copy before any checkpoint or payload write. Revalidate
@@ -208,10 +214,34 @@ impl<'a> Session<'a>{
     }
     pub fn owner(&self)->Hash{self.spec.owner}
     pub fn retry_state(&self)->super::download_retry::State{self.retry.state()}
+    pub fn is_paused(&self)->bool{self.c.paused}
+    /// Pause/resume at an exact checkpoint between attempts. The generation
+    /// changes even when no bytes change, invalidating earlier range reviews.
+    /// Resume preserves the retry budget and does not authorize network I/O.
+    pub fn set_paused(&mut self,expected:Progress,generation:u64,paused:bool,confirmed:bool)->Result<Progress>{
+        if !confirmed{return Err(Error::Denied);}
+        if self.failed||self.c.received==self.c.total||self.c.paused==paused
+            ||self.c.generation!=generation||self.progress()!=expected
+            ||matches!(self.retry.state(),super::download_retry::State::InFlight{..})
+            ||read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
+        if !paused{self.check_quota()?;}
+        let next=Checkpoint{paused,generation:generation.checked_add(1).ok_or(Error::Capacity)?,..self.c.clone()};
+        self.replace_checkpoint(next)?;Ok(self.progress())
+    }
+    fn replace_checkpoint(&mut self,next:Checkpoint)->Result<()>{
+        if let Err(e)=save(&self.dir,&next,false){self.failed=true;return Err(e);}
+        self.c=next;Ok(())
+    }
+    #[cfg(feature="download-http-lab")]
+    fn persist_retry(&mut self)->Result<()>{
+        let next=Checkpoint{retry:self.retry.snapshot(),..self.c.clone()};
+        self.replace_checkpoint(next)
+    }
     #[cfg(feature="download-http-lab")]
     pub(crate) fn begin_attempt(&mut self,r:&Range,now:u64,nonce:Hash)->Result<super::download_retry::Attempt>{
         self.preflight_upstream(r,now)?;
-        let p=self.progress();self.retry.begin(p,now,nonce).map_err(|_|Error::Stale)
+        let p=self.progress();let a=self.retry.begin(p,now,nonce).map_err(|_|Error::Stale)?;
+        self.persist_retry()?;Ok(a)
     }
     #[cfg(feature="download-http-lab")]
     pub(crate) fn check_attempt(&self,a:super::download_retry::Attempt,now:u64)->Result<()>{
@@ -219,7 +249,7 @@ impl<'a> Session<'a>{
     }
     #[cfg(feature="download-http-lab")]
     pub(crate) fn fail_attempt(&mut self,a:super::download_retry::Attempt,now:u64,f:super::download_retry::Failure)->Result<()>{
-        let p=self.progress();self.retry.fail(a,p,now,f).map_err(|_|Error::Stale)?;Ok(())
+        let p=self.progress();self.retry.fail(a,p,now,f).map_err(|_|Error::Stale)?;self.persist_retry()
     }
     #[cfg(feature="download-http-lab")]
     pub(crate) fn commit_attempt(&mut self,a:super::download_retry::Attempt,before:Progress,now:u64)->Result<()>{
@@ -235,6 +265,7 @@ impl<'a> Session<'a>{
     pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
     pub fn next(&self)->Result<Range>{
         if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
+        if self.c.paused{return Err(Error::Denied);}
         let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
         Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
             etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window,generation:self.c.generation})
@@ -262,7 +293,7 @@ impl<'a> Session<'a>{
             let path=self.dir.join("part");if super::existing(&path)?.len()!=self.c.received{return Err(Error::Integrity);}
             let mut f=OpenOptions::new().append(true).open(path)?;f.write_all(body)?;f.sync_all()?;
             let mut h=self.hasher.clone();h.update(body);let prefix=h.clone().finalize().into();
-            let next=Checkpoint{received:r.end+1,prefix,etag:Some(etag.into()),..self.c.clone()};
+            let next=Checkpoint{received:r.end+1,prefix,etag:Some(etag.into()),retry:None,..self.c.clone()};
             save(&self.dir,&next,false)?;self.c=next;self.hasher=h;Ok(self.progress())
         })();
         if result.is_err(){self.failed=true;}result
@@ -306,7 +337,8 @@ impl<'a> Session<'a>{
     /// Explicit restart review for a changed representation. Never reset
     /// merely because the remote returned 200, 416 or a new ETag.
     pub fn preview_restart(&self,now:u64,nonce:Hash,authorized:bool)->Result<RestartReview>{
-        if !authorized||self.failed||nonce==[0;32]||now==0||self.c.received==0{return Err(Error::Denied);}
+        if !authorized||self.failed||nonce==[0;32]||now==0
+            ||(self.c.received==0&&self.retry.state()!=super::download_retry::State::Stopped){return Err(Error::Denied);}
         if matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
         if self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e){return Err(Error::Denied);}
         let current=read_checkpoint(&self.dir)?;
@@ -329,7 +361,7 @@ impl<'a> Session<'a>{
         if read_checkpoint(&self.dir)?!=self.c||super::existing(&self.dir.join("part"))?.len()!=self.c.received{return Err(Error::Stale);}
         let generation=self.c.generation.checked_add(1).ok_or(Error::Capacity)?;
         let result=(||{
-            let next=Checkpoint{received:0,prefix:hash(b""),etag:None,generation,..self.c.clone()};
+            let next=Checkpoint{received:0,prefix:hash(b""),etag:None,generation,retry:None,..self.c.clone()};
             save(&self.dir,&next,false)?;
             let f=OpenOptions::new().write(true).open(self.dir.join("part"))?;
             f.set_len(0)?;f.sync_all()?;
@@ -359,6 +391,7 @@ pub enum PartialState{Empty,Incomplete,CompleteUnverified,CrashTail,MissingEmpty
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct JobSummary{
     pub id:String,pub generation:u64,pub progress:Progress,pub on_disk_bytes:u64,pub state:PartialState,
+    pub paused:bool,pub retry_state:super::download_retry::State,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct JobInventory{
@@ -403,7 +436,8 @@ impl Store{
                     // but do not expose checkpoint JSON/ETag in summaries.
                     let digest=hash(&serde_json::to_vec(&c).map_err(|_|Error::Integrity)?);
                     jobs.push((JobSummary{id:c.id,generation:c.generation,progress:Progress{received:c.received,total:c.total,checkpoint:c.prefix},
-                        on_disk_bytes:n,state},digest));
+                        on_disk_bytes:n,state,paused:c.paused,retry_state:if c.received==c.total{super::download_retry::State::Complete}else{
+                            super::download_retry::Gate::restore(Progress{received:c.received,total:c.total,checkpoint:c.prefix},c.retry.as_ref()).map_err(|_|Error::Integrity)?.state()}},digest));
                 }
             },
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},

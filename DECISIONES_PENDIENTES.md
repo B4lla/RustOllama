@@ -708,3 +708,6 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 aislamiento de extensiones
 
 - Candidatos cápsula raw inerte por activación, memoria 2 GiB, CPU 1000 millicores, salida 16 MiB, scratch 256 MiB, vida <=5 min y review <=60 s. No sustituir aislamiento OS con evidencia booleana o Job Object. Supervisor físico y recuperación durable pendientes.
+
+### F17 D30 persistencia de reintentos y pausa
+Checkpoint v1 aditivo, reloj host comparable para deadlines pendientes, InFlight interrumpido queda Stopped y no se repite. Confirmación exacta de pausa/resume y restart; faltan scheduler/daemon, política de reloj tras reinicio, recuperación Windows y pruebas reales. Sin migración SQL ni nuevas dependencias.

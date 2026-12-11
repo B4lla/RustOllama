@@ -101,7 +101,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | F17 aislamiento de extensiones | Cápsula inerte y admisión por evidencia/activación, fence | Tres pruebas escritas; sin sandbox OS ni spawn |
 | F17 diario vault | Custodia CAS, intent history, quarantine y purge revisada | Cuatro pruebas escritas; SQL staged, sin daemon |
 | F17 vault OAuth conectores | Transferencia opt-in Credential Manager/Secret Service, locator/review/erase | Cinco pruebas escritas; sin journal ni OS verificado |
-| F17 recuperación de descargas | Retry acotado, backoff, restart revisado, generación durable e inventario | Nueve pruebas escritas; sin scheduler ni red real |
+| F17 recuperación de descargas | Retry/checkpoint durable, fence tras interrupción, pausa/resume explícito, backoff, restart e inventario | Catorce pruebas escritas; sin scheduler, UI ni red real |
 | F17 descarga upstream/CDN | Origen inmutable revisado, GET Range por salto, cuota, ETag y renovación de review | Cuatro pruebas escritas; sin red real, auth ni Xet |
 | F17 fuentes de modelos | HF búsqueda/revisión, Ollama manifiesto, GET opt-in, cache offline y merge | Siete pruebas escritas; sin red real ni descarga de proveedores |
 | F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |

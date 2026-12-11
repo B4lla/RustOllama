@@ -132,3 +132,6 @@ Cuatro pruebas Rust escritas, no ejecutadas. SQL staged, sin integración OS/dae
 ## F17 aislamiento de extensiones
 
 Tres pruebas escritas, no ejecutadas. Sin ejecución de paquetes ni evidencia de sandbox OS. Ver `docs/evidence/f17-extension-isolation/closure.md`.
+
+## F17 retry durable y pausa de descargas
+Cinco pruebas nuevas escritas, no ejecutadas. Snapshot antes de red, recuperación fail-closed y pausa/resume con generación; sin fixtures HTTP ni scheduler/daemon/UI. Ver `docs/evidence/f17-download-retry/closure.md`.
