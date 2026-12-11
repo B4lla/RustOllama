@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS skill_script_attempt (
+    owner TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    project TEXT NOT NULL CHECK(length(project) <= 128),
+    conversation TEXT NOT NULL CHECK(length(conversation) BETWEEN 1 AND 128),
+    run TEXT NOT NULL CHECK(length(run) BETWEEN 1 AND 128),
+    attempt INTEGER NOT NULL CHECK(attempt > 0),
+    fingerprint BLOB NOT NULL CHECK(length(fingerprint) = 32),
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    state_hash BLOB NOT NULL CHECK(length(state_hash) = 32),
+    state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 6),
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    changed_ms INTEGER NOT NULL CHECK(changed_ms >= started_ms),
+    output_hash BLOB CHECK(output_hash IS NULL OR length(output_hash) = 32),
+    output_bytes INTEGER CHECK(output_bytes IS NULL OR output_bytes BETWEEN 0 AND 1048576),
+    exit_code INTEGER,
+    CHECK((output_hash IS NULL) = (output_bytes IS NULL)),
+    CHECK(state NOT IN (0, 1) OR (output_hash IS NULL AND exit_code IS NULL)),
+    PRIMARY KEY(owner, workspace, run, attempt),
+    FOREIGN KEY(owner, workspace) REFERENCES skill_state(owner, workspace)
+) STRICT;
