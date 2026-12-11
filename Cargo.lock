@@ -52,6 +52,7 @@ dependencies = [
 name = "ai-cli"
 version = "0.0.51"
 dependencies = [
+ "ai-context-engine",
  "ai-domain",
  "ai-ipc",
  "ai-performance",

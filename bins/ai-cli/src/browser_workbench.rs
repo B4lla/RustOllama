@@ -2,6 +2,11 @@
 //! Offline by default; optional Windows graphical transport configured at launch.
 //! No daemon authentication, active rendering, or approval minting from stdin.
 use crate::browser_local::{failure, read_file, root, sha};
+use ai_context_engine::{Activity, Binding, Budget};
+use ai_context_engine::browser_session::{BrowserContext, HumanReview};
+use ai_tool_broker::{Action, Decision, Policy, Rule};
+use ai_tool_broker::web_policy::browser::reviewed::workbench::ContextSelection;
+use std::time::Instant;
 use ai_domain::{ConversationId, OwnerId, WorkspaceId};
 use ai_tool_broker::Scope;
 use ai_tool_broker::web_policy::browser::{
@@ -55,6 +60,9 @@ enum Command {
     ReloadLocalhost { sha256: String },
     PreviewFrame { start: usize },
     StaticFrame,
+    ContextAddLines { start: usize, count: usize },
+    ContextAddFragment { index: usize },
+    ContextItems,
 }
 
 fn checked_file(root: &Path, path: &str, hash: &str, limit: usize) -> io::Result<Vec<u8>> {
@@ -68,6 +76,10 @@ fn kind(label: &str) -> io::Result<RenderKind> {
 
 // The session owner chooses this transport at startup, not through JSONL.
 trait Transport {
+    fn context_enabled(&self) -> bool { false }
+    fn confirm_context(&mut self, _: HumanReview<'_>) -> io::Result<bool> {
+        Err(failure("context confirmation not enabled"))
+    }
     fn loopback(&mut self, _: u16, _: &str, _: u32, _: u64, _: &str) -> io::Result<Panel> {
         Err(failure("owned localhost not enabled"))
     }
@@ -91,6 +103,10 @@ struct Graphical<'a> {
 }
 #[cfg(windows)]
 impl Transport for Graphical<'_> {
+    fn context_enabled(&self) -> bool { true }
+    fn confirm_context(&mut self, review: HumanReview<'_>) -> io::Result<bool> {
+        crate::browser_remote::confirm_context(self.exe, self.hash, review)
+    }
     fn loopback(&mut self, port: u16, route: &str, pid: u32, started: u64, hash: &str) -> io::Result<Panel> {
         let review = crate::browser_loopback::Review::new(OsStr::new(&port.to_string()), OsStr::new(route), OsStr::new(hash))?;
         let owner = crate::browser_owner::OwnerCheck::new(self.exe, self.hash, OsStr::new(&pid.to_string()), OsStr::new(&started.to_string()))?;
@@ -171,6 +187,9 @@ fn dispatch(
         return Err(failure("stale browser revision"));
     }
     let next = match request.command {
+        ContextAddLines { .. } | ContextAddFragment { .. } | ContextItems => {
+            return Err(failure("context command requires session host"));
+        }
         Tabs => return model.tabs_view(scope, rev),
         PreviewFrame { start } => return model.preview_frame(scope, rev, start),
         StaticFrame => return model.static_frame(scope, rev),
@@ -286,6 +305,52 @@ pub(crate) fn online_session(
     run_session(root_arg, input, output, &mut Graphical { exe, hash })
 }
 
+fn hex_hash(hash: [u8;32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in hash { let _ = write!(out, "{b:02x}"); }
+    out
+}
+
+fn context_view(context: &BrowserContext, scope: &Scope) -> io::Result<Value> {
+    let snapshot = context.snapshot();
+    let items = context.items(scope, snapshot)?.into_iter().map(|item| json!({
+        "id":item.id,"sha256":hex_hash(item.content),"bytes":item.bytes,
+        "category":"tool_result","confidentiality":"local_only","tokens":"unknown"
+    })).collect::<Vec<_>>();
+    Ok(json!({"schema":1,"type":"local_browser_context_inventory",
+        "binding":"laboratory_no_model","snapshot":hex_hash(snapshot),"items":items,
+        "provider_export_authorized":false,"model_invoked":false}))
+}
+
+fn session_dispatch(
+    model: &mut Workbench, scope: &Scope, root: &Path, request: Request,
+    transport: &mut impl Transport, context: &mut Option<BrowserContext>, started: Instant,
+) -> io::Result<Value> {
+    if request.revision != model.revision() {
+        return Err(failure("stale browser revision"));
+    }
+    let selection = match &request.command {
+        Command::ContextItems => {
+            let context = context.as_ref().ok_or_else(|| failure("context not enabled"))?;
+            return context_view(context, scope);
+        }
+        Command::ContextAddLines { start, count } => ContextSelection::Lines { start:*start, count:*count },
+        Command::ContextAddFragment { index } => ContextSelection::Fragment(*index),
+        _ => return dispatch(model, scope, root, request, transport),
+    };
+    let context = context.as_mut().ok_or_else(|| failure("context not enabled"))?;
+    let policy = Policy::new(vec![Rule {scope:scope.clone(),action:Action::Read,
+        decision:Decision::Ask,fingerprint:None}]);
+    let policy_revision = ai_tool_broker::web_policy::browser::local_view::digest(b"f11-context-local-lab-ask-v1");
+    let clock = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let id = context.review_and_append(model, scope, request.revision, selection,
+        policy_revision, &policy, Activity::Idle, clock, |review| transport.confirm_context(review))?;
+    let mut inventory = context_view(context, scope)?;
+    inventory["added"] = json!(id);
+    Ok(inventory)
+}
+
 fn run_session(
     root_arg: &OsStr, mut input: impl BufRead, mut output: impl Write,
     transport: &mut impl Transport,
@@ -300,6 +365,15 @@ fn run_session(
             .map_err(|_| failure("invalid lab scope"))?),
     };
     let mut model = Workbench::new(scope.clone());
+    // Deliberately a lab binding, never a claim about a real model/tokenizer.
+    let mut context = if transport.context_enabled() {
+        use ai_tool_broker::web_policy::browser::local_view::digest;
+        Some(BrowserContext::new(scope.clone(), Binding {
+            model:digest(b"f11-no-runtime"),tokenizer:digest(b"f11-no-tokenizer"),
+            template_and_tools:digest(b"f11-no-template"),
+        }, Budget {window:4096,output_reserve:512,margin:128}, Vec::new())?)
+    } else { None };
+    let started = Instant::now();
     let mut line = Vec::new();
     for seq in 1..=MAX_REQUESTS {
         line.clear();
@@ -311,7 +385,7 @@ fn run_session(
             return Err(failure("workbench request exceeds size limit"));
         }
         let response = match serde_json::from_slice::<Request>(&line) {
-            Ok(request) => match dispatch(&mut model, &scope, &root, request, transport) {
+            Ok(request) => match session_dispatch(&mut model, &scope, &root, request, transport, &mut context, started) {
                 Ok(value) => json!({"schema":1,"seq":seq,"ok":true,"revision":model.revision(),"result":value}),
                 Err(_) => json!({"schema":1,"seq":seq,"ok":false,"revision":model.revision(),"error":"request_rejected"}),
             },

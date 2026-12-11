@@ -258,6 +258,13 @@ mod operator {
         limit: usize,
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
+        helper_with_input(exe, sha, args, limit, timeout, None)
+    }
+
+    fn helper_with_input(
+        exe: &OsStr, sha: &OsStr, args: &[&str], limit: usize,
+        timeout: Duration, input: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
         if timeout.is_zero() {
             return Err(failure("remote helper deadline expired"));
         }
@@ -265,7 +272,7 @@ mod operator {
         let mut command = Command::new(&reviewed);
         command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear();
@@ -291,6 +298,15 @@ mod operator {
             let _ = child.wait();
             return Err(failure("remote helper output unavailable"));
         };
+        let writer = if let Some(payload) = input {
+            let Some(mut pipe) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failure("review helper input unavailable"));
+            };
+            let bytes = payload.to_vec();
+            Some(thread::spawn(move || pipe.write_all(&bytes)))
+        } else { None };
         let reader = thread::spawn(move || {
             let mut bytes = Vec::new();
             stdout.take((limit + 1) as u64).read_to_end(&mut bytes)?;
@@ -316,6 +332,12 @@ mod operator {
         if !reader.is_finished() {
             return Err(failure("remote helper pipe closure not confirmed"));
         }
+        if let Some(writer) = writer {
+            if !writer.is_finished() {
+                return Err(failure("review helper input did not close"));
+            }
+            writer.join().map_err(|_| failure("review helper writer failed"))??;
+        }
         let bytes = reader
             .join()
             .map_err(|_| failure("remote helper reader failed"))??;
@@ -323,6 +345,20 @@ mod operator {
             return Err(failure("remote helper failed or exceeded its bounds"));
         }
         Ok(bytes)
+    }
+
+    pub fn confirm_context(
+        exe: &OsStr, sha: &OsStr, review: ai_context_engine::browser_session::HumanReview<'_>,
+    ) -> io::Result<bool> {
+        if review.payload.len() > 96 * 1024 || digest(review.payload) != review.payload_sha256 {
+            return Err(failure("invalid context review payload"));
+        }
+        let fingerprint = hex(review.request.fingerprint);
+        let payload = hex(review.payload_sha256);
+        let snapshot = hex(review.ledger_snapshot);
+        let reply = helper_with_input(exe, sha, &["--context-confirm", &fingerprint, &payload, &snapshot],
+            128, Duration::from_secs(45), Some(review.payload))?;
+        Ok(reply == format!("APPROVED {fingerprint}\n").as_bytes())
     }
 
     fn fetch_source(
@@ -571,4 +607,4 @@ mod operator {
 }
 
 #[cfg(windows)]
-pub(crate) use operator::{run, search};
+pub(crate) use operator::{confirm_context, run, search};

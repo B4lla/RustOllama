@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ai-context-engine = { path = "../../crates/context-engine", features = ["browser-context-lab"] }
 ai-domain = { path = "../../crates/domain" }
 ai-ipc = { path = "../../crates/ipc" }
 ai-performance = { path = "../../crates/performance" }
