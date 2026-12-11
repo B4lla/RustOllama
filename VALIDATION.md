@@ -452,3 +452,7 @@ Cinco pruebas escritas para importación Linux/Windows, direcciones no utilizabl
 ### F23 — ledger durable de rutas
 
 Cinco pruebas Unix escritas para lease exclusivo, recuperación y revocaciones, recibo de ausencia exacto, rechazo de duplicados/corrupción y cuarentena ante escritura fallida. No ejecutadas localmente. Reutiliza lock privado del journal F20; no se modifica lockfile. No acredita protección rollback, ACL Windows ni recibos autenticados por daemon.
+
+### F23 — rotación y puente F20
+
+Tres pruebas escritas para historial y cleanup de rotación, revocación de peer y clasificación/binding de reportes. No ejecutadas localmente; monitor invocable y reconciliación sin atomicidad entre journals. Sin cambios de dependencias/lockfile.

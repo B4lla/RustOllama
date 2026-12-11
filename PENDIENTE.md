@@ -448,3 +448,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
 - Pendiente de desarrollo: conectar autoridad concreta al transporte mTLS y autorización de nodos y al daemon, bajo lease e identidad F01; no duplicar la migración 0044 de #1 ni habilitar rutas legacy como bypass.
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
+
+- [x] F23 rotación append-only de rutas, monitor invocable, puente de reportes y reconciliación de recibos F20; tres pruebas escritas, CI pendiente. Falta consumidor daemon, capturas autenticadas y PKI.

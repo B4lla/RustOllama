@@ -179,3 +179,7 @@ Colectores de diagnóstico mediante ip Linux y PowerShell Windows, CLI Rust de i
 ### F23 — ledger durable Unix
 
 Persistencia opt-in de revisiones de ruta, presupuesto, revocaciones y consumo de intentos, recuperación stop-only y reconciliación explícita. Cinco pruebas escritas, CI pendiente. No prueba autoridad autenticada, rotación, protección rollback, Windows o integración de producto.
+
+### F23 — ciclo de rutas revisadas
+
+Rotación append-only tras revocación y ausencia, monitor invocable que revoca rutas stale/cambiadas, puente al journal F20 y copia de recibos positivos. Tres pruebas escritas, CI pendiente; no equivale a daemon activo ni reconexión automática.

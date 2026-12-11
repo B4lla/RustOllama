@@ -3,13 +3,13 @@
 //! protection against restoring an older filesystem snapshot is claimed.
 use crate::{
     distributed::Digest,
-    rpc_inventory::Observation,
-    rpc_journal::{self, Lease},
+    rpc_inventory::{Observation, Query},
+    rpc_journal::{self, Event, Journal, Lease},
     rpc_mtls::{self, Admission, Issuer, Request},
-    rpc_relay::{Budget, RateLimits},
+    rpc_relay::{Budget, End as RelayEnd, RateLimits, Report},
     rpc_route_policy::{Candidate, Policy},
     rpc_sessions::{self, InterfaceBudget, Registry},
-    rpc_supervisor::{Absence, Participant},
+    rpc_supervisor::{Absence, NodeState, Participant, View},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -230,9 +230,34 @@ fn read(root: &Path) -> Result<Saved, Error> {
     Ok(saved)
 }
 
+/// A relay report is local evidence only. Even Complete is not a remote
+/// absence or successful inference receipt.
+fn report_event(view: &View, participant: Participant, report: &Report) -> Result<Option<Event<'static>>, Error> {
+    let data = participant.data.ok_or(Error::Invalid)?;
+    if report.fence != participant.fence
+        || report.link != data.link
+        || report.channel_evidence == [0; 32]
+    {
+        return Err(Error::Denied);
+    }
+    let node = view.nodes.iter().find(|node| {
+        node.participant.fence == participant.fence
+            && node.participant.reservation == participant.reservation
+            && node.participant.data == participant.data
+    }).ok_or(Error::Denied)?;
+    if node.state == NodeState::Absent || report.end == RelayEnd::Complete {
+        return Ok(None);
+    }
+    Ok(Some(if report.end == RelayEnd::Revoked {
+        Event::Revoked(participant.fence)
+    } else {
+        Event::Disconnected(participant.fence)
+    }))
+}
+
 /// Dedicated private directory (not the F20 supervisor journal directory).
-/// Immutable route reviews; changing authority requires an external migration
-/// preserving tombstones, not deleting/recreating this directory.
+/// Route rotations append a fresh ID/review after old attempts are reconciled.
+/// Never delete or recreate this directory to reset replay tombstones.
 pub struct Ledger {
     root: PathBuf,
     _lease: Lease,
@@ -241,6 +266,14 @@ pub struct Ledger {
     issuer: Issuer,
     recovering: bool,
     quarantined: bool,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // Signal outstanding local permits before releasing the file lease.
+        // The successor must still reconcile actual closure/absence.
+        let _ = self.registry.close();
+    }
 }
 
 impl Ledger {
@@ -357,6 +390,111 @@ impl Ledger {
             self.commit(next)?;
         }
         self.registry.revoke_peer(peer).map_err(Error::Session)
+    }
+
+    /// Append a fresh route identity after revocation and positive cleanup
+    /// of every old attempt. The host must authenticate the new review.
+    /// No peer revocation is lifted, and old IDs/digests are never reused.
+    pub fn rotate_route(&mut self, previous: u64, replacement: RouteReview) -> Result<(), Error> {
+        self.live()?;
+        if self.recovering {
+            return Err(Error::Recovery);
+        }
+        let old = self.saved.routes.iter().find(|r| r.id == previous).ok_or(Error::Invalid)?;
+        if !self.saved.revoked_routes.contains(&previous)
+            || self.saved.revoked_peers.contains(&old.peer)
+            || replacement.peer != old.peer
+            || replacement.interface != old.interface
+            || self.saved.routes.iter().any(|r| r.id == replacement.id || r.review == replacement.review)
+        {
+            return Err(Error::Denied);
+        }
+        if self.saved.attempts.iter().any(|a| {
+            a.absence.is_none() && a.participant.data.is_some_and(|d| d.link == previous)
+        }) {
+            return Err(Error::Recovery);
+        }
+        if self.saved.routes.len() >= MAX_ROUTES {
+            return Err(Error::Capacity);
+        }
+        let mut next = self.saved.clone();
+        next.routes.push(replacement);
+        validate(&next).map_err(|_| Error::Invalid)?;
+        self.commit(next)
+    }
+
+    /// Check a host-observed route during a live session. Stale or changed
+    /// observations revoke the exact reviewed route durably. The caller must
+    /// schedule observations and authenticate their provenance.
+    pub fn monitor_route(
+        &mut self,
+        candidate: Candidate,
+        query: Query,
+        reviewed: &Observation,
+        latest: &Observation,
+        now: u64,
+        max_age: u64,
+    ) -> Result<usize, Error> {
+        self.live()?;
+        if !self.saved.routes.iter().any(|r| r.matches(candidate)) {
+            return Err(Error::Denied);
+        }
+        if self.saved.revoked_routes.contains(&candidate.id)
+            || self.saved.revoked_peers.contains(&candidate.peer)
+            || candidate.expires_at <= now
+            || candidate.observed_at > now
+            || reviewed.revalidate(latest, candidate, query, now, max_age).is_err()
+        {
+            return self.revoke_route(candidate.id);
+        }
+        Ok(0)
+    }
+
+    /// Bridge a trusted local relay report to the matching durable F20 run.
+    /// Cancel the exact local grant before reporting failure to the journal.
+    /// No report is accepted as process absence or reservation return.
+    pub fn observe_relay(
+        &mut self,
+        journal: &mut Journal,
+        report: &Report,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.live()?;
+        let attempt = self.saved.attempts.iter()
+            .find(|a| a.participant.fence == report.fence).ok_or(Error::Denied)?;
+        let participant = attempt.participant;
+        let view = journal.view().map_err(Error::Journal)?;
+        if let Some(event) = report_event(&view, participant, report)? {
+            let grant = participant.data.ok_or(Error::Invalid)?.grant;
+            self.registry.revoke_grant(grant).map_err(Error::Session)?;
+            journal.event(event, now).map_err(Error::Journal)?;
+        }
+        Ok(())
+    }
+
+    /// Copy an exact positive absence already persisted by the F20 journal.
+    /// Both journals remain independently crash-recoverable; repeating this
+    /// transfer is safe and never emits a Start or releases a remote resource.
+    pub fn reconcile_journal(&mut self, journal: &Journal) -> Result<usize, Error> {
+        self.live()?;
+        let view = journal.view().map_err(Error::Journal)?;
+        let pending = self.pending_cleanup()?;
+        let mut count = 0;
+        for participant in pending {
+            let Some(node) = view.nodes.iter().find(|n| n.participant.fence == participant.fence) else {
+                continue;
+            };
+            if node.state != NodeState::Absent {
+                continue;
+            }
+            let absence = node.absence.ok_or(Error::Denied)?;
+            if !valid_absence(participant, absence) {
+                return Err(Error::Denied);
+            }
+            self.confirm_absence(absence)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Persist the exact attempt before releasing admission. An error after
@@ -520,5 +658,68 @@ mod tests {
         fs::remove_file(root.path().join(STATE)).unwrap();
         assert!(ledger.revoke_route(1).is_err());
         assert!(matches!(ledger.pending_cleanup(), Err(Error::Quarantined)));
+    }
+
+    fn rotated() -> RouteReview {
+        RouteReview { id: 2, review: [9; 32], ..route() }
+    }
+
+    #[test]
+    fn rotation_requires_revocation_and_cleanup_and_preserves_history() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+        let p = participant();
+        let mut next = ledger.saved.clone();
+        next.attempts.push(Attempt { participant: p, absence: None });
+        ledger.commit(next).unwrap();
+        ledger.revoke_route(1).unwrap();
+        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Recovery)));
+        ledger.confirm_absence(absence(p)).unwrap();
+        ledger.rotate_route(1, rotated()).unwrap();
+        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+        drop(ledger);
+        let ledger = Ledger::recover(root.path()).unwrap();
+        assert_eq!(ledger.saved.routes, vec![route(), rotated()]);
+        assert_eq!(ledger.saved.revoked_routes, vec![1]);
+        assert_eq!(ledger.saved.attempts[0].participant, p);
+    }
+
+    #[test]
+    fn rotation_cannot_lift_peer_revocation_or_change_peer() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        ledger.revoke_route(1).unwrap();
+        let other_peer = RouteReview { peer: [10; 32], ..rotated() };
+        assert!(matches!(ledger.rotate_route(1, other_peer), Err(Error::Denied)));
+        ledger.revoke_peer(route().peer).unwrap();
+        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+    }
+
+    #[test]
+    fn relay_report_is_bound_to_attempt_and_never_proves_absence() {
+        use crate::rpc_relay::{Direction, Side};
+        use crate::rpc_supervisor::{NodeView, Phase};
+        let p = participant();
+        let view = View {
+            id: p.fence.run, phase: Phase::Running, end: None, now: 1,
+            nodes: vec![NodeView {
+                participant: p, state: NodeState::Ready, last_pulse: 1,
+                sequence: 1, ready_evidence: Some([1; 32]), absence: None,
+            }],
+            placement_evidence: None, completion_evidence: None,
+        };
+        let mut report = Report {
+            fence: p.fence, link: 1, channel_evidence: [8; 32], side: Side::Worker,
+            local_to_tunnel: Direction::default(), tunnel_to_local: Direction::default(),
+            elapsed_ms: 1, end: RelayEnd::Complete,
+        };
+        assert!(report_event(&view, p, &report).unwrap().is_none());
+        report.end = RelayEnd::Revoked;
+        assert!(matches!(report_event(&view, p, &report), Ok(Some(Event::Revoked(f))) if f == p.fence));
+        report.end = RelayEnd::Idle;
+        assert!(matches!(report_event(&view, p, &report), Ok(Some(Event::Disconnected(f))) if f == p.fence));
+        report.link = 2;
+        assert!(matches!(report_event(&view, p, &report), Err(Error::Denied)));
     }
 }
