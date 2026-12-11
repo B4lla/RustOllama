@@ -154,3 +154,94 @@ fn failed_count_and_cross_session_rendered_are_not_accepted() {
     r.grants.swap(0, 1);
     assert!(matches!(session.admit_rendered_local(rendered, &r, 1, true, c::Activity::Idle), Err(c::Error::Protected)));
 }
+
+use s::checkpoint::{Head, Record, Recovery, Store};
+
+fn recovery(head: Head) -> Recovery {
+    Recovery { scope: scope(), binding: binding(), budget: c::Budget { window: 100, output_reserve: 10, margin: 10 },
+        workspace_revision: [4;32], policy_revision: [5;32], head }
+}
+#[derive(Default)]
+struct MemoryStore { record: Option<Record> }
+impl Store for MemoryStore {
+    fn compare_and_swap(&mut self, s: &c::Scope, expected: Option<Head>, next: &Record) -> Result<(), c::Error> {
+        assert_eq!(s, &scope());
+        if self.record.as_ref().map(|r| r.head) != expected { return Err(c::Error::Stale); }
+        self.record = Some(Record::from_parts(next.head, next.as_bytes().to_vec()));
+        Ok(())
+    }
+    fn load(&mut self, s: &c::Scope) -> Result<Option<Record>, c::Error> {
+        assert_eq!(s, &scope());
+        Ok(self.record.as_ref().map(|r| Record::from_parts(r.head,r.as_bytes().to_vec())))
+    }
+}
+#[test]
+fn checkpoint_roundtrip_summary_history_and_undo_with_fresh_count() {
+    let (mut session, mut source, mut codec) = fixture();
+    let before = session.render_current(&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.record_rendered(&before,c::Activity::Idle).unwrap();
+    let mut summary = item("summary",c::Category::Summary,b"short");
+    summary.sources = vec!["history".into()];
+    source.data.insert("summary".into(),b"short".to_vec());
+    let p = session.preview_summary(summary,ev("summary-review"),c::Activity::Idle).unwrap();
+    let rendered = session.render_summary(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_summary(p,&rendered,1,true,c::Activity::Idle).unwrap();
+    let record = session.checkpoint(c::Activity::Idle).unwrap();
+    let mut restored = s::Session::recover_checkpoint(&record,&recovery(record.head),c::Activity::Idle).unwrap();
+    assert_ne!(session.instance(),restored.instance());
+    assert_eq!(session.current(),restored.current());
+    assert!(restored.item("history").is_some());
+    assert_eq!(restored.history().len(),1);
+    assert_eq!(restored.occupancy().unwrap().measured_input,None);
+    assert!(matches!(restored.record_rendered(&rendered,c::Activity::Idle),Err(c::Error::Stale)));
+    let replay = restored.review(vec![s::Change::ExpandSummary("summary".into())],ev("summary-review")).unwrap();
+    assert!(matches!(restored.preview(replay,c::Activity::Idle),Err(c::Error::Stale)));
+    let undo = restored.preview_undo(ev("undo-recovered"),c::Activity::Idle).unwrap();
+    let restored_bytes = restored.render_selection(&undo,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    restored.commit_rendered_selection(undo,&restored_bytes,true,c::Activity::Idle).unwrap();
+    assert_eq!(restored.current().active(),&["system","history"]);
+}
+#[test]
+fn checkpoint_rejects_modified_bytes_cross_scope_and_wrong_binding() {
+    let (session,_,_) = fixture();
+    let record = session.checkpoint(c::Activity::Idle).unwrap();
+    let mut bytes = record.as_bytes().to_vec();
+    bytes[0] ^= 1;
+    let corrupted = Record::from_parts(record.head,bytes);
+    assert!(matches!(s::Session::recover_checkpoint(&corrupted,&recovery(record.head),c::Activity::Idle),Err(c::Error::Stale)));
+    let mut expected = recovery(record.head);
+    expected.scope.conversation = ConversationId::parse("another").unwrap();
+    assert!(matches!(s::Session::recover_checkpoint(&record,&expected,c::Activity::Idle),Err(c::Error::Protected)));
+    let mut expected = recovery(record.head);
+    expected.binding.tokenizer = [99;32];
+    assert!(matches!(s::Session::recover_checkpoint(&record,&expected,c::Activity::Idle),Err(c::Error::Stale)));
+    assert!(matches!(session.checkpoint(c::Activity::Tool),Err(c::Error::Busy)));
+}
+#[test]
+fn checkpoint_cas_refuses_old_writer_and_old_head() {
+    let (mut session,mut source,mut codec) = fixture();
+    let mut store = MemoryStore::default();
+    let h1 = session.save_checkpoint(&mut store,None,c::Activity::Idle).unwrap();
+    let mut other = s::Session::load_checkpoint(&mut store,&recovery(h1),c::Activity::Idle).unwrap();
+    assert_eq!(session.save_checkpoint(&mut store,Some(h1),c::Activity::Idle),Err(c::Error::Stale));
+    for current in [&mut session,&mut other] {
+        let p = current.preview(current.review(vec![s::Change::Exclude("history".into())],ev("exclude")).unwrap(),c::Activity::Idle).unwrap();
+        let rendered = current.render_selection(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+        current.commit_rendered_selection(p,&rendered,true,c::Activity::Idle).unwrap();
+    }
+    let h2 = session.save_checkpoint(&mut store,Some(h1),c::Activity::Idle).unwrap();
+    assert_eq!(other.save_checkpoint(&mut store,Some(h1),c::Activity::Idle),Err(c::Error::Stale));
+    assert!(matches!(s::Session::load_checkpoint(&mut store,&recovery(h1),c::Activity::Idle),Err(c::Error::Stale)));
+    assert_eq!(s::Session::load_checkpoint(&mut store,&recovery(h2),c::Activity::Idle).unwrap().current(),session.current());
+}
+#[test]
+fn checkpoint_semantically_rejects_forged_active_order_even_with_new_digest() {
+    let (session,_,_) = fixture();
+    let record = session.checkpoint(c::Activity::Idle).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(record.as_bytes()).unwrap();
+    json["active"] = serde_json::json!(["history","system"]);
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let head = Head { revision: record.head.revision, digest: hash(&bytes) };
+    let forged = Record::from_parts(head,bytes);
+    assert!(matches!(s::Session::recover_checkpoint(&forged,&recovery(head),c::Activity::Idle),Err(c::Error::Invalid)));
+}

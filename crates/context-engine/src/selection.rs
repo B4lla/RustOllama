@@ -8,6 +8,7 @@ use ai_domain::EvidenceId;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 
 pub mod assembly;
+pub mod checkpoint;
 
 const MAX_DEPS:usize=32;
 const MAX_CHANGES:usize=256;
