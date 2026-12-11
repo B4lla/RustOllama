@@ -9,6 +9,55 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod binding;
+mod patch;
+mod revision;
+mod session;
+mod structure;
+mod tree;
+mod watch;
+pub use binding::{
+    BindingReview, CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, FolderBinding,
+    FolderBindings, FolderOrigin, GitHead, GitRoot, ManagedRestoreReview, RemoteCloner,
+    RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState, WorktreeCreateRequest,
+    WorktreeCreateReview, WorktreeCreator, WorktreeRecoveryAuthority, WorktreeRecoveryReview,
+    WorktreeRecoveryState, inspect_git_root, inspect_git_worktree,
+};
+pub use watch::{WatchSignal, WatchWake};
+mod checkpoint;
+mod diff;
+mod lsp;
+mod lsp_transport;
+mod syntax;
+pub use checkpoint::{
+    CheckpointAudit, CheckpointManifest, CheckpointMetadataDelta, CheckpointStore, FileModified,
+    MetadataCheckpointReview, RestoreReceipt, RestoreReview, TimestampChange, UnixModeChange,
+    audit_checkpoint, audit_restored_checkpoint, compare_checkpoint_manifests,
+    compare_checkpoint_metadata, compare_checkpoints, inspect_checkpoint, restore_checkpoint,
+    review_restore,
+};
+pub use diff::{BufferSide, DiffHunk, DiffInput, TextDiff, TextVersion, diff_text};
+pub use lsp::{
+    LspClient, LspPosition, LspReply, LspState, byte_to_position, position_to_byte, read_lsp_frame,
+    write_lsp_frame,
+};
+pub use lsp_transport::{ChildLspTransport, EditorLsp, LspTransport};
+pub use patch::{Hunk, MergeInput, MergeOutcome, Patch, PatchReview, RangeEdit, merge_preview};
+pub use revision::RevisionPatchReview;
+pub use session::{
+    BufferObservation, BufferStatus, BufferView, ProjectKind, ProjectPoll, ProjectSession,
+    ProjectSessions, ProjectView, Resolution, ScheduledPoll,
+};
+pub use structure::{
+    QuarantineReview, QuarantineState, Structure, StructureChange, StructureDelta, StructureEntry,
+    StructureOp, StructureResult, StructureReview, TreeItem, compare_structures,
+};
+pub use syntax::{Highlight, HighlightSpan, Language, TokenKind, highlight, language_for_path};
+pub use tree::{
+    Change, ChangeKind, FileKind, MAX_TREE_BYTES, Manifest, ManifestDiff, ManifestFile, RenameHint,
+    TreeHit, TreeSearch, compare_manifests,
+};
+
 // Provisional laboratory bounds, not product defaults or measured budgets.
 pub const MAX_FILE: usize = 1024 * 1024;
 pub const MAX_ENTRIES: usize = 4096;
