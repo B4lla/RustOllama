@@ -98,3 +98,11 @@ comillas y barras, registro, fuente inerte y cierre del job al cerrar el
 visor y al terminar abruptamente el supervisor. Rechaza un SHA incorrecto y
 un puerto ocupado sin adoptar su listener. No acredita sandbox, egress ni
 integración F05/F09 de producto.
+
+## F11 — captura PNG del viewport de fuente revisada
+
+Implementado el modo `--capture-preview` del host WebView2. El fixture Windows
+comprueba rechazo de frame no autorizado, PNG decodificable y no uniforme,
+dimensiones, longitud y SHA-256; el host publica sólo después de confirmar
+salida y limpieza. Prueba escrita, ejecución pendiente en CI. No se habilita
+navegación activa, egress ni captura de sitios externos.

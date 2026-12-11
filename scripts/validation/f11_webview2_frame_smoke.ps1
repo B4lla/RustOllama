@@ -61,6 +61,41 @@ try {
             throw 'Una medición parcial no puede presentarse como total.'
         }
         $result | Write-Output
+
+        # No output for invalid frames; successful output is one self-contained receipt.
+        $rejected = @($extra | & $hostPath --capture-preview)
+        if ($LASTEXITCODE -ne 1 -or $rejected.Count -ne 0) { throw 'La captura aceptó un frame inválido.' }
+        $capture = @($frame | & $hostPath --capture-preview)
+        if ($LASTEXITCODE -ne 0 -or $capture.Count -ne 1) { throw 'No se obtuvo una captura PNG única.' }
+        $receipt = $capture[0] | ConvertFrom-Json -AsHashtable
+        if ($receipt.schema -ne 1 -or $receipt.type -cne 'inert_source_viewport_png' -or
+            $receipt.bytes -lt 45 -or $receipt.bytes -gt 8MB -or $receipt.png_base64.Length -gt 11184812) {
+            throw 'Metadatos de captura inválidos.'
+        }
+        $png = [Convert]::FromBase64String($receipt.png_base64)
+        $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($png)).ToLowerInvariant()
+        if ($png.Length -ne $receipt.bytes -or $digest -cne $receipt.sha256) { throw 'Integridad PNG incorrecta.' }
+        Add-Type -AssemblyName System.Drawing
+        $stream = [IO.MemoryStream]::new($png, $false)
+        try {
+            $image = [Drawing.Bitmap]::new($stream)
+            try {
+                if ($image.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid -or
+                    $image.Width -lt 1 -or $image.Width -gt 2048 -or $image.Height -lt 1 -or $image.Height -gt 2048) {
+                    throw 'La captura no es un PNG válido del viewport.'
+                }
+                # The fixture contains text and a border; a uniform frame is not useful.
+                $first = $image.GetPixel(0,0).ToArgb()
+                $varied = $false
+                for ($y=0; $y -lt $image.Height -and -not $varied; $y+=4) {
+                    for ($x=0; $x -lt $image.Width; $x+=4) {
+                        if ($image.GetPixel($x,$y).ToArgb() -ne $first) { $varied = $true; break }
+                    }
+                }
+                if (-not $varied) { throw 'El viewport capturado es uniforme.' }
+            } finally { $image.Dispose() }
+        } finally { $stream.Dispose() }
+        Write-Output 'PASS: reviewed WebView2 viewport PNG integrity and profile cleanup'
     }
 } finally {
     foreach ($name in @('source.html','bundle.json')) {

@@ -21,8 +21,11 @@ internal static class Program
             {
                 return RuntimeAvailable() ? 0 : 5;
             }
+            bool capture = args is ["--capture-preview"];
+            if (capture && !Console.IsOutputRedirected)
+                throw new InvalidDataException("Capture requires a redirected output stream.");
             bool owned = args is ["--session-preview"] or ["--session-smoke"];
-            if (!owned && args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
+            if (!owned && !capture && args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
                 return 2;
             if (!Console.IsInputRedirected)
                 throw new InvalidDataException("Supply a reviewed frame through stdin.");
@@ -50,7 +53,7 @@ internal static class Program
                 return 5;
             }
             Task<int>? owner = owned ? Task.Run(() => input.ReadByte()) : null;
-            return RunWindow(html, args is ["--render-smoke"] or ["--session-smoke"], owner);
+            return RunWindow(html, args is ["--render-smoke"] or ["--session-smoke"], owner, capture);
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
                                   or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
@@ -68,7 +71,7 @@ internal static class Program
         catch (WebView2RuntimeNotFoundException) { return false; }
     }
 
-    private static int RunWindow(string html, bool smoke, Task<int>? owner)
+    private static int RunWindow(string html, bool smoke, Task<int>? owner, bool capture)
     {
         string profile = Directory.CreateTempSubdirectory("RustOllama.WebView2.").FullName;
         uint browserPid = 0;
@@ -77,6 +80,7 @@ internal static class Program
         bool rendered = false, releaseProven = false, profileRemoved = false;
         int result = 1;
         PreviewSample? sample = null;
+        byte[]? screenshot = null;
         try
         {
             Application.EnableVisualStyles();
@@ -96,7 +100,7 @@ internal static class Program
             using var watchdog = new System.Windows.Forms.Timer { Interval = 20_000 };
             using var lifetime = new System.Windows.Forms.Timer { Interval = 100 };
             bool closing = false, canExit = false, initializing = false, controllerAttempted = false;
-            bool viewReleased = false;
+            bool viewReleased = false, capturing = false;
             CoreWebView2Environment? liveEnvironment = null;
             uint? exitPid = null;
             bool normalExit = false;
@@ -120,7 +124,7 @@ internal static class Program
             {
                 if (canExit) return;
                 e.Cancel = true;
-                RequestClose(rendered ? 0 : 1);
+                RequestClose(rendered && (!capture || screenshot is not null) ? 0 : 1);
             };
 
             lifetime.Tick += (_, _) =>
@@ -129,7 +133,7 @@ internal static class Program
                     RequestClose(owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1);
                 if (!closing) return;
 
-                if (!initializing && !viewReleased)
+                if (!initializing && !capturing && !viewReleased)
                 {
                     try
                     {
@@ -145,7 +149,7 @@ internal static class Program
                 // A failed or interrupted controller initialization may have
                 // started a browser even when no PID was returned. Preserve
                 // the profile unless the owning environment confirms exit.
-                releaseProven = viewReleased && !initializing
+                releaseProven = viewReleased && !initializing && !capturing
                     && (!controllerAttempted || (browserPid != 0 && exitPid == browserPid));
                 if (!releaseProven && result != 4 && shutdown.ElapsedMilliseconds < 5000) return;
                 if (!releaseProven) result = 4;
@@ -228,12 +232,34 @@ internal static class Program
                         }
                         else e.Response = env.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked", "Content-Length: 0");
                     };
-                    core.NavigationCompleted += (_, e) =>
+                    core.NavigationCompleted += async (_, e) =>
                     {
                         if (closing || permittedId != e.NavigationId) return;
                         watchdog.Stop();
                         rendered = e.IsSuccess && served && core.Source == PreviewUrl;
-                        if (rendered && smoke)
+                        if (rendered && capture)
+                        {
+                            stage = "capture";
+                            capturing = true;
+                            watchdog.Start();
+                            try
+                            {
+                                if (view.ClientSize.Width is < 1 or > 2048 || view.ClientSize.Height is < 1 or > 2048)
+                                    throw new InvalidDataException("Capture viewport exceeds the limit.");
+                                using var png = new MemoryStream();
+                                await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, png);
+                                if (closing || form.IsDisposed) return;
+                                screenshot = CaptureReceipt.Validate(png);
+                                RequestClose(0);
+                            }
+                            catch (Exception error)
+                            {
+                                Console.Error.WriteLine($"WebView2 capture failed: {error.GetType().Name}.");
+                                if (!form.IsDisposed) RequestClose(1);
+                            }
+                            finally { capturing = false; }
+                        }
+                        else if (rendered && smoke)
                         {
                             sample = PreviewSample.Capture(env, browserPid, startup.ElapsedMilliseconds);
                             if (owner is not null) Console.WriteLine("READY: owned WebView2 source rendered");
@@ -260,7 +286,7 @@ internal static class Program
             };
             Application.Run(form);
             GC.KeepAlive(liveEnvironment);
-            if (smoke && !rendered && result == 0) result = 1;
+            if ((smoke && !rendered || capture && screenshot is null) && result == 0) result = 1;
         }
         finally
         {
@@ -273,7 +299,9 @@ internal static class Program
             shutdown.Stop();
         }
 
-        if (result == 0 && smoke && sample is not null)
+        if (result == 0 && capture && screenshot is not null)
+            Console.WriteLine(CaptureReceipt.Json(screenshot));
+        else if (result == 0 && smoke && sample is not null)
         {
             Console.WriteLine("METRICS: " + sample.ToJson(shutdown.ElapsedMilliseconds, profileRemoved));
             Console.WriteLine("PASS: one in-memory WebView2 navigation with restrictive settings");

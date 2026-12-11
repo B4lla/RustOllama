@@ -105,3 +105,37 @@ de CPU en reposo. Si falta un proceso de la muestra, la suma es `null`.
 describen el alcance de procesos de un perfil; no se mide Crashpad ni se
 afirma contención OS de todo el árbol. No se guarda telemetría ni se envía
 fuera del fixture. Un resultado de CI no representa el consumo en tu PC.
+
+## Capturar una página de fuente revisada como PNG
+
+El modo explícito `--capture-preview` abre una vista de tamaño acotado y
+captura sus píxeles mediante WebView2, sin scripts ni lectura adicional del
+workspace. Emite una única línea JSON sólo tras la salida normal del
+runtime y la limpieza confirmada del perfil; en caso de error no emite una
+captura. El host no recibe un destino de archivo ni escribe la imagen en
+disco. Límite: 2048 × 2048 píxeles y 8 MiB de PNG. No es una captura de
+página web activa, escritorio completo ni documento de varias páginas.
+
+```powershell
+$frame = .\target\debug\ai-cli.exe browser preview-frame $root bundle.json $sha preview.html 1
+if ($LASTEXITCODE -ne 0) { throw 'Frame no disponible' }
+$result = $frame | & $hostExe --capture-preview
+if ($LASTEXITCODE -ne 0) { throw 'Captura no confirmada' }
+$receipt = $result | ConvertFrom-Json
+$png = [Convert]::FromBase64String($receipt.png_base64)
+if ($receipt.schema -ne 1 -or $receipt.type -cne 'inert_source_viewport_png' -or
+    $png.Length -ne $receipt.bytes -or
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($png)).ToLowerInvariant() -cne $receipt.sha256) {
+    throw 'Captura inválida'
+}
+# Escritura explícita de un archivo nuevo, nunca sobreescribe uno existente.
+$out = [IO.File]::Open((Join-Path $PWD 'preview.png'), 'CreateNew', 'Write')
+try { $out.Write($png, 0, $png.Length) } finally { $out.Dispose() }
+```
+
+El PNG puede contener información sensible de la fuente revisada: no
+registrar el recibo ni adjuntarlo automáticamente a una conversación.
+La prueba `f11_webview2_frame_smoke.ps1` comprueba rechazo del frame
+incorrecto, formato, dimensiones, contenido no uniforme y digest del PNG.
+Pendiente: conectar captura a la UI del producto, broker y navegación web
+real; el resultado sigue siendo un snapshot inerte de laboratorio.
