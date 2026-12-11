@@ -481,3 +481,6 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - Registro Linux privado y exclusivo; asociación nodo/SPKI no reutilizable, challenge CSPRNG y Proof mTLS lineal por pairing/open/heartbeat; epoch global monotónico persistido antes de exponer sesión; recovery suspende epochs, revocación con intent durable. No métricas inferidas de prueba de identidad. Integración de consumidor principal y orquestación de socket/CA aún pendientes; frontera anti-crash, no anti-rollback de disco. Prueba de integridad escrita, sin ejecución.
 
 - [x] F23 composición in-process Linux en ai-daemon, Recovery stop-only con journals exactos y floor de reloj, monitor/stop dispatch y reconciliación. Falta entrypoint autenticado, StopAdapter de efectos reales, pairing/epoch F19, UI y Windows durable.
+
+### Gate durable del daemon F18/F19
+- Publicación requiere registro de identidad y heartbeat mTLS independiente, sesión exacta y pin del registro; control ordinario no prolonga vigencia. authenticate_live reutilizable en review/issue/redeem. Revocación durable antes del control/broker, recuperación idempotente de intents, sin afirmar ausencia de efectos. Linux opt-in; Windows sin backend de identidad. Pendiente Runtime F01 y orquestación efectiva; sin pruebas/compilación.

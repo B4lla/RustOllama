@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-credential-result-host = ["ai-ipc/credential-result-tls", "dep:ai-node-agent", "dep:ai-provider-gateway", "dep:sha2"]
+credential-result-host = ["ai-ipc/credential-result-tls", "dep:ai-node-agent", "ai-node-agent/credential-pairing", "dep:ai-provider-gateway", "dep:sha2"]
 
 rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-tls-custody", "dep:ai-runtime-llamacpp"]
 rpc-transport-linux = ["rpc-transport-host", "ai-node-agent/rpc-tls-custody-linux"]

@@ -85,7 +85,12 @@ fn write(root: &Path, uid: u32, s: &Saved, initial: bool) -> Result<(), Error> {
 pub struct Pending { proposal: Proposal, revision: u64 }
 impl Pending { pub fn proposal(&self) -> Proposal { self.proposal } }
 
-pub struct Registry { root: PathBuf, uid: u32, saved: Saved, poisoned: bool, _lease: File }
+pub struct Registry {
+    root: PathBuf, uid: u32, saved: Saved, poisoned: bool,
+    // Independent authenticated heartbeat, never restored from disk.
+    verified: std::collections::BTreeMap<Hash, (u64, u64)>,
+    _lease: File,
+}
 impl Registry {
     pub fn provision(root: &Path, coordinator: Hash, confirmed: bool) -> Result<Self, Error> {
         if !confirmed { return Err(Error::Scope); }
@@ -95,14 +100,14 @@ impl Registry {
         if fs::symlink_metadata(root.join(NAME)).is_ok() { return Err(Error::Recovery); }
         let lock = durable::lease_named(&root, uid, true, LOCK).map_err(Error::Directory)?;
         write(&root, uid, &saved, true)?;
-        Ok(Self { root, uid, saved, poisoned: false, _lease: lock })
+        Ok(Self { root, uid, saved, poisoned: false, verified: Default::default(), _lease: lock })
     }
     pub fn recover(root: &Path, coordinator: Hash) -> Result<Self, Error> {
         let (root, uid) = durable::directory(root).map_err(Error::Directory)?;
         let lock = durable::lease_named(&root, uid, false, LOCK).map_err(Error::Directory)?;
         let saved = read(&root, uid)?;
         if saved.coordinator != coordinator { return Err(Error::Scope); }
-        let mut this = Self { root, uid, saved, poisoned: false, _lease: lock };
+        let mut this = Self { root, uid, saved, poisoned: false, verified: Default::default(), _lease: lock };
         let mut next = this.saved.clone();
         for p in &mut next.peers {
             if p.identity.state == State::Active { p.identity.state = State::Suspended; }
@@ -210,6 +215,13 @@ impl Registry {
         }
         Ok(())
     }
+    pub fn verified_deadline(&self, node: Hash, session: Session, now: u64) -> Result<u64, Error> {
+        self.active(node, session)?;
+        let (epoch, until) = self.verified.get(&node).copied().ok_or(Error::Scope)?;
+        if epoch != session.epoch || now >= until { return Err(Error::Scope); }
+        Ok(until)
+    }
+
     pub fn prepare_heartbeat(&self, node: Hash, session: Session) -> Result<Pending, Error> {
         self.active(node, session)?;
         let sequence = self.peer(node)?.sequence.checked_add(1).ok_or(Error::Capacity)?;
@@ -231,11 +243,14 @@ impl Registry {
             self.suspend(p.node, p.epoch)?;
             return Err(Error::Control(e));
         }
+        let until = control.credential_session_deadline(session).map_err(Error::Control)?;
+        self.verified.insert(p.node, (p.epoch, until));
         Ok(())
     }
     pub fn suspend(&mut self, node: Hash, epoch: u64) -> Result<(), Error> {
         let i = self.identity(node)?;
         if i.state != State::Active || i.epoch != epoch { return Err(Error::Scope); }
+        self.verified.remove(&node);
         let mut next = self.saved.clone();
         let peer = next.peers.iter_mut().find(|peer| peer.identity.node == node).ok_or(Error::Scope)?;
         peer.identity.state = State::Suspended;
@@ -246,6 +261,7 @@ impl Registry {
     pub fn begin_revoke(&mut self, node: Hash, pin: Hash, confirmed: bool) -> Result<Identity, Error> {
         let i = self.identity(node)?;
         if !confirmed || i.pin != pin || i.state == State::Revoked { return Err(Error::Scope); }
+        self.verified.remove(&node);
         if i.state == State::Revoking { return Ok(i); }
         let mut next = self.saved.clone();
         let peer = next.peers.iter_mut().find(|peer| peer.identity.node == node).ok_or(Error::Scope)?;
