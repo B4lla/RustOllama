@@ -23,8 +23,10 @@ pub enum Error {
     Invalid,
     Expired,
     Endpoint,
+    Budget,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     Coordinator,
     Worker,
@@ -56,6 +58,107 @@ impl Limits {
         Ok(())
     }
 }
+/// Explicit per-stream payload pacing in bytes/second, separately for
+/// each direction. Does not measure or shape encrypted wire traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    pub local_to_tunnel_bps: u64,
+    pub tunnel_to_local_bps: u64,
+}
+
+impl RateLimits {
+    pub(crate) fn validate(self, limits: Limits) -> Result<(), Error> {
+        limits.validate()?;
+        for rate in [self.local_to_tunnel_bps, self.tunnel_to_local_bps] {
+            if rate == 0
+                || pace_delay(limits.buffer_bytes, rate) >= Duration::from_millis(limits.idle_ms)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pace_delay(bytes: usize, rate: u64) -> Duration {
+    // At most MAX_BUFFER bytes and nonzero rate, validated before use.
+    let nanos = (bytes as u64 * 1_000_000_000).div_ceil(rate);
+    Duration::from_nanos(nanos)
+}
+
+/// Explicit shared local relay allocation budget. Counts requested buffer
+/// bytes in both directions and concurrent admitted streams, not TLS/kernel
+/// memory, network bandwidth, or remote physical reservations.
+#[derive(Clone)]
+pub struct Budget {
+    state: std::sync::Arc<Mutex<BudgetState>>,
+    max_streams: usize,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    streams: usize,
+    bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetUsage {
+    pub streams: usize,
+    pub bytes: usize,
+}
+
+pub(crate) struct BudgetLease {
+    state: std::sync::Arc<Mutex<BudgetState>>,
+    bytes: usize,
+}
+
+impl Budget {
+    pub fn new(max_streams: usize, max_bytes: usize) -> Result<Self, Error> {
+        if max_streams == 0 || max_bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            state: std::sync::Arc::new(Mutex::new(BudgetState::default())),
+            max_streams,
+            max_bytes,
+        })
+    }
+
+    pub fn usage(&self) -> Result<BudgetUsage, Error> {
+        let state = self.state.lock().map_err(|_| Error::Budget)?;
+        Ok(BudgetUsage {
+            streams: state.streams,
+            bytes: state.bytes,
+        })
+    }
+
+    pub(crate) fn reserve(&self, limits: Limits) -> Result<BudgetLease, Error> {
+        limits.validate()?;
+        let bytes = limits.buffer_bytes.checked_mul(2).ok_or(Error::Budget)?;
+        let mut state = self.state.lock().map_err(|_| Error::Budget)?;
+        let total = state.bytes.checked_add(bytes).ok_or(Error::Budget)?;
+        if state.streams >= self.max_streams || total > self.max_bytes {
+            return Err(Error::Budget);
+        }
+        state.streams += 1;
+        state.bytes = total;
+        Ok(BudgetLease {
+            state: self.state.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.streams -= 1;
+            state.bytes -= self.bytes;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     pub fence: Fence,
@@ -136,6 +239,10 @@ pub struct Permit {
     deadline: Instant,
     issued: Instant,
     revocation: oneshot::Receiver<()>,
+    _budget: Option<BudgetLease>,
+    rate: Option<RateLimits>,
+    #[cfg(feature = "rpc-mtls")]
+    _session: Option<crate::rpc_sessions::SessionLease>,
 }
 impl Permit {
     pub fn review(
@@ -193,8 +300,48 @@ impl Permit {
             deadline,
             issued,
             revocation,
+            _budget: None,
+            rate: None,
+            #[cfg(feature = "rpc-mtls")]
+            _session: None,
         })
     }
+    /// Budgeted admission for a host-reviewed non-TLS stream.
+    pub fn review_budgeted(
+        participant: Participant,
+        binding: Binding,
+        channel: ReviewedChannel,
+        limits: Limits,
+        now_ms: u64,
+        revocation: oneshot::Receiver<()>,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let lease = budget.reserve(limits)?;
+        let mut permit = Self::review(participant, binding, channel, limits, now_ms, revocation)?;
+        permit._budget = Some(lease);
+        Ok(permit)
+    }
+
+    /// Apply a host-selected payload cap to this one-shot permit.
+    /// No implicit profile or nominal link speed becomes a cap.
+    pub fn with_rate_limits(mut self, rate: RateLimits) -> Result<Self, Error> {
+        rate.validate(self.limits)?;
+        self.rate = Some(rate);
+        Ok(self)
+    }
+
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn with_budget(mut self, lease: Option<BudgetLease>) -> Self {
+        self._budget = lease;
+        self
+    }
+
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn with_session(mut self, lease: Option<crate::rpc_sessions::SessionLease>) -> Self {
+        self._session = lease;
+        self
+    }
+
     #[cfg(feature = "rpc-mtls")]
     pub(crate) fn restrict_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = self.deadline.min(deadline);
@@ -266,6 +413,8 @@ impl Permit {
         let activity = Mutex::new(Instant::now());
         let limits = self.limits;
         let idle = Duration::from_millis(limits.idle_ms);
+        let forward_rate = self.rate.map(|rate| rate.local_to_tunnel_bps);
+        let reverse_rate = self.rate.map(|rate| rate.tunnel_to_local_bps);
         let (lr, lw) = aio::split(local);
         let (tr, tw) = aio::split(tunnel);
         let end = tokio::select! {
@@ -275,8 +424,8 @@ impl Permit {
             _=idle_watch(&activity,idle)=>End::Idle,
             result=async{
                 tokio::try_join!(
-                    transfer(lr,tw,limits.local_to_tunnel,limits.buffer_bytes,&forward,&activity,true),
-                    transfer(tr,lw,limits.tunnel_to_local,limits.buffer_bytes,&reverse,&activity,false),
+                    transfer(lr,tw,limits.local_to_tunnel,limits.buffer_bytes,&forward,&activity,(true,forward_rate)),
+                    transfer(tr,lw,limits.tunnel_to_local,limits.buffer_bytes,&reverse,&activity,(false,reverse_rate)),
                 ).map(|_|())
             }=>match result{Ok(())=>End::Complete,Err(e)=>e}
         };
@@ -330,8 +479,9 @@ async fn transfer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     buffer_bytes: usize,
     stats: &Mutex<Direction>,
     activity: &Mutex<Instant>,
-    forward: bool,
+    direction: (bool, Option<u64>),
 ) -> Result<(), End> {
+    let (forward, rate) = direction;
     let mut buffer = vec![0u8; buffer_bytes];
     loop {
         let mut s = read_state(stats);
@@ -360,6 +510,11 @@ async fn transfer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         set_state(stats, s);
         if s.read > limit {
             return Err(quota(forward));
+        }
+        if let Some(rate) = rate {
+            // No accumulated credit or catch-up burst after a blocked writer.
+            // The outer select can cancel this wait on revoke/idle/deadline.
+            time::sleep(pace_delay(n, rate)).await;
         }
         let mut offset = 0;
         while offset < n {
@@ -710,5 +865,125 @@ mod tests {
         assert_eq!(r.tunnel_to_local.written, 3);
         assert_eq!(r.local_to_tunnel.written, 6);
         assert_eq!(r.coordinator_payload(), None);
+    }
+
+    #[test]
+    fn shared_budget_releases_on_drop_and_rejects_overcommit() {
+        let limits = Limits {
+            local_to_tunnel: 100,
+            tunnel_to_local: 100,
+            buffer_bytes: 64,
+            idle_ms: 100,
+            duration_ms: 200,
+        };
+        let budget = Budget::new(2, 192).unwrap();
+        let lease = budget.reserve(limits).unwrap();
+        let clone = budget.clone();
+        assert_eq!(
+            clone.usage().unwrap(),
+            BudgetUsage {
+                streams: 1,
+                bytes: 128,
+            }
+        );
+        assert!(matches!(clone.reserve(limits), Err(Error::Budget)));
+        drop(lease);
+        assert_eq!(
+            budget.usage().unwrap(),
+            BudgetUsage {
+                streams: 0,
+                bytes: 0,
+            }
+        );
+        assert!(clone.reserve(limits).is_ok());
+    }
+
+    #[test]
+    fn shared_budget_enforces_stream_cap_independently() {
+        let limits = Limits {
+            local_to_tunnel: 100,
+            tunnel_to_local: 100,
+            buffer_bytes: 1,
+            idle_ms: 100,
+            duration_ms: 200,
+        };
+        let budget = Budget::new(1, 1024).unwrap();
+        let lease = budget.reserve(limits).unwrap();
+        assert!(matches!(budget.reserve(limits), Err(Error::Budget)));
+        drop(lease);
+        assert!(budget.reserve(limits).is_ok());
+        assert!(Budget::new(0, 10).is_err());
+    }
+
+    #[test]
+    fn rate_validation_rejects_zero_and_idle_conflicts() {
+        let (_, _, _, limits) = setup();
+        let zero = RateLimits {
+            local_to_tunnel_bps: 0,
+            tunnel_to_local_bps: 100,
+        };
+        assert_eq!(zero.validate(limits), Err(Error::Invalid));
+        let slow = RateLimits {
+            local_to_tunnel_bps: 1,
+            tunnel_to_local_bps: 100,
+        };
+        assert_eq!(slow.validate(limits), Err(Error::Invalid));
+        assert_eq!(pace_delay(3, 2), Duration::from_millis(1500));
+        assert_eq!(pace_delay(1, 3), Duration::from_nanos(333_333_334));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn paced_payload_preserves_bytes_and_waits_in_each_direction() {
+        let (_, _, _, mut limits) = setup();
+        limits.idle_ms = 1000;
+        limits.duration_ms = 3000;
+        let (p, _revocation) = permit(limits);
+        let p = p
+            .with_rate_limits(RateLimits {
+                local_to_tunnel_bps: 100,
+                tunnel_to_local_bps: 50,
+            })
+            .unwrap();
+        let (mut client, local) = duplex(16);
+        let (tunnel, mut remote) = duplex(16);
+        client.write_all(b"abcd").await.unwrap();
+        client.shutdown().await.unwrap();
+        remote.write_all(b"efgh").await.unwrap();
+        remote.shutdown().await.unwrap();
+        let start = Instant::now();
+        let report = p.pump(local, tunnel).await;
+        assert_eq!(report.end, End::Complete);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        let mut forward = Vec::new();
+        let mut reverse = Vec::new();
+        remote.read_to_end(&mut forward).await.unwrap();
+        client.read_to_end(&mut reverse).await.unwrap();
+        assert_eq!(forward, b"abcd");
+        assert_eq!(reverse, b"efgh");
+        assert_eq!(report.coordinator_payload(), Some((4, 4)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn revoke_cancels_pacing_before_forwarding() {
+        let (_, _, _, mut limits) = setup();
+        limits.idle_ms = 2000;
+        limits.duration_ms = 3000;
+        let (p, tx) = permit(limits);
+        let p = p
+            .with_rate_limits(RateLimits {
+                local_to_tunnel_bps: 4,
+                tunnel_to_local_bps: 4,
+            })
+            .unwrap();
+        let (mut client, local) = duplex(16);
+        let (tunnel, _remote) = duplex(16);
+        client.write_all(b"abcd").await.unwrap();
+        let cancel = async {
+            tokio::task::yield_now().await;
+            tx.send(()).unwrap();
+        };
+        let (report, ()) = tokio::join!(p.pump(local, tunnel), cancel);
+        assert_eq!(report.end, End::Revoked);
+        assert_eq!(report.local_to_tunnel.written, 0);
     }
 }

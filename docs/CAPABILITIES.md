@@ -155,3 +155,63 @@ Esta matriz complementa las filas de develop: describe código en PR abiertas, n
 | F19a/F20/F23 transportes | Relay/grant/fence, mTLS opt-in, proxy de bytes, perfiles SSH, fallos y campaña iperf/RPC (#29) | Test y Clippy F23 Linux/Windows y contrato Python verdes en 04a5797; prueba nativa de red pendiente. Sin pairing/PKI durable ni SLA |
 
 Fuentes de CI de 04a5797: [F20](https://github.com/B4lla/RustOllama/actions/runs/48825462540) y [F23](https://github.com/B4lla/RustOllama/actions/runs/48825462524). Consultar `VALIDATION.md` y el head de cada PR para evidencia posterior. Ningún check de traslado cierra una fase del PLAN.
+
+### F23 — política de selección de rutas
+
+Contrato offline `rpc_route_policy`: selección manual exacta y recomendación automática sobre candidatos revisados con medición vigente, revalidación y alternativa LAN de sesión nueva tras limpieza confirmada. Ocho pruebas escritas; CI pendiente. No realiza inventario del SO, autorización, conexión ni conmutación activa.
+
+### F23 — admisión y presupuesto de relay
+
+API opt-in de admisión mTLS ligada al candidato revisado/grant, caducidad y peer; presupuesto RAII local compartido entre streams y buffers de relay. Cinco pruebas escritas, CI pendiente. No constituye autorización durable, reserva de NIC, bitrate o integración de producto.
+
+### F23 — pacing y dial revisado
+
+Límite opt-in de bytes/s por stream y dirección en relay, y dial coordinador mTLS desde tuple revisado bajo revocación/deadline. Cinco pruebas escritas, no ejecutadas. Sin shaping de wire, cuota agregada, binding de NIC física ni listener de producto.
+
+### F23 — sesiones gestionadas
+
+Registro local por interfaz revisada, reserva de tasas de payload agregadas y revocación de grant/ruta/peer integrada en admisión mTLS. Seis pruebas escritas, CI pendiente. No es autoridad durable, shaping físico, cleanup remoto ni supervisor de producto.
+
+### F23 — inventario de interfaces
+
+Colectores de diagnóstico mediante ip Linux y PowerShell Windows, CLI Rust de importación acotada y revalidación de dos observaciones Linux vinculadas a la admisión mTLS. Cinco pruebas escritas, CI pendiente. Windows no acredita ruta TCP específica, sin colector autenticado integrado ni aceptación física.
+
+### F23 — ledger durable Unix
+
+Persistencia opt-in de revisiones de ruta, presupuesto, revocaciones y consumo de intentos, recuperación stop-only y reconciliación explícita. Cinco pruebas escritas, CI pendiente. No prueba autoridad autenticada, rotación, protección rollback, Windows o integración de producto.
+
+### F23 — ciclo de rutas revisadas
+
+Rotación append-only tras revocación y ausencia, monitor invocable que revoca rutas stale/cambiadas, puente al journal F20 y copia de recibos positivos. Tres pruebas escritas, CI pendiente; no equivale a daemon activo ni reconexión automática.
+
+### F23 — host de transporte opt-in
+
+Composición en node-agent de leases F19, admisión durable F23 y eventos/recibos F20. Tick y reconciliación explícitos, no servicio automático ni autoridad de red. Una prueba de control escrita, CI pendiente.
+
+### F23 — monitor Linux opt-in
+
+Colector ip con límites, ciclo de observación y scheduler explícito del host con cancelación y shutdown sellado. No arrancado por daemon, no autenticación de control ni Windows. Dos pruebas escritas, CI pendiente.
+
+### F23 — confianza de datos opt-in
+
+Revisión de CA/pins/rol/epoch/caducidad asociada a admisión gestionada y cancelación de usos retirados; accept worker de un listener autorizado. No autoridad PKI durable, emisión ni custodia TLS. Tres pruebas escritas, CI pendiente.
+
+### F23 — confianza persistente
+
+Catálogo Unix de metadatos de confianza y generaciones, retiro durable, rechazo de admisión sin revisión activa en host y recuperación conservadora tras reinicio. Tres pruebas escritas; sin PKI de emisión, custodia, daemon ni rollback externo.
+
+### F23 — custodia TLS opt-in
+
+Namespace de claves específico, backends OS Linux/Windows y consumidor de revisión exacta de admisión. Sin emisión, autoridad principal integrada, transacción con ledger o pruebas OS.
+
+### F23 — ciclo durable de custodia
+
+Estados persistentes de clave, admisión Ready obligatoria, retiro y borrado con confirmación de ausencia, reconciliación de fallos sin reintento. Ledger Unix; tres pruebas escritas, no validación OS ni daemon.
+
+### F23 — composición daemon Linux opt-in
+
+Recovery y DaemonTransport enlazan ledger, control, journals y monitor; sólo Stop durante recuperación, ausencia autenticada externa y cierre sellado. No entrypoint activo ni efectos remotos incorporados. Dos pruebas escritas; CI pendiente.
+
+### F23 — ejecución local de parada
+
+Registro local de señales exactas, supervisor de hijo directo con reap acotado tras parada, monitor_step y fencing mejorado. No supervisor remoto ni prueba de ausencia de descendientes; tres pruebas escritas, CI pendiente.

@@ -476,3 +476,63 @@ Se propaga íntegramente el formato mecánico de 41 archivos de F09 (3f0cb93) y 
 ### F09: lifetime redundante de test
 
 CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
+
+### F23 — política de rutas revisadas
+
+Ocho pruebas de contrato escritas para selección manual/automática, exclusión de candidatos revocados/obsoletos, ranking determinista, revalidación exacta y alternativa LAN sólo para sesión nueva. Sin dependencias ni migraciones; no ejecutadas localmente. CI F23 cubre el módulo bajo rpc-transport; no prueba un cambio de interfaz física ni acredita el gate D190.
+
+### F23 — admisión revisada y presupuesto
+
+Cinco pruebas nuevas escritas para binding de grant/ruta, caducidad, rechazo de sustitución, overcommit y liberación de presupuesto. Sin ejecución local. Se aplicó el diff de rustfmt de F23 observado en 48837716106; los archivos placement de la base se mantienen fuera del cambio. F23 y F20 sobre 8d53ea5 pasaron; CI global falló por formato. No se declaran capacidades físicas.
+
+### F23 — pacing de payload y dial revisado
+
+Cinco pruebas escritas de tasas/idle, contabilidad bidireccional, cancelación durante pacing, rechazo de dial no revisado y revocación anterior a socket. No ejecutadas localmente. El head previo feb3422 incorporó código de #18; Actions 48845936446 falló en Cargo --locked por lockfile pendiente; route-contracts pasó. El presente cambio no altera dependencias ni lockfile y no declara aceptación de red física.
+
+### F23 — sesiones gestionadas y tasas agregadas
+
+Seis pruebas escritas para cuotas direccionales, duplicados, revocación de ruta/peer/grant, cierre/caída del dueño y propagación al dial gestionado. No ejecutadas localmente. El head previo b200d75 mantiene el bloqueo Cargo.lock de #18 (F23 48848375758, route-contracts PASS, contratos Rust bloqueados por --locked). Sin dependencias nuevas, sin validación física.
+
+### F23 — inventario local y observación de ruta
+
+Cinco pruebas escritas para importación Linux/Windows, direcciones no utilizables, duplicados, rutas erróneas, caducidad y cambio de MTU, con límites de captura. No ejecutadas localmente; no se modifica lockfile ni se afirma detección continua o física. El CI de 924a742 pasó route-contracts y falló contratos/migración; pendientes diagnósticos completos.
+
+### F23 — ledger durable de rutas
+
+Cinco pruebas Unix escritas para lease exclusivo, recuperación y revocaciones, recibo de ausencia exacto, rechazo de duplicados/corrupción y cuarentena ante escritura fallida. No ejecutadas localmente. Reutiliza lock privado del journal F20; no se modifica lockfile. No acredita protección rollback, ACL Windows ni recibos autenticados por daemon.
+
+### F23 — rotación y puente F20
+
+Tres pruebas escritas para historial y cleanup de rotación, revocación de peer y clasificación/binding de reportes. No ejecutadas localmente; monitor invocable y reconciliación sin atomicidad entre journals. Sin cambios de dependencias/lockfile.
+
+### F23 — composición de host F19/F20/F23
+
+Una prueba de observación de lease activo y caducidad escrita; integración no ejecutada. Dependencia interna opcional al node-agent y su entrada local de lockfile sin resolver el resto del workspace. No se acredita daemon activo ni autenticación de control.
+
+### F23 — monitor periódico Linux
+
+Dos pruebas escritas para rechazo de ejecutable relativo y reloj monotónico/overflow. Sin ejecución local; no acredita capturas reales, scheduling de producto ni aceptación física. Dependencia opcional Tokio existente; resolución global de lockfile pendiente.
+
+### F23 — revisión de confianza y aceptación worker
+
+Tres pruebas escritas para digest CA, rol/epoch/caducidad y rechazo de CA incorrecta antes de red. No ejecutadas; sin prueba de aceptación worker física. No cambios de dependencias ni lockfile.
+
+### F23 — catálogo de confianza TLS
+
+Tres pruebas escritas para generaciones/retiro/reinicio, ausencia previa a rotación y revocación/caducidad. Sin ejecución local. Lectura del registro anterior mediante defaults, sin downgrade, sin prueba de rollback o almacenamiento Windows. No cambios de dependencias.
+
+### F23 — custodia TLS
+
+Una prueba de namespace/límites escrita, no ejecución ni roundtrip OS. Dependencia interna opcional al provider-gateway y ajuste de entrada local Cargo.lock; no resolución global. Se conserva corrección de manifiesto concurrente #18.
+
+### F23 — ciclo durable de custodia
+
+Tres pruebas escritas: transiciones y reinicio, bloqueo de borrado por intento pendiente y readback exacto. No ejecutadas; falta prueba OS, compilación y lockfile. No se afirma atomicidad entre OS y journal.
+
+### F23 — composición daemon Linux
+
+Dos pruebas de contrato escritas para run ausente y conjunto vacío de stops. No ejecutadas; falta prueba integrada del supervisor remoto y autenticación/dispatch OS. Dependencia interna opcional y entrada local de Cargo.lock; resolución general pendiente.
+
+### F23 — registro local de parada
+
+Tres pruebas de contrato escritas para scope/duplicados, cierre del propietario, rechazo de Start y límite. No ejecutadas; sin prueba de proceso real o árbol de procesos. No se afirma liberación con acuse ni ejecución remota.

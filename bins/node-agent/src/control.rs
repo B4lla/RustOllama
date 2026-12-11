@@ -285,6 +285,39 @@ impl Coordinator {
         Ok(Session { peer, epoch })
     }
 
+    /// Restore a peer only from the host's authenticated durable registry.
+    /// No heartbeat, route, or active session is restored.
+    pub(crate) fn restore_credential_peer(&mut self, peer: PeerId) -> Result<(), Error> {
+        if peer == [0; 32] { return Err(Error::Denied); }
+        if let Some(p) = self.peers.get(&peer) {
+            return if p.revoked { Err(Error::Denied) } else { Ok(()) };
+        }
+        if self.peers.len() >= self.limits.peers { return Err(Error::Limit); }
+        self.peers.insert(peer, Peer {
+            revoked: false, disconnected: false, epoch: None, opened_at: 0,
+            last: None, routes: BTreeMap::new(), data: None, uncertain: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn credential_epoch_floor(&self) -> u64 { self.generation }
+
+    /// The durable registry reserves the exact epoch before invoking this
+    /// transition. Do not lose outstanding data uncertainty on reconnect.
+    pub(crate) fn open_credential_epoch(&mut self, peer: PeerId, epoch: u64) -> Result<Session, Error> {
+        if epoch <= self.generation { return Err(Error::Stale); }
+        let p = self.peers.get_mut(&peer).ok_or(Error::Unknown)?;
+        if p.revoked { return Err(Error::Denied); }
+        if p.data.is_some() || p.uncertain.is_some() { return Err(Error::Busy); }
+        self.generation = epoch;
+        p.disconnected = false;
+        p.epoch = Some(epoch);
+        p.opened_at = self.now;
+        p.last = None;
+        p.routes.clear();
+        Ok(Session { peer, epoch })
+    }
+
     fn checked(&self, session: Session) -> Result<&Peer, Error> {
         let p = self.peers.get(&session.peer).ok_or(Error::Unknown)?;
         if p.revoked {
@@ -359,6 +392,22 @@ impl Coordinator {
     }
 
     /// Missing metrics are N/D; do not retain stale readings as current.
+    /// Exact current epoch, including a disconnected or expired peer.
+    /// Used for explicit host revocation, never to authorize publication.
+    pub fn credential_session_matches(&self, session: Session) -> Result<(), Error> {
+        let peer = self.peers.get(&session.peer).ok_or(Error::Unknown)?;
+        if peer.revoked { return Err(Error::Denied); }
+        if peer.epoch != Some(session.epoch) { return Err(Error::Stale); }
+        Ok(())
+    }
+
+    /// Requires an active exact epoch and a fresh authenticated heartbeat.
+    pub fn credential_session_deadline(&self, session: Session) -> Result<u64, Error> {
+        let peer = self.online(session)?;
+        let (at, _) = peer.last.ok_or(Error::Offline)?;
+        at.checked_add(self.limits.heartbeat_ttl).ok_or(Error::Limit)
+    }
+
     pub fn metrics(&self, session: Session) -> Result<Option<Metrics>, Error> {
         Ok(self.online(session)?.last.and_then(|(_, h)| h.metrics))
     }
@@ -520,6 +569,36 @@ impl Coordinator {
         if p.data != Some(lease) || self.now >= lease.expires_at {
             return Err(Error::Denied);
         }
+        Ok(())
+    }
+
+    /// Exact current route and measurement for an already active lease.
+    pub fn leased_route(&self, lease: DataLease) -> Result<(Endpoint, u64, LinkMetrics), Error> {
+        self.validate_data(lease)?;
+        let peer = self.online(lease.session)?;
+        let route = peer.routes.get(&lease.route).ok_or(Error::Unknown)?;
+        let (at, metrics) = route.measurement.ok_or(Error::Stale)?;
+        if !Self::fresh(self.now, at, self.limits.measurement_ttl) {
+            return Err(Error::Stale);
+        }
+        Ok((route.endpoint, at, metrics))
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.now
+    }
+
+    /// Fence this exact data lease without asserting that its transfer stopped.
+    pub fn mark_uncertain(&mut self, lease: DataLease) -> Result<(), Error> {
+        let peer = self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        if peer.uncertain == Some(lease) {
+            return Ok(());
+        }
+        if peer.data != Some(lease) || peer.uncertain.is_some() {
+            return Err(Error::Stale);
+        }
+        peer.data = None;
+        peer.uncertain = Some(lease);
         Ok(())
     }
 

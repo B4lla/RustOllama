@@ -22,6 +22,12 @@ Los siguientes checks acreditan código extraído a ramas de laboratorio abierta
 - [x] F22 laboratorio: autorización, fallo revisado y segundo intento persistentes; fallo positivo diferenciado de ausencia desconocida, cancelación sin fallback, nuevas observaciones y recuperación exacta sin replay; cuatro regresiones escritas sin ejecutar.
 - [ ] F22 producto: conversión y compatibilidad real de modelos/tokenizers, adaptadores upstream/SDK, memoria compartida y reservas, identidad/ACL Windows, árbol de procesos, CAS F03, provenance, calidad, integración con subagentes/scheduler y caché de runtime.
 - [x] F19a/F20/F23: relay binario limitado con grants/fences, mTLS opt-in, proxy de bytes, perfiles explícitos, SSH revisado, detección de túnel interrumpido y worker estancado, campaña iperf/RPC y fixtures. Código trasladado a #29; depende del launcher de #28.
+- [x] F23 contrato offline: selección manual exacta, ranking automático por métricas vigentes, revalidación de candidato y alternativa LAN de nueva sesión tras cleanup confirmado; ocho pruebas escritas, CI pendiente. Sin NIC/autoridad durable ni failover activo.
+- [x] F23 integración de contratos: admisión mTLS con ruta exacta revalidada, deadline limitado por caducidad, presupuesto compartido de streams/buffers y liberación RAII; cinco pruebas escritas, CI pendiente. No prueba NIC, reserva física ni revocación durable.
+- [x] F23 pacing de payload por stream/dirección, validación de tasas y coherencia idle, dial mTLS opt-in desde IP/puerto revisados con revocación y deadline; cinco pruebas escritas, CI pendiente. Sin limitador agregado ni binding físico de NIC.
+- [x] F23 sesiones gestionadas: cuotas agregadas por interfaz de payload, revocación de grant/ruta/peer y cierre, reserva local retenida hasta drop; seis pruebas escritas, CI pendiente. Sin persistencia ni integración del daemon.
+- [x] F23 inventario diagnóstico: captura Linux ip y Windows IP-interface, CLI Rust acotada, observaciones de ruta Linux antes/después de revisión y API mTLS gestionada; cinco pruebas escritas, CI pendiente. Sin integración daemon ni observador Windows por puerto.
+- [x] F23 ledger durable Unix opt-in: configuración/revisiones, revocaciones, consumo previo de grant/fence, reconciliación con ausencia exacta y recuperación sin replay; cinco pruebas escritas, CI pendiente. Sin migración, rollback externo, Windows ni autoridad daemon.
 - [ ] F23 producto: pairing/CA/vault y ACL durables, revocación/rotación/CRL y issuer persistente, sockets/listener y binding autorizado a NIC/firewall, reconciliación con supervisor/identidad y reservas físicas, métricas wire, rutas alternativas y política de selección. No confundir relay con autorización ni laboratorio con SLA.
 - [x] Configuración TLS común y regresión de upgrade independiente de la versión de esquema recuperadas en #29. Anotaciones async de tests del daemon ya presentes en develop.
 
@@ -445,3 +451,47 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - F09 PR #22: puente ExecResult y name-status/hunks verificados a contexto local, pendiente captura auténtica del daemon, parser F08 completo, UI, CAS y validación.
 
 - F09: integración de develop e2052a9 con rama F09, pendiente regenerar lockfile y ejecutar CI. CAS PR #1 todavía abierta; no certificar cierre de objetivos principales.
+
+### Incorporación de código del broker #18 (aec53b6)
+
+- Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
+- Pendiente de desarrollo: conectar autoridad concreta al transporte mTLS y autorización de nodos y al daemon, bajo lease e identidad F01; no duplicar la migración 0044 de #1 ni habilitar rutas legacy como bypass.
+- Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
+
+- [x] F23 rotación append-only de rutas, monitor invocable, puente de reportes y reconciliación de recibos F20; tres pruebas escritas, CI pendiente. Falta consumidor daemon, capturas autenticadas y PKI.
+
+- [x] F23 composición opt-in de control F19, ledger y F20 en node-agent; comprobación exacta de lease/medición, tick y reconciliación positiva. Falta servicio daemon autenticado, scheduler y recuperación de leases.
+
+- [x] F23 monitor Linux opt-in: captura real acotada ip, comparación viva de baseline, revocación y shutdown sellado, scheduler foreground con callback de dispatch. Falta invocación por daemon autenticado, Windows y recuperación de leases entre epochs.
+
+- [x] F23 revisión de confianza TLS por CA/pins/epoch/rol, deadline y retiro de usos activos; accept worker acotado sobre listener autorizado. Falta catálogo durable PKI, custodia de claves TLS y daemon.
+
+### F19/F18 publicación autenticada de resultados
+- Canal TLS 1.3 separado de inferencia, CA privada, SPKI exactos, ALPN exclusivo, sin resumption/0-RTT, correlación por grant y resultado finito. Bridge host con sesión/epoch/heartbeat de Coordinator, publicación durable y doble reloj antes de envío acotado, revocación explícita de nodo en ambas autoridades. Cliente worker opt-in. Pruebas de codec escritas; sin ejecución.
+- Pendiente: aprovisionamiento/pairing autenticado y persistente, envío de correlación desde control revisado, integración en supervisor principal y consumidor worker, aceptación mTLS física y lockfile. No se afirma entrega por write local ni se comparte credencial.
+
+### Consumo único de resultados en el agente remoto
+- ReceiptBook acota expectativas por sesión y pines, caducidad y capacidad; consume antes de handshake, conserva tombstone ante cancelación/error y no reintenta. Suspensión irreversible del book y dos pruebas de contrato escritas. Pendiente persistencia de epochs y orquestación real de expectativas/control. Sin ejecución.
+
+- [x] F23 catálogo durable Unix de confianza TLS, generación creciente, retiro antes de revocar, admisión scoped obligatoria en host y retiro de revisiones al recuperar. Tres pruebas escritas; CI pendiente. Falta custodia/emisión TLS, autoridad autenticada, Windows y daemon.
+
+### Diario durable de recibos worker Linux
+- Journal opt-in con lease, directorio/archivos privados por UID, escritura atómica y fsync, consumo persistido antes de red y resultado antes de entrega local. Recovery suspende y cancela expectativas, conserva intentos y tombstones entre epochs; exige epoch nuevo y reconciliación explícita. Corrige feature y doble Tokio concurrente. Regresión escrita, sin ejecutar.
+- Frontera: crash-recovery local, no anti-rollback del disco/OS; host debe proteger el directorio, autenticar pins y reconciliar incertidumbre. Windows ACL y orquestación productiva pendientes.
+
+- [x] F23 custodia TLS tipada Linux/Windows y consumidor de admisión por locator exacto. Pendiente emisión CA, principal/lease F01, daemon, prueba OS y lockfile global.
+
+- [x] F23 ciclo durable de custodia Pending/Ready/Deleting/Deleted, readback exacto, gating de admisión, borrado tras cleanup y reconciliación sin reintento. Falta autoridad F01, emisión CA, daemon, prueba OS y persistencia Windows de ledger.
+
+### Prueba mTLS de identidad F18/F19
+- Protocolo control ALPN separado, challenge revisado, node estable, pines, propósito, epoch y secuencia; prueba lineal con deadline, sin mensajes arbitrarios ni grants. No confiere autorización de trabajo. Prueba de separación de frames escrita; sin ejecución. Pendiente registro durable del host y orquestación de challenge.
+
+### Registro de identidad F18/F19
+- Registro Linux privado y exclusivo; asociación nodo/SPKI no reutilizable, challenge CSPRNG y Proof mTLS lineal por pairing/open/heartbeat; epoch global monotónico persistido antes de exponer sesión; recovery suspende epochs, revocación con intent durable. No métricas inferidas de prueba de identidad. Integración de consumidor principal y orquestación de socket/CA aún pendientes; frontera anti-crash, no anti-rollback de disco. Prueba de integridad escrita, sin ejecución.
+
+- [x] F23 composición in-process Linux en ai-daemon, Recovery stop-only con journals exactos y floor de reloj, monitor/stop dispatch y reconciliación. Falta entrypoint autenticado, StopAdapter de efectos reales, pairing/epoch F19, UI y Windows durable.
+
+### Gate durable del daemon F18/F19
+- Publicación requiere registro de identidad y heartbeat mTLS independiente, sesión exacta y pin del registro; control ordinario no prolonga vigencia. authenticate_live reutilizable en review/issue/redeem. Revocación durable antes del control/broker, recuperación idempotente de intents, sin afirmar ausencia de efectos. Linux opt-in; Windows sin backend de identidad. Pendiente Runtime F01 y orquestación efectiva; sin pruebas/compilación.
+
+- [x] F23 StopAdapter local exacto y acotado, supervisión de hijo directo, tombstones y monitor_step intercalable; tres pruebas escritas. Falta ejecución remota autenticada, ausencia de árbol de procesos, entrypoint, Windows y validación.

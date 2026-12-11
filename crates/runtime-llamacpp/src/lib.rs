@@ -4,6 +4,8 @@ pub mod distributed;
 pub mod gguf;
 pub mod phase_timings;
 pub mod placement_search;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_inventory;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
 #[cfg(feature = "rpc-layer-trace")]
@@ -14,6 +16,12 @@ pub mod rpc_mtls;
 pub mod rpc_payload_proxy;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_relay;
+#[cfg(all(feature = "rpc-mtls", feature = "rpc-journal"))]
+pub mod rpc_route_ledger;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_route_policy;
+#[cfg(feature = "rpc-mtls")]
+pub mod rpc_sessions;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_ssh_profile;
 pub mod rpc_supervisor;

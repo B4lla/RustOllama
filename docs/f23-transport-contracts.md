@@ -190,3 +190,83 @@ de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.
 
 Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
 [campaña F23 de ruta e inferencia](transport-lab.md#campaña-de-ruta-e-inferencia-linux).
+
+
+## Selección revisada de ruta (contrato offline)
+
+`rpc_route_policy` clasifica un inventario acotado de candidatos ya revisados: peer, interfaz, IP privada de origen/destino, evidencia de revisión y medición, estado de enlace y caducidad. La selección manual es exacta; la automática descarta candidatos revocados, obsoletos, sin medición o fuera de los límites explícitos y ordena por mínimo del throughput bidireccional, RTT e ID estable. El perfil LAN/directo no presume velocidad nominal. IPv4 privada e IPv6 ULA son el subconjunto de laboratorio; no se modifica ninguna ruta del SO. La revalidación compara el candidato completo antes de admisión. La alternativa LAN sólo se propone para una sesión nueva tras cleanup confirmado por el host; no reanuda ni migra una generación activa. Los datos de entrada deben provenir de una autoridad autenticada todavía pendiente: la biblioteca no concede permisos, no detecta NIC, no abre sockets ni acredita D190 (beneficio A/B). Sin defaults de producto.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --features rpc-transport rpc_route_policy
+cargo clippy --locked -p ai-runtime-llamacpp --all-features --all-targets -- -D warnings
+```
+
+
+## Admisión mTLS con ruta revisada y presupuesto compartido
+
+`Issuer::issue_reviewed` conecta el selector offline con el grant F20: exige ID de enlace, huella de revisión, peer y IPs exactos, revalida el snapshot vigente y acota el plazo original a la caducidad de ruta. No abre un socket ni prueba el binding a la NIC física. `Budget` comparte un límite explícito de streams admitidos y bytes solicitados por los dos buffers de relay; la reserva RAII se mantiene durante handshake y relay y se libera al destruirlos, incluso en error/cancelación. `Permit::review_budgeted` ofrece el mismo límite a un canal revisado no TLS. Los APIs históricos no presupuestados siguen disponibles sólo para el laboratorio; integrar el consumidor de producto con una única autoridad/budget por host. No es un limitador de bitrate ni una reserva física, no incluye memoria TLS/kernel y no acredita liberación remota. Cinco pruebas nuevas escritas, CI pendiente. Sin dependencias nuevas.
+
+
+## Pacing de payload y dial con origen exacto
+
+`RateLimits` aplica un límite explícito por stream y dirección, en bytes/s, antes de escribir cada chunk. No acumula créditos ni envía ráfagas de recuperación; mantiene revocación, deadline, cuota total y backpressure. Se rechazan tasas cero o cuyo chunk máximo tarda al menos el timeout idle. Se mide payload, no bitrate de cable ni límite agregado de NIC; el consumidor debe distribuir presupuesto entre sesiones. `Admission::connect_bound` habilita opt-in un dial TCP con bind de IP/puerto exactos para la admisión revisada y presupuestada, bajo el plazo original y revocación; comprueba el tuple real y sigue el handshake mTLS existente. No prueba NIC física, firewall ni apertura segura de listener. Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas.
+
+
+## Sesiones gestionadas y presupuesto agregado por interfaz
+
+`rpc_sessions::Registry` conserva una reserva local de tasa de payload por dirección y número de sesiones para una interfaz revisada. `Issuer::issue_managed` vincula la reserva al grant, al selector y al presupuesto de buffers, mantiene la misma señal de revocación durante dial, handshake y relay y retiene la reserva hasta la destrucción local del permiso. Permite revocar grant activo, revisión exacta de ruta o peer; las dos últimas impiden nuevas admisiones durante la vida del registro. Cerrar o destruir el dueño cancela sesiones; no se libera capacidad al solicitar revocación. El registro es acotado y falla cerrado al saturar tombstones. El host debe usar un único registro por interfaz y emisor autorizado; los APIs históricos de laboratorio no imponen esta política. No hay persistencia, garantía de NIC física, shaping de wire, cleanup remoto ni reconexión automática. Seis pruebas escritas, CI pendiente.
+
+
+## Inventario local y ruta efectiva (diagnóstico)
+
+Linux: captura `ip -j address show > addresses.json`; Windows: ejecutar `scripts/validation/f23_network_inventory.ps1` en PowerShell y guardar su salida como UTF-8 sin BOM (PowerShell 7: `... | Set-Content -Encoding utf8NoBOM addresses.json`). El colector Windows usa Get-NetIPInterface/Get-NetIPAddress, sin cambios de configuración. Importar con `cargo run --locked -p ai-runtime-llamacpp --features rpc-transport --bin rpc-network-inspect -- --linux addresses.json` o `--windows`. La salida local contiene IPs; no publicar capturas. No requiere red ni dependencias nuevas. Para Linux, el host autorizado captura además `ip -j route get DEST from SOURCE ipproto tcp sport SPORT dport DPORT` antes de revisión y justo antes de admisión, registra tiempos monotónicos y pasa ambas observaciones a `Issuer::issue_observed`. Rechaza cambios de interfaz, IPs, MTU, gateway, tuple, expiración o estado de enlace. Windows es inventario consultivo; no se acredita observación de ruta específica por puerto. No hay colector autenticado integrado en daemon, comprobación atómica de NIC ni firewall, ni detección continua. Cinco pruebas nuevas escritas, CI pendiente.
+
+
+## Ledger durable de rutas (Unix, opt-in)
+
+Con rpc-mtls y rpc-journal, `rpc_route_ledger::Ledger` usa un directorio privado exclusivo distinto al journal F20. Conserva configuración de interfaz y revisiones exactas, revocaciones de ruta/peer, fences/grants consumidos y recibos de ausencia. Escribe y sincroniza antes de devolver una admisión; un fallo posterior consume el intento de forma conservadora. Reabrir exige reconciliación sin replay y transición explícita del host; no permite confirmar ausencia de un grant local activo. Los recibos deben proceder de autoridad autenticada externa. Las revisiones son inmutables en este corte; migración/rotación y rollback de backups requieren una autoridad durable externa. El checksum detecta corrupción accidental, no autentica el disco. Windows no está habilitado porque se reutiliza el gate Unix del journal F20. Sin secretos, nuevas dependencias, sockets de control ni integración daemon. Cinco pruebas escritas, CI pendiente.
+
+
+## Rotación, monitorización y reconciliación F20
+
+El ledger permite añadir una ruta de ID/revisión inéditos sólo tras revocación de la anterior, ausencia positiva de todos sus intentos, misma interfaz e identidad no revocada. Conserva tombstones y recibos, nunca reactiva un grant. `monitor_route` revoca duraderamente ante observaciones caducadas/cambiadas o expiración; el host debe invocarlo periódicamente con capturas autenticadas. `observe_relay` traduce un reporte local ligado a fence/link al journal F20 como revocación o desconexión y cancela el grant local; Complete no acredita inferencia ni ausencia. `reconcile_journal` copia únicamente recibos de ausencia positivos ya persistidos por F20 y exige cierre local. Ambos journals son independientes; repetir la reconciliación es seguro, no existe transacción distribuida. Tres pruebas escritas, CI pendiente. No hay temporizador del daemon, autoridad de certificados, Windows durable ni aceptación física.
+
+
+## Composición opt-in F19/F20/F23 en node-agent
+
+`rpc-transport-host` compone TransportHost con ledger y presupuesto de buffers. Antes de admitir exige lease F19 activo de activaciones, peer/epoch, link, interfaz, tuple, reloj y medición bidireccional exactos. La generación F19 no se equipara a F20. tick cancela grants ante pérdida de heartbeat, medición, lease o reloj inválido; propagate_stops persiste eventos del run F20 correspondiente, reconcile exige ausencia positiva ya registrada y sólo entonces libera el lease F19. No inicia automáticamente tareas, sockets ni daemon: autenticación de control, scheduler, capturas, PKI, dispatch OS y recuperación de leases entre epochs quedan en el host. Dependencia interna opt-in de runtime-llamacpp, entrada local de Cargo.lock añadida; no dependencias externas nuevas ni resolución completa del lockfile. Una prueba de control escrita, sin ejecución local.
+
+
+## Monitor Linux periódico opt-in
+
+`transport_monitor::LinuxCollector` ejecuta un ip absoluto, canonicalizado, root-owned y no escribible por grupo/otros, sin shell, sin entorno heredado y con salida acotada/timeout. El host debe confiar en ancestros y namespace. Captura inventario y ruta TCP exacta de sesiones admitidas. `cycle` comprueba leases y compara observación nueva con baseline; captura ausente/cambio/caducidad revoca ruta y marca leases inciertos. `run` agenda ciclos con reloj monotónico y missed-tick skip, acepta señal de cierre y sella el host al salir, solicitando dispatch F20 mediante callback. No arranca desde main/daemon ni habilita listeners. El timeout no interrumpe escritura síncrona de journal; callback de dispatch debe estar acotado. Dos pruebas escritas; no pruebas físicas ni Windows. Dependencia opcional tokio ya presente en workspace, entrada local de lockfile ajustada; reconciliación general pendiente.
+
+
+## Revisión de confianza de datos y aceptación worker
+
+`TrustReview` liga una revisión externa de confianza a CA DER exacta (digest de conjunto ordenado), pins SPKI local/remoto, rol, epoch y caducidad. `Admission::with_trust_review` sólo acepta sesiones gestionadas, no amplía deadline, y comprueba la CA de la credencial antes de TCP/TLS; el handshake existente sigue verificando CA, certificado, pin, ALPN y scope. `TransportHost::admit_scoped` es la vía opt-in; `retire_trust` cancela usos activos tras retiro durable por autoridad externa y tick aplica caducidad. APIs de laboratorio siguen existiendo; no se afirma enforcement global ni persistencia del catálogo PKI. `accept_bound` acepta una sola conexión desde listener previamente autorizado, comprueba tuple y respeta revocación/deadline; no abre listener ni permite reintento. Tres pruebas escritas; no ejecución local. El vault F18 no tiene propósito TLS y no se reutiliza por fuera de sus scopes. Falta autoridad durable de confianza/rotación, custodia TLS y activación daemon.
+
+
+## Catálogo durable de confianza de inferencia
+
+Ledger F23 conserva metadatos de TrustReview y retiro explícito, sin claves privadas. Registro requiere peer/ruta autorizados, generación global creciente, evidencia inédita, una generación activa por peer/rol, ninguna ausencia pendiente de ese peer. issue_scoped exige revisión exacta activa, persiste conjuntamente intento y trust antes de devolver admisión y aplica deadline TLS. Una vez usado el catálogo, la vía legacy no puede emitir grants sin trust; TransportHost sólo expone admisión scoped. Recuperación retira todas las revisiones activas antes de habilitar el ledger porque no conserva origen monotónico anterior; exige nueva revisión y conserva generaciones/recibos. Retiro durable antes de cancelación, sin liberar recursos. Campos nuevos con defaults para leer el formato previo, sin borrar historial; no volver a binarios antiguos. Tres pruebas escritas; sin ejecución local. Catálogo no es PKI de emisión, almacén de claves ni protección rollback, y depende de autoridad autenticada externa. Conservado canal de resultados #18 separado.
+
+
+## Custodia TLS específica opt-in
+
+Namespace RustOllama.RpcTls.v1 separado de proveedores; backends Linux Secret Service (colección privada RustOllama RPC TLS) y Windows Credential Manager (local-rpc-tls, Local). Locator derivado de revisión exacta y generación/CA/pins/rol/epoch/caducidad, nunca de bytes privados. Node-agent rpc-tls-custody valida material PKCS#8 y CA/pin antes de aprovisionar; carga sólo la revisión de Admission para dial/accept. Features rpc-tls-custody-linux/windows. Host autenticado y lease exclusivo externos obligatorios. Sin emisión automática, exportación IPC, fallback ni transacción OS store/ledger; borrado explícito tras cleanup. Una prueba escrita, no ejecución OS/CI. Preservada corrección concurrente del manifiesto de #18; entrada local de Cargo.lock ajustada, resolución global pendiente.
+
+
+## Ciclo durable de custodia TLS
+
+El ledger registra revisión Pending antes de crear clave, exige lectura OS exacta y validación TLS antes de Ready, y admite únicamente Ready no retirada. Entradas previas sin campo custody se leen Legacy y no habilitan conexiones. Retiro conserva tombstone y cancela grants; borrado explícito exige ausencia positiva y drop local, persiste Deleting antes de OS delete y sólo pasa a Deleted con NotFound autoritativo independiente. Ante fallo, interrupción o discrepancia no reintenta ni borra automáticamente; reconciliar sólo observa. Recuperación mantiene estados y retira revisiones activas, no reusa plazos de otro proceso. Sin transacción distribuida OS/ledger, sin prueba OS o garantía de borrado de copias/memoria; requiere host autenticado y lease exclusivo. Tres pruebas escritas, CI pendiente.
+
+
+## Composición daemon Linux F23/F20 opt-in
+
+Feature ai-daemon rpc-transport-host (rpc-transport-linux habilita custodia Secret Service). Recovery mantiene locks del ledger y journals explícitos, exige coincidencia exacta de cada intento pendiente, usa piso de reloj de journals y sólo despacha Stop persistidos; no interpreta ack como ausencia. Recibos positivos autenticados externamente se guardan en F20 antes de reconciliar F23. Finish sólo si todos los journals son Terminal y no quedan intentos pendientes; el host debe autenticar y cercar previamente épocas F19. DaemonTransport posee host, control y journals y conecta scheduler, eventos y reconciliación; shutdown sella y cancela runs sin Start ni reconexión. StopAdapter debe ejecutar efectos acotados y autenticados; no implementa por sí mismo supervisor remoto ni arranca desde main. Dos pruebas escritas, CI pendiente. Dependencia interna opcional al runtime y entrada local Cargo.lock ajustada, no resolución global.
+
+
+## Registro local de parada y ciclo de daemon intercalable
+
+`inference_stop::LocalStops` implementa StopAdapter por fence/reserva/grant exactos, con registros acotados, señal watch, rechazo de Start y duplicados, cancelación al perder propietario y tombstones. Un acuse sólo confirma solicitud de parada. `StopRegistration::supervise` posee exclusivamente un Child ya lanzado por el host, solicita kill y espera reap acotado tras cancelación; Drop solicita kill best-effort. No acepta PID arbitrario ni shell, no prueba ausencia de descendientes ni recursos remotos; el launch adapter sigue siendo externo. Reconcile requiere recibo positivo exacto persistido en F20 y receptor local cerrado. `DaemonTransport::monitor_step` permite intercalar eventos autenticados y observaciones sin mantener el préstamo del host todo el bucle, sella ante error. Tick procesa también stop_requested y devuelve errores de fencing; no repite eventos de revocación en nodos ya en parada/incertidumbre. Tres pruebas escritas de señal y límites; sin ejecutar ni probar procesos reales. Falta despacho autenticado remoto, supervisor de árboles, entrada principal, CA/F01 y aceptación física.
