@@ -4,7 +4,7 @@ use ai_runtime_llamacpp::{
     distributed::Digest,
     rpc_inventory::{Observation, Query},
     rpc_journal::{Event, Journal},
-    rpc_mtls::{Admission, Request},
+    rpc_mtls::{Admission, Request, TrustReview},
     rpc_relay::{Budget, RateLimits, Report},
     rpc_route_ledger::{self, Ledger},
     rpc_route_policy::{Candidate, Policy},
@@ -23,6 +23,7 @@ pub enum Error {
     Binding,
     Busy,
     Recovery,
+    Trust(ai_runtime_llamacpp::rpc_mtls::Error),
 }
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ struct Tracked {
     candidate: Candidate,
     query: Query,
     baseline: Observation,
+    trust: Option<TrustReview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +151,76 @@ impl TransportHost {
                     candidate: selected,
                     query,
                     baseline: latest.clone(),
+                    trust: None,
                 },
             );
         }
         result.map_err(Error::Ledger)
+    }
+
+    /// Reviewed credential path for the host, with an explicit data-plane
+    /// CA set and local/remote pins. No provider credential substitution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_scoped(
+        &mut self,
+        control: &Coordinator,
+        lease: DataLease,
+        request: Request,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        rate: RateLimits,
+        reviewed: &Observation,
+        latest: &Observation,
+        max_age: u64,
+        trust: TrustReview,
+    ) -> Result<Admission, Error> {
+        trust.validate_request(&request).map_err(Error::Trust)?;
+        let grant = request.binding.data.grant;
+        let admission = self.admit(
+            control, lease, request, routes, policy, selected, rate, reviewed, latest, max_age,
+        )?;
+        let scoped = admission.with_trust_review(trust);
+        let tracked = self.tracked.get_mut(&grant).ok_or(Error::Binding)?;
+        tracked.trust = Some(trust);
+        if scoped.is_err() {
+            tracked.stop_requested = true;
+        }
+        scoped.map_err(Error::Trust)
+    }
+
+    /// Cancel all live uses of an explicitly retired trust generation.
+    /// The authenticated authority must durably retire it before calling.
+    /// Does not lift peer/route revocations or assert cleanup.
+    pub fn retire_trust(
+        &mut self,
+        control: &mut Coordinator,
+        evidence: Digest,
+        generation: u64,
+    ) -> Result<usize, Error> {
+        if evidence == [0; 32] || generation == 0 {
+            return Err(Error::Binding);
+        }
+        let mut count = 0;
+        let mut failure = None;
+        for tracked in self.tracked.values_mut().filter(|s| {
+            s.trust.is_some_and(|t| t.evidence == evidence && t.generation == generation)
+        }) {
+            if !tracked.stop_requested {
+                count += 1;
+            }
+            tracked.stop_requested = true;
+            if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
+                failure = Some(Error::Ledger(error));
+            }
+            if let Err(error) = control.mark_uncertain(tracked.lease) {
+                failure = Some(Error::Control(error));
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
     }
 
     /// Heartbeat/measurement/lease expiration cancels but does not release.
@@ -161,9 +229,16 @@ impl TransportHost {
         let mut count = 0;
         let mut failure = None;
         for tracked in self.tracked.values_mut() {
-            if clock.is_err() || control.leased_route(tracked.lease).is_err() {
+            if clock.is_err() || control.leased_route(tracked.lease).is_err()
+                || tracked.trust.is_some_and(|t| now >= t.expires_at)
+            {
                 if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
                     failure = Some(error);
+                }
+                if let Err(error) = control.mark_uncertain(tracked.lease) {
+                    // The exact control lease may already have expired or been revoked.
+                    // Keep the mapping and stop request regardless.
+                    let _ = error;
                 }
                 if !tracked.stop_requested {
                     tracked.stop_requested = true;

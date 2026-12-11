@@ -464,3 +464,7 @@ Una prueba de observación de lease activo y caducidad escrita; integración no 
 ### F23 — monitor periódico Linux
 
 Dos pruebas escritas para rechazo de ejecutable relativo y reloj monotónico/overflow. Sin ejecución local; no acredita capturas reales, scheduling de producto ni aceptación física. Dependencia opcional Tokio existente; resolución global de lockfile pendiente.
+
+### F23 — revisión de confianza y aceptación worker
+
+Tres pruebas escritas para digest CA, rol/epoch/caducidad y rechazo de CA incorrecta antes de red. No ejecutadas; sin prueba de aceptación worker física. No cambios de dependencias ni lockfile.

@@ -191,3 +191,7 @@ Composición en node-agent de leases F19, admisión durable F23 y eventos/recibo
 ### F23 — monitor Linux opt-in
 
 Colector ip con límites, ciclo de observación y scheduler explícito del host con cancelación y shutdown sellado. No arrancado por daemon, no autenticación de control ni Windows. Dos pruebas escritas, CI pendiente.
+
+### F23 — confianza de datos opt-in
+
+Revisión de CA/pins/rol/epoch/caducidad asociada a admisión gestionada y cancelación de usos retirados; accept worker de un listener autorizado. No autoridad PKI durable, emisión ni custodia TLS. Tres pruebas escritas, CI pendiente.
