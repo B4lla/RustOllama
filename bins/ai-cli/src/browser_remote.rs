@@ -207,15 +207,27 @@ mod operator {
             let remaining = intent.deadline_ms.saturating_sub(elapsed(start));
             let timeout = Duration::from_millis(remaining.min(45_000));
             let reply = helper_with_timeout(
-                exe, sha,
-                &["--remote-confirm", effect, &intent.url, &peer, media.mime(), &fingerprint],
-                128, timeout,
+                exe,
+                sha,
+                &[
+                    "--remote-confirm",
+                    effect,
+                    &intent.url,
+                    &peer,
+                    media.mime(),
+                    &fingerprint,
+                ],
+                128,
+                timeout,
             )?;
             if reply != format!("APPROVED {fingerprint}\n").as_bytes() {
                 return Err(failure("remote dialog not approved"));
             }
         } else {
-            eprintln!("Reviewed {:?}: {} peer {:?}", intent.effect, intent.url, intent.peer);
+            eprintln!(
+                "Reviewed {:?}: {} peer {:?}",
+                intent.effect, intent.url, intent.peer
+            );
             eprint!("Type YES to authorize this single network effect: ");
             io::stderr().flush()?;
             let mut answer = String::new();
@@ -352,13 +364,23 @@ mod operator {
         // No network before URL policy and executable review.
         remote.check_target(&scope, url, 0).map_err(lab_error)?;
         reviewed_exe(exe, sha)?;
-        let revision = if graphical { digest(b"f11-gui-remote-source-v1") } else { digest(b"f11-human-remote-source-v2") };
+        let revision = if graphical {
+            digest(b"f11-gui-remote-source-v1")
+        } else {
+            digest(b"f11-human-remote-source-v2")
+        };
         let start = Instant::now();
         let mut fetch =
             f::Fetch::new_for(&remote, scope, url.to_owned(), revision, 0, 120_000, media)
                 .map_err(lab_error)?;
         eprintln!("Reviewed media: {}", media.mime());
-        let (dns, policy) = approve(&mut fetch, &remote, revision, start, graphical.then_some((exe, sha, media)))?;
+        let (dns, policy) = approve(
+            &mut fetch,
+            &remote,
+            revision,
+            start,
+            graphical.then_some((exe, sha, media)),
+        )?;
         fetch
             .revalidate(&remote, revision, &policy, elapsed(start))
             .map_err(lab_error)?;
@@ -399,7 +421,13 @@ mod operator {
                 },
             )
             .map_err(lab_error)?;
-        let (get, policy) = approve(&mut fetch, &remote, revision, start, graphical.then_some((exe, sha, media)))?;
+        let (get, policy) = approve(
+            &mut fetch,
+            &remote,
+            revision,
+            start,
+            graphical.then_some((exe, sha, media)),
+        )?;
         let peer = get.peer.ok_or_else(|| failure("missing reviewed peer"))?;
         if peer.ip() != IpAddr::V4(selected) || peer.port() != 443 {
             return Err(failure("reviewed peer mismatch"));
@@ -533,7 +561,8 @@ mod operator {
             .to_str()
             .ok_or_else(|| failure("invalid search query"))?;
         let url = crate::browser_search::search_url(endpoint, query)?;
-        let (doc, http_bytes, evidence) = fetch_source(OsStr::new(&url), exe, sha, f::Media::Json, graphical)?;
+        let (doc, http_bytes, evidence) =
+            fetch_source(OsStr::new(&url), exe, sha, f::Media::Json, graphical)?;
         let result =
             crate::browser_search::result_receipt(endpoint, query, &doc, http_bytes, evidence)?;
         serde_json::to_writer(&mut out, &result)?;

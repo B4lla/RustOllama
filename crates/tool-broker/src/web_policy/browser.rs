@@ -3,6 +3,7 @@
 //! No privileged IPC, downloads, uploads, credentials or scripting surface.
 pub mod artifact;
 pub mod local_view;
+pub mod reviewed;
 use super::RemotePolicy;
 use crate::Scope;
 use std::{

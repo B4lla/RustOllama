@@ -163,3 +163,7 @@ CI 48822963710: Ubuntu verde, Rust Windows verde, smoke gráfico falló por Item
 ## F11 — búsqueda y apertura gráficas
 
 CI 48823939525 verde Windows/Ubuntu para importación, selección y visor offline. Aplicados hunks rustfmt anteriores en search y tests. Nuevo formulario, bridge, confirmación gráfica y smoke offline de controles y validación de argumentos. No se prueba clic real de autorización ni TLS público en CI; nuevo CI pendiente.
+
+## F11 — contrato de revisión reutilizable por GPUI/Floem
+
+CI 48826488036 anterior verde Windows/Ubuntu. Se centralizan parsers en ai-tool-broker y se añade Workbench revisionado sin efectos externos, con tests de reemplazo, scope y acciones obsoletas; nuevo CI pendiente. PR #3 sigue abierta fuera de develop; no se ha conectado la UI definitiva.

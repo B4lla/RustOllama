@@ -426,7 +426,7 @@ pub(crate) fn run_panel_with_origin(
                     let attach = matches!(&other, Request::Catalog | Request::Excerpt { .. });
                     let mut data = command(&mut panel, other)?;
                     if let Some(origin) = origin.filter(|_| attach) {
-                        data["origin"] = origin.metadata.clone();
+                        data["origin"] = origin.metadata().clone();
                     }
                     Ok(data)
                 }

@@ -117,17 +117,29 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         [command, sub, url, helper, helper_sha]
             if command == "browser" && (sub == "remote-text" || sub == "remote-html") =>
         {
-            browser_remote::run(url, helper, helper_sha, sub == "remote-html", false, &mut out)?;
+            browser_remote::run(
+                url,
+                helper,
+                helper_sha,
+                sub == "remote-html",
+                false,
+                &mut out,
+            )?;
         }
         #[cfg(windows)]
         [command, sub, endpoint, query, helper, helper_sha]
             if command == "browser" && (sub == "search" || sub == "search-gui") =>
         {
-            browser_remote::search(endpoint, query, helper, helper_sha, sub == "search-gui", &mut out)?;
+            browser_remote::search(
+                endpoint,
+                query,
+                helper,
+                helper_sha,
+                sub == "search-gui",
+                &mut out,
+            )?;
         }
-        [command, sub, root, receipt, sha]
-            if command == "browser" && sub == "search-results" =>
-        {
+        [command, sub, root, receipt, sha] if command == "browser" && sub == "search-results" => {
             let reviewed = browser_search::load(root, receipt, sha)?;
             serde_json::to_writer(&mut out, &reviewed.view())?;
             writeln!(out)?;
@@ -146,9 +158,17 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         {
             let reviewed = browser_search::load(root, receipt, sha)?;
             let selected = reviewed.select(browser_search::index(index)?)?;
-            let url = selected["result"]["url"].as_str()
+            let url = selected["result"]["url"]
+                .as_str()
                 .ok_or_else(|| browser_local::failure("missing reviewed result URL"))?;
-            browser_remote::run(std::ffi::OsStr::new(url), helper, helper_sha, true, sub == "search-open-gui", &mut out)?;
+            browser_remote::run(
+                std::ffi::OsStr::new(url),
+                helper,
+                helper_sha,
+                true,
+                sub == "search-open-gui",
+                &mut out,
+            )?;
         }
         _ => return Ok(false),
     }
