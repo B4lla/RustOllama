@@ -1,8 +1,8 @@
 //! Single-use review of local-only context data. The trusted host supplies
 //! authenticated scope, current policy revision, monotonic clock and consent.
 //! No provider invocation, prompt construction, network or filesystem I/O.
-use super::super::{failure, sha};
-use super::{Snapshot, Workbench};
+use super::super::failure;
+use super::Workbench;
 use crate::web_policy::browser::local_view::digest;
 use crate::{Action, Approval, Decision, Policy, Request, Scope};
 use serde_json::json;
@@ -116,27 +116,7 @@ impl Workbench {
             .ok_or_else(|| failure("context deadline overflow"))?;
         let source = match selection {
             ContextSelection::Fragment(index) => self.fragment(scope, revision, index)?,
-            ContextSelection::Lines { start, count } => {
-                let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
-                    return Err(failure("no reviewed page"));
-                };
-                let metadata = origin.metadata();
-                let path = metadata["path"]
-                    .as_str()
-                    .ok_or_else(|| failure("missing reviewed path"))?;
-                let hash = sha(metadata["document_sha256"]
-                    .as_str()
-                    .ok_or_else(|| failure("missing source digest"))?)?;
-                let excerpt = panel
-                    .excerpt(*tab, path, hash, start, count)
-                    .map_err(|e| failure(e.code()))?;
-                json!({
-                    "schema":1,"type":if metadata["type"] == "imported_local_source" { "imported_local_excerpt" } else { "imported_remote_excerpt" },"trust":"untrusted_data",
-                    "origin":metadata,"first_line":excerpt.first_line,"last_line":excerpt.last_line,
-                    "start_byte":excerpt.start_byte,"end_byte":excerpt.end_byte,
-                    "excerpt_sha256":hex(excerpt.excerpt_sha256),"text":excerpt.text
-                })
-            }
+            ContextSelection::Lines { start, count } => self.excerpt(scope, revision, start, count)?,
         };
         let payload = serde_json::to_vec(&json!({
             "schema":1,"type":"local_browser_context","trust":"untrusted_data",
@@ -254,11 +234,3 @@ impl Workbench {
     }
 }
 
-fn hex(hash: [u8; 32]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(64);
-    for b in hash {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}

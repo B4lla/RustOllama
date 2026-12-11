@@ -124,6 +124,51 @@ impl Workbench {
         }))
     }
 
+    /// Search the exact inert source, including local HTML, without evaluating it.
+    pub fn find_source(&self, scope: &Scope, revision: u64, query: &str) -> io::Result<Value> {
+        self.check(scope, revision)?;
+        let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
+            return Err(failure("no reviewed page"));
+        };
+        let found = panel.find(*tab, query).map_err(|e| failure(e.code()))?;
+        Ok(json!({
+            "schema":1,"type":"reviewed_source_matches","trust":"untrusted_data",
+            "origin":origin.metadata(),"revision":revision,
+            "match_lines":found.lines,"more":found.more
+        }))
+    }
+
+    /// Return original bytes with provenance, not clipped display lines.
+    pub fn excerpt(
+        &self, scope: &Scope, revision: u64, start: usize, count: usize,
+    ) -> io::Result<Value> {
+        self.check(scope, revision)?;
+        let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
+            return Err(failure("no reviewed page"));
+        };
+        let metadata = origin.metadata();
+        let path = metadata["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
+        let hash = super::sha(metadata["document_sha256"].as_str()
+            .ok_or_else(|| failure("missing source digest"))?)?;
+        let excerpt = panel.excerpt(*tab, path, hash, start, count)
+            .map_err(|e| failure(e.code()))?;
+        use std::fmt::Write as _;
+        let mut digest = String::with_capacity(64);
+        for b in excerpt.excerpt_sha256 {
+            let _ = write!(digest, "{b:02x}");
+        }
+        Ok(json!({
+            "schema":1,"type":if metadata["type"] == "imported_local_source" {
+                "imported_local_excerpt"
+            } else {
+                "imported_remote_excerpt"
+            },"trust":"untrusted_data","origin":metadata,
+            "first_line":excerpt.first_line,"last_line":excerpt.last_line,
+            "start_byte":excerpt.start_byte,"end_byte":excerpt.end_byte,
+            "excerpt_sha256":digest,"text":excerpt.text
+        }))
+    }
+
     pub fn fragments(&self, scope: &Scope, revision: u64, query: &str) -> io::Result<Value> {
         self.check(scope, revision)?;
         let Some(Snapshot::Page { origin, .. }) = &self.snapshot else {

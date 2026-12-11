@@ -173,3 +173,40 @@ CI F11 23 validó las pruebas Rust de contexto y la captura estática, pero fall
 ## F11 — sesión de workbench con pestañas e historial
 
 El mismo `reviewed::workbench::Workbench` admite hasta ocho pestañas, ocho entradas por pestaña y 8 MiB acumulados de bytes de entrada revisados (límite de recibos, no medición de memoria residente). `tabs_view` expone identificadores, selección y disponibilidad de atrás/adelante. `import_page` y `import_search` abren una entrada de historial; `open_result_page` vincula un recibo de página al URL exacto del resultado seleccionado. `reload_page`, `reload_search` y `reload_local` requieren la misma identidad y nuevos bytes/hash revisados sin alterar el historial. `import_local` muestra texto, Markdown o código HTML/CSS/JS como fuente inerte. Cada cambio de pestaña, historial, recarga o cierre revoca la revisión de contexto pendiente; `reviewed_context_payload` permite a una interfaz de aprobación humana mostrar los bytes exactos antes del Ask. Ninguna de estas operaciones realiza red ni ejecuta contenido. El host debe obtener recibos a través de su autorización independiente y mantener el scope autenticado.
+
+
+## Sesión unificada del workbench revisado (CLI)
+
+`ai-cli browser reviewed-workbench <absolute-root>` mantiene una sola sesión
+offline con pestañas de fuentes locales, recibos HTTPS y resultados SearXNG.
+Cada línea de stdin es un objeto JSON con `revision` y `command`; stdout
+devuelve una línea JSON con `schema`, `seq`, `ok`, `revision` y
+`result` o `error`. No se inicia ninguna conexión, renderer ni proveedor.
+
+Ejemplos (la revisión inicial es 0; usar siempre la revisión devuelta):
+
+```json
+{"revision":0,"command":{"op":"tabs"}}
+{"revision":0,"command":{"op":"open_tab"}}
+{"revision":1,"command":{"op":"select_tab","tab":1}}
+```
+
+- Importar: `import_local` (path relativo, kind text/markdown_source/code_source,
+  sha256), `import_page` y `import_search` (path relativo y sha256).
+- Recargar: `reload_local`, `reload_page`, `reload_search`, con los mismos
+  campos; la identidad debe coincidir y los bytes se revisan de nuevo.
+- Navegar: `tabs`, `open_tab`, `select_tab` y `close_tab` (tab),
+  `back`, `forward`, `reset`.
+- Consultar: `page` y `excerpt` (start, count), `find_source` (query),
+  `fragments` (query), `fragment` y `select_result` (index).
+- `open_result` recibe index, path y sha256 de un recibo HTTPS previamente
+  obtenido por autorización independiente; exige URL idéntica al resultado.
+- Las revisiones obsoletas se rechazan antes de leer archivos. Los errores no
+  incluyen contenido ni rutas; la revisión actual permite resincronizar la UI.
+  Cierre/EOF libera la sesión. Máximo 512 peticiones y 4096 bytes por petición.
+
+La raíz debe ser un directorio local cooperativo, no un sandbox OS resistente
+a carreras. Los hashes verifican integridad, no autenticidad. No conectar
+stdin a un agente o cliente remoto no confiable: no es IPC autenticado ni
+concede permisos de red, ejecución de HTML/JS o entrega al modelo. El visor
+definitivo y el daemon siguen pendientes.
