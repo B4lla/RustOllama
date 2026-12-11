@@ -31,6 +31,9 @@ workspace-probe <absolute-root> <absolute-control-dir> structure\n\
 workspace-probe <absolute-root> <absolute-control-dir> review-structure <structure-sha256> < operation.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> apply-structure <structure-sha256> <approval> --confirm < operation.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> undo-structure <checkpoint> --confirm\n\
+workspace-probe <absolute-root> <absolute-control-dir> quarantine-candidates\n\
+workspace-probe <absolute-root> <absolute-control-dir> review-quarantine <checkpoint>\n\
+workspace-probe <absolute-root> <absolute-control-dir> apply-quarantine <checkpoint> <approval> --confirm\n\
 Bounded text/binary files, empty-directory and explicit bounded tree deletion; one control directory per root; no hostile concurrent writers.\n\
 Checkpoints contain plaintext source. No sandbox, agent or daemon integration.";
 
@@ -91,7 +94,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         | ["structure"]
         | ["review-structure", _]
         | ["apply-structure", _, _, "--confirm"]
-        | ["undo-structure", _, "--confirm"] => {}
+        | ["undo-structure", _, "--confirm"]
+        | ["quarantine-candidates"]
+        | ["review-quarantine", _]
+        | ["apply-quarantine", _, _, "--confirm"] => {}
         _ => return Err("invalid command; use --help".into()),
     }
     let workspace = Workspace::open(Path::new(root), Path::new(control))?;
@@ -131,6 +137,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["undo-structure", checkpoint, "--confirm"] => {
             emit(&workspace.undo_structure(checkpoint, true)?)
+        }
+        ["quarantine-candidates"] => emit(&workspace.quarantine_candidates()?),
+        ["review-quarantine", checkpoint] => emit(&workspace.review_quarantine(checkpoint)?),
+        ["apply-quarantine", checkpoint, approval, "--confirm"] => {
+            emit(&workspace.apply_quarantine(checkpoint, approval, true)?)
         }
         ["changes-since"] => {
             let base: Manifest = input_json()?;

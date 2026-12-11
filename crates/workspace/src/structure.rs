@@ -93,6 +93,25 @@ pub struct StructureResult {
     pub checkpoint: String,
 }
 
+/// Recovery never mutates the live project. It only clears a proven
+/// quarantine, leaving the original inverse checkpoint available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineState {
+    BeforeRename,
+    AfterRename,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuarantineReview {
+    pub checkpoint: String,
+    pub path: String,
+    pub state: QuarantineState,
+    pub structure_sha256: String,
+    pub remaining_paths: Vec<String>,
+    pub approval: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -266,6 +285,64 @@ fn verify_tree(root: &Path, path: &str, entries: &BTreeMap<String, TreeItem>) ->
         }
     }
     Ok(())
+}
+
+/// Verify a remaining subset of the original tree after interrupted
+/// leaf-first removal. Walk actual child names, not guessed paths.
+fn quarantine_members(
+    quarantine: &Path,
+    path: &str,
+    entries: &BTreeMap<String, TreeItem>,
+) -> Result<Vec<String>> {
+    let metadata = fs::symlink_metadata(quarantine)?;
+    plain(&metadata)?;
+    if !metadata.is_dir() {
+        return Err(Error::Conflict);
+    }
+    let mut pending = Vec::new();
+    for child in fs::read_dir(quarantine)? {
+        let child = child?;
+        if child.file_name() != "tree" || !pending.is_empty() {
+            return Err(Error::Conflict);
+        }
+        pending.push(path.to_owned());
+    }
+    let root = quarantine.join("tree");
+    let mut remaining = Vec::new();
+    while let Some(member) = pending.pop() {
+        if remaining.len() >= entries.len() {
+            return Err(Error::Conflict);
+        }
+        let target = tree_path(&root, path, &member)?;
+        let metadata = fs::symlink_metadata(&target)?;
+        plain(&metadata)?;
+        match entries.get(&member) {
+            Some(TreeItem::Directory) if metadata.is_dir() => {
+                for child in fs::read_dir(&target)? {
+                    let child = child?;
+                    let name = child.file_name().into_string().map_err(|_| Error::UnsafePath)?;
+                    let logical = format!("{member}/{name}");
+                    validate_path(&logical)?;
+                    if !entries.contains_key(&logical) {
+                        return Err(Error::Conflict);
+                    }
+                    if pending.len() + remaining.len() >= entries.len() {
+                        return Err(Error::Limit);
+                    }
+                    pending.push(logical);
+                }
+            }
+            Some(TreeItem::File { bytes }) if metadata.is_file() => {
+                if read_bounded(&target, MAX_FILE)? != *bytes {
+                    return Err(Error::Conflict);
+                }
+            }
+            _ => return Err(Error::Conflict),
+        }
+        remaining.push(member);
+    }
+    remaining.sort_unstable();
+    Ok(remaining)
 }
 
 impl Workspace {
@@ -787,6 +864,151 @@ impl Workspace {
             return Err(Error::Conflict);
         }
         self.commit_structure(op, &plan)
+    }
+
+    /// Bounded discovery of candidate IDs, not proof that they are safe.
+    pub fn quarantine_candidates(&self) -> Result<Vec<String>> {
+        let mut candidates = Vec::new();
+        for (index, entry) in fs::read_dir(&self.control)?.enumerate() {
+            if index >= MAX_ENTRIES {
+                return Err(Error::Limit);
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().and_then(|s| s.strip_prefix("structure-trash-")) {
+                if !valid_hash(id) {
+                    return Err(Error::InvalidCheckpoint);
+                }
+                candidates.push(id.to_owned());
+            }
+        }
+        candidates.sort_unstable();
+        Ok(candidates)
+    }
+
+    fn plan_quarantine(&self, checkpoint: &str) -> Result<(QuarantineReview, Record)> {
+        if !valid_hash(checkpoint) {
+            return Err(Error::InvalidCheckpoint);
+        }
+        let bytes = read_bounded(
+            &self.control.join(format!("structure-{checkpoint}.json")),
+            MAX_CHECKPOINT,
+        )?;
+        if digest(&bytes) != checkpoint {
+            return Err(Error::InvalidCheckpoint);
+        }
+        let record: Record = serde_json::from_slice(&bytes)?;
+        let current = self.structure()?;
+        if record.version != 1
+            || !valid_hash(&record.before)
+            || !valid_hash(&record.after)
+            || record.before == record.after
+            || record.root_sha256 != current.root_sha256
+        {
+            return Err(Error::InvalidCheckpoint);
+        }
+        let StructureOp::RestoreTree { path, entries } = &record.inverse else {
+            return Err(Error::InvalidCheckpoint);
+        };
+        validate_tree(path, entries)?;
+        let quarantine = self.control.join(format!("structure-trash-{checkpoint}"));
+        let remaining_paths = quarantine_members(&quarantine, path, entries)?;
+        let state = if current.structure_sha256 == record.before && remaining_paths.is_empty() {
+            // Before rename: the entire live tree must match the original
+            // deletion plan, including its inverse payload.
+            let op = StructureOp::DeleteTree { path: path.clone() };
+            let plan = self.plan_structure(&record.before, &op)?;
+            if plan.review.checkpoint != checkpoint || plan.review.after != record.after {
+                return Err(Error::InvalidCheckpoint);
+            }
+            QuarantineState::BeforeRename
+        } else if current.structure_sha256 == record.after {
+            // After rename: prove the durable inverse reconstructs the
+            // original state before authorizing cleanup of any remnants.
+            let plan = self.plan_structure(&record.after, &record.inverse)?;
+            if plan.review.after != record.before {
+                return Err(Error::InvalidCheckpoint);
+            }
+            QuarantineState::AfterRename
+        } else {
+            return Err(Error::Conflict);
+        };
+        if self.structure()? != current
+            || quarantine_members(&quarantine, path, entries)? != remaining_paths
+        {
+            return Err(Error::Conflict);
+        }
+        let approval = digest(&serde_json::to_vec(&(
+            "rust-ai-workspace-quarantine-review-v1",
+            checkpoint,
+            path,
+            state,
+            &current.structure_sha256,
+            &remaining_paths,
+        ))?);
+        Ok((
+            QuarantineReview {
+                checkpoint: checkpoint.to_owned(),
+                path: path.clone(),
+                state,
+                structure_sha256: current.structure_sha256,
+                remaining_paths,
+                approval,
+            },
+            record,
+        ))
+    }
+
+    pub fn review_quarantine(&self, checkpoint: &str) -> Result<QuarantineReview> {
+        Ok(self.plan_quarantine(checkpoint)?.0)
+    }
+
+    /// Clear only verified remnants after an explicit fresh review.
+    /// No implicit retry of delete, restore, or removal of the checkpoint.
+    pub fn apply_quarantine(
+        &self,
+        checkpoint: &str,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<QuarantineReview> {
+        if !confirmed || !valid_hash(approval) {
+            return Err(Error::Conflict);
+        }
+        let (review, record) = self.plan_quarantine(checkpoint)?;
+        if review.approval != approval {
+            return Err(Error::Conflict);
+        }
+        let StructureOp::RestoreTree { path, entries } = record.inverse else {
+            return Err(Error::InvalidCheckpoint);
+        };
+        let quarantine = self.control.join(format!("structure-trash-{checkpoint}"));
+        let tree = quarantine.join("tree");
+        // Preserve the last known durable inverse before cleanup.
+        sync_directory(&self.control)?;
+        self.require_structure(&review.structure_sha256)?;
+        if quarantine_members(&quarantine, &path, &entries)? != review.remaining_paths {
+            return Err(Error::Conflict);
+        }
+        for member in review.remaining_paths.iter().rev() {
+            let target = tree_path(&tree, &path, member)?;
+            let metadata = fs::symlink_metadata(&target)?;
+            plain(&metadata)?;
+            match entries.get(member) {
+                Some(TreeItem::Directory) if metadata.is_dir() => fs::remove_dir(&target)?,
+                Some(TreeItem::File { bytes }) if metadata.is_file() => {
+                    if read_bounded(&target, MAX_FILE)? != *bytes {
+                        return Err(Error::Conflict);
+                    }
+                    fs::remove_file(&target)?;
+                }
+                _ => return Err(Error::Conflict),
+            }
+            sync_directory(target.parent().ok_or(Error::UnsafePath)?)?;
+        }
+        fs::remove_dir(&quarantine)?;
+        sync_directory(&self.control)?;
+        self.require_structure(&review.structure_sha256)?;
+        Ok(review)
     }
 
     fn plan_structure_undo(&self, checkpoint: &str) -> Result<(StructureOp, Plan)> {

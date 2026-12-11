@@ -40,7 +40,8 @@ pub use session::{
     ProjectSessions, ProjectView, Resolution, ScheduledPoll,
 };
 pub use structure::{
-    Structure, StructureChange, StructureDelta, StructureEntry, StructureOp, StructureResult,
+    QuarantineReview, QuarantineState, Structure, StructureChange, StructureDelta, StructureEntry,
+    StructureOp, StructureResult,
     StructureReview, TreeItem, compare_structures,
 };
 pub use syntax::{Highlight, HighlightSpan, Language, TokenKind, highlight, language_for_path};

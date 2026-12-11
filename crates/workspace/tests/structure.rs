@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ai_workspace::{MAX_FILE, StructureOp, StructureResult, TreeItem, Workspace};
+use ai_workspace::{MAX_FILE, QuarantineState, StructureOp, StructureResult, TreeItem, Workspace};
 use std::{fs, path::PathBuf};
 
 struct Fixture {
@@ -449,4 +449,135 @@ fn tree_undo_rejects_destination_created_after_delete() {
     fs::write(f.root.join("src/a"), "new").unwrap();
     assert!(w.undo_structure(&deleted.checkpoint, true).is_err());
     assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"new");
+}
+
+// Simulate a crash after inverse publication, before or after rename.
+// No fault injection in the product filesystem path.
+fn interrupted_tree(f: &Fixture, w: &Workspace, moved: bool) -> (String, PathBuf) {
+    fs::create_dir_all(f.root.join("src/nested")).unwrap();
+    fs::write(f.root.join("src/a"), "text").unwrap();
+    fs::write(f.root.join("src/nested/b"), [0, 255]).unwrap();
+    let op = delete_tree("src");
+    let before = w.structure().unwrap().structure_sha256;
+    let review = w.review_structure(&before, &op).unwrap();
+    let quarantine = f.control.join(format!("structure-trash-{}", review.checkpoint));
+    fs::create_dir(&quarantine).unwrap();
+    // Existing quarantine prevents actual rename but the record is published.
+    assert!(w.apply_structure(&before, &op, &review.approval, true).is_err());
+    if moved {
+        fs::rename(f.root.join("src"), quarantine.join("tree")).unwrap();
+    }
+    (review.checkpoint, quarantine)
+}
+
+#[test]
+fn quarantine_before_rename_clears_marker_only_after_confirmation() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, false);
+    let before = w.structure().unwrap();
+    assert_eq!(w.quarantine_candidates().unwrap(), vec![id.clone()]);
+    let r = w.review_quarantine(&id).unwrap();
+    assert_eq!(r.state, QuarantineState::BeforeRename);
+    assert!(r.remaining_paths.is_empty());
+    assert!(w.apply_quarantine(&id, &r.approval, false).is_err());
+    assert!(w.apply_quarantine(&id, &"0".repeat(64), true).is_err());
+    w.apply_quarantine(&id, &r.approval, true).unwrap();
+    assert!(!q.exists());
+    assert_eq!(w.structure().unwrap(), before);
+    assert!(w.quarantine_candidates().unwrap().is_empty());
+}
+
+#[test]
+fn quarantine_partial_delete_after_reopen_and_undo() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    fs::remove_file(q.join("tree/nested/b")).unwrap();
+    drop(w);
+    let w = f.open();
+    let r = w.review_quarantine(&id).unwrap();
+    assert_eq!(r.state, QuarantineState::AfterRename);
+    assert_eq!(r.remaining_paths, vec!["src", "src/a", "src/nested"]);
+    let after = w.structure().unwrap();
+    w.apply_quarantine(&id, &r.approval, true).unwrap();
+    assert!(!q.exists());
+    assert_eq!(w.structure().unwrap(), after);
+    assert!(f.control.join(format!("structure-{id}.json")).is_file());
+    w.undo_structure(&id, true).unwrap();
+    assert_eq!(fs::read(f.root.join("src/nested/b")).unwrap(), [0, 255]);
+    assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"text");
+}
+
+#[test]
+fn quarantine_stale_approval_requires_new_review() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    let review = w.review_quarantine(&id).unwrap();
+    fs::remove_file(q.join("tree/nested/b")).unwrap();
+    assert!(w.apply_quarantine(&id, &review.approval, true).is_err());
+    assert!(q.join("tree/a").exists());
+    let fresh = w.review_quarantine(&id).unwrap();
+    w.apply_quarantine(&id, &fresh.approval, true).unwrap();
+    assert!(!q.exists());
+}
+
+#[test]
+fn quarantine_unknown_or_changed_members_are_never_removed() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    let r = w.review_quarantine(&id).unwrap();
+    fs::write(q.join("tree/.env"), "unknown").unwrap();
+    assert!(w.apply_quarantine(&id, &r.approval, true).is_err());
+    assert!(w.review_quarantine(&id).is_err());
+    assert_eq!(fs::read(q.join("tree/.env")).unwrap(), b"unknown");
+    fs::remove_file(q.join("tree/.env")).unwrap();
+    fs::write(q.join("tree/a"), "modified").unwrap();
+    assert!(w.review_quarantine(&id).is_err());
+    assert_eq!(fs::read(q.join("tree/a")).unwrap(), b"modified");
+}
+
+#[test]
+fn quarantine_refuses_live_drift_and_corrupt_checkpoint() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    let r = w.review_quarantine(&id).unwrap();
+    fs::write(f.root.join("external"), "change").unwrap();
+    assert!(w.apply_quarantine(&id, &r.approval, true).is_err());
+    fs::remove_file(f.root.join("external")).unwrap();
+    fs::write(f.control.join(format!("structure-{id}.json")), "corrupt").unwrap();
+    assert!(w.review_quarantine(&id).is_err());
+    assert!(q.join("tree/a").exists());
+}
+
+#[test]
+fn quarantine_after_all_members_removed_clears_empty_marker() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    fs::remove_dir_all(q.join("tree")).unwrap();
+    let r = w.review_quarantine(&id).unwrap();
+    assert_eq!(r.state, QuarantineState::AfterRename);
+    assert!(r.remaining_paths.is_empty());
+    w.apply_quarantine(&id, &r.approval, true).unwrap();
+    assert!(!q.exists());
+    w.undo_structure(&id, true).unwrap();
+    assert!(f.root.join("src/nested/b").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantine_symlink_is_rejected_without_following() {
+    let f = Fixture::new();
+    let w = f.open();
+    let (id, q) = interrupted_tree(&f, &w, true);
+    let outside = f.control.join("outside");
+    fs::write(&outside, "text").unwrap();
+    fs::remove_file(q.join("tree/a")).unwrap();
+    std::os::unix::fs::symlink(&outside, q.join("tree/a")).unwrap();
+    assert!(w.review_quarantine(&id).is_err());
+    assert_eq!(fs::read(outside).unwrap(), b"text");
 }
