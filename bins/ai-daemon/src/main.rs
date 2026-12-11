@@ -10,6 +10,8 @@ use ai_daemon::agent_catalog;
 mod history;
 #[cfg(target_os = "linux")]
 mod local_subagent;
+#[cfg(target_os = "linux")]
+mod local_subagent_context;
 mod maintenance_clock;
 #[cfg(target_os = "linux")]
 mod operational_log;

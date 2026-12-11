@@ -3669,6 +3669,7 @@ async fn owner_cli_launches_pinned_gguf_and_archives_only_reviewed_metadata() ->
         let final_result: Value = serde_json::from_str(&line)?;
         let expected = if accept { "accepted" } else { "rejected" };
         assert_eq!(final_result["status"], expected);
+        assert!(final_result.get("approved_result").is_none());
         let key = final_result["run"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing run key"))?;
@@ -3734,5 +3735,199 @@ async fn owner_cli_launches_pinned_gguf_and_archives_only_reviewed_metadata() ->
     )?)?;
     assert_eq!(status["task"]["outcome"], "cancelled");
     assert!(status["task"]["reported_tokens"].is_null());
+    Ok(())
+}
+
+impl ModelProfileFixture {
+    fn append(&self, chat: &str, id: &str, role: &str, body: &str) -> TestResult {
+        let mut child = Command::new(daemon_exec())
+            .arg("lab-append-message")
+            .arg(self.instance.path())
+            .args([chat, id, role])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing input"))?
+            .write_all(body.as_bytes())?;
+        good(child.wait_with_output()?)?;
+        Ok(())
+    }
+
+    fn context(&self, chat: &str, rev: &str, seqs: &[&str]) -> io::Result<Output> {
+        self.command(chat)
+            .args(["context-plan", rev, "reader"])
+            .args(seqs)
+            .output()
+    }
+}
+
+#[test]
+fn context_plan_is_scoped_exact_bounded_and_contains_no_history_bodies() -> TestResult {
+    let lab = ModelProfileFixture::new()?;
+    lab.append("chat", "one", "user", "selected")?;
+    lab.append("chat", "two", "assistant", &"á".repeat(513))?;
+    lab.append("chat", "three", "assistant", "included")?;
+    lab.append("other", "one", "user", "selected")?;
+    let preview = good(lab.context("chat", "1", &["1", "3"])?)?;
+    assert!(!preview.contains("included"));
+    let dto: Value = serde_json::from_str(&preview)?;
+    assert_eq!(
+        dto["selected"],
+        serde_json::json!([
+            {"sequence":1,"role":"user","bytes":8},
+            {"sequence":3,"role":"assistant","bytes":8},
+        ])
+    );
+    assert_ne!(
+        serde_json::from_str::<Value>(&good(lab.context("chat", "1", &["1"])?)?)?["context_sha256"],
+        dto["context_sha256"],
+    );
+    for (chat, rev, seqs) in [
+        ("other", "1", vec!["1"]),
+        ("chat", "0", vec!["1"]),
+        ("chat", "1", vec!["0"]),
+        ("chat", "1", vec!["1", "1"]),
+        ("chat", "1", vec!["3", "1"]),
+        ("chat", "1", vec!["2"]),
+        ("chat", "1", vec!["4"]),
+    ] {
+        let rejected = lab.context(chat, rev, &seqs)?;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    }
+    assert_eq!(good(lab.context("chat", "1", &["1", "3"])?)?, preview);
+    good(
+        Command::new(daemon_exec())
+            .arg("lab-delete-chat")
+            .arg(lab.instance.path())
+            .args(["chat", "--confirm"])
+            .output()?,
+    )?;
+    assert!(!lab.context("chat", "1", &["1"])?.status.success());
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_passes_only_pinned_context_and_exports_only_after_explicit_review() -> TestResult
+{
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let model = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let lab = ModelProfileFixture::new()?;
+    let model = lab.import(&model)?;
+    good(lab.select("chat", "1", &model.manifest_sha256)?)?;
+    let binary_sha = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+    lab.append("chat", "a", "user", "alpha")?;
+    lab.append("chat", "b", "assistant", "unselected-secret-fixture")?;
+    lab.append("chat", "c", "assistant", "omega")?;
+    let plan: Value = serde_json::from_str(&good(lab.context("chat", "2", &["1", "3"])?)?)?;
+    let context_sha = plan["context_sha256"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing context digest"))?;
+    lab.append("chat", "d", "user", "a new unselected message")?;
+    let command = |digest: &str, seqs: &[&str]| {
+        let mut c = lab.command("chat");
+        c.args(["run-local", "2", "reader"])
+            .arg(lab.store.path())
+            .arg(&executable)
+            .args([
+                &binary_sha,
+                "256",
+                "--confirm-isolated-cpu",
+                "--with-context",
+                digest,
+            ])
+            .args(seqs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    };
+    let wrong = command(&"0".repeat(64), &["1", "3"]).output()?;
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    let wrong = command(context_sha, &["1", "2"]).output()?;
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(!lab.catalog.path().join("dispatch-intents.v1.json").exists());
+
+    let mut child = tokio::process::Command::from(command(context_sha, &["1", "3"]))
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    let mut output = BufReader::new(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?,
+    );
+    input.write_all(b"hello\n").await?;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(12), output.read_line(&mut line)).await??;
+    let preview: Value = serde_json::from_str(&line)?;
+    assert_eq!(preview["status"], "awaiting_review");
+    assert!(preview.get("approved_result").is_none());
+    let review = preview["review"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing challenge"))?;
+    input
+        .write_all(format!("export {review}\n").as_bytes())
+        .await?;
+    drop(input);
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), output.read_to_string(&mut line)).await??;
+    good(child.wait_with_output().await?)?;
+    let closed: Value = serde_json::from_str(&line)?;
+    assert_eq!(closed["status"], "accepted");
+    let payload = &closed["approved_result"];
+    assert_eq!(payload["version"], 1);
+    assert_eq!(payload["generation"], preview["generation"]);
+    let exact = br#"{"version":1,"task":"hello","selected_context":[{"sequence":1,"role":"user","text":"alpha"},{"sequence":3,"role":"assistant","text":"omega"}]}"#;
+    assert_eq!(
+        payload["snapshot_sha256"],
+        format!("{:x}", Sha256::digest(exact))
+    );
+    let generation = &payload["generation"];
+    let artifact = format!(
+        r#"{{"text":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
+        serde_json::to_string(&generation["text"])?,
+        generation["prompt_tokens"],
+        generation["completion_tokens"]
+    );
+    assert_eq!(
+        payload["artifact_sha256"],
+        format!("{:x}", Sha256::digest(artifact))
+    );
+    let key = closed["run"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let archived = good(
+        lab.command("chat")
+            .args(["status", "--run", key, "--task", "local-task"])
+            .output()?,
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&archived)?["task"]["outcome"],
+        "accepted"
+    );
+    assert!(
+        !archived.contains("unselected-secret-fixture")
+            && !archived.contains("alpha")
+            && !archived.contains("omega")
+    );
+    assert!(!archived.contains("approved_result"));
     Ok(())
 }

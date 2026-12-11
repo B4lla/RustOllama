@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: contexto elegido y entrega local revisada
+
+Linux, Rust 1.85.1: 91 pruebas enfocadas (53 de núcleo, 33 de daemon, 5 de
+historial SQLite) y 13 opt-in de integración. Una ejecución real con el
+bridge v3 de llama.cpp comprobó el SHA-256 del encuadre que contiene solo
+los mensajes 1 y 3; ni el intermedio ni uno añadido tras preparar el plan
+forman parte del encuadre. Confirmó el artefacto exacto después de aceptar la
+exportación y verificó que el historial no almacena los cuerpos. Hash
+incorrecto, selección diferente, otro ámbito, revisión obsoleta, duplicados,
+límites en bytes y chat borrado se rechazaron. Build y tests offline con
+lockfile, Clippy estricto y formato de los Rust modificados correctos.
+No acredita entrega al agente principal, proveedores, UI ni Windows.
+[Comandos](docs/adr/f15-selected-context-and-local-export.md).
+
+
 ## PR-12 F15: ejecución manual local desde el perfil
 
 Linux, Rust 1.85.1: 100 pruebas enfocadas (53 de núcleo, 32 de daemon y

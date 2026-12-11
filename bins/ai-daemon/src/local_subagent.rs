@@ -1,6 +1,6 @@
 //! Human-operated, isolated Linux CPU route. Nothing in stdin selects
 //! a binary, tools, a provider, a chat history source or a remote node.
-use crate::stop_signals::StopSignals;
+use crate::{local_subagent_context::Approved, stop_signals::StopSignals};
 use ai_agent_core::delegation::{
     Access, Limits, Model, Task,
     orchestration::{
@@ -16,6 +16,7 @@ use ai_daemon::{
     inference_worker::{self as worker, Files, Outcome},
 };
 use ai_domain::{EvidenceId, RunId};
+use ai_persistence::Instance;
 use ai_tool_broker::Scope;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -46,11 +47,22 @@ pub(crate) struct LocalRun {
     bridge: PathBuf,
     bridge_digest: o::Digest,
     tokens: u64,
+    context: Option<Approved>,
 }
 
 impl LocalRun {
     pub(crate) fn parse(args: &[OsString]) -> Result<Self, Failure> {
-        let [rev, agent, store, bridge, hash, tokens, confirm] = args else {
+        let [
+            rev,
+            agent,
+            store,
+            bridge,
+            hash,
+            tokens,
+            confirm,
+            context @ ..,
+        ] = args
+        else {
             return Err(invalid("run-local requires explicit isolated CPU confirmation").into());
         };
         let agent = agent
@@ -83,14 +95,29 @@ impl LocalRun {
             bridge: bridge.into(),
             bridge_digest,
             tokens,
+            context: Approved::parse(context)?,
         })
     }
 
     /// The caller holds the instance lease and has authenticated the exact
     /// active chat. This lease serializes manual CLI execution on that
     /// instance; a durable intent also fences the lab node within the catalog.
-    pub(crate) async fn execute(self, catalog: &Path, scope: &Scope) -> Result<(), Failure> {
+    pub(crate) async fn execute(
+        self,
+        db: &Instance,
+        uid: u32,
+        catalog: &Path,
+        scope: &Scope,
+    ) -> Result<(), Failure> {
         let profile = saved_profile(catalog, scope, self.revision, &self.agent)?;
+        let selected = match self.context {
+            Some(selection) => Some(
+                selection
+                    .materialize(db, uid, scope, self.revision, &self.agent)
+                    .await?,
+            ),
+            None => None,
+        };
         let pin = ModelPin::parse(&profile.local_model)
             .ok_or_else(|| invalid("select an installed GGUF before running"))?;
         let store = existing_model_store(&self.store)?;
@@ -110,6 +137,11 @@ impl LocalRun {
         if prompt.trim().is_empty() || prompt.contains('\0') {
             return Err(invalid("prompt cannot be empty or contain NUL").into());
         }
+
+        let prompt = match selected {
+            Some(selection) => selection.prompt(&prompt)?,
+            None => prompt,
+        };
 
         // A current host check gates this opt-in route; it is not a shared
         // F21 reservation, cgroup measurement, or an OOM guarantee.
@@ -177,6 +209,7 @@ impl LocalRun {
         // journal; discard any unread input without scheduling another run.
         drop(store);
         let mut output_available = true;
+        let mut approved = None;
         let status = match outcome {
             Outcome::AwaitingReview(generation) => {
                 let pending = coord.pending(scope, &parent, TASK).map_err(debug)?;
@@ -185,18 +218,24 @@ impl LocalRun {
                 // escapes terminal control characters in an untrusted reply.
                 let visible = json!({"status":"awaiting_review", "generation":generation, "review":challenge});
                 output_available = output_line(visible).await.is_ok();
-                let accepted = if output_available && stdin.request_review.send(()).is_ok() {
-                    let expected = format!("accept {challenge}");
+                let review = if output_available && stdin.request_review.send(()).is_ok() {
+                    let accept = format!("accept {challenge}");
+                    let export = format!("export {challenge}");
                     tokio::select! {
                         biased;
-                        _ = stop.wait() => false,
+                        _ = stop.wait() => ReviewChoice::Reject,
                         line = timeout(REVIEW_WAIT, stdin.review) => {
-                            matches!(line, Ok(Ok(Ok(value))) if value == expected)
+                            match line {
+                                Ok(Ok(Ok(value))) if value == accept => ReviewChoice::Accept,
+                                Ok(Ok(Ok(value))) if value == export => ReviewChoice::Export,
+                                _ => ReviewChoice::Reject,
+                            }
                         }
                     }
                 } else {
-                    false
+                    ReviewChoice::Reject
                 };
+                let accepted = review != ReviewChoice::Reject;
                 coord
                     .review(
                         scope,
@@ -211,6 +250,12 @@ impl LocalRun {
                         true,
                     )
                     .map_err(debug)?;
+                if review == ReviewChoice::Export {
+                    let result = coord
+                        .aggregate(scope, &parent, &[TASK.to_owned()], snapshot)
+                        .map_err(debug)?;
+                    approved = Some(export_result(&result, &generation)?);
+                }
                 if accepted { "accepted" } else { "rejected" }
             }
             Outcome::Cancelled => "cancelled",
@@ -225,8 +270,45 @@ impl LocalRun {
                 io::Error::other("result delivery failed; review rejected and archived").into(),
             );
         }
-        output_line(json!({"status":status,"run":key,"task":TASK})).await
+        let mut terminal = json!({"status":status,"run":key,"task":TASK});
+        if let Some(record) = approved {
+            terminal["approved_result"] = record;
+        }
+        output_line(terminal).await
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReviewChoice {
+    Reject,
+    Accept,
+    Export,
+}
+
+/// Export the exact accepted review artifact, to this local caller only.
+fn export_result(
+    result: &o::Aggregate,
+    generation: &worker::Generation,
+) -> Result<serde_json::Value, Failure> {
+    let [accepted] = result.results.as_slice() else {
+        return Err(invalid("expected one reviewed result").into());
+    };
+    let [artifact] = accepted.artifacts.as_slice() else {
+        return Err(invalid("expected one reviewed artifact").into());
+    };
+    let bytes = serde_json::to_vec(generation)?;
+    let digest: o::Digest = Sha256::digest(&bytes).into();
+    if artifact.kind != o::ArtifactKind::Review
+        || artifact.digest != digest
+        || artifact.bytes != bytes.len() as u64
+        || !result.patches.is_empty()
+    {
+        return Err(invalid("reviewed result does not match the output").into());
+    }
+    Ok(json!({
+        "version":1,"snapshot_sha256":hex(&result.snapshot),"artifact_sha256":hex(&digest),
+        "result_evidence":accepted.result_evidence.as_str(),"generation":generation,
+    }))
 }
 
 struct Launch {

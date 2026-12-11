@@ -160,3 +160,46 @@ async fn explicit_v5_upgrade_preserves_preferences_and_jobs() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn selected_message_is_exact_owner_bound_and_byte_limited() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    let chat = ConversationId::parse("chat")?;
+    let other = ConversationId::parse("other")?;
+    db.create_conversation(42, &chat, 100).await?;
+    db.create_conversation(42, &other, 100).await?;
+    for (id, body) in [("first", "éé"), ("second", "different")] {
+        db.append_message(
+            42,
+            &chat,
+            &MessageId::parse(id)?,
+            MessageRole::User,
+            body,
+            101,
+        )
+        .await?;
+    }
+    let first = db.read_selected_message(42, &chat, 1, 4).await?;
+    assert_eq!(first.sequence, 1);
+    assert_eq!(first.body, "éé");
+    for (uid, chat, seq, limit) in [
+        (42, &chat, 1, 3),
+        (43, &chat, 1, 4),
+        (42, &other, 1, 10),
+        (42, &chat, 3, 10),
+    ] {
+        assert!(matches!(
+            db.read_selected_message(uid, chat, seq, limit).await,
+            Err(StoreError::HistoryUnavailable)
+        ));
+    }
+    db.delete_conversation(42, &chat, 102).await?;
+    assert!(matches!(
+        db.read_selected_message(42, &chat, 1, 4).await,
+        Err(StoreError::HistoryUnavailable)
+    ));
+    db.close().await;
+    Ok(())
+}
