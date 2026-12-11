@@ -11,6 +11,7 @@ license.workspace = true
 codex-legacy-lab = []
 connector-https = ["dep:reqwest"]
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
+linux-credential-store = ["dep:dbus-secret-service"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
@@ -29,6 +30,9 @@ tokio.workspace = true
 win32job = "=2.0.3"
 keyring-core = { version = "=0.7.0", optional = true, default-features = false }
 windows-native-keyring-store = { version = "=0.4.0", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "=4.1.0", optional = true, default-features = false, features = ["crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true
