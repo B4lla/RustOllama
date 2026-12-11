@@ -1,5 +1,10 @@
 //! Independent laboratory contracts. No hardware claims, network or process I/O.
 pub mod accelerator;
+pub mod accelerator_session;
+pub mod artifact_cache;
+#[cfg(feature = "native-probe-lab")]
+pub mod native_probe;
+pub mod openvino_probe;
 pub mod resident;
 use serde::Serialize;
 use std::{fmt, time::Duration};
@@ -9,6 +14,7 @@ use std::{fmt, time::Duration};
 pub enum BackendRequest {
     Cpu,
     Cuda,
+    Vulkan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +59,7 @@ impl Profile {
         }
         if self.gpu_layers > 1024
             || (self.backend == BackendRequest::Cpu && self.gpu_layers != 0)
-            || (self.backend == BackendRequest::Cuda && self.gpu_layers == 0)
+            || (self.backend != BackendRequest::Cpu && self.gpu_layers == 0)
         {
             return Err(ConfigError::Layers);
         }
@@ -125,6 +131,15 @@ mod tests {
         assert!(p.validate().is_ok());
         p.backend = BackendRequest::Cpu;
         assert!(matches!(p.validate(), Err(ConfigError::Layers)));
+    }
+
+    #[test]
+    fn vulkan_requires_explicit_gpu_layers() {
+        let mut p = profile();
+        p.backend = BackendRequest::Vulkan;
+        assert!(matches!(p.validate(), Err(ConfigError::Layers)));
+        p.gpu_layers = 1;
+        assert!(p.validate().is_ok());
     }
 
     #[test]

@@ -168,7 +168,11 @@ dependencies = [
 name = "ai-runtime"
 version = "0.0.51"
 dependencies = [
+ "fs2",
  "serde",
+ "sha2",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

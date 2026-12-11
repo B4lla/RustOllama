@@ -414,10 +414,58 @@ Se conserva la base F20 752b150 y la configuración TLS; se recuperan las tres e
 
 Se preservan los nuevos cambios de contexto de develop 599c748 y se reconcilian las entradas de transición de documentación sin sobrescribir las aportaciones F09. Sin cambios de lógica de transporte respecto de f0fdf3f. CI pendiente.
 
+## F22: probes Intel separados del supervisor RPC
 
-### F23: lockfile tras integración F09
+Linux, Rust 1.85.1: 85 pruebas de ai-runtime con native-probe-lab,
+formato, Clippy estricto y build. El helper GGML compiló en variante CPU
+sobre llama.cpp `1579b025`, identificó CPU y completó seis repeticiones.
+El helper OpenVINO compiló con SDK 2025.4.0, ejecutó el grafo CPU y
+`ov-capture` validó el protocolo en Rust. No se midió Intel Arc ni NPU
+físicas. Tampoco se incorporó el launcher Arc de #21, que depende de
+componentes del runtime de inferencia.
 
-Se incorpora la corrección F20 db57260 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153650027 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23, incluido TLS. Se mantienen los gates --locked. CI de compilación pendiente.
+
+### F22: traslado del launcher Arc desde #21
+
+Parser AGP1, launcher y comparación offline, fixture Rust y CI dedicado extraídos de `0c0386c`. No se ha compilado ni ejecutado esta extracción; las pruebas se solicitan al CI. Generación GGUF y hardware físico pendientes.
+
+
+### F22: extracción de generación GGUF revisada
+
+Runner Arc, trazas de placement, metadata GGUF, SSE y timings trasladados desde `0c0386c`. Fixture sintético aislado de F20 y job dedicado a CPU real y Vulkan simulado. Las pruebas están configuradas, no ejecutadas durante esta edición; hardware físico e integración de producto pendientes.
+
+
+### F22: formato compartido y documentación original
+
+Se aplica al lector GGUF la misma corrección de formato que F20 (`0806381`), derivada de la salida de rustfmt del CI apilado. Se trasladan ADR de caché y guía de aceleradores, conservando su evidencia histórica. No hay nueva ejecución F22 confirmada.
+
+
+### F22: gates de CI recuperados
+
+El workflow general push 48825274276 falló en formato (job 150124700857); se aplican los hunks exactos de rustfmt a arc_probe y main. El workflow de área ejecuta ahora test, Clippy y build de todos los crates runtime/gguf y todas sus features disponibles, con contrato PCI en Windows, disparo push sobre la rama de área y rutas de fixture completas. CI nuevo pendiente; no evidencia de hardware Intel.
+
+
+### F22: restaurar contrato Vulkan del runtime compartido
+
+CI 48826578201 falló en Linux y Windows con E0599: `BackendRequest::Vulkan` no había sido trasladado a ai-runtime. Se recupera el contrato de la fuente #21, incluyendo la prohibición de cero capas para cualquier GPU y una regresión específica. No se modifica la selección de backend de producto ni se afirma soporte físico. CI posterior pendiente.
+
+
+### F22/F02: Vulkan no habilita el pool residente
+
+CI 48827643104 y 48827725550 detectó E0004 tras recuperar BackendRequest::Vulkan. El pool F02 admite sólo CPU y CUDA con memoria dedicada; se rechaza Vulkan explícitamente tanto en identidad (gate existente) como en validación de memoria. Regresión de admisión con y sin dispositivo dedicado, sin reserva ni arranque. No se amplía la política de producto. CI nuevo pendiente.
+
+### F22/F20/F23: apilado final sobre develop
+
+Se conserva el árbol funcional combinado de 7fee2d3, que ya incluye develop e2052a9, y se reúnen los historiales de F22 y F23 actualizado f0fdf3f. Se incorporan los workflows F20/F23 reforzados. La PR F22 se apila temporalmente sobre F23 para evitar duplicar conflictos de features y lockfile. Los contratos F22 y la referencia CPU de 844b333 terminaron en verde; el CI combinado anterior ef0a949 también completó la campaña nativa. El árbol actual requiere repetir CI. No se declaran validadas GPU/NPU físicas, integración daemon/UI ni reservas reales.
+
+### F22: sincronización con F23 04364b4
+
+Se conserva la base F09 de develop 599c748 y se reaplica el incremento Arc íntegro, sin alterar código de contexto ni de transportes. Los archivos añadidos de F20, F23 y F22 se reconstruyeron desde sus diffs y se comprobaron contra sus manifiestos SHA-256. Los gates de laboratorio no sustituyen integración física ni de producto. CI del nuevo head pendiente.
+
+
+### F22: lockfile tras integración F09
+
+Se incorpora la corrección F23 122fa11 y se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649902 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden los 38 paquetes requeridos por F09, conservando todos los paquetes previos de F20/F23/F22. Se mantienen los gates --locked. CI de compilación pendiente.
 
 
 ### Integración: formato y Clippy heredados de F09

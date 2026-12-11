@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 default = []
+arc-lab = ["ai-runtime/native-probe-lab", "rpc-layer-trace", "dep:serde", "dep:sha2"]
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 rpc-layer-trace = []
 rpc-transport = ["tokio/net", "dep:serde"]
@@ -39,6 +40,11 @@ path = "src/main.rs"
 name = "rpc-journal-inspect"
 path = "src/bin/rpc-journal-inspect.rs"
 required-features = ["rpc-journal"]
+
+[[bin]]
+name = "arc-probe"
+path = "src/bin/arc-probe.rs"
+required-features = ["arc-lab"]
 
 [lints]
 workspace = true
