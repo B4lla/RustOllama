@@ -28,7 +28,7 @@ pub use backup_rotation::{
     RotationError, RotationPreview, preview_lab_rotation,
 };
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
-pub use events::{EventRecord, RecoveryReport};
+pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{

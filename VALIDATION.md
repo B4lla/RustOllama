@@ -170,3 +170,7 @@ F10 transporte local: 5 pruebas escritas, no ejecutadas, dos fixture HTTP loopba
 F10 Podman Linux: cuatro pruebas de contrato escritas, no ejecutadas. Backend rootless real en código; no prueba de ejecución ni de aislamiento. Windows, cuenta/configuración auditada, integración daemon y limpieza tras crash pendientes.
 
 Integración solicitada en develop: se conservan resultados históricos de otras áreas; no acreditan esta PR. 61 pruebas nuevas escritas, no ejecutadas; lockfile reconciliado a partir del índice oficial de crates.io sin ejecución de Cargo. Repetir resolución, fmt, Clippy, tests y build, y validar aislamiento real antes de habilitar en producto.
+
+## PR-04 — reconciliación incremental de persistencia
+
+NOT RUN: ocho pruebas trasladadas al candidato sobre develop b9d5e52. No se afirma compilación, ejecución ni aceptación. Cargo.lock y SQL se conservan; todavía faltan los consumidores del daemon. Ver [evidencia](docs/evidence/f01-pr04-develop-reconciliation.md).

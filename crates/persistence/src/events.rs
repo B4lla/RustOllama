@@ -3,6 +3,8 @@ use ai_domain::{
     CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version,
 };
 
+const RECOVERY_FLOOR_SQL: &str = "SELECT max(t) FROM (SELECT max(last_ms) AS t FROM run UNION ALL SELECT max(updated_ms) FROM maintenance_job)";
+
 fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| StoreError::IntegerRange)
 }
@@ -70,12 +72,114 @@ pub struct RecoveryReport {
     pub unknown_maintenance_jobs: u64,
 }
 
+/// Startup recovery may succeed without a trustworthy UTC observation.
+/// A blocked clock prohibits readiness/dispatch, not classification of old claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardedRecovery {
+    pub report: RecoveryReport,
+    pub clock_blocked: bool,
+}
+
+/// Non-cloneable local writer for a durably admitted run. Borrows the
+/// exclusive instance mutably, so recovery cannot run while the writer lives.
+/// No authorization for remote execution is implied. Dropping it does not
+/// retry, complete or cancel the run; startup recovery handles uncertainty.
+#[must_use]
+pub struct RunWriter<'a> {
+    instance: &'a mut Instance,
+    owner: OwnerId,
+    run: RunId,
+    correlation: CorrelationId,
+    created_ms: u64,
+    sequence: u64,
+    state: RunState,
+    last_ms: u64,
+}
+
+impl RunWriter<'_> {
+    pub fn state(&self) -> RunState { self.state }
+    pub fn sequence(&self) -> u64 { self.sequence }
+
+    /// The caller supplies only observation metadata, never a new identity or
+    /// sequence. Failure is fail closed: do not infer that an external effect
+    /// failed, and do not replay it. Interrupted is reserved for recovery.
+    pub async fn record(&mut self, timestamp_ms: u64, origin: Origin, state: RunState) -> Result<()> {
+        if terminal(self.state) || matches!(state, RunState::Queued | RunState::Interrupted)
+            || timestamp_ms < self.last_ms {
+            return Err(StoreError::InvalidEvent);
+        }
+        let sequence = self.sequence.checked_add(1).ok_or(StoreError::IntegerRange)?;
+        let event = RunEvent::new(RunEventInput {
+            run: self.run.clone(), owner: self.owner.clone(), correlation: self.correlation.clone(),
+            version: Version::V1, sequence, created_ms: self.created_ms, timestamp_ms, origin, state,
+        }).map_err(|_| StoreError::InvalidEvent)?;
+        self.instance.append_event_if_current(&event, self.sequence, self.state).await?;
+        self.sequence = sequence;
+        self.state = state;
+        self.last_ms = timestamp_ms;
+        Ok(())
+    }
+}
+
+/// Shared preflight for recovery transactions, including post-reap recovery.
+/// An invalid active-run journal must not be bypassed by a fallback path.
+pub(crate) async fn validate_recovery_preflight(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
+        .fetch_one(&mut **tx).await?;
+    if bad != 0 { return Err(StoreError::Integrity); }
+    let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql"))
+        .fetch_one(&mut **tx).await?;
+    if bad != 0 { return Err(StoreError::Integrity); }
+    Ok(())
+}
+
 impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
     /// only storage invariants are enforced here. Interrupted is recovery-only.
     pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
         self.append_event_inner(event, None).await
     }
+    /// Admit a previously queued run exactly once, recording Preparing
+    /// before returning a writer. The caller must independently obtain all
+    /// permissions before starting effects. This does not resume a live or
+    /// interrupted run; queued is the sole admissible predecessor.
+    pub async fn admit_run_writer(
+        &mut self, owner: &OwnerId, run: &RunId, timestamp_ms: u64,
+    ) -> Result<RunWriter<'_>> {
+        let row: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
+            .bind(owner.as_str()).bind(run.as_str()).fetch_optional(&self.pool).await?;
+        let (correlation, created, sequence, last, state) = row.ok_or(StoreError::InvalidEvent)?;
+        if state != "queued" || sequence != 1 || timestamp_ms < unsigned(last)? {
+            return Err(StoreError::InvalidEvent);
+        }
+        let correlation = CorrelationId::parse(&correlation).map_err(|_| StoreError::Integrity)?;
+        let created_ms = unsigned(created)?;
+        let event = RunEvent::new(RunEventInput {
+            run: run.clone(), owner: owner.clone(), correlation: correlation.clone(), version: Version::V1,
+            sequence: 2, created_ms, timestamp_ms, origin: Origin::Local, state: RunState::Preparing,
+        }).map_err(|_| StoreError::InvalidEvent)?;
+        self.append_event_if_current(&event, 1, RunState::Queued).await?;
+        Ok(RunWriter {
+            instance: self, owner: owner.clone(), run: run.clone(), correlation, created_ms,
+            sequence: 2, state: RunState::Preparing, last_ms: timestamp_ms,
+        })
+    }
+
+    /// Existing-run completion/update only. A stale worker must not recreate
+    /// a deleted or unknown run, nor update a run after recovery. The expected
+    /// predecessor is checked inside the same transaction as the append.
+    /// This is a local metadata fence, not authority to execute external effects.
+    pub async fn append_event_if_current(
+        &self, event: &RunEvent, expected_sequence: u64, expected_state: RunState,
+    ) -> Result<()> {
+        if expected_sequence == 0 || expected_sequence.checked_add(1) != Some(event.sequence())
+            || terminal(expected_state) {
+            return Err(StoreError::InvalidEvent);
+        }
+        self.append_event_with_fence(event, None, Some((expected_sequence, expected_state))).await
+    }
+
     /// Offline trusted caller: atomically create the first queued event and bind its session.
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(
@@ -94,6 +198,15 @@ impl Instance {
         event: &RunEvent,
         binding: Option<(u32, &SessionId)>,
     ) -> Result<()> {
+        self.append_event_with_fence(event, binding, None).await
+    }
+
+    async fn append_event_with_fence(
+        &self,
+        event: &RunEvent,
+        binding: Option<(u32, &SessionId)>,
+        fence: Option<(u64, RunState)>,
+    ) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted {
             return Err(StoreError::InvalidEvent);
         }
@@ -110,7 +223,7 @@ impl Instance {
             .bind(owner).bind(run).fetch_optional(&mut *tx).await?;
         match existing {
             None => {
-                if seq != 1 || event.state() != RunState::Queued {
+                if fence.is_some() || seq != 1 || event.state() != RunState::Queued {
                     return Err(StoreError::InvalidEvent);
                 }
                 sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
@@ -131,6 +244,11 @@ impl Instance {
                 }
             }
             Some((prior_correlation, prior_created, last, last_ms, prior_state)) => {
+                if let Some((expected_sequence, expected_state)) = fence {
+                    if integer(expected_sequence)? != last || state_name(expected_state) != prior_state {
+                        return Err(StoreError::InvalidEvent);
+                    }
+                }
                 if binding.is_some()
                     || prior_correlation != correlation
                     || prior_created != created
@@ -209,42 +327,67 @@ impl Instance {
     /// Called only on startup, while holding the exclusive lease, before any work
     /// is admitted. No tool/action is replayed. Queued work is left untouched.
     pub async fn recover_interrupted(&self, now_ms: u64) -> Result<RecoveryReport> {
-        let now = integer(now_ms)?;
+        Ok(self.recover_interrupted_inner(|| Ok(now_ms), false).await?.report)
+    }
+
+    /// Trusted daemon startup, under the exclusive lease, before admitting any
+    /// clients or workers. The caller samples its guarded UTC clock only after
+    /// the preflight and durable floor have been read in the transaction.
+    /// On invalid UTC, preserve each projection timestamp, classify interrupted
+    /// runs and unknown fixed jobs, then require the caller to refuse readiness.
+    /// Database errors are never converted to successful recovery.
+    pub async fn recover_interrupted_guarded(
+        &mut self, sample: impl FnOnce() -> Result<u64>,
+    ) -> Result<GuardedRecovery> {
+        self.recover_interrupted_inner(sample, true).await
+    }
+
+    /// Recheck both durable projections after recovery has committed and just
+    /// before a trusted daemon admits work. Take the sample after the read.
+    /// No state is mutated; this is not an authorization or dispatch grant.
+    pub async fn verify_recovery_clock(
+        &self, sample: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
+        let floor: Option<i64> = sqlx::query_scalar(RECOVERY_FLOOR_SQL)
+            .fetch_one(&self.pool).await?;
+        let now = integer(sample()?)?;
+        if floor.is_some_and(|floor| floor > now) {
+            return Err(StoreError::MaintenanceClock);
+        }
+        Ok(())
+    }
+
+    async fn recover_interrupted_inner(
+        &self, sample: impl FnOnce() -> Result<u64>, guarded: bool,
+    ) -> Result<GuardedRecovery> {
         let mut tx = self.pool.begin().await?;
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
-            .fetch_one(&mut *tx)
-            .await?;
-        if bad != 0 {
-            return Err(StoreError::Integrity);
-        }
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql"))
-            .fetch_one(&mut *tx)
-            .await?;
-        if bad != 0 {
-            return Err(StoreError::Integrity);
-        }
+        validate_recovery_preflight(&mut tx).await?;
+        let floor: Option<i64> = if guarded {
+            sqlx::query_scalar(RECOVERY_FLOOR_SQL)
+                .fetch_one(&mut *tx).await?
+        } else { None };
+        let (now, clock_blocked) = match sample().and_then(integer) {
+            Ok(now) if guarded && floor.is_some_and(|floor| floor > now) => (0, true),
+            Ok(now) => (now, false),
+            Err(StoreError::MaintenanceClock | StoreError::IntegerRange) if guarded => (0, true),
+            Err(error) => return Err(error),
+        };
+        // With now=0 the existing max() projections preserve each row's time.
+        // The journal remains an ordering projection, not evidence of wall time.
         let insert = sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) \
             SELECT owner_id,run_id,last_seq+1,max(last_ms,?),1,0,'local','interrupted' FROM run \
             WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
             .bind(now).execute(&mut *tx).await?;
-        let update = sqlx::query(
-            "UPDATE run SET last_seq=last_seq+1,last_ms=max(last_ms,?),state='interrupted' \
-            WHERE state IN ('preparing','model','tool_request','approval','running_tool')",
-        )
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        if insert.rows_affected() != update.rows_affected() {
-            return Err(StoreError::Integrity);
-        }
+        let update = sqlx::query("UPDATE run SET last_seq=last_seq+1,last_ms=max(last_ms,?),state='interrupted' \
+            WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
+            .bind(now).execute(&mut *tx).await?;
+        if insert.rows_affected() != update.rows_affected() { return Err(StoreError::Integrity); }
         let jobs = sqlx::query(include_str!("../queries/recover_check_jobs.sql"))
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+            .bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(RecoveryReport {
-            interrupted: update.rows_affected(),
-            unknown_maintenance_jobs: jobs.rows_affected(),
+        Ok(GuardedRecovery {
+            report: RecoveryReport { interrupted: update.rows_affected(), unknown_maintenance_jobs: jobs.rows_affected() },
+            clock_blocked,
         })
     }
 }
