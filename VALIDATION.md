@@ -58,6 +58,14 @@ NOT RUN en esta ronda: validación en Linux, smoke de producto, hardware, UI y C
 
 El incremento 0.0.51 se entregó inicialmente con las comprobaciones de ejecución diferidas.
 
+## PR-12: devolver resultados GGUF desde el gateway local
+
+Linux: 50 pruebas enfocadas de núcleo, 24 del daemon y dos integraciones
+opt-in con GGUF real. Clippy estricto y build del daemon correctos. La
+salida se publica solo después de revisión y autorización exactas;
+revocar deja únicamente historial terminal tras cerrar el hijo.
+[Comandos y alcance](docs/adr/f15-gateway-gguf-results.md).
+
 ## PR-12: inferencia local GGUF delegada
 
 Linux: 88 pruebas de núcleo, 24 de daemon en suites enfocadas y build.

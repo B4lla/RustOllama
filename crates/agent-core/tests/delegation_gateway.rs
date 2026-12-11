@@ -639,3 +639,29 @@ fn gateway_final_history_can_only_be_sealed_by_the_live_host_after_review() {
         o::history::Outcome::Accepted
     );
 }
+
+#[test]
+fn closing_the_gateway_archives_only_after_an_exact_physical_release() {
+    let s = session();
+    let mut x = gateway(s.clone());
+    let live = live(&s);
+    let p = submission("cancel-run", vec![spec("child", &[])]);
+    let a = admission(&x, &s, &p, "approve-cancel");
+    let h = x.submit(1, &live, p, a).unwrap().remove(0);
+    let d = launch(&mut x, &s, &h, 1);
+    assert_eq!(x.seal_after_close().err(), Some(g::Error::Denied));
+    let mut wrong = release(&d, "wrong-reap");
+    wrong.reservation.fence = [99; 32];
+    assert!(x.abandon_reaped(wrong).is_err());
+    assert_eq!(x.status(4, &live, &h).unwrap().state, d::State::Running);
+    assert_eq!(x.close().unwrap().len(), 1);
+    assert!(x.seal_after_close().is_err());
+    x.abandon_reaped(release(&d, "right-reap")).unwrap();
+    let end = x.seal_after_close().unwrap();
+    assert_eq!(
+        end.history().tasks()[0].outcome,
+        o::history::Outcome::Cancelled
+    );
+    assert_eq!(end.history().tasks()[0].result_evidence, None);
+    assert!(x.abandon_reaped(release(&d, "replayed-reap")).is_err());
+}

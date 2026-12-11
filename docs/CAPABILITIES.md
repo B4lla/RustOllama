@@ -12,6 +12,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Windows x64 / Linux x64 build | Rust 1.85.1 y lockfile fijados | Clippy, build release y smoke aprobados en ambos entornos. Linux probado en contenedor WSL2. |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
+| F15: delegación GGUF y devolución al padre | Gateway de laboratorio, CPU Linux, reserva durable, revisión y permiso exactos, archivo terminal tras revocación | Dos integraciones opt-in con llama.cpp y GGUF sintético; [alcance](adr/f15-gateway-gguf-results.md). Sin UI, proveedor real, Windows o remoto. |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
 | Recuperación socket diagnóstico | Linux offline explícita bajo lease, exige confirmación, valida identidad y conexión rechazada; nunca automática | 2 tests nuevos y prueba de subproceso ampliada, sin ejecutar; sin Windows ni recuperación de huérfanos |

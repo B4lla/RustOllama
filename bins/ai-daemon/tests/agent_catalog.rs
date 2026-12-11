@@ -224,12 +224,44 @@ fn queued_snapshot(
     ttl: u64,
     model: &str,
 ) -> Result<ai_agent_core::delegation::orchestration::Coordinator, Box<dyn Error>> {
-    use ai_agent_core::delegation::{
-        Access, Agent, Delegation, Limits, Model, Role, Task, orchestration::Coordinator,
-    };
+    use ai_agent_core::delegation::{Access, Task};
     use ai_domain::RunId;
     use std::collections::BTreeSet;
 
+    let scope = host_scope()?;
+    let parent = RunId::parse("review-run")?;
+    let mut coordinator = empty_coordinator(epoch, ttl, model)?;
+    coordinator
+        .submit_batch(
+            &scope,
+            &parent,
+            vec![Task {
+                id: "task".into(),
+                agent: "reader".into(),
+                goal: "private task text".into(),
+                acceptance: "private criteria".into(),
+                snapshot,
+                dependencies: Vec::new(),
+                tools: BTreeSet::new(),
+                access: Access::ReadOnly,
+                tokens: token_budget,
+                deadline_ms: ttl - 10,
+            }],
+        )
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok(coordinator)
+}
+
+fn empty_coordinator(
+    epoch: u8,
+    ttl: u64,
+    model: &str,
+) -> Result<ai_agent_core::delegation::orchestration::Coordinator, Box<dyn Error>> {
+    use ai_agent_core::delegation::{
+        Access, Agent, Delegation, Limits, Model, Role, orchestration::Coordinator,
+    };
+    use ai_domain::RunId;
+    use std::collections::BTreeSet;
     let scope = host_scope()?;
     let parent = RunId::parse("review-run")?;
     let dag = Delegation::new(
@@ -255,27 +287,7 @@ fn queued_snapshot(
         }],
     )
     .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut coordinator =
-        Coordinator::new(dag, [epoch; 32]).map_err(|e| io::Error::other(format!("{e:?}")))?;
-    coordinator
-        .submit_batch(
-            &scope,
-            &parent,
-            vec![Task {
-                id: "task".into(),
-                agent: "reader".into(),
-                goal: "private task text".into(),
-                acceptance: "private criteria".into(),
-                snapshot,
-                dependencies: Vec::new(),
-                tools: BTreeSet::new(),
-                access: Access::ReadOnly,
-                tokens: token_budget,
-                deadline_ms: ttl - 10,
-            }],
-        )
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    Ok(coordinator)
+    Ok(Coordinator::new(dag, [epoch; 32]).map_err(core_error)?)
 }
 
 fn capture(
@@ -1188,5 +1200,294 @@ async fn real_gguf_delegation_generates_reviews_and_cancels() -> TestResult {
         )?;
     }
     assert_eq!(recovery(dir.path())?["terminal_intents"], 3);
+    Ok(())
+}
+
+type GatewayFixture = (
+    ai_agent_core::delegation::orchestration::gateway::Gateway,
+    ai_agent_core::delegation::orchestration::gateway::Live,
+    ai_agent_core::delegation::orchestration::gateway::Handle,
+    ai_agent_core::delegation::orchestration::Dispatch,
+);
+
+fn gateway_launch(
+    epoch: u8,
+    runtime: [u8; 32],
+    model: [u8; 32],
+    snap: [u8; 32],
+) -> Result<GatewayFixture, Box<dyn Error>> {
+    use ai_agent_core::delegation::orchestration::{self as o, gateway as g};
+    use ai_daemon::inference_worker as worker;
+    use ai_domain::EvidenceId;
+    let (_, fixture) = placed(
+        epoch,
+        epoch,
+        snap,
+        10_000,
+        true,
+        (worker::WORKER, runtime),
+        model,
+        worker::configuration(),
+        8,
+    )?;
+    let o::Dispatch {
+        reservation,
+        candidate,
+    } = fixture;
+    let session = g::Session {
+        provider: [1; 32],
+        account: [2; 32],
+        thread: [3; 32],
+        native_session: [4; 32],
+        scope: reservation.scope.clone(),
+        parent: reservation.parent.clone(),
+        snapshot: snap,
+        policy_revision: reservation.policy_revision,
+        epoch: reservation.epoch,
+        mode: g::Mode::Manual,
+        surface: g::Surface::Jobs,
+        expires_ms: 10_000,
+    };
+    let live = g::Live {
+        session: session.clone(),
+        evidence: EvidenceId::parse("live-fixture")?,
+        observed_ms: 0,
+        valid_until_ms: 10_000,
+        authenticated: true,
+        official_surface_authorized: true,
+        local_context_authorized: true,
+        zero_additional_api_cost: true,
+    };
+    let mut gateway = g::Gateway::new(
+        empty_coordinator(epoch, 10_000, "fixture")?,
+        session.clone(),
+        Default::default(),
+    )
+    .map_err(core_error)?;
+    let submission = g::Submission {
+        version: 1,
+        request_id: "native-inference".into(),
+        snapshot: snap,
+        tasks: vec![g::TaskSpec {
+            id: "task".into(),
+            agent: "reader".into(),
+            goal: "Summarize approved text".into(),
+            acceptance: "Review the completion".into(),
+            dependencies: vec![],
+            tools: vec![],
+            isolated_write: false,
+            tokens: 8,
+            deadline_ms: 9_990,
+            test_profile: None,
+        }],
+    };
+    let approval = g::Admission {
+        session,
+        instance: gateway.instance(),
+        submission: submission.fingerprint().map_err(core_error)?,
+        evidence: EvidenceId::parse("approved-native")?,
+        expires_ms: 9_000,
+        user_confirmed: true,
+        low_risk_reviewed: false,
+    };
+    let handle = gateway
+        .submit(1, &live, submission, approval)
+        .map_err(core_error)?
+        .pop()
+        .ok_or_else(|| io::Error::other("missing handle"))?;
+    let rules = o::Constraints {
+        choice: o::Choice::Manual(candidate.id),
+        allow_local_secondary: true,
+        allow_principal: false,
+        policy_revision: reservation.policy_revision,
+        quality_policy: reservation.quality_policy,
+        context_tokens: 1,
+        max_observation_age_ms: 20,
+    };
+    let dispatch = gateway
+        .start(2, &live, &handle, &[candidate], rules, reservation, true)
+        .map_err(core_error)?;
+    Ok((gateway, live, handle, dispatch))
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gateway_gguf_returns_only_the_explicitly_reviewed_parent_artifact() -> TestResult {
+    use ai_agent_core::delegation::{
+        State,
+        orchestration::{Review, gateway::ExportReview},
+    };
+    use ai_daemon::inference_worker::{Files, gateway as host};
+    use ai_domain::EvidenceId;
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    let read = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = read("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = read("RUSTOLLAMA_F15_GGUF")?;
+    let rt = Sha256::digest(fs::read(&executable)?).into();
+    let model = Sha256::digest(fs::read(&gguf)?).into();
+    let files = Files::verify(&executable, rt, &gguf, model).map_err(core_error)?;
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let prompt = "hello";
+    let snapshot = Sha256::digest(prompt.as_bytes()).into();
+    let (mut gateway, live, handle, dispatch) = gateway_launch(22, rt, model, snapshot)?;
+    let clock = Instant::now()
+        .checked_sub(Duration::from_millis(5))
+        .ok_or_else(|| io::Error::other("clock"))?;
+    let now = || clock.elapsed().as_millis() as u64;
+    let mut bad = handle.clone();
+    bad.request = "other-request".into();
+    assert!(
+        host::start(
+            &mut gateway,
+            &live,
+            &bad,
+            &dispatch,
+            dir.path(),
+            &files,
+            clock,
+            prompt.into()
+        )
+        .is_err()
+    );
+    assert!(!dir.path().join("dispatch-intents.v1.json").exists());
+    let run = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        clock,
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    assert_eq!(
+        gateway
+            .status(now(), &live, &handle)
+            .map_err(core_error)?
+            .state,
+        State::Running
+    );
+    let host::Outcome::AwaitingReview(output) = run
+        .finish(&mut gateway, &live, std::future::pending())
+        .await
+        .map_err(core_error)?
+    else {
+        return Err(io::Error::other("no reviewed output").into());
+    };
+    assert_eq!(output.for_local_review().text, "aaa");
+    let mut review = ExportReview {
+        session: live.session.clone(),
+        task: handle.clone(),
+        result_evidence: output.result_evidence().clone(),
+        artifact: output.artifact_digest(),
+        offset: 0,
+        bytes: output.artifact_bytes(),
+        evidence: EvidenceId::parse("explicit-return")?,
+        expires_ms: 9_999,
+        explicitly_authorized: true,
+        redaction_verified: true,
+    };
+    assert!(
+        output
+            .release_to_parent(&mut gateway, now(), &live, review.clone())
+            .is_err()
+    );
+    gateway
+        .review_result(
+            now(),
+            &live,
+            Review {
+                task: handle.task.clone(),
+                result_evidence: output.result_evidence().clone(),
+                snapshot,
+                evidence: EvidenceId::parse("accepted-native")?,
+                accepted: true,
+            },
+            true,
+        )
+        .map_err(core_error)?;
+    let mut foreign = review.clone();
+    foreign.session.thread = [12; 32];
+    assert!(
+        output
+            .release_to_parent(&mut gateway, now(), &live, foreign)
+            .is_err()
+    );
+    let mut partial = review.clone();
+    partial.bytes -= 1;
+    assert!(
+        output
+            .release_to_parent(&mut gateway, now(), &live, partial)
+            .is_err()
+    );
+    review.explicitly_authorized = false;
+    assert!(
+        output
+            .release_to_parent(&mut gateway, now(), &live, review.clone())
+            .is_err()
+    );
+    review.explicitly_authorized = true;
+    let mut wrong_gateway = gateway_launch(22, rt, model, snapshot)?.0;
+    assert!(
+        output
+            .release_to_parent(&mut wrong_gateway, now(), &live, review.clone())
+            .is_err()
+    );
+    let bytes = output
+        .release_to_parent(&mut gateway, now(), &live, review.clone())
+        .map_err(core_error)?;
+    let json: Value = serde_json::from_slice(bytes)?;
+    assert_eq!(json["text"], "aaa");
+    assert_eq!(json["completion_tokens"], 3);
+    assert!(
+        output
+            .release_to_parent(&mut gateway, now(), &live, review)
+            .is_err()
+    );
+    ai_daemon::agent_catalog::record_history(
+        dir.path(),
+        &live.session.scope,
+        &gateway.seal_history(now(), &live).map_err(core_error)?,
+    )?;
+
+    let (mut next, live, handle, dispatch) = gateway_launch(23, rt, model, snapshot)?;
+    let run = host::start(
+        &mut next,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        clock,
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    let mut revoked = live.clone();
+    revoked.local_context_authorized = false;
+    assert!(matches!(
+        run.finish(&mut next, &revoked, std::future::pending())
+            .await
+            .map_err(core_error)?,
+        host::Outcome::AuthorizationLost
+    ));
+    assert!(next.aggregate_local(&[handle]).is_err());
+    assert_eq!(
+        next.close().map_err(core_error)?.len(),
+        0,
+        "physical slot must be released"
+    );
+    assert!(next.seal_history(now(), &live).is_err());
+    let abandoned = next.seal_after_close().map_err(core_error)?;
+    ai_daemon::agent_catalog::record_history(dir.path(), &live.session.scope, &abandoned)?;
+    let view = recovery(dir.path())?;
+    assert_eq!(view["terminal_intents"], 2);
+    assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(0));
     Ok(())
 }

@@ -402,6 +402,18 @@ impl Gateway {
             .seal_history(&self.session.scope, &self.session.parent)?)
     }
 
+    /// Host-only terminal metadata after revocation/close. This is not a
+    /// live provider session, never returns output, and cannot seal a run
+    /// while a process release or result review remains outstanding.
+    pub fn seal_after_close(&mut self) -> Result<super::history::CapturedRun, Error> {
+        if !self.closed {
+            return Err(Error::Denied);
+        }
+        Ok(self
+            .coordinator
+            .seal_history(&self.session.scope, &self.session.parent)?)
+    }
+
     fn scope(&self) -> &Scope {
         &self.session.scope
     }
@@ -1093,6 +1105,22 @@ impl Gateway {
             completion,
         )?)
     }
+    /// Host-only: abandon a result after the exact direct child has been
+    /// reaped (e.g. expired authorization or operator cancellation). Never
+    /// accepts a wire command or releases a different task's reservation.
+    pub fn abandon_reaped(&mut self, release: Release) -> Result<(), Error> {
+        self.coordinator.released(&release)?;
+        let h = self
+            .handles
+            .get(&release.reservation.task)
+            .ok_or(Error::Stale)?
+            .clone();
+        self.coordinator
+            .cancel(&self.session.scope, &self.session.parent, &h.task)?;
+        self.remove_waiting(&h);
+        self.confirm_stop(release, Completion::Cancelled)
+    }
+
     pub fn close(&mut self) -> Result<Vec<Dispatch>, Error> {
         self.closed = true;
         self.questions.clear();

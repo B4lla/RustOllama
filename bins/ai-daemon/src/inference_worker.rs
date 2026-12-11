@@ -137,14 +137,12 @@ pub struct Running {
     deadline: Instant,
 }
 
-pub fn start(
-    coordinator: &mut Coordinator,
-    catalog: &Path,
+fn prepare(
     files: &Files,
     dispatch: &Dispatch,
     parent_start: Instant,
-    prompt: String,
-) -> Result<Running, Error> {
+    prompt: &str,
+) -> Result<Instant, Error> {
     let c = &dispatch.candidate;
     let r = &dispatch.reservation;
     if c.worker != WORKER
@@ -166,10 +164,22 @@ pub fn start(
         return Err(Error::Invalid);
     }
     tokio::runtime::Handle::try_current().map_err(|_| HostError::RuntimeUnavailable)?;
-    let deadline = parent_start
+    Ok(parent_start
         .checked_add(Duration::from_millis(r.deadline_ms))
         .ok_or(HostError::Clock)?
-        .min(Instant::now() + MAX_RUN);
+        .min(Instant::now() + MAX_RUN))
+}
+
+pub fn start(
+    coordinator: &mut Coordinator,
+    catalog: &Path,
+    files: &Files,
+    dispatch: &Dispatch,
+    parent_start: Instant,
+    prompt: String,
+) -> Result<Running, Error> {
+    let deadline = prepare(files, dispatch, parent_start, &prompt)?;
+    let r = &dispatch.reservation;
     coordinator.advance(elapsed_ms(parent_start)?)?;
     let intent = coordinator.checkpoint_dispatch(&r.scope, &r.parent, dispatch)?;
     let budget = intent.intent().token_budget();
@@ -180,6 +190,17 @@ pub fn start(
         .map_err(HostError::Journal)?;
     coordinator.advance(elapsed_ms(parent_start)?)?;
     coordinator.checkpoint_dispatch(&r.scope, &r.parent, dispatch)?;
+    spawn(files, dispatch, parent_start, prompt, deadline, budget)
+}
+
+fn spawn(
+    files: &Files,
+    dispatch: &Dispatch,
+    parent_start: Instant,
+    prompt: String,
+    deadline: Instant,
+    budget: u64,
+) -> Result<Running, Error> {
     if Instant::now() >= deadline {
         return Err(HostError::Clock.into());
     }
@@ -249,43 +270,11 @@ impl Running {
                 outcome = Outcome::TimedOut;
             }
         }
-        let evidence = |kind: &str| {
-            use std::fmt::Write as _;
-            let mut id = format!("f15-llama-{kind}-");
-            for byte in Sha256::digest(r.fence) {
-                let _ = write!(id, "{byte:02x}");
-            }
-            EvidenceId::parse(&id).map_err(|_| Error::Identity)
-        };
-        let release = Release {
-            reservation: r.clone(),
-            evidence: evidence("exit")?,
-            resources_released: true,
-            effects_resolved: true,
-        };
+        let release = release(&self.dispatch)?;
         match &outcome {
             Outcome::AwaitingReview(g) => {
-                let artifact = serde_json::to_vec(g).map_err(|_| Error::Protocol)?;
-                coordinator.report(
-                    &r.scope,
-                    &r.parent,
-                    release,
-                    Report {
-                        result: ResultRecord {
-                            evidence: evidence("result")?,
-                            snapshot: r.snapshot,
-                            summary: "Local GGUF output pending review".into(),
-                            patch: None,
-                            tokens: Some(g.prompt_tokens + g.completion_tokens),
-                        },
-                        artifacts: vec![Artifact {
-                            kind: ArtifactKind::Review,
-                            digest: Sha256::digest(&artifact).into(),
-                            bytes: artifact.len() as u64,
-                            evidence: evidence("artifact")?,
-                        }],
-                    },
-                )?;
+                let (report, _) = report(&self.dispatch, g)?;
+                coordinator.report(&r.scope, &r.parent, release, report)?;
             }
             Outcome::Cancelled | Outcome::TimedOut => {
                 coordinator.cancel(&r.scope, &r.parent, &r.task)?;
@@ -298,6 +287,48 @@ impl Running {
         Ok(outcome)
     }
 }
+
+fn evidence(dispatch: &Dispatch, kind: &str) -> Result<EvidenceId, Error> {
+    use std::fmt::Write as _;
+    let mut id = format!("f15-llama-{kind}-");
+    for byte in Sha256::digest(dispatch.reservation.fence) {
+        let _ = write!(id, "{byte:02x}");
+    }
+    EvidenceId::parse(&id).map_err(|_| Error::Identity)
+}
+
+fn release(dispatch: &Dispatch) -> Result<Release, Error> {
+    Ok(Release {
+        reservation: dispatch.reservation.clone(),
+        evidence: evidence(dispatch, "exit")?,
+        resources_released: true,
+        effects_resolved: true,
+    })
+}
+
+fn report(dispatch: &Dispatch, g: &Generation) -> Result<(Report, Vec<u8>), Error> {
+    let artifact = serde_json::to_vec(g).map_err(|_| Error::Protocol)?;
+    Ok((
+        Report {
+            result: ResultRecord {
+                evidence: evidence(dispatch, "result")?,
+                snapshot: dispatch.reservation.snapshot,
+                summary: "Local GGUF output pending review".into(),
+                patch: None,
+                tokens: Some(g.prompt_tokens + g.completion_tokens),
+            },
+            artifacts: vec![Artifact {
+                kind: ArtifactKind::Review,
+                digest: Sha256::digest(&artifact).into(),
+                bytes: artifact.len() as u64,
+                evidence: evidence(dispatch, "artifact")?,
+            }],
+        },
+        artifact,
+    ))
+}
+
+pub mod gateway;
 
 // Direct child with no listener and no descendants. The response is a fixed
 // little-endian frame, not logs; stderr is never mixed into model output.
