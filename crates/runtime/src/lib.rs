@@ -1,5 +1,6 @@
 //! Independent laboratory contracts. No hardware claims, network or process I/O.
 pub mod accelerator;
+pub mod accelerator_routing;
 pub mod accelerator_session;
 pub mod artifact_cache;
 #[cfg(feature = "native-probe-lab")]

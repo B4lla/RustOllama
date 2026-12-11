@@ -140,3 +140,23 @@ regresiones escritas, no ejecutadas; falta conectar las fuentes autenticadas y
 el adaptador de producto. Las evidencias de revisión anteriores a este cambio
 se deben regenerar; no son credenciales persistentes ni se cambia el formato de
 caché de artefactos.
+
+## F22 — selección explícita y admisión revisada
+
+`accelerator_routing::Catalog` es un snapshot acotado de candidatos para el
+consumidor de diagnóstico/scheduler. `inspect` devuelve el motivo tipado de
+exclusión de cada ruta, sin ejecutarla ni elegir un sustituto. La evidencia de
+pico debe corresponder al mismo modelo, tarea, configuración, workload y pool;
+la memoria compartida debe ser una observación vigente del mismo nodo y pool.
+Se rechazan claves duplicadas y asignaciones contradictorias de pool para una
+misma identidad física. La memoria declarada por el backend no sustituye a
+la observación de presupuesto.
+
+`begin` consume únicamente la clave primaria aprobada y conecta la revisión con
+`PoolCoordinator`. `fallback` recupera el workload, TTL y clave alternativa de
+la sesión original, reevalúa las evidencias actuales y deja al coordinador exigir
+limpieza previa y observaciones nuevas. No hay fallback silencioso, ranking
+automático ni lanzamiento de procesos. Seis regresiones escritas, no ejecutadas.
+El bridge sigue sin autoridad de producto, leases OS ni integración con el
+scheduler real; las fuentes de evidencia y las reservas deben autenticarse y
+unificarse antes de habilitarlo.

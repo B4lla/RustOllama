@@ -454,6 +454,16 @@ impl PoolCoordinator {
         Ok(())
     }
 
+    // Routing must use the active request's workload and approved fallback,
+    // not a replacement supplied by a caller after the primary attempt.
+    pub(crate) fn request_for(&self, incarnation: u64) -> Result<Request, Error> {
+        self.check_incarnation(incarnation)?;
+        self.session
+            .as_ref()
+            .map(|session| session.request)
+            .ok_or(Error::State)
+    }
+
     /// The caller holds exclusive mutable access for admission and transitions.
     /// A failed admission produces no launch and does not occupy the pool.
     pub fn begin(
