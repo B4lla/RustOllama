@@ -1706,12 +1706,16 @@ mod durable_broker_tests {
         let rev=b.revision();drop(b);
         let mut b=j::DurableBroker::open(journal(&p),rev,[12;32],4).await.unwrap();
         assert!(b.recovery_required());
-        let other=access();
+        let mut other=access();
+        other.credential.id=[95;32];
         assert_eq!(b.review(4,other.clone(),&live(&other),ev("other"),20),Err(j::JournalError::Busy));
         assert_eq!(b.reconcile_recovered(4,ev("recovered"),true,true,true,false).await,Err(j::JournalError::Recovery));
         b.reconcile_recovered(4,ev("recovered"),true,true,true,true).await.unwrap();
         assert!(!b.dispatch_held());
         assert_eq!(b.review(4,a.clone(),&l,ev("again"),20),Err(j::JournalError::Broker(c::Error::Denied)));
+        // A different account must not reuse the revoked native locator.
+        let mut alias=other.clone();alias.credential.id=a.credential.id;
+        assert_eq!(b.review(4,alias.clone(),&live(&alias),ev("alias"),20),Err(j::JournalError::Broker(c::Error::Denied)));
         assert!(b.review(4,other.clone(),&live(&other),ev("other"),20).is_ok());
     }
 
