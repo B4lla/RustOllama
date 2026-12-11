@@ -79,6 +79,54 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             State::Blocked => Phase::Blocked,
         }
     }
+    pub(crate) fn verify_retained(&mut self, retention: &Retention) -> Result<(), Error> {
+        let State::Retained { retention: saved, generation, .. } = &self.state
+            else { return Err(Error::Correlation); };
+        if saved != retention { return Err(Error::Correlation); }
+        self.journal.check_retained_admission(self.store, retention, *generation)
+            .map(|_| ()).map_err(|_| Error::Unsupported)
+    }
+
+    /// Report a failed composed handoff before any new provider RPC.
+    /// The exact active successor or old retained claim stays fenced;
+    /// a failed local publication never suppresses central notification.
+    pub(crate) fn reject_successor(&mut self, retention: &Retention, next: &Lease,
+        observation: &crate::lifecycle::Observation, now: u64,
+    ) -> Result<(), Error> {
+        if !retention.matches_successor(next) || observation.worker != next.worker {
+            return Err(Error::Correlation);
+        }
+        match &self.state {
+            State::Active(run) if run.lease == *next => {
+                let connection = run.connection.clone();
+                let review = ActiveReview { lease: next, connection: &connection,
+                    thread: &retention.segment.thread, identity: observation.native_identity,
+                    profile: observation.profile_root, release: observation.release,
+                    policy: observation.policy_revision, now_ms: now };
+                self.fence_active_authentication(&review, Fault::HostReviewLost)
+            },
+            State::Retained { retention: saved, .. } if saved == retention => {
+                let State::Retained { generation, connection, .. } =
+                    std::mem::replace(&mut self.state, State::Blocked)
+                    else { return Err(Error::Unsupported); };
+                let review = ActiveReview { lease: &retention.previous, connection: &connection,
+                    thread: &retention.segment.thread, identity: observation.native_identity,
+                    profile: observation.profile_root, release: observation.release,
+                    policy: observation.policy_revision, now_ms: now };
+                let local = (|| {
+                    let evidence = self.authority.interruption_evidence(&review, Fault::HostReviewLost)?;
+                    self.journal.commit_retained_failure(self.store, retention, generation, now, &evidence)
+                        .map(|_| ()).map_err(|_| Error::Unsupported)
+                })();
+                let central = self.authority.fence_active_authentication(&review, Fault::HostReviewLost);
+                local.and(central)
+            },
+            // Publication may have been ambiguous, or the host already
+            // reported the fault. Never guess which generation is live.
+            _ => Err(Error::Unsupported),
+        }
+    }
+
     fn active(&self) -> Result<&Run, Error> {
         match &self.state { State::Active(run) => Ok(run), _ => Err(Error::Unsupported) }
     }
@@ -128,13 +176,18 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
             State::Retained { retention: saved, .. } if saved == retention && retention.matches_successor(next) => {},
             _ => return Err(Error::Correlation),
         }
-        let State::Retained { generation, connection, .. } =
-            std::mem::replace(&mut self.state, State::Blocked)
+        self.verify_retained(retention)?;
+        let State::Retained { generation, connection, .. } = &self.state
             else { return Err(Error::Unsupported); };
+        let generation = *generation;
+        let connection = connection.clone();
         let (selection, review) = self.authority.review_successor(retention, next, generation, now)?;
         if selection.generation != generation || review.generation != generation {
             return Err(Error::Correlation);
         }
+        // Block only once a durable transition is attempted. A review
+        // failure beforehand can still fence the old retained claim.
+        self.state = State::Blocked;
         let anchor = self.journal.commit_reacquire(now, self.store, retention, next, &selection, &review)
             .map_err(|_| Error::Unsupported)?;
         let segment = retention.segment.clone();

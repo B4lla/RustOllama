@@ -6,9 +6,9 @@ use super::{Error, Process, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};
 use crate::codex::wire_v2::{self, auth_events::{ActiveReview, Fault}};
 use crate::codex::profile_journal::ParkIdentity;
-use crate::lifecycle::{Digest, Lease, Observation, Pool, State, Surface, Uncertain};
+use crate::lifecycle::{AccessReview, Admission, Digest, Lease, Observation, Pool, State, Surface, Uncertain};
 use crate::lifecycle::dispatch::{CodexDispatch, NativeLink};
-use crate::lifecycle::sessions::{Book, Checkpoint, NativeRef, Segment};
+use crate::lifecycle::sessions::{Book, Checkpoint, NativeRef, ResumeReview, Segment};
 use ai_domain::EvidenceId;
 
 /// Independent host observation of the exact parked process AFTER the
@@ -146,6 +146,7 @@ impl Process {
     /// In-process identity for the durable journal transition. Not proof
     /// of idle state or containment; the host must verify both separately.
     pub fn parked_identity(&mut self) -> Result<crate::codex::profile_journal::ParkIdentity, Error> {
+        self.check_group()?;
         let parked = self.parked.as_ref().ok_or(Error::State)?;
         if self.closed || self.interrupted_io || self.connection.as_ref() != Some(parked.session.connection())
             || !matches!(self.child.try_wait(), Ok(None)) { return Err(Error::Disconnected); }
@@ -190,6 +191,55 @@ impl Process {
         result
     }
 
+    /// Composed retained admission: stage Book and Pool, require the exact
+    /// live journal claim and a fresh observation, then run the existing
+    /// durable reacquire callback before returning a transport. No RPC is
+    /// written by this method. A failed transition publishes quarantine,
+    /// not an apparently idle worker whose child has been terminated.
+    pub fn resume_retained<A: wire_v2::journal_host::Authority, S: crate::codex::profile_journal::AnchorStore>(
+        &mut self, pool: &mut Pool, book: &mut Book, now: u64,
+        run: ai_domain::RunId, access: AccessReview, resume: ResumeReview,
+        account: &AccountSnapshot, negotiated: &Negotiated, frame_limit: usize,
+        decoder: &wire_v2::Decoder, host: &mut wire_v2::journal_host::JournalHost<'_, A, S>,
+        review: impl FnOnce(&Retention, &Lease) -> Result<Review, Error>,
+    ) -> Result<Transport, Error> {
+        pool.advance(now)?;
+        self.check_group()?;
+        let parked = self.parked.as_ref().ok_or(Error::State)?;
+        let retention = parked.retention();
+        if self.closed || self.interrupted_io || self.connection.as_ref() != Some(parked.session.connection())
+            || access.surface != Surface::CodexAppServer || access.binding != *retention.segment.thread.binding()
+            || access.release != parked.terminal.release || access.profile_root != parked.terminal.profile_root
+            || access.native_identity != parked.terminal.native_identity
+            || access.policy_revision != retention.segment.policy_revision
+            || resume.segment != retention.segment || resume.native != parked.mapping
+            || resume.evidence == access.evidence || resume.evidence == retention.terminal
+            || resume.evidence == retention.checkpoint_evidence {
+            return Err(Error::Review);
+        }
+        host.verify_retained(&retention)?;
+        let mut candidate_pool = pool.stage();
+        let mut candidate_book = book.stage();
+        let admission = candidate_book.admit(&mut candidate_pool, now, &retention.segment,
+            run, access.clone(), account, negotiated, Some(resume), true)?;
+        let Admission::Reuse(lease) = admission else { return Err(Error::State); };
+        if !retention.matches_successor(&lease) { return Err(Error::Review); }
+        let observation = review(&retention, &lease)?;
+        parked.check(now, &lease, &observation)?;
+        if observation.observation.evidence == access.evidence { return Err(Error::Review); }
+        let observed = observation.observation.clone();
+        let result = self.reuse_pinned(&mut candidate_pool, &candidate_book, now,
+            lease.clone(), observation, account, negotiated, retention.segment.policy_revision,
+            frame_limit, decoder, host);
+        if result.is_err() {
+            self.discard_parked(&mut candidate_pool, &lease);
+            let _ = host.reject_successor(&retention, &lease, &observed, now);
+        }
+        *pool = candidate_pool;
+        *book = candidate_book;
+        result
+    }
+
     /// Reuse is deliberately not automatic: Book::admit must already have
     /// returned Reuse for the checkpointed same conversation. The caller
     /// must verify idle/configuration/effects again and provide a fresh
@@ -210,6 +260,7 @@ impl Process {
             // Validate before claiming a dispatcher or taking the session.
             crate::framing::Decoder::new(frame_limit).map_err(|_| Error::Limit)?;
             pool.revalidate(now, &lease, account, negotiated, policy)?;
+            self.check_group()?;
             let parked = self.parked.as_ref().ok_or(Error::State)?;
             parked.check(now, &lease, &review)?;
             if self.closed || self.interrupted_io || self.connection.as_ref() != Some(parked.session.connection())

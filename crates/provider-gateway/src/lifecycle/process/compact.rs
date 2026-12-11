@@ -58,6 +58,7 @@ impl Process {
         active: &mut Option<c::Ticket>,
     ) -> Result<(Segment, c::Event), Error> {
         let now = clock();
+        self.check_group()?;
         let parked = self.parked.as_ref().ok_or(Error::State)?;
         parked.check(now, lease, &reuse)?;
         let policy = parked.segment.policy_revision;

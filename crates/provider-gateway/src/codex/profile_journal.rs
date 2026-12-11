@@ -98,7 +98,9 @@ enum Change {
     AcquireScoped { key: Key, generation: u64, run: String, claim: Claim },
     ReleaseCheckpoint { key: Key, generation: u64, run: String, saved: Saved },
     ParkCheckpoint { key: Key, generation: u64, run: String, saved: Saved, child: ParkIdentity },
-    ReacquireParked { key: Key, generation: u64, previous_run: String, run: String, claim: Claim, child: ParkIdentity },
+    ReacquireParked { key: Key, generation: u64, previous_run: String, run: String, claim: Claim, child: ParkIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_evidence: Option<String> },
     ReleaseParked { key: Key, generation: u64, run: String, child: ParkIdentity },
     Revoke { key: Key, generation: u64 },
     Fence { key: Key, generation: u64 },
@@ -317,7 +319,7 @@ impl State {
                     p.status=Status::Ready;p.hold=None;
                 }
             },
-            Change::ReacquireParked { generation, previous_run, run, claim, child, .. } => {
+            Change::ReacquireParked { generation, previous_run, run, claim, child, review_evidence, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 let saved = self.checkpoints.get(&(key.clone(), claim.stamp.thread.clone())).ok_or(Error::Stale)?;
                 if p.generation != *generation || p.status != Status::Parked
@@ -326,9 +328,12 @@ impl State {
                     || saved.run != *previous_run || saved.stamp != claim.stamp
                     || claim.previous != Some(saved.checkpoint) || saved.profile_generation != *generation
                     || saved.profile != p.profile || Some(saved.identity) != p.identity
-                    || saved.release != p.release || saved.stamp.policy != p.policy {
+                    || saved.release != p.release || saved.stamp.policy != p.policy
+                    || review_evidence.as_ref().is_some_and(|id| !valid_id(id) || id == &e.evidence
+                        || self.evidence.contains(id)) {
                     return Err(Error::Stale);
                 }
+                if let Some(id) = review_evidence { self.evidence.insert(id.clone()); }
                 self.parked.remove(key);
                 self.retained_active.insert(key.clone(), *child);
                 self.scoped.insert(key.clone(), claim.clone());
@@ -830,6 +835,9 @@ impl Journal {
         book: &Book, thread: &ThreadId) -> Result<Anchor, Error> {
         if self.anchor()? != anchor || !review.current(now) { return Err(Error::Review); }
         let (key, saved) = self.saved_checkpoint(&review.account, review.generation, &review.run, book, thread)?;
+        let completed = book.completed_checkpoint(thread, &review.run).ok_or(Error::Review)?;
+        if completed.pending.worker.epoch != review.child.worker_epoch
+            || completed.pending.worker.id != review.child.worker_id { return Err(Error::Review); }
         self.append(now, &review.evidence, Change::ParkCheckpoint {
             key: key.clone(), generation: review.generation, run: review.run.as_str().into(),
             saved, child: review.child,
@@ -855,7 +863,7 @@ impl Journal {
         self.append(now, &selection.evidence, Change::ReacquireParked {
             key: key.clone(), generation: selection.generation, previous_run: review.run.as_str().into(),
             run: selection.run.as_str().into(), claim: Claim { stamp, previous: Some(checkpoint) },
-            child: review.child,
+            child: review.child, review_evidence: Some(review.evidence.as_str().into()),
         })?;
         self.live_parks.remove(&key);
         self.anchor()
@@ -876,6 +884,41 @@ impl Journal {
         self.live_parks.remove(&key);
         self.anchor()
     }
+    /// Preflight the exact live retained claim before staging a new run.
+    /// Reopened journals cannot reattach to an old child.
+    pub(crate) fn check_retained_admission(&self, store: &mut impl AnchorStore,
+        retention: &Retention, generation: u64,
+    ) -> Result<Anchor, Error> {
+        let anchor = self.require_published(store)?;
+        let key = Key::from(&retention.segment.thread.binding().selection().account);
+        let p = self.state.profiles.get(&key).ok_or(Error::State)?;
+        let stamp = Stamp::from_segment(&retention.segment).ok_or(Error::Review)?;
+        let saved = self.state.checkpoints.get(&(key.clone(), stamp.thread.clone())).ok_or(Error::Stale)?;
+        if p.status != Status::Parked || p.generation != generation
+            || p.hold.as_deref() != Some(retention.previous.run.as_str())
+            || self.live_parks.get(&key) != Some(&retention.child)
+            || self.state.parked.get(&key) != Some(&retention.child)
+            || self.state.scoped.contains_key(&key) || saved.stamp != stamp
+            || saved.profile_generation != generation || saved.run != retention.previous.run.as_str()
+            || saved.checkpoint != retention.checkpoint || saved.terminal_evidence != retention.terminal.as_str()
+            || saved.checkpoint_evidence != retention.checkpoint_evidence.as_str()
+            || retention.child.worker_epoch != retention.previous.worker.epoch
+            || retention.child.worker_id != retention.previous.worker.id {
+            return Err(Error::Stale);
+        }
+        Ok(anchor)
+    }
+    /// Fence a failed handoff while the old retained hold is still current.
+    /// Never clear the hold or restore a dead child's session.
+    pub(crate) fn commit_retained_failure(&mut self, store: &mut impl AnchorStore,
+        retention: &Retention, generation: u64, now: u64, evidence: &EvidenceId,
+    ) -> Result<Anchor, Error> {
+        let previous = self.check_retained_admission(store, retention, generation)?;
+        let account = &retention.segment.thread.binding().selection().account;
+        self.fence(now, account, generation, evidence)?;
+        self.publish_current(store, previous)
+    }
+
     /// Host adapter for a supervisor-issued retention transition. The
     /// anchor store must be independent of the journal and monotonic.
     pub fn commit_retention(&mut self, now: u64, store: &mut impl AnchorStore,
@@ -1048,10 +1091,16 @@ impl Journal {
     pub fn revoke(&mut self, now: u64, account: &AccountKey, generation: u64,
         confirmed: bool, evidence: &EvidenceId) -> Result<(), Error> {
         if !confirmed { return Err(Error::Review); }
-        self.append(now, evidence, Change::Revoke { key: Key::from(account), generation })
+        let key = Key::from(account);
+        self.append(now, evidence, Change::Revoke { key: key.clone(), generation })?;
+        self.live_parks.remove(&key);
+        Ok(())
     }
     pub fn fence(&mut self, now: u64, account: &AccountKey, generation: u64, evidence: &EvidenceId) -> Result<(), Error> {
-        self.append(now, evidence, Change::Fence { key: Key::from(account), generation })
+        let key = Key::from(account);
+        self.append(now, evidence, Change::Fence { key: key.clone(), generation })?;
+        self.live_parks.remove(&key);
+        Ok(())
     }
     /// Durable, exclusive physical logout claim. Revocation and cleanup
     /// of prior workers must already have been committed; never run logout
@@ -1812,7 +1861,8 @@ mod tests {
         j.append(4, &ev("park"), Change::ParkCheckpoint { key: k.clone(), generation: 1,
             run: "run".into(), saved: saved(), child }).unwrap();
         let transition = |run: &str, child, previous| Change::ReacquireParked { key: k.clone(), generation: 1,
-            previous_run: "run".into(), run: run.into(), claim: Claim { stamp: stamp(), previous }, child };
+            previous_run: "run".into(), run: run.into(), claim: Claim { stamp: stamp(), previous }, child,
+            review_evidence: Some("reuse-review".into()) };
         assert!(j.append(5, &ev("bad"), transition("run", child, Some([11;32]))).is_err());
         assert!(j.append(5, &ev("bad"), transition("next", child, Some([99;32]))).is_err());
         let mut other = child; other.worker_id += 1;
@@ -1820,7 +1870,11 @@ mod tests {
         j.append(5, &ev("next"), transition("next", child, Some([11;32]))).unwrap();
         assert!(j.check_run(&account, 1, &RunId::parse("next").unwrap()).is_ok());
         assert_eq!(j.state.retained_active.get(&k), Some(&child));
+        assert!(j.state.evidence.contains("reuse-review"));
         assert!(j.check_run(&account, 1, &RunId::parse("run").unwrap()).is_err());
+        drop(j);
+        let j = Journal::open(&path, [9;32]).unwrap();
+        assert!(j.state.evidence.contains("reuse-review"));
     }
     #[test]
     fn no_replay_of_released_run_or_evidence() {
