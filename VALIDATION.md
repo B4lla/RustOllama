@@ -172,3 +172,8 @@ Se aplica al lector GGUF la misma corrección de formato que F20 (`0806381`), de
 ### F22: gates de CI recuperados
 
 El workflow general push 48825274276 falló en formato (job 150124700857); se aplican los hunks exactos de rustfmt a arc_probe y main. El workflow de área ejecuta ahora test, Clippy y build de todos los crates runtime/gguf y todas sus features disponibles, con contrato PCI en Windows, disparo push sobre la rama de área y rutas de fixture completas. CI nuevo pendiente; no evidencia de hardware Intel.
+
+
+### F22: restaurar contrato Vulkan del runtime compartido
+
+CI 48826578201 falló en Linux y Windows con E0599: `BackendRequest::Vulkan` no había sido trasladado a ai-runtime. Se recupera el contrato de la fuente #21, incluyendo la prohibición de cero capas para cualquier GPU y una regresión específica. No se modifica la selección de backend de producto ni se afirma soporte físico. CI posterior pendiente.
