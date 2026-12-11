@@ -96,3 +96,7 @@ Los comandos `lab-export-settings`, `lab-preview-settings`, `lab-apply-settings`
 ## Configuración por conector y cuenta
 
 `ConnectorManager::selection_snapshot`, `preview_selection` y `apply_selection` ofrecen a un host autenticado lectura de cuenta/herramientas Off y cambios atómicos revisados, incluyendo desactivar todas. Revalidan schema, binding, revisión, política Ask y grants vivos; ningún cambio de exposición autoriza invocación. `disable_account_exposure` invalida la observación local, separado de revocación OAuth/vault. Sin IPC/UI ni persistencia de grants nuevos.
+
+## MCP manual y journal de instalación remoto
+
+Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entrada `custom-ID`, versión y endpoint exactos, sin confianza de publisher ni permisos. Revisión aparte para instalación. `installation_journal::Plan::authorize_commit` y `Catalog::apply_committed_remote` conectan revisión/receipt con la proyección de install/update/rollback/remove y retirada de exposures. El host debe persistir atómicamente primero (PR #1), autenticar scope y reconciliar ante fallo; sin UI ni ejecución.

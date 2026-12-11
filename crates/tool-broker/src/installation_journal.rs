@@ -72,6 +72,13 @@ impl Plan{
         let mut h=Sha256::new();h.update(b"f17-signed-install-journal-v1");h.update(plan.step.fingerprint);h.update(artifact.evidence());
         plan.step.fingerprint=h.finalize().into();plan.signed_evidence=Some(artifact.evidence());Ok(plan)
     }
+    /// Authorize the exact journal intent immediately before persistence.
+    /// The caller still needs authenticated scope, current head CAS and a
+    /// transaction including account revocation. No proof of a DB commit here.
+    pub fn authorize_commit(&self,scope:&Scope,policy:&Policy,approval:crate::Approval,now:u64)->Result<(),Error>{
+        let request=journal_request(scope,self)?;
+        require_review(&request,policy,approval,now)
+    }
     pub fn step(&self)->&JournalStep{&self.step}
     pub fn entry(&self)->Option<&Entry>{self.entry.as_ref()}
     pub fn prior(&self)->Option<&Head>{self.prior.as_ref()}

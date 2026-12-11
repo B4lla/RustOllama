@@ -16,3 +16,7 @@ Seis pruebas escritas, no ejecutadas; pendiente integración duradera y firma re
 ## Consumidor CLI de catálogo
 
 connector-marketplace lista seeds y consulta snapshots offline filtrables con SHA/TTL originales, paginación interna, JSON y trust/instalación/conexión explícitamente desconocidos. No infiere endpoints o licencias de seeds. Sin credenciales, instalación ni autorización por hashes; operador local. Desarrollo sin compilación/validación solicitada.
+
+## MCP remoto personalizado
+
+`custom::draft_entry`, `preview_custom_remote` y `apply_custom_remote` permiten añadir manualmente una entrada HTTPS al catálogo de conversación, con metadatos desconocidos explícitos y aprobación exacta. OperatorReviewed separado de publisher/signature; restauración offline vuelve Unverified, no instala ni concede acceso. Configuración de cuentas y persistencia requieren autoridad del host.

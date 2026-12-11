@@ -120,3 +120,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: CLI de catálogo de conectores inicial/offline y búsqueda Registry oficial opt-in con aprobaciones DNS/GET; sin conexión ejecutada, instalación ni OAuth.
 
 - F17: proyección de conectores/cuentas/herramientas Off y cambios de exposición atómicos revisados con grants superiores y fence; sin revocación proveedor automática ni UI/IPC.
+
+- F17: alta manual revisada de endpoint MCP HTTPS con confianza de operador separada; proyección remota de cambios de instalación tras receipt exacto del journal; DB autoritativa/IPC/UI pendientes.

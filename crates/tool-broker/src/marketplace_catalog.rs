@@ -6,6 +6,7 @@ use crate::connectors::{ConnectorManager,Manifest,Transport};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
+pub mod custom;
 pub type Hash=[u8;32];
 const MAX_JSON:usize=2*1024*1024;
 const MAX_ENTRIES:usize=1024;
@@ -39,7 +40,7 @@ pub struct Entry{
 #[serde(deny_unknown_fields)]
 struct Wire{version:u16,entries:Vec<Entry>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Trust{Unverified,PublisherReviewed,SignatureVerified}
+pub enum Trust{Unverified,PublisherReviewed,SignatureVerified,OperatorReviewed}
 /// Exact entry evidence. SignatureVerified is a host attestation, not a
 /// signature verifier. Never take this from the imported JSON.
 #[derive(Debug,Clone)]
@@ -162,7 +163,7 @@ impl Catalog{
         if wire.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
         let mut proofs=BTreeMap::new();
         for p in evidence{
-            if p.trust==Trust::Unverified||p.evidence==[0;32]||proofs.insert(p.key.clone(),p).is_some(){return Err(Error::Invalid);}
+            if matches!(p.trust,Trust::Unverified|Trust::OperatorReviewed)||p.evidence==[0;32]||proofs.insert(p.key.clone(),p).is_some(){return Err(Error::Invalid);}
         }
         let mut entries=BTreeMap::new();
         for e in wire.entries{
@@ -294,6 +295,21 @@ impl Catalog{
         artifact.verify(trust,scope,entry,now,cancelled).map_err(|_|Error::Denied)?;
         self.apply(scope,change,review,manager,policy,now,host_authorized)
     }
+    /// Project a committed remote install/update/rollback or retirement.
+    /// A receipt is obtained only after the authoritative host journal commits.
+    /// Failure fences account observations; caller must reconcile from durable state.
+    pub fn apply_committed_remote(&mut self,scope:&Scope,change:Change,review:Review,
+        manager:&mut ConnectorManager,policy:&Policy,now:u64,host_authorized:bool,
+        receipt:crate::installation_journal::Receipt)->Result<u64,Error>{
+        if !host_authorized||manager.scope()!=scope||!receipt.validates(scope,&change){return Err(Error::Denied);}
+        if change.entry().is_some_and(|e|e.channel!=Channel::RemoteHttp){return Err(Error::Denied);}
+        let id=change.previous().or(change.next()).ok_or(Error::Invalid)?.key.id.clone();
+        if change.operation()==Operation::Remove&&!manager.installed().any(|m|m.connector==id&&m.transport==Transport::RemoteHttp){return Err(Error::Denied);}
+        // The journal committed before this projection. Revoke local handles
+        // even if the remaining catalog review expires or state diverges.
+        manager.invalidate_connectors(&BTreeSet::from([id])).map_err(|_|Error::Manager)?;
+        self.apply(scope,change,review,manager,policy,now,host_authorized)
+    }
     /// Apply reviewed metadata to the existing connector manager. Existing
     /// accounts/exposure for that connector are revoked by install/uninstall.
     /// Host must hold both managers exclusively and persist authoritative
@@ -316,7 +332,7 @@ impl Catalog{
         match (&change.next,&change.entry){
             (Some(n),Some(e))=>{
                 let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
-                if *d!=n.digest||*t==Trust::Unverified||entry_digest(e)?!=*d{return Err(Error::Stale);}
+                if *d!=n.digest||*t==Trust::Unverified||(e.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)||entry_digest(e)?!=*d{return Err(Error::Stale);}
                 manager.install_reviewed(Manifest{connector:id.clone(),version:n.key.version.clone(),manifest_sha256:n.manifest,
                     transport:match e.channel{Channel::RemoteHttp=>Transport::RemoteHttp,Channel::LocalStdio=>Transport::LocalStdio}}).map_err(|_|Error::Manager)?;
                 if let Some(p)=change.previous{
