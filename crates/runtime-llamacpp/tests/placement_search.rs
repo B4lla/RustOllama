@@ -767,4 +767,92 @@ mod admission {
         assert_eq!(recovered.view().unwrap().phase, Phase::Terminal);
         assert!(recovered.poll(106).unwrap().intents.is_empty());
     }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    fn private_root() -> tempfile::TempDir {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn admission_store_excludes_concurrent_and_abandoned_attempts() {
+        use ai_runtime_llamacpp::rpc_store::{Error as StoreError, RunStore, inspect_intent};
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        assert!(matches!(RunStore::open(root.path()), Err(StoreError::Busy)));
+        let pending = store.prepare(&plan).unwrap();
+        let intent = inspect_intent(&root.path().join("rpc-runs/1-42"), ID).unwrap();
+        assert_eq!(intent.allocations, plan.allocations());
+        assert_eq!(intent.review, plan.review());
+        drop(pending);
+        drop(store);
+        let mut reopened = RunStore::open(root.path()).unwrap();
+        assert!(reopened.prepare(&plan).is_err());
+        assert!(reopened.recover(ID, 101).is_err());
+    }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn failed_admission_keeps_durable_reservation_intent() {
+        use ai_runtime_llamacpp::rpc_store::{Error as StoreError, RunStore, inspect_intent};
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        assert!(matches!(
+            pending.admit(&[], f.active(), lifecycle_policy(), 100),
+            Err(StoreError::Admission(Error::Reservation))
+        ));
+        assert!(inspect_intent(&root.path().join("rpc-runs/1-42"), ID).is_ok());
+        assert!(store.prepare(&plan).is_err());
+    }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn admitted_store_recovers_only_to_stop_and_blocks_until_released() {
+        use ai_runtime_llamacpp::{rpc_journal::Event, rpc_store::RunStore};
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let receipts = f.receipts(&plan);
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let mut journal = pending
+            .admit(&receipts, f.active(), lifecycle_policy(), 100)
+            .unwrap();
+        assert_eq!(journal.poll(101).unwrap().intents.len(), 1);
+        assert!(store.prepare(&plan).is_err());
+        drop(journal);
+        drop(store);
+
+        let mut store = RunStore::open(root.path()).unwrap();
+        let mut journal = store.recover(ID, 102).unwrap();
+        assert_eq!(journal.view().unwrap().phase, Phase::Stopping);
+        for (i, receipt) in receipts.iter().enumerate() {
+            let participant = receipt.participant;
+            journal
+                .event(
+                    Event::Absent(Absence {
+                        fence: participant.fence,
+                        reservation: participant.reservation,
+                        data: participant.data,
+                        process_absence: [32; 32],
+                        data_closed: participant.data.map(|_| [33; 32]),
+                        reservation_release: [34; 32],
+                    }),
+                    103 + i as u64,
+                )
+                .unwrap();
+        }
+        assert_eq!(journal.view().unwrap().phase, Phase::Terminal);
+        drop(journal);
+        // The same incarnation/job remains reserved even after cleanup.
+        assert!(store.prepare(&plan).is_err());
+    }
 }

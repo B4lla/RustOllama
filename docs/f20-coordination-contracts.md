@@ -107,3 +107,10 @@ El host debe usar esta barrera de forma exclusiva y serializar su autoridad;
 no sustituye la reconciliación externa de marcadores sin journal ni la
 reserva real de memoria. El límite de 256 intentos incluye los terminales;
 falta una política de archivo seguro. El daemon todavía no inicia inferencia.
+
+El marcador incluye un manifiesto acotado y sincronizado con IDs, revisión
+y asignaciones exactas por pool. El objeto PendingRun conserva el plan
+original para evitar su sustitución durante la admisión. La inspección del
+manifiesto ayuda a reconciliar una reserva parcial sin inferir su liberación.
+Tres regresiones cubren lock concurrente, fallo parcial y recuperación
+stop-only; no simulan una autoridad física de memoria.

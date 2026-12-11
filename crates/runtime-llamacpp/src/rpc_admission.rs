@@ -41,6 +41,8 @@ pub struct Inputs<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct NodeAllocation {
     pub node: Node,
     pub peer_epoch: u64,

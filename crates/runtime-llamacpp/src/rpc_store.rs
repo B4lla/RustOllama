@@ -3,19 +3,22 @@
 //! Every cooperating reservation authority must use this barrier before
 //! acquiring resources; it does not authenticate peers or reserve OS memory.
 use crate::{
-    rpc_admission::{self, ActiveSnapshot, ReservationReceipt, ReviewedPlan},
+    rpc_admission::{self, ActiveSnapshot, NodeAllocation, ReservationReceipt, ReviewedPlan},
     rpc_journal::{self, Journal},
     rpc_supervisor::{NodeState, Phase, Policy, RunId},
 };
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 const MAX_RUNS: usize = 256;
+const MAX_MARKER_BYTES: usize = 64 * 1024;
+const MARKER: &str = "reservation-intent.json";
 
 #[derive(Debug)]
 pub enum Error {
@@ -59,6 +62,82 @@ fn parse(name: &str) -> Result<RunId, Error> {
         return Err(Error::Invalid);
     }
     Ok(id)
+}
+
+/// Non-authoritative record of requested reservations, written before any
+/// external effects. It contains no grants or proof of actual allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReservationIntent {
+    pub version: u16,
+    pub id: RunId,
+    pub review: crate::distributed::Digest,
+    pub allocations: Vec<NodeAllocation>,
+}
+
+impl ReservationIntent {
+    fn valid(&self, id: RunId) -> bool {
+        let mut nodes = std::collections::BTreeSet::new();
+        let mut pools = std::collections::BTreeSet::new();
+        self.version == 1
+            && self.id == id
+            && self.review != [0; 32]
+            && (2..=crate::rpc_supervisor::MAX_NODES).contains(&self.allocations.len())
+            && self.allocations.iter().all(|a| {
+                a.node != 0
+                    && a.peer_epoch != 0
+                    && a.peer_evidence != [0; 32]
+                    && nodes.insert(a.node)
+                    && !a.pools.is_empty()
+                    && a.pools.len() <= crate::rpc_supervisor::MAX_DEVICES
+                    && a.pools.iter().all(|(pool, bytes)| {
+                        *pool != 0 && *bytes != 0 && pools.insert(*pool)
+                    })
+            })
+            && pools.len() <= crate::rpc_supervisor::MAX_DEVICES
+    }
+}
+
+fn write_intent(path: &Path, intent: &ReservationIntent) -> Result<(), Error> {
+    if !intent.valid(intent.id) {
+        return Err(Error::Invalid);
+    }
+    let bytes = serde_json::to_vec(intent).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path.join(MARKER))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+/// Inspect the exact reservation request after an interrupted prepare.
+/// A missing or corrupt marker never means that resources were released.
+pub fn inspect_intent(path: &Path, id: RunId) -> Result<ReservationIntent, Error> {
+    private_dir(path)?;
+    let marker = path.join(MARKER);
+    let meta = fs::symlink_metadata(&marker)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    let mut bytes = Vec::new();
+    File::open(marker)?
+        .take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(Error::Limit);
+    }
+    let intent: ReservationIntent = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if !intent.valid(id) {
+        return Err(Error::Invalid);
+    }
+    Ok(intent)
 }
 
 fn scan(runs: &Path) -> Result<usize, Error> {
@@ -153,11 +232,19 @@ impl RunStore {
         let path = self.runs.join(component(id)?);
         DirBuilder::new().mode(0o700).create(&path)?;
         File::open(&self.runs)?.sync_all()?;
+        write_intent(
+            &path,
+            &ReservationIntent {
+                version: 1,
+                id,
+                review: plan.review(),
+                allocations: plan.allocations().to_vec(),
+            },
+        )?;
         Ok(PendingRun {
             _store: self,
             path,
-            id,
-            review: plan.review(),
+            plan: plan.clone(),
         })
     }
 
@@ -178,8 +265,7 @@ impl RunStore {
 pub struct PendingRun<'a> {
     _store: &'a mut RunStore,
     path: PathBuf,
-    id: RunId,
-    review: crate::distributed::Digest,
+    plan: ReviewedPlan,
 }
 
 impl PendingRun<'_> {
@@ -188,16 +274,13 @@ impl PendingRun<'_> {
     /// marker is intentionally retained; do not retry or remove it blindly.
     pub fn admit(
         self,
-        plan: &ReviewedPlan,
         receipts: &[ReservationReceipt],
         active: ActiveSnapshot<'_>,
         policy: Policy,
         now: u64,
     ) -> Result<Journal, Error> {
-        if plan.id() != self.id || plan.review() != self.review {
-            return Err(Error::Invalid);
-        }
-        let spec = plan
+        let spec = self
+            .plan
             .admit(receipts, active, policy, now)
             .map_err(Error::Admission)?;
         Journal::begin(&self.path, spec, now).map_err(Error::Journal)
