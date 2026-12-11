@@ -105,3 +105,5 @@ F06a: puente manual opt-in a Workspace y parser Git, aprobación exacta obligato
 F06a: aprobación manual ligada al target físico nominal y capturas exactas; hardening de cancelación, admisión y retención ante fallo del journal. 86 pruebas nuevas acumuladas escritas, no ejecutadas.
 
 F06a: proyección terminal opt-in del journal hacia historial SQLite F01, atómica e idempotente para run ya vinculado. 92 pruebas nuevas acumuladas escritas, no ejecutadas; recibos detallados y persistencia live del agente pendientes de consolidación con F01.
+
+F06a: recuperación semántica del journal y protección de feedback/resultado frente a fallo de almacenamiento. 97 pruebas nuevas acumuladas escritas, no ejecutadas; checksum no autentica al productor.

@@ -8,6 +8,7 @@ use crate::{Error, Failure, Harness, Revision, Usage};
 use ai_domain::{EvidenceId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -234,8 +235,14 @@ impl<S: JournalSink> JournaledSession<S> {
     pub fn retry_at_ms(&self) -> Option<u64> { self.retry_at }
     pub fn poisoned(&self) -> bool { self.poisoned }
     pub(crate) fn is_paused(&self) -> bool { self.session.is_paused() }
-    pub(crate) fn feedback(&self) -> Option<&crate::session::ToolFeedback> { self.session.feedback() }
-    pub(crate) fn final_candidate(&self) -> Option<&str> { self.session.final_candidate() }
+    pub(crate) fn feedback(&self) -> Option<&crate::session::ToolFeedback> {
+        if self.poisoned { return None; }
+        self.session.feedback()
+    }
+    pub(crate) fn final_candidate(&self) -> Option<&str> {
+        if self.poisoned { return None; }
+        self.session.final_candidate()
+    }
     pub(crate) fn abort(&mut self, now: u64, failure: Failure) -> Result<()> {
         self.tick(now)?;
         let error = self.session.fail(failure);
@@ -406,6 +413,141 @@ pub struct Recovery {
     pub usage_known: bool,
 }
 
+// A matching checksum is insufficient to establish a valid history. These
+// checks describe the v1 writer's metadata grammar, not authentication.
+fn valid_binding(b:&Binding,calls:u32)->bool {
+    b.call_id!=0 && b.call_id==calls
+        && matches!(b.kind.as_str(),"read"|"search"|"replace"|"create"|"test"|"command"|"git_inspect"|"git_mutation")
+}
+fn valid_evidence(id:&str)->bool { EvidenceId::parse(id).is_ok() }
+
+fn verify_record(r:&Record,last:Option<&Record>,evidence:&mut BTreeSet<String>)->Result<()> {
+    use Operation::*;
+    if r.steps>1024 || r.calls>1024 || r.calls>r.steps || r.confirmed_tokens>1_000_000_000
+        || (r.model_in_flight && (r.state!=State::Model || r.paused))
+        || (r.paused && r.state!=State::Model)
+        || (r.retry_at_ms.is_some() && (r.state!=State::Model || r.model_in_flight))
+        || (r.final_hash.is_some() != (r.state==State::Completed))
+        || (r.uncertain.is_some() && r.state!=State::RunningTool && !r.state.terminal())
+        || (r.state==State::RunningTool && r.uncertain.as_ref().is_none_or(|b|b.revision!=r.revision))
+        || (r.state==State::Completed && r.uncertain.is_some())
+        || r.uncertain.as_ref().is_some_and(|b|!valid_binding(b,r.calls))
+        || (r.receipt.is_some() && r.operation!=ToolResult)
+        || (r.resolution.is_some() != (r.operation==Reconcile))
+        || (!r.usage_known && !r.state.terminal()) {
+        return Err(JournalError::Integrity);
+    }
+    let Some(p)=last else {
+        if r.operation!=Start || r.state!=State::Model || r.steps!=0 || r.calls!=0
+            || r.confirmed_tokens!=0 || !r.usage_known || r.model_in_flight || r.paused
+            || r.uncertain.is_some() || r.retry_at_ms.is_some() {
+            return Err(JournalError::Integrity);
+        }
+        return Ok(());
+    };
+    if r.operation==Start || r.elapsed_ms<p.elapsed_ms || r.steps<p.steps || r.calls<p.calls
+        || r.confirmed_tokens<p.confirmed_tokens || (!p.usage_known && r.usage_known)
+        || r.steps-p.steps>1 || r.calls-p.calls>1
+        || (r.steps!=p.steps && r.operation!=BeginModel)
+        || (r.calls!=p.calls && r.operation!=FinishModel)
+        || (r.confirmed_tokens!=p.confirmed_tokens && r.operation!=FinishModel)
+        || (r.revision!=p.revision && r.operation!=ToolResult) {
+        return Err(JournalError::Integrity);
+    }
+
+    // Public entrypoints can encounter the deadline before checking their
+    // requested operation. Any nonterminal prior state can therefore fail;
+    // a successful transition has a much narrower grammar.
+    let transition=if p.state.terminal() {
+        r.operation==Reconcile && p.state==r.state && p.uncertain.is_some()
+            && p.final_hash==r.final_hash && r.elapsed_ms==p.elapsed_ms
+    } else if r.state==State::Failed {
+        !matches!(r.operation,Start|Reconcile|Cancel|Interrupt)
+    } else {
+        match r.operation {
+            BeginModel=>p.state==State::Model && !p.model_in_flight && !p.paused
+                && r.state==State::Model && r.model_in_flight && r.steps==p.steps+1,
+            FinishModel=>p.state==State::Model && p.model_in_flight && !r.model_in_flight
+                && matches!(r.state,State::ToolRequest|State::Completed)
+                && r.confirmed_tokens>p.confirmed_tokens
+                && r.calls==p.calls+u32::from(r.state==State::ToolRequest),
+            Policy=>p.state==State::ToolRequest && matches!(r.state,State::ToolRequest|State::Approval),
+            DispatchIntent=>matches!(p.state,State::ToolRequest|State::Approval)
+                && r.state==State::RunningTool,
+            ToolResult=>p.state==State::RunningTool && r.state==State::Model && r.receipt.is_some(),
+            Pause=>p.state==State::Model && !p.model_in_flight && !p.paused
+                && r.state==State::Model && r.paused,
+            Resume=>p.state==State::Model && p.paused && r.state==State::Model && !r.paused,
+            Cancel=>r.state==State::Cancelled,
+            Interrupt=>r.state==State::Interrupted,
+            _=>false,
+        }
+    };
+    if !transition { return Err(JournalError::Integrity); }
+
+    if let Some(receipt)=&r.receipt {
+        if p.state!=State::RunningTool || p.uncertain.as_ref()!=Some(&receipt.binding)
+            || !valid_binding(&receipt.binding,r.calls) || !valid_evidence(&receipt.evidence)
+            || !evidence.insert(receipt.evidence.clone())
+            || receipt.hashes.len()!=receipt.bytes.len()
+            || receipt.bytes.iter().any(|n|*n>crate::resilience::MAX_ARTIFACT_BYTES) {
+            return Err(JournalError::Integrity);
+        }
+        let count=match receipt.result.as_str() {
+            "success"=>{
+                if !matches!(r.state,State::Model|State::Failed) || r.uncertain.is_some()
+                    || receipt.revision!=r.revision { return Err(JournalError::Integrity); }
+                let mutation=matches!(receipt.binding.kind.as_str(),"replace"|"create"|"git_mutation");
+                if (mutation && receipt.revision==p.revision)
+                    || (!mutation && receipt.binding.kind!="command" && receipt.revision!=p.revision) {
+                    return Err(JournalError::Integrity);
+                }
+                if receipt.binding.kind=="replace" { 2 } else { 1 }
+            }
+            "transient"|"retry_exhausted"=>{
+                if !matches!(receipt.binding.kind.as_str(),"read"|"search")
+                    || receipt.revision!=p.revision || r.revision!=p.revision
+                    || r.uncertain.is_some()
+                    || !matches!(r.state,State::Model|State::Failed)
+                    || (receipt.result=="retry_exhausted" && r.state!=State::Failed) {
+                    return Err(JournalError::Integrity);
+                }
+                0
+            }
+            "ambiguous"|"failed_test"|"failed_command"=>{
+                if r.state!=State::Failed || r.uncertain.as_ref()!=Some(&receipt.binding)
+                    || r.revision!=p.revision
+                    || (receipt.result=="failed_test" && receipt.binding.kind!="test")
+                    || (receipt.result=="failed_command" && receipt.binding.kind!="command") {
+                    return Err(JournalError::Integrity);
+                }
+                usize::from(receipt.result!="ambiguous")
+            }
+            _=>return Err(JournalError::Integrity),
+        };
+        if receipt.hashes.len()!=count { return Err(JournalError::Integrity); }
+    } else if r.revision!=p.revision {
+        return Err(JournalError::Integrity);
+    }
+
+    if let Some(resolution)=&r.resolution {
+        if p.uncertain.as_ref()!=Some(&resolution.binding)
+            || !valid_evidence(&resolution.evidence)
+            || !evidence.insert(resolution.evidence.clone()) {
+            return Err(JournalError::Integrity);
+        }
+        match resolution.disposition.as_str() {
+            "unknown" if r.uncertain==p.uncertain=>{},
+            "no_effect" if r.uncertain.is_none() && resolution.revision==resolution.binding.revision=>{},
+            "effect" if r.uncertain.is_none()=>{},
+            _=>return Err(JournalError::Integrity),
+        }
+    } else if r.state.terminal() && r.receipt.is_none() && r.uncertain!=p.uncertain {
+        return Err(JournalError::Integrity);
+    }
+    Ok(())
+}
+
 /// Inspect an existing file without writing it. Caller must ensure the writer
 /// is stopped and the file belongs to the expected owner/run. Any malformed or
 /// incomplete tail fails closed; no truncation, repair, or dispatch is attempted.
@@ -417,6 +559,7 @@ pub fn recover(reader: impl Read, expected: &Identity) -> Result<Recovery> {
     if bytes.is_empty() || bytes.last() != Some(&b'\n') { return Err(JournalError::Integrity); }
     let mut records: Vec<Record> = Vec::new();
     let mut previous = [0;32];
+    let mut evidence = BTreeSet::new();
     for line in bytes[..bytes.len()-1].split(|b| *b == b'\n') {
         if line.len() >= MAX_FRAME_BYTES || records.len() as u64 >= MAX_FRAMES { return Err(JournalError::Capacity); }
         let frame: Frame = serde_json::from_slice(line).map_err(|_| JournalError::Integrity)?;
@@ -426,15 +569,7 @@ pub fn recover(reader: impl Read, expected: &Identity) -> Result<Recovery> {
             || (r.state == State::RunningTool && r.uncertain.is_none())
             || (r.state == State::Completed && r.final_hash.is_none())
             || (r.state.terminal() && r.model_in_flight) { return Err(JournalError::Integrity); }
-        if let Some(last) = records.last() {
-            if r.elapsed_ms < last.elapsed_ms || r.steps < last.steps || r.calls < last.calls
-                || r.confirmed_tokens < last.confirmed_tokens
-                || (last.state.terminal() && (r.state != last.state || r.operation != Operation::Reconcile)) {
-                return Err(JournalError::Integrity);
-            }
-        } else if r.operation != Operation::Start || r.state != State::Model {
-            return Err(JournalError::Integrity);
-        }
+        verify_record(&r,records.last(),&mut evidence)?;
         previous = frame.checksum;
         records.push(r);
     }

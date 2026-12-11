@@ -158,7 +158,16 @@ impl<S: JournalSink> Driver<S> {
     }
 
     pub fn harness(&self) -> &Harness { self.journal.harness() }
-    pub fn feedback(&self) -> Option<&ToolFeedback> { self.journal.feedback() }
+    pub fn feedback(&self) -> Option<&ToolFeedback> {
+        if self.journal.poisoned() { return None; }
+        self.journal.feedback()
+    }
+    /// Only expose an accepted final response through this product-facing
+    /// accessor after the final journal append has been acknowledged.
+    pub fn completed_text(&self) -> Option<&str> {
+        if self.phase() != Phase::Terminal(RunState::Completed) { return None; }
+        self.harness().final_text()
+    }
     pub fn model_pin(&self) -> &ModelPin { &self.pin }
     pub fn revision(&self) -> Revision { self.harness().revision }
     pub fn remaining_tokens(&self) -> u64 { self.harness().limits.total_tokens - self.harness().tokens }

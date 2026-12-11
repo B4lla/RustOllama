@@ -280,3 +280,75 @@ mod history_tests {
         assert!(history::import(&mut db,42,&session,bytes.as_slice(),&identity(),&queued(),105).await.is_err());
     }
 }
+
+
+// Deliberately re-encode a *valid* checksum chain after corrupting semantic
+// metadata. These tests distinguish structural integrity from authenticity.
+fn rechain(records:&[Record])->Vec<u8> {
+    let mut previous=[0;32];let mut bytes=Vec::new();
+    for record in records {
+        let mut payload=previous.to_vec();
+        payload.extend(serde_json::to_vec(record).unwrap());
+        let hash=ai_agent_core::tools::digest(&payload);
+        bytes.extend(serde_json::to_vec(&serde_json::json!({
+            "previous":previous,"record":record,"checksum":hash
+        })).unwrap());
+        bytes.push(b'\n');previous=hash;
+    }
+    bytes
+}
+fn two_receipts()->Vec<Record> {
+    let s=Sink::default();let mut j=journal(s.clone(),3);
+    for (n,result) in [(1,b"first".as_slice()),(3,b"second".as_slice())] {
+        let d=dispatch(&mut j,n);
+        j.complete_tool(n+1,d.binding,R,ev(if n==1 {"e1"}else{"e2"}),ToolOutput::Read(result.to_vec())).unwrap();
+    }
+    j.cancel(5).unwrap();
+    inspect(&s).records
+}
+#[test]
+fn checksum_valid_but_impossible_transition_is_rejected() {
+    let mut records=two_receipts();
+    let intent=records.iter_mut().find(|r|r.operation==Operation::DispatchIntent).unwrap();
+    intent.operation=Operation::Pause;
+    assert!(matches!(recover(rechain(&records).as_slice(),&identity()),Err(JournalError::Integrity)));
+}
+#[test]
+fn checksum_valid_receipt_wrong_binding_is_rejected() {
+    let mut records=two_receipts();
+    let receipt=records.iter_mut().find_map(|r|r.receipt.as_mut()).unwrap();
+    receipt.binding.request=[99;32];
+    assert!(matches!(recover(rechain(&records).as_slice(),&identity()),Err(JournalError::Integrity)));
+}
+#[test]
+fn duplicate_evidence_and_unbounded_artifact_are_rejected() {
+    for case in 0..2 {
+        let mut records=two_receipts();
+        let receipt=records.iter_mut().filter_map(|r|r.receipt.as_mut()).last().unwrap();
+        if case==0 { receipt.evidence="e1".into(); }
+        else { receipt.bytes[0]=ai_agent_core::resilience::MAX_ARTIFACT_BYTES+1; }
+        assert!(matches!(recover(rechain(&records).as_slice(),&identity()),Err(JournalError::Integrity)));
+    }
+}
+#[test]
+fn checksum_valid_but_missing_terminal_uncertainty_is_rejected() {
+    let s=Sink::default();let mut j=journal(s.clone(),3);
+    dispatch(&mut j,1);j.interrupt(2).unwrap();
+    let mut records=inspect(&s).records;
+    records.last_mut().unwrap().uncertain=None;
+    assert!(matches!(recover(rechain(&records).as_slice(),&identity()),Err(JournalError::Integrity)));
+}
+#[test]
+fn checksum_valid_exact_history_and_reconciled_intent_still_recover() {
+    let records=two_receipts();
+    assert_eq!(recover(rechain(&records).as_slice(),&identity()).unwrap().effective_state,State::Cancelled);
+    let s=Sink::default();let mut j=journal(s.clone(),3);
+    let d=dispatch(&mut j,1);j.cancel(2).unwrap();
+    j.reconcile_terminal(Reconciliation { binding:d.binding.clone(), disposition:Disposition::StillUnknown,
+        evidence:ev("unknown"),observed_revision:R },true).unwrap();
+    j.reconcile_terminal(Reconciliation { binding:d.binding.clone(), disposition:Disposition::ConfirmedNoEffect,
+        evidence:ev("confirmed"),observed_revision:R },true).unwrap();
+    let r=inspect(&s);
+    assert!(!r.requires_reconciliation);
+    assert_eq!(r.effective_state,State::Cancelled);
+}

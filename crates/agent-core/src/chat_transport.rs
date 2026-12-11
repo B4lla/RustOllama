@@ -35,7 +35,8 @@ impl ChatFramer {
         Ok(Self { binding,line:Vec::new(),bytes:0,lines:0,closed:false })
     }
     fn verify<S:JournalSink>(&self,driver:&Driver<S>)->Result<()> {
-        if self.closed || driver.stop_target()!=Some(crate::driver::StopTarget::Model(self.binding.clone())) {
+        if self.closed || driver.phase()!=Phase::Generating
+            || driver.stop_target()!=Some(crate::driver::StopTarget::Model(self.binding.clone())) {
             return Err(TransportError::State);
         }
         Ok(())
@@ -68,8 +69,7 @@ impl ChatFramer {
                 let result=driver.chat_line(now,&self.binding,&self.line);
                 self.line.clear();
                 if let Err(error)=result {
-                    self.closed=true;
-                    return Err(error.into());
+                    return self.fail(driver,now,error.into());
                 }
             }
         }

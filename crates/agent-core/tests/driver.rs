@@ -273,7 +273,7 @@ fn structured_turn_rejects_tool_not_offered_even_if_gate_open() {
     let req=d.begin_context(1,input,&mut counter).unwrap().request;
     d.native_delta(2,&req.binding,0,OutputKind::Tool,READ).unwrap();
     assert!(matches!(d.native_end(2,&req.binding,EndReason::Tool,usage()),
-        Err(DriverError::Journal(JournalError::Harness(Error::Terminal(Failure::InvalidTool(_))))));
+        Err(DriverError::Journal(JournalError::Harness(Error::Terminal(Failure::InvalidTool(_)))))));
     assert!(d.pending_request().is_none());
 }
 #[test]
