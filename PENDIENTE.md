@@ -321,3 +321,7 @@ Endurecimiento: revocación latched por AccountKey independiente del locator/gen
 - Desarrollo: RegisteredRun reutiliza el Service y StopRegistry existentes para lectura Git, push revisado y sesión oficial nativa; canje/lanzamiento/registro bajo la misma autoridad, espera sin mutex, cancelación por drop, terminal y uso correlacionados, cierre durable antes de liberar la señal. Dos regresiones de contrato escritas. No se altera el camino ConnectorRun existente.
 - Pendiente de desarrollo: implementar consumidores físicos GCM/SSH y supervisores oficiales Codex/Claude que proporcionen evidencia real, F01/daemon, egress y transporte. No se simula autenticación o terminal de producción.
 - Validación: pruebas y compilación no ejecutadas.
+
+### Custodia Linux por Secret Service
+- Implementado adaptador opt-in de colección exacta existente, DH, sin fallback ni alta/desbloqueo explícito de colecciones, alta sin replace, readback y borrado verificado; testigo independiente para rollback de backups de aplicación, no del SO. Pruebas de contratos escritas.
+- Pendiente autenticar servicio D-Bus y verificar colección persistente no sincronizada desde host, dedicar runtime de bloqueo, integrar F01, Cargo.lock y pruebas reales. No se activa por defecto.
