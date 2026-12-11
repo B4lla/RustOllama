@@ -217,6 +217,18 @@ pub fn completed(receipt: Receipt, now: u64, max_age: u64) -> Result<(), Error> 
     Ok(())
 }
 
+pub(crate) fn validate_fallback(primary: Key, target: Key) -> Result<(), Error> {
+    primary.validate()?;
+    target.validate()?;
+    if target == primary
+        || !primary.same_work(target)
+        || !matches!(target.device, Device::Cpu | Device::IntelArc)
+    {
+        return Err(Error::FallbackNotAllowed);
+    }
+    Ok(())
+}
+
 /// Exact, explicitly approved alternate candidate, after a failed attempt.
 /// No fallback after cancellation or success, no model/task/config change, no
 /// cross-node transfer, and no retry before physical cleanup is confirmed.
@@ -238,12 +250,7 @@ pub fn fallback(
         return Err(Error::Stale);
     }
     let target = approved.ok_or(Error::FallbackNotAllowed)?;
-    if target == failed.requested
-        || !failed.requested.same_work(target)
-        || !matches!(target.device, Device::Cpu | Device::IntelArc)
-    {
-        return Err(Error::FallbackNotAllowed);
-    }
+    validate_fallback(failed.requested, target)?;
     eligible(target, alternative, now, max_age)?;
     Ok(target)
 }

@@ -120,10 +120,7 @@ impl Session {
         }
         request.primary.observation.key.validate()?;
         if let Some(k) = request.fallback {
-            k.validate()?;
-            if k == request.primary.observation.key {
-                return Err(Error::Policy);
-            }
+            accelerator::validate_fallback(request.primary.observation.key, k)?;
         }
         Ok(Self {
             incarnation,
@@ -319,6 +316,7 @@ impl Session {
             }
             if self.state != State::Running(l)
                 || r.quality.is_none_or(|q| q.policy != self.request.policy)
+                || r.shared_peak_bytes.is_none_or(|peak| peak == 0 || peak > l.peak)
                 || accelerator::completed(r, now, self.request.max_age).is_err()
             {
                 self.finish(Terminal::Failed);
@@ -372,7 +370,9 @@ impl Session {
         }
         // A pre-cleanup memory sample cannot establish the available pool
         // for the next attempt, even if it is still within the freshness TTL.
-        if mem.observed_at <= failed.observed_at {
+        if mem.observed_at <= failed.observed_at
+            || target.observation.observed_at <= failed.observed_at
+        {
             return Err(Error::Stale);
         }
         let l = self.prepare(target, mem, now, 2)?;
@@ -401,5 +401,144 @@ impl Session {
         }
         self.finish(Terminal::ReconciledUnknown);
         Ok(())
+    }
+}
+
+/// One cooperating in-memory owner of a reviewed physical shared-memory pool.
+/// The scheduler must supply exactly one coordinator per physical pool (not one
+/// per logical device) and unify admission with other runtimes before product
+/// use. Incarnations must increase, including across restart via durable host
+/// state. No OS lease, persistence or process ownership is implied.
+pub struct PoolCoordinator {
+    node: u64,
+    pool: Digest,
+    last_incarnation: u64,
+    retired_at: Option<u64>,
+    session: Option<Session>,
+}
+
+impl PoolCoordinator {
+    pub fn new(node: u64, pool: Digest) -> Result<Self, Error> {
+        if node == 0 || !valid(pool) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            node,
+            pool,
+            last_incarnation: 0,
+            retired_at: None,
+            session: None,
+        })
+    }
+
+    pub fn state(&self) -> Option<State> {
+        self.session.as_ref().map(Session::state)
+    }
+
+    fn check_pool(&self, mem: MemoryObservation) -> Result<(), Error> {
+        if mem.node != self.node || mem.pool != self.pool {
+            return Err(Error::Policy);
+        }
+        Ok(())
+    }
+
+    fn active(&mut self) -> Result<&mut Session, Error> {
+        self.session.as_mut().ok_or(Error::State)
+    }
+
+    fn check_incarnation(&self, incarnation: u64) -> Result<(), Error> {
+        if incarnation == 0 || incarnation != self.last_incarnation {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// The caller holds exclusive mutable access for admission and transitions.
+    /// A failed admission produces no launch and does not occupy the pool.
+    pub fn begin(
+        &mut self,
+        incarnation: u64,
+        request: Request,
+        mem: MemoryObservation,
+        now: u64,
+    ) -> Result<Launch, Error> {
+        if self.session.is_some() {
+            return Err(Error::Busy);
+        }
+        if incarnation <= self.last_incarnation {
+            return Err(Error::Stale);
+        }
+        self.check_pool(mem)?;
+        if self.retired_at.is_some_and(|at| now < at) {
+            return Err(Error::Clock);
+        }
+        if self.retired_at.is_some_and(|at| mem.observed_at <= at) {
+            return Err(Error::Stale);
+        }
+        let mut session = Session::new(incarnation, request, now)?;
+        let launch = session.start(mem, now)?;
+        self.last_incarnation = incarnation;
+        self.session = Some(session);
+        Ok(launch)
+    }
+
+    pub fn started(&mut self, fence: Fence, effective: Key, now: u64) -> Result<(), Error> {
+        self.check_incarnation(fence.incarnation)?;
+        self.active()?.started(fence, effective, now)
+    }
+
+    pub fn report(&mut self, fence: Fence, receipt: Receipt, now: u64) -> Result<(), Error> {
+        self.check_incarnation(fence.incarnation)?;
+        self.active()?.report(fence, receipt, now)
+    }
+
+    pub fn tick(&mut self, now: u64) -> Result<Action, Error> {
+        self.active()?.tick(now)
+    }
+
+    pub fn cancel(&mut self, incarnation: u64, now: u64) -> Result<Action, Error> {
+        self.check_incarnation(incarnation)?;
+        self.active()?.cancel(now)
+    }
+
+    pub fn lost(&mut self, fence: Fence, now: u64) -> Result<(), Error> {
+        self.check_incarnation(fence.incarnation)?;
+        self.active()?.lost(fence, now)
+    }
+
+    pub fn start_fallback(
+        &mut self,
+        incarnation: u64,
+        target: Target,
+        mem: MemoryObservation,
+        now: u64,
+    ) -> Result<Launch, Error> {
+        self.check_incarnation(incarnation)?;
+        self.check_pool(mem)?;
+        self.active()?.start_fallback(target, mem, now)
+    }
+
+    pub fn reconcile_absent(
+        &mut self,
+        fence: Fence,
+        evidence: Digest,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check_incarnation(fence.incarnation)?;
+        self.active()?.reconcile_absent(fence, evidence, now)
+    }
+
+    /// A timeout, loss or outstanding fallback never frees the pool. Retire
+    /// only a terminal session, after its positive cleanup/reconciliation or
+    /// cancellation without outstanding execution. The next job needs a newer
+    /// memory observation; a former job cannot cancel or retire its successor.
+    pub fn retire(&mut self, incarnation: u64, now: u64) -> Result<Terminal, Error> {
+        self.check_incarnation(incarnation)?;
+        let session = self.active()?;
+        let terminal = session.terminal().ok_or(Error::Busy)?;
+        session.tick(now)?;
+        self.session = None;
+        self.retired_at = Some(now);
+        Ok(terminal)
     }
 }

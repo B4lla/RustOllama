@@ -95,3 +95,17 @@ identidad física del acelerador ni liberación de memoria del driver.
 Para Arc, `arc-probe compare` compara dos capturas AGP1 sin arrancar un helper,
 exigiendo revisión y backend/alias/ID esperados y verificando numéricamente
 matmul. Informa el tiempo de cómputo, no throughput de un modelo.
+
+## F22 — admisión serial y contrato de memoria
+
+`PoolCoordinator` mantiene una sola sesión por pool físico revisado, no por
+CPU/Arc/NPU lógico. Conserva la ocupación durante lanzamiento, ejecución,
+stop, cuarentena y espera de fallback; sólo libera al retirar un estado terminal.
+Exige incarnations crecientes, muestras de memoria posteriores al retiro y
+rechaza cancelaciones/retiros de sesiones anteriores. El fallback se valida
+antes de arrancar el primario y requiere evidencia de compatibilidad y memoria
+posteriores a su limpieza. La finalización exitosa exige un pico medido no nulo
+que no supere la reserva del intento. Siete regresiones adicionales pendientes
+de CI. Este coordinador no es un lease físico/durable: F21/F15/F19 aún deben
+unificar admisión y asegurar un propietario único por pool y reloj fiable.
+No se habilita el scheduler de producto ni se afirma soporte físico.
