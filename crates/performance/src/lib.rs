@@ -19,10 +19,19 @@ pub const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 fn messages(mut out: impl Write, count: usize) -> io::Result<()> {
     for i in 0..count {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
-        writeln!(
-            out,
-            r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}: **Markdown** — código 日本語.\nSecond line."}}"#
-        )?;
+        let body = match i % 10 {
+            0 => r#"**Markdown** — código 日本語.\nSecond line."#,
+            1 => r#"## Summary\n- First item\n- *Second item*"#,
+            2 => r#"> Quoted fixture\n\n1. First\n2. Second"#,
+            3 => r#"```rust\n  let value = 42;\n```\nDone."#,
+            4 => r#"Inline `code` and **strong** text."#,
+            5 => r#"Literal [link](https://example.invalid) and <tag>."#,
+            6 => r#"```text\nUnclosed fence: source fallback."#,
+            7 => r#"Plain text — español, 日本語, Ελληνικά."#,
+            8 => r#"| Item | Status |\n| --- | --- |\n| Código | Ready |\n| 日本語 | |"#,
+            _ => r#"- [ ] Pending fixture\n- [x] Completed fixture"#,
+        };
+        writeln!(out, r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}\n{body}"}}"#)?;
     }
     out.flush()
 }
@@ -46,6 +55,18 @@ fn terminal(mut out: impl Write, count: usize) -> io::Result<()> {
     out.flush()
 }
 
+fn terminal_recording(mut out: impl Write, name: &str, count: usize) -> io::Result<()> {
+    for i in 0..count {
+        let level = match i%4 {
+            0 => "\x1b[1;32mINFO\x1b[0m",
+            1 => "\x1b[33mWARN\x1b[0m",
+            2 => "\x1b[38;5;196mERROR\x1b[0m",
+            _ => "\x1b[38;2;64;160;210mDEBUG\x1b[0m",
+        };
+        writeln!(out,"{level} {name} fixture {i:05} · código 日本語")?;
+    }
+    out.flush()
+}
 fn source(mut out: impl Write, bytes: usize) -> io::Result<()> {
     let line = b"const _: &str = \"synthetic source file\"; // fixture\n";
     let full = bytes / line.len();
@@ -75,6 +96,8 @@ pub fn generate(destination: &Path) -> io::Result<()> {
     messages(output(&destination.join("messages.jsonl"))?, MESSAGE_COUNT)?;
     diff(output(&destination.join("changes.diff"))?, DIFF_LINES / 2)?;
     terminal(output(&destination.join("terminal.ansi"))?, TERMINAL_LINES)?;
+    terminal_recording(output(&destination.join("terminal-build.ansi"))?, "build", 1000)?;
+    terminal_recording(output(&destination.join("terminal-test.ansi"))?, "test", 1000)?;
     source(output(&destination.join("large.rs"))?, SOURCE_BYTES)?;
     let tree = destination.join("tree");
     fs::create_dir(&tree)?;
@@ -113,6 +136,18 @@ mod tests {
     }
 
     #[test]
+    fn varied_chat_fixture_keeps_one_physical_line_per_message() -> io::Result<()> {
+        let mut data = Vec::new();
+        messages(&mut data, 10)?;
+        let text = std::str::from_utf8(&data).map_err(io::Error::other)?;
+        assert_eq!(text.lines().count(), 10);
+        for (marker, line) in [("## Summary", 1), ("```rust", 3), ("[link]", 5), ("Unclosed fence", 6), ("| Item | Status |", 8), ("- [x] Completed", 9)] {
+            assert!(text.lines().nth(line).is_some_and(|s| s.contains(marker)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn diff_and_ansi_counts() -> io::Result<()> {
         let mut patch = Vec::new();
         diff(&mut patch, 5)?;
@@ -124,6 +159,18 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn secondary_recordings_are_deterministic_and_include_extended_sgr() -> io::Result<()> {
+        let mut a = Vec::new(); let mut b = Vec::new();
+        terminal_recording(&mut a,"build",8)?;
+        terminal_recording(&mut b,"build",8)?;
+        assert_eq!(a,b);
+        let text = std::str::from_utf8(&a).map_err(io::Error::other)?;
+        assert_eq!(text.lines().count(),8);
+        assert!(text.contains("\x1b[38;5;196mERROR"));
+        assert!(text.contains("\x1b[38;2;64;160;210mDEBUG"));
+        Ok(())
+    }
     #[test]
     fn source_size_exact() -> io::Result<()> {
         for bytes in [0, 1, 2, 55, 1024, SOURCE_BYTES] {

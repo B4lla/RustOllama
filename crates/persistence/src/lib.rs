@@ -45,6 +45,8 @@ pub use run_sessions::RunSessionRef;
 pub use sessions::SessionSummary;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
+#[cfg(target_os = "linux")]
+pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
 
 use std::{error::Error, fmt, io};
 

@@ -1,6 +1,7 @@
 //! Standalone, offline CAS laboratory. Private trusted directory, one cooperating
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod compatibility;
+pub mod inventory;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;

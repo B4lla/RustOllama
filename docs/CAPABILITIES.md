@@ -10,7 +10,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Generador de fixtures UI | Escrito | Generación real y recuentos verificados en Windows. Prototipos y benchmark pendientes. |
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Los scripts oficiales pasaron localmente. GitHub Actions pendiente. |
 | Windows x64 / Linux x64 build | Rust 1.85.1 y lockfile fijados | Clippy, build release y smoke aprobados en ambos entornos. Linux probado en contenedor WSL2. |
-| Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| UI nativa F00a | Dos candidatos nativos: veinte paneles en cinco grupos con búsqueda bilingüe de destinos y accesos rápidos, 13 barras consolidadas y tokens visuales de control compartidos, árbol/pestañas/editor de fixture, split, temas/EN-ES, chat indexado/Markdown/búsqueda, compositor local, diff textual multiarchivo, terminal grabado, ajustes/catálogo desconectado, Skill Studio/toolset, plan de contexto, respuestas visuales V6, agentes sintéticos y revisión sin grant, biblioteca y navegación, auditoría sintética con filtros/detalle/copia, biblioteca de modelos sintéticos con comparación y plan de carga solicitado, cola/historial sintéticos y borrador de programación offline, topología sintética y planificación de clúster offline, comparador de benchmarks sintéticos/presupuestos por pool/diagnóstico, seguridad/identidad/retención y revisión offline de recuperación, perfiles/capacidades/uso y borrador de sesión multiproveedor, navegador offline con tabs/historial/preview y revisión web, checkpoints/layout/ventanas acotados, background y virtualización parciales | 283 tests comunes y dos incrementos de pruebas del generador escritos, no ejecutados; sin compilación, selección de framework, métricas ni aceptación OS. Sin proveedor, multi-root/chat real, adjuntos, conexión, permisos, instalación, envío, compactación, Question Broker, scheduler, event store, telemetría o generación |
+| Shell de producto / editor / PTY interactiva / navegador | No iniciado | Gate F00a/F01 abierto |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
@@ -95,3 +96,6 @@ Diagnóstico Linux de CPU/RAM/red y deltas; series de benchmark con repetición,
 ## F05/F04a — terminal de laboratorio
 
 PTY humana y ANSI opt-in, cola de entrada acotada y recibo de cierre. Cierre por sesión Linux experimental; sin panel de producto, sandbox ni prueba global del árbol.
+
+
+**Estado de integración UI en PR-03:** CAS local de lectura directa; terminal humana PTY experimental GPUI opt-in; revisión de contratos de marketplace, proveedores, contexto y delegación. Las capturas/planes no constituyen sesiones ni servicios autenticados. Sin pruebas de esta integración ni aceptación comparativa de toolkit.
