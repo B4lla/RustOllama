@@ -120,3 +120,5 @@ F14 typed IPC client: four mock tests written, not executed. See docs/evidence/f
 F14 profile provisioning: three tests written, not executed. See docs/evidence/f14-claude-profile-catalog/provision.md.
 
 F14 executable-level Linux acceptance: two integration test functions written, not executed. Run cargo test -p ai-daemon --features claude-profile-lab --test claude_profile_lifecycle. See docs/evidence/f14-claude-profile-catalog/acceptance.md.
+
+F14: branch-specific native diagnostic workflow defined, not executed or passed. Cargo.lock absent at parent, no local rustc/cargo (rustup download DNS failure). Candidate lockfile artifact not accepted until reviewed. See docs/evidence/f14-claude-profile-catalog/ci.md.

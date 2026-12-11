@@ -431,3 +431,6 @@ F14 IPC: cliente tipado UI metadata-only con framing y una petición pendiente, 
 F14 objetivos principales de perfiles: alta desde cero, listado, importación privada y baja offline Linux implementados, incluso perfiles con rutas desaparecidas; no marcar producto completo hasta Windows/GUI y validación. Pendiente limpieza manual de provisión interrumpida sin borrar credenciales. Tres pruebas escritas, no ejecutadas.
 
 F14 aceptación de perfiles: dos pruebas end-to-end del binario ai-daemon en procesos independientes (alta/listado/baja y staging) escritas; ejecución Linux real y validación Windows/GUI pendientes. No se simula proveedor ni se cierra gate.
+
+### F14 validación ejecutable
+- Workflow de diagnóstico específico Linux/Windows añadido sin sustituir el gate de lockfile revisado; genera candidato sólo si falta, conserva artifact y ejecuta pruebas focalizadas. Falta ejecución real, revisión/commit de Cargo.lock y corrección de fallos que se observen. No acreditar login ni terminal mediante fixtures.
