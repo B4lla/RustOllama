@@ -14,7 +14,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write}, path::Path};
+    io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECORDS: u64 = 16384;
@@ -444,6 +444,38 @@ fn verify_path(path: &Path) -> Result<(), Error> {
         || !fs::metadata(path).map_err(|_| Error::Path)?.is_file() { return Err(Error::Path); }
     Ok(())
 }
+// Replay the entire bounded chain on the already locked handle. The
+// recovery path uses the same canonical record checks as initial open.
+fn replay_journal(file: &mut File, expected_journal: Digest)
+    -> Result<(State, Digest, u64, Option<Entry>), Error> {
+    file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
+    let mut bytes = Vec::new();
+    (&mut *file).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+    if bytes.len() as u64 > MAX_BYTES || bytes.last() != Some(&b'\n') { return Err(Error::Integrity); }
+    let mut lines = bytes[..bytes.len()-1].split(|b| *b == b'\n');
+    let raw = lines.next().ok_or(Error::Integrity)?;
+    if raw.len() > MAX_LINE { return Err(Error::Limit); }
+    let header: Header = serde_json::from_slice(raw).map_err(|_| Error::Integrity)?;
+    if header.version != 1 || header.journal != expected_journal || encoded(&header)? != raw {
+        return Err(Error::Integrity);
+    }
+    let mut tail = hash(raw);
+    let mut state = State::default();
+    let mut last = None;
+    for line in lines {
+        if line.len() > MAX_LINE { return Err(Error::Limit); }
+        let r: Record = serde_json::from_slice(line).map_err(|_| Error::Integrity)?;
+        if r.entry.previous != tail || r.checksum != hash(&encoded(&r.entry)?) || encoded(&r)? != line {
+            return Err(Error::Integrity);
+        }
+        state.apply(&r.entry).map_err(|_| Error::Integrity)?;
+        tail = r.checksum;
+        last = Some(r.entry);
+    }
+    file.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
+    Ok((state, tail, bytes.len() as u64, last))
+}
+
 /// One exclusive file lease for the principal. The caller must guarantee
 /// the path is the reviewed local journal (including parents and aliases).
 /// It is append-only, bounded and checksum chained, not tamper-proof.
@@ -456,6 +488,9 @@ pub struct Journal {
     poisoned: bool,
     // Never reconstruct live process ownership from disk after restart.
     live_parks: BTreeMap<Key, ParkIdentity>,
+    journal_id: Digest,
+    recovery_path: Option<PathBuf>,
+    last: Option<Entry>,
 }
 impl Journal {
     /// Explicit initialization only, never overwrite. The host must persist
@@ -472,36 +507,18 @@ impl Journal {
         let tail = hash(&header);
         file.write_all(&header).and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all()).map_err(|_| Error::Uncertain)?;
-        Ok(Self { file, state: State::default(), tail, length: header.len() as u64 + 1, poisoned: false, live_parks: BTreeMap::new() })
+        Ok(Self { file, state: State::default(), tail, length: header.len() as u64 + 1,
+            poisoned: false, live_parks: BTreeMap::new(), journal_id: journal,
+            recovery_path: None, last: None })
     }
     pub fn open(path: &Path, expected_journal: Digest) -> Result<Self, Error> {
         verify_path(path)?;
         if !nonzero(expected_journal) { return Err(Error::Review); }
         let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|_| Error::Io)?;
         FileExt::try_lock_exclusive(&file).map_err(|_| Error::Busy)?;
-        let mut bytes = Vec::new();
-        (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-        if bytes.len() as u64 > MAX_BYTES || bytes.last() != Some(&b'\n') { return Err(Error::Integrity); }
-        let mut lines = bytes[..bytes.len()-1].split(|b| *b == b'\n');
-        let raw = lines.next().ok_or(Error::Integrity)?;
-        if raw.len() > MAX_LINE { return Err(Error::Limit); }
-        let header: Header = serde_json::from_slice(raw).map_err(|_| Error::Integrity)?;
-        if header.version != 1 || header.journal != expected_journal || encoded(&header)? != raw {
-            return Err(Error::Integrity);
-        }
-        let mut tail = hash(raw);
-        let mut state = State::default();
-        for line in lines {
-            if line.len() > MAX_LINE { return Err(Error::Limit); }
-            let r: Record = serde_json::from_slice(line).map_err(|_| Error::Integrity)?;
-            if r.entry.previous != tail || r.checksum != hash(&encoded(&r.entry)?) || encoded(&r)? != line {
-                return Err(Error::Integrity);
-            }
-            state.apply(&r.entry).map_err(|_| Error::Integrity)?;
-            tail = r.checksum;
-        }
-        file.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
-        Ok(Self { file, state, tail, length: bytes.len() as u64, poisoned: false, live_parks: BTreeMap::new() })
+        let (state, tail, length, last) = replay_journal(&mut file, expected_journal)?;
+        Ok(Self { file, state, tail, length, poisoned: false, live_parks: BTreeMap::new(),
+            journal_id: expected_journal, recovery_path: Some(path.to_path_buf()), last })
     }
     fn healthy(&self) -> Result<(), Error> { if self.poisoned { Err(Error::Uncertain) } else { Ok(()) } }
     fn append(&mut self, now: u64, evidence: &EvidenceId, change: Change) -> Result<(), Error> {
@@ -521,6 +538,7 @@ impl Journal {
         self.file.write_all(&bytes).and_then(|_| self.file.write_all(b"\n"))
             .and_then(|_| self.file.sync_all()).map_err(|_| Error::Uncertain)?;
         self.state = candidate; self.tail = checksum; self.length = length;
+        self.recovery_path = None; self.last = None;
         self.poisoned = false; Ok(())
     }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
@@ -1049,6 +1067,84 @@ impl Journal {
         if self.anchor()? != previous { return Err(Error::Uncertain); }
         Ok(previous)
     }
+    /// Inspect a single unpublished restrictive record after reopening.
+    /// No mutation, truncation, skipped record or rollback is authorized.
+    /// Never publish a record which makes credentials or a checkpoint ready.
+    pub fn anchor_recovery_plan(&self, store: &mut impl AnchorStore)
+        -> Result<AnchorRecoveryPlan, Error> {
+        self.healthy()?;
+        if self.recovery_path.is_none() || !self.live_parks.is_empty() {
+            return Err(Error::Review);
+        }
+        let last = self.last.as_ref().ok_or(Error::State)?;
+        let previous = store.current()?;
+        let next = self.anchor()?;
+        if previous.sequence.checked_add(1) != Some(next.sequence)
+            || last.sequence != next.sequence || last.previous != previous.tail {
+            return Err(Error::Uncertain);
+        }
+        let (key, operation) = match &last.change {
+            Change::AcquireScoped { key, .. } => (key, AnchorRecoveryOperation::ScopedAcquire),
+            Change::Fence { key, .. } => (key, AnchorRecoveryOperation::Fence),
+            Change::Revoke { key, .. } => (key, AnchorRecoveryOperation::Revoke),
+            Change::RecoverScoped { key, .. } => (key, AnchorRecoveryOperation::ScopedRecovery),
+            _ => return Err(Error::Review),
+        };
+        let p = self.state.profiles.get(key).ok_or(Error::Integrity)?;
+        if key.provider != "codex" || !matches!(p.status, Status::InUse | Status::Uncertain | Status::Revoked)
+            || (operation == AnchorRecoveryOperation::ScopedAcquire
+                && (p.hold.is_none() || !self.state.scoped.contains_key(key))) {
+            return Err(Error::Review);
+        }
+        let account = AccountKey { owner: OwnerId::parse(&key.owner).map_err(|_| Error::Integrity)?,
+            provider: crate::ProviderId::parse(&key.provider).map_err(|_| Error::Integrity)?,
+            account: AccountId::parse(&key.account).map_err(|_| Error::Integrity)? };
+        Ok(AnchorRecoveryPlan { journal: self.journal_id, previous, next, account,
+            operation, generation: p.generation, profile: p.profile, status: p.status,
+            held: p.hold.is_some(), hold: p.hold.clone(),
+            record_evidence: EvidenceId::parse(&last.evidence).map_err(|_| Error::Integrity)? })
+    }
+
+    /// One-step roll-forward only, after reopening both exclusive handles
+    /// with an independently reviewed floor. The principal must prevent all
+    /// provider effects during recovery; no worker/lease is reconstructed.
+    /// The recovery authorization is durably recorded by the independent
+    /// authority before the CAS, not by adding another unpublished record.
+    pub fn recover_anchor(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &AnchorRecoveryReview, authority: &mut impl AnchorRecoveryAuthority,
+    ) -> Result<Anchor, Error> {
+        let plan = self.anchor_recovery_plan(store)?;
+        if plan != review.plan || review.floor != plan.previous
+            || now < self.state.now || review.observed_ms > now || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS {
+            return Err(Error::Review);
+        }
+        let ids = [&review.authorization, &review.floor_evidence, &review.quiescence,
+            &review.registry, &review.storage];
+        if ids.iter().enumerate().any(|(i, id)| !valid_id(id.as_str())
+            || self.state.evidence.contains(id.as_str()) || ids[..i].contains(id)) {
+            return Err(Error::Review);
+        }
+        let path = self.recovery_path.as_ref().ok_or(Error::Review)?;
+        verify_path(path)?;
+        authority.review_and_record(path, &self.file, review, now)?;
+        // Re-read the locked journal after the external review. A matching
+        // sequence alone cannot prove ancestry or a stable file handle.
+        self.poisoned = true;
+        self.file.sync_all().map_err(|_| Error::Uncertain)?;
+        let (state, tail, length, last) = replay_journal(&mut self.file, self.journal_id)?;
+        if state.sequence != plan.next.sequence || tail != plan.next.tail || length != self.length
+            || last.as_ref().map(|e| e.previous) != Some(plan.previous.tail)
+            || store.current()? != plan.previous {
+            return Err(Error::Uncertain);
+        }
+        publish_anchor(store, plan.previous, plan.next)?;
+        self.recovery_path = None;
+        self.last = None;
+        self.poisoned = false;
+        Ok(plan.next)
+    }
+
     fn publish_current(&self, store: &mut impl AnchorStore, previous: Anchor) -> Result<Anchor, Error> {
         let next = self.anchor()?;
         publish_anchor(store, previous, next)?;
@@ -1281,6 +1377,35 @@ pub(crate) fn publish_anchor(store: &mut impl AnchorStore, previous: Anchor, nex
     store.compare_and_swap(previous, next).map_err(|_| Error::Uncertain)?;
     if store.current().map_err(|_| Error::Uncertain)? != next { return Err(Error::Uncertain); }
     Ok(())
+}
+
+/// Allowlisted journal operations which cannot make a profile Ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorRecoveryOperation { ScopedAcquire, Fence, Revoke, ScopedRecovery }
+
+/// Metadata only, for the principal's independent recovery review.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnchorRecoveryPlan {
+    pub journal: Digest, pub previous: Anchor, pub next: Anchor,
+    pub account: AccountKey, pub operation: AnchorRecoveryOperation,
+    pub generation: u64, pub profile: Digest, pub status: Status,
+    pub held: bool, pub hold: Option<String>, pub record_evidence: EvidenceId,
+}
+pub struct AnchorRecoveryReview {
+    pub plan: AnchorRecoveryPlan, pub floor: Anchor,
+    pub observed_ms: u64, pub expires_ms: u64,
+    pub authorization: EvidenceId, pub floor_evidence: EvidenceId,
+    pub quiescence: EvidenceId, pub registry: EvidenceId, pub storage: EvidenceId,
+}
+pub trait AnchorRecoveryAuthority {
+    /// Verify the actual protected journal handle/path, independent monotonic
+    /// floor, exact journal record and registry state, and global quiescence
+    /// (old epoch retired, no outstanding effects or workers, all admissions
+    /// disabled during recovery). Persist the exact authorization and its
+    /// independent evidence IDs before returning. Reject replays; never
+    /// implement this with a caller-provided bool or the journal itself.
+    fn review_and_record(&mut self, journal_path: &Path, journal_file: &File,
+        review: &AnchorRecoveryReview, now: u64) -> Result<(), Error>;
 }
 
 /// A principal-owned binding for a single scoped journal claim. The
