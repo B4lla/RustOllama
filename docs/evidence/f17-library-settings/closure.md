@@ -6,3 +6,5 @@ Tres pruebas Rust escritas, no ejecutadas; fixture instala fragmento únicamente
 ```sh
 cargo test --locked -p ai-persistence library_settings
 ```
+
+Preparación de traslado físico implementada en model-store relocation: copia no destructiva verificada, no modifica binding inmutable. El host debe coordinar consumidores, DB y switch autoritativo antes de usar destino; no se autoriza doble biblioteca activa ni se libera origen.

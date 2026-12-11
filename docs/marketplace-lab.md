@@ -112,3 +112,7 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Adquisición de un artefacto público por pasos
 
 `model-store-probe acquire ROOT CONFIG_JSON` (feature download-http-lab; terminal interactiva) usa la configuración documentada en `--help`. Ejemplo de query: `{\"HfRevision\":{\"repo\":\"publisher/model\",\"revision\":\"<commit SHA-1 completo>\"}}` o `{\"OllamaManifest\":{\"namespace\":\"library\",\"model\":\"model\",\"tag\":\"tag\"}}`. Requiere evidencia independiente, licencia, artefacto exacto, límites de cuota y allowlist de dominios explícitos. Repite con misma configuración para avanzar hasta max_ranges por sesión; `publish:true` requiere aprobación separada al completar. No soporta auth privada, Xet nativo ni resume automático de estado incierto. No se ejecutó ni validó en este incremento.
+
+## Preparación de cambio de almacenamiento
+
+`model-store-probe copy-library SOURCE DEST OWNER_HASH LIBRARY_HASH MAX_ITEMS MAX_BYTES MIN_FREE_BYTES NONCE_SHA` revisa y copia una biblioteca privada a destino vacío/subconjunto exacto, bajo ambos locks, preservando manifests y tags. Terminal interactiva; origen intacto, ningún cambio de binding. Requiere consumidores externos quiescentes, no staging/descargas activos ni ledger GC; se permite nueva revisión de copia parcial tras fallo. El cambio efectivo de ubicación requiere autoridad host/PR #1.

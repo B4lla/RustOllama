@@ -10,3 +10,7 @@ cargo generate-lockfile
 cargo test --locked -p ai-model-store --test storage
 cargo test --locked -p ai-model-store --test download
 ```
+
+## Preparación de traslado de biblioteca
+
+`Store::preview_relocation` y `Review::apply` copian una biblioteca privada quiescente a destino existente vacío o subconjunto exacto, con ambos locks, identidad de biblioteca conservada, inventario/raíces/TTL y cuota explícitos. Publica blobs/manifests/tags por orden con hash, fsync y no-clobber; verifica contenido de archivos ya presentes, conserva originales e historial. Rechaza staging/descargas no vacíos, GC, rutas solapadas y objetos desconocidos. Fallo deja copia parcial inerte para nueva revisión; no cambia binding ni prueba ausencia de consumidores externos. CLI copy-library exige aprobación interactiva. Sin compilación/validación manual.
