@@ -375,3 +375,300 @@ async fn explicit_scheduled_batch_waits_for_near_window_and_never_replays_expire
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn expired_only_backlog_drains_multiple_batches_and_cli_is_observational() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    for n in 0..129 {
+        db.schedule_check_job(
+            &JobId::parse(&format!("expired-{n:03}"))?,
+            100,
+            CheckWindow {
+                not_before_ms: 200,
+                expires_ms: 300,
+            },
+        )
+        .await?;
+    }
+    db.close().await;
+    let view = daemon("lab-check-queue", dir.path()).await?;
+    assert!(view.status.success());
+    assert!(String::from_utf8(view.stdout)?.contains(
+        "queued=129 running=0 unscheduled=0 due=0 future=0 expired=129 dispatch_pending=false"
+    ));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.queued, 129);
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(output.contains("maintenance completed=0 pending=false"));
+    assert!(output.contains("expired_cancelled=129 expired_remaining=false queued_total=0"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 129);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_cli_and_candidate_exclude_cancelled_without_claiming() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let pending = JobId::parse("pending")?;
+    let cancelled = JobId::parse("cancelled")?;
+    db.queue_check_job(&pending, 100).await?;
+    db.queue_check_job(&cancelled, 50).await?;
+    db.cancel_check_job(&cancelled, 150).await?;
+    db.close().await;
+    let output = daemon("lab-check-queue", dir.path()).await?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("candidate_job=pending"));
+    let output = daemon("lab-list-pending-check-jobs", dir.path()).await?;
+    assert!(output.status.success());
+    let listing = String::from_utf8(output.stdout)?;
+    assert!(listing.contains("job=pending state=queued"));
+    assert!(!listing.contains("job=cancelled"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(
+        db.check_job_status(&pending)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_cli_admission_cancellation_and_detail_inventory() -> TestResult {
+    async fn call(
+        dir: &std::path::Path,
+        command: &str,
+        args: &[&str],
+    ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(timeout(
+            Duration::from_secs(20),
+            Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+                .arg(command)
+                .arg(dir)
+                .args(args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    }
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.close().await;
+    assert!(
+        call(dir.path(), "lab-queue-check-batch", &["a", "b"])
+            .await?
+            .status
+            .success()
+    );
+    assert!(
+        !call(dir.path(), "lab-queue-check-batch", &["c", "a"])
+            .await?
+            .status
+            .success()
+    );
+    assert!(
+        !call(dir.path(), "lab-cancel-check-batch", &["a", "b"])
+            .await?
+            .status
+            .success()
+    );
+    assert!(
+        !call(
+            dir.path(),
+            "lab-cancel-check-batch",
+            &["--confirm", "a", "missing"]
+        )
+        .await?
+        .status
+        .success()
+    );
+    let output = call(dir.path(), "lab-check-details", &["pending"]).await?;
+    assert!(output.status.success());
+    let listing = String::from_utf8(output.stdout)?;
+    assert!(listing.contains("job=a state=queued") && listing.contains("job=b state=queued"));
+    assert!(!listing.contains("job=c"));
+    assert!(
+        call(
+            dir.path(),
+            "lab-cancel-check-batch",
+            &["--confirm", "a", "b"]
+        )
+        .await?
+        .status
+        .success()
+    );
+    let output = call(dir.path(), "lab-check-details", &["pending"]).await?;
+    assert!(output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("state=queued"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 2);
+    assert_eq!(db.summarize_check_jobs().await?.queued, 0);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervisor_rejects_future_projection_without_expiring_old_windows() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let expired = JobId::parse("expired")?;
+    let future = JobId::parse("future-projection")?;
+    db.schedule_check_job(
+        &expired,
+        100,
+        CheckWindow {
+            not_before_ms: 200,
+            expires_ms: 300,
+        },
+    )
+    .await?;
+    db.queue_check_job(&future, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(!output.status.success());
+    let db = Instance::open(dir.path()).await?;
+    for id in [&expired, &future] {
+        assert_eq!(
+            db.check_job_status(id)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .state,
+            CheckJobState::Queued
+        );
+        assert_eq!(
+            db.check_job_history(id)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .len(),
+            1
+        );
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervisor_reopens_interrupted_claim_without_retry() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let interrupted = JobId::parse("interrupted")?;
+    let next = JobId::parse("next")?;
+    db.queue_check_job(&interrupted, 100).await?;
+    db.queue_check_job(&next, 101).await?;
+    let mut observations = 0;
+    assert!(matches!(
+        db.run_check_job_guarded(&interrupted, |_| {
+            observations += 1;
+            if observations == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::MaintenanceClock)
+            }
+        })
+        .await,
+        Err(StoreError::MaintenanceClock)
+    ));
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout)?;
+    assert!(report.contains("unknown_maintenance_jobs=1"));
+    assert!(report.contains("maintenance completed=1 pending=false"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(
+        db.check_job_status(&interrupted)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Unknown
+    );
+    assert_eq!(
+        db.check_job_status(&next)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Passed
+    );
+    let history = db.check_job_history(&interrupted).await?;
+    db.close().await;
+    assert!(
+        daemon("lab-supervise-maintenance", dir.path())
+            .await?
+            .status
+            .success()
+    );
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_history(&interrupted).await?, history);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_expiry_and_direct_claim_reject_future_projection() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let expired = JobId::parse("expired")?;
+    let ready = JobId::parse("ready")?;
+    db.schedule_check_job(
+        &expired,
+        100,
+        CheckWindow {
+            not_before_ms: 200,
+            expires_ms: 300,
+        },
+    )
+    .await?;
+    db.queue_check_job(&ready, 100).await?;
+    db.queue_check_job(&JobId::parse("future-floor")?, i64::MAX as u64)
+        .await?;
+    db.close().await;
+    assert!(
+        !daemon("lab-expire-check-windows", dir.path())
+            .await?
+            .status
+            .success()
+    );
+    let output = timeout(
+        Duration::from_secs(20),
+        Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg("run-check-job")
+            .arg(dir.path())
+            .arg("ready")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(!output.status.success());
+    let db = Instance::open(dir.path()).await?;
+    for id in [&expired, &ready] {
+        assert_eq!(
+            db.check_job_status(id)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .state,
+            CheckJobState::Queued
+        );
+        assert_eq!(
+            db.check_job_history(id)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .len(),
+            1
+        );
+    }
+    db.close().await;
+    Ok(())
+}

@@ -1,6 +1,12 @@
 //! F10 laboratory: exact-scope metadata catalog and explicit, hash-bound loading.
 //! Host parses/validates portable SKILL.md frontmatter outside this module.
 //! No file access, script execution, automatic activation, or authority changes.
+pub mod instructions;
+#[cfg(feature = "skill-studio-lab")]
+pub mod library;
+#[cfg(feature = "skill-studio-lab")]
+pub mod studio;
+
 use ai_tool_broker::Scope;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

@@ -17,6 +17,9 @@ try {
     Invoke-Checked cargo @('fmt', '--all', '--', '--check')
     Invoke-Checked cargo @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
     Invoke-Checked cargo @('test', '--workspace', '--locked')
+    # Match Linux: explicitly exercise the opt-in F06 adapter combination.
+    Invoke-Checked cargo @('test', '--locked', '-p', 'ai-agent-core', '--features', 'agent-history-lab,agent-manual-tools-lab,agent-resident-lab')
+    Invoke-Checked cargo @('clippy', '--locked', '-p', 'ai-agent-core', '--features', 'agent-history-lab,agent-manual-tools-lab,agent-resident-lab', '--all-targets', '--', '-D', 'warnings')
     Invoke-Checked cargo @('build', '--workspace', '--release', '--locked')
     Invoke-Checked cargo @('tree', '--locked', '-e', 'features')
     Invoke-Checked cargo @('run', '--locked', '-p', 'ai-cli', '--', 'doctor', '--json')
