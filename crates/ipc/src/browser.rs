@@ -38,6 +38,8 @@ pub enum Operation {
     Fragment = 23,
     PreviewFrame = 24,
     StaticFrame = 25,
+    ReviewLines = 26,
+    ReviewFragment = 27,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]
@@ -106,8 +108,8 @@ pub fn validate_request(request: &Request) -> Result<Operation, ControlError> {
         return Err(ControlError::Invalid);
     }
     let needs_tab = matches!(op, Operation::SelectTab | Operation::CloseTab);
-    let needs_index = matches!(op, Operation::SelectResult | Operation::OpenResult | Operation::Fragment);
-    let needs_page = matches!(op, Operation::Page | Operation::Excerpt);
+    let needs_index = matches!(op, Operation::SelectResult | Operation::OpenResult | Operation::Fragment | Operation::ReviewFragment);
+    let needs_page = matches!(op, Operation::Page | Operation::Excerpt | Operation::ReviewLines);
     let needs_query = matches!(op, Operation::Find | Operation::Fragments);
     let needs_local = matches!(op, Operation::ImportLocal | Operation::ReloadLocal);
     let needs_receipt = matches!(op, Operation::ImportPage | Operation::ImportSearch | Operation::ReloadPage | Operation::ReloadSearch | Operation::OpenResult | Operation::ImportLocal | Operation::ReloadLocal);

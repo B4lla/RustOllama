@@ -379,15 +379,7 @@ mod operator {
     pub fn confirm_context(
         exe: &OsStr, sha: &OsStr, review: ai_context_engine::browser_session::HumanReview<'_>,
     ) -> io::Result<bool> {
-        if review.payload.len() > 96 * 1024 || digest(review.payload) != review.payload_sha256 {
-            return Err(failure("invalid context review payload"));
-        }
-        let fingerprint = hex(review.request.fingerprint);
-        let payload = hex(review.payload_sha256);
-        let snapshot = hex(review.ledger_snapshot);
-        let reply = helper_with_input(exe, sha, &["--context-confirm", &fingerprint, &payload, &snapshot],
-            128, Duration::from_secs(45), Some(review.payload))?;
-        Ok(reply == format!("APPROVED {fingerprint}\n").as_bytes())
+        ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe,sha)?.confirm(review)
     }
 
     fn fetch_source(

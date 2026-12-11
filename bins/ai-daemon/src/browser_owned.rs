@@ -1,12 +1,18 @@
 //! Windows process-owned offline browser session over inherited pipes.
 //! No public endpoint, persistent owner mapping, or authentication claim.
-use ai_context_engine::{Binding,Budget,browser_session::BrowserContext};
+use ai_context_engine::{Activity,Binding,Budget,browser_session::BrowserContext,native_browser_confirmation::NativeConfirmation};
 use ai_domain::{ConversationId,OwnerId,WorkspaceId};
 use ai_ipc::browser::{self,Code,Operation,Reply};
-use ai_tool_broker::{Scope,web_policy::browser::{local_view::digest,reviewed::workbench::Workbench}};
+use ai_tool_broker::{Action,Decision,Policy,Rule,Scope,web_policy::browser::{local_view::digest,reviewed::workbench::{ContextSelection,Workbench}}};
+use std::time::Instant;
 use std::io::{self,Read,Write};
 
-pub fn run(mut input: impl Read, mut output: impl Write) -> Result<(),Box<dyn std::error::Error>> {
+pub fn run(input: impl Read, output: impl Write) -> Result<(),Box<dyn std::error::Error>> {
+    run_with_confirmation(input,output,None)
+}
+
+pub fn run_with_confirmation(mut input: impl Read, mut output: impl Write, confirmation: Option<NativeConfirmation>) -> Result<(),Box<dyn std::error::Error>> {
+    let started=Instant::now();
     let scope=Scope { owner:OwnerId::parse("owned-windows-lab")?,
         workspace:WorkspaceId::parse("owned-browser")?,project:None,
         conversation:Some(ConversationId::parse("owned-session")?) };
@@ -31,13 +37,30 @@ pub fn run(mut input: impl Read, mut output: impl Write) -> Result<(),Box<dyn st
             } else {
                 attached=true;
                 last_sequence=request.sequence;
-                Ok((0,br#"{"type":"browser_attached","mode":"owned_offline","network_authorized":false,"approval_authorized":false}"#.to_vec()))
+                Ok((0,serde_json::to_vec(&serde_json::json!({"type":"browser_attached","mode":"owned_offline","network_authorized":false,"approval_authorized":confirmation.is_some()}))?))
             }
         } else if op==Operation::Attach || request.handle!=1 || request.sequence<=last_sequence {
             Err(io::Error::other("invalid owned request"))
         } else {
             last_sequence=request.sequence;
-            let result=crate::browser_operations::apply(&mut workbench,&mut context,&scope,op,&request);
+            let result=if matches!(op,Operation::ReviewLines | Operation::ReviewFragment) {
+                (|| {
+                    let helper=confirmation.as_ref().ok_or_else(||io::Error::other("human review disabled"))?;
+                    let selection=if op==Operation::ReviewLines {
+                        ContextSelection::Lines {start:request.start as usize,count:request.count as usize}
+                    } else {ContextSelection::Fragment(request.tab as usize)};
+                    let policy=Policy::new(vec![Rule {scope:scope.clone(),action:Action::Read,decision:Decision::Ask,fingerprint:None}]);
+                    let clock=||u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let id=context.review_and_append(&mut workbench,&scope,request.revision,selection,
+                        digest(b"f11-owned-local-ask-v1"),&policy,Activity::Idle,clock,|r|helper.confirm(r))?;
+                    let (revision,bytes)=crate::browser_operations::apply(&mut workbench,&mut context,&scope,Operation::ContextInventory,&request)?;
+                    let mut inventory:serde_json::Value=serde_json::from_slice(&bytes)?;
+                    inventory["added"]=serde_json::json!(id);
+                    Ok((revision,serde_json::to_vec(&inventory)?))
+                })()
+            } else {
+                crate::browser_operations::apply(&mut workbench,&mut context,&scope,op,&request)
+            };
             close=result.is_ok() && op==Operation::Close;
             result
         };
