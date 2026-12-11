@@ -324,3 +324,93 @@ mod vault_tests {
         assert_eq!(v::LogStatus::Suppressed.public_message(),"credential-bearing output suppressed");
     }
 }
+
+mod durable_vault_tests {
+    use super::*;
+    use ai_provider_gateway::credential_vault::{self as v, journal as j};
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct Store(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
+    impl v::OsStore for Store {
+        fn read(&mut self, target: &str) -> Result<Vec<u8>, v::BackendError> {
+            self.0.borrow().get(target).cloned().ok_or(v::BackendError::NotFound)
+        }
+        fn write(&mut self, target: &str, value: &[u8]) -> Result<(), v::BackendError> {
+            self.0.borrow_mut().insert(target.to_owned(), value.to_vec()); Ok(())
+        }
+        fn delete(&mut self, target: &str) -> Result<(), v::BackendError> {
+            self.0.borrow_mut().remove(target).map(|_| ()).ok_or(v::BackendError::NotFound)
+        }
+    }
+    async fn pool() -> sqlx::SqlitePool {
+        let p=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f12a-f19e-credential-broker/credential-journal-candidate.sql"))
+            .execute(&p).await.unwrap();
+        p
+    }
+    fn journal(p: &sqlx::SqlitePool) -> j::SqliteJournal { j::SqliteJournal::new(p.clone(),scope("chat").owner) }
+    fn slot(a: &c::Access) -> v::Slot {
+        v::Slot { locator: a.credential.id, generation: 1, account: a.credential.account.clone(), purpose: v::Purpose::Git, expires_ms: 100 }
+    }
+    fn secret() -> v::Secret { v::Secret::from_bytes(b"fixture-only-secret".to_vec()).unwrap() }
+
+    #[tokio::test]
+    async fn restore_active_slot_and_cas_rejects_stale_writer() {
+        let p=pool().await;let store=Store::default();let a=access();let s=slot(&a);
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        assert!(j::DurableVault::initialize(store.clone(),journal(&p),0).await.is_err());
+        vault.create(1,s.clone(),secret(),true).await.unwrap();
+        assert_eq!(vault.revision(),2);
+        let mut stale=j::DurableVault::open(store.clone(),journal(&p),2,1).await.unwrap();
+        assert!(stale.is_current(&a.credential,1));
+        assert!(j::DurableVault::open(store.clone(),journal(&p),1,1).await.is_err());
+        let mut b=broker();
+        vault.remove(2,&mut b,&s,true).await.unwrap();
+        let mut next=s.clone();next.generation=2;next.locator=[44;32];next.account=account("other");
+        assert_eq!(stale.create(3,next,secret(),true).await,Err(j::Error::Stale));
+        assert!(store.0.borrow().is_empty());
+        let loaded=j::DurableVault::open(store,journal(&p),4,3).await.unwrap();
+        assert_eq!(loaded.state(&s),Some(v::State::Deleted));
+    }
+
+    #[tokio::test]
+    async fn crash_after_use_holds_every_account_until_quarantine() {
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let s=slot(&a);
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        vault.create(1,s.clone(),secret(),true).await.unwrap();
+        let mut b=broker();let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+        vault.use_secret(4,&mut b,&d,&l,|bytes| {assert_eq!(bytes,b"fixture-only-secret");Ok(())}).await.unwrap();
+        assert_eq!(vault.finish_use(&b,&g).await,Err(j::Error::Recovery));
+        let snapshot:String=sqlx::query_scalar("SELECT snapshot FROM credential_registry").fetch_one(&p).await.unwrap();
+        assert!(!snapshot.contains("fixture-only-secret"));
+        let revision=vault.revision();drop(vault);drop(b);
+        let mut recovered=j::DurableVault::open(store.clone(),journal(&p),revision,5).await.unwrap();
+        assert_eq!(recovered.pending(),Some(j::IntentKind::Use));
+        assert!(!recovered.is_current(&a.credential,5));
+        assert_eq!(recovered.quarantine_recovered(5,ev("recovery"),true,false,true,true).await,Err(j::Error::Recovery));
+        recovered.quarantine_recovered(5,ev("recovery"),true,true,true,true).await.unwrap();
+        assert_eq!(recovered.state(&s),Some(v::State::Revoked));
+        assert!(!recovered.is_current(&a.credential,5));
+        let mut fresh=broker();recovered.remove(6,&mut fresh,&s,true).await.unwrap();
+        assert!(store.0.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_use_clears_intent_and_stale_or_wrong_owner_are_denied() {
+        let p=pool().await;let store=Store::default();let a=access();let l=live(&a);let s=slot(&a);
+        let mut vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        let mut wrong=s.clone();wrong.account.owner=OwnerId::parse("different").unwrap();
+        assert_eq!(vault.create(1,wrong,secret(),true).await,Err(j::Error::Invalid));
+        vault.create(1,s,secret(),true).await.unwrap();
+        let mut b=broker();let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+        vault.use_secret(4,&mut b,&d,&l,|_|Ok(())).await.unwrap();
+        b.finish(5,d,result(g),&l).unwrap();
+        vault.finish_use(&b,&g).await.unwrap();
+        assert!(vault.is_current(&a.credential,5));
+        assert!(j::DurableVault::open(store.clone(),journal(&p),4,3).await.is_err());
+        let loaded=j::DurableVault::open(store,journal(&p),4,5).await.unwrap();
+        assert!(loaded.is_current(&a.credential,5));
+    }
+}

@@ -10,6 +10,10 @@ license.workspace = true
 ai-domain = { path = "../domain" }
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

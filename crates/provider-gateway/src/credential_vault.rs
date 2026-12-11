@@ -1,7 +1,9 @@
 //! Principal-only credential lifecycle. No IPC or worker-facing secret API.
 //! The backend must use an authenticated, non-roaming OS store. No default
-//! backend or plaintext fallback is supplied. Registry is not durable yet.
-use crate::{AccountKey, credential_broker::{self as broker, Broker, CredentialRef, Dispatch, Hash, Live, Service}};
+//! backend or plaintext fallback is supplied. Use journal::DurableVault for
+//! metadata journaling; Vault::new is an isolated volatile laboratory.
+pub mod journal;
+use crate::{AccountKey, credential_broker::{ Broker, CredentialRef, Dispatch, Hash, Live, Service}};
 use std::{collections::BTreeMap, fmt};
 
 const MAX_SLOTS: usize = 4096;

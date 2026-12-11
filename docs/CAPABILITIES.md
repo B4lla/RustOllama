@@ -56,6 +56,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Claude Agent SDK | Contrato host-side de query API, permiso, correlación, cancelación y uso | 14 tests escritos; sin Rust, SDK, sidecar, login ni autorización efectiva |
 | Credential Broker F12a/F19e | Operaciones tipadas y grants por node/job/account/target, A2, revocación y auditoría metadata | 16 pruebas escritas, no ejecutadas; sin vault, mTLS, Git, proveedor ni permisos efectivos |
 | Custodia local de credenciales | Registro in-memory, contrato OsStore, acceso one-shot con Dispatch, expiración, revocación antes de borrar, logs de estado fijo | 5 tests de fixture escritos; backend OS, consumidores, persistencia y ejecución pendientes |
+| Journal SQLite de credenciales | Candidato CAS owner/revisión, intención previa, bloqueo y cuarentena de efectos inciertos | 3 tests SQLx de fixture escritos; migración integrada, ancla, backend y validación pendientes |
 | Otros proveedores / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |

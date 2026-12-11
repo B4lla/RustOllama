@@ -1,0 +1,342 @@
+//! SQLite metadata journal for local credential effects. The host supplies
+//! its already leased, private pool and authenticated owner/expected revision.
+//! The candidate migration is deliberately not auto-applied by this module.
+//! No secret bytes or grant nonce are serialized here.
+use super::{Broker, CredentialRef, Dispatch, Hash, Live, OsStore, Purpose, Record, Secret, Slot, State, Vault, MAX_SLOTS};
+use crate::{AccountId, AccountKey, ProviderId, credential_broker::{Grant, Phase}};
+use ai_domain::{EvidenceId, OwnerId};
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Vault(super::Error), Storage, Stale, Invalid, Busy, Recovery, Poisoned }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentKind { Create, Use, Delete }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind { Git, Connector, NativeProvider }
+
+impl From<Purpose> for Kind {
+    fn from(p: Purpose) -> Self {
+        match p { Purpose::Git => Self::Git, Purpose::Connector => Self::Connector, Purpose::NativeProvider => Self::NativeProvider }
+    }
+}
+impl From<Kind> for Purpose {
+    fn from(p: Kind) -> Self {
+        match p { Kind::Git => Self::Git, Kind::Connector => Self::Connector, Kind::NativeProvider => Self::NativeProvider }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotWire {
+    locator: Hash,
+    generation: u64,
+    owner: String,
+    provider: String,
+    account: String,
+    purpose: Kind,
+    expires_ms: u64,
+}
+
+impl From<&Slot> for SlotWire {
+    fn from(s: &Slot) -> Self {
+        Self { locator: s.locator, generation: s.generation, owner: s.account.owner.as_str().to_owned(),
+            provider: s.account.provider.as_str().to_owned(), account: s.account.account.as_str().to_owned(),
+            purpose: s.purpose.into(), expires_ms: s.expires_ms }
+    }
+}
+impl SlotWire {
+    fn checked(&self, owner: &OwnerId) -> Result<Slot, Error> {
+        if self.owner != owner.as_str() || self.locator == [0; 32] || self.generation == 0 || self.expires_ms == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(Slot { locator: self.locator, generation: self.generation,
+            account: AccountKey { owner: owner.clone(), provider: ProviderId::parse(&self.provider).map_err(|_| Error::Invalid)?,
+                account: AccountId::parse(&self.account).map_err(|_| Error::Invalid)? },
+            purpose: self.purpose.into(), expires_ms: self.expires_ms })
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status { Pending, Active, Revoked, Uncertain, Deleted }
+impl From<State> for Status {
+    fn from(s: State) -> Self {
+        match s { State::Pending => Self::Pending, State::Active => Self::Active, State::Revoked => Self::Revoked,
+            State::Uncertain => Self::Uncertain, State::Deleted => Self::Deleted }
+    }
+}
+impl From<Status> for State {
+    fn from(s: Status) -> Self {
+        match s { Status::Pending => Self::Pending, Status::Active => Self::Active, Status::Revoked => Self::Revoked,
+            Status::Uncertain => Self::Uncertain, Status::Deleted => Self::Deleted }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row { slot: SlotWire, state: Status }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent { kind: IntentKind, slot: SlotWire }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    clock_ms: u64,
+    rows: Vec<Row>,
+    pending: Option<Intent>,
+    last_recovery: Option<String>,
+}
+
+impl Snapshot {
+    fn from_vault<B>(vault: &Vault<B>, pending: Option<Intent>, last_recovery: Option<String>) -> Self {
+        Self { version: 1, clock_ms: vault.now,
+            rows: vault.records.values().map(|r| Row { slot: (&r.slot).into(), state: r.state.into() }).collect(),
+            pending, last_recovery }
+    }
+
+    fn validate(&self, owner: &OwnerId) -> Result<BTreeMap<Hash, Record>, Error> {
+        if self.version != 1 || self.rows.len() > MAX_SLOTS { return Err(Error::Invalid); }
+        if let Some(id) = &self.last_recovery { EvidenceId::parse(id).map_err(|_| Error::Invalid)?; }
+        let mut records = BTreeMap::new();
+        let mut generations = BTreeSet::new();
+        let mut live_accounts = BTreeSet::new();
+        let key = |slot: &SlotWire| (slot.provider.clone(), slot.account.clone(), match slot.purpose {
+            Kind::Git => 0u8, Kind::Connector => 1, Kind::NativeProvider => 2 });
+        for row in &self.rows {
+            let slot = row.slot.checked(owner)?;
+            let state: State = row.state.into();
+            let account = key(&row.slot);
+            if !generations.insert((account.clone(), slot.generation)) || (state != State::Deleted && !live_accounts.insert(account)) {
+                return Err(Error::Invalid);
+            }
+            if state == State::Pending && self.pending.is_none() { return Err(Error::Invalid); }
+            if records.insert(slot.locator, Record { slot, state }).is_some() { return Err(Error::Invalid); }
+        }
+        for r in records.values().filter(|r| r.state != State::Deleted) {
+            if records.values().any(|other| other.slot.account == r.slot.account && other.slot.purpose == r.slot.purpose
+                && other.slot.generation > r.slot.generation) { return Err(Error::Invalid); }
+        }
+        if let Some(intent) = &self.pending {
+            let s = intent.slot.checked(owner)?;
+            match records.get(&s.locator) {
+                Some(r) if r.slot == s && r.state != State::Deleted => {},
+                None if intent.kind == IntentKind::Create && records.len() < MAX_SLOTS
+                    && !live_accounts.contains(&key(&intent.slot))
+                    && !records.values().any(|r| r.slot.account == s.account && r.slot.purpose == s.purpose
+                        && r.slot.generation >= s.generation) => {},
+                _ => return Err(Error::Invalid),
+            }
+        }
+        Ok(records)
+    }
+
+    fn encode(&self, owner: &OwnerId) -> Result<String, Error> {
+        self.validate(owner)?;
+        let value = serde_json::to_string(self).map_err(|_| Error::Invalid)?;
+        if value.len() > MAX_SNAPSHOT { return Err(Error::Invalid); }
+        Ok(value)
+    }
+
+    fn decode(value: &str, owner: &OwnerId) -> Result<Self, Error> {
+        if value.len() > MAX_SNAPSHOT { return Err(Error::Invalid); }
+        let snapshot: Self = serde_json::from_str(value).map_err(|_| Error::Invalid)?;
+        snapshot.validate(owner)?;
+        Ok(snapshot)
+    }
+}
+
+/// A single owner-scoped row. The DB lease, owner identity and rollback
+/// anchor must come from the trusted F01 host, not from caller/IPC data.
+pub struct SqliteJournal { pool: SqlitePool, owner: OwnerId }
+
+impl SqliteJournal {
+    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner } }
+
+    async fn load(&self) -> Result<(u64, Snapshot), Error> {
+        // Bound the fetched payload even for a corrupt database.
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT revision,snapshot FROM credential_registry WHERE owner_id=? AND length(CAST(snapshot AS BLOB))<=?")
+            .bind(self.owner.as_str()).bind(MAX_SNAPSHOT as i64).fetch_optional(&self.pool).await.map_err(|_| Error::Storage)?;
+        let (revision, value) = row.ok_or(Error::Invalid)?;
+        Ok((u64::try_from(revision).map_err(|_| Error::Invalid)?, Snapshot::decode(&value, &self.owner)?))
+    }
+
+    async fn insert(&self, snapshot: &Snapshot) -> Result<(), Error> {
+        let value = snapshot.encode(&self.owner)?;
+        let result = sqlx::query("INSERT INTO credential_registry(owner_id,revision,snapshot) VALUES (?,0,?) ON CONFLICT(owner_id) DO NOTHING")
+            .bind(self.owner.as_str()).bind(value).execute(&self.pool).await.map_err(|_| Error::Storage)?;
+        if result.rows_affected() != 1 { return Err(Error::Stale); }
+        Ok(())
+    }
+
+    async fn save(&self, expected: u64, snapshot: &Snapshot) -> Result<u64, Error> {
+        let expected = i64::try_from(expected).map_err(|_| Error::Invalid)?;
+        let next = expected.checked_add(1).ok_or(Error::Invalid)?;
+        let value = snapshot.encode(&self.owner)?;
+        let result = sqlx::query("UPDATE credential_registry SET revision=?,snapshot=? WHERE owner_id=? AND revision=?")
+            .bind(next).bind(value).bind(self.owner.as_str()).bind(expected).execute(&self.pool).await.map_err(|_| Error::Storage)?;
+        if result.rows_affected() != 1 { return Err(Error::Stale); }
+        Ok(next as u64)
+    }
+}
+
+/// Serialized local owner only. A durable intent precedes each OS effect.
+/// One unresolved intent blocks all new effects, including account changes.
+/// No automatic replay, no automatic recovery of in-flight use.
+pub struct DurableVault<B> {
+    vault: Vault<B>,
+    journal: SqliteJournal,
+    revision: u64,
+    pending: Option<Intent>,
+    live_grant: Option<Grant>,
+    last_recovery: Option<String>,
+    poisoned: bool,
+    recovered: bool,
+}
+
+impl<B: OsStore> DurableVault<B> {
+    /// Explicit provisioning only. An existing row is never overwritten.
+    pub async fn initialize(backend: B, journal: SqliteJournal, now: u64) -> Result<Self, Error> {
+        let vault = Vault::new(backend, now);
+        journal.insert(&Snapshot::from_vault(&vault, None, None)).await?;
+        Ok(Self { vault, journal, revision: 0, pending: None, live_grant: None, last_recovery: None, poisoned: false, recovered: false })
+    }
+
+    /// The expected revision must be obtained from a trusted external
+    /// checkpoint; reading it from the same DB cannot detect rollback.
+    /// F01 still needs to provide a durable authenticated anchor.
+    pub async fn open(backend: B, journal: SqliteJournal, expected_revision: u64, now: u64) -> Result<Self, Error> {
+        let (revision, snapshot) = journal.load().await?;
+        if revision != expected_revision || now < snapshot.clock_ms { return Err(Error::Stale); }
+        let records = snapshot.validate(&journal.owner)?;
+        Ok(Self { vault: Vault { backend, now, records }, journal, revision, pending: snapshot.pending,
+            live_grant: None, last_recovery: snapshot.last_recovery, poisoned: false, recovered: true })
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn pending(&self) -> Option<IntentKind> { self.pending.as_ref().map(|i| i.kind) }
+    pub fn state(&self, slot: &Slot) -> Option<State> { self.vault.state(slot) }
+    pub fn is_current(&self, credential: &CredentialRef, now: u64) -> bool {
+        !self.poisoned && self.pending.is_none() && credential.account.owner == self.journal.owner
+            && self.vault.is_current(credential, now)
+    }
+
+    fn ready(&mut self, now: u64, slot: &Slot) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if self.pending.is_some() { return Err(Error::Busy); }
+        if slot.account.owner != self.journal.owner { return Err(Error::Invalid); }
+        self.vault.advance(now).map_err(Error::Vault)
+    }
+
+    async fn persist(&mut self) -> Result<(), Error> {
+        let snapshot = Snapshot::from_vault(&self.vault, self.pending.clone(), self.last_recovery.clone());
+        // A cancelled async save can have committed. Poison before the await;
+        // never reuse this instance after a cancelled/ambiguous commit.
+        self.poisoned = true;
+        self.revision = self.journal.save(self.revision, &snapshot).await?;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    async fn begin(&mut self, kind: IntentKind, slot: &Slot) -> Result<(), Error> {
+        self.recovered = false;
+        self.pending = Some(Intent { kind, slot: slot.into() });
+        self.persist().await
+    }
+
+    async fn clear(&mut self) -> Result<(), Error> {
+        self.pending = None;
+        self.live_grant = None;
+        self.persist().await
+    }
+
+    pub async fn create(&mut self, now: u64, slot: Slot, secret: Secret, confirmed: bool) -> Result<(), Error> {
+        self.ready(now, &slot)?;
+        if !confirmed || !slot.valid(now) || self.vault.records.contains_key(&slot.locator)
+            || self.vault.records.len() >= MAX_SLOTS
+            || self.vault.records.values().any(|r| r.slot.account == slot.account && r.slot.purpose == slot.purpose
+                && (r.state != State::Deleted || r.slot.generation >= slot.generation)) {
+            return Err(Error::Invalid);
+        }
+        self.begin(IntentKind::Create, &slot).await?;
+        match self.vault.create(now, slot, secret, true) {
+            Ok(()) => self.clear().await,
+            Err(error) => {
+                // Initial snapshot retains the intent even if the OS wrote
+                // successfully but returned an error. Reconcile, never retry.
+                Err(Error::Vault(error))
+            }
+        }
+    }
+
+    pub async fn use_secret(&mut self, now: u64, broker: &mut Broker, dispatch: &Dispatch, live: &Live,
+        consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), Error> {
+        let reference = &dispatch.access().credential;
+        let slot = self.vault.records.get(&reference.id).ok_or(Error::Invalid)?.slot.clone();
+        self.ready(now, &slot)?;
+        if !self.vault.is_current(reference, now) { return Err(Error::Invalid); }
+        broker.revalidate(now, dispatch, live).map_err(|_| Error::Vault(super::Error::Broker))?;
+        self.begin(IntentKind::Use, &slot).await?;
+        self.live_grant = Some(dispatch.grant());
+        self.vault.with_dispatched_secret(now, broker, dispatch, live, consume).map_err(Error::Vault)
+    }
+
+    /// Finish the journal only after the same broker has proved a terminal
+    /// outcome. An Unknown effect is never cleared by a caller boolean.
+    pub async fn finish_use(&mut self, broker: &Broker, grant: &Grant) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if self.pending() != Some(IntentKind::Use) || self.live_grant.as_ref() != Some(grant)
+            || !matches!(broker.phase(grant), Some(Phase::Completed | Phase::Failed | Phase::Cancelled | Phase::Reconciled)) {
+            return Err(Error::Recovery);
+        }
+        self.clear().await
+    }
+
+    pub async fn remove(&mut self, now: u64, broker: &mut Broker, slot: &Slot, confirmed: bool) -> Result<(), Error> {
+        self.ready(now, slot)?;
+        if !confirmed { return Err(Error::Invalid); }
+        match self.vault.state(slot) {
+            Some(State::Deleted) => return Ok(()),
+            Some(_) => {},
+            None => return Err(Error::Invalid),
+        }
+        // Journal the revoked state BEFORE deletion. If it is not safe to
+        // persist, no physical delete is attempted.
+        let record = self.vault.records.get_mut(&slot.locator).ok_or(Error::Invalid)?;
+        record.state = State::Revoked;
+        self.begin(IntentKind::Delete, slot).await?;
+        match self.vault.remove(now, broker, slot, true) {
+            Ok(()) => self.clear().await,
+            Err(error) => Err(Error::Vault(error)),
+        }
+    }
+
+    /// A recovered intent must never resurrect the original credential.
+    /// Host must prove all old effects stopped, locator ownership and zero
+    /// additional cost for native provider. This is not a remote endpoint.
+    /// On a live Use, finish_use requires the actual broker instead.
+    pub async fn quarantine_recovered(&mut self, now: u64, evidence: EvidenceId, confirmed: bool,
+        effects_resolved: bool, locator_owned: bool, zero_additional_cost: bool) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if !self.recovered || self.live_grant.is_some() || !confirmed || !effects_resolved || !locator_owned
+            || self.last_recovery.as_deref() == Some(evidence.as_str()) { return Err(Error::Recovery); }
+        self.vault.advance(now).map_err(Error::Vault)?;
+        let intent = self.pending.as_ref().ok_or(Error::Recovery)?;
+        let slot = intent.slot.checked(&self.journal.owner)?;
+        if slot.purpose == Purpose::NativeProvider && !zero_additional_cost { return Err(Error::Recovery); }
+        self.vault.records.insert(slot.locator, Record { slot, state: State::Revoked });
+        self.last_recovery = Some(evidence.as_str().to_owned());
+        self.clear().await
+    }
+}
