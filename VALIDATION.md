@@ -140,3 +140,5 @@ F14 retired home fence code added (catalog v2); no builds/tests executed by requ
 F14 native path hardening implemented; no tests/build executed by request. See docs/evidence/f14-claude-profile-catalog/native-paths.md.
 
 F14 ephemeral terminal screen implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/terminal-screen.md.
+
+F14 Linux PTY transport implemented; no tests/build or lockfile resolution executed by request. See docs/evidence/f14-claude-ipc-wire/linux-pty.md.

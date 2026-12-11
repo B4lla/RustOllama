@@ -452,3 +452,5 @@ F14 perfiles: catálogo JSON v2 compatible con lectura v1, retirada persistente 
 F14 rutas Windows/Linux: preflight de ancestros rechaza enlaces/reparse points y verifica forma local canónica; clave de comparación de unidad/componentes Windows para perfiles activos/retirados y cwd/ejecutable. Windows ACL/SID, identidad física/alias y TOCTOU siguen abiertos. Desarrollo únicamente por petición explícita.
 
 F14 terminal: pantalla efímera VT acotada implementada sobre View, sin scrollback/OSC/clipboard/respuestas automáticas. Pendiente pintura UI real, soporte Unicode/VT completo y PTY/ConPTY, input humano y login. No compilación/pruebas por petición explícita.
+
+F14 terminal: PTY física Linux opt-in, master no bloqueante, slave por handle, resize y I/O sin colas con plazo; falta lanzador contenido, controlling tty del hijo, conexión Surface/GUI, verificación de liberación y ConPTY. Nueva dependencia directa opcional rustix ya resuelta; Cargo.lock edge editado sin compilar ni resolver por petición explícita.

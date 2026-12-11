@@ -22,11 +22,13 @@ windows-spawn = { version = "=0.1.0", optional = true }
 tokio = { workspace = true, features = ["net"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["pty", "termios"], optional = true }
 ai-ipc = { path = "../ipc", optional = true }
 tokio = { workspace = true, features = ["net"], optional = true }
 
 [features]
 claude-linux-ipc-lab = ["dep:ai-ipc", "dep:tokio"]
+claude-linux-pty-lab = ["dep:rustix"]
 claude-windows-ipc-lab = ["dep:tokio", "claude-windows-observation"]
 claude-windows-observation = ["dep:winsafe"]
 claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]

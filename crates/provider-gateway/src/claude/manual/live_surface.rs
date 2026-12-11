@@ -225,3 +225,6 @@ impl<T: Transport,V: View,C: Clock> Drop for Surface<T,V,C> {
 
 /// Bounded local terminal display, not a transcript or model interface.
 pub mod screen;
+
+#[cfg(all(target_os="linux",feature="claude-linux-pty-lab"))]
+pub mod linux_pty;
