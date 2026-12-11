@@ -366,3 +366,68 @@ fn source_refuses_links_instead_of_inferring_deletion() {
     ok(fs::remove_file(&file)); ok(symlink(&outside,&file));
     assert!(matches!(source.capture(Some(base.revision()),[21;32],true),Err(SnapshotError::Storage(ai_workspace::Error::UnsafePath))));
 }
+
+#[cfg(unix)]
+#[test]
+fn scoped_store_end_to_end_and_dedup_after_reopen() {
+    use ai_workspace::sync::{blob_store::Store,transfer::{Receiver,ingress},journal::Journal};
+    let parent=dir(); let storage=dir(); let control=dir();
+    let (mut m, rev, stage, _)=fixture(vec![file("code","a",b"abc"),file("code","b",b"abc")]);
+    let mut store=ok(Store::open(storage.path(),scope(),stage.node.clone(),16,true));
+    let mut sink=ok(store.ingress(&mut m,1,&stage));
+    assert_eq!(ok(ingress::reuse(&mut m,1,&stage,&mut sink)),0);
+    let mut rx=ok(Receiver::begin(&mut m,2,stage.clone(),hash(b"abc")));
+    ok(rx.receive(&mut m,3,&stage,0,b"abc",hash(b"abc")));
+    ok(ingress::accept(&mut m,4,&stage,rx,&mut sink));
+    drop(sink);
+    assert_eq!(ok(store.usage()),(1,3));
+    let mut source=ok(store.stage_source(&mut m,5,&stage));
+    let snap=ok(snapshot::prepare_stage(&mut m,5,&stage,parent.path(),&mut source));
+    let mut journal=ok(Journal::open(control.path(),scope(),stage.node.clone()));
+    ok(journal.commit(&mut m,6,&stage,&snap,None,[19;32],true));
+    ok(m.publish(7,Publication{stage:stage.clone(),manifest:rev.manifest().hash(),evidence:[19;32],committed_and_pinned:true}));
+    drop(source); drop(store);
+    let mut store=ok(Store::open(storage.path(),scope(),stage.node.clone(),16,true));
+    let next=ok(Revision::new(scope(),2,Some(rev.hash()),[20;32],rev.manifest().clone()));
+    let delta=ok(ai_workspace::sync::Delta::between(&rev,&next));
+    let next_stage=ok(m.stage(8,next,Some(&delta),false,100));
+    let mut sink=ok(store.ingress(&mut m,9,&next_stage));
+    assert_eq!(ok(ingress::reuse(&mut m,9,&next_stage,&mut sink)),1);
+    drop(sink);
+    assert_eq!(ok(store.usage()),(1,3));
+}
+#[cfg(unix)]
+#[test]
+fn scoped_store_rejects_wrong_scope_unknown_hash_and_corruption() {
+    use ai_workspace::sync::{blob_store::{Store,StoreError},transfer::{Receiver,ingress}};
+    let storage=dir();
+    let (mut m,_,stage,_)=fixture(vec![file("code","a",b"abc")]);
+    let mut store=ok(Store::open(storage.path(),scope(),stage.node.clone(),16,true));
+    let mut rx=ok(Receiver::begin(&mut m,1,stage.clone(),hash(b"abc")));
+    ok(rx.receive(&mut m,2,&stage,0,b"abc",hash(b"abc")));
+    let mut sink=ok(store.ingress(&mut m,3,&stage));
+    ok(ingress::accept(&mut m,3,&stage,rx,&mut sink)); drop(sink);
+    let mut source=ok(store.stage_source(&mut m,4,&stage));
+    assert!(matches!(source.read_blob(&Scope{project:[99;32],..scope()},hash(b"abc"),3),Err(SnapshotError::Protocol(Error::Scope))));
+    assert!(matches!(source.read_blob(&scope(),hash(b"xyz"),3),Err(SnapshotError::Protocol(Error::Scope))));
+    let path=storage.path().join("blobs").join(ai_workspace::digest(b"abc"));
+    ok(fs::write(path,b"xyz"));
+    assert!(matches!(source.read_blob(&scope(),hash(b"abc"),3),Err(SnapshotError::Integrity)));
+    drop(source); drop(store);
+    assert!(matches!(Store::open(storage.path(),Scope{project:[99;32],..scope()},stage.node,16,true),Err(StoreError::Protocol(Error::Scope))));
+}
+#[cfg(unix)]
+#[test]
+fn scoped_store_quota_failure_leaves_stage_uncertain() {
+    use ai_workspace::sync::{blob_store::Store,transfer::{Receiver,ingress}};
+    let storage=dir();
+    let (mut m,_,stage,_)=fixture(vec![file("code","a",b"abc")]);
+    let mut store=ok(Store::open(storage.path(),scope(),stage.node.clone(),2,true));
+    let mut rx=ok(Receiver::begin(&mut m,1,stage.clone(),hash(b"abc")));
+    ok(rx.receive(&mut m,2,&stage,0,b"abc",hash(b"abc")));
+    let mut sink=ok(store.ingress(&mut m,3,&stage));
+    assert_eq!(ingress::accept(&mut m,3,&stage,rx,&mut sink),Err(Error::Limit));
+    drop(sink);
+    assert_eq!(ok(store.usage()),(0,0));
+    assert_eq!(m.uncertain_stage(),Some(&stage));
+}
