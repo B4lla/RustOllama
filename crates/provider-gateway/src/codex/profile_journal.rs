@@ -1133,6 +1133,7 @@ impl Journal {
         self.poisoned = true;
         self.file.sync_all().map_err(|_| Error::Uncertain)?;
         let (state, tail, length, last) = replay_journal(&mut self.file, self.journal_id)?;
+        verify_path(path).map_err(|_| Error::Uncertain)?;
         if state.sequence != plan.next.sequence || tail != plan.next.tail || length != self.length
             || last.as_ref().map(|e| e.previous) != Some(plan.previous.tail)
             || store.current()? != plan.previous {
@@ -1582,6 +1583,128 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    struct RecoveryStore { head: Anchor, fail: bool }
+    impl AnchorStore for RecoveryStore {
+        fn current(&mut self) -> Result<Anchor, Error> { Ok(self.head) }
+        fn compare_and_swap(&mut self, previous: Anchor, next: Anchor) -> Result<(), Error> {
+            if self.fail || previous != self.head { return Err(Error::Stale); }
+            self.head = next; Ok(())
+        }
+    }
+    struct RecoveryPrincipal { allow: bool, calls: usize }
+    impl AnchorRecoveryAuthority for RecoveryPrincipal {
+        fn review_and_record(&mut self, _: &Path, _: &File, _: &AnchorRecoveryReview,
+            _: u64) -> Result<(), Error> {
+            self.calls += 1;
+            if self.allow { Ok(()) } else { Err(Error::Review) }
+        }
+    }
+    fn anchor_review(plan: AnchorRecoveryPlan) -> AnchorRecoveryReview {
+        AnchorRecoveryReview { floor: plan.previous, plan, observed_ms: 4, expires_ms: 20,
+            authorization: ev("authorize"), floor_evidence: ev("floor"),
+            quiescence: ev("quiescence"), registry: ev("registry-review"), storage: ev("storage") }
+    }
+    #[test]
+    fn anchor_recovery_requires_reopen_and_independent_authorization() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("journal");
+        let account = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &account);
+        let mut store = RecoveryStore { head: j.anchor().unwrap(), fail: false };
+        j.append(3, &ev("acquire"), Change::AcquireScoped { key: Key::from(&account),
+            generation: 1, run: "run".into(), claim: Claim { stamp: stamp(), previous: None } }).unwrap();
+        let expected = j.anchor().unwrap();
+        assert!(j.anchor_recovery_plan(&mut store).is_err());
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        assert!(j.require_published(&mut store).is_err());
+        let plan = j.anchor_recovery_plan(&mut store).unwrap();
+        assert_eq!(plan.operation, AnchorRecoveryOperation::ScopedAcquire);
+        assert_eq!(plan.next, expected);
+        assert!(plan.held);
+        let mut review = anchor_review(plan);
+        let mut authority = RecoveryPrincipal { allow: false, calls: 0 };
+        let original = store.head;
+        review.floor = expected;
+        assert_eq!(j.recover_anchor(&mut store, 4, &review, &mut authority), Err(Error::Review));
+        assert_eq!(authority.calls, 0);
+        review.floor = original;
+        review.storage = review.quiescence.clone();
+        assert_eq!(j.recover_anchor(&mut store, 4, &review, &mut authority), Err(Error::Review));
+        assert_eq!(authority.calls, 0);
+        review.storage = ev("storage");
+        assert_eq!(j.recover_anchor(&mut store, 20, &review, &mut authority), Err(Error::Review));
+        assert_eq!(authority.calls, 0);
+        assert_eq!(j.recover_anchor(&mut store, 4, &review, &mut authority), Err(Error::Review));
+        assert_eq!(store.head, original);
+        authority.allow = true;
+        let before = fs::read(&path).unwrap();
+        assert_eq!(j.recover_anchor(&mut store, 4, &review, &mut authority), Ok(expected));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(j.require_published(&mut store), Ok(expected));
+        assert!(j.view(&account).unwrap().unwrap().held);
+        assert!(j.recover_anchor(&mut store, 4, &review, &mut authority).is_err());
+        assert_eq!(authority.calls, 2);
+    }
+    #[test]
+    fn anchor_recovery_rejects_gaps_forks_and_ready_transitions() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("journal");
+        let account = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        let genesis = j.anchor().unwrap();
+        registered(&mut j, &account);
+        let ready = j.anchor().unwrap();
+        j.revoke(3, &account, 1, true, &ev("revoke")).unwrap();
+        drop(j);
+        let j = Journal::open(&path, [9;32]).unwrap();
+        let mut store = RecoveryStore { head: genesis, fail: false };
+        assert!(j.anchor_recovery_plan(&mut store).is_err());
+        store.head = Anchor { sequence: ready.sequence, tail: [99;32] };
+        assert!(j.anchor_recovery_plan(&mut store).is_err());
+        store.head = ready;
+        assert_eq!(j.anchor_recovery_plan(&mut store).unwrap().operation, AnchorRecoveryOperation::Revoke);
+        drop(j);
+        let path = d.path().join("ready");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        j.append(1, &ev("claim"), enroll(&account, [1;32])).unwrap();
+        let previous = j.anchor().unwrap();
+        j.append(2, &ev("registry"), Change::Register { key: Key::from(&account), generation: 1,
+            claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
+            identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+        drop(j);
+        let j = Journal::open(&path, [9;32]).unwrap();
+        store.head = previous;
+        assert!(matches!(j.anchor_recovery_plan(&mut store), Err(Error::Review)));
+    }
+    #[test]
+    fn failed_anchor_recovery_requires_new_locked_instance() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("journal");
+        let account = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &account);
+        let mut store = RecoveryStore { head: j.anchor().unwrap(), fail: true };
+        j.revoke(3, &account, 1, true, &ev("revoke")).unwrap();
+        let next = j.anchor().unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        let review = anchor_review(j.anchor_recovery_plan(&mut store).unwrap());
+        let mut authority = RecoveryPrincipal { allow: true, calls: 0 };
+        assert_eq!(j.recover_anchor(&mut store, 4, &review, &mut authority), Err(Error::Uncertain));
+        assert_eq!(j.anchor(), Err(Error::Uncertain));
+        store.fail = false;
+        assert!(j.recover_anchor(&mut store, 4, &review, &mut authority).is_err());
+        drop(j);
+        // Simulate CAS success despite an ambiguous response: a fresh exact
+        // readback needs no second publication or recovery authorization.
+        store.head = next;
+        let j = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(j.require_published(&mut store), Ok(next));
+        assert!(j.anchor_recovery_plan(&mut store).is_err());
+        assert_eq!(authority.calls, 1);
     }
     #[test]
     fn durable_start_stages_pool_and_book_until_anchor_publication() {

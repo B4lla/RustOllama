@@ -163,6 +163,9 @@ impl<P: Protection> FileAnchorStore<P> {
 
     /// Require exact equality, not merely a valid chain. A journal append
     /// followed by failed anchor publication requires explicit recovery.
+    /// Drop and reopen both handles with an independent floor before
+    /// inspecting Journal::anchor_recovery_plan. Do not retry on this
+    /// poisoned instance or infer the floor from the divergent files.
     pub fn check_journal(&mut self, journal: &Journal) -> Result<Anchor, Error> {
         let head = self.current()?;
         if journal.anchor()? != head { self.poisoned = true; return Err(Error::Uncertain); }
