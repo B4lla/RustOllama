@@ -403,3 +403,64 @@ fn tool_card_failure_cancellation_and_foreign_scope(){
     assert_eq!(card.status,ToolStatus::Cancelled);assert!(card.reconciliation_required);
     assert!(matches!(tool_page(&ctx,&OwnerId::parse("other").unwrap(),&h,0,1),Err(b::Error::Scope)));
 }
+
+#[test]
+fn conversation_stream_is_bound_to_original_turn_and_publishes_only_complete_frame(){
+    use b::conversation::Conversation;
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    let t=h.begin_model(2,10,10).unwrap();
+    c.begin_frame(&h,&owner(),2,t.id,"metric",1,"frame",20).unwrap();
+    assert_eq!(c.begin_frame(&h,&owner(),2,t.id,"other",1,"second",20),Err(b::Error::Conflict));
+    let bytes=METRIC.as_bytes();
+    assert_eq!(c.push_frame(&h,&owner(),3,t.id,"wrong",0,&bytes[..10]),Err(b::Error::Stale));
+    c.push_frame(&h,&owner(),3,t.id,"frame",0,&bytes[..10]).unwrap();
+    assert!(c.blocks(&owner(),0,1).unwrap().is_empty());
+    c.push_frame(&h,&owner(),4,t.id,"frame",1,&bytes[10..]).unwrap();
+    assert_eq!(c.finish_frame(&h,&owner(),4,t.id,"frame",&[]).unwrap(),b::Receipt::Accepted(key("metric",1)));
+    c.begin_frame(&h,&owner(),4,t.id,"late",1,"late",20).unwrap();
+    h.ask_user(5,t.id,Some(Usage{prompt_tokens:10,output_tokens:5}),FORM,ctx(),&ReviewPolicy::default()).unwrap();
+    assert_eq!(c.finish_frame(&h,&owner(),5,t.id,"late",&[]),Err(b::Error::Stale));
+    assert_eq!(c.blocks(&owner(),0,1).unwrap().len(),1);
+}
+#[test]
+fn presentation_page_includes_tool_only_turn_and_historical_form(){
+    use b::{conversation::Conversation,presentation::FormState};
+    let mut tool=tool_harness();
+    let c=Conversation::new(&tool).unwrap();
+    assert_eq!(c.page(&owner(),&tool,3,0,1).unwrap().turns[0].tools.len(),1);
+    tool.cancel(4).unwrap();
+    assert!(c.page(&owner(),&tool,4,0,1).unwrap().turns[0].blocks.is_empty());
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    form(&mut h);
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    let user=owner();
+    {
+        let p=c.page(&user,&h,4,0,1).unwrap();
+        assert!(matches!(&p.turns[0].blocks[0].form,Some(FormState::Live(v)) if v.interactive));
+    }
+    c.cancel_form(&q,&user,&mut h,5).unwrap();
+    let p=c.page(&user,&h,5,0,1).unwrap();
+    assert!(matches!(&p.turns[0].blocks[0].form,Some(FormState::Historical{status:Some(Status::Cancelled),..})));
+    assert!(p.next_after.is_none());
+}
+#[test]
+fn copy_action_calls_host_only_after_scope_and_revision_validation(){
+    use b::{conversation::Conversation,presentation::{Clipboard,CopyError},consumer::CopyKind};
+    #[derive(Default)]
+    struct Sink{writes:Vec<String>}
+    impl Clipboard for Sink{
+        fn write_text(&mut self,s:&str)->Result<(),CopyError>{self.writes.push(s.into());Ok(())}
+    }
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    h.begin_model(2,10,10).unwrap();
+    c.ingest(&h,&owner(),2,1,"metric",1,"m",METRIC,&[]).unwrap();
+    let mut sink=Sink::default();
+    let k=key("metric",1);
+    assert_eq!(c.copy_to(&k,&OwnerId::parse("other").unwrap(),CopyKind::Plain,&mut sink),Err(CopyError::Block(b::Error::Scope)));
+    assert!(sink.writes.is_empty());
+    c.copy_to(&k,&owner(),CopyKind::Plain,&mut sink).unwrap();
+    assert_eq!(sink.writes.len(),1);
+    c.ingest(&h,&owner(),2,1,"metric",2,"m2",METRIC,&[]).unwrap();
+    assert_eq!(c.copy_to(&k,&owner(),CopyKind::Plain,&mut sink),Err(CopyError::Block(b::Error::Stale)));
+    assert_eq!(sink.writes.len(),1);
+}

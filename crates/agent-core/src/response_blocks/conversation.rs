@@ -14,13 +14,14 @@ pub struct Conversation {
     pub(super) scope:Scope,
     pub(super) run:RunId,
     turns:BTreeMap<u32,Store>,
+    frame:Option<(Context,String,super::stream::Frame)>,
 }
 impl Conversation {
     pub fn new(h:&Harness)->Result<Self,Error>{
         if h.scope.conversation.is_none(){return Err(Error::Scope);}
-        Ok(Self{scope:h.scope.clone(),run:h.run.clone(),turns:BTreeMap::new()})
+        Ok(Self{scope:h.scope.clone(),run:h.run.clone(),turns:BTreeMap::new(),frame:None})
     }
-    fn host(&self,h:&Harness,user:&OwnerId)->Result<(),Error>{
+    pub(super) fn host(&self,h:&Harness,user:&OwnerId)->Result<(),Error>{
         if self.scope!=h.scope||self.run!=h.run||&self.scope.owner!=user{return Err(Error::Scope);}
         Ok(())
     }
@@ -30,7 +31,7 @@ impl Conversation {
         }
         h.turn.map(|t|t.id).ok_or(Error::Stale)
     }
-    fn store(&self,key:&Key,user:&OwnerId)->Result<&Store,Error>{
+    pub(super) fn store(&self,key:&Key,user:&OwnerId)->Result<&Store,Error>{
         if &self.scope.owner!=user||key.context.scope!=self.scope||key.context.run!=self.run{
             return Err(Error::Scope);
         }
@@ -65,6 +66,48 @@ impl Conversation {
         let s=self.ensure(turn,h.revision)?;
         let key=Key{context:s.context.clone(),block:block.into(),revision};
         s.ingest(key,event,raw,catalog,elapsed_ms)
+    }
+    /// One in-flight frame per conversation run. The trusted host binds the
+    /// turn before the first byte; late chunks cannot target a newer turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_frame(&mut self,h:&Harness,user:&OwnerId,now:u64,turn:u32,
+        block:&str,revision:u32,event:&str,deadline:u64)->Result<(),Error>{
+        self.host(h,user)?;
+        if self.active(h,now)?!=turn||deadline>h.limits.deadline_ms{return Err(Error::Stale);}
+        if !super::id(block)||revision==0{return Err(Error::Schema);}
+        if self.frame.as_ref().is_some_and(|(ctx,_,_)|ctx.turn==turn){
+            return Err(Error::Conflict);
+        }
+        let ctx=Context{scope:self.scope.clone(),run:self.run.clone(),turn,workspace_revision:h.revision};
+        let key=Key{context:ctx.clone(),block:block.into(),revision};
+        let frame=super::stream::Frame::new(key,event.into(),now,deadline)?;
+        self.frame=Some((ctx,event.into(),frame));Ok(())
+    }
+    fn frame_matches(&self,h:&Harness,user:&OwnerId,now:u64,turn:u32,event:&str)->Result<(),Error>{
+        self.host(h,user)?;
+        if self.active(h,now)?!=turn||!self.frame.as_ref().is_some_and(|(ctx,current,_)|
+            ctx.turn==turn&&current==event&&ctx.workspace_revision==h.revision){return Err(Error::Stale);}
+        Ok(())
+    }
+    pub fn push_frame(&mut self,h:&Harness,user:&OwnerId,now:u64,turn:u32,
+        event:&str,sequence:u32,chunk:&[u8])->Result<(),Error>{
+        self.frame_matches(h,user,now,turn,event)?;
+        self.frame.as_mut().ok_or(Error::Stale)?.2.push(now,sequence,chunk)
+    }
+    pub fn finish_frame(&mut self,h:&Harness,user:&OwnerId,now:u64,turn:u32,
+        event:&str,catalog:&[Evidence])->Result<Receipt,Error>{
+        self.frame_matches(h,user,now,turn,event)?;
+        let (_,_,frame)=self.frame.take().ok_or(Error::Stale)?;
+        // Conservative bound even for a frame filled to its maximum size.
+        let retained:usize=self.turns.values().map(|s|s.bytes).sum();
+        if retained.saturating_add(super::MAX_WIRE*4+1024)>MAX_RUN_BYTES{return Err(Error::Capacity);}
+        let s=self.ensure(turn,h.revision)?;
+        frame.finish(now,s,catalog)
+    }
+    pub fn cancel_frame(&mut self,h:&Harness,user:&OwnerId,now:u64,turn:u32,event:&str)->Result<Receipt,Error>{
+        self.frame_matches(h,user,now,turn,event)?;
+        let (_,_,frame)=self.frame.take().ok_or(Error::Stale)?;
+        frame.cancel(self.ensure(turn,h.revision)?)
     }
     /// Projection of an already accepted broker request; no second model ask
     /// or answer path. One question instance may appear only once.
