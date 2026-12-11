@@ -91,6 +91,12 @@ async fn client(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                 ("forward",[])=>Operation::Forward,
                 ("close",[])=>Operation::Close,
                 ("context",[])=>Operation::ContextInventory,
+                ("context-remove",[snapshot,ids @ ..])=>{
+                    request.context_snapshot=text(snapshot)?.to_owned();
+                    request.context_ids=ids.iter().map(|id|text(id).map(str::to_owned)).collect::<io::Result<Vec<_>>>()?;
+                    Operation::RemoveContext
+                },
+                ("context-clear",[snapshot])=>{request.context_snapshot=text(snapshot)?.to_owned();Operation::ClearContext},
                 ("select-tab",[id])=>{request.tab=number(id)?;Operation::SelectTab},
                 ("close-tab",[id])=>{request.tab=number(id)?;Operation::CloseTab},
                 ("select-result",[index])=>{request.tab=number(index)?;Operation::SelectResult},

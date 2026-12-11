@@ -72,6 +72,8 @@ enum Command {
     ContextAddLines { start: usize, count: usize },
     ContextAddFragment { index: usize },
     ContextItems,
+    ContextRemove { snapshot: String, ids: Vec<String> },
+    ContextClear { snapshot: String },
 }
 
 fn checked_file(root: &Path, path: &str, hash: &str, limit: usize) -> io::Result<Vec<u8>> {
@@ -221,7 +223,7 @@ fn dispatch(
         return Err(failure("stale browser revision"));
     }
     let next = match request.command {
-        ContextAddLines { .. } | ContextAddFragment { .. } | ContextItems => {
+        ContextAddLines { .. } | ContextAddFragment { .. } | ContextItems | ContextRemove { .. } | ContextClear { .. } => {
             return Err(failure("context command requires session host"));
         }
         DiscoverLocalhost => return transport.discover(root),
@@ -376,6 +378,20 @@ fn session_dispatch(
         return Err(failure("stale browser revision"));
     }
     let selection = match &request.command {
+        Command::ContextRemove { snapshot, ids } => {
+            let context=context.as_mut().ok_or_else(||failure("context not enabled"))?;
+            let removed=context.remove(model,scope,request.revision,sha(snapshot)?,ids,Activity::Idle)?;
+            let mut inventory=context_view(context,scope)?;
+            inventory["removed"]=json!(removed);
+            return Ok(inventory);
+        }
+        Command::ContextClear { snapshot } => {
+            let context=context.as_mut().ok_or_else(||failure("context not enabled"))?;
+            let removed=context.clear(model,scope,request.revision,sha(snapshot)?,Activity::Idle)?;
+            let mut inventory=context_view(context,scope)?;
+            inventory["removed"]=json!(removed);
+            return Ok(inventory);
+        }
         Command::ContextItems => {
             let context = context.as_ref().ok_or_else(|| failure("context not enabled"))?;
             return context_view(context, scope);

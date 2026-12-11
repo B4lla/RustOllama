@@ -103,6 +103,8 @@ fn request(root:&Path,cmd:Command)->io::Result<Wire>{
         Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
         Command::StaticFrame=>Operation::StaticFrame,
         Command::ContextItems=>Operation::ContextInventory,
+        Command::ContextRemove{snapshot,ids}=>{wire.context_snapshot=snapshot;wire.context_ids=ids;Operation::RemoveContext},
+        Command::ContextClear{snapshot}=>{wire.context_snapshot=snapshot;Operation::ClearContext},
         Command::DisableContext=>Operation::DisableContext,
         Command::ContextAddLines{start,count}=>{
             wire.start=u32::try_from(start).map_err(io::Error::other)?;

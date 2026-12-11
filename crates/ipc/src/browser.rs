@@ -41,6 +41,8 @@ pub enum Operation {
     ReviewLines = 26,
     ReviewFragment = 27,
     DisableContext = 28,
+    RemoveContext = 29,
+    ClearContext = 30,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]
@@ -79,6 +81,10 @@ pub struct Request {
     pub relative_path: String,
     #[prost(string, tag="14")]
     pub render_kind: String,
+    #[prost(string, tag="15")]
+    pub context_snapshot: String,
+    #[prost(string, repeated, tag="16")]
+    pub context_ids: Vec<String>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Reply {
@@ -140,6 +146,19 @@ pub fn validate_request(request: &Request) -> Result<Operation, ControlError> {
             return Err(ControlError::Invalid);
         }
     } else if !request.relative_path.is_empty() || !request.render_kind.is_empty() {
+        return Err(ControlError::Invalid);
+    }
+    if matches!(op,Operation::RemoveContext | Operation::ClearContext) {
+        let hash=|s:&str| s.len()==64 && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hash(&request.context_snapshot) {return Err(ControlError::Invalid);}
+        if op==Operation::RemoveContext {
+            let unique:std::collections::BTreeSet<_>=request.context_ids.iter().collect();
+            if unique.is_empty() || unique.len()>64 || unique.len()!=request.context_ids.len()
+                || request.context_ids.iter().any(|id|!id.strip_prefix("browser-").is_some_and(hash)) {
+                return Err(ControlError::Invalid);
+            }
+        } else if !request.context_ids.is_empty() {return Err(ControlError::Invalid);}
+    } else if !request.context_snapshot.is_empty() || !request.context_ids.is_empty() {
         return Err(ControlError::Invalid);
     }
     Ok(op)

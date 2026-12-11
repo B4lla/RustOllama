@@ -1,5 +1,5 @@
 //! Shared in-process browser adapter. Local imports carry bytes, not filesystem commands.
-use ai_context_engine::browser_session::BrowserContext;
+use ai_context_engine::{Activity,browser_session::BrowserContext};
 use ai_ipc::browser::{self, Operation, Request};
 use ai_tool_broker::{Scope,web_policy::browser::{local_view::RenderKind,reviewed::workbench::Workbench}};
 use serde_json::{Value,json};
@@ -28,14 +28,16 @@ pub(crate) fn apply(workbench: &mut Workbench, context: &mut BrowserContext, sco
         Operation::PreviewFrame => workbench.preview_frame(scope,rev,request.start as usize)?,
         Operation::StaticFrame => workbench.static_frame(scope,rev)?,
         Operation::SelectResult => workbench.select_result(scope,rev,request.tab as usize)?,
-        Operation::ContextInventory => {
-            let snapshot = context.snapshot();
-            let items = context.items(scope,snapshot)?.into_iter().map(|item| json!({
-                "id":item.id,"sha256":hex(item.content),"bytes":item.bytes,
-                "confidentiality":"local_only","tokens":"unknown"
-            })).collect::<Vec<_>>();
-            json!({"schema":1,"type":"browser_context_inventory","snapshot":hex(snapshot),"items":items,
-                "provider_export_authorized":false,"model_invoked":false})
+        Operation::ContextInventory | Operation::RemoveContext | Operation::ClearContext => {
+            let removed=if matches!(op,Operation::RemoveContext | Operation::ClearContext) {
+                let snapshot=parse_snapshot(&request.context_snapshot)?;
+                Some(if op==Operation::RemoveContext {
+                    context.remove(workbench,scope,rev,snapshot,&request.context_ids,Activity::Idle)?
+                } else {context.clear(workbench,scope,rev,snapshot,Activity::Idle)?})
+            } else {None};
+            let mut value=inventory(context,scope)?;
+            if let Some(count)=removed {value["removed"]=json!(count);}
+            value
         }
         Operation::Close => json!({"type":"browser_detached"}),
         _ => {
@@ -67,4 +69,24 @@ pub(crate) fn apply(workbench: &mut Workbench, context: &mut BrowserContext, sco
     let data = serde_json::to_vec(&value)?;
     if data.len() > browser::MAX_FRAME - 128 { return Err(denied()); }
     Ok((workbench.revision(),data))
+}
+
+fn parse_snapshot(value:&str)->io::Result<[u8;32]> {
+    if value.len()!=64 || !value.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(io::Error::other("invalid context snapshot"));
+    }
+    let mut hash=[0;32];
+    for (i,b) in hash.iter_mut().enumerate() {
+        *b=u8::from_str_radix(&value[2*i..2*i+2],16).map_err(|_|io::Error::other("invalid context snapshot"))?;
+    }
+    Ok(hash)
+}
+fn inventory(context:&BrowserContext,scope:&Scope)->io::Result<Value> {
+    let snapshot=context.snapshot();
+    let items=context.items(scope,snapshot)?.into_iter().map(|item|json!({
+        "id":item.id,"sha256":hex(item.content),"bytes":item.bytes,
+        "confidentiality":"local_only","tokens":"unknown"
+    })).collect::<Vec<_>>();
+    Ok(json!({"schema":1,"type":"browser_context_inventory","snapshot":hex(snapshot),
+        "items":items,"provider_export_authorized":false,"model_invoked":false}))
 }
