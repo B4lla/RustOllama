@@ -162,13 +162,29 @@ impl StartingProcess {
     /// Consume the starting owner only after the actual bootstrap lease
     /// and session match its exact physical connection and Pool worker.
     pub fn ready(self, pool: &Pool, lease: Lease, session: codex::Session) -> Result<ReadyProcess, Failure> {
-        let w = pool.worker(self.reservation.start.worker).map_err(Error::from)?;
+        match self.ready_owned(pool, lease, session) {
+            Ok(ready) => Ok(ready),
+            Err((mut starting, error)) => {
+                let _ = starting.process.emergency_stop(starting.reservation.start.worker);
+                Err(error)
+            }
+        }
+    }
+
+    /// Retain the physical owner on a rejected handoff; callers must stop
+    /// and reap it rather than lose the only handle.
+    pub fn ready_owned(self, pool: &Pool, lease: Lease, session: codex::Session)
+        -> Result<ReadyProcess, (Self, Failure)> {
+        let w = match pool.worker(self.reservation.start.worker) {
+            Ok(w) => w,
+            Err(e) => return Err((self, Error::from(e).into())),
+        };
         if lease.worker != self.reservation.start.worker || lease.run != self.reservation.start.run
             || !matches!(&w.state, State::Running(current) if current == &lease)
             || session.thread() != &self.reservation.segment.thread
             || self.process.connection.as_ref() != Some(session.connection())
             || session.phase() != codex::Phase::Ready || self.process.closed || self.process.interrupted_io {
-            return Err(Error::State.into());
+            return Err((self, Error::State.into()));
         }
         Ok(ReadyProcess { process: self.process, lease, session,
             generation: self.reservation.selection.generation, segment: self.reservation.segment })

@@ -9,6 +9,7 @@ pub mod onboarding;
 pub mod logout;
 pub mod retirement;
 pub mod admission;
+pub mod managed;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 mod auth_tree;
