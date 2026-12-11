@@ -678,6 +678,8 @@ mod vault_tests {
 
 mod durable_vault_tests {
     use super::*;
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    use ai_provider_gateway::credential_vault::OsStore as _;
     use ai_provider_gateway::credential_vault::{self as v, journal as j};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
