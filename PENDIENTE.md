@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-114): borrado manual de resultado terminal sellado con preview/apply/status, tombstone autenticado previo, reintento exacto y guard de lectura/export/archivo/rotación/dispatch frente a reintroducción local. Tres tests escritos no ejecutados.
+- [ ] F16 producto: tombstones fuera de raíz restaurable y reconciliación backup/restore global, eliminación de prompts históricos y copias externas, retención de claves/anti-replay, exclusión de binarios antiguos y gates de seguridad.
+
 - [x] F16 (ADR-113): inventario de retención de prompts sellados y autoridad local, archivo selectivo copy-only de resultados Succeeded sellados, revisión por digest, reintento exacto y verificación independiente de payload original. Dos tests escritos no ejecutados.
 - [ ] F16 producto: borrado manual con tombstones autoritativos y backups/restore, depuración de huérfanos, dependencias globales de claves, anti-replay y gates de seguridad. No se autoriza borrar por edad, inventario o archivo.
 

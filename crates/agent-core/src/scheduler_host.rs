@@ -53,6 +53,9 @@ scheduler-probe message-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSA
 scheduler-probe approval-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA
 scheduler-probe result-archive-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json
 scheduler-probe result-archive-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json REVIEW_SHA --confirm-copy
+scheduler-probe result-delete-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS
+scheduler-probe result-delete-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS REVIEW_SHA --confirm-delete-result
+scheduler-probe result-delete-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS
 scheduler-probe result-archive-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA REVIEW_SHA
 scheduler-probe message-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json
 scheduler-probe message-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json REVIEW_SHA --confirm-copy
@@ -325,6 +328,18 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("result-archive-apply",[src,dst,key,sha,selection,review,c]) if c=="--confirm-copy"=>{
             let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
             local_recovery::archive(Path::new(&a[1]),scope,Path::new(src),Path::new(dst),&spec,Some(Path::new(selection)),Some(review)).await?;
+        },
+        ("result-delete-preview",[src,key,sha,job,due])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::delete_result(Path::new(&a[1]),scope,Path::new(src),&spec,job,n(due)?,None,false).await?;
+        },
+        ("result-delete-apply",[src,key,sha,job,due,review,c]) if c=="--confirm-delete-result"=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::delete_result(Path::new(&a[1]),scope,Path::new(src),&spec,job,n(due)?,Some(review),false).await?;
+        },
+        ("result-delete-status",[src,key,sha,job,due])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::delete_result(Path::new(&a[1]),scope,Path::new(src),&spec,job,n(due)?,None,true).await?;
         },
         ("result-archive-verify",[src,dst,key,sha,review])=>{
             let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};

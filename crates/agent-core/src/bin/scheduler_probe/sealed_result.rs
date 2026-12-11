@@ -183,6 +183,7 @@ pub(super) fn rotate_copy(root:&Root,source:&Root,target:&Root,scope:&Scope,old:
     let new_binding=binding(root,target,scope,new);
     let records=inventory(&source.path,true)?;
     for (id,(fingerprint,_)) in &records{
+        super::local_recovery::guard_result(&root.path,id)?;
         let raw=read(&source.path.join(source_vault.filename(id)),MAX_SEALED)?;
         if sha(&raw)!=*fingerprint{return Err("source changed".into());}
         let plain=source_vault.decode(id,raw)?;
@@ -196,6 +197,7 @@ pub(super) fn rotate_copy(root:&Root,source:&Root,target:&Root,scope:&Scope,old:
     let Some(expected)=expected else{return Ok(review);};
     if expected!=review.review_sha256{return Err("rotation review changed".into());}
     for (id,(fingerprint,_)) in &records{
+        super::local_recovery::guard_result(&root.path,id)?;
         let raw=read(&source.path.join(source_vault.filename(id)),MAX_SEALED)?;
         if sha(&raw)!=*fingerprint{return Err("source changed".into());}
         let plain=source_vault.decode(id,raw)?;

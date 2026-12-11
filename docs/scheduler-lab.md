@@ -112,3 +112,7 @@ SQLite lab v3 es la instalación nueva; `upgrade` migra v1 y `upgrade_v2` migra 
 ## Retención manual y archivo de resultados (ADR-113)
 
 A4: conservar hasta borrado manual. `message-retention-review` autentica inventario completo de revisiones; `approval-retention-review` revisa tickets y dependencias locales; `result-archive-preview/apply/verify` copia únicamente resultados sellados de intentos reconciliados Succeeded, verifica archivo por digest fijado y mantiene fuente y clave. No autoriza depuración. Ver `docs/adr/113-scheduler-retention-inventory-and-archive.md`.
+
+## Borrado manual de resultados (ADR-114)
+
+`result-delete-preview`, `result-delete-apply ... REVIEW_SHA --confirm-delete-result` y `result-delete-status` actúan sobre un resultado sellado reconciliado. Tombstone inmutable previo al unlink, reanudación exacta y guard de consumidores actualizados. Conservar raíz scheduler y clave; no restaurar raíz antigua sin reconciliar tombstones. No elimina prompts, historial, archivos externos o claves. Ver `docs/adr/114-scheduler-local-result-tombstones.md`.

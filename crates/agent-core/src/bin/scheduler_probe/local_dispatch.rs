@@ -154,6 +154,7 @@ struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,res
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
+        super::local_recovery::guard_result(&self.scheduler_root,&id)?;
         if !self.vault.accepts_worker(&r.lease.worker){return Err("result worker mode mismatch".into());}
         let raw=Zeroizing::new(serde_json::to_vec(r)?);
         if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
@@ -196,6 +197,7 @@ impl Local{
             if let Some(value)=std::env::var_os(name){cmd.env(name,value);}
         }
         let attempt_id=result_id(&c.binding_sha256,&m.lease,m.revision)?;
+        super::local_recovery::guard_result(&self.scheduler_root,&attempt_id)?;
         #[cfg(windows)]
         let mut windows_fence=if c.windows_job{
             let f=super::windows_fence::Fence::create()?;

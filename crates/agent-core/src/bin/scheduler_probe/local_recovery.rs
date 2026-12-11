@@ -4,6 +4,7 @@ use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output
 use super::local_dispatch::{ResultRecord,result_id};
 use super::sealed_result::{Vault,KeySpec,MAX_SEALED,local_worker,fenced_worker};
 use zeroize::Zeroizing;
+use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
 use super::fence_evidence::{self,Observation};
 use crate::scheduler::{State,durable::{recovery::{RecoverySession,Action,Attempt},sqlite::SqliteCheckpointStore}};
 use serde::{Serialize,Deserialize};
@@ -37,9 +38,10 @@ fn validate(raw:Zeroizing<Vec<u8>>,a:&Attempt)->Result<Material>{
         prompt_tokens:r.prompt_tokens,completion_tokens:r.completion_tokens,total_tokens:r.total_tokens,finish:r.finish};
     Ok(Material{raw,receipt})
 }
-fn read_result(root:&Root,a:&Attempt,vault:&Vault)->Result<Option<Material>>{
+fn read_result(scheduler:&Root,root:&Root,a:&Attempt,vault:&Vault)->Result<Option<Material>>{
     if !vault.accepts_worker(&a.lease.worker){return Err("attempt result mode mismatch".into());}
     let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
+    guard_result(&scheduler.path,&id)?;
     let path=root.path.join(vault.filename(&id));
     match fs::symlink_metadata(&path){
         Ok(_)=>{},
@@ -69,7 +71,7 @@ pub(super) async fn status(root:&Path,scope:Scope,results:&Path,job:&str,due:u64
     let mut a=q.attempt(job,due).map_err(error)?;drop(q);
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
-    let m=read_result(&results,&a,&vault)?;
+    let m=read_result(&root,&results,&a,&vault)?;
     let fence=observe_fence(&root,&a)?;
     output(&serde_json::json!({"fence":fence,"attempt":a,"result":m.as_ref().map(|m|&m.receipt),"authenticated_with_local_key":vault.sealed()&&m.is_some(),"product_identity_verified":false}))?;
     drop(store);conn.close().await?;Ok(())
@@ -87,7 +89,7 @@ pub(super) async fn export(root:&Path,scope:Scope,results:&Path,job:&str,due:u64
     if a.state!=State::Succeeded{return Err("export requires reconciled success".into());}
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
-    let m=read_result(&results,&a,&vault)?.ok_or("missing result")?;
+    let m=read_result(&root,&results,&a,&vault)?.ok_or("missing result")?;
     if m.receipt.sha256!=expected{return Err("result changed".into());}
     let mut t=tempfile::NamedTempFile::new_in(&parent)?;t.write_all(&m.raw)?;t.as_file().sync_all()?;
     t.persist_noclobber(path).map_err(|_|"destination exists or publication failed")?;
@@ -108,7 +110,7 @@ pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u6
     let mut a=q.attempt(job,due).map_err(error)?;drop(q);
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
-    let m=read_result(&results,&a,&vault)?;
+    let m=read_result(&root,&results,&a,&vault)?;
     let fence=observe_fence(&root,&a)?;
     if action!=Action::Quarantine&&fence==Observation::Live{return Err("known cgroup still populated; cannot release lease".into());}
     // Missing evidence is not proof of absence. Recovery still requires
@@ -194,9 +196,10 @@ async fn archive_attempts(root:&Root,scope:&Scope,rows:&[Selection])->Result<(u6
     drop(store);conn.close().await?;
     Ok((generation,attempts))
 }
-fn archive_entry(path:&Path,vault:&Vault,selection:&Selection,a:&Attempt)->Result<(ArchiveEntry,Vec<u8>)>{
+fn archive_entry(scheduler:&Path,path:&Path,vault:&Vault,selection:&Selection,a:&Attempt)->Result<(ArchiveEntry,Vec<u8>)>{
     if !vault.sealed()||!vault.accepts_worker(&a.lease.worker){return Err("archive requires sealed attempt mode".into());}
     let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
+    guard_result(scheduler,&id)?;
     let raw=archive_read(&path.join(vault.filename(&id)),MAX_SEALED)?;
     let m=validate(vault.decode(&id,raw.clone())?,a)?;
     let entry=ArchiveEntry{selection:selection.clone(),id,attempt:a.lease.attempt,revision:a.revision,
@@ -250,7 +253,7 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
         let (generation,attempts)=archive_attempts(&root,&scope,&rows).await?;
         if generation<manifest.generation{return Err("scheduler generation regressed".into());}
         let mut entries=Vec::new();
-        for (row,a) in rows.iter().zip(&attempts){entries.push(archive_entry(&target.path,&vault,row,a)?.0);}
+        for (row,a) in rows.iter().zip(&attempts){entries.push(archive_entry(&root.path,&target.path,&vault,row,a)?.0);}
         let check=archive_context(&root,&source,&target,&scope,key,manifest.generation,entries);
         if check!=manifest||serde_json::to_vec(&check)?!=raw{return Err("archive context or attempt changed".into());}
         archive_files(&target.path,&manifest.entries,&raw,true)?;
@@ -262,7 +265,7 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
     let rows=archive_selection(serde_json::from_slice(&archive_read(selection,MAX_ARCHIVE_META)?)?)?;
     let (generation,attempts)=archive_attempts(&root,&scope,&rows).await?;
     let mut entries=Vec::new();
-    for (row,a) in rows.iter().zip(&attempts){entries.push(archive_entry(&source.path,&vault,row,a)?.0);}
+    for (row,a) in rows.iter().zip(&attempts){entries.push(archive_entry(&root.path,&source.path,&vault,row,a)?.0);}
     let manifest=archive_context(&root,&source,&target,&scope,key,generation,entries);
     let raw=serde_json::to_vec(&manifest)?;
     if raw.len() as u64>MAX_ARCHIVE_META{return Err("archive manifest size".into());}
@@ -271,7 +274,7 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
     if let Some(expected)=expected{
         if expected!=review{return Err("archive review changed".into());}
         for ((row,a),entry) in rows.iter().zip(&attempts).zip(&manifest.entries){
-            let (check,bytes)=archive_entry(&source.path,&vault,row,a)?;
+            let (check,bytes)=archive_entry(&root.path,&source.path,&vault,row,a)?;
             if &check!=entry{return Err("source result changed".into());}
             let dst=target.path.join(vault.filename(&entry.id));
             match fs::symlink_metadata(&dst){
@@ -279,7 +282,7 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
                 Err(e) if e.kind()==io::ErrorKind::NotFound=>archive_publish(&dst,&bytes)?,
                 Err(e)=>return Err(e.into()),
             }
-            if archive_entry(&target.path,&vault,row,a)?.0!=*entry{return Err("archive roundtrip failed".into());}
+            if archive_entry(&root.path,&target.path,&vault,row,a)?.0!=*entry{return Err("archive roundtrip failed".into());}
         }
         match fs::symlink_metadata(&marker_path){
             Ok(_)=>{if archive_read(&marker_path,MAX_ARCHIVE_META)?!=raw{return Err("archive manifest conflict".into());}},
@@ -292,10 +295,198 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
         "bytes":manifest.entries.iter().map(|e|e.bytes).sum::<u64>(),"copied":expected.is_some(),
         "source_preserved":true,"deletion_authorized":false,"retention":"until_manual_deletion"}))
 }
+// A4 manual deletion of a single, reconciled, sealed result. The tombstone
+// resides in the scheduler root, not in the replaceable result vault. Any
+// marker (even malformed) blocks ordinary result access; deletion/resume
+// additionally authenticates the exact intent. Cooperating writers only.
+const TOMBSTONE_PREFIX:&str="result-deleted-";
+const MAX_TOMBSTONES:usize=4096;
+const MAX_TOMBSTONE_BYTES:u64=16384;
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeletePlan{
+    version:u32,scheduler:PathBuf,source:PathBuf,
+    owner:String,workspace:String,project:Option<String>,conversation:Option<String>,
+    key_sha256:String,generation:u64,entry:ArchiveEntry,
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tombstone{plan:DeletePlan,nonce:[u8;24],tag:[u8;16]}
+fn tombstone_path(root:&Path,id:&str)->Result<PathBuf>{
+    super::digest(id)?;Ok(root.join(format!("{TOMBSTONE_PREFIX}{id}.json")))
+}
+pub(super) fn guard_result(root:&Path,id:&str)->Result<()>{
+    match fs::symlink_metadata(tombstone_path(root,id)?){
+        Ok(_)=>Err("result blocked by manual-deletion tombstone".into()),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn tombstone_limit(root:&Path)->Result<()>{
+    let mut count=0;
+    for e in fs::read_dir(root)?{
+        let e=e?;let name=e.file_name();
+        if let Some(name)=name.to_str().filter(|n|n.starts_with(TOMBSTONE_PREFIX)){
+            let id=name.strip_prefix(TOMBSTONE_PREFIX).and_then(|n|n.strip_suffix(".json")).ok_or("invalid tombstone filename")?;
+            super::digest(id)?;private_file(&e.path())?;
+            count+=1;if count>=MAX_TOMBSTONES{return Err("result tombstone capacity; no automatic removal".into());}
+        }
+    }
+    Ok(())
+}
+fn delete_digest(plan:&DeletePlan)->Result<String>{
+    Ok(archive_hash(&serde_json::to_vec(&("rustollama-result-delete-plan-v1",plan))?))
+}
+fn tombstone_aad(plan:&DeletePlan)->Result<Vec<u8>>{
+    Ok(serde_json::to_vec(&("rustollama-result-tombstone-v1",plan))?)
+}
+impl Tombstone{
+    fn create(plan:DeletePlan,key:&[u8;32])->Result<Self>{
+        let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|"invalid tombstone key")?;
+        let mut nonce=[0_u8;24];getrandom::fill(&mut nonce).map_err(|_|"OS randomness unavailable")?;
+        let tag=cipher.encrypt(XNonce::from_slice(&nonce),Payload{msg:&[],aad:&tombstone_aad(&plan)?})
+            .map_err(|_|"tombstone authentication failed")?;
+        Ok(Self{plan,nonce,tag:tag.try_into().map_err(|_|"invalid tombstone tag")?})
+    }
+    fn verify(&self,key:&[u8;32])->Result<()>{
+        let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|"invalid tombstone key")?;
+        let plain=cipher.decrypt(XNonce::from_slice(&self.nonce),Payload{msg:&self.tag,aad:&tombstone_aad(&self.plan)?})
+            .map_err(|_|"tombstone authentication failed")?;
+        if !plain.is_empty(){return Err("invalid tombstone payload".into());}Ok(())
+    }
+}
+fn delete_context(root:&Root,source:&Root,scope:&Scope,key:&KeySpec,generation:u64,entry:ArchiveEntry)->DeletePlan{
+    DeletePlan{version:1,scheduler:root.path.clone(),source:source.path.clone(),
+        owner:scope.owner.as_str().into(),workspace:scope.workspace.as_str().into(),
+        project:scope.project.as_ref().map(|p|p.as_str().into()),conversation:scope.conversation.as_ref().map(|p|p.as_str().into()),
+        key_sha256:key.sha256.clone(),generation,entry}
+}
+fn delete_material(source:&Path,vault:&Vault,row:&Selection,a:&Attempt)->Result<ArchiveEntry>{
+    // Deliberate exception to guard_result: only the confirmed deletion
+    // consumer may authenticate an already blocked file for exact removal.
+    if !vault.sealed()||!vault.accepts_worker(&a.lease.worker){return Err("delete requires sealed attempt mode".into());}
+    let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
+    let raw=archive_read(&source.join(vault.filename(&id)),MAX_SEALED)?;
+    let m=validate(vault.decode(&id,raw.clone())?,a)?;
+    Ok(ArchiveEntry{selection:row.clone(),id,attempt:a.lease.attempt,revision:a.revision,
+        ciphertext_sha256:archive_hash(&raw),payload_sha256:m.receipt.sha256,bytes:raw.len() as u64})
+}
+fn file_present(p:&Path)->Result<bool>{
+    match fs::symlink_metadata(p){
+        Ok(_)=>{private_file(p)?;Ok(true)},
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn remove_reviewed(path:&Path,expected:&ArchiveEntry)->Result<()>{
+    let raw=archive_read(path,MAX_SEALED)?;
+    if raw.len() as u64!=expected.bytes||archive_hash(&raw)!=expected.ciphertext_sha256{
+        return Err("result ciphertext changed; deletion blocked".into());
+    }
+    fs::remove_file(path)?;
+    #[cfg(unix)] File::open(path.parent().ok_or("result parent missing")?)?.sync_all()?;
+    if file_present(path)?{return Err("result still present".into());}Ok(())
+}
+/// preview: no mutation beyond cooperative locks. apply: exact reviewed
+/// intent, then unlink one matching ciphertext. Existing intent is never
+/// removed; a crash or reintroduced file remains blocked. No remote purge.
+pub(super) async fn delete_result(root:&Path,scope:Scope,source:&Path,key:&KeySpec,job:&str,due:u64,
+    expected:Option<&str>,status_only:bool)->Result<()>{
+    if let Some(h)=expected{super::digest(h)?;}
+    let (root,source)=lock_pair(root,source)?;
+    let vault=Vault::open(&root,&source,&scope,Some(key))?;
+    let material_key=super::sealed_result::key(key,&[root.path.as_path(),source.path.as_path()])?;
+    let row=Selection{job:job.into(),due_ms:due};
+    let (generation,attempts)=archive_attempts(&root,&scope,std::slice::from_ref(&row)).await?;
+    let a=attempts.first().ok_or("missing delete attempt")?;
+    if !vault.sealed()||!vault.accepts_worker(&a.lease.worker){return Err("delete requires sealed attempt mode".into());}
+    let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
+    let marker=tombstone_path(&root.path,&id)?;
+    let payload=source.path.join(vault.filename(&id));
+    let existing=file_present(&marker)?;
+    let present=file_present(&payload)?;
+    let plan=if existing{
+        let t:Tombstone=serde_json::from_slice(&archive_read(&marker,MAX_TOMBSTONE_BYTES)?)?;
+        t.verify(&material_key)?;
+        let p=t.plan;
+        if generation<p.generation||p.entry.id!=id||p.entry.selection!=row||p.entry.attempt!=a.lease.attempt||p.entry.revision!=a.revision||
+            p!=delete_context(&root,&source,&scope,key,p.generation,p.entry.clone()){
+            return Err("tombstone context mismatch".into());
+        }
+        // A resurrected exact ciphertext may be removed by explicit resume;
+        // a different ciphertext remains blocked, even under the same ID.
+        if present&&delete_material(&source.path,&vault,&row,a)?!=p.entry{
+            return Err("blocked result differs from deletion intent".into());
+        }
+        p
+    }else{
+        if status_only{return output(&serde_json::json!({"id":id,"tombstoned":false,"payload_present":present}));}
+        if !present{return Err("result missing without tombstone".into());}
+        tombstone_limit(&root.path)?;
+        delete_context(&root,&source,&scope,key,generation,delete_material(&source.path,&vault,&row,a)?)
+    };
+    let review=delete_digest(&plan)?;
+    if let Some(expected)=expected{
+        if expected!=review{return Err("delete review changed".into());}
+        if !existing{
+            let t=Tombstone::create(plan.clone(),&material_key)?;
+            let raw=serde_json::to_vec(&t)?;
+            if raw.len() as u64>MAX_TOMBSTONE_BYTES{return Err("tombstone size".into());}
+            archive_publish(&marker,&raw)?;
+        }
+        // Always authenticate persisted intent before removal, including
+        // after an interrupted invocation.
+        let t:Tombstone=serde_json::from_slice(&archive_read(&marker,MAX_TOMBSTONE_BYTES)?)?;
+        t.verify(&material_key)?;
+        if t.plan!=plan{return Err("persisted deletion intent changed".into());}
+        if file_present(&payload)?{
+            if delete_material(&source.path,&vault,&row,a)?!=plan.entry{return Err("result changed after intent".into());}
+            remove_reviewed(&payload,&plan.entry)?;
+        }
+    }
+    let blocked=file_present(&marker)?;let remains=file_present(&payload)?;
+    output(&serde_json::json!({"review_sha256":review,"id":id,"generation":plan.generation,
+        "ciphertext_sha256":plan.entry.ciphertext_sha256,"bytes":plan.entry.bytes,
+        "tombstoned":blocked,"payload_present":remains,"state":if blocked{if remains{"blocked_payload_present"}else{"locally_absent"}}else{"preview"},
+        "applied":expected.is_some(),"historical_reference_preserved":true,"external_copies_removed":false,
+        "secure_erase":false,"key_deleted":false}))
+}
 #[cfg(test)]
 mod tests{
     use super::*;
     use crate::scheduler::Lease;
+    fn delete_fixture()->DeletePlan{
+        DeletePlan{version:1,scheduler:"scheduler".into(),source:"source".into(),owner:"o".into(),workspace:"w".into(),
+            project:None,conversation:None,key_sha256:"b".repeat(64),generation:3,
+            entry:ArchiveEntry{selection:Selection{job:"j".into(),due_ms:1},id:"a".repeat(64),attempt:1,
+                revision:[1;32],ciphertext_sha256:archive_hash(b"sealed"),payload_sha256:"c".repeat(64),bytes:6}}
+    }
+    #[test]
+    fn tombstone_authenticates_context_and_key()->Result<()>{
+        let p=delete_fixture();let mut t=Tombstone::create(p.clone(),&[7;32])?;
+        t.verify(&[7;32])?;assert!(t.verify(&[8;32]).is_err());
+        t.plan.generation+=1;assert_ne!(delete_digest(&t.plan)?,delete_digest(&p)?);
+        assert!(t.verify(&[7;32]).is_err());Ok(())
+    }
+    #[test]
+    fn marker_blocks_access_even_if_malformed_or_payload_resurrected()->Result<()>{
+        let d=tempfile::tempdir()?;let p=delete_fixture();
+        let marker=tombstone_path(d.path(),&p.entry.id)?;
+        guard_result(d.path(),&p.entry.id)?;
+        archive_publish(&marker,b"invalid")?;
+        assert!(guard_result(d.path(),&p.entry.id).is_err());
+        let payload=d.path().join("payload");archive_publish(&payload,b"sealed")?;
+        remove_reviewed(&payload,&p.entry)?;
+        assert!(!payload.exists());assert!(marker.exists());
+        archive_publish(&payload,b"sealed")?;
+        assert!(guard_result(d.path(),&p.entry.id).is_err());Ok(())
+    }
+    #[test]
+    fn deletion_refuses_changed_ciphertext()->Result<()>{
+        let d=tempfile::tempdir()?;let p=delete_fixture();let path=d.path().join("payload");
+        archive_publish(&path,b"altered")?;
+        assert!(remove_reviewed(&path,&p.entry).is_err());assert!(path.exists());Ok(())
+    }
     #[test]
     fn archive_selection_is_bounded_sorted_and_unique()->Result<()>{
         let a=Selection{job:"a".into(),due_ms:1};let b=Selection{job:"b".into(),due_ms:0};
