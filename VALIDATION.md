@@ -242,6 +242,87 @@ SQLite smoke validation: the staged SQL migration and queries passed 14 assertio
 
 Integración de develop b8b208b en la rama #15: manifiestos y Cargo.lock conservados íntegros; hooks de preguntas y herramientas reaplicados sobre Harness revisado, incluyendo interrupt/replan. CI pendiente; no se certifica compilación.
 
+## F09 imágenes (incremento independiente)
+
+Siete pruebas Rust escritas, no ejecutadas. Feature `image-lab` opt-in con dependencia candidata; revisión de lockfile/seguridad pendiente. Ver `docs/evidence/f09-image-attachments/closure.md`. No se acredita soporte multimodal efectivo ni límites OS.
+
+## F09 ingesta Unicode y retrieval
+
+Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa en este commit. Ver `docs/evidence/f09-text-retrieval/closure.md`. No se acredita FTS5, OCR, PDF ni tokenizer real.
+
+## F09 documentos y fragmentación
+
+Diez pruebas nuevas escritas, no ejecutadas; dos dependencias opcionales internas, adaptador externo pdftotext candidato no instalado. No existe sandbox ni extracción verificada. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+## F09 selección e invalidación
+
+Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. Ver `docs/evidence/f09-attachment-selection/closure.md`. Revocación en memoria no equivale a autorización autenticada, borrado durable ni watcher real.
+
+## F09 FTS5 persistente
+
+Siete pruebas Rust nuevas escritas, no ejecutadas. SQLx ya fijado en workspace, feature opt-in `fts-lab`. Sin migraciones en DB principal; falta verificar SQLite/FTS5, lockfile, cuota física y seguridad de fichero. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+## F09 búsqueda estructural y reconciliación
+
+Once pruebas nuevas escritas, no ejecutadas. Feature opt-in `syntax-lab` con cinco dependencias candidatas; verificar resolución, MSRV, ABI, licencias y toolchain C. No hay watcher OS, almacenamiento coordinado ni indexación semántica. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+## F09 búsqueda combinada persistente
+
+Siete pruebas nuevas escritas, no ejecutadas; caché dedicada esquema 2, v1 requiere reconstrucción explícita. Sin dependencias nuevas. Ver `docs/evidence/f09-combined-retrieval/closure.md`. No se acredita embeddings, watcher, cuotas físicas ni autorización efectiva.
+
+## F09 watcher nativo y chunks AST
+
+Siete pruebas nuevas escritas, no ejecutadas. Feature `watcher-lab` con notify candidato; no smoke nativo ni escaneo real autorizado. Fragmentación AST integrada sin cambio de esquema. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+## F09 embeddings lazy y recuperación híbrida
+
+Seis pruebas nuevas escritas, no ejecutadas. Caché esquema 3; v1/v2 requieren reconstrucción explícita. Sin nuevas dependencias. Sin productor local efectivo ni calidad/compatibilidad medida. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.
+
+## F09 ciclo de indexación
+
+Siete pruebas nuevas escritas, no ejecutadas. Sin nuevas dependencias ni cambio de esquema. Reconciliación de scans autorizados y ACK escritos; no acredita escaneo autenticado, fence durable, integración CAS/daemon ni watcher real. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+## F09 OCR y contexto
+
+Cinco pruebas nuevas escritas, no ejecutadas; feature ocr-lab reutiliza document/image-lab, adaptadores manuales no instalados. Sin sandbox, generación OCR comprobada, captioning ni tokenizer. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+## F09 multimodal y selección de adjuntos
+
+Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de caption, refs de hunks y estado de draft; no runtime de visión, parser integrado, UI real ni tokenizer. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+## F09 lifecycle y consentimiento de exportación
+
+Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin transporte ni ACL/journal durable, sin aislamiento OS. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
+
+### F09 — captura de terminal y contexto local
+
+Tres pruebas de contrato adicionales escritas (91 acumuladas en PR #22), no ejecutadas. Sin dependencias nuevas. Validación y wiring host pendientes: docs/evidence/f09-attachment-context-ledger/closure.md.
+
+
+### F09 — journal persistente de revocación
+
+Cinco pruebas adicionales escritas (96 acumuladas en PR #22), no ejecutadas. SQLite privada dedicada, no migración principal ni nueva dependencia externa. Ver docs/evidence/f09-attachment-journal/closure.md. Pendiente ejecución, integración daemon/ACL y pruebas de recuperación de proceso/almacenamiento reales.
+
+
+### F09 — adaptador real de workspace
+
+Cinco pruebas adicionales escritas (101 acumuladas PR #22), no ejecutadas. Feature workspace-attachments-lab conecta ai-workspace, journal y FTS; ver docs/evidence/f09-workspace-attachments/closure.md. Pendiente Cargo/CI, CAS F01 y wiring daemon/UI.
+
+
+### F09 — referencias y carpetas
+
+Cuatro pruebas nuevas escritas (105 acumuladas PR #22), no ejecutadas; ver docs/evidence/f09-workspace-references/closure.md. Pendiente parser/UI, CAS, autoridad y validación.
+
+
+### F09 — resultados de ejecución y Git
+
+Cuatro pruebas adicionales escritas (109 acumuladas PR #22), no ejecutadas. Adaptadores de tipos reales terminal y Git; no invocación ni transporte. Ver docs/evidence/f09-execution-attachments/closure.md.
+
+### F09 — integración de develop
+
+Reconciliación estructural de ramas; 109 pruebas escritas sin ejecutar. Cargo.lock de develop conservado, pendiente resolver dependencias F09 y verificar --locked. Ver docs/evidence/f09-integration/closure.md.
+
 F07a context selection: 18 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Session/preview/restore/pins y plan referencial local, token cache metadata; no tokenizer, prompt assembly, permisos, FS, provider, journal ni mediciones reales. Ver `docs/evidence/f07-context-selection/closure.md`.
 
 F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.
@@ -289,3 +370,5 @@ F07a reconciliación de rama: se incorpora develop e2052a9 (64 commits de difere
 F07/F10 puente de catálogo real opt-in skill-panel: captura y paginación de instrucciones/skills desde TurnContext revalidado contra Library, candidatos AGENTS y activaciones/recursos actuales. Mapeo por IDs de ingesta, categoría, digest, tamaño, scope y autorización independiente del origen/review de paquete; versión sólo si manifiesto la declara, recursos textuales distinguidos. No guarda cuerpos ni habilita tools. Skill y ProjectInstructions no pueden ser rol System en llama-http (coherencia con F10). Una prueba de integración y regresión de roles escritas, no ejecutadas; falta conectar PR #3 y autoridad host F01, regenerar lockfile con feature nueva y validar Cargo.
 
 F07 CI: ejecución 664 (48830756299) de 992458d falló en Windows y Ubuntu antes de compilar, por Cargo.lock desactualizado con --locked. Workflow de diagnóstico F07 limitado a la PR interna de su rama, permisos read-only y checkout sin persistir credenciales; obtiene candidato mediante cargo metadata de Rust 1.85.1, emite hash y bytes codificados para revisión, ejecuta tests/clippy all-features y fmt; falla si el lockfile difiere de HEAD. CI general --locked intacto. No se afirma que el candidato esté generado ni que los tests pasen hasta consultar ejecución.
+
+F07 reconciliación adicional: develop 599c748 incorpora F09 (20 commits), con cambios en Cargo.toml y módulos del mismo crate. Se mantienen todas las features F09 y F07 sin duplicar SQLx ni tool-broker; se conserva Error::Storage y los módulos F07. Workflow diagnóstico también en push de rama exclusiva, con tests F07 separados de all-features F07/F09. Lockfile pendiente de generación/revisión real; UI #3 y persistencia #1 sin cerrar. No se altera develop.
