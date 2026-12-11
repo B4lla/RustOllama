@@ -498,3 +498,5 @@ F14: catálogo y staging usan opciones privadas y checks de handle del journal; 
 F14: conservar recibo de liberación física exacto después de retirada durable; expiración de entrada no descarta release observado; grant/tecla/resize requieren ACK de resume y membresía antes/después; revocación local previa a parada. Falta lanzador y UI reales. Sin pruebas/build.
 
 F14: proyección tipada de opciones declaradas por fuente, sin valores arbitrarios ni disponibilidad efectiva; restricciones de billing y modos de permisos desconocidos. Falta observación efectiva oficial, selector GUI y ejecución nativa. Sin pruebas/build.
+
+F14: consulta offline del inventario de configuración de cuenta exacta desde Catalog y CLI Linux lab-claude-profile-inspect; proyección por fuente sin valores arbitrarios ni credenciales. Configuración efectiva y disponibilidad sin acreditar, falta GUI y autenticación nativa. Sin compilación/pruebas.

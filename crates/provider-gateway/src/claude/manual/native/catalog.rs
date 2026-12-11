@@ -17,7 +17,7 @@ const MAX_BYTES:usize=1024*1024;
 // Defensive metadata bound, not a product quota. No implicit eviction.
 const MAX_RETIRED:usize=256;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error { Busy,Identity,Missing,Corrupt,Path,Io,Uncertain,Clock,Native(NativeError),Authorization(authorization::Error) }
+pub enum Error { Busy,Identity,Missing,Corrupt,Path,Io,Uncertain,Clock,Native(NativeError),Config(config_review::Error),Authorization(authorization::Error) }
 impl From<NativeError> for Error{fn from(e:NativeError)->Self{Self::Native(e)}}
 impl From<authorization::Error> for Error{fn from(e:authorization::Error)->Self{Self::Authorization(e)}}
 
@@ -247,6 +247,30 @@ impl Catalog{
         Ok(self.profiles.values.iter().map(|p|ProfileStatus{
             account:p.account.clone(),paths_available:p.check().is_ok(),
         }).collect())
+    }
+    /// Offline settings inventory for an exact registered account. Returns
+    /// only categories and typed declarations, never effective settings,
+    /// native login status, file contents or account entitlement. The caller
+    /// must authenticate the operator and trusted workspace/managed paths.
+    pub fn inspect_settings(&self,key:&AccountKey,workspace:&Path,managed:Option<&Path>)
+        ->Result<config_review::Inventory,Error>{
+        self.ready()?;self.identity(key)?;
+        let profile=self.profiles.select(key)?;
+        let workspace=canonical(workspace,false)?;
+        if overlap(&profile.home,&workspace)||overlap(self.journal.root(),&workspace){
+            return Err(Error::Path);
+        }
+        let managed=managed.map(|path|canonical(path,false)).transpose()?;
+        if managed.as_ref().is_some_and(|path|overlap(path,&profile.home)||
+            overlap(path,self.journal.root())||overlap(path,&workspace)){return Err(Error::Path);}
+        let roots=config_review::Roots::new(&profile.config,&workspace,managed.as_deref())
+            .map_err(Error::Config)?;
+        let inventory=config_review::Inventory::scan(&roots).map_err(Error::Config)?;
+        self.ready()?;
+        profile.check()?;
+        inventory.recheck().map_err(Error::Config)?;
+        self.ready()?;
+        Ok(inventory)
     }
     pub fn register(&mut self,profile:Profile)->Result<(),Error>{
         self.ready()?;self.identity(profile.account())?;

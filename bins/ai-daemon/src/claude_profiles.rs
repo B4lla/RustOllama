@@ -5,11 +5,11 @@
 use ai_domain::OwnerId;
 use ai_persistence::{Instance,StoreError};
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,claude::manual::{
-    journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
+    config_review::Inventory,journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
 }};
 use std::{ffi::OsString,fs,io,os::unix::fs::DirBuilderExt,path::Path};
 
-pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -22,6 +22,8 @@ fn key(owner:&OwnerId,account:&OsString)->Result<AccountKey,io::Error>{
 fn valid(command:&str,rest:&[OsString])->bool{
     match (command,rest){
         ("lab-claude-profile-list"|"lab-claude-profile-staging",[])=>true,
+        ("lab-claude-profile-inspect",[_,_])=>true,
+        ("lab-claude-profile-inspect",[_,_,flag,_])=>flag=="--managed",
         ("lab-claude-profile-add",[_,_,_,_,confirm])|
         ("lab-claude-profile-create"|"lab-claude-profile-remove"|"lab-claude-profile-discard",[_,confirm])=>confirm=="--confirm",
         _=>false,
@@ -57,6 +59,20 @@ fn provision(dir:&Path,catalog:&mut Catalog,account:AccountKey)->Result<(),io::E
     let profile=Profile::new(account,&home,&config,&temp).map_err(error)?;
     catalog.register(profile).map_err(error)
 }
+/// No arbitrary JSON values, hashes, filesystem paths or model identifiers
+/// are printed. These are declarations, not entitlement or effective state.
+fn print_settings(inventory:&Inventory){
+    println!("authorization=unverified effective_configuration=unverified model_availability=unknown");
+    for item in inventory.items(){
+        println!("source={:?} presence={:?} findings={:?} server_count={} prohibited={}",
+            item.source,item.presence,item.findings,item.server_count,item.prohibited);
+    }
+    for option in inventory.declared_options(){
+        println!("source={:?} declared_model={:?} declared_effort={:?} declared_max_effort={:?} declared_permissions={:?} declared_model_count={:?} overrides={} fallback={} picker={}",
+            option.source,option.model,option.effort,option.max_effort,option.permissions,
+            option.declared_model_count,option.has_model_overrides,option.has_fallback,option.has_model_picker);
+    }
+}
 /// Accepts only fixed operations, no caller-supplied owner or credentials.
 fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::Error>{
     if !valid(command,rest){return Err(error("invalid operation"));}
@@ -67,6 +83,17 @@ fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString])->Result<(),io::E
             for item in catalog.status().map_err(error)?{
                 println!("account={} paths_available={} authorization=unverified",item.account.account.as_str(),item.paths_available);
             }
+        }
+        ("lab-claude-profile-inspect",[account,workspace])|
+        ("lab-claude-profile-inspect",[account,workspace,_,_])=>{
+            let account=key(&owner,account)?;
+            let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
+            let managed=if let [_,_,_,path]=rest{
+                Some(ai_ipc::linux::checked_directory(Path::new(path)).map_err(error)?)
+            }else{None};
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let inventory=catalog.inspect_settings(&account,&workspace,managed.as_deref()).map_err(error)?;
+            print_settings(&inventory);
         }
         ("lab-claude-profile-create",[account,_])=>{
             let mut catalog=Catalog::open(journal,owner.clone()).map_err(error)?;
