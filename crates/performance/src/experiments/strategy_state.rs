@@ -461,3 +461,5 @@ pub mod moe_cache;
 pub mod draft_selection;
 /// D198 independent-job replica coordination over the shared F21 ledger.
 pub mod data_parallel;
+/// D198/D199 explicit bounded prefill/decode handoff.
+pub mod prefill_decode;
