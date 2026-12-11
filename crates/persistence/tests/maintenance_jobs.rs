@@ -1,5 +1,5 @@
 use ai_domain::JobId;
-use ai_persistence::{CheckJobState, Instance, StoreError, restore_new};
+use ai_persistence::{restore_new, CheckJobState, Instance, StoreError};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::{error::Error, path::Path};
 type TestResult = Result<(), Box<dyn Error>>;
@@ -630,7 +630,7 @@ async fn queue_candidate_and_pending_page_survive_reopen_and_recovery() -> TestR
 
 #[tokio::test]
 async fn atomic_mixed_admission_rolls_back_on_conflict_and_invalid_window() -> TestResult {
-    use ai_persistence::{CHECK_BATCH_LIMIT, CheckAdmission, CheckWindow};
+    use ai_persistence::{CheckAdmission, CheckWindow, CHECK_BATCH_LIMIT};
     let dir = private_dir()?;
     let db = Instance::initialize(dir.path()).await?;
     let a = JobId::parse("a")?;
@@ -666,16 +666,15 @@ async fn atomic_mixed_admission_rolls_back_on_conflict_and_invalid_window() -> T
         db.admit_check_jobs(&too_many, 100).await,
         Err(StoreError::InvalidJobBatch)
     ));
-    assert!(
-        db.admit_check_jobs(&[entry(&a, window), entry(&existing, None)], 100)
-            .await
-            .is_err()
-    );
+    assert!(db
+        .admit_check_jobs(&[entry(&a, window), entry(&existing, None)], 100)
+        .await
+        .is_err());
     assert!(db.check_job_detail(&a).await?.is_none());
     assert!(db.check_job_history(&a).await?.is_none());
     assert!(db.check_job_window(&a).await?.is_none());
-    assert!(
-        db.admit_check_jobs(
+    assert!(db
+        .admit_check_jobs(
             &[
                 entry(&a, None),
                 entry(
@@ -689,8 +688,7 @@ async fn atomic_mixed_admission_rolls_back_on_conflict_and_invalid_window() -> T
             100
         )
         .await
-        .is_err()
-    );
+        .is_err());
     assert!(db.check_job_status(&a).await?.is_none());
     db.admit_check_jobs(&[entry(&a, window), entry(&b, None)], 100)
         .await?;
@@ -751,11 +749,10 @@ async fn atomic_cancellation_rejects_missing_terminal_running_and_duplicate_ids(
         .await?;
     pool.close().await;
     let mut db = Instance::open(dir.path()).await?;
-    assert!(
-        db.cancel_check_jobs(&[a.clone(), b.clone()], 140)
-            .await
-            .is_err()
-    );
+    assert!(db
+        .cancel_check_jobs(&[a.clone(), b.clone()], 140)
+        .await
+        .is_err());
     assert_eq!(
         db.check_job_history(&a)
             .await?
@@ -1917,11 +1914,9 @@ async fn live_writer_uses_combined_floor_and_cannot_bypass_guard() -> TestResult
         state: RunState::Queued,
     })?)
     .await?;
-    db.queue_check_job(&JobId::parse("other-job")?, 500)
-        .await?;
+    db.queue_check_job(&JobId::parse("other-job")?, 500).await?;
     assert!(matches!(
-        db.admit_run_writer_guarded(&owner, &run, || Ok(499))
-            .await,
+        db.admit_run_writer_guarded(&owner, &run, || Ok(499)).await,
         Err(StoreError::MaintenanceClock)
     ));
     assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 1);
@@ -2008,10 +2003,10 @@ async fn live_writer_failure_seals_attempt_until_recovery() -> TestResult {
 
 #[tokio::test]
 async fn guarded_maintenance_rejects_future_run_floor_at_each_entry() -> TestResult {
-    use ai_persistence::CheckWindow;
     use ai_domain::{
         CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version,
     };
+    use ai_persistence::CheckWindow;
     let dir = private_dir()?;
     let mut db = Instance::initialize(dir.path()).await?;
     let id = JobId::parse("expired")?;

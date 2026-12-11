@@ -14,12 +14,15 @@ pub mod manual_tools;
 pub mod memory;
 pub mod profiles;
 pub mod prompt;
+pub mod questions;
 #[cfg(feature = "agent-resident-lab")]
 pub mod resident;
 pub mod resilience;
+pub mod response_blocks;
 pub mod scheduler;
 pub mod session;
 pub mod skills;
+mod tool_lifecycle;
 pub mod tools;
 
 use ai_domain::{EvidenceId, RunId, RunState};
@@ -153,12 +156,15 @@ pub struct Harness {
     repetitions: BTreeMap<(Revision, [u8; 32]), u32>,
     events: Vec<Event>,
     records: Vec<Record>,
+    tool_lifecycle: Vec<tool_lifecycle::ToolView>,
     needs_tests: bool,
     tested_revision: Option<Revision>,
     reconcile: bool,
     final_text: Option<String>,
     review: Option<resilience::ReviewState>,
     profiles: Option<profiles::ProfileCatalog>,
+    questions: questions::Gate,
+    delivery_in_progress: bool,
 }
 impl Harness {
     pub fn new(
@@ -205,12 +211,15 @@ impl Harness {
                 failure: None,
             }],
             records: Vec::new(),
+            tool_lifecycle: Vec::new(),
             needs_tests: require_tests,
             tested_revision: None,
             reconcile: false,
             final_text: None,
             review: None,
             profiles: None,
+            questions: questions::Gate::default(),
+            delivery_in_progress: false,
         })
     }
     pub fn state(&self) -> RunState {
@@ -251,6 +260,9 @@ impl Harness {
     pub fn needs_reconciliation(&self) -> bool {
         self.reconcile
     }
+    pub fn delivery_in_progress(&self) -> bool {
+        self.delivery_in_progress
+    }
     pub fn final_text(&self) -> Option<&str> {
         self.final_text.as_deref()
     }
@@ -265,6 +277,7 @@ impl Harness {
     }
     fn transition(&mut self, state: RunState, failure: Option<Failure>) {
         self.state = state;
+        self.project_tool_transition(state);
         self.events.push(Event {
             sequence: self.events.len() as u64 + 1,
             elapsed_ms: self.elapsed,
@@ -277,10 +290,16 @@ impl Harness {
             self.reconcile = true;
             self.remember_unresolved();
         }
+        if self.delivery_in_progress {
+            self.reconcile = true;
+            self.delivery_in_progress = false;
+        }
         if self.turn.take().is_some() {
             self.usage_known = false;
         }
+        self.finish_tool(tool_lifecycle::ToolStatus::Failed, Some(failure), None);
         self.pending = None;
+        self.questions.abandon(questions::Status::Failed);
         self.transition(RunState::Failed, Some(failure));
         Error::Terminal(failure)
     }
@@ -292,6 +311,9 @@ impl Harness {
             return Err(Error::Clock);
         }
         self.elapsed = elapsed_ms;
+        if self.questions.expire(elapsed_ms) {
+            return Err(self.stop(Failure::Deadline));
+        }
         if elapsed_ms >= self.limits.deadline_ms {
             return Err(self.stop(Failure::Deadline));
         }
@@ -317,7 +339,11 @@ impl Harness {
         max_output: u64,
     ) -> Result<Turn, Error> {
         self.clock(elapsed_ms)?;
-        if self.state != RunState::Model || self.turn.is_some() {
+        if self.state != RunState::Model
+            || self.turn.is_some()
+            || self.questions.blocked()
+            || self.delivery_in_progress
+        {
             return Err(Error::State);
         }
         if self.steps >= self.limits.model_steps {
@@ -546,6 +572,11 @@ impl Harness {
         if kind == ToolKind::Test {
             self.tested_revision = Some(self.revision);
         }
+        self.finish_tool(
+            tool_lifecycle::ToolStatus::ObservedSuccess,
+            None,
+            Some(evidence.clone()),
+        );
         self.records.push(Record {
             call_id: ticket.id,
             kind,
@@ -568,10 +599,17 @@ impl Harness {
             self.reconcile = true;
             self.remember_unresolved();
         }
+        if self.delivery_in_progress {
+            self.reconcile = true;
+            self.delivery_in_progress = false;
+        }
         if self.turn.take().is_some() {
             self.usage_known = false;
         }
+        self.finish_tool(tool_lifecycle::ToolStatus::Cancelled, None, None);
         self.pending = None;
+        self.questions.set_now(elapsed_ms);
+        self.questions.abandon(questions::Status::Cancelled);
         self.transition(RunState::Cancelled, None);
         Ok(())
     }

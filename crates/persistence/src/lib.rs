@@ -18,6 +18,7 @@ mod run_sessions;
 mod sessions;
 mod settings;
 mod storage;
+mod structured_history;
 
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_manifest::{
@@ -47,6 +48,9 @@ pub use run_sessions::RunSessionRef;
 pub use sessions::SessionSummary;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
+pub use structured_history::{
+    MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,
+};
 
 use std::{error::Error, fmt, io};
 

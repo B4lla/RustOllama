@@ -1,5 +1,17 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-17 — Runtime y coherencia de panel, pendiente de validación
+
+F07 — saneamiento de runtime y coherencia de panel (d0b4f7c, 7197e02). `LlamaCodec::new` recibe `CodecRuntime` (endpoint, binding y atestación del host); no se deriva Debug para no exponer el bearer. `WindowLimits` agrupa cap y reservas en la resolución privada, sin cambiar `discover_window`. La regresión HTTP comprueba atestación ausente, binding incompatible, puerto inválido y bearer vacío antes del transporte. `DurableSource` conserva identidad, recibo y reporte de capacidad de la captura; rechaza paginar si cambia cualquiera, incluso con la misma revisión. Regresión ampliada para recuento nuevo y alta/retirada de capacidad. No se ejecutan compilación, pruebas, Clippy, rustfmt ni CI manual por indicación del usuario; los workflows automáticos del repositorio no se modifican. Gates de autoridad F01/F06, workbench #3 y runtime real siguen pendientes.
+
+Comandos reservados para una validación posterior:
+
+```sh
+cargo test --locked -p ai-context-engine --features llama-http,sqlite-store,skill-panel --test llama_http --test panel_view
+cargo clippy --locked -p ai-context-engine --all-features --all-targets -- -D warnings
+cargo fmt -p ai-context-engine -- --check
+```
+
 
 ## PR-09 — Validación local del harness sobre develop b9d5e52
 
@@ -238,3 +250,185 @@ Pendientes de aceptación: suspensión/reanudación física, autoridad y fencing
 ## PR-04 + PR-09 — reconciliación de ramas
 
 Base develop `b8b208b97e3124214caf0ceb5bf11ae74ea99fb4`; cabeza previa de PR-04 `f64a06a27313c67ec9c20497dbc238e7e5795873`. Se conservan las pruebas y el importador terminal de historial de PR-09, así como el código de Skills ya presente en develop. La lista de dependencias del paquete local ai-agent-core se toma de su lockfile en develop; se conserva la resolución previa de Windows y la versión de workspace 0.0.52 de PR-04. No se inventan entradas del registro ni checksums, pero el resultado combinado no se ha resuelto ni comprobado con Cargo en este entorno. Ejecutar cargo metadata --locked --format-version 1, los scripts oficiales Linux/Windows y sus features F06, más los tests de recuperación. El CI exitoso anterior de f6c00af no acredita esta reconciliación ni el incremento f64a06a. Gates físicos y de autoridad de #1/#5 pendientes.
+## Avances de PR #15 — interacción estructurada
+
+F06c questions: 17 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Gate in-memory y pausa del harness; no UI, auth, journal, scheduler, provider callback, model, permisos efectivos ni detección de secretos. Ver `docs/evidence/f06c-question-broker/closure.md`.
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.
+
+F06b/F04d: 18 pruebas Rust adicionales escritas, no ejecutadas; 35 acumuladas en PR #15. Sin deps/migraciones. Contrato y proyección puros, no renderer, auth, persistence, PNG, layout general, provider ni ejecución. Ver `docs/evidence/f06b-response-blocks/closure.md`.
+
+Incremento F06b/F04d: Frame host-owned recibe UTF-8 fragmentado por secuencia, límite 64 KiB/1024 chunks y TTL, sólo publica al completar; poison/cancel/timeout conserva bloque anterior y fallback constante. Orden de creación estable, pregunta activa sólo antes de expiración. SourceRef revisada por host liga bloque/body/node/root/path/rango/hash/evidencia, reutiliza validación de read y devuelve Current/Stale/Unknown sólo con permiso externo y observación exacta; no abre archivo. SVG generado con elementos fijos, texto XML escapado, sin scripts/links/recursos externos, tamaño de salida y viewport acotados, provenance visible y descripción textual; preview simple sin layout general, routing avanzado, rasterización o renderer. Seis pruebas adicionales escritas, no ejecutadas; host debe verificar fuente/evidencia, permisos, reloj, stream y renderer. Sin nuevas dependencias.
+
+Incremento F06b/c 2026-12-11: Code/FileChanges declarativos, payload literal de copia y edición del broker, Conversation por run/turn con rechazo de frames tardíos y entrega única de Response al host. Archive v1 exporta y decodifica histórico acotado y de sólo lectura, ligado a scope/run y digest externo; excluye valores de formularios y autoridad de broker; provenance histórica no revalidada. No persistencia SQLite, auth, UI, IPC ni transporte real. Ocho pruebas nuevas acumuladas en estos tres incrementos, no ejecutadas; sin dependencias ni migraciones. Límites provisionales y política de almacenamiento/retención pendientes.
+
+F06b/c tool lifecycle: requested, awaiting approval, authorized running, observed success, failed, cancelled. Cards derived from actual Harness transitions, stable call/turn and request revision, monotonic timestamps, evidence and reconciliation flag; no raw arguments or outputs. Authorized running is not proof of OS execution. Two new contract tests written, not executed. Native display and real executors remain pending. SQLite archive schema must be allocated in the coordinated migration stream with backup inventory and tombstone deletion; no conflicting migration number introduced in PR #15.
+
+F06b/c consumer integration: conversation-bound single in-flight frames with turn/revision checks, bounded presentation pages including tool-only turns, historical form status without draft values, scoped table/chart/diagram operations, explicit clipboard host port and form cancellation. Three tests written, not executed. This is the consumer core, not a native toolkit, OS clipboard, IPC endpoint or provider transport. No dependencies or migrations.
+
+F06c answer delivery: one-shot in-process AnswerTransport port, original host route scope/run/provider binding/policy/TTL preflight, typed user-answer packet, broker resume exactly once, receipt accepted/not sent/unknown, no automatic retry, ambiguous outcome requires reconciliation and cancels local run. Three regression tests written, not executed. Adapter must establish original provider request binding and revalidate live account immediately before effect. Actual Codex/Claude/local model adapter, durable delivery journal, authorization, IPC and end-to-end verification remain open. No new dependencies or migrations.
+
+F06c delivery hardening: pin original reviewed route before any answer, immutable for question incarnation, reject account/session substitution even if caller and transport agree on a different route, no direct conversation resume for a bound question, redacted receipt by turn, reject reuse of previous acknowledgement evidence. One additional test and existing delivery regression expanded; not executed. Real provider adapter and durable receipts still pending.
+
+F06b/c client protocol v1: authenticated-host-bound session, strict versioned JSON with bounded request/reply, exact block fingerprint/revision/question incarnation, list/get/copy/check/form/table/chart/diagram operations and historical privacy. Two tests written, not executed. See docs/evidence/f06b-response-blocks/client-protocol.md. Product IPC endpoint and renderer remain pending; diagnostic endpoint unchanged.
+
+F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run-session/chat/workspace/project binding, CAS generation, SHA-256 envelope validation, tombstone trigger and integrity query. Pending migration is not registered, Instance APIs fail closed until coordinator registers it. Backup inventory and full upgrade/restore tests require PR #1 coordination. No dependencies or numbered migration added. See docs/evidence/f06b-response-blocks/sqlite-handoff.md.
+
+SQLite smoke validation: the staged SQL migration and queries passed 14 assertions on Python SQLite 3.46.1 using an in-memory minimal schema with the required columns/keys. Not a full migration/backup/restore or Rust test. Reproduce with `python scripts/test_structured_archive_sql.py`; Rust envelope/digest unit test added but not executed. The adapter verifies the exact registered schema inventory before access, so manually creating the table on schema 12 is not enough.
+
+Integración de develop b8b208b en la rama #15: manifiestos y Cargo.lock conservados íntegros; hooks de preguntas y herramientas reaplicados sobre Harness revisado, incluyendo interrupt/replan. CI pendiente; no se certifica compilación.
+
+## F09 imágenes (incremento independiente)
+
+Siete pruebas Rust escritas, no ejecutadas. Feature `image-lab` opt-in con dependencia candidata; revisión de lockfile/seguridad pendiente. Ver `docs/evidence/f09-image-attachments/closure.md`. No se acredita soporte multimodal efectivo ni límites OS.
+
+## F09 ingesta Unicode y retrieval
+
+Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa en este commit. Ver `docs/evidence/f09-text-retrieval/closure.md`. No se acredita FTS5, OCR, PDF ni tokenizer real.
+
+## F09 documentos y fragmentación
+
+Diez pruebas nuevas escritas, no ejecutadas; dos dependencias opcionales internas, adaptador externo pdftotext candidato no instalado. No existe sandbox ni extracción verificada. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+## F09 selección e invalidación
+
+Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. Ver `docs/evidence/f09-attachment-selection/closure.md`. Revocación en memoria no equivale a autorización autenticada, borrado durable ni watcher real.
+
+## F09 FTS5 persistente
+
+Siete pruebas Rust nuevas escritas, no ejecutadas. SQLx ya fijado en workspace, feature opt-in `fts-lab`. Sin migraciones en DB principal; falta verificar SQLite/FTS5, lockfile, cuota física y seguridad de fichero. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+## F09 búsqueda estructural y reconciliación
+
+Once pruebas nuevas escritas, no ejecutadas. Feature opt-in `syntax-lab` con cinco dependencias candidatas; verificar resolución, MSRV, ABI, licencias y toolchain C. No hay watcher OS, almacenamiento coordinado ni indexación semántica. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+## F09 búsqueda combinada persistente
+
+Siete pruebas nuevas escritas, no ejecutadas; caché dedicada esquema 2, v1 requiere reconstrucción explícita. Sin dependencias nuevas. Ver `docs/evidence/f09-combined-retrieval/closure.md`. No se acredita embeddings, watcher, cuotas físicas ni autorización efectiva.
+
+## F09 watcher nativo y chunks AST
+
+Siete pruebas nuevas escritas, no ejecutadas. Feature `watcher-lab` con notify candidato; no smoke nativo ni escaneo real autorizado. Fragmentación AST integrada sin cambio de esquema. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+## F09 embeddings lazy y recuperación híbrida
+
+Seis pruebas nuevas escritas, no ejecutadas. Caché esquema 3; v1/v2 requieren reconstrucción explícita. Sin nuevas dependencias. Sin productor local efectivo ni calidad/compatibilidad medida. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.
+
+## F09 ciclo de indexación
+
+Siete pruebas nuevas escritas, no ejecutadas. Sin nuevas dependencias ni cambio de esquema. Reconciliación de scans autorizados y ACK escritos; no acredita escaneo autenticado, fence durable, integración CAS/daemon ni watcher real. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+## F09 OCR y contexto
+
+Cinco pruebas nuevas escritas, no ejecutadas; feature ocr-lab reutiliza document/image-lab, adaptadores manuales no instalados. Sin sandbox, generación OCR comprobada, captioning ni tokenizer. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+## F09 multimodal y selección de adjuntos
+
+Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de caption, refs de hunks y estado de draft; no runtime de visión, parser integrado, UI real ni tokenizer. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+## F09 lifecycle y consentimiento de exportación
+
+Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin transporte ni ACL/journal durable, sin aislamiento OS. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
+
+### F09 — captura de terminal y contexto local
+
+Tres pruebas de contrato adicionales escritas (91 acumuladas en PR #22), no ejecutadas. Sin dependencias nuevas. Validación y wiring host pendientes: docs/evidence/f09-attachment-context-ledger/closure.md.
+
+
+### F09 — journal persistente de revocación
+
+Cinco pruebas adicionales escritas (96 acumuladas en PR #22), no ejecutadas. SQLite privada dedicada, no migración principal ni nueva dependencia externa. Ver docs/evidence/f09-attachment-journal/closure.md. Pendiente ejecución, integración daemon/ACL y pruebas de recuperación de proceso/almacenamiento reales.
+
+
+### F09 — adaptador real de workspace
+
+Cinco pruebas adicionales escritas (101 acumuladas PR #22), no ejecutadas. Feature workspace-attachments-lab conecta ai-workspace, journal y FTS; ver docs/evidence/f09-workspace-attachments/closure.md. Pendiente Cargo/CI, CAS F01 y wiring daemon/UI.
+
+
+### F09 — referencias y carpetas
+
+Cuatro pruebas nuevas escritas (105 acumuladas PR #22), no ejecutadas; ver docs/evidence/f09-workspace-references/closure.md. Pendiente parser/UI, CAS, autoridad y validación.
+
+
+### F09 — resultados de ejecución y Git
+
+Cuatro pruebas adicionales escritas (109 acumuladas PR #22), no ejecutadas. Adaptadores de tipos reales terminal y Git; no invocación ni transporte. Ver docs/evidence/f09-execution-attachments/closure.md.
+
+### F09 — integración de develop
+
+Reconciliación estructural de ramas; 109 pruebas escritas sin ejecutar. Cargo.lock de develop conservado, pendiente resolver dependencias F09 y verificar --locked. Ver docs/evidence/f09-integration/closure.md.
+
+F07a context selection: 18 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Session/preview/restore/pins y plan referencial local, token cache metadata; no tokenizer, prompt assembly, permisos, FS, provider, journal ni mediciones reales. Ver `docs/evidence/f07-context-selection/closure.md`.
+
+F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.
+
+F07a materialización local: adaptadores host ContentSource/PromptCodec con binding exacto, límites explícitos y SHA-256 de contenido; render actual/selección/undo/resumen, receipt del prompt completo, commit ligado a candidato y admisión de los mismos bytes con grants vigentes. Occupancy separa ventana, límite efectivo y recuento medido. Cinco pruebas de contrato escritas (fixture sintética, no ejecutadas); faltan adaptadores reales de runtime/tokenizer/template, CAS/autorización durable, integración F06/F01, generación de resúmenes y UI.
+
+F07a checkpoints V1: serialización de metadata ordenada, hints, originales, resúmenes, eventos y undo validado; SHA-256 contra head confiable, límite de 16 MiB, scope/binding/budget/revisiones y fingerprint exactos, instancia nueva y recuentos descartados al recuperar. Contrato Store CAS por head completo; 4 pruebas adicionales escritas, no ejecutadas (store fixture). serde/serde_json ya fijados en workspace; Cargo.lock no presente en rama. Falta backend SQLite/CAS transaccional, autorización/lease real, retención y pruebas de reinicio/corrupción con almacenamiento real.
+
+F07a coordinador de compactación local D55/D57: selección conservadora del tramo antiguo contiguo, protección de recientes/pins/dependencias, umbral efectivo candidato 75%, reducción mínima redondeada al alza 15%, cooldown 2 turnos por journal y reserva por revisión antes de generación. Generador local autorizado, revisión independiente, staging SHA-256 y commit de candidato con recuento medido real del codec; no fallback cloud ni mutación del historial de proveedor. Cuatro pruebas escritas con fixtures sintéticas, no ejecutadas. Falta conectar generador/modelo/tokenizer reales, journal/almacenamiento durable y revisión semántica/evals; no es compactación automática de producto.
+
+F07a búsqueda/recuperación y panel D55/D60: BM25 real de términos de texto UTF-8 sobre corpus autorizado y acotado, frecuencia/IDF/normalización de longitud, desempate prioridad/recencia/orden. Sin índice persistente ni embeddings; grants/hash/scope/revisión exactos, recuperación explícita con cierre de dependencias y expansión de resumen, grants frescos para cada original, preview y commit medido. Proyección paginada por snapshot/instancia, filtros archivos/skills/instrucciones/estado, orden por atribución/tamaño/recencia y categorías activas/archivadas/pins/stale; ocupación medida separada de atribución. Cinco tests de contrato escritos no ejecutados. Falta UI, FTS5/index durable, permisos reales y evaluación de relevancia/retención/rendimiento.
+
+F07a adaptador opcional llama-http: PromptCodec concreto sobre /apply-template y /tokenize de llama-server local, HTTP bloqueante en worker, loopback fijo autenticado sin proxy/redirect, límites de bytes/tokens/timeout, roles de host explícitos y evidencia de recuento del prompt exacto. Solo texto; rechaza tools, overhead, adjuntos y roles inseguros en vez de omitirlos. No identidad real por HTTP: host verifica proceso/binding y paridad de special tokens/dispatch. Dos pruebas unitarias escritas, no ejecutadas; sin prueba con binario/modelo real. reqwest opcional reutiliza versión fijada del workspace con feature blocking. Falta integrar supervisor/daemon y verificar runtime fijado.
+
+F07a SQLite opt-in: adaptador concreto Store + AttemptJournal sobre conexión privada suministrada por host y runtime worker, snapshots inmutables por scope/revisión, latest por revisión, CAS de head completo con INSERT SELECT atómico, lectura histórica sin reactivar revisiones, reserva durable por revisión/hash y cooldown por turno. SQL propuesta aislada fuera de migraciones F01; no aplica DDL automáticamente. Dos pruebas Rust SQLite en memoria escritas no ejecutadas; falta integración del esquema único F01, ACL, tombstones, retención, backup y validación con reinicio real. SQLx/Tokio opcionales del workspace. Error Storage no filtra contenido SQL.
+
+F07a configuración D57: libro de reglas V1 con scope owner/workspace, selector proveedor/modelo/cuenta/proyecto/chat, precedencia explícita chat > proyecto > cuenta > modelo > proveedor, overrides por campo, conflicto de igual nivel rechazado. Default local 75%, native remoto sólo con capability Supported, disabled/manual/absolute/percent, límite efectivo, cooldown y reducción; sin fallback local de remoto. Digest de política ligado a sesión/modelo/budget; codec acotado y SQLite CAS separado con permiso workspace edit. Cinco pruebas Rust escritas, no ejecutadas; falta conexión settings/UI, autorización real, integración F01 y adapter remoto. Precedencia elegida como contrato conservador para reconciliar con settings.
+
+F07a SQL: SQLite 3.46.1 en fichero temporal; 12 comprobaciones de sentencias equivalentes a snapshot CAS/journal, cierre/reapertura, stale, scope, cooldown. Correctas. No son pruebas Rust SQLx ni migración F01; política SQLite nueva aún no ejecutada.
+
+F07a generador local llama-http: LlamaGenerator sobre /apply-template, /tokenize y /completion con IDs exactos de token, presupuesto independiente de resumen, autorización y validación de special tokens obligatoria por host, historial encapsulado como datos JSON, sin tools ni fallback remoto, rechazo de truncado/no-EOS/modelo o recuento incompatible, evidencia por hashes de fuentes/prompt/resumen. La revisión semántica independiente de compaction sigue obligatoria. Dos pruebas unitarias nuevas escritas, no ejecutadas; falta prueba contra binario/modelo fijado, supervisor, guard real y evaluaciones de retención. No inferencia ejecutada.
+
+F07a CAS de contenido SQLite: SqliteContent implementa ContentSource y SummaryStore con originales inmutables, deduplicación por SHA-256 dentro de scope, cuotas atómicas de objetos/bytes sellados, revalidación de grant en cada operación, hash y longitud al leer/escribir, AAD scope/hash/longitud y cifrado autenticado obligatorio suministrado por host. No guarda claves ni texto claro ni implementa criptografía propia. Dos pruebas Rust con cipher estrictamente fixture escritas, no ejecutadas; falta integración del cipher/vault/ACL reales, esquema F01, retención y backup. No hay migración automática.
+
+F07a publicación durable: DurableSession sin escape mutable, copia privada de metadata candidata, commit medido/revisado y checkpoint CAS antes de avanzar memoria, append sólo con contenido autorizado existente y hash exacto, selección/undo, compactación, rebind y revisión de política. Ante fallo o ACK perdido bloquea acceso y requiere recuperar head confiable bajo lease del host; conserva originales y staging. Cuatro tests Rust fixture escritos, no ejecutados. Falta conectar daemon/supervisor, lease real, CAS/cipher, migración F01 y UI; no se ejecutó inferencia.
+
+Validación SQL F07a CAS de contenido: SQLite 3.46.1, fichero temporal y dos conexiones, 11/11 comprobaciones correctas (insert, no overwrite, scope conversación/owner, cuota objetos/bytes, reapertura, digest inválido). SHA-256 exactos del SQL ejecutado contrastados con c504a6f: schema 3019e805c932b678f4651034562b2cc15a53e613b748ff74db67ecf498e1b447; insert 68e836ba77a0c6f563545829e55da9b84baeba6d52b22590b543e5b0443b5774. No son pruebas Rust SQLx, criptografía ni concurrencia simultánea.
+
+F07a runtime textual opt-in: descubrimiento autenticado GET /props y /slots de servidor dedicado idle de un slot, límites runtime/declarado GGUF/configurado separados y presupuesto conservador min, evidencia de identidad de supervisor antes/después. LocalPrompt opaco con review original; cache de IDs del último recuento medido consumible una vez, despacho /completion con los mismos IDs, autorización viva, expiración, binding, presupuesto y validación de resultado/recuento. Dos tests unitarios de límites escritos no ejecutados. Sin pruebas de HTTP/GGUF real, streaming/tools/multimodal, guard/supervisor real ni UI; no se afirma paridad real.
+
+F07a contrato dashboard V1 serializable y paginado: estado exacto/desconocido de ocupación y headroom, ventana sesión/declarada/reportada/configurada por separado, atribución no aditiva, categorías, filtros, archivos con etiqueta relativa/rango/revisión y skills/instrucciones con procedencia de catálogo host ligada a hash/origin/revisión. Autorización de snapshot completo y metadata por página, ningún cuerpo de contenido. Cursor opaco host. RuntimeWindow opaco y nueva comprobación de capacidad antes de despacho. Dos pruebas de contrato Rust escritas, no ejecutadas; falta integrar IPC/UI y catálogo/ACL reales, pruebas con runtime. No se toca UI de otras ramas.
+
+F07a contrato HTTP loopback: cuatro pruebas Rust con servidor fixture acotado y bearer sintético, comparan JSON exacto de /apply-template, /tokenize, /props, /slots y /completion, IDs reutilizados sin retokenizar, recheck de capacidad, revocación y rechazo de 403/redirección/esquema inválido. Guard de despacho recibe alias para validación previa y se rechaza contenido sin IDs de salida. Pruebas escritas no ejecutadas; no modelo real, no conexión remota. Cargo y rustc ausentes; Cargo.lock no presente en rama, CI de workspace no cubre features opt-in hasta integración.
+
+F07a endurecimiento de integración: preflight completo de referencias y presupuesto antes de leer, inicialización DurableSession exige comprobar originales/resúmenes por contenido/hash antes del primer CAS; reserva journal antes de leer fuentes, incluidos intentos fallidos. LlamaCodec exige catálogo de delimitadores del modelo/template explícitamente verificado, ligado a Binding; rechazo conservador de marcadores literales/control en fuentes y JSON de resumen, no es garantía de escaping ni seguridad semántica. JSON HTTP acotado durante serialización, no después. Seis pruebas Rust nuevas escritas, no ejecutadas; actualización de fixtures del constructor. No UI/IPC, sin prueba de runtime real. F01/F06 y proveedor de catálogo/ACL reales pendientes.
+
+F07a integración guard de generación: SummaryAuthorization comparte RuntimeAuthorization, comprueba alias y permisos de fuentes antes de plantilla y justo antes de inferencia; descubre ventana de slot en ambas fases y rechaza cambios de capacidad/identidad, valida tras respuesta. Roles originales de historial aportados por host se conservan como datos no privilegiados, evidencia liga fuentes/prompt/resultado. Tres pruebas HTTP fixture escritas (ruta positiva, capacidad modificada/revocación, presupuesto inicial insuficiente); no ejecutadas, sin modelo real. No se toca canal IPC diagnóstico ni UI paralela.
+
+F07a puente de panel: captura consistente Header + páginas incluidas de archivos e instrucciones (excluye archivados), reautorización final y catálogo de origen acotado. OriginCatalog vincula fragmentos F09 materializados con grants, hash/tamaño y revisión F07; obtiene etiqueta/líneas del índice y metadatos de skill/instrucciones de catálogo autorizado. No retiene cuerpos ni concede permisos. Tres pruebas escritas sin ejecutar. PR #3 sigue usando un ContextPlan sintético y depende de ai-context-engine; conectar allí tras reconciliar ramas, no ampliar IPC diagnóstico ni introducir datos privados en él. PR #1 sigue abierta; ACL/lease y catálogo persistente reales pendientes.
+
+F07a paginación y autorización de origen: panel ordena candidatos prestados y clona sólo filas de página, acota referencias de fuentes a MAX_ITEMS por página con cursor que avanza por filas emitidas. Catálogo conserva ChunkRef exacta sin contenido; exige autorización independiente de archivo completo/digest/rango/relación de origen en registro y cada lectura, incluso cuando dos archivos tienen un fragmento idéntico. Una prueba de regresión nueva escrita, no ejecutada. Sin UI/IPC de producto.
+
+F07a reconciliación de rama: se incorpora develop e2052a9 (64 commits de diferencia según compare anterior) a la rama feature/f07-context-selection conservando sus modificaciones y el código de las áreas ya integradas. Se conserva Cargo.lock de develop sin editar manualmente: necesita actualización/verificación con las dependencias de ai-context-engine y la feature reqwest blocking, y ejecutar las pruebas all-features. PR #3 de UI y #1 de persistencia siguen abiertas; no se cierran los cuatro checks visuales. Resolución explícita de conflictos de documentación, módulos/error y umbral D57; pruebas Rust no ejecutadas.
+
+F07/F10 puente de catálogo real opt-in skill-panel: captura y paginación de instrucciones/skills desde TurnContext revalidado contra Library, candidatos AGENTS y activaciones/recursos actuales. Mapeo por IDs de ingesta, categoría, digest, tamaño, scope y autorización independiente del origen/review de paquete; versión sólo si manifiesto la declara, recursos textuales distinguidos. No guarda cuerpos ni habilita tools. Skill y ProjectInstructions no pueden ser rol System en llama-http (coherencia con F10). Una prueba de integración y regresión de roles escritas, no ejecutadas; falta conectar PR #3 y autoridad host F01, regenerar lockfile con feature nueva y validar Cargo.
+
+F07 CI: ejecución 664 (48830756299) de 992458d falló en Windows y Ubuntu antes de compilar, por Cargo.lock desactualizado con --locked. Workflow de diagnóstico F07 limitado a la PR interna de su rama, permisos read-only y checkout sin persistir credenciales; obtiene candidato mediante cargo metadata de Rust 1.85.1, emite hash y bytes codificados para revisión, ejecuta tests/clippy all-features y fmt; falla si el lockfile difiere de HEAD. CI general --locked intacto. No se afirma que el candidato esté generado ni que los tests pasen hasta consultar ejecución.
+
+F07 reconciliación adicional: develop 599c748 incorpora F09 (20 commits), con cambios en Cargo.toml y módulos del mismo crate. Se mantienen todas las features F09 y F07 sin duplicar SQLx ni tool-broker; se conserva Error::Storage y los módulos F07. Workflow diagnóstico también en push de rama exclusiva, con tests F07 separados de all-features F07/F09. Lockfile pendiente de generación/revisión real; UI #3 y persistencia #1 sin cerrar. No se altera develop.
+
+F07/F09 integración de procedencia persistente: OriginCatalog::bind_indexed_file consume IndexDb/Selection/Grant reales de F09, revalida SQLite y bytes de fuente completa, hash/tamaño de fragmento, scope y workspace revision, autorización independiente antes/después de I/O y en cada lectura. Identidad Hit + revisión de índice conservada, no cuerpos. Derivados/OCR no se muestran como líneas físicas. Test de integración SQLite escrito, pendiente de ejecutar para este commit. Falta conectar UI real #3 y autoridad/lease F01.
+
+F07 CI real 48831703166 (Ubuntu, Rust 1.85.1, commit 409aa3c): cargo test --locked -p ai-context-engine --features llama-http,sqlite-store,skill-panel con candidato generado: 145 tests correctos, 0 fallos; no valida el commit posterior 2cbb9fb ni GGUF real/UI. All-features falló por lifetime en execution_attachments.rs (F09), Clippy por manual_non_exhaustive en OwnedExecution (F10), fmt por diferencias; se corrigen los dos errores concretos conservando el sello privado de aprobación. Cargo.lock exacto generado por runner recuperado de logs, SHA-256 6db3c8df83acfd1439764ddb25444bc76d346fa74d004d611184bb8c80cc5609, 62281 bytes, 38 paquetes nuevos para features combinadas, ningún paquete/version/checksum anterior eliminado o modificado (6 bloques cambian dependencias). No se relaja --locked. Pendiente reejecutar CI con lockfile versionado, resolver fmt/clippy restantes e integrar UI real.
+
+F07 UI nativa: controller PanelModel/PanelSource con captura real, paginación opaca de 32 filas, validación de snapshot/revisión/lista, limpieza de datos ante revocación/error/cambio de sesión. Componente GPUI aislado y reutilizable (misma versión candidata que PR #3), ES/EN, paleta clara/oscura, ocupación medida/desconocida/excedida, límites por origen, categorías, archivos/líneas, skills/instrucciones/versiones, navegación y refresco reales. No IPC ni conteos sintéticos en vista. Queda compilación/aceptación gráfica y conexión al workbench/host autenticado; no se elige toolkit definitivo. No se toca rama #3.
+
+F07 UI verificación: ejemplo ejecutable GPUI preview explícitamente etiquetado como fixture, usa Session real y Dashboard sin medición inventada; 35 archivos para probar paginación. Tres tests del controller con SessionSource real comprueban estados desconocidos, páginas, procedencia, revocación, reemplazo de sesión y captura inconsistente. ReviewedSource delega a F10 real revalidado en cada petición. Pruebas escritas no ejecutadas para este commit; sin compilación nativa/aceptación visual ni conexión workbench.
+
+F07 UI candidatos: manifiesto publicado GPUI 0.2.2 exige serde>=1.0.221 y serde_json>=1.0.144, incompatibles con pins workspace =1.0.219/=1.0.140; no se modifican pins globales. Se conserva adapter GPUI y se añade candidato Floem 0.2.0 (vger, sin editor ni formatos extra), ambos consumen PanelModel y presentación ES/EN/paletas compartidas. Preview fixture compartida sin recuento inventado, navegación/refresh/invalidación y límites visualizados. Floem sólo candidato, resolución transitiva/compilación y Windows pendientes. Fuentes: https://docs.rs/crate/gpui/0.2.2/source/Cargo.toml y https://docs.rs/crate/floem/0.2.0/source/Cargo.toml.
+
+F07 UI CI: en 7c2ddd9, ejecución 48834045453, las pruebas con features F07 pasan (148 tests, incluidos 3 del controlador), lockfile principal permanece inalterado; combinación F09/clippy/fmt continúa fallando. Se añade workflow aislado de diagnóstico Floem para Ubuntu/Windows, con Rust 1.85.1, resolución separada, check --locked de librería y preview, conservación de lockfile candidato para revisión. No valida visualmente ni declara compatibilidad hasta obtener resultados; no modifica Cargo.toml/Cargo.lock principal.
+
+F07 UI: Floem validado por cargo check --all-targets en Windows y Ubuntu, CI 48835494519 (2735622), lockfile principal intacto. DurableSource conecta el controlador a la sesión durable compartida del host mediante préstamo in-process sin duplicar ledger; refresh/página fallan cerrados si el host requiere reconciliación, está ocupado o cambió de instancia; SessionSource invalida incluso al volver a página inicial sin cursor. Dos regresiones escritas, pendientes de ejecución. F09: fixture ExecResult incluye spawned y se rechazan resultados no ejecutados, corrigiendo E0063 detectado en CI combinado. Aún no se monta en workbench #3 ni se ejecuta ventana gráfica.
+
+F07 UI: recuperados artefactos 16550976696 (Ubuntu) y 16550917707 (Windows) de 48835494519. SHA-256 ZIP contrastados; Cargo.lock interno idéntico en ambos, 98.934 bytes, 401 paquetes, SHA-256 4a46c86fa49a67e2491e8cac4b3d486ea128d0a2b43d47c844e3778509c13471. Resolución aislada mantiene serde/serde_json 1.0.219/1.0.140 y Floem 0.2.0. Aún no versionado: CI emite bytes exactos para recuperación y revisión en siguiente ejecución. Se añade build/link de preview Linux y prueba de ventana visible Xvfb/X11, con captura del fixture sin datos privados; no se afirma que haya arrancado hasta observar resultado. Windows sigue con cargo check; aceptación visual e interacción real pendientes.
+
+F07 UI: lockfile aislado Floem versionado con bytes exactos emitidos por CI 48837257983 (98.934 bytes, 401 paquetes, SHA-256 4a46c86fa49a67e2491e8cac4b3d486ea128d0a2b43d47c844e3778509c13471, idéntico a artefactos previos Windows/Linux). Metadata y build/check usan --locked y verifican ambos lockfiles. Build Linux enlazó correctamente en 316e950; arranque Xvfb falló con SurfaceCreationError en floem context.rs:1229 (artefacto 16550284838, preview.log). Se prueba Mesa Vulkan software, tiny-skia y XDG_RUNTIME_DIR privado; registra vulkaninfo y error del proceso sin ocultar fallo. No se afirma éxito visual hasta comprobar nuevo CI. PR #3 no se modifica ni se elige toolkit de producto.
+
+F07 UI montaje de workbench: WorkbenchSource sustituye fuente autorizada de chat y PanelModel::switch_source invalida todas las filas/cursores antes de adjuntar (sin fuente no inventa contexto); WorkbenchContext Floem expone attach/detach/refresh/presentación y preview utiliza el montaje real. Dos pruebas escritas para cambio de chat/revocación y los cuatro objetivos de visualización (ocupación desconocida/50%/125%, límite declarado/slot/cap/reserva, ruta/líneas, skill/versión); las mediciones de prueba están explícitamente limitadas a tests. Falta CI de este commit, aceptación visual y conexión con host F01/F06 y workbench #3; no se modifica PR #3.
+
+F07 UI: CI 48844711276 (3602b9a) completó check Windows y Linux, build/link Linux y apertura Xvfb (720x860, IsViewable, preview.log vacío). Artefacto 16554114941 incluye captura real del resumen con fixture explícito, ventana efectiva 3456 y recuento/descripción runtime desconocidos. Inspección visual del resumen correcta. Se amplía smoke a navegación archivos/skills y captura separada, con comparación raster como señal mínima, no validación semántica. Último montaje f940421 aún en CI al escribir; no se afirma aceptación producto.
+
+Cierre de desarrollo local de los cuatro objetivos D60/F07: ocupación exacta/desconocida/excedida y límites del modelo/slot/cap/reserva; archivos incluidos con rutas/líneas y skills/instrucciones/versiones mediante proyección autorizada. Código nativo Floem y WorkbenchContext embebible con attach/detach/refresh, sin datos sintéticos en la lógica de la vista. CI 48845107744 (f940421): 152 tests F07 y 225 all-features correctos, incluidos ocupación desconocida/50%/125%, paginación, procedencia SQLite F09 y F10 revisado, revocación y sustitución de chat. CI 48845107791 (f940421): cargo check --locked Windows/Linux y build/arranque Linux Xvfb correctos, lockfiles intactos; captura del resumen de 3602b9a inspeccionada. Fixture de preview explícita, sin modelo real. Se cierran las cuatro implementaciones locales en el checklist principal, conforme al alcance local de los otros once; NO se da por aceptada la integración de producto, antes indicada como gate de los cuatro objetivos. PR #3 sigue separada y su workbench todavía no está conectado al host F07. Se mantienen pendientes montaje y notificaciones de chat en workbench #3, autoridad/lease F01/F06, modelo GGUF/proveedor real, interacción visual completa de las pestañas (CI 142cef4), Clippy y rustfmt y CI global. No merge ni cambio de toolkit definitivo.

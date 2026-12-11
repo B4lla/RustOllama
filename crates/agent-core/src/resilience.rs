@@ -354,6 +354,11 @@ impl Harness {
             }
             // No automatic re-dispatch; next model turn uses its remaining
             // budget and each fresh tool call must pass broker authorization.
+            self.finish_tool(
+                crate::tool_lifecycle::ToolStatus::Failed,
+                Some(Failure::ToolFailed),
+                None,
+            );
             self.pending = None;
             self.transition(RunState::Model, None);
             return Ok(Next::ReplanRead);
@@ -503,10 +508,17 @@ impl Harness {
             self.reconcile = true;
             self.remember_unresolved();
         }
+        if self.delivery_in_progress {
+            self.reconcile = true;
+            self.delivery_in_progress = false;
+        }
         if self.turn.take().is_some() {
             self.usage_known = false;
         }
+        self.finish_tool(crate::tool_lifecycle::ToolStatus::Cancelled, None, None);
         self.pending = None;
+        self.questions.set_now(elapsed_ms);
+        self.questions.abandon(crate::questions::Status::Cancelled);
         self.transition(RunState::Interrupted, None);
         Ok(())
     }
