@@ -13,7 +13,6 @@ mod local_subagent;
 #[cfg(target_os = "linux")]
 mod local_subagent_context;
 mod maintenance_clock;
-mod maintenance_clock;
 #[cfg(target_os = "linux")]
 mod operational_log;
 #[cfg(target_os = "linux")]

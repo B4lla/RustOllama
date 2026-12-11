@@ -221,9 +221,9 @@ pub struct Observation {
 
 pub(super) enum Expected {
     Git,
-    Push(git_adapter::PreparedPush),
+    Push(Box<git_adapter::PreparedPush>),
     Connector,
-    Native(native_adapter::Prepared),
+    Native(Box<native_adapter::Prepared>),
 }
 impl Expected {
     pub(super) fn kind(&self) -> Kind {

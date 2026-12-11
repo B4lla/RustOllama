@@ -192,7 +192,7 @@ impl Terminal {
         {
             return Err(Error::Uncertain);
         }
-        if !self.zero_additional_cost || !self.tokens.is_some_and(|t| t <= prepared.max_tokens) {
+        if !self.zero_additional_cost || self.tokens.is_none_or(|t| t > prepared.max_tokens) {
             return Err(Error::Budget);
         }
         Ok(self)
