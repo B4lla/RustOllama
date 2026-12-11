@@ -141,18 +141,12 @@ pub fn select(
             return Err(Error::MissingEvidence);
         }
     }
-    let fresh_until = candidate
-        .observed_at
-        .checked_add(max_age)
-        .ok_or(Error::Overflow)?;
+    let fresh_until = candidate.observed_at.checked_add(max_age).ok_or(Error::Overflow)?;
     let valid_until = fresh_until.min(candidate.expires_at).min(choice.expires_at);
     if candidate.observed_at > now || now >= valid_until {
         return Err(Error::WrongState);
     }
-    let required = candidate
-        .weights_bytes
-        .checked_add(candidate.working_bytes)
-        .ok_or(Error::Overflow)?;
+    let required = candidate.weights_bytes.checked_add(candidate.working_bytes).ok_or(Error::Overflow)?;
     if candidate.weights_bytes == 0 || candidate.working_bytes == 0 {
         return Err(Error::Invalid);
     }
@@ -243,70 +237,40 @@ mod tests {
     fn never_falls_back_to_another_model_or_sampling() {
         let (candidate, mut choice) = fixture();
         choice.config.draft_model = d(99);
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::Unsupported)
-        ));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(true)), Err(Error::Unsupported)));
         choice.config = candidate.config;
         choice.config.sampling = d(99);
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::Unsupported)
-        ));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(true)), Err(Error::Unsupported)));
     }
 
     #[test]
     fn rejects_advertised_device_without_effective_evidence() {
         let (mut candidate, choice) = fixture();
         candidate.effective_device = d(99);
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::Drift)
-        ));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(true)), Err(Error::Drift)));
         candidate.effective_device = choice.config.draft_device;
         candidate.device_receipt = d(0);
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::MissingEvidence)
-        ));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(true)), Err(Error::MissingEvidence)));
     }
 
     #[test]
     fn rejects_over_budget_duplicate_and_unverified_choices() {
         let (candidate, mut choice) = fixture();
         choice.budget_bytes = 119;
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::Budget)
-        ));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(true)), Err(Error::Budget)));
         choice.budget_bytes = 120;
-        assert!(matches!(
-            select(&[candidate, candidate], choice, 100, 25, &mut Auth(true)),
-            Err(Error::Duplicate)
-        ));
-        assert!(matches!(
-            select(&[candidate], choice, 100, 25, &mut Auth(false)),
-            Err(Error::Unconfirmed)
-        ));
+        assert!(matches!(select(&[candidate, candidate], choice, 100, 25, &mut Auth(true)), Err(Error::Duplicate)));
+        assert!(matches!(select(&[candidate], choice, 100, 25, &mut Auth(false)), Err(Error::Unconfirmed)));
     }
 
     #[test]
     fn stale_or_revoked_selection_cannot_start_cycle() -> Result<(), Error> {
         let (candidate, choice) = fixture();
-        assert!(matches!(
-            select(&[candidate], choice, 115, 25, &mut Auth(true)),
-            Err(Error::WrongState)
-        ));
+        assert!(matches!(select(&[candidate], choice, 115, 25, &mut Auth(true)), Err(Error::WrongState)));
         let selected = select(&[candidate], choice, 100, 25, &mut Auth(true))?;
-        assert!(matches!(
-            selected.into_cycle(d(18), 4, 102, 116, &mut Auth(true)),
-            Err(Error::WrongState)
-        ));
+        assert!(matches!(selected.into_cycle(d(18), 4, 102, 116, &mut Auth(true)), Err(Error::WrongState)));
         let selected = select(&[candidate], choice, 100, 25, &mut Auth(true))?;
-        assert!(matches!(
-            selected.into_cycle(d(18), 4, 102, 110, &mut Auth(false)),
-            Err(Error::Unconfirmed)
-        ));
+        assert!(matches!(selected.into_cycle(d(18), 4, 102, 110, &mut Auth(false)), Err(Error::Unconfirmed)));
         Ok(())
     }
 }
