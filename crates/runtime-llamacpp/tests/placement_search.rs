@@ -855,4 +855,94 @@ mod admission {
         // The same incarnation/job remains reserved even after cleanup.
         assert!(store.prepare(&plan).is_err());
     }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn partial_release_requires_every_exact_allocation_and_preserves_run_id() {
+        use ai_runtime_llamacpp::rpc_store::{
+            ReleasedAllocation, ReservationRelease, RunStore, inspect_release,
+        };
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        drop(pending);
+        let path = root.path().join("rpc-runs/1-42");
+        assert!(store.check_admission().is_err());
+        let mut release = ReservationRelease {
+            version: 1,
+            id: ID,
+            review: plan.review(),
+            released: plan
+                .allocations()
+                .iter()
+                .map(|allocation| ReleasedAllocation {
+                    allocation: allocation.clone(),
+                    reservation_absence: [51; 32],
+                    grant_absence: [52; 32],
+                    acquisition_fenced: [53; 32],
+                })
+                .collect(),
+        };
+        let complete = release.clone();
+        release.released.pop();
+        assert!(store.reconcile_pending(&release).is_err());
+        assert!(inspect_release(&path, ID).unwrap().is_none());
+        release = complete.clone();
+        release.released[0].acquisition_fenced = [0; 32];
+        assert!(store.reconcile_pending(&release).is_err());
+        release = complete.clone();
+        release.released[0].allocation.pools[0].1 += 1;
+        assert!(store.reconcile_pending(&release).is_err());
+        store.reconcile_pending(&complete).unwrap();
+        store.reconcile_pending(&complete).unwrap();
+        assert!(store.check_admission().is_ok());
+        assert_eq!(inspect_release(&path, ID).unwrap(), Some(complete.clone()));
+        release = complete;
+        release.released[0].grant_absence = [54; 32];
+        assert!(store.reconcile_pending(&release).is_err());
+        drop(store);
+        let mut store = RunStore::open(root.path()).unwrap();
+        assert!(store.check_admission().is_ok());
+        assert!(store.prepare(&plan).is_err());
+        assert!(store.recover(ID, 101).is_err());
+    }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn partial_release_cannot_replace_a_live_journal() {
+        use ai_runtime_llamacpp::rpc_store::{
+            ReleasedAllocation, ReservationRelease, RunStore, inspect_release,
+        };
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let receipts = f.receipts(&plan);
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let journal = pending
+            .admit(&receipts, f.active(), lifecycle_policy(), 100)
+            .unwrap();
+        let release = ReservationRelease {
+            version: 1,
+            id: ID,
+            review: plan.review(),
+            released: plan
+                .allocations()
+                .iter()
+                .map(|allocation| ReleasedAllocation {
+                    allocation: allocation.clone(),
+                    reservation_absence: [51; 32],
+                    grant_absence: [52; 32],
+                    acquisition_fenced: [53; 32],
+                })
+                .collect(),
+        };
+        assert!(store.reconcile_pending(&release).is_err());
+        drop(journal);
+        assert!(store.reconcile_pending(&release).is_err());
+        let path = root.path().join("rpc-runs/1-42");
+        assert!(inspect_release(&path, ID).unwrap().is_none());
+    }
 }

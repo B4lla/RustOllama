@@ -131,3 +131,8 @@ elimina el manifiesto y no se reutiliza el ID. Una liberación parcial o discord
 no desbloquea admisión. No se permite sustituir un journal existente por este
 recibo. El daemon sólo inspecciona el resultado; no acepta recibos por CLI.
 La autenticación de la evidencia y fencing de adquisiciones son del host real.
+
+La barrera expone check_admission bajo el lock para que un host consulte
+capacidad de admitir sin efectos. Prepare repite la comprobación; cualquier
+error bloquea. Dos regresiones cubren evidencia parcial/discordante, replay,
+reinicio e imposibilidad de sustituir un journal existente.

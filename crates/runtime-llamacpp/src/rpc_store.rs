@@ -304,6 +304,16 @@ impl RunStore {
         Ok(Self { runs, lock })
     }
 
+    /// Re-read durable state under the exclusive admission lock. A host
+    /// scheduler must treat every error as blocked, not as free capacity.
+    /// This check alone does not reserve anything; use prepare before effects.
+    pub fn check_admission(&self) -> Result<(), Error> {
+        if scan(&self.runs)? >= MAX_RUNS {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
     /// Persist the attempt marker *before* any external reservation. An
     /// abandoned or partial marker blocks admission even across restart.
     /// No implicit rollback: the authority must reconcile possible effects.
@@ -311,9 +321,7 @@ impl RunStore {
         if plan.is_local() {
             return Err(Error::Invalid);
         }
-        if scan(&self.runs)? >= MAX_RUNS {
-            return Err(Error::Limit);
-        }
+        self.check_admission()?;
         let id = plan.id();
         let path = self.runs.join(component(id)?);
         DirBuilder::new().mode(0o700).create(&path)?;
@@ -339,6 +347,7 @@ impl RunStore {
     /// Caller must fence all acquisition paths before attesting absence.
     pub fn reconcile_pending(&mut self, release: &ReservationRelease) -> Result<(), Error> {
         let path = self.runs.join(component(release.id)?);
+        private_dir(&path)?;
         no_journal(&path)?;
         let intent = inspect_intent(&path, release.id)?;
         if !release.valid(&intent) {
