@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: dos workers simultáneos en un host CPU aislado
+
+Linux, Rust 1.85.1: 93 pruebas enfocadas (56 de núcleo, 36 del daemon
+y una del encuadre del principal) y 19 opt-in. La prueba local observó dos
+procesos vivos simultáneamente en el mismo nodo, sobre dos reservas de
+núcleos reportados distintos. Al continuarlos, ambos completaron con
+llama.cpp y su afinidad verificada por el bridge. Se revisaron y cerraron
+por separado. El núcleo rechazó un núcleo hermano, reserva de nodo completo,
+host distinto y una reserva que no coincidía con la partición solicitada.
+Compilación C++17 con avisos como error, build offline con lockfile, formato
+y Clippy estricto de targets modificados correctos. No se midió escalado ni
+se validaron paralelo remoto, F21 global, Windows o UI.
+[Comandos](docs/adr/f15-local-parallel-cpu.md).
+
+
 ## PR-12 F15: propuesta de delegación iniciada por el principal
 
 Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 de daemon y

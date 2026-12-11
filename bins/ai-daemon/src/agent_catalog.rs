@@ -588,7 +588,7 @@ pub fn record_dispatch_intent(
     }
     for old in &store.entries {
         let closed = settled(&store, &history, old)?;
-        if old.node() == intent.node() && !closed {
+        if old.conflicts_on_node(intent) && !closed {
             // Recover only local physical capacity, for a different run.
             // Lost tasks remain unresolved and their outputs are never reused.
             if old.run_key() == intent.run_key()

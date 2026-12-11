@@ -27,6 +27,7 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revis
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens-per-task> --confirm-isolated-cpu [--control-stdin] [--with-context <context-sha256> <sequence>...]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-parent <revision> <subagent-id> <parent-agent-id> <model-store> <bridge-path> <bridge-sha256> <child-tokens> <parent-tokens> --confirm-isolated-cpu [--control-stdin] [--with-context <context-sha256> <sequence>...]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-delegate <revision> <principal-id> <subagent-id> <model-store> <bridge-path> <bridge-sha256> <proposal-tokens> <subagent-tokens> --confirm-isolated-cpu [--control-stdin]
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-parallel <revision> <first-agent> <second-agent> <model-store> <bridge-path> <bridge-sha256> <first-tokens> <second-tokens> --confirm-isolated-cpu
 Linux offline. Use a separate, existing private catalog directory per chat.
 run-local reads one explicit prompt line; run-local-chain reads exactly two prompt lines before dispatch.
 Both use no tools and offer a separate local review for each completed task.
@@ -66,6 +67,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         || action == "run-local-chain"
         || action == "run-local-parent"
         || action == "run-local-delegate"
+        || action == "run-local-parallel"
     {
         Action::Run(crate::local_subagent::LocalRun::parse(input, action)?)
     } else if action == "permissions" || action == "set-permissions" {

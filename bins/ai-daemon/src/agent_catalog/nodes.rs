@@ -148,7 +148,7 @@ pub fn cpu_route(profile: &AgentProfile, scope: &Scope) -> Result<Option<Digest>
     }
 }
 
-fn local_host_key(scope: &Scope) -> io::Result<Digest> {
+pub fn local_host_key(scope: &Scope) -> io::Result<Digest> {
     let mut machine = String::new();
     File::open("/etc/machine-id")?
         .take(64)

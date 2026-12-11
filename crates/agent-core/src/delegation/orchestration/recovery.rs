@@ -1,7 +1,7 @@
 //! Observational record of an admitted dispatch *before* a physical worker
 //! is launched. The record never conveys authority to reuse the dispatch.
 use super::{
-    Coordinator, Digest, Dispatch, Error,
+    Coordinator, CpuPartition, Digest, Dispatch, Error,
     catalog::scope_digest,
     history::{RunHistory, run_key},
 };
@@ -23,6 +23,8 @@ pub struct DispatchIntent {
     task: String,
     agent: String,
     node: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_partition: Option<CpuPartition>,
     token_budget: u64,
     fingerprint: Digest,
 }
@@ -52,6 +54,15 @@ impl DispatchIntent {
         self.node
     }
 
+    pub fn conflicts_on_node(&self, other: &Self) -> bool {
+        self.node == other.node
+            && !(self.run_key == other.run_key
+                && matches!(
+                    (self.cpu_partition, other.cpu_partition),
+                    (Some(a), Some(b)) if a.disjoint(b)
+                ))
+    }
+
     pub fn validate_for(&self, scope: &Scope) -> Result<(), Error> {
         if self.scope != scope_digest(scope)? {
             return Err(crate::delegation::Error::Scope.into());
@@ -63,6 +74,7 @@ impl DispatchIntent {
             || !id_ok(&self.task)
             || !id_ok(&self.agent)
             || self.node == 0
+            || self.cpu_partition.is_some_and(|p| !p.valid())
             || self.token_budget == 0
         {
             return Err(Error::Invalid);
@@ -121,6 +133,7 @@ impl Coordinator {
             task: id.clone(),
             agent: task.agent.clone(),
             node: dispatch.candidate.node,
+            cpu_partition: dispatch.reservation.cpu_partition,
             token_budget: task.tokens,
             fingerprint: fingerprint(dispatch),
         };
@@ -140,6 +153,12 @@ pub(super) fn fingerprint(dispatch: &Dispatch) -> Digest {
         // Keep old dispositions byte-identical when no host pin was used.
         sha.update(b"\0f15-local-host-v1\0");
         sha.update(host);
+    }
+    if let Some(partition) = dispatch.reservation.cpu_partition {
+        sha.update(b"\0f15-cpu-partition-v1\0");
+        sha.update(partition.logical.to_le_bytes());
+        sha.update(partition.package.to_le_bytes());
+        sha.update(partition.core.to_le_bytes());
     }
     sha.finalize().into()
 }

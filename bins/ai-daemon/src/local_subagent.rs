@@ -10,7 +10,7 @@ use ai_agent_core::delegation::{
 };
 use ai_daemon::{
     agent_catalog::{
-        nodes::{LOCAL_CPU_SLOT as NODE, cpu_route},
+        nodes::{LOCAL_CPU_SLOT as NODE, cpu_route, local_host_key},
         permissions::require_context_read,
         profiles::{existing_model_store, open_saved_run, saved_profile},
         record_history, record_terminal_task,
@@ -61,6 +61,7 @@ pub(crate) struct LocalRun {
     tokens: u64,
     context: Option<Approved>,
     chain: bool,
+    parallel: bool,
     second: Option<(String, u64)>,
     delegate: bool,
     control: bool,
@@ -80,7 +81,10 @@ impl LocalRun {
                 parent_tokens,
                 confirm,
                 context @ ..,
-            ] if mode == "run-local-parent" || mode == "run-local-delegate" => {
+            ] if mode == "run-local-parent"
+                || mode == "run-local-delegate"
+                || mode == "run-local-parallel" =>
+            {
                 let parent = parse_agent(parent)?.to_owned();
                 let parent_tokens = crate::parse_number(parent_tokens)?;
                 if !(2..=512).contains(&parent_tokens) || parent == parse_agent(agent)? {
@@ -144,6 +148,13 @@ impl LocalRun {
             _ => (false, context),
         };
         let delegate = mode == "run-local-delegate";
+        let parallel = mode == "run-local-parallel";
+        if parallel && (control || !context.is_empty()) {
+            return Err(invalid(
+                "parallel mode takes two explicit tasks without chat context or a control stream",
+            )
+            .into());
+        }
         if delegate && !context.is_empty() {
             return Err(invalid(
                 "delegation proposals accept only two explicit prompt lines; no chat context",
@@ -159,6 +170,7 @@ impl LocalRun {
             tokens,
             context: Approved::parse(context)?,
             chain: mode == "run-local-chain",
+            parallel,
             second,
             delegate,
             control,
@@ -227,6 +239,23 @@ impl LocalRun {
             _ = stop.wait() => return Err(invalid("cancelled before launch").into()),
             line = timeout(INPUT_WAIT, input) => line???,
         };
+        if self.parallel {
+            let (second, second_tokens) = self
+                .second
+                .ok_or_else(|| invalid("missing second profile"))?;
+            let second_cpu =
+                parent_cpu.ok_or_else(|| invalid("missing second verified CPU route"))?;
+            let batch = ParallelBatch {
+                scope,
+                catalog,
+                revision: self.revision,
+                agents: [self.agent, second],
+                budgets: [self.tokens, second_tokens],
+                bridge: self.bridge_digest,
+                cpus: [child_cpu, second_cpu],
+            };
+            return batch.execute(prompts, &mut reviews, &mut stop).await;
+        }
         let proposal = if self.delegate {
             let [goal, task] = prompts.as_slice() else {
                 return Err(invalid("expected explicit goal and allowed subagent task").into());
@@ -395,6 +424,7 @@ impl LocalRun {
                 weights: cpu.weights,
                 runtime: self.bridge_digest,
                 proposal: index == 0 && self.delegate,
+                cpu_partition: None,
             };
             let dispatch = launch.admit(
                 &mut run.coord,
@@ -501,6 +531,247 @@ impl LocalRun {
         };
         output_line(terminal).await
     }
+}
+
+struct ParallelBatch<'a> {
+    scope: &'a Scope,
+    catalog: &'a Path,
+    revision: u64,
+    agents: [String; 2],
+    budgets: [u64; 2],
+    bridge: o::Digest,
+    cpus: [PreparedCpu; 2],
+}
+
+impl ParallelBatch<'_> {
+    async fn execute(
+        self,
+        prompts: Vec<String>,
+        reviews: &mut Reviews,
+        stop: &mut StopSignals,
+    ) -> Result<(), Failure> {
+        let [first, second] = <[String; 2]>::try_from(prompts)
+            .map_err(|_| invalid("expected two explicit parallel prompts"))?;
+        let slots = available_partitions()?;
+        let host = local_host_key(self.scope)?;
+        let node_epoch = boot_fingerprint()?;
+        let bytes = self.cpus[0]
+            .bytes
+            .checked_add(self.cpus[1].bytes)
+            .ok_or_else(|| invalid("parallel memory bound overflow"))?;
+        check_memory(bytes)?;
+        let epoch = random()?;
+        let parent = RunId::parse(&format!("local-{}", hex(&epoch)))?;
+        let mut steps = Vec::with_capacity(2);
+        let mut tasks = Vec::with_capacity(2);
+        for (index, prompt) in [first, second].into_iter().enumerate() {
+            if prompt.trim().is_empty() || prompt.contains('\0') {
+                return Err(invalid("prompt cannot be empty or contain NUL").into());
+            }
+            let mut step = Step {
+                id: ["local-parallel-a", "local-parallel-b"][index],
+                prompt,
+                snapshot: [0; 32],
+                fence: random()?,
+                challenge: hex(&random()?),
+                cancel_key: None,
+            };
+            let mut task = step.freeze(&self.agents[index], self.budgets[index], index, vec![]);
+            task.deadline_ms = STAGE_WINDOW * 2;
+            tasks.push(task);
+            steps.push(step);
+        }
+        let mut coord = open_saved_run(
+            self.catalog,
+            self.scope,
+            self.revision,
+            RunConfig {
+                parent: parent.clone(),
+                epoch,
+                limits: Limits {
+                    tasks: 2,
+                    parallel: 2,
+                    tokens: self.budgets.iter().sum(),
+                    deadline_ms: STAGE_WINDOW * 2,
+                    result_bytes: 256,
+                },
+                parent_tools: Default::default(),
+                agent_ids: self.agents.into(),
+            },
+        )?;
+        coord
+            .submit_batch(self.scope, &parent, tasks)
+            .map_err(debug)?;
+        if stop.stop_pending().await {
+            return Err(invalid("cancelled before parallel launch").into());
+        }
+        let started = Instant::now();
+        let launch = |index: usize| Launch {
+            epoch,
+            fence: steps[index].fence,
+            node_epoch,
+            local_host: Some(host),
+            snapshot: steps[index].snapshot,
+            weights: self.cpus[index].weights,
+            runtime: self.bridge,
+            proposal: false,
+            cpu_partition: Some(slots[index]),
+        };
+        // Both reservations must succeed before either physical launch.
+        let a = launch(0).admit(
+            &mut coord,
+            self.scope,
+            &parent,
+            steps[0].id,
+            self.cpus[0].model.clone(),
+            0,
+        )?;
+        let b = launch(1).admit(
+            &mut coord,
+            self.scope,
+            &parent,
+            steps[1].id,
+            self.cpus[1].model.clone(),
+            0,
+        )?;
+        let first = worker::start(
+            &mut coord,
+            self.catalog,
+            &self.cpus[0].files,
+            &a,
+            started,
+            std::mem::take(&mut steps[0].prompt),
+        )
+        .map_err(debug)?;
+        let second = match worker::start(
+            &mut coord,
+            self.catalog,
+            &self.cpus[1].files,
+            &b,
+            started,
+            std::mem::take(&mut steps[1].prompt),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                // Never leave an admitted peer running after incomplete launch.
+                first
+                    .finish(&mut coord, std::future::ready(()))
+                    .await
+                    .map_err(debug)?;
+                let receipt = coord
+                    .capture_terminal_task(self.scope, &parent, steps[0].id)
+                    .map_err(debug)?;
+                record_terminal_task(self.catalog, self.scope, &receipt)?;
+                return Err(debug(error).into());
+            }
+        };
+        let outcomes = worker::finish_pair(first, second, &mut coord, stop.wait())
+            .await
+            .map_err(debug)?;
+        let mut run = ActiveRun {
+            scope: self.scope,
+            parent: &parent,
+            started,
+            coord,
+        };
+        let mut results = Vec::with_capacity(2);
+        let mut delivered = true;
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let step = &steps[index];
+            let (mut value, visible, _) = run
+                .settle(step, outcome, ReviewTarget::Ordinary, reviews, stop)
+                .await?;
+            delivered &= visible;
+            let receipt = run
+                .coord
+                .capture_terminal_task(self.scope, &parent, step.id)
+                .map_err(debug)?;
+            record_terminal_task(self.catalog, self.scope, &receipt)?;
+            value["task"] = json!(step.id);
+            value["cpu"] = json!(slots[index].logical);
+            results.push(value);
+        }
+        let archive = run.coord.seal_history(self.scope, &parent).map_err(debug)?;
+        let key = hex(&archive.history().key());
+        record_history(self.catalog, self.scope, &archive)?;
+        if !delivered {
+            return Err(
+                io::Error::other("local output unavailable; terminal history persisted").into(),
+            );
+        }
+        let accepted = results.iter().all(|result| result["status"] == "accepted");
+        output_line(json!({"status":if accepted {"accepted"} else {"incomplete"},"run":key,"tasks":results})).await
+    }
+}
+
+fn available_partitions() -> io::Result<[o::CpuPartition; 2]> {
+    fn read(path: &str, max: u64) -> io::Result<String> {
+        let mut content = String::new();
+        File::open(path)?
+            .take(max + 1)
+            .read_to_string(&mut content)?;
+        if content.len() as u64 > max {
+            return Err(invalid("CPU inventory exceeds the supported bound"));
+        }
+        Ok(content)
+    }
+    let status = read("/proc/self/status", 16 * 1024)?;
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .ok_or_else(|| invalid("missing Linux CPU affinity"))?;
+    let ranges: Vec<(u16, u16)> = allowed
+        .trim()
+        .split(',')
+        .map(|range| {
+            let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+            let bad = || invalid("invalid Linux CPU affinity range");
+            let lo = lo.parse::<u16>().map_err(|_| bad())?;
+            let hi = hi.parse::<u16>().map_err(|_| bad())?;
+            if lo > hi {
+                return Err(bad());
+            }
+            Ok((lo, hi))
+        })
+        .collect::<io::Result<_>>()?;
+    let topology = read("/proc/cpuinfo", 2 * 1024 * 1024)?;
+    let mut first: Option<o::CpuPartition> = None;
+    for block in topology.split("\n\n") {
+        let field = |key| {
+            block
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(name, value)| {
+                    (name.trim() == key)
+                        .then(|| value.trim().parse::<u32>().ok())
+                        .flatten()
+                })
+        };
+        let Some(logical) = field("processor").and_then(|cpu| u16::try_from(cpu).ok()) else {
+            continue;
+        };
+        let (Some(package), Some(core)) = (field("physical id"), field("core id")) else {
+            continue;
+        };
+        let slot = o::CpuPartition {
+            logical,
+            package,
+            core,
+        };
+        if !slot.valid() || !ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&logical)) {
+            continue;
+        }
+        if let Some(first) = first {
+            if first.disjoint(slot) {
+                return Ok([first, slot]);
+            }
+        } else {
+            first = Some(slot);
+        }
+    }
+    Err(invalid(
+        "parallel mode requires two allowed Linux CPUs on distinct reported cores",
+    ))
 }
 
 struct Step {
@@ -797,6 +1068,7 @@ struct Launch {
     weights: o::Digest,
     runtime: o::Digest,
     proposal: bool,
+    cpu_partition: Option<o::CpuPartition>,
 }
 
 impl Launch {
@@ -812,7 +1084,9 @@ impl Launch {
         let policy = Sha256::digest(b"f15/manual-isolated-linux-cpu/v1").into();
         let quality =
             Sha256::digest(b"f15/operator-selected-single-model/no-quality-claim/v1").into();
-        let config = if self.proposal {
+        let config = if self.cpu_partition.is_some() {
+            worker::partition_configuration()
+        } else if self.proposal {
             worker::proposal_configuration()
         } else {
             worker::configuration()
@@ -822,7 +1096,8 @@ impl Launch {
             node: NODE,
             node_epoch: self.node_epoch,
             local_host: self.local_host,
-            worker: worker::WORKER.into(),
+            cpu_partition: self.cpu_partition,
+            worker: worker::worker_label(self.cpu_partition),
             location: o::Location::LocalSecondary,
             backend: o::Backend::Cpu,
             model: Model::Local { model },
@@ -874,7 +1149,8 @@ impl Launch {
             candidate_evidence: candidate.evidence.clone(),
             node: NODE,
             node_epoch: self.node_epoch,
-            worker: worker::WORKER.into(),
+            cpu_partition: self.cpu_partition,
+            worker: worker::worker_label(self.cpu_partition),
             backend: o::Backend::Cpu,
             quality_policy: quality,
             model_digest: self.weights,

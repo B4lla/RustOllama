@@ -86,6 +86,7 @@ fn candidate(id: u64, node: u64, location: o::Location, time: u64) -> o::Candida
         node,
         node_epoch: [5; 32],
         local_host: None,
+        cpu_partition: None,
         worker: format!("worker-{id}"),
         location,
         backend: o::Backend::Cpu,
@@ -129,6 +130,7 @@ fn reserve(id: &str, c: &o::Candidate, fence: u8) -> o::Reservation {
         candidate_evidence: c.evidence.clone(),
         node: c.node,
         node_epoch: c.node_epoch,
+        cpu_partition: c.cpu_partition,
         worker: c.worker.clone(),
         backend: c.backend,
         quality_policy: c.quality_policy,
@@ -589,3 +591,67 @@ mod catalog;
 
 #[path = "orchestration/history.rs"]
 mod history;
+
+#[test]
+fn same_host_partitions_must_be_disjoint_and_reservation_bound() {
+    let mut run = coordinator();
+    submit(&mut run, vec![task("a", &[]), task("b", &[])]);
+    let mut first = candidate(1, 1, o::Location::LocalSecondary, 5);
+    first.local_host = Some([15; 32]);
+    first.cpu_partition = Some(o::CpuPartition {
+        logical: 0,
+        package: 0,
+        core: 0,
+    });
+    let launched = start(&mut run, "a", &first, 1);
+    let mut sibling = candidate(2, 1, o::Location::LocalSecondary, 3);
+    sibling.local_host = first.local_host;
+    sibling.cpu_partition = Some(o::CpuPartition {
+        logical: 1,
+        package: 0,
+        core: 0,
+    });
+    let whole = candidate(3, 1, o::Location::LocalSecondary, 2);
+    let mut second = candidate(4, 1, o::Location::LocalSecondary, 9);
+    second.local_host = first.local_host;
+    second.cpu_partition = Some(o::CpuPartition {
+        logical: 2,
+        package: 0,
+        core: 1,
+    });
+    let mut foreign = second.clone();
+    foreign.id = 5;
+    foreign.local_host = Some([22; 32]);
+    let plan = run
+        .plan(
+            &scope(),
+            &parent(),
+            "b",
+            &[sibling, whole, foreign, second.clone()],
+            rules(),
+        )
+        .unwrap();
+    assert_eq!(plan.selected, Some(second.clone()));
+    assert!(plan.rejected.iter().all(|c| c.reason == o::Exclusion::Busy));
+    let mut mismatch = reserve("b", &second, 2);
+    mismatch.cpu_partition = first.cpu_partition;
+    assert!(matches!(
+        run.start(
+            &scope(),
+            &parent(),
+            "b",
+            std::slice::from_ref(&second),
+            rules(),
+            mismatch,
+            true
+        ),
+        Err(o::Error::Stale)
+    ));
+    let peer = start(&mut run, "b", &second, 2);
+    let a = run
+        .checkpoint_dispatch(&scope(), &parent(), &launched)
+        .unwrap();
+    let b = run.checkpoint_dispatch(&scope(), &parent(), &peer).unwrap();
+    assert!(!a.intent().conflicts_on_node(b.intent()));
+    assert!(a.intent().conflicts_on_node(a.intent()));
+}

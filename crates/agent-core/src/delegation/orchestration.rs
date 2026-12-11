@@ -56,6 +56,23 @@ pub enum Backend {
     Sycl,
     OpenVino,
 }
+/// A host-observed Linux CPU partition. A whole-node reservation (None)
+/// conflicts with every partition. Distinct SMT siblings are not separate cores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuPartition {
+    pub logical: u16,
+    pub package: u32,
+    pub core: u32,
+}
+impl CpuPartition {
+    pub fn valid(self) -> bool {
+        self.logical < 1024
+    }
+    pub fn disjoint(self, other: Self) -> bool {
+        self.logical != other.logical && (self.package, self.core) != (other.package, other.core)
+    }
+}
 /// Candidate evidence must refer to the exact model/runtime/driver/config,
 /// workload class, scope policy and node incarnation. No quality inference
 /// from parameter count. No shared-memory budget is computed in this module.
@@ -66,6 +83,7 @@ pub struct Candidate {
     pub node_epoch: Digest,
     /// Scoped local installation identity, only from trusted host observation.
     pub local_host: Option<Digest>,
+    pub cpu_partition: Option<CpuPartition>,
     pub worker: String,
     pub location: Location,
     pub backend: Backend,
@@ -176,6 +194,7 @@ pub struct Reservation {
     pub candidate_evidence: EvidenceId,
     pub node: u64,
     pub node_epoch: Digest,
+    pub cpu_partition: Option<CpuPartition>,
     pub worker: String,
     pub backend: Backend,
     pub quality_policy: Digest,
@@ -401,6 +420,12 @@ impl Coordinator {
         if c.id == 0
             || c.node == 0
             || !super::id_ok(&c.worker)
+            || c.cpu_partition.is_some_and(|p| {
+                !p.valid()
+                    || c.backend != Backend::Cpu
+                    || c.location != Location::LocalSecondary
+                    || c.local_host.is_none_or(|host| !nonzero(host))
+            })
             || ![
                 c.node_epoch,
                 c.model_digest,
@@ -466,13 +491,17 @@ impl Coordinator {
             Location::Principal if rules.allow_principal && c.principal_protected => 2,
             Location::Principal => return Err(Exclusion::Principal),
         };
-        // One independent subagent per physical node initially, even if
-        // different worker labels or accelerators appear in the inventory.
-        if self
-            .dispatches
-            .values()
-            .any(|d| d.candidate.node == c.node || d.candidate.worker == c.worker)
-        {
+        // Whole-node remains exclusive by default. Only a trusted host
+        // partition with the same installation and boot can share a node.
+        if self.dispatches.values().any(|d| {
+            let active = &d.candidate;
+            active.worker == c.worker
+                || (active.node == c.node
+                    && !(active.local_host == c.local_host
+                        && active.node_epoch == c.node_epoch
+                        && matches!((active.cpu_partition, c.cpu_partition),
+                            (Some(a), Some(b)) if a.disjoint(b))))
+        }) {
             return Err(Exclusion::Busy);
         }
         let estimate = c.estimated_ms.total().ok_or(Exclusion::Invalid)?;
@@ -607,6 +636,7 @@ impl Coordinator {
             || reservation.candidate_evidence != c.evidence
             || reservation.node != c.node
             || reservation.node_epoch != c.node_epoch
+            || reservation.cpu_partition != c.cpu_partition
             || reservation.worker != c.worker
             || reservation.backend != c.backend
             || reservation.quality_policy != rules.quality_policy

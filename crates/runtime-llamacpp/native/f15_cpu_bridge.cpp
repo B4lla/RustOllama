@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <csignal>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -79,14 +80,29 @@ bool eval(llama_context * ctx, llama_batch_ext * batch,
 } // namespace
 
 int main(int argc, char ** argv) {
-    const bool proposal = argc == 5 && std::string_view(argv[4]) == "--proposal-v1";
-    if ((!proposal && argc != 4) || argv[1][0] != '/') return 2;
+    const std::string_view option = argc == 5 ? argv[4] : "";
+    const bool proposal = option == "--proposal-v1";
+    const bool affinity = option.substr(0, 6) == "--cpu=";
+    if ((argc != 4 && !proposal && !affinity) || argv[1][0] != '/') return 2;
     int parent = 0;
     const std::string_view owner(argv[3]);
     const auto pid = std::from_chars(owner.data(), owner.data() + owner.size(), parent);
     if (pid.ec != std::errc{} || pid.ptr != owner.data() + owner.size() || parent <= 1
         || getppid() != parent || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0
         || getppid() != parent) return 2;
+    if (affinity) {
+        const auto value = option.substr(6);
+        int cpu = -1;
+        const auto parsed_cpu = std::from_chars(value.data(), value.data() + value.size(), cpu);
+        if (parsed_cpu.ec != std::errc{} || parsed_cpu.ptr != value.data() + value.size()
+            || cpu < 0 || cpu >= CPU_SETSIZE) return 2;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        if (sched_setaffinity(0, sizeof(set), &set) != 0
+            || sched_getaffinity(0, sizeof(set), &set) != 0
+            || CPU_COUNT(&set) != 1 || !CPU_ISSET(cpu, &set)) return 2;
+    }
     int budget = 0;
     const std::string_view number(argv[2]);
     const auto parsed = std::from_chars(number.data(), number.data() + number.size(), budget);

@@ -123,6 +123,21 @@ pub fn proposal_configuration() -> Digest {
         .into()
 }
 
+/// Opt-in local CPU affinity. Unpartitioned v3 and proposal modes stay distinct.
+pub fn partition_configuration() -> Digest {
+    Sha256::digest(b"rustollama/f15/llama-pipe/v3/cpu/affinity-v1/ctx512/threads1/greedy/no-tools")
+        .into()
+}
+
+pub fn worker_label(
+    partition: Option<ai_agent_core::delegation::orchestration::CpuPartition>,
+) -> String {
+    partition.map_or_else(
+        || WORKER.to_owned(),
+        |cpu| format!("{WORKER}-cpu-{}", cpu.logical),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Generation {
     pub text: String,
@@ -160,12 +175,17 @@ fn prepare(
 ) -> Result<Instant, Error> {
     let c = &dispatch.candidate;
     let r = &dispatch.reservation;
-    if c.worker != WORKER
+    let allowed_config = if c.cpu_partition.is_some() {
+        c.configuration == partition_configuration()
+    } else {
+        c.configuration == configuration() || c.configuration == proposal_configuration()
+    };
+    if c.worker != worker_label(c.cpu_partition)
         || c.location != Location::LocalSecondary
         || c.backend != Backend::Cpu
         || c.runtime_digest != files.executable_digest
         || c.model_digest != files.model_digest
-        || (c.configuration != configuration() && c.configuration != proposal_configuration())
+        || !allowed_config
         || c.isolated_write
         || !c.tools.is_empty()
     {
@@ -230,6 +250,8 @@ fn spawn(
         .arg(std::process::id().to_string());
     if dispatch.candidate.configuration == proposal_configuration() {
         command.arg("--proposal-v1");
+    } else if let Some(partition) = dispatch.reservation.cpu_partition {
+        command.arg(format!("--cpu={}", partition.logical));
     }
     let child = command
         .stdin(Stdio::piped())
@@ -267,6 +289,20 @@ impl Running {
         coordinator: &mut Coordinator,
         cancel: impl Future<Output = ()>,
     ) -> Result<Outcome, Error> {
+        let running = self.is_running(coordinator)?;
+        tokio::pin!(cancel);
+        let (mut outcome, reaped, _) = self.observe(running, &mut cancel).await;
+        if reaped && matches!(outcome, Outcome::AwaitingReview(_)) {
+            outcome = tokio::select! {
+                biased;
+                _ = &mut cancel => Outcome::Cancelled,
+                result = std::future::ready(outcome) => result,
+            };
+        }
+        self.settle(coordinator, outcome, reaped, Instant::now())
+    }
+
+    fn is_running(&self, coordinator: &Coordinator) -> Result<bool, Error> {
         let r = &self.dispatch.reservation;
         if !coordinator
             .active(&r.scope, &r.parent)?
@@ -274,13 +310,18 @@ impl Running {
         {
             return Err(Error::Identity);
         }
-        tokio::pin!(cancel);
-        let mut outcome = if coordinator.state(&r.scope, &r.parent, &r.task)? != State::Running {
-            Outcome::Cancelled
-        } else {
+        Ok(coordinator.state(&r.scope, &r.parent, &r.task)? == State::Running)
+    }
+
+    async fn observe(
+        &mut self,
+        running: bool,
+        cancel: impl Future<Output = ()>,
+    ) -> (Outcome, bool, Instant) {
+        let outcome = if running {
             tokio::select! {
                 biased;
-                _ = &mut cancel => Outcome::Cancelled,
+                _ = cancel => Outcome::Cancelled,
                 _ = sleep_until(self.deadline.into()) => Outcome::TimedOut,
                 value = generate(&mut self.child, self.prompt.as_bytes(), self.budget, &self.progress) =>
                     match value {
@@ -290,25 +331,33 @@ impl Running {
                         _ => Outcome::Failed,
                     },
             }
+        } else {
+            Outcome::Cancelled
         };
-        // Never settle based on the response alone. Only reap the exact child.
-        if !reap(&mut self.child).await {
+        let reaped = reap(&mut self.child).await;
+        (outcome, reaped, Instant::now())
+    }
+
+    fn settle(
+        &self,
+        coordinator: &mut Coordinator,
+        mut outcome: Outcome,
+        reaped: bool,
+        observed: Instant,
+    ) -> Result<Outcome, Error> {
+        let r = &self.dispatch.reservation;
+        if !reaped {
             coordinator.lost(&r.scope, &r.parent, &self.dispatch)?;
             return Err(HostError::UnconfirmedExit.into());
         }
-        coordinator.advance(elapsed_ms(self.parent_start)?)?;
-        if matches!(outcome, Outcome::AwaitingReview(_)) {
-            outcome = tokio::select! {
-                biased;
-                _ = &mut cancel => Outcome::Cancelled,
-                _ = sleep_until(self.deadline.into()) => Outcome::TimedOut,
-                result = std::future::ready(outcome) => result,
-            };
-            if matches!(outcome, Outcome::AwaitingReview(_))
-                && coordinator.state(&r.scope, &r.parent, &r.task)? != State::Running
-            {
-                outcome = Outcome::TimedOut;
-            }
+        let now = u64::try_from(observed.duration_since(self.parent_start).as_millis())
+            .map_err(|_| HostError::Clock)?;
+        coordinator.advance(now)?;
+        if matches!(outcome, Outcome::AwaitingReview(_))
+            && (observed >= self.deadline
+                || coordinator.state(&r.scope, &r.parent, &r.task)? != State::Running)
+        {
+            outcome = Outcome::TimedOut;
         }
         let release = release(&self.dispatch)?;
         match &outcome {
@@ -332,6 +381,64 @@ impl Running {
         });
         Ok(outcome)
     }
+}
+
+/// Drive two already admitted local partitions concurrently. Lifecycle
+/// outcomes are delivered to the single coordinator only after exact reap.
+pub async fn finish_pair(
+    mut a: Running,
+    mut b: Running,
+    coordinator: &mut Coordinator,
+    cancel: impl Future<Output = ()>,
+) -> Result<[Outcome; 2], Error> {
+    let a_live = a.is_running(coordinator)?;
+    let b_live = b.is_running(coordinator)?;
+    let left = a.dispatch.reservation.cpu_partition;
+    let right = b.dispatch.reservation.cpu_partition;
+    if !matches!((left, right), (Some(left), Some(right)) if left.disjoint(right)) {
+        return Err(Error::Identity);
+    }
+    let (tx, mut left_stop) = tokio::sync::watch::channel(false);
+    let mut right_stop = tx.subscribe();
+    let (mut outcomes, interrupted) = {
+        let work = async {
+            tokio::join!(
+                a.observe(a_live, async {
+                    let _ = left_stop.wait_for(|stop| *stop).await;
+                }),
+                b.observe(b_live, async {
+                    let _ = right_stop.wait_for(|stop| *stop).await;
+                }),
+            )
+        };
+        tokio::pin!(work, cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                tx.send_replace(true);
+                (work.await, true)
+            }
+            done = &mut work => (done, false),
+        }
+    };
+    if interrupted {
+        for outcome in [&mut outcomes.0.0, &mut outcomes.1.0] {
+            if matches!(outcome, Outcome::AwaitingReview(_)) {
+                *outcome = Outcome::Cancelled;
+            }
+        }
+    }
+    let ((a_out, a_reaped, a_at), (b_out, b_reaped, b_at)) = outcomes;
+    let (first, second) = if a_at <= b_at {
+        let first = a.settle(coordinator, a_out, a_reaped, a_at);
+        let second = b.settle(coordinator, b_out, b_reaped, b_at);
+        (first, second)
+    } else {
+        let second = b.settle(coordinator, b_out, b_reaped, b_at);
+        let first = a.settle(coordinator, a_out, a_reaped, a_at);
+        (first, second)
+    };
+    Ok([first?, second?])
 }
 
 fn evidence(dispatch: &Dispatch, kind: &str) -> Result<EvidenceId, Error> {

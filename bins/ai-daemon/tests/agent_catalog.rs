@@ -449,6 +449,7 @@ fn placed(
         node: 7,
         node_epoch: [5; 32],
         local_host: None,
+        cpu_partition: None,
         worker: runtime.0.into(),
         location: if local {
             o::Location::LocalSecondary
@@ -496,6 +497,7 @@ fn placed(
         candidate_evidence: candidate.evidence.clone(),
         node: candidate.node,
         node_epoch: candidate.node_epoch,
+        cpu_partition: None,
         worker: candidate.worker.clone(),
         backend: candidate.backend,
         quality_policy: candidate.quality_policy,
@@ -4859,5 +4861,173 @@ async fn owner_cli_principal_proposes_and_only_exact_approval_dispatches() -> Te
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires two allowed Linux cores, pinned bridge and synthetic GGUF; see F15 ADR"]
+async fn owner_cli_parallel_has_two_live_workers_on_disjoint_cpu_partitions() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let lab = ModelProfileFixture::new()?;
+    let imported = lab.import(&gguf)?;
+    good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+    let mut add = lab
+        .command("chat")
+        .args(["create", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    add.stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?
+        .write_all(EDIT.replace("reader", "second").as_bytes())?;
+    good(add.wait_with_output()?)?;
+    good(
+        lab.command("chat")
+            .args(["select-model", "3", "second"])
+            .arg(lab.store.path())
+            .arg(&imported.manifest_sha256)
+            .output()?,
+    )?;
+    let shim = lab.instance.path().join("pause-both-bridges");
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nkill -STOP \"$$\"\nexec {} \"$@\"\n",
+            quote(&executable)
+        ),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&shim)?));
+    let mut command = lab.command("chat");
+    command
+        .args(["run-local-parallel", "4", "reader", "second"])
+        .arg(lab.store.path())
+        .arg(&shim)
+        .args([&hash, "8", "8", "--confirm-isolated-cpu"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = process
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    let mut output = BufReader::new(
+        process
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?,
+    );
+    input.write_all(b"hello\nhello\n").await?;
+    let file = lab.catalog.path().join("dispatch-intents.v1.json");
+    let parallel = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(bytes) = fs::read(&file) {
+                let state: Value = serde_json::from_slice(&bytes)?;
+                if state["launches"].as_array().is_some_and(|a| a.len() == 2) {
+                    break Ok::<Value, Box<dyn Error>>(state);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    assert!(parallel.get("closed").is_none());
+    assert_eq!(
+        parallel["entries"][0]["node"],
+        parallel["entries"][1]["node"]
+    );
+    assert_ne!(
+        parallel["entries"][0]["cpu_partition"]["logical"],
+        parallel["entries"][1]["cpu_partition"]["logical"]
+    );
+    let mut pids = Vec::new();
+    for launch in parallel["launches"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing launches"))?
+    {
+        let raw = launch["process"]["worker"]["pid"]
+            .as_i64()
+            .ok_or_else(|| io::Error::other("missing PID"))?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(raw)?)
+            .ok_or_else(|| io::Error::other("invalid PID"))?;
+        let path = Path::new("/proc").join(raw.to_string()).join("status");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if fs::read_to_string(&path)?
+                    .lines()
+                    .any(|line| line.starts_with("State:\tT"))
+                {
+                    break Ok::<(), io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        pids.push(pid);
+    }
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+    // Both real children exist before either can finish. Each now execs
+    // llama.cpp with its own kernel affinity and independently frozen input.
+    for pid in &pids {
+        rustix::process::kill_process(*pid, rustix::process::Signal::CONT)?;
+    }
+    let mut nonces = Vec::new();
+    for id in ["local-parallel-a", "local-parallel-b"] {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(8), output.read_line(&mut line)).await??;
+        let reviewed: Value = serde_json::from_str(&line)?;
+        assert_eq!(reviewed["status"], "awaiting_review");
+        assert_eq!(reviewed["task"], id);
+        assert_eq!(reviewed["generation"]["text"], "aaa");
+        let nonce = reviewed["review"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing review key"))?;
+        nonces.push(nonce.to_owned());
+        input
+            .write_all(format!("export {nonce}\n").as_bytes())
+            .await?;
+    }
+    assert_ne!(nonces[0], nonces[1]);
+    drop(input);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(8), output.read_to_string(&mut line)).await??;
+    good(process.wait_with_output().await?)?;
+    let closed: Value = serde_json::from_str(&line)?;
+    assert_eq!(closed["status"], "accepted");
+    assert_ne!(closed["tasks"][0]["cpu"], closed["tasks"][1]["cpu"]);
+    for i in [0, 1] {
+        assert_eq!(
+            closed["tasks"][i]["approved_result"]["generation"]["completion_tokens"],
+            3
+        );
+        assert!(
+            !Path::new("/proc")
+                .join(pids[i].as_raw_nonzero().to_string())
+                .exists()
+        );
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file)?)?["closed"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
     Ok(())
 }
