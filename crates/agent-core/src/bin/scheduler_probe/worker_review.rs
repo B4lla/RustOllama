@@ -5,6 +5,14 @@ use crate::scheduler::{control::Fence,durable::{sqlite::SqliteCheckpointStore,wo
 use sqlx::Connection;
 pub(super) async fn review(root:&Root,scope:&Scope,journal:&Path,host:&KeySpec,worker:&KeySpec,
     fence:&Path,expected:Option<&str>)->Result<()>{
+    review_inner(root,scope,journal,host,worker,fence,expected,false).await
+}
+pub(super) async fn repair(root:&Root,scope:&Scope,journal:&Path,host:&KeySpec,worker:&KeySpec,
+    fence:&Path,expected:&str)->Result<()>{
+    review_inner(root,scope,journal,host,worker,fence,Some(expected),true).await
+}
+async fn review_inner(root:&Root,scope:&Scope,journal:&Path,host:&KeySpec,worker:&KeySpec,
+    fence:&Path,expected:Option<&str>,repair:bool)->Result<()>{
     if let Some(h)=expected{digest(h)?;}
     let journal=directory(journal)?;
     if journal.starts_with(&root.path)||root.path.starts_with(&journal){return Err("worker journal overlaps scheduler".into());}
@@ -20,8 +28,13 @@ pub(super) async fn review(root:&Root,scope:&Scope,journal:&Path,host:&KeySpec,w
     let journal=WorkerJournal::open(&journal,scope,host_key,false).map_err(error)?;
     let mut conn=root.connect(false,true).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
-    let report=journal.checkpoint_review(store,scope,&fence,&worker_key).await.map_err(error)?;
+    let report=if repair{
+        journal.repair_completion(store,scope,&fence,&worker_key,expected.ok_or("review digest required")?).await.map_err(error)?
+    }else{
+        let report=journal.checkpoint_review(store,scope,&fence,&worker_key).await.map_err(error)?;
+        if expected.is_some_and(|h|report["review_sha256"].as_str()!=Some(h)){return Err("worker review digest changed".into());}
+        report
+    };
     conn.close().await?;
-    if expected.is_some_and(|h|report["review_sha256"].as_str()!=Some(h)){return Err("worker review digest changed".into());}
     output(&report)
 }

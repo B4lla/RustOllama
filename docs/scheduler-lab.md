@@ -152,3 +152,7 @@ Preparar one-shot con `controlled-local-preview/apply`, inicializar `worker-jour
 ## Recurrencia controlada y gestión (ADR-123)
 
 `controlled-series-preview/apply` prepara referencias por fecha con presupuesto fijo. `controlled-manage-preview/apply` permite pause/resume/cancel/revoke/add_grants/extend offline; exige generación y digest. `serve-controlled-local` selecciona una fecha de serie con nueva aprobación y clave distinta, no ejecuta todas automáticamente. Detener servicio antes de edición; no reset de cargas, no liberar Unknown. Ver ADR-123.
+
+## Serie preaprobada y reparación de recibo (ADR-124)
+
+`controlled-series-launch-review` valida manifiesto de perfiles individuales y tickets ya emitidos; `serve-controlled-series` ejecuta en orden con sesión común, detiene ante incertidumbre y no reemite permisos. `worker-completion-repair` sólo publica recibo independiente de éxito ya durable tras review exacto. No modifica checkpoint ni libera Unknown. Ver ADR-124.

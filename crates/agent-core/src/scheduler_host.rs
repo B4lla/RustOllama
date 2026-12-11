@@ -56,6 +56,7 @@ scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
 scheduler-probe worker-checkpoint-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json
+scheduler-probe worker-completion-repair ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA --confirm-repair-receipt
 scheduler-probe worker-checkpoint-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA
 scheduler-probe history-audit ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json
 scheduler-probe history-audit-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json REVIEW_SHA
@@ -95,6 +96,8 @@ scheduler-probe controlled-manage-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSAT
 scheduler-probe controlled-local-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json
 scheduler-probe controlled-local-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json GENERATION REVIEW_SHA --confirm-controlled-setup
 scheduler-probe worker-journal-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA --confirm-empty-journal
+scheduler-probe controlled-series-launch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR JOURNAL MANIFEST.json
+scheduler-probe serve-controlled-series ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR JOURNAL MANIFEST.json MANIFEST_SHA --confirm-controlled-series
 scheduler-probe serve-controlled-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR JOURNAL CONFIG.json CONFIG_SHA --confirm-controlled-local
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
 scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
@@ -354,6 +357,12 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
         },
+        ("worker-completion-repair",[journal,hkey,hsha,wkey,wsha,fence,review,c]) if c=="--confirm-repair-receipt"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::repair(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),review).await?;
+        },
         ("worker-checkpoint-review",[journal,hkey,hsha,wkey,wsha,fence])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
@@ -561,6 +570,14 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
             let root=Root::lock(Path::new(&a[1]))?;
             let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
             controlled_setup::init_journal(&root,&scope,Path::new(journal),&spec).await?;
+        },
+        ("controlled-series-launch-review",[messages,journal,manifest])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_dispatch::series_review(&root,&scope,Path::new(messages),Path::new(journal),Path::new(manifest)).await?;
+        },
+        ("serve-controlled-series",[messages,journal,manifest,sha,c]) if c=="--confirm-controlled-series"=>{
+            digest(sha)?;
+            local_dispatch::serve_series(Path::new(&a[1]),scope,Path::new(messages),Path::new(journal),Path::new(manifest),sha).await?;
         },
         ("serve-controlled-local",[messages,journal,config,sha,c]) if c=="--confirm-controlled-local"=>{
             digest(sha)?;

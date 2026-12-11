@@ -549,14 +549,22 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
 /// is bound to the exact configuration and journal root.
 pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journal:&Path,config:&Path,sha:&str)->Result<()>{
     let signals=Signals::register()?;
+    let root=Root::lock(root)?;
+    let _completed=serve_controlled_one(&root,&scope,messages,journal,config,sha,&signals,None).await?;
+    Ok(())
+}
+/// Returns false when stopped before Claim. No success inference from
+/// absence of an error in the waiting phase.
+async fn serve_controlled_one(root:&Root,scope:&Scope,messages:&Path,journal:&Path,config:&Path,sha:&str,
+    signals:&Signals,series_control:Option<&Arc<Session>>)->Result<bool>{
     let (c,_)=read_config(config,Some(sha))?;
     let profile=c.controlled.as_ref().ok_or("controlled profile required")?;
     let due=profile.due_ms;let grant=profile.grant.clone();
     let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
-    let root=Root::lock(root)?;
     let msg=directory(messages)?;let journal_path=directory(journal)?;let dir=directory(&c.runtime_dir)?;
     let ctl=c.control_dir.as_ref().map(|p|directory(p)).transpose()?;
-    let message_registry=super::message_registry(&root,&msg)?;
+    if series_control.is_some()&&ctl.is_some(){return Err("series child control directory must be absent".into());}
+    let message_registry=super::message_registry(root,&msg)?;
     let result_registry=std::env::var_os("RUSTOLLAMA_SCHEDULER_TOMBSTONES").map(|p|directory(Path::new(&p))).transpose()?;
     let mut roots=vec![root.path.as_path(),msg.as_path(),journal_path.as_path(),dir.as_path()];
     for p in [&ctl,&message_registry,&result_registry].into_iter().flatten(){roots.push(p.as_path());}
@@ -568,12 +576,12 @@ pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journ
     for spec in [message_spec,host_spec,&approval_spec,&profile.worker_key]{super::sealed_result::validate_key_location(spec,&roots)?;}
     let host_key=super::sealed_result::key(host_spec,&roots)?;
     let worker_key=super::sealed_result::key(&profile.worker_key,&roots)?;
-    let messages=sealed_message_store(&root,&msg,&scope,message_spec,false)?;
-    let journal=WorkerJournal::open(&journal_path,&scope,host_key,false).map_err(error)?;
+    let messages=sealed_message_store(root,&msg,scope,message_spec,false)?;
+    let journal=WorkerJournal::open(&journal_path,scope,host_key,false).map_err(error)?;
     journal.check_fresh_worker_key(&worker_key).map_err(error)?;
     let binding={
         let mut conn=root.connect(false,true).await?;
-        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,&scope,&c).await?;
+        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope,&c).await?;
         validate_binding(&c,&b,now()?)?;conn.close().await?;b
     };
     let cap=u64::from(c.context)+u64::from(c.max_output);
@@ -582,44 +590,45 @@ pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journ
     let fence=Some(super::linux_fence::Parent::prepare(c.cgroup_parent.as_ref().ok_or("cgroup required")?)?);
     #[cfg(windows)]
     {super::windows_fence::Fence::create()?;}
-    super::local_approval::authorize(&root,&scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,now()?,false)?;
-    let control=if let Some(p)=&ctl{Some(Arc::new(Session::create(&root.path,p,&scope,&c.job,sha,t)?))}else{None};
-    let result:Result<()>=async{
+    super::local_approval::authorize(root,scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,now()?,false)?;
+    let control=if let Some(s)=series_control{Some(Arc::clone(s))}
+        else if let Some(p)=&ctl{Some(Arc::new(Session::create(&root.path,p,scope,&c.job,sha,t)?))}else{None};
+    let result:Result<bool>=async{
         if let Some(s)=control.as_ref(){s.stage(Stage::Waiting,None)?;}
         while now()?<due{
-            if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
+            if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(false);}
             let at=now()?;if at<t||at>=c.valid_until_ms{return Err("clock or approval expired".into());}
             tokio::time::sleep(Duration::from_millis(due.saturating_sub(at).min(1000))).await;
         }
-        if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
+        if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(false);}
         if now()?<t{return Err("clock moved backwards".into());}
         if verify_file(&c.probe,&c.probe_sha256)?!=probe||verify_file(&c.server,&c.server_sha256)?!=server||
             verify_file(&c.model,&c.model_sha256)?!=model{return Err("runtime pin changed".into());}
         let mut conn=root.connect(false,false).await?;
-        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,&scope,&c).await?;
+        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope,&c).await?;
         let at=now()?;validate_binding(&c,&b,at)?;
         if b!=binding{return Err("controlled binding changed".into());}
-        super::local_approval::authorize(&root,&scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,at,true)?;
-        let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope.clone(),at).await.map_err(error)?;
+        super::local_approval::authorize(root,scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,at,true)?;
+        let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,(*scope).clone(),at).await.map_err(error)?;
         if !q.ready(&scope).map_err(error)?.iter().any(|(id,d)|id==&c.job&&*d==due){return Err("exact occurrence not ready".into());}
         let mut random=[0_u8;16];getrandom::fill(&mut random).map_err(|_|"session randomness unavailable")?;
         let clock=LocalClock{session:format!("{:x}",Sha256::digest(random)),start:std::time::Instant::now()};
         let sample=clock.sample()?;
         let claim=ClaimRequest{job:c.job.clone(),due_ms:due,worker:"local-controlled".into(),grant,
             clock:sample.clone(),evidence:live()};
-        let req=q.broker_claim_request(&scope,&claim).map_err(error)?;
-        let f=q.broker_claim(&scope,claim,None,&messages,&exact_allow(&req),None).await.map_err(error)?;
+        let req=q.broker_claim_request(scope,&claim).map_err(error)?;
+        let f=q.broker_claim(scope,claim,None,&messages,&exact_allow(&req),None).await.map_err(error)?;
         let attempt:Result<()>=async{
-            let mut run=q.worker_begin_local(&scope,&f,&journal,worker_key,sample.wall_ms,c.valid_until_ms,cap).map_err(error)?;
+            let mut run=q.worker_begin_local(scope,&f,&journal,worker_key,sample.wall_ms,c.valid_until_ms,cap).map_err(error)?;
             let sample=clock.sample()?;
-            let req=q.broker_start_request(&scope,&f,&sample,live()).map_err(error)?;
+            let req=q.broker_start_request(scope,&f,&sample,live()).map_err(error)?;
             let proof=run.local_proof(WorkerEvent::Ready).map_err(error)?;
-            let message=q.worker_start(&scope,&mut run,proof,&sample,live(),&messages,&exact_allow(&req),None).await.map_err(error)?;
+            let message=q.worker_start(scope,&mut run,proof,&sample,live(),&messages,&exact_allow(&req),None).await.map_err(error)?;
             let local=Local{c,probe,server,model,dir,results:journal_path.clone(),
                 control:control.clone(),signal:Arc::clone(&signals.flag),step_at:sample.wall_ms,vault:None,scheduler_root:root.path.clone(),
                 #[cfg(target_os="linux")] fence};
             let (mut record,release)={
-                let mut progress=ControlledProgress{q:&mut q,run:&mut run,scope:&scope,clock:&clock};
+                let mut progress=ControlledProgress{q:&mut q,run:&mut run,scope:scope,clock:&clock};
                 local.run(&message,cap,binding.max_runtime_ms,&mut progress).await?
             };
             drop(message);
@@ -630,21 +639,143 @@ pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journ
             let payload_sha256=Sha256::digest(&payload).into();
             let proof=run.local_proof(WorkerEvent::Result{tokens,payload_sha256}).map_err(error)?;
             let sample=clock.sample()?;
-            q.worker_result(&scope,&mut run,proof,&sample,payload).await.map_err(error)?;
+            q.worker_result(scope,&mut run,proof,&sample,payload).await.map_err(error)?;
             let sample=clock.sample()?;
-            let req=q.worker_completion_request(&scope,&run,&sample,live(),evidence).map_err(error)?;
-            q.worker_complete(&scope,&mut run,&sample,live(),evidence,&exact_allow(&req),None).await.map_err(error)?;
+            let req=q.worker_completion_request(scope,&run,&sample,live(),evidence).map_err(error)?;
+            q.worker_complete(scope,&mut run,&sample,live(),evidence,&exact_allow(&req),None).await.map_err(error)?;
             output(&serde_json::json!({"state":"completed","fence":f,"result_in_worker_journal":true}))
         }.await;
         if let Err(err)=attempt{
-            if q.control_info(&scope,&f.lease.job).ok().and_then(|i|i.active)==Some(f.clone()){
-                let _=q.broker_lost(&scope,&f).await;
+            if q.control_info(scope,&f.lease.job).ok().and_then(|i|i.active)==Some(f.clone()){
+                let _=q.broker_lost(scope,&f).await;
             }
             if let Some(s)=control.as_ref(){let _=s.stage(Stage::NeedsReview,Some(&f.lease));}
             return Err(err);
         }
-        drop(q);conn.close().await?;Ok(())
+        drop(q);conn.close().await?;Ok(true)
     }.await;
-    if let Some(s)=control.as_ref(){if result.is_ok(){s.stage(Stage::Stopped,None)?;}else{let _=s.mark_failed();}}
+    if series_control.is_none(){
+        if let Some(s)=control.as_ref(){if result.is_ok(){s.stage(Stage::Stopped,None)?;}else{let _=s.mark_failed();}}
+    }
     result
+}
+
+const MAX_SERIES_CONFIGS:usize=32;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesItem{config:PathBuf,config_sha256:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesManifest{version:u32,job:String,control_dir:PathBuf,items:Vec<SeriesItem>}
+fn read_series(path:&Path,expected:Option<&str>)->Result<(SeriesManifest,String)>{
+    directory(path.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(path)?;
+    if m.len()==0||m.len()>65536{return Err("series manifest size".into());}
+    let mut raw=Vec::new();File::open(path)?.take(65537).read_to_end(&mut raw)?;
+    let sha=hash(&raw);
+    if raw.len() as u64!=m.len()||expected.is_some_and(|x|x!=sha){return Err("series manifest changed".into());}
+    let manifest:SeriesManifest=serde_json::from_slice(&raw)?;
+    if manifest.version!=1||manifest.job.is_empty()||manifest.items.is_empty()||manifest.items.len()>MAX_SERIES_CONFIGS{
+        return Err("series manifest bounds".into());
+    }
+    Ok((manifest,sha))
+}
+/// Exact finite sequence of already authorized profiles. Each is still
+/// checked by the single-occurrence consumer at its actual launch time.
+fn validate_series_profiles(manifest:&SeriesManifest,configs:&[(Config,String)],at:u64)->Result<()>{
+    if configs.len()!=manifest.items.len(){return Err("series profile count".into());}
+    let mut keys=std::collections::BTreeSet::new();
+    let mut hashes=std::collections::BTreeSet::new();
+    let mut grants=std::collections::BTreeSet::new();
+    let mut last=None;
+    let mut common=None;
+    for (c,sha) in configs{
+        let p=c.controlled.as_ref().ok_or("series requires controlled profiles")?;
+        if c.job!=manifest.job||c.control_dir.is_some()||p.due_ms<at||c.valid_until_ms<=p.due_ms||
+            last.is_some_and(|due|p.due_ms<=due)||!keys.insert(p.worker_key.sha256.clone())||
+            !hashes.insert(sha.clone())||!grants.insert(p.grant.clone()){
+            return Err("series profile identity/order/keys".into());
+        }
+        let required=(c.startup_seconds+c.generation_seconds+5).checked_mul(1000).ok_or("series runtime bound")?;
+        if c.valid_until_ms.saturating_sub(p.due_ms)<required{return Err("series authorization window too short".into());}
+        let shared=(&c.binding_sha256,&c.model_ref,
+            &c.message_key.as_ref().ok_or("message key")?.sha256,
+            &c.result_key.as_ref().ok_or("journal key")?.sha256,
+            &c.approval_key.as_ref().ok_or("approval key")?.sha256);
+        if common.as_ref().is_some_and(|x|x!=&shared){return Err("series binding or authority changed".into());}
+        common=Some(shared);last=Some(p.due_ms);
+    }Ok(())
+}
+async fn series_preflight(root:&Root,scope:&Scope,messages:&Path,journal:&Path,manifest:&SeriesManifest,
+    configs:&[(Config,String)],at:u64)->Result<Vec<serde_json::Value>>{
+    validate_series_profiles(manifest,configs,at)?;
+    let msg=directory(messages)?;let journal_path=directory(journal)?;let ctl=directory(&manifest.control_dir)?;
+    let mut roots=vec![root.path.as_path(),msg.as_path(),journal_path.as_path(),ctl.as_path()];
+    let msg_registry=super::message_registry(root,&msg)?;
+    let result_registry=std::env::var_os("RUSTOLLAMA_SCHEDULER_TOMBSTONES").map(|p|directory(Path::new(&p))).transpose()?;
+    for p in [&msg_registry,&result_registry].into_iter().flatten(){roots.push(p.as_path());}
+    for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("series roots overlap".into());}}}
+    if std::fs::read_dir(&ctl)?.next().is_some(){return Err("series control directory must be empty".into());}
+    let first=configs.first().ok_or("empty series")?;
+    let host_spec=first.0.result_key.as_ref().ok_or("journal key")?;
+    let host_key=super::sealed_result::key(host_spec,&roots)?;
+    let journal=WorkerJournal::open(&journal_path,scope,host_key,false).map_err(error)?;
+    journal.capacity(configs.len().checked_mul(260).ok_or("series capacity")?).map_err(error)?;
+    let mut rows=Vec::new();
+    let mut conn=root.connect(false,true).await?;
+    for (c,sha) in configs{
+        let p=c.controlled.as_ref().ok_or("controlled profile")?;
+        let runtime=directory(&c.runtime_dir)?;
+        if roots.iter().any(|r|r.starts_with(&runtime)||runtime.starts_with(r)){return Err("runtime overlaps series roots".into());}
+        let mut protected=roots.clone();protected.push(runtime.as_path());
+        for spec in [c.message_key.as_ref().ok_or("message key")?,c.result_key.as_ref().ok_or("journal key")?,
+            c.approval_key.as_ref().ok_or("approval key")?,&p.worker_key]{
+            super::sealed_result::validate_key_location(spec,&protected)?;
+        }
+        let key=super::sealed_result::key(&p.worker_key,&protected)?;
+        journal.check_fresh_worker_key(&key).map_err(error)?;
+        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope,c).await?;
+        validate_binding(c,&b,at)?;
+        super::local_approval::authorize(root,scope,c.approval_key.as_ref(),sha,&c.binding_sha256,
+            &msg,&journal_path,c.valid_until_ms,1,at,false)?;
+        rows.push(serde_json::json!({"due_ms":p.due_ms,"config_sha256":sha,"grant":p.grant,"worker_key_sha256":p.worker_key.sha256}));
+    }
+    conn.close().await?;
+    Ok(rows)
+}
+pub(super) async fn series_review(root:&Root,scope:&Scope,messages:&Path,journal:&Path,path:&Path)->Result<()>{
+    let (manifest,sha)=read_series(path,None)?;
+    let configs=manifest.items.iter().map(|x|read_config(&x.config,Some(&x.config_sha256))).collect::<Result<Vec<_>>>()?;
+    let rows=series_preflight(root,scope,messages,journal,&manifest,&configs,now()?).await?;
+    output(&serde_json::json!({"manifest_sha256":sha,"job":manifest.job,"occurrences":rows,
+        "approvals_checked":true,"approvals_consumed":false,"runtime_pins_verified":false,"execution_authorized_by_review":false}))
+}
+pub(super) async fn serve_series(root:&Path,scope:Scope,messages:&Path,journal:&Path,path:&Path,sha:&str)->Result<()>{
+    let signals=Signals::register()?;
+    let root=Root::lock(root)?;
+    let (manifest,_)=read_series(path,Some(sha))?;
+    let configs=manifest.items.iter().map(|x|read_config(&x.config,Some(&x.config_sha256))).collect::<Result<Vec<_>>>()?;
+    series_preflight(&root,&scope,messages,journal,&manifest,&configs,now()?).await?;
+    drop(configs);
+    let control=Arc::new(Session::create(&root.path,&manifest.control_dir,&scope,&manifest.job,sha,now()?)?);
+    let result:Result<usize>=async{
+        let mut completed=0usize;
+        for item in &manifest.items{
+            if service_control::stop(Some(control.as_ref()),&signals.flag)?!=Stop::None{break;}
+            // The immutable manifest binds each config hash. No reread of
+            // changed manifest and no automatic retries or new approvals.
+            if !serve_controlled_one(&root,&scope,messages,journal,&item.config,&item.config_sha256,&signals,Some(&control)).await?{break;}
+            completed+=1;
+            control.stage(Stage::Waiting,None)?;
+        }
+        Ok(completed)
+    }.await;
+    match result{
+        Ok(completed)=>{
+            control.stage(Stage::Stopped,None)?;
+            output(&serde_json::json!({"series_sha256":sha,"completed":completed,"planned":manifest.items.len(),
+                "all_completed":completed==manifest.items.len(),"automatic_retry":false}))
+        },
+        Err(err)=>{let _=control.mark_failed();Err(err)}
+    }
 }

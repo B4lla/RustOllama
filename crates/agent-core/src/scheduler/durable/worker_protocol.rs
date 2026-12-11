@@ -28,6 +28,7 @@ pub type Result<T>=std::result::Result<T,WorkerError>;
 fn bytes<T:Serialize>(v:&T)->Result<Vec<u8>>{serde_json::to_vec(v).map_err(|_|WorkerError::Invalid)}
 fn hash(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
 fn hex(raw:&[u8])->String{raw.iter().map(|b|format!("{b:02x}")).collect()}
+fn valid_hex(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))}
 fn randomness<const N:usize>()->Result<[u8;N]>{let mut r=[0;N];getrandom::fill(&mut r).map_err(|_|WorkerError::Io)?;Ok(r)}
 fn cipher(key:&[u8;32])->Result<XChaCha20Poly1305>{
     XChaCha20Poly1305::new_from_slice(key).map_err(|_|WorkerError::Invalid)
@@ -104,6 +105,10 @@ struct Release{attempt:[u8;32],result_sha256:[u8;32],ciphertext_sha256:[u8;32],
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Completed{attempt:[u8;32],release_sha256:[u8;32],generation:u64}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionRepair{attempt:[u8;32],release_sha256:[u8;32],observed_generation:u64,
+    checkpoint_sha256:String,review_sha256:String}
 fn filename(id:&[u8;32],part:&str)->String{format!("attempt-{}-{part}",hex(id))}
 pub struct WorkerJournal{root:PathBuf,scope:ScopeWire,key:Zeroizing<[u8;32]>,_lease:File}
 impl WorkerJournal{
@@ -145,7 +150,7 @@ impl WorkerJournal{
         }
         Ok(())
     }
-    fn capacity(&self,additional:usize)->Result<()>{
+    pub(crate) fn capacity(&self,additional:usize)->Result<()>{
         let mut count=0usize;
         for e in fs::read_dir(&self.root)?{
             let e=e?;messages::checked_file(&e.path())?;
@@ -215,11 +220,19 @@ impl WorkerJournal{
         let complete=audit["completion_record"].as_bool().ok_or(WorkerError::Invalid)?;
         let release=audit["host_release_record"].as_bool().ok_or(WorkerError::Invalid)?;
         let result=audit["result_authenticated"].as_bool().ok_or(WorkerError::Invalid)?;
+        let repaired=audit["completion_repair"].as_bool().ok_or(WorkerError::Invalid)?;
         if complete{
             let (c,_):(Completed,_)=self.read(&id,"completed.json","rustollama-worker-completed-v1")?;
             if c.generation>generation||record.state!=State::Succeeded{return Err(WorkerError::Conflict);}
         }
-        let disposition=match (record.state,complete,release,result){
+        if repaired{
+            let (r,_):(CompletionRepair,_)=self.read(&id,"completion-repair.json","rustollama-worker-completion-repair-v1")?;
+            if r.observed_generation>generation||record.state!=State::Succeeded||
+                (r.observed_generation==generation&&r.checkpoint_sha256!=hex(&hash(&raw))){
+                return Err(WorkerError::Conflict);
+            }
+        }
+        let disposition=match (record.state,complete||repaired,release,result){
             (State::Succeeded,true,true,true)=>"completed_consistent",
             (State::Succeeded,false,true,true)=>"completion_marker_missing_review",
             (State::Unknown,_,_,_)=>"quarantined_review",
@@ -244,6 +257,30 @@ impl WorkerJournal{
             "generation":generation,"state":record.state,"disposition":disposition,"journal":audit,
             "record_hashes":files,"retained_lease":occupied,"restore_performed":false,
             "reconcile_authorized":false,"replay_authorized":false,"physical_release_proven":false}))
+    }
+    /// Repair only the missing post-CAS completion marker. Caller holds
+    /// exclusive scheduler lock throughout; no checkpoint writes or release
+    /// of retained fences, no inference from a result alone.
+    pub async fn repair_completion<S:CheckpointStore>(&self,store:S,scope:&Scope,fence:&Fence,
+        worker_key:&[u8;32],expected:&str)->Result<serde_json::Value>{
+        if !valid_hex(expected){return Err(WorkerError::Invalid);}
+        let report=self.checkpoint_review(store,scope,fence,worker_key).await?;
+        if report["review_sha256"].as_str()!=Some(expected)||
+            report["disposition"].as_str()!=Some("completion_marker_missing_review"){
+            return Err(WorkerError::Conflict);
+        }
+        let generation=report["generation"].as_u64().ok_or(WorkerError::Invalid)?;
+        let checkpoint=report["checkpoint_sha256"].as_str().ok_or(WorkerError::Invalid)?.to_owned();
+        let id=attempt_id(&self.scope,fence)?;
+        let (_,release_sha256):(Release,_)=self.read(&id,"release.json","rustollama-worker-release-v1")?;
+        self.write(&id,"completion-repair.json","rustollama-worker-completion-repair-v1",
+            CompletionRepair{attempt:id,release_sha256,observed_generation:generation,
+                checkpoint_sha256:checkpoint,review_sha256:expected.into()})?;
+        let audit=self.audit(scope,fence,worker_key)?;
+        if audit["completion_repair"]!=true{return Err(WorkerError::Conflict);}
+        Ok(serde_json::json!({"repair_published":true,"observed_generation":generation,
+            "original_completion_generation_known":false,"checkpoint_modified":false,
+            "replay_authorized":false,"physical_release_proven":false,"journal":audit}))
     }
     pub fn audit(&self,scope:&Scope,fence:&Fence,worker_key:&[u8;32])->Result<serde_json::Value>{
         if self.scope!=ScopeWire::from(scope){return Err(WorkerError::Denied);}
@@ -286,6 +323,8 @@ impl WorkerJournal{
         let result_present=messages::present(&self.root.join(filename(&id,"result.sealed")))?;
         let release_present=messages::present(&self.root.join(filename(&id,"release.json")))?;
         let completed_present=messages::present(&self.root.join(filename(&id,"completed.json")))?;
+        let repair_present=messages::present(&self.root.join(filename(&id,"completion-repair.json")))?;
+        if completed_present&&repair_present{return Err(WorkerError::Conflict);}
         let mut payload_authenticated=false;
         if let Some(expected)=result{
             let raw=messages::read_bytes(&self.root.join(filename(&id,"result.sealed")),(MAX_RESULT+40) as u64)?;
@@ -299,10 +338,15 @@ impl WorkerJournal{
                 let (c,_):(Completed,_)=self.read(&id,"completed.json","rustollama-worker-completed-v1")?;
                 if c.attempt!=id||c.release_sha256!=rsha||c.generation<=intent.generation{return Err(WorkerError::Conflict);}
             }
-        }else if completed_present{return Err(WorkerError::Conflict);}
+            if repair_present{
+                let (r,_):(CompletionRepair,_)=self.read(&id,"completion-repair.json","rustollama-worker-completion-repair-v1")?;
+                if r.attempt!=id||r.release_sha256!=rsha||r.observed_generation<=intent.generation||
+                    !valid_hex(&r.checkpoint_sha256)||!valid_hex(&r.review_sha256){return Err(WorkerError::Conflict);}
+            }
+        }else if completed_present||repair_present{return Err(WorkerError::Conflict);}
         Ok(serde_json::json!({"attempt":hex(&id),"accepted_events":count,"worker_tags_verified":true,
             "result_present":result_present,"result_authenticated":payload_authenticated,"host_release_record":release_present,
-            "completion_record":completed_present,"physical_release_proven":false,"scheduler_reconciled_by_audit":false,
+            "completion_record":completed_present,"completion_repair":repair_present,"physical_release_proven":false,"scheduler_reconciled_by_audit":false,
             "resume_authorized":false}))
     }
 }

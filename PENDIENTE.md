@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-124): consumidor foreground de serie finita con perfiles/tickets preaprobados, preflight y sesión común drain/cancel; reparación revisada de recibo ausente tras Succeeded sin mutar checkpoint. Test de worker ampliado no ejecutado.
+- [ ] F16 producto: gestión online general, recuperación de leases Unknown con evidencia independiente, proveedor/daemon/IPC, retención/backup y pruebas de ejecución física/compilación.
+
 - [x] F16 (ADR-123): recurrencia finita controlada con presupuesto fijo y referencias por fecha, gestión offline revisada (pause/resume/cancel/revoke/add/extend), lanzamiento exacto por ocurrencia y preflight de sesión/capacidad. Un test escrito no ejecutado.
 - [ ] F16 producto: loop recurrente autónomo, gestión online autenticada, recuperación de intentos controlados con evidencia de release independiente, integración proveedor/daemon/IPC y validaciones físicas.
 
