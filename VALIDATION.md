@@ -215,3 +215,5 @@ F04 puente watcher: ocho pruebas nuevas (130 acumuladas, 5 de integración CAS),
 F04 importación de worktrees existentes: siete pruebas nuevas (137 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures de metadatos, no prueba con Git real; validar Windows/Linux, punteros y autoridad F01.
 
 F04 punteros relativos de worktree y protección de .git común: ocho pruebas nuevas (145 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only y una Windows-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures, no prueba de compatibilidad física Git; quedan creación/clone supervisados, autoridad F01 y gates Windows/Linux.
+
+F04 creación revisada de worktrees: ocho pruebas nuevas (153 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Creator fixture simula metadata, no invoca Git; faltan host y pruebas físicas, árbol de procesos y reconciliación.

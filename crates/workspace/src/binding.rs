@@ -259,6 +259,52 @@ pub struct BindingReview {
     pub approval: String,
 }
 
+/// Detached creation only; never switches the source's active branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeCreateRequest {
+    pub workspace_id: String,
+    pub source_project_id: String,
+    pub project_id: String,
+    pub destination: PathBuf,
+    pub control: PathBuf,
+    pub commit_oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeCreateReview {
+    pub request: WorktreeCreateRequest,
+    pub source_root: PathBuf,
+    pub source_head: GitHead,
+    pub expected_admin: PathBuf,
+    pub registry_sha256: String,
+    pub approval: String,
+}
+
+/// Trusted host boundary, not a permission grant or executable runner.
+/// The implementation must own the repository lease, check F01/F05
+/// authorization, Git binary/config/hooks/filters, resolve the exact OID
+/// to a commit and enforce process-tree containment and cancellation.
+/// No shell, network, branch switch, force, or automatic prune/retry.
+/// Ok means the authorized child tree is reaped and creation succeeded.
+/// Errors may leave artifacts; preserve them for explicit review.
+pub trait WorktreeCreator {
+    fn create_detached(&mut self, review: &WorktreeCreateReview) -> Result<()>;
+}
+
+fn absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(Error::Conflict),
+    }
+}
+
+fn commit_oid_valid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64)
+        && oid.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && oid.bytes().any(|b| b != b'0')
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
@@ -500,6 +546,140 @@ impl FolderBindings {
             registry_sha256,
             approval,
         })
+    }
+
+    /// Review a detached worktree creation without creating any files.
+    /// Source must be an existing standard Git binding in the same workspace.
+    /// Limit to a new sibling/independent destination and deterministic admin
+    /// basename, so Git cannot silently choose another registration.
+    pub fn review_worktree_creation(
+        &self,
+        request: &WorktreeCreateRequest,
+    ) -> Result<WorktreeCreateReview> {
+        if !valid_id(&request.workspace_id)
+            || !valid_id(&request.project_id)
+            || !commit_oid_valid(&request.commit_oid)
+            || !request.destination.is_absolute()
+        {
+            return Err(Error::Unsupported);
+        }
+        if self.registry.bindings.contains_key(&request.project_id) {
+            return Err(Error::Conflict);
+        }
+        if self.registry.bindings.len() >= MAX_BINDINGS {
+            return Err(Error::Limit);
+        }
+        let source = self.get(&request.source_project_id)?;
+        if source.workspace_id != request.workspace_id || source.origin != FolderOrigin::ExistingGit {
+            return Err(Error::Conflict);
+        }
+        if private_dir(&source.root)? != source.root {
+            return Err(Error::UnsafePath);
+        }
+        let source_head = inspect_git_root(&source.root)?.head;
+        let parent = private_dir(request.destination.parent().ok_or(Error::UnsafePath)?)?;
+        let name = request.destination.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        // Restrict Git's generated admin name to a portable, unambiguous
+        // basename. No option-like names, punctuation, or device aliases.
+        if !valid_id(name) || name.starts_with('-') {
+            return Err(Error::UnsafePath);
+        }
+        super::segments(name)?;
+        let destination = parent.join(name);
+        let control = private_dir(&request.control)?;
+        let common = private_dir(&source.root.join(".git"))?;
+        let worktrees = common.join("worktrees");
+        match fs::symlink_metadata(&worktrees) {
+            Ok(meta) => {
+                plain(&meta)?;
+                if !meta.is_dir() {
+                    return Err(Error::UnsafePath);
+                }
+                private_dir(&worktrees)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let expected_admin = worktrees.join(name);
+        absent(&destination)?;
+        absent(&expected_admin)?;
+        if overlaps(&destination, &control)
+            || overlaps(&destination, &self.directory)
+            || overlaps(&control, &self.directory)
+            || overlaps(&control, &common)
+        {
+            return Err(Error::Conflict);
+        }
+        for binding in self.registry.bindings.values() {
+            for target in [&destination, &control] {
+                if overlaps(target, &binding.root) || overlaps(target, &binding.control) {
+                    return Err(Error::Conflict);
+                }
+                if let Some(admin) = &binding.worktree_admin {
+                    if overlaps(target, worktree_common(admin)?) {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+        }
+        let request = WorktreeCreateRequest {
+            destination,
+            control,
+            ..request.clone()
+        };
+        let registry_sha256 = self.registry_sha256()?;
+        let approval = digest(&serde_json::to_vec(&(
+            "rust-ai-worktree-create-v1",
+            &request,
+            &source.root,
+            &source_head,
+            &expected_admin,
+            &registry_sha256,
+        ))?);
+        Ok(WorktreeCreateReview {
+            request,
+            source_root: source.root.clone(),
+            source_head,
+            expected_admin,
+            registry_sha256,
+            approval,
+        })
+    }
+
+    /// The caller supplies a trusted, authorized host. Review is not authority.
+    /// On any uncertain effect, no automatic cleanup or retry is performed.
+    /// Verify the actual worktree before publishing the local binding.
+    pub fn create_worktree(
+        &mut self,
+        review: &WorktreeCreateReview,
+        confirmed: bool,
+        creator: &mut impl WorktreeCreator,
+    ) -> Result<FolderBinding> {
+        if !confirmed || self.review_worktree_creation(&review.request)? != *review {
+            return Err(Error::Conflict);
+        }
+        creator.create_detached(review)?;
+        let request = &review.request;
+        if private_dir(&request.destination)? != request.destination
+            || private_dir(&review.expected_admin)? != review.expected_admin
+            || inspect_git_root(&review.source_root)?.head != review.source_head
+        {
+            return Err(Error::Conflict);
+        }
+        let binding_review = self.review_worktree(
+            &request.workspace_id,
+            &request.project_id,
+            &request.destination,
+            &request.control,
+            &review.expected_admin,
+        )?;
+        let expected = GitHead::Detached { oid: request.commit_oid.clone() };
+        if binding_review.git.as_ref().map(|g| &g.head) != Some(&expected)
+            || binding_review.registry_sha256 != review.registry_sha256
+        {
+            return Err(Error::Conflict);
+        }
+        self.register(&binding_review, true)
     }
 
     fn persist(&mut self, next: Registry) -> Result<()> {

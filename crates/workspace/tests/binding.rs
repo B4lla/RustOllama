@@ -448,3 +448,192 @@ fn existing_control_inside_common_git_blocks_worktree_registration() {
     store.register(&r, true).unwrap();
     assert!(store.review_worktree("w", "p", &f.root, &f.control, &admin).is_err());
 }
+
+// The creator fixture only writes metadata. It is not a Git process,
+// supervisor, authorization or evidence of real checkout compatibility.
+struct CreateFixture {
+    _dir: tempfile::TempDir,
+    registry: PathBuf,
+    source: PathBuf,
+    source_control: PathBuf,
+    destination: PathBuf,
+    control: PathBuf,
+}
+impl CreateFixture {
+    fn new() -> Self {
+        let d = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(d.path()).unwrap();
+        let registry = base.join("registry");
+        let source = base.join("source");
+        let source_control = base.join("source-control");
+        let destination = base.join("task");
+        let control = base.join("control");
+        for p in [&registry, &source, &source_control, &control] {
+            fs::create_dir(p).unwrap();
+        }
+        fs::create_dir(source.join(".git")).unwrap();
+        fs::write(source.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(source.join("a"), "source edits").unwrap();
+        Self { _dir: d, registry, source, source_control, destination, control }
+    }
+    fn store(&self) -> FolderBindings {
+        let mut store = FolderBindings::open(&self.registry).unwrap();
+        let r = store.review("w", "source", &self.source, &self.source_control, FolderOrigin::ExistingGit).unwrap();
+        store.register(&r, true).unwrap();
+        store
+    }
+    fn request(&self) -> ai_workspace::WorktreeCreateRequest {
+        ai_workspace::WorktreeCreateRequest {
+            workspace_id: "w".into(),
+            source_project_id: "source".into(),
+            project_id: "task".into(),
+            destination: self.destination.clone(),
+            control: self.control.clone(),
+            commit_oid: "a".repeat(40),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Creator {
+    calls: usize,
+    fail: bool,
+    wrong_head: bool,
+    move_source_head: bool,
+}
+impl ai_workspace::WorktreeCreator for Creator {
+    fn create_detached(&mut self, r: &ai_workspace::WorktreeCreateReview) -> ai_workspace::Result<()> {
+        self.calls += 1;
+        fs::create_dir(&r.request.destination)?;
+        if self.fail {
+            return Err(ai_workspace::Error::Conflict);
+        }
+        fs::create_dir_all(&r.expected_admin)?;
+        fs::write(r.request.destination.join(".git"), format!("gitdir: {}\n", r.expected_admin.display()))?;
+        fs::write(r.expected_admin.join("gitdir"), format!("{}\n", r.request.destination.join(".git").display()))?;
+        fs::write(r.expected_admin.join("commondir"), "../..\n")?;
+        let oid = if self.wrong_head { "b".repeat(40) } else { r.request.commit_oid.clone() };
+        fs::write(r.expected_admin.join("HEAD"), format!("{oid}\n"))?;
+        fs::write(r.request.destination.join("a"), "checkout fixture")?;
+        if self.move_source_head {
+            fs::write(r.source_root.join(".git/HEAD"), "ref: refs/heads/other\n")?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn worktree_creation_review_is_read_only_and_binds_exact_commit() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let req = f.request();
+    let review = store.review_worktree_creation(&req).unwrap();
+    assert!(!f.destination.exists());
+    assert!(!review.expected_admin.exists());
+    let mut creator = Creator::default();
+    assert!(store.create_worktree(&review, false, &mut creator).is_err());
+    let mut tampered = review.clone();
+    tampered.request.commit_oid = "b".repeat(40);
+    assert!(store.create_worktree(&tampered, true, &mut creator).is_err());
+    assert_eq!(creator.calls, 0);
+    let b = store.create_worktree(&review, true, &mut creator).unwrap();
+    assert_eq!(creator.calls, 1);
+    assert_eq!(b.origin, FolderOrigin::ExistingGitWorktree);
+    assert_eq!(b.worktree_admin.as_ref(), Some(&review.expected_admin));
+    assert_eq!(fs::read(f.source.join("a")).unwrap(), b"source edits");
+    assert_eq!(fs::read(f.source.join(".git/HEAD")).unwrap(), b"ref: refs/heads/main\n");
+    let mut sessions = ProjectSessions::default();
+    store.reopen("w", "source", &mut sessions).unwrap();
+    store.reopen("w", "task", &mut sessions).unwrap();
+    assert_eq!(sessions.project_mut("task").unwrap().open_buffer("a").unwrap().text, "checkout fixture");
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert_eq!(creator.calls, 1);
+}
+
+#[test]
+fn worktree_creation_refuses_existing_destination_or_admin() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let review = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = Creator::default();
+    fs::create_dir(&f.destination).unwrap();
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    fs::remove_dir(&f.destination).unwrap();
+    fs::create_dir_all(&review.expected_admin).unwrap();
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert_eq!(creator.calls, 0);
+}
+
+#[test]
+fn worktree_creation_refuses_invalid_oid_scope_and_nested_destinations() {
+    let f = CreateFixture::new();
+    let store = f.store();
+    let mut req = f.request();
+    for oid in ["HEAD".to_owned(), "0".repeat(40), "-bad".into(), "A".repeat(40)] {
+        req.commit_oid = oid;
+        assert!(store.review_worktree_creation(&req).is_err());
+    }
+    req = f.request();
+    req.workspace_id = "other".into();
+    assert!(store.review_worktree_creation(&req).is_err());
+    req = f.request();
+    req.destination = f.source.join("nested");
+    assert!(store.review_worktree_creation(&req).is_err());
+    req.destination = f.destination.with_file_name("-option");
+    assert!(store.review_worktree_creation(&req).is_err());
+}
+
+#[test]
+fn worktree_creation_refuses_stale_source_head() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let review = store.review_worktree_creation(&f.request()).unwrap();
+    fs::write(f.source.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+    let mut creator = Creator::default();
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert_eq!(creator.calls, 0);
+}
+
+#[test]
+fn failed_creation_keeps_artifacts_without_binding_or_retry() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let review = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = Creator { fail: true, ..Creator::default() };
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert!(f.destination.exists());
+    assert!(store.get("task").is_err());
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert_eq!(creator.calls, 1);
+}
+
+#[test]
+fn wrong_detached_head_is_not_registered() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let review = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = Creator { wrong_head: true, ..Creator::default() };
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert!(store.get("task").is_err());
+    assert!(review.expected_admin.is_dir());
+}
+
+#[test]
+fn source_head_drift_during_creation_is_not_registered() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let review = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = Creator { move_source_head: true, ..Creator::default() };
+    assert!(store.create_worktree(&review, true, &mut creator).is_err());
+    assert!(store.get("task").is_err());
+    assert!(f.destination.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn creation_refuses_symlinked_worktrees_container() {
+    let f = CreateFixture::new();
+    let store = f.store();
+    std::os::unix::fs::symlink(&f.control, f.source.join(".git/worktrees")).unwrap();
+    assert!(store.review_worktree_creation(&f.request()).is_err());
+}
