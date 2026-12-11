@@ -2616,7 +2616,7 @@ mod trial_supervisor_tests {
             plan: d(180),
             scheduler_receipt: d(183),
             job: p.job,
-            expires_at: p.deadline,
+            expires_at: p.deadline.min(binding.observed_at + max_age),
         };
         let devices = [
             place::Device {
