@@ -155,3 +155,7 @@ acceso a Items antes de inicialización. Mover handler de Fragmentos tras
 crear ListBox, quitar mut innecesario, aplicar hunks rustfmt anteriores.
 Añadir fixtures de URL, resultados, Fetch JSON y rechazo de búsqueda por pipe.
 Nuevo CI pendiente; prueba de instancia SearXNG real y TLS público pendientes.
+
+## F11 — resultados offline y selección de página
+
+CI 48822963710: Ubuntu verde, Rust Windows verde, smoke gráfico falló por Items; se corrige colisión `$catalog` con `$script:catalog`. Se aplica formato anterior. Pruebas escritas para recibo y recálculo, manipulación, selección por índice, apertura no interactiva rechazada y visor gráfico offline. CI nuevo pendiente; no se acredita tráfico TLS o SearXNG público.

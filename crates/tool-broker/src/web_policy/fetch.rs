@@ -514,7 +514,10 @@ impl Fetch {
             self.interrupt_state();
             return Err(e.into());
         }
-        if matches!(start.kind, ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 | ResponseKind::JsonUtf8) {
+        if matches!(
+            start.kind,
+            ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 | ResponseKind::JsonUtf8
+        ) {
             if body
                 .len()
                 .checked_add(decoded.len())

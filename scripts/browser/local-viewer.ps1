@@ -348,14 +348,14 @@ try {
     $script:catalog = Control ListBox
     $script:catalog.AccessibleName = 'Catálogo de archivos revisados'
     $left.Controls.Add($script:catalog, 0, 1)
-    $catalog = Request @{op='catalog'}
+    $catalogReply = Request @{op='catalog'}
     if ($fromReceipt) {
-        $script:receiptOrigin = $catalog['origin']
+        $script:receiptOrigin = $catalogReply['origin']
         if ($script:receiptOrigin['authenticity'] -cne 'not_authenticated' -or
             $script:receiptOrigin['receipt_sha256'] -cne $ReceiptSha256) { throw 'Recibo no revisado.' }
         $script:form.Text = 'RustOllama · Recibo offline (no autenticado) · ' + $script:receiptOrigin['url']
     }
-    foreach ($d in $catalog['documents']) {
+    foreach ($d in $catalogReply['documents']) {
         [void]$script:catalog.Items.Add([string]$d['path'])
         $script:catalogHashes.Add([string]$d['path'], [string]$d['sha256'])
     }

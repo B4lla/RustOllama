@@ -450,7 +450,11 @@ mod operator {
         html: bool,
         mut out: impl Write,
     ) -> io::Result<()> {
-        let media = if html { f::Media::Html } else { f::Media::Plain };
+        let media = if html {
+            f::Media::Html
+        } else {
+            f::Media::Plain
+        };
         let (doc, http_bytes, transport_evidence) = fetch_source(url, exe, sha, media)?;
         let hash = hex(doc.sha256());
         let excerpts = if html {
@@ -487,14 +491,16 @@ mod operator {
         sha: &OsStr,
         mut out: impl Write,
     ) -> io::Result<()> {
-        let endpoint = endpoint.to_str().ok_or_else(|| failure("invalid search endpoint"))?;
-        let query = query.to_str().ok_or_else(|| failure("invalid search query"))?;
+        let endpoint = endpoint
+            .to_str()
+            .ok_or_else(|| failure("invalid search endpoint"))?;
+        let query = query
+            .to_str()
+            .ok_or_else(|| failure("invalid search query"))?;
         let url = crate::browser_search::search_url(endpoint, query)?;
-        let (doc, http_bytes, evidence) =
-            fetch_source(OsStr::new(&url), exe, sha, f::Media::Json)?;
-        let result = crate::browser_search::result_receipt(
-            endpoint, query, &doc, http_bytes, evidence,
-        )?;
+        let (doc, http_bytes, evidence) = fetch_source(OsStr::new(&url), exe, sha, f::Media::Json)?;
+        let result =
+            crate::browser_search::result_receipt(endpoint, query, &doc, http_bytes, evidence)?;
         serde_json::to_writer(&mut out, &result)?;
         writeln!(out)
     }

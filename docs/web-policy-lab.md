@@ -132,3 +132,19 @@ fixtures sintéticos ejercitan codificación, límites, filtrado y máquina Fetc
 No se afirma compatibilidad con todas las instancias SearXNG. Consulta y URL
 pueden quedar en argumentos del proceso y en el proveedor elegido; no usar
 secretos. Aún falta UI de búsqueda, aislamiento OS y autenticación/daemon.
+
+## Resultados de búsqueda offline y apertura revisada
+
+`browser search-results <root> <receipt> <sha>` verifica el recibo completo,
+recalcula los resultados a partir del JSON original, rechaza alteraciones y
+etiqueta la procedencia como no autenticada. `search-select` añade un índice
+base cero y entrega una selección sin permiso de red. El script
+`scripts/browser/search-viewer.ps1` muestra esos resultados offline, detalles
+literales sin enlaces activos y permite copiar la selección tras confirmar.
+Requiere PowerShell 7 STA, CLI revisado, Root, Receipt y ReceiptSha256.
+`browser search-open <root> <receipt> <sha> <index> <helper> <helper-sha>`
+revalida el archivo y la selección y abre el flujo `remote-html` con dos
+confirmaciones interactivas nuevas. No realiza una conexión al seleccionar.
+No se conserva automáticamente la relación entre el recibo de búsqueda y el
+recibo HTML resultante: conservar ambos si se necesita. CI sintético sin acceso
+externo; UI de consulta online y workbench pendientes.
