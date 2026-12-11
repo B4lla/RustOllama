@@ -250,6 +250,7 @@ impl Running {
                     &self.parent,
                     release,
                     Report {
+                        resources: None,
                         result: ResultRecord {
                             evidence: evidence("result")?,
                             snapshot: self.dispatch.reservation.snapshot,

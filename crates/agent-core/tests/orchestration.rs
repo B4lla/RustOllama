@@ -165,6 +165,7 @@ fn release(d: &o::Dispatch, suffix: &str) -> o::Release {
 }
 fn report(s: &str) -> o::Report {
     o::Report {
+        resources: None,
         result: d::ResultRecord {
             evidence: ev(&format!("result-{s}")),
             snapshot: SNAP,

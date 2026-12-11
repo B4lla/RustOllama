@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — CPU, RAM y tokens por tarea local
+
+Linux, Rust 1.85.1: 53 pruebas de núcleo, 30 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se leyó CPU y máximo de RAM del bridge exacto desde el recibo y el archivo, sin cambiar el artefacto exportado. Se rechazó un reporte de despacho remoto con métricas locales; las tareas canceladas y los archivos previos conservan ausencia de datos. Protocolo v3, build con lockfile, C++17 con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-local-task-resource-accounting.md). Muestra del bridge sintético: 4.610 µs de CPU de usuario, 4.777 µs de CPU de sistema y 11.255.808 bytes de pico residente. No acredita recursos en vivo, GPU/NPU, UI gráfica, Windows ni remoto.
+
 ## PR-12 — Estado, historial y tokens por subagente en la CLI local
 
 Linux, Rust 1.85.1: 52 pruebas de núcleo, 30 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se paginaron 34 tareas de un mismo agente dentro del mismo run, se filtró otro agente y se rechazaron otra conversación y un chat borrado. Un worker real confirmó la transición de intención a recibo y archivo y que no se cuentan dos veces sus tokens. Build con lockfile, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-owner-status-and-history.md). No acredita métricas de recursos, UI gráfica, Windows ni remoto.

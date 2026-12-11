@@ -32,6 +32,24 @@ impl Outcome {
     }
 }
 
+/// Kernel accounting reported by the pinned Linux CPU bridge through
+/// completion. This is process-local measurement, not device allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUsage {
+    pub user_cpu_us: u64,
+    pub system_cpu_us: u64,
+    pub peak_rss_bytes: u64,
+}
+
+impl ProcessUsage {
+    pub fn valid(self) -> bool {
+        self.user_cpu_us.checked_add(self.system_cpu_us).is_some()
+            && self.peak_rss_bytes > 0
+            && self.peak_rss_bytes % 1024 == 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosedTask {
@@ -42,6 +60,8 @@ pub struct ClosedTask {
     pub node: Option<u64>,
     pub token_budget: u64,
     pub reported_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ProcessUsage>,
     pub result_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_fingerprint: Option<Digest>,
@@ -98,6 +118,9 @@ impl RunHistory {
                 || task
                     .reported_tokens
                     .is_some_and(|used| used > task.token_budget)
+                || task
+                    .resources
+                    .is_some_and(|usage| !reviewed || !usage.valid())
                 || reviewed != task.reported_tokens.is_some()
                 || reviewed != task.result_evidence.is_some()
                 || (reviewed && task.node.is_none())
@@ -193,6 +216,13 @@ impl Coordinator {
             } else {
                 None
             };
+            let resources = if reviewed {
+                self.reports
+                    .get(&task.task)
+                    .and_then(|report| report.report.resources)
+            } else {
+                None
+            };
             tasks.push(ClosedTask {
                 intent_fingerprint: self.intent_fingerprints.get(&task.task).copied(),
                 task: task.task,
@@ -202,6 +232,7 @@ impl Coordinator {
                 node: task.node,
                 token_budget: task.token_budget,
                 reported_tokens: if reviewed { task.reported_tokens } else { None },
+                resources,
                 result_evidence,
             });
         }

@@ -2302,6 +2302,7 @@ async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage
     assert_eq!(receipt["task"]["source"], "task_receipt");
     assert_eq!(receipt["task"]["outcome"], "cancelled");
     assert!(receipt["task"]["reported_tokens"].is_null());
+    assert!(receipt["task"]["resources"].is_null());
     assert!(receipt["task"].get("result_evidence").is_none());
 
     let sealed = gateway
@@ -2422,6 +2423,7 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     assert_eq!(detail["view"], "task");
     assert_eq!(detail["task"]["source"], "dispatch_intent");
     assert!(detail["task"]["outcome"].is_null());
+    assert!(detail["task"]["resources"].is_null());
     assert!(
         !result(dir.path(), "status", "foreign", &selector, None)?
             .status
@@ -2458,6 +2460,21 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     assert_eq!(thread["usage"]["tasks_with_reported_tokens"], 1);
     assert_eq!(reviewed["task"]["source"], "task_receipt");
     assert_eq!(reviewed["task"]["reported_tokens"], 8);
+    let sample = output
+        .for_local_review()
+        .resources
+        .ok_or_else(|| io::Error::other("real bridge did not report kernel metrics"))?;
+    assert!(sample.peak_rss_bytes >= 1024);
+    assert!(sample.user_cpu_us + sample.system_cpu_us > 0);
+    eprintln!(
+        "F15 process accounting: user_cpu_us={} system_cpu_us={} peak_rss_bytes={}",
+        sample.user_cpu_us, sample.system_cpu_us, sample.peak_rss_bytes,
+    );
+    assert_eq!(reviewed["task"]["resources"], serde_json::to_value(sample)?);
+    assert_eq!(
+        thread["tasks"][0]["resources"],
+        reviewed["task"]["resources"]
+    );
     assert_eq!(reviewed["task"]["outcome"], "accepted");
     let archive = gateway.seal_history(now(), &live).map_err(core_error)?;
     agent_catalog::record_history(dir.path(), &live.session.scope, &archive)?;
@@ -2469,6 +2486,11 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     assert!(thread["tasks"][0].get("result_evidence").is_none());
     assert_eq!(archived["task"]["source"], "archive");
     assert_eq!(archived["task"]["reported_tokens"], 8);
+    assert_eq!(archived["task"]["resources"], reviewed["task"]["resources"]);
+    assert_eq!(
+        thread["tasks"][0]["resources"],
+        archived["task"]["resources"]
+    );
     assert!(archived["task"].get("result_evidence").is_none());
     // Another generation has the same visible run/task labels, but cannot
     // shadow the selector received by the original native client.

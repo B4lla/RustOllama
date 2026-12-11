@@ -136,6 +136,7 @@ fn release(d: &o::Dispatch, suffix: &str) -> o::Release {
 }
 fn report(s: &str) -> o::Report {
     o::Report {
+        resources: None,
         result: d::ResultRecord {
             evidence: ev(&format!("result-{s}")),
             snapshot: SNAP,
@@ -739,5 +740,35 @@ fn captures_only_an_exact_stop_while_the_run_has_unfinished_work() {
     assert!(
         x.settle_reaped_without_result(release(&dispatch, "again"), d::Completion::Failed)
             .is_err()
+    );
+}
+
+#[test]
+fn rejects_local_process_metrics_from_a_remote_dispatch_without_consuming_release() {
+    let s = session();
+    let mut x = gateway(s.clone());
+    let live = live(&s);
+    let tasks = send(&mut x, &s, "resource-boundary", vec![spec("child", &[])]);
+    let dispatch = launch(&mut x, &s, &tasks[0], 1); // remote fixture
+    let mut wrong = report("child");
+    wrong.resources = Some(o::history::ProcessUsage {
+        user_cpu_us: 4,
+        system_cpu_us: 5,
+        peak_rss_bytes: 4096,
+    });
+    assert!(
+        x.report(3, &live, release(&dispatch, "done"), wrong)
+            .is_err()
+    );
+    assert_eq!(
+        x.status(3, &live, &tasks[0]).unwrap().state,
+        d::State::Running
+    );
+    x.report(4, &live, release(&dispatch, "done"), report("child"))
+        .unwrap();
+    x.review_result(5, &live, review("child"), true).unwrap();
+    assert_eq!(
+        x.seal_history(5, &live).unwrap().history().tasks()[0].resources,
+        None
     );
 }

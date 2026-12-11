@@ -219,6 +219,8 @@ pub struct Artifact {
 pub struct Report {
     pub result: ResultRecord,
     pub artifacts: Vec<Artifact>,
+    /// Trusted pinned local CPU accounting; never deserialized from provider input.
+    pub resources: Option<history::ProcessUsage>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
@@ -756,6 +758,11 @@ impl Coordinator {
         let mut patches = Vec::new();
         if report.artifacts.len() > MAX_ARTIFACTS
             || report.artifacts.is_empty()
+            || report.resources.is_some_and(|usage| {
+                !usage.valid()
+                    || d.candidate.location != Location::LocalSecondary
+                    || d.candidate.backend != Backend::Cpu
+            })
             || report.result.snapshot != task.snapshot
             || !seen.insert(report.result.evidence.as_str().to_owned())
             || !seen.insert(release.evidence.as_str().to_owned())

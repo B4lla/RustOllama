@@ -114,7 +114,7 @@ impl Files {
 
 /// Exact policy for the lab profile, separate from runtime and weights hashes.
 pub fn configuration() -> Digest {
-    Sha256::digest(b"rustollama/f15/llama-pipe/v2/cpu/ctx512/threads1/greedy/no-tools").into()
+    Sha256::digest(b"rustollama/f15/llama-pipe/v3/cpu/ctx512/threads1/greedy/no-tools").into()
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -122,6 +122,9 @@ pub struct Generation {
     pub text: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    // Observational metadata is not part of the reviewed/exported artifact.
+    #[serde(skip)]
+    pub resources: Option<ai_agent_core::delegation::orchestration::history::ProcessUsage>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -337,6 +340,7 @@ fn report(dispatch: &Dispatch, g: &Generation) -> Result<(Report, Vec<u8>), Erro
     let artifact = serde_json::to_vec(g).map_err(|_| Error::Protocol)?;
     Ok((
         Report {
+            resources: g.resources,
             result: ResultRecord {
                 evidence: evidence(dispatch, "result")?,
                 snapshot: dispatch.reservation.snapshot,
@@ -465,13 +469,45 @@ async fn read_generation(
         .read_exact(&mut bytes[HEADER..])
         .await
         .map_err(|_| Error::Protocol)?;
-    let generation = validate_completion(&bytes, budget)?;
-    if !frames.accepts(&generation)
-        || stdout.read(&mut [0]).await.map_err(|_| Error::Protocol)? != 0
-    {
+    let mut generation = validate_completion(&bytes, budget)?;
+    if !frames.accepts(&generation) {
+        return Err(Error::Protocol);
+    }
+    let mut resource_frame = [0; 32];
+    stdout
+        .read_exact(&mut resource_frame)
+        .await
+        .map_err(|_| Error::Protocol)?;
+    generation.resources = read_resources(&resource_frame)?;
+    if stdout.read(&mut [0]).await.map_err(|_| Error::Protocol)? != 0 {
         return Err(Error::Protocol);
     }
     Ok(generation)
+}
+
+fn read_resources(
+    frame: &[u8; 32],
+) -> Result<Option<ai_agent_core::delegation::orchestration::history::ProcessUsage>, Error> {
+    use ai_agent_core::delegation::orchestration::history::ProcessUsage;
+    if &frame[..4] != b"F15U" {
+        return Err(Error::Protocol);
+    }
+    let read = |offset| -> Result<u64, Error> {
+        let bytes = frame.get(offset..offset + 8).ok_or(Error::Protocol)?;
+        Ok(u64::from_le_bytes(
+            bytes.try_into().map_err(|_| Error::Protocol)?,
+        ))
+    };
+    let usage = ProcessUsage {
+        user_cpu_us: read(8)?,
+        system_cpu_us: read(16)?,
+        peak_rss_bytes: read(24)?,
+    };
+    match frame_word(frame, 4)? {
+        0 if frame[8..].iter().all(|byte| *byte == 0) => Ok(None),
+        1 if usage.valid() => Ok(Some(usage)),
+        _ => Err(Error::Protocol),
+    }
 }
 
 fn validate_completion(raw: &[u8], budget: u64) -> Result<Generation, Error> {
@@ -499,6 +535,7 @@ fn validate_completion(raw: &[u8], budget: u64) -> Result<Generation, Error> {
         text: text.into(),
         prompt_tokens,
         completion_tokens,
+        resources: None,
     })
 }
 
@@ -516,6 +553,14 @@ mod tests {
             ]
             .concat()
         }
+        let usage = [
+            b"F15U".as_slice(),
+            &1_u32.to_le_bytes(),
+            &4_u64.to_le_bytes(),
+            &5_u64.to_le_bytes(),
+            &8192_u64.to_le_bytes(),
+        ]
+        .concat();
         let frames = [
             frame(b"F15P", 1, 0, 0),
             frame(b"F15P", 2, 4, 0),
@@ -523,15 +568,22 @@ mod tests {
             frame(b"F15P", 3, 4, 2),
             frame(b"F15G", 4, 2, 2),
             b"ok".to_vec(),
+            usage.clone(),
         ];
         let publisher = Publisher::new();
         let receiver = publisher.subscribe();
         assert_eq!(receiver.current(), Progress::Started);
-        assert_eq!(
-            read_generation(&mut frames.concat().as_slice(), 6, &publisher)
-                .await?
-                .text,
-            "ok"
+        let generation = read_generation(&mut frames.concat().as_slice(), 6, &publisher).await?;
+        assert_eq!(generation.text, "ok");
+        let usage_reported = generation.resources.ok_or(Error::Protocol)?;
+        assert_eq!(usage_reported.user_cpu_us, 4);
+        assert_eq!(usage_reported.system_cpu_us, 5);
+        assert_eq!(usage_reported.peak_rss_bytes, 8192);
+        // Resource metadata must not change the result artifact or parent export.
+        assert!(
+            !serde_json::to_string(&generation)
+                .map_err(|_| Error::Protocol)?
+                .contains("resources")
         );
         assert_eq!(
             receiver.current(),
@@ -544,8 +596,34 @@ mod tests {
         assert_eq!(receiver.current(), Progress::UnconfirmedExit);
 
         let valid = frames.concat();
+        let mut unknown = [0; 32];
+        unknown[..4].copy_from_slice(b"F15U");
+        let header_and_text = frames[..6].concat();
+        assert_eq!(
+            read_generation(
+                &mut [header_and_text.clone(), unknown.to_vec()]
+                    .concat()
+                    .as_slice(),
+                6,
+                &Publisher::new()
+            )
+            .await?
+            .resources,
+            None
+        );
+        let mut invalid_state = usage.clone();
+        invalid_state[4] = 0; // unavailable may not carry numbers
+        let mut invalid_sum = usage.clone();
+        invalid_sum[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut invalid_rss = usage.clone();
+        invalid_rss[24] = 1; // Linux resident peak has KiB precision
         let cases = [
-            frames[4..].concat(), // old bridge without progress
+            frames[4..].concat(),    // old bridge without progress
+            header_and_text.clone(), // v2 lacks the explicit resource record
+            [header_and_text.clone(), invalid_state].concat(),
+            [header_and_text.clone(), invalid_sum].concat(),
+            [header_and_text.clone(), invalid_rss].concat(),
+            [valid.clone(), usage].concat(), // a second resource record
             [
                 frames[..2].concat(),
                 frame(b"F15P", 3, 4, 2),

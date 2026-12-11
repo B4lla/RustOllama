@@ -6,7 +6,7 @@ use super::{
 };
 use ai_agent_core::delegation::orchestration::{
     Digest,
-    history::{ClosedTask, Outcome, RunHistory},
+    history::{ClosedTask, Outcome, ProcessUsage, RunHistory},
     recovery::DispatchIntent,
 };
 use ai_ipc::delegation::{display_run_key, valid_task_id};
@@ -223,6 +223,8 @@ struct Task<'a> {
     node: Option<u64>,
     token_budget: u64,
     reported_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<ProcessUsage>,
     outcome: Option<Outcome>,
     process: Option<Observation>,
     source: Source,
@@ -236,6 +238,7 @@ impl<'a> Task<'a> {
             node: row.node,
             token_budget: row.token_budget,
             reported_tokens: row.reported_tokens,
+            resources: row.resources,
             outcome: Some(row.outcome),
             process: None,
             source,
@@ -270,6 +273,7 @@ fn pending_view<'a>(store: &'a IntentFile, intent: &'a DispatchIntent) -> Task<'
         node: Some(intent.node()),
         token_budget: intent.token_budget(),
         reported_tokens: None,
+        resources: None,
         outcome: None,
         process: local_launch(store, intent).map(|launch| local_observation(store, launch)),
         source: Source::DispatchIntent,

@@ -1,6 +1,6 @@
 // Fixed offline libllama bridge. Build only against the pinned API in the ADR.
 // No shell, listener, chat template, tools, downloads, or runtime options from
-// stdin. Input: frozen UTF-8 prompt then EOF. Output: bounded F15P counters, then F15G.
+// stdin. Input: frozen UTF-8 prompt then EOF. Output: bounded F15P counters, F15G and F15U.
 #include "llama.h"
 
 #include <algorithm>
@@ -8,11 +8,13 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <csignal>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
@@ -27,6 +29,34 @@ bool write_word(uint32_t value) {
         static_cast<unsigned char>(value >> 16), static_cast<unsigned char>(value >> 24)
     };
     return std::fwrite(b, 1, sizeof(b), stdout) == sizeof(b);
+}
+
+bool write_wide(uint64_t value) {
+    return write_word(static_cast<uint32_t>(value))
+        && write_word(static_cast<uint32_t>(value >> 32));
+}
+
+bool micros(const timeval & time, uint64_t & value) {
+    if (time.tv_sec < 0 || time.tv_usec < 0 || time.tv_usec >= 1000000) return false;
+    const auto seconds = static_cast<uint64_t>(time.tv_sec);
+    const auto remainder = static_cast<uint64_t>(time.tv_usec);
+    if (seconds > (std::numeric_limits<uint64_t>::max() - remainder) / 1000000) return false;
+    value = seconds * 1000000 + remainder;
+    return true;
+}
+
+bool resource_frame() {
+    rusage data{};
+    uint64_t user = 0, kernel = 0;
+    const bool known = getrusage(RUSAGE_SELF, &data) == 0
+        && micros(data.ru_utime, user) && micros(data.ru_stime, kernel)
+        && kernel <= std::numeric_limits<uint64_t>::max() - user
+        && data.ru_maxrss > 0
+        && static_cast<uint64_t>(data.ru_maxrss) <= std::numeric_limits<uint64_t>::max() / 1024;
+    // Linux ru_maxrss is in KiB. No PID, paths, output or child tree.
+    const uint64_t rss = known ? static_cast<uint64_t>(data.ru_maxrss) * 1024 : 0;
+    return std::fwrite("F15U", 1, 4, stdout) == 4 && write_word(known ? 1 : 0)
+        && write_wide(known ? user : 0) && write_wide(known ? kernel : 0) && write_wide(rss);
 }
 
 bool progress(uint32_t phase, uint32_t prompt, uint32_t sampled) {
@@ -131,6 +161,6 @@ int main(int argc, char ** argv) {
     if (std::fwrite("F15G", 1, 4, stdout) != 4 || !write_word(n) || !write_word(generated)
         || !write_word(static_cast<uint32_t>(output.size()))
         || std::fwrite(output.data(), 1, output.size(), stdout) != output.size()
-        || std::fflush(stdout) != 0) return 5;
+        || !resource_frame() || std::fflush(stdout) != 0) return 5;
     return 0;
 }
