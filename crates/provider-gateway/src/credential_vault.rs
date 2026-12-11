@@ -80,10 +80,45 @@ pub enum BackendError { NotFound, Unavailable, Failed }
 /// Trusted local adapter only. Target is a generated opaque ID, never a
 /// user name, token, external path or service URL. Implementations must not
 /// persist plaintext, roam credentials, log payloads, or use mock fallbacks.
+/// Read must observe the authoritative OS store, never a cache. NotFound
+/// means verified absence, not locked/unavailable/permission denied.
+/// The trusted host must hold an exclusive lease for the complete sequence;
+/// readback is not an atomic create-if-absent or protection from other apps.
 pub trait OsStore {
     fn read(&mut self, target: &str) -> Result<Vec<u8>, BackendError>;
     fn write(&mut self, target: &str, secret: &[u8]) -> Result<(), BackendError>;
     fn delete(&mut self, target: &str) -> Result<(), BackendError>;
+}
+
+/// Verify the authoritative store before committing Active. A successful
+/// write with a mismatching/unavailable readback is uncertain, not a reason
+/// to repeat the write or delete an unknown credential. Never persist a
+/// digest of secret bytes or expose readback data to an adapter or log.
+fn write_verified(backend: &mut impl OsStore, target: &str, secret: &Secret) -> Result<(), Error> {
+    backend.write(target, &secret.0).map_err(|_| Error::Uncertain)?;
+    let observed = backend.read(target).map(Secret).map_err(|_| Error::Uncertain)?;
+    if observed.0.len() != secret.0.len() { return Err(Error::Uncertain); }
+    // Visit all bytes for equal-length inputs; no claim of formal constant
+    // time under optimization. Both buffers are cleared on drop.
+    let mut difference = 0u8;
+    for (a, b) in observed.0.iter().zip(&secret.0) { difference |= a ^ b; }
+    if difference != 0 { return Err(Error::Uncertain); }
+    Ok(())
+}
+
+/// A backend's delete acknowledgement (even NotFound) is insufficient:
+/// independently check the authoritative target is absent. Fail closed
+/// on inconsistent observations, never automatically retry.
+fn delete_verified(backend: &mut impl OsStore, target: &str) -> Result<(), Error> {
+    match backend.delete(target) {
+        Ok(()) | Err(BackendError::NotFound) => {},
+        Err(_) => return Err(Error::Uncertain),
+    }
+    match backend.read(target) {
+        Err(BackendError::NotFound) => Ok(()),
+        Ok(bytes) => { drop(Secret(bytes)); Err(Error::Uncertain) },
+        Err(_) => Err(Error::Uncertain),
+    }
 }
 
 struct Record { slot: Slot, state: State }
@@ -137,10 +172,10 @@ impl<B: OsStore> Vault<B> {
         }
         let id = slot.locator;
         self.records.insert(id, Record { slot, state: State::Pending });
-        let result = self.backend.write(&target, &secret.0);
+        let result = write_verified(&mut self.backend, &target, &secret);
         let record = self.records.get_mut(&id).ok_or(Error::Uncertain)?;
         record.state = if result.is_ok() { State::Active } else { State::Uncertain };
-        result.map_err(|_| Error::Uncertain)
+        result
     }
 
     pub fn is_current(&self, credential: &CredentialRef, now: u64) -> bool {
@@ -192,9 +227,9 @@ impl<B: OsStore> Vault<B> {
         record.state = State::Revoked;
         authority.revoke_credential(now, slot.locator).map_err(|_| Error::Broker)?;
         if authority.has_unresolved_credential(slot.locator) { return Err(Error::Busy); }
-        let result = self.backend.delete(&slot.target());
+        let result = delete_verified(&mut self.backend, &slot.target());
         match result {
-            Ok(()) | Err(BackendError::NotFound) => {
+            Ok(()) => {
                 record.state = State::Deleted;
                 Ok(())
             }

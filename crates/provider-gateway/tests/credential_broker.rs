@@ -357,6 +357,105 @@ mod durable_vault_tests {
     }
     fn secret() -> v::Secret { v::Secret::from_bytes(b"fixture-only-secret".to_vec()).unwrap() }
 
+    #[derive(Clone, Copy)]
+    enum Fault { None, LostWrite, WrongWrite, UnreadableWrite, LostDelete, FalseAbsent, UnreadableDelete }
+
+    struct FaultStore {
+        inner: Store,
+        fault: Rc<std::cell::Cell<Fault>>,
+        unreadable: bool,
+    }
+
+    impl v::OsStore for FaultStore {
+        fn read(&mut self, target: &str) -> Result<Vec<u8>, v::BackendError> {
+            if self.unreadable { return Err(v::BackendError::Unavailable); }
+            self.inner.read(target)
+        }
+        fn write(&mut self, target: &str, value: &[u8]) -> Result<(), v::BackendError> {
+            match self.fault.get() {
+                Fault::LostWrite => Ok(()),
+                Fault::WrongWrite => {
+                    let mut wrong = value.to_vec();
+                    if let Some(first) = wrong.first_mut() { *first ^= 1; }
+                    self.inner.write(target, &wrong)
+                },
+                Fault::UnreadableWrite => {
+                    self.inner.write(target, value)?;
+                    self.unreadable = true;
+                    Ok(())
+                },
+                _ => self.inner.write(target, value),
+            }
+        }
+        fn delete(&mut self, target: &str) -> Result<(), v::BackendError> {
+            match self.fault.get() {
+                Fault::LostDelete => Ok(()),
+                Fault::FalseAbsent => Err(v::BackendError::NotFound),
+                Fault::UnreadableDelete => {
+                    self.inner.delete(target)?;
+                    self.unreadable = true;
+                    Ok(())
+                },
+                _ => self.inner.delete(target),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledged_but_unverified_create_keeps_intent_across_restart() {
+        for failure in [Fault::LostWrite, Fault::WrongWrite, Fault::UnreadableWrite] {
+            let p = pool().await;
+            let store = Store::default();
+            let fault = Rc::new(std::cell::Cell::new(failure));
+            let a = access(); let s = slot(&a);
+            let backend = FaultStore { inner: store.clone(), fault: fault.clone(), unreadable: false };
+            let mut vault = j::DurableVault::initialize(backend, journal(&p), 0).await.unwrap();
+            assert_eq!(vault.create(1, s.clone(), secret(), true).await,
+                Err(j::Error::Vault(v::Error::Uncertain)));
+            assert_eq!(vault.state(&s), Some(v::State::Uncertain));
+            assert_eq!(vault.pending(), Some(j::IntentKind::Create));
+            assert!(!vault.is_current(&a.credential, 2));
+            assert_eq!(vault.revision(), 1);
+            drop(vault);
+            let mut recovered = j::DurableVault::open(store.clone(), journal(&p), 1, 2).await.unwrap();
+            assert_eq!(recovered.pending(), Some(j::IntentKind::Create));
+            assert!(!recovered.is_current(&a.credential, 2));
+            recovered.quarantine_recovered(2, ev("verified-create-recovery"), true, true, true, true).await.unwrap();
+            assert_eq!(recovered.state(&s), Some(v::State::Revoked));
+            assert!(!recovered.is_current(&a.credential, 2));
+            recovered.remove(3, &mut broker(), &s, true).await.unwrap();
+            assert!(store.0.borrow().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledged_but_unverified_delete_keeps_revocation_and_intent() {
+        for failure in [Fault::LostDelete, Fault::FalseAbsent, Fault::UnreadableDelete] {
+            let p = pool().await;
+            let store = Store::default();
+            let fault = Rc::new(std::cell::Cell::new(Fault::None));
+            let a = access(); let s = slot(&a);
+            let backend = FaultStore { inner: store.clone(), fault: fault.clone(), unreadable: false };
+            let mut vault = j::DurableVault::initialize(backend, journal(&p), 0).await.unwrap();
+            vault.create(1, s.clone(), secret(), true).await.unwrap();
+            fault.set(failure);
+            assert_eq!(vault.remove(2, &mut broker(), &s, true).await,
+                Err(j::Error::Vault(v::Error::Uncertain)));
+            assert_eq!(vault.state(&s), Some(v::State::Uncertain));
+            assert_eq!(vault.pending(), Some(j::IntentKind::Delete));
+            assert_eq!(vault.revision(), 3);
+            assert!(!vault.is_current(&a.credential, 2));
+            drop(vault);
+            let mut recovered = j::DurableVault::open(store.clone(), journal(&p), 3, 3).await.unwrap();
+            assert_eq!(recovered.state(&s), Some(v::State::Revoked));
+            assert_eq!(recovered.pending(), Some(j::IntentKind::Delete));
+            recovered.quarantine_recovered(3, ev("verified-delete-recovery"), true, true, true, true).await.unwrap();
+            recovered.remove(4, &mut broker(), &s, true).await.unwrap();
+            assert_eq!(recovered.state(&s), Some(v::State::Deleted));
+            assert!(store.0.borrow().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn restore_active_slot_and_cas_rejects_stale_writer() {
         let p=pool().await;let store=Store::default();let a=access();let s=slot(&a);
