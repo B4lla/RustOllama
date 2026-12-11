@@ -16,7 +16,7 @@ type Result<T>=std::result::Result<T,Error>;
 fn hex(h:Hash)->String{h.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
 fn hash(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
-fn etag_valid(s:&str)->bool{
+pub(crate) fn etag_valid(s:&str)->bool{
     s.len()>=2&&s.len()<=256&&s.starts_with('"')&&s.ends_with('"')&&s[1..s.len()-1].bytes().all(|b|b==0x21||(0x23..=0x7e).contains(&b))
 }
 /// Exact fresh catalog entry, direct HTTPS artifact and reviewed provenance.
@@ -101,6 +101,8 @@ impl Range{
     pub fn start(&self)->u64{self.start}
     pub fn end(&self)->u64{self.end}
     pub fn bytes(&self)->u64{self.end-self.start+1}
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn total(&self)->u64{self.total}
     #[cfg(feature="download-http-lab")]
     pub(crate) fn is_upstream(&self)->bool{self.upstream_window.is_some()}
     #[cfg(feature="download-http-lab")]
@@ -428,6 +430,19 @@ pub struct JobInventory{
     pub jobs:Vec<JobSummary>,pub reserved_bytes:u64,pub on_disk_bytes:u64,pub fingerprint:Hash,
 }
 impl Store{
+    /// Review only the exact existing partial; no Spec, network, install
+    /// or catalog permission is inferred from its checkpoint.
+    pub fn preview_partial_recovery(&self,owner:Hash,id:&str,max:usize,now:u64,nonce:Hash,
+        authorized:bool,cancelled:impl FnMut()->bool)->Result<RecoveryReview>{
+        if !authorized||now==0||nonce==[0;32]{return Err(Error::Denied);}
+        let inventory=self.pending_downloads(owner,max,true,cancelled)?;
+        let job=inventory.jobs.iter().find(|j|j.id==id).ok_or(Error::Invalid)?;
+        if !matches!(job.state,PartialState::CrashTail|PartialState::MissingEmptyPart){return Err(Error::Denied);}
+        let expires=now.checked_add(60_000).ok_or(Error::Capacity)?;
+        let mut h=Sha256::new();h.update(b"f17-download-recovery-v1");h.update(owner);
+        h.update(inventory.fingerprint);field(&mut h,id.as_bytes());h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);
+        Ok(RecoveryReview{owner,max,inventory:inventory.fingerprint,job:job.clone(),issued:now,expires,fingerprint:h.finalize().into()})
+    }
     /// Owner-bound, read-only discovery of partials for Settings. Never
     /// return URL, ETag, credentials or filesystem path. A full checkpoint
     /// is not proof of final content verification or installation.
@@ -480,6 +495,60 @@ impl Store{
         for(j,d)in &jobs{field(&mut h,j.id.as_bytes());h.update(d);h.update(j.on_disk_bytes.to_le_bytes());
             h.update([match j.state{PartialState::Empty=>0,PartialState::Incomplete=>1,PartialState::CompleteUnverified=>2,PartialState::CrashTail=>3,PartialState::MissingEmptyPart=>4}]);}
         Ok(JobInventory{jobs:jobs.into_iter().map(|(j,_)|j).collect(),reserved_bytes:reserved,on_disk_bytes:on_disk,fingerprint:h.finalize().into()})
+    }
+}
+
+/// Opaque review of one crashed partial, independent of expired upstream
+/// URLs. The trusted host must hold its local authority fence through apply.
+pub struct RecoveryReview{
+    owner:Hash,max:usize,inventory:Hash,job:JobSummary,issued:u64,expires:u64,fingerprint:Hash,
+}
+impl RecoveryReview{
+    pub fn fingerprint(&self)->Hash{self.fingerprint}
+    pub fn job(&self)->&JobSummary{&self.job}
+    pub fn discarded_tail_bytes(&self)->u64{self.job.on_disk_bytes-self.job.progress.received}
+    pub fn apply(self,store:&mut Store,confirmed:Hash,now:u64,authorized:bool,
+        mut cancelled:impl FnMut()->bool)->Result<Progress>{
+        if !authorized||confirmed!=self.fingerprint||now<self.issued||now>=self.expires{return Err(Error::Denied);}
+        let i=store.pending_downloads(self.owner,self.max,true,&mut cancelled)?;
+        if i.fingerprint!=self.inventory||!i.jobs.contains(&self.job){return Err(Error::Stale);}
+        let dir=store.root.join("downloads").join(&self.job.id);
+        let c=read_checkpoint(&dir)?;
+        let p=Progress{received:c.received,total:c.total,checkpoint:c.prefix};
+        if p!=self.job.progress||c.generation!=self.job.generation||c.owner!=self.owner{return Err(Error::Stale);}
+        let generation=c.generation.checked_add(1).ok_or(Error::Capacity)?;
+        let path=dir.join("part");
+        let mut file=match self.job.state{
+            PartialState::CrashTail=>{
+                let mut f=OpenOptions::new().read(true).write(true).open(&path)?;
+                if f.metadata()?.len()!=self.job.on_disk_bytes{return Err(Error::Stale);}
+                let mut h=Sha256::new();let mut left=c.received;let mut buffer=[0;65536];
+                while left>0{
+                    if cancelled(){return Err(Error::Cancelled);}
+                    let n=left.min(buffer.len() as u64) as usize;
+                    f.read_exact(&mut buffer[..n])?;h.update(&buffer[..n]);left-=n as u64;
+                }
+                let actual:Hash=h.finalize().into();
+                if actual!=c.prefix{return Err(Error::Integrity);}
+                Some(f)
+            },
+            PartialState::MissingEmptyPart if c.received==0&&super::regular(&path)?.is_none()=>None,
+            _=>return Err(Error::Stale),
+        };
+        if cancelled(){return Err(Error::Cancelled);}
+        if read_checkpoint(&dir)?!=c{return Err(Error::Stale);}
+        // Publish the fence first. On interruption the same partial remains
+        // reviewable, but no earlier range or recovery review can be reused.
+        let retry=super::download_retry::Gate::restore(p,c.retry.as_ref()).map_err(|_|Error::Integrity)?;
+        let next=Checkpoint{generation,retry:retry.snapshot(),..c};
+        save(&dir,&next,false)?;
+        if let Some(f)=file.take(){f.set_len(p.received)?;f.sync_all()?;}else{
+            let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+            opts.open(&path)?.sync_all()?;
+        }
+        #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
+        Ok(p)
     }
 }
 

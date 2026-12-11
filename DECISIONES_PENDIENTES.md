@@ -714,3 +714,6 @@ Checkpoint v1 aditivo, reloj host comparable para deadlines pendientes, InFlight
 
 ### F17 D30 coordinación de descargas
 Review de claim candidato 60 s; selección explícita sin prioridad automática ni proceso residente. Cancel conserva staging y consume intento, resume manual usa siguiente intento con nuevo Ask; al agotar presupuesto requiere restart revisado. Host debe implementar señal de cancelación, reloj comparable, autorización viva y ciclo daemon; fixtures D30 y réplica D27 pendientes.
+
+### F17 D30 recovery offline
+Review candidata 60 s sin Spec ni red, sólo partial existente con tail no comprometido o archivo vacío ausente; rehash y fence antes de efecto. No deriva ruta/identidad de input no confiable; integración daemon requiere binding de biblioteca/owner del host y schema PR #1. Validación de servidor HTTP/TLS y Windows pendiente.

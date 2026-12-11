@@ -16,6 +16,8 @@ pub mod upstream_http;
 pub mod redirect_download;
 #[cfg(feature="download-http-lab")]
 pub mod download_http;
+#[cfg(feature="download-http-lab")]
+mod range_response;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;

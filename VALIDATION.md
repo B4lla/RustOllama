@@ -138,3 +138,6 @@ Cinco pruebas nuevas escritas, no ejecutadas. Snapshot antes de red, recuperaci�
 
 ## F17 coordinación y cancelación de descargas
 Seis pruebas nuevas escritas, no ejecutadas. Readiness, claim y fence, cancelación/reanudación durable sin replay. Pendiente Cargo.lock revisado, fixtures HTTP y daemon/IPC/UI. Ver `docs/evidence/f17-download-retry/closure.md`.
+
+## F17 recuperación offline y contratos HTTP
+Seis pruebas escritas, no ejecutadas. Recuperación por inventario exacto, rechazo de corrupción y cancelación, headers/rango/ETag, límites y redirect/retry. No servidor real, ni daemon/IPC/UI. Ver `docs/evidence/f17-download-retry/closure.md`.

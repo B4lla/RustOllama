@@ -214,3 +214,46 @@ fn pause_requires_confirmation_and_exact_generation(){
     assert!(s.set_paused(p,g,false,true).is_err());
     assert!(s.is_paused());assert_eq!(s.progress(),p);
 }
+
+#[test]
+fn offline_recovery_rehashes_prefix_and_fences_old_review(){
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();append(&mut s,&bytes);
+    let p=s.progress();let old=s.next().unwrap();drop(s);
+    use std::io::Write;
+    fs::OpenOptions::new().append(true).open(path(d.path(),&id)).unwrap().write_all(b"tail").unwrap();
+    assert!(store.preview_partial_recovery([9;32],&id,2,10,[1;32],true,||false).is_err());
+    let a=store.preview_partial_recovery([1;32],&id,2,10,[1;32],true,||false).unwrap();
+    let stale=store.preview_partial_recovery([1;32],&id,2,10,[2;32],true,||false).unwrap();
+    assert_eq!(a.discarded_tail_bytes(),4);let h=a.fingerprint();
+    assert_eq!(a.apply(&mut store,h,11,true,||false).unwrap(),p);
+    let h=stale.fingerprint();assert!(stale.apply(&mut store,h,11,true,||false).is_err());
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert_eq!(s.progress(),p);assert_eq!(s.checkpoint_generation(),1);assert!(s.validate_range(&old).is_err());
+}
+#[test]
+fn recovery_does_not_trim_corrupt_prefix_or_cancelled_job(){
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();append(&mut s,&bytes);drop(s);
+    let part=path(d.path(),&id);let mut data=fs::read(&part).unwrap();data[0]^=1;data.extend(b"tail");fs::write(&part,&data).unwrap();
+    let a=store.preview_partial_recovery([1;32],&id,2,10,[1;32],true,||false).unwrap();
+    let h=a.fingerprint();assert!(a.apply(&mut store,h,11,true,||false).is_err());
+    assert_eq!(fs::read(&part).unwrap(),data);
+    let a=store.preview_partial_recovery([1;32],&id,2,10,[2;32],true,||false).unwrap();
+    let h=a.fingerprint();assert!(a.apply(&mut store,h,11,true,||true).is_err());
+    assert_eq!(fs::read(&part).unwrap(),data);
+}
+#[test]
+fn recovery_missing_empty_part_requires_current_confirmation(){
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();drop(s);
+    let part=path(d.path(),&id);fs::remove_file(&part).unwrap();
+    let a=store.preview_partial_recovery([1;32],&id,2,10,[1;32],true,||false).unwrap();
+    let h=a.fingerprint();assert!(a.apply(&mut store,h,60010,true,||false).is_err());assert!(!part.exists());
+    let a=store.preview_partial_recovery([1;32],&id,2,11,[2;32],true,||false).unwrap();
+    let h=a.fingerprint();assert_eq!(a.apply(&mut store,h,12,true,||false).unwrap().received,0);
+    assert_eq!(fs::metadata(&part).unwrap().len(),0);
+}

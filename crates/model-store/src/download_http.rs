@@ -43,20 +43,19 @@ pub async fn fetch<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,sessio
         if let Some(e)=r.etag(){builder=builder.header("If-Range",e);}
         let mut response=builder.send().await.map_err(|_|Error::Transport)?;
         hop.check_peer(response.remote_addr().ok_or(Error::Transport)?).map_err(|_|Error::Denied)?;
-        if response.url().as_str()!=r.url()||response.status().as_u16()!=206{return Err(Error::Integrity);}
-        if response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){return Err(Error::Integrity);}
-        fn one(headers:&reqwest::header::HeaderMap,name:&str)->Result<String,Error>{
-            let mut values=headers.get_all(name).iter();let v=values.next().ok_or(Error::Integrity)?.to_str().map_err(|_|Error::Integrity)?.to_owned();
-            if values.next().is_some(){return Err(Error::Integrity);}Ok(v)
-        }
-        let content_range=one(response.headers(),"content-range")?;let etag=one(response.headers(),"etag")?;
+        if response.url().as_str()!=r.url(){return Err(Error::Integrity);}
+        let crate::range_response::Head::Range{content_range,etag}=crate::range_response::inspect(
+            response.status().as_u16(),response.headers(),r.start(),r.end(),r.total(),r.etag(),false)
+            .map_err(|_|Error::Integrity)? else{return Err(Error::Integrity);};
         if response.content_length().is_some_and(|n|n!=r.bytes()){return Err(Error::Integrity);}
         let mut budget=remote.body_budget();let mut bytes=Vec::new();
         while let Some(chunk)=response.chunk().await.map_err(|_|Error::Transport)?{
             let n=chunk.len() as u64;budget.charge(n,n).map_err(|_|Error::Capacity)?;
             if (bytes.len() as u64).checked_add(n).is_none_or(|n|n>r.bytes()){return Err(Error::Capacity);}
             bytes.extend_from_slice(&chunk);
-        }Ok((content_range,etag,bytes))
+        }
+        if bytes.len() as u64!=r.bytes(){return Err(Error::Integrity);}
+        Ok((content_range,etag,bytes))
     };
     let (cr,etag,body)=tokio::select!{biased;_=cancel=>return Err(Error::Cancelled),r=receive=>r?};
     drop(hop);

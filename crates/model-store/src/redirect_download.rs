@@ -2,7 +2,7 @@
 //! never in checkpoints, logs, Debug or return values to an untrusted model.
 //! Host must redact reqwest errors and keep chain objects private.
 use crate::download::{Range,Session,Progress,MAX_RANGE};
-use crate::download_retry::{Attempt,Failure,retry_after_ms,transient_status};
+use crate::download_retry::{Attempt,Failure};
 use ai_tool_broker::{Scope,Request,Action,Policy,Decision,Approval,Authorized,web_policy::RemotePolicy};
 use sha2::{Sha256,Digest};
 use std::{future::Future,net::{IpAddr,Ipv4Addr},time::Duration};
@@ -90,10 +90,6 @@ pub fn request(remote:&RemotePolicy,scope:&Scope,session:&Session<'_>,hop:&Hop,o
 }
 pub enum Outcome{Redirect(Hop),Appended(Progress)}
 enum Received{Redirect(u16,String),Range(String,String,Vec<u8>)}
-fn one(headers:&reqwest::header::HeaderMap,name:&str)->Result<String,Error>{
-    let mut values=headers.get_all(name).iter();let v=values.next().ok_or(Error::Invalid)?.to_str().map_err(|_|Error::Invalid)?.to_owned();
-    if values.next().is_some(){return Err(Error::Invalid);}Ok(v)
-}
 /// Never follows redirects internally. Returns an opaque next hop requiring
 /// fresh DNS+Ask peer authorization; the range checkpoint does not advance.
 /// A signed query string is not a credential to forward to another URL.
@@ -152,29 +148,24 @@ async fn fetch_inner<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,sess
         p.check_peer(response.remote_addr().ok_or(Error::Transport)?).map_err(|_|Error::Denied)?;
         if response.url().as_str()!=hop.url{return Err(Error::Stale);}
         let status=response.status().as_u16();
-        if matches!(status,301|302|303|307|308){
-            // Do not read redirect bodies or carry any response headers
-            // except the exact Location into the next review.
-            return Ok(Received::Redirect(status,one(response.headers(),"location")?));
-        }
-        if transient_status(status){
-            let mut values=response.headers().get_all("retry-after").iter();
-            let delay=values.next().map(|v|v.to_str().map_err(|_|Error::Invalid)
-                .and_then(|v|retry_after_ms(v).map_err(|_|Error::Invalid))).transpose()?;
-            if values.next().is_some(){return Err(Error::Invalid);}
-            return Err(Error::Transient(Failure::TransientStatus{status,retry_after_ms:delay}));
-        }
-        if status!=206||response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){
-            return Err(Error::Invalid);
-        }
-        let cr=one(response.headers(),"content-range")?;let etag=one(response.headers(),"etag")?;
+        let head=crate::range_response::inspect(status,response.headers(),hop.range.start(),hop.range.end(),
+            hop.range.total(),hop.range.etag(),true).map_err(|e|match e{
+                crate::range_response::Error::Invalid=>Error::Invalid,
+                crate::range_response::Error::Transient(f)=>Error::Transient(f),
+            })?;
+        let (cr,etag)=match head{
+            crate::range_response::Head::Redirect(location)=>return Ok(Received::Redirect(status,location)),
+            crate::range_response::Head::Range{content_range,etag}=>(content_range,etag),
+        };
         if response.content_length().is_some_and(|n|n!=hop.range.bytes()){return Err(Error::Invalid);}
         let mut bytes=Vec::new();let mut budget=remote.body_budget();
         while let Some(chunk)=response.chunk().await.map_err(classify_transport)?{
             let n=chunk.len() as u64;budget.charge(n,n).map_err(|_|Error::Capacity)?;
             if (bytes.len() as u64).checked_add(n).is_none_or(|n|n>hop.range.bytes()){return Err(Error::Capacity);}
             bytes.extend_from_slice(&chunk);
-        }Ok(Received::Range(cr,etag,bytes))
+        }
+        if bytes.len() as u64!=hop.range.bytes(){return Err(Error::Invalid);}
+        Ok(Received::Range(cr,etag,bytes))
     };
     tokio::pin!(cancel);
     let received=tokio::select!{biased;_=&mut cancel=>return Err(Error::Cancelled),r=receive=>r?};
