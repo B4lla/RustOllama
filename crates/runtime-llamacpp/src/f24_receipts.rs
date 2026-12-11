@@ -50,16 +50,10 @@ fn wire(phase: &rpc::PhaseSummary) -> Result<u64, Error> {
     })
 }
 
-/// Converts only F20 layer receipts (and stable baselines for a layer
-/// campaign). F20's contiguous observed ranges are not evidence of pipeline,
-/// tensor, MoE, draft/target or KV transfer support.
-pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
-    observation: Observation, limits: rpc::Limits, authority: &mut impl Authority)
-    -> Result<Raw, Error>
+/// Common F24 observation gates for layer and independent-job batches.
+fn validate_observation(manifest: Manifest, observation: &Observation, trace: Digest, placement: Digest)
+    -> Result<(bool, bool), Error>
 {
-    if manifest.key.kind != Kind::Layer || manifest.custom_stage {
-        return Err(Error::Unsupported);
-    }
     let step = observation.step;
     let baseline = matches!(step.phase, StepPhase::WarmupBaseline | StepPhase::Baseline(_));
     let measured_candidate = matches!(step.phase, StepPhase::Candidate(_) | StepPhase::Soak);
@@ -69,7 +63,7 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     }
     if ![step.campaign, step.work, observation.ticket_execution, observation.reservation,
         observation.counter_scope, observation.quality_evidence, observation.cleanup_evidence,
-        receipt.evidence, receipt.placement.evidence].into_iter().all(present)
+        trace, placement].into_iter().all(present)
         || step.sequence == 0 || observation.observed_at == 0 || observation.elapsed_micros == 0
         || observation.ttft_samples_micros.is_empty()
         || observation.ttft_samples_micros.len() > MAX_TTFT_PER_RUN
@@ -93,7 +87,7 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     if measured_candidate != observation.strategy_evidence.is_some() {
         return Err(Error::Drift);
     }
-    let mut proof = vec![receipt.evidence, receipt.placement.evidence, observation.quality_evidence,
+    let mut proof = vec![trace, placement, observation.quality_evidence,
         observation.cleanup_evidence, observation.ticket_execution, observation.reservation, observation.counter_scope];
     if let Some(evidence) = observation.strategy_evidence {
         if !present(evidence) { return Err(Error::Invalid); }
@@ -102,10 +96,30 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     for (i,d) in proof.iter().enumerate() {
         if proof[..i].contains(d) { return Err(Error::Drift); }
     }
-    let expected_cache = match manifest.temperature { Temperature::Cold => Cache::Cold, Temperature::Warm => Cache::Warm };
     if step.temperature != manifest.temperature || step.variant != expected_variant
-        || observation.actual_variant != expected_variant
-        || receipt.workload.model != manifest.key.model
+        || observation.actual_variant != expected_variant {
+        return Err(Error::Drift);
+    }
+    Ok((baseline, measured_candidate))
+}
+
+/// Independent full-replica job batches, not distributed single-generation layers.
+pub mod independent;
+
+/// Converts only F20 layer receipts (and stable baselines for a layer
+/// campaign). F20's contiguous observed ranges are not evidence of pipeline,
+/// tensor, MoE, draft/target or KV transfer support.
+pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
+    observation: Observation, limits: rpc::Limits, authority: &mut impl Authority)
+    -> Result<Raw, Error>
+{
+    if manifest.key.kind != Kind::Layer || manifest.custom_stage {
+        return Err(Error::Unsupported);
+    }
+    let (baseline, measured_candidate) = validate_observation(manifest, &observation, receipt.evidence, receipt.placement.evidence)?;
+    let step = observation.step;
+    let expected_cache = match manifest.temperature { Temperature::Cold => Cache::Cold, Temperature::Warm => Cache::Warm };
+    if receipt.workload.model != manifest.key.model
         || receipt.workload.runtime_revision != manifest.key.runtime
         || receipt.workload.configuration != step.work || receipt.cache.condition != expected_cache {
         return Err(Error::Drift);
