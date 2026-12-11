@@ -38,6 +38,25 @@ pub mod models{
         }
         Ok(restored(c,s))
     }
+    /// Marks are inert owner-local UI metadata. Match both saved
+    /// generations and the exact entry digest before replacing the blob.
+    /// No renewal of catalog freshness or proof of installation.
+    pub struct MarkEdit{
+        pub catalog_generation:u64,pub catalog_hash:Hash,pub marks_generation:u64,
+        pub key:ai_model_store::marketplace::Key,pub digest:Hash,pub favorite:bool,
+        pub tags:Vec<String>,pub expires:u64,
+    }
+    pub async fn mark(cache:&mut LocalMarketplaceCache<'_>,edit:MarkEdit,now:u64,confirmed:bool)->Result<u64>{
+        if !confirmed||now==0||edit.expires.checked_sub(now).is_none_or(|d|d==0||d>30*24*60*60*1000){return Err(Error::Invalid);}
+        let mut r=load(cache,now).await?;
+        if r.generation!=edit.catalog_generation||r.hash!=edit.catalog_hash{return Err(Error::Invalid);}
+        if cache.load(Kind::ModelMarks).await?.map_or(0,|m|m.generation)!=edit.marks_generation{return Err(Error::Invalid);}
+        let owner=cache.owner();
+        let rev=r.catalog.mark(owner,r.catalog.revision(),&edit.key,edit.digest,edit.favorite,edit.tags,now).map_err(err)?;
+        let bytes=r.catalog.marks_bytes(owner,rev).map_err(err)?;
+        let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
+        Ok(cache.put(Kind::ModelMarks,edit.marks_generation,&bytes,hash,now,edit.expires).await?)
+    }
 }
 #[cfg(feature="credential-marketplace")]
 pub mod connectors{
@@ -48,11 +67,13 @@ pub mod connectors{
     // installation or connection state and trust is always Unverified.
     pub async fn import(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,a:Acquisition<'_>)->Result<u64>{
         check(&a)?;
+        if !cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
         let mut c=Catalog::new(scope.clone(),a.hash).map_err(err)?;
         c.restore_offline(scope,0,a.bytes,a.hash,a.fetched,a.expires,a.now).map_err(err)?;
         Ok(cache.put(Kind::Connectors,expected,a.bytes,a.hash,a.fetched,a.expires).await?)
     }
     pub async fn load(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,now:u64)->Result<Restored<Catalog>>{
+        if !cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
         let s=cache.load(Kind::Connectors).await?.ok_or(Error::Missing)?;
         let mut c=Catalog::new(scope.clone(),s.hash).map_err(err)?;
         c.restore_offline(scope,0,&s.bytes,s.hash,s.fetched_ms,s.expires_ms,now).map_err(err)?;

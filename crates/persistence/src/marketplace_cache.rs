@@ -18,7 +18,8 @@ impl Kind{fn key(self)->&'static str{match self{Self::Connectors=>"connectors",S
 pub struct Snapshot{pub generation:u64,pub fetched_ms:u64,pub expires_ms:u64,pub hash:Hash,pub bytes:Vec<u8>}
 impl Snapshot{pub fn expired(&self,now:u64)->bool{now>=self.expires_ms}}
 pub struct Cache{conn:SqliteConnection,owner:Hash}
-fn digest(b:&[u8])->Hash{Sha256::digest(b).into()}
+pub fn payload_digest(b:&[u8])->Hash{Sha256::digest(b).into()}
+fn digest(b:&[u8])->Hash{payload_digest(b)}
 fn integer(n:u64)->Result<i64>{i64::try_from(n).map_err(|_|Error::Capacity)}
 fn count(n:i64)->Result<u64>{u64::try_from(n).map_err(|_|Error::Integrity)}
 async fn binding(tx:&mut Transaction<'_,Sqlite>,owner:Hash)->Result<()>{

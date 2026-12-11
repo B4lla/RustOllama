@@ -532,7 +532,7 @@ async fn catalog_cache_command(args:&[OsString])->Result<bool,Box<dyn std::error
     let [cmd,dir,owner,cache_dir,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
     if !matches!(command,"lab-init-marketplace-cache"|"lab-import-model-catalog"|"lab-search-model-catalog"|
-        "lab-import-connector-catalog"|"lab-search-connector-catalog"){return Ok(false);}
+        "lab-search-library-catalog"|"lab-mark-model-catalog"|"lab-import-connector-catalog"|"lab-search-connector-catalog"){return Ok(false);}
     let owner=owner.to_str().ok_or_else(rejected)?;
     let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
     let cache_dir=ai_ipc::linux::checked_directory(Path::new(cache_dir))?;
@@ -555,18 +555,34 @@ async fn catalog_cache_command(args:&[OsString])->Result<bool,Box<dyn std::error
                     println!("generation={generation} network_used=false");
                 },
                 #[cfg(feature="model-marketplace")]
-                ("lab-search-model-catalog",[query])=>{
-                    use ai_model_store::marketplace::Filter;
+                ("lab-search-model-catalog",[query,filters @ ..])=>{
                     let mut r=cc::models::load(&mut cache,now).await.map_err(|_|rejected())?;
-                    let owner=cache.owner();let rev=r.catalog.revision();
-                    let f=Filter{query:Some(query.to_str().ok_or_else(rejected)?.to_owned()),..Filter::default()};
-                    let mut cursor=None;
-                    loop{
-                        let page=r.catalog.page(owner,rev,&f,cursor.as_ref(),100,now).map_err(|_|rejected())?;
-                        for c in page.cards{println!("entry={:?} digest={} expired={} favorite={} installed_observed=false",c.entry,hex(c.digest),c.expired,c.favorite);}
-                        cursor=page.next;if cursor.is_none(){break;}
-                    }
-                    println!("generation={} digest={} fetched={} expires={} network_used=false",r.generation,hex(r.hash),r.fetched,r.expires);
+                    let f=model_catalog_filters(query,filters)?;
+                    if f.local_only{return Err(rejected());}
+                    print_model_catalog(&mut r,cache.owner(),&f,now)?;
+                },
+                #[cfg(feature="model-marketplace")]
+                ("lab-search-library-catalog",[library,root,uuid,query,filters @ ..])=>{
+                    use ai_daemon::model_marketplace::{self as m,linux::Observer};
+                    let library=fingerprint(library)?;
+                    let mut host=Observer::new(uid,owner,library,Path::new(root),uuid.to_str().ok_or_else(rejected)?).map_err(|_|rejected())?;
+                    let lib=m::open(&db,&mut host,uid,owner,library,true).await.map_err(|_|rejected())?;
+                    let mut r=cc::models::load(&mut cache,now).await.map_err(|_|rejected())?;
+                    let f=model_catalog_filters(query,filters)?;
+                    lib.refresh_catalog(&db,&mut host,&mut r.catalog,now,||false).await.map_err(|_|rejected())?;
+                    print_model_catalog(&mut r,cache.owner(),&f,now)?;
+                },
+                #[cfg(feature="model-marketplace")]
+                ("lab-mark-model-catalog",[gen,cat_hash,marks,model,version,variant,digest,favorite,expires,confirm,tags @ ..]) if confirm=="--confirm"=>{
+                    use ai_model_store::marketplace::Key;
+                    if tags.len()>16{return Err(rejected());}
+                    let text=|s:&OsString|s.to_str().map(str::to_owned).ok_or_else(rejected);
+                    let favorite=match favorite.to_str(){Some("on")=>true,Some("off")=>false,_=>return Err(rejected())};
+                    let edit=cc::models::MarkEdit{catalog_generation:number(gen)?,catalog_hash:fingerprint(cat_hash)?,
+                        marks_generation:number(marks)?,key:Key{model:text(model)?,version:text(version)?,variant:text(variant)?},
+                        digest:fingerprint(digest)?,favorite,tags:tags.iter().map(text).collect::<io::Result<Vec<_>>>()?,expires:number(expires)?};
+                    let g=cc::models::mark(&mut cache,edit,now,true).await.map_err(|_|rejected())?;
+                    println!("marks_generation={g} catalog_ttl_changed=false");
                 },
                 #[cfg(feature="credential-marketplace")]
                 ("lab-import-connector-catalog",[workspace,project,conversation,gen,digest,fetched,expires,confirm]) if confirm=="--confirm"=>{
@@ -582,9 +598,7 @@ async fn catalog_cache_command(args:&[OsString])->Result<bool,Box<dyn std::error
                     let scope=cache_scope(owner,workspace,project,conversation)?;
                     let mut r=cc::connectors::load(&mut cache,&scope,now).await.map_err(|_|rejected())?;
                     let f=Filter{query:Some(query.to_str().ok_or_else(rejected)?.to_owned()),..Filter::default()};
-                    let mut cursor=None;let mut expected=0;
-                    // restore_offline is one catalog revision, independent of DB generation.
-                    expected+=1;
+                    let mut cursor=None;let expected=r.catalog.revision();
                     loop{
                         let page=r.catalog.page(&scope,expected,&f,cursor.as_ref(),100,now).map_err(|_|rejected())?;
                         for c in page.cards{println!("entry={:?} digest={} freshness={:?} trust=unverified installation=unknown connection=unknown",c.entry,hex(c.digest),c.freshness);}
@@ -611,4 +625,41 @@ fn cache_scope(owner:&str,workspace:&OsString,project:&OsString,conversation:&Os
     let project=project.to_str().ok_or_else(rejected)?;
     ai_tool_broker::Scope::parse_operator_scope(owner,workspace.to_str().ok_or_else(rejected)?,
         if project=="-"{None}else{Some(project)},conversation.to_str().ok_or_else(rejected)?).map_err(|_|rejected())
+}
+
+#[cfg(feature="model-marketplace")]
+fn model_catalog_filters(query:&OsString,args:&[OsString])->io::Result<ai_model_store::marketplace::Filter>{
+    use ai_model_store::marketplace::Filter;
+    if args.len()>20{return Err(rejected());}
+    let mut f=Filter{query:Some(query.to_str().ok_or_else(rejected)?.to_owned()),..Filter::default()};
+    let mut it=args.iter();let mut seen=std::collections::BTreeSet::new();
+    while let Some(k)=it.next(){
+        let k=k.to_str().ok_or_else(rejected)?;
+        if !seen.insert(k){return Err(rejected());}
+        match k{
+            "--local-only"=>f.local_only=true,"--favorites"=>f.favorites_only=true,
+            "--vision"=>f.claimed_vision=true,"--tools"=>f.claimed_tools=true,
+            "--max-bytes"=>f.max_bytes=Some(number(it.next().ok_or_else(rejected)?)?),
+            "--min-context"=>f.min_context=Some(number(it.next().ok_or_else(rejected)?)?),
+            "--architecture"|"--quantization"|"--license"|"--tag"=>{
+                let v=it.next().and_then(|v|v.to_str()).ok_or_else(rejected)?.to_owned();
+                match k{"--architecture"=>f.architecture=Some(v),"--quantization"=>f.quantization=Some(v),
+                    "--license"=>f.license=Some(v),"--tag"=>f.tag=Some(v),_=>return Err(rejected())}
+            },
+            _=>return Err(rejected()),
+        }
+    }Ok(f)
+}
+#[cfg(feature="model-marketplace")]
+fn print_model_catalog(r:&mut ai_daemon::catalog_cache::Restored<ai_model_store::marketplace::Catalog>,owner:[u8;32],
+    f:&ai_model_store::marketplace::Filter,now:u64)->io::Result<()>{
+    let rev=r.catalog.revision();let mut cursor=None;
+    loop{
+        let p=r.catalog.page(owner,rev,f,cursor.as_ref(),100,now).map_err(|_|rejected())?;
+        for c in p.cards{println!("entry={:?} digest={} expired={} favorite={} tags={:?} availability={:?} hash_verified=false runtime_loaded=unknown",
+            c.entry,hex(c.digest),c.expired,c.favorite,c.tags,c.availability);}
+        cursor=p.next;if cursor.is_none(){break;}
+    }
+    println!("generation={} digest={} fetched={} expires={} network_used=false",r.generation,hex(r.hash),r.fetched,r.expires);
+    Ok(())
 }

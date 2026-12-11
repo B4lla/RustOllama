@@ -731,12 +731,16 @@ mod marketplace_sidecar {
     }
     impl LocalMarketplaceCache<'_>{
         pub fn owner(&self)->Hash{self.owner}
+        pub fn matches_owner(&self,owner:&str)->bool{owner_hash(owner)==self.owner}
         pub async fn load(&mut self,kind:Kind)->Result<Option<Snapshot>>{Ok(self.cache.load(self.owner,kind).await?)}
         /// Typed validation belongs to the catalog adapter, not this cache.
         pub async fn put(&mut self,kind:Kind,expected:u64,bytes:&[u8],hash:Hash,fetched:u64,expires:u64)->Result<u64>{
             Ok(self.cache.put(self.owner,kind,expected,bytes,hash,fetched,expires).await?)
         }
         pub async fn close(self)->Result<()>{self.cache.close().await?;Ok(())}
+    }
+    fn owner_hash(owner:&str)->Hash{
+        let mut h=Sha256::new();h.update(b"f17-linux-owner-v1");h.update((owner.len() as u64).to_le_bytes());h.update(owner.as_bytes());h.finalize().into()
     }
     impl Instance{
         /// Local operator only: authenticate UID, verify exact owner in
@@ -760,8 +764,7 @@ mod marketplace_sidecar {
                 if e.metadata()?.len()>MAX_FILE{return Err(StoreError::Integrity.into());}
             }
             let path=dir.join(FILE);
-            let mut h=Sha256::new();h.update(b"f17-linux-owner-v1");h.update((owner.len() as u64).to_le_bytes());h.update(owner.as_bytes());
-            let owner:Hash=h.finalize().into();
+            let owner=owner_hash(owner);
             let opts=|p:&Path|SqliteConnectOptions::new().filename(p).create_if_missing(false)
                 .journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full)
                 .busy_timeout(Duration::from_secs(5));

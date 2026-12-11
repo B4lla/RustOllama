@@ -10,6 +10,8 @@ async fn cache_persists_original_ttl_and_rejects_stale_generations(){
     let mut c=Cache::create(SqliteConnection::connect_with(&opts).await.unwrap(),[1;32]).await.unwrap();
     let raw=b"fixture";assert_eq!(c.put([1;32],Kind::Models,0,raw,hash(raw),10,100).await.unwrap(),1);
     assert!(matches!(c.put([1;32],Kind::Models,0,raw,hash(raw),10,100).await,Err(Error::Stale)));
+    assert!(matches!(c.put([1;32],Kind::Models,1,raw,hash(raw),10,101).await,Err(Error::Stale)));
+    assert!(matches!(c.put([1;32],Kind::Models,1,b"changed",hash(b"changed"),10,100).await,Err(Error::Stale)));
     c.close().await.unwrap();
     let mut c=Cache::open(SqliteConnection::connect_with(&opts).await.unwrap(),[1;32]).await.unwrap();
     let s=c.load([1;32],Kind::Models).await.unwrap().unwrap();assert_eq!(s.bytes,raw);assert!(s.expired(100));assert_eq!(s.fetched_ms,10);

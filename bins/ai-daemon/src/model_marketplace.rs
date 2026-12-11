@@ -10,7 +10,7 @@ use ai_persistence::{Instance,PreferenceScope,library_settings as db,default_mod
 use std::path::PathBuf;
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError)}
+pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError),Catalog(ai_model_store::marketplace::Error)}
 impl From<db::Error> for Error{fn from(e:db::Error)->Self{Self::Storage(e)}}
 impl From<default_model::Error> for Error{fn from(e:default_model::Error)->Self{Self::Selection(e)}}
 impl From<CasError> for Error{fn from(e:CasError)->Self{Self::Cas(e)}}
@@ -59,6 +59,16 @@ impl Library{
         self.recheck(instance,host).await?;
         let inventory=self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
         self.recheck(instance,host).await?;Ok(inventory)
+    }
+    /// Refresh the local observation of an inert model catalog under the
+    /// same library lock and owner identity. Never interpret a catalog
+    /// match as a verified blob or a runtime lease.
+    pub async fn refresh_catalog(&self,instance:&Instance,host:&mut impl Host,
+        catalog:&mut ai_model_store::marketplace::Catalog,now:u64,mut cancelled:impl FnMut()->bool)->Result<u64>{
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let rev=catalog.refresh_local(self.identity.owner,catalog.revision(),&self.store,now,&mut cancelled).map_err(Error::Catalog)?;
+        self.recheck(instance,host).await?;Ok(rev)
     }
     /// Resolve exact preferred manifest. No tag fallback, auto-load or
     /// admission claim. Rehash under the same CAS lock and recheck both
