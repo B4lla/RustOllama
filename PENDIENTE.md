@@ -4,6 +4,19 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+### Transición F20/F22/F23 — PR #21
+
+Los siguientes checks acreditan código extraído a ramas de laboratorio abiertas, no integración en develop ni aceptación del producto. Ver [#27](https://github.com/B4lla/RustOllama/pull/27), [#28](https://github.com/B4lla/RustOllama/pull/28) y [#29](https://github.com/B4lla/RustOllama/pull/29).
+
+- [x] F20/F21: placement contiguo estimado y contraste de rangos, supervisor con fences/reservas/grants, journal opt-in y recuperación sin replay; launcher de worker/coordinador, gate de capas, comparación CPU, SSE acotado y timings prefill/decode, fixtures CPU/RPC. Código trasladado a #28.
+- [ ] F20 producto: conectar journal, reservas físicas, identidad F19, control de árbol y supervisión, dispatch atómico, datos/credenciales, persistencia autenticada, recuperación de incertidumbre, UI y scheduler. Sin afirmar que una estimación es medición ni habilitar fallback silencioso.
+- [x] F22: contratos de intentos y fallback explícito, caché aislada de artefactos, helper OpenVINO y GGML CPU/Vulkan/SYCL, capturas, CLI revisadas, correlación PCI y comparación GGUF CPU/Vulkan con fixtures. Código trasladado a #27; no se presupone que esté integrado en la rama F23.
+- [ ] F22 producto: conversión y compatibilidad real de modelos/tokenizers, adaptadores upstream/SDK, memoria compartida y reservas, identidad/ACL Windows, árbol de procesos, CAS F03, provenance, calidad, integración con subagentes/scheduler y caché de runtime.
+- [x] F19a/F20/F23: relay binario limitado con grants/fences, mTLS opt-in, proxy de bytes, perfiles explícitos, SSH revisado, detección de túnel interrumpido y worker estancado, campaña iperf/RPC y fixtures. Código trasladado a #29; depende del launcher de #28.
+- [ ] F23 producto: pairing/CA/vault y ACL durables, revocación/rotación/CRL y issuer persistente, sockets/listener y binding autorizado a NIC/firewall, reconciliación con supervisor/identidad y reservas físicas, métricas wire, rutas alternativas y política de selección. No confundir relay con autorización ni laboratorio con SLA.
+- [x] Configuración TLS común y regresión de upgrade independiente de la versión de esquema recuperadas en #29. Anotaciones async de tests del daemon ya presentes en develop.
+
+
 - [x] F18/F19/F21 de laboratorio: recursos CPU/RAM/red de Linux one-shot y series comparables de benchmarks.
 - [ ] F18/F19/F21 residual: Windows, GPU/NPU, LXC y medidas físicas, identidad, telemetría y reserva efectiva.
 
@@ -183,6 +196,14 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] F25/F25a–e producto: cierre real de gates F00–F22 y microfases aplicables; seguridad, rendimiento, evaluaciones, hardware, recuperación, SBOM, secretos, firmas, instaladores y actualizaciones. F23/F24 opcionales. D204–D211.
 
 ## Validación y bloqueos (no son funcionalidades implementadas)
+
+### Validación F20/F22/F23 de la transición
+
+- [x] En la revisión apilada #29 `04a5797`, los jobs de contratos F20 y F23 (test y Clippy) pasaron en Linux y Windows; el contrato Python de la campaña pasó en Linux. [F20](https://github.com/B4lla/RustOllama/actions/runs/48825462540), [F23](https://github.com/B4lla/RustOllama/actions/runs/48825462524).
+- [ ] Confirmar jobs nativos CPU/RPC y OpenSSH/iperf, CI del head actualizado de cada sucesora, formato/build global, locks MSRV y auditoría de transitivas/licencias. Ver `VALIDATION.md` y Actions; no extrapolar resultados de la rama fuente #21 a las ramas nuevas.
+- [ ] Validar en equipos físicos aislados: Windows operacional, CUDA/Intel Arc/NPU, drivers/SDK exactos y picos de memoria, LAN de dos equipos, 1/10 Gbps si disponible, interrupción y limpieza comprobada. Sin activar producto por fixtures, compilación o mediciones loopback.
+- [ ] Confirmar compatibilidad de las ramas y resolución de archivos comunes (CLI, features, lockfile, manifests), manteniendo todos los gates del workflow combinado. Cerrar #21 sólo con trazabilidad sin pérdida; no fusionar la rama mixta.
+
 
 - [ ] F01-R7: Rust/SQLx y CLI, migración v1–v5→v6, pruebas adversariales y crash, Unicode/terminal, rendimiento y cuotas, restauración y borrado coordinado. 21 scripts independientes exit 0; no compilación.
 - [ ] F01-R6: ejecutar tests Rust/SQLx y CLI, fallos de disco, crash real del binario, restauración, budgets y cancelación efectiva; 20 scripts independientes exit 0, sin compilación. No hay release aceptada.

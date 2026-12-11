@@ -621,3 +621,35 @@ D40–D46, incremento Linux: se prueba limpieza por sesión con pidfds,
 como capacidad manual opt-in, no como decisión de sandbox. Contención
 de procesos que salgan de la sesión, Job Objects en Windows, políticas
 de identidad/egress y recuperación tras crash siguen abiertos.
+
+## Transición #21 — decisiones históricas recuperadas
+
+Se conservan las decisiones de laboratorio de la rama fuente `0c0386c` a continuación. Sus referencias a pruebas pendientes, falta de resolución del lockfile o revisión upstream describen el momento del incremento original; no son el estado actual. No se cierran decisiones ni se modifica A1–A5. Los resultados nuevos se registran en VALIDATION.md y en las PR #27/#28/#29. Las versiones TLS siguen fijadas, y las features nativas son opt-in.
+
+## F20/F21/F22 — búsqueda e intentos
+
+D162/D172/D173/D182/D183 avanzan parcialmente. Caps de búsqueda, orden por suma de tiempos estimados y scratch conservador son decisiones defensivas de laboratorio, no SLA ni modelo de coste físico validado; no inferir tráfico por frontera ni usar predicciones como medición. El contrato de intento permite un único fallback explícito tras limpieza, exige mismo pool y no crea leases globales. Pendiente evidencia auténtica de picos/calibración, compatibilidad de runtime y versiones, reservas distribuidas, conversión/compilación/caché y supervisor OS. D160–D186 permanecen abiertas; sin cambio A1–A5.
+
+## F22 — diagnóstico OpenVINO manual
+
+D178–D184: API pública 2025 revisada, SDK exacto y hashes/licencias aún por verificar. CMake exige selección explícita sin descarga; el helper manual limita IDs, IR f32 estático, dimensiones y repeticiones, rechaza aliases de dispositivo efectivo no mapeados. Límites 4096 elementos, 32 IDs y seis inferencias son defensivos; tolerancias numéricas las proporciona revisor, no hay criterio de calidad de producto. No se supone CPU/GPU/NPU disponible por enumeración ni se elige modelo auxiliar. Quedan supervisión OS, conversión, caché, memoria, integración y evidencia física. Sin cambio A1–A5.
+
+## F20 — lifecycle conjunto offline
+
+D161/D162/D165 avanzan parcialmente. Coordinación de 2–3 nodos con intents exactos y stop repetible; separación grants datos, fence, lease, heartbeat y placement real, resultado provisional hasta cierre confirmado. Los límites de nodos/dispositivos/rangos son defensivos del laboratorio. Checkpoint en memoria no acredita durabilidad o recuperación OS; resolver almacenamiento autenticado, reloj reboot, autoridad de reserva/release, dispatch atómico, revocación efectiva, integración de supervisor y túnel antes de producto. Sin fijar flags/upstream, certificados o firewall; no ejecutar RPC. D160–D168 siguen abiertos.
+
+## F20/F22 — caché física aislada
+
+D163/D181 avanzan parcialmente con codificación canónica v1 de digests y archivos de runtime opacos, scope/nodo/namespace, cuotas de longitud lógica y revisión explícita de stage/remoción. No elegir flags ni formatos SDK/RPC sin upstream fijado; límites 1 TiB/4096/64 defensivos, TTL y cuotas de producto sin fijar, autoridad externa de provenance y leases durables, CAS F03/PR #5, ACL Windows y crash real pendientes. No se presupone que una entrada válida sea un hit de runtime. Sin cambio A1–A5.
+
+## F19a/F20/F23 — puente binario
+
+D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback exacta, binding externo a grant/canal, revocación y límites. No se selecciona implementación TLS/certificados ni se prueba autenticación, firewall o identidad de proceso. Los caps buffer 64 KiB, cuota 1 TiB, idle 10 min y duración 24 h son defensivos, no defaults de producto. El emisor debe proveer reloj ms, unicidad durable y canal cifrado, reservar y reconciliar. Wire bytes, threat model y pruebas negativas físicas pendientes. Sin cambio A1–A5.
+
+## F19a/F20 — TLS dedicado
+
+D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.2 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.
+
+## F22 — Arc direct backend
+
+D178/D179/D182/D184 parcialmente avanzados: helper GGML C++17 y CMake con variante CPU/Vulkan/SYCL y revisión explícita; no fijar commit sin inspección/validación. Matmul F32 sintética y repetida (1 warmup/5 medidas), parser y correlación externa Intel PCI, lanzamiento Rust aislado. Caps defensivos 32 devices, 256KiB stdout, 1MiB stderr, 600s, 1GiB binario, tolerancia analítica 0 por launcher. No implica compatibilidad de modelo, rendimiento real o memoria reservable. SDK/build, licencia, hash de dependencias, identidad OS/driver, control de árbol y reserva física, modelo/placement y métricas pendientes. D178–D186 siguen abiertos.

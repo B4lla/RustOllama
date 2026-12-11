@@ -192,3 +192,8 @@ Actions 48824368721 y 48824368732: cargo test pasó en Windows/Linux y route-con
 ### F20/F23: conciliación de dependencias y prueba de migración residual
 
 Rustls y tokio-rustls mantienen las versiones y features fijadas, declaradas ahora en el workspace como en la fuente #21; el crate conserva dependencias opcionales. Se recupera el test de upgrade que compara el error con la versión realmente abierta después de la migración y comprueba que sea posterior a v1, sin tocar esquema ni lógica de persistencia. Los tests del daemon ya estaban incorporados en develop. CI de este cambio pendiente; no se ha ejecutado localmente.
+
+
+### Transición: reconciliación de documentación global
+
+Se integran las entradas residuales de #21 en PENDIENTE.md, DECISIONES_PENDIENTES.md y docs/CAPABILITIES.md sin sobrescribir las aportaciones de F02/F05 ni las decisiones vigentes. Se separan código, pruebas históricas, validación observada y gates de producto; se recuperan literalmente las decisiones históricas F20/F22/F23 bajo una cabecera que delimita su alcance. No se declara cerrado el producto.
