@@ -8,6 +8,11 @@ use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,BTreeSet}, fs, io::{self,Write}, os::unix::fs::PermissionsExt, path::{Path,PathBuf}};
 
 const MAX_BACKUP:usize=8*crate::MAX_FILE;
+// Conservative lab limits. Historical and orphan backups count until
+// explicitly retired; never silently evict recovery material.
+const MAX_RETAINED_BYTES:u64=512*1024*1024;
+const MAX_RETAINED_FILES:usize=16384;
+pub(super) type BackupIndex=BTreeMap<String,Hash>;
 
 #[derive(Debug)]
 pub enum BatchOutcome {
@@ -42,6 +47,7 @@ pub(super) struct Batch {
     items:Vec<Item>,
     before:Revision,
     after:Revision,
+    backups:BackupIndex,
 }
 fn io_error(e:io::Error)->ApplyError {crate::Error::from(e).into()}
 fn checkpoint_error()->ApplyError{crate::Error::InvalidCheckpoint.into()}
@@ -97,9 +103,22 @@ fn observed(w:&Workspace,path:&LogicalPath,expected:Option<&File>)->Result<(Opti
         _=>Err(Error::Conflict.into()),
     }
 }
+fn digest(bytes:&[u8])->Hash {
+    use sha2::{Digest,Sha256};
+    Sha256::digest(bytes).into()
+}
+fn read_backup(path:&Path)->Result<Vec<u8>> {
+    let meta=fs::symlink_metadata(path).map_err(io_error)?;
+    crate::plain(&meta)?;
+    if !meta.is_file() || meta.permissions().mode()&0o077!=0 {
+        return Err(checkpoint_error());
+    }
+    Ok(crate::read_bounded(path,MAX_BACKUP)?)
+}
 fn load_backup(w:&Workspace,before:&Revision,after:&Revision,path:&LogicalPath,
-    old:Option<&File>,new:Option<&File>)->Result<Backup>{
-    let data=crate::read_bounded(&backup_path(w,before,after,path),MAX_BACKUP)?;
+    old:Option<&File>,new:Option<&File>,expected:Hash)->Result<Backup>{
+    let data=read_backup(&backup_path(w,before,after,path))?;
+    if digest(&data)!=expected{return Err(checkpoint_error());}
     let backup:Backup=serde_json::from_slice(&data).map_err(crate::Error::from)?;
     if backup.version!=1 || backup.before_revision!=before.hash() || backup.after_revision!=after.hash()
         || backup.root!=w.root || &backup.path!=path || backup.old.as_ref()!=old || backup.new.as_ref()!=new {
@@ -114,19 +133,44 @@ fn load_backup(w:&Workspace,before:&Revision,after:&Revision,path:&LogicalPath,
     }
     Ok(backup)
 }
-fn persist_backup(w:&Workspace,before:&Revision,after:&Revision,item:&Item)->Result<()>{
+fn encode_backup(w:&Workspace,before:&Revision,after:&Revision,item:&Item)->Result<Vec<u8>>{
     let backup=Backup{version:1,before_revision:before.hash(),after_revision:after.hash(),root:w.root.clone(),
         path:item.path.clone(),old:item.old.clone(),new:item.new.clone(),mode:item.original_mode,bytes:item.original.clone()};
     let raw=serde_json::to_vec(&backup).map_err(crate::Error::from)?;
     if raw.len()>MAX_BACKUP{return Err(Error::Limit.into());}
+    Ok(raw)
+}
+/// Check aggregate retained files and bytes before creating any backup.
+fn retained(w:&Workspace)->Result<(usize,u64)>{
+    let mut count=0usize;
+    let mut bytes=0u64;
+    for (i,entry) in fs::read_dir(&w.control).map_err(io_error)?.enumerate(){
+        if i>=MAX_RETAINED_FILES{return Err(Error::Limit.into());}
+        let entry=entry.map_err(io_error)?;
+        let name=entry.file_name();
+        let Some(name)=name.to_str() else {continue;};
+        let Some(id)=name.strip_prefix("file-").and_then(|s|s.strip_suffix(".json")) else {continue;};
+        if !crate::valid_hash(id){return Err(checkpoint_error());}
+        let meta=fs::symlink_metadata(entry.path()).map_err(io_error)?;
+        crate::plain(&meta)?;
+        if !meta.is_file()||meta.permissions().mode()&0o077!=0||meta.len()>MAX_BACKUP as u64 {
+            return Err(checkpoint_error());
+        }
+        count+=1;
+        bytes=bytes.checked_add(meta.len()).ok_or(Error::Overflow)?;
+        if bytes>MAX_RETAINED_BYTES{return Err(Error::Limit.into());}
+    }
+    Ok((count,bytes))
+}
+fn persist_backup(w:&Workspace,before:&Revision,after:&Revision,item:&Item,raw:&[u8])->Result<()>{
     let path=backup_path(w,before,after,&item.path);
     let mut temp=tempfile::NamedTempFile::new_in(&w.control).map_err(io_error)?;
-    temp.write_all(&raw).map_err(io_error)?;
+    temp.write_all(raw).map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
     match temp.persist_noclobber(&path){
         Ok(_)=>{},
         Err(e) if e.error.kind()==io::ErrorKind::AlreadyExists=>{
-            if crate::read_bounded(&path,MAX_BACKUP)?!=raw{return Err(checkpoint_error());}
+            if read_backup(&path)?!=raw{return Err(checkpoint_error());}
         }
         Err(e)=>return Err(io_error(e.error)),
     }
@@ -194,14 +238,40 @@ impl Batch{
         }
         // Every path, including structural conflicts, was checked before
         // writing backups; no source writes occur in prepare.
+        let mut usage:BTreeMap<String,(usize,u64)>=BTreeMap::new();
+        for (root,w) in &locked{usage.insert(root.clone(),retained(w)?);}
+        let mut backups=BackupIndex::new();
+        // Preflight serialized sizes and existing backups before any new
+        // backup writes. Encode one record at a time to bound scratch RAM.
         for item in &items{
-            persist_backup(locked.get(&item.path.root).ok_or(Error::Scope)?,before,after,item)?;
+            let w=locked.get(&item.path.root).ok_or(Error::Scope)?;
+            let raw=encode_backup(w,before,after,item)?;
+            let key=id(before,after,&item.path);
+            if backups.insert(key,digest(&raw)).is_some(){return Err(Error::Conflict.into());}
+            let path=backup_path(w,before,after,&item.path);
+            match fs::symlink_metadata(&path){
+                Ok(_)=>{if read_backup(&path)?!=raw{return Err(checkpoint_error());}}
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                    let (count,bytes)=usage.get_mut(&item.path.root).ok_or(Error::Scope)?;
+                    *count=count.checked_add(1).ok_or(Error::Overflow)?;
+                    *bytes=bytes.checked_add(raw.len() as u64).ok_or(Error::Overflow)?;
+                    if *count>MAX_RETAINED_FILES || *bytes>MAX_RETAINED_BYTES{return Err(Error::Limit.into());}
+                }
+                Err(e)=>return Err(io_error(e)),
+            }
         }
-        Ok(Self{locked,items,before:before.clone(),after:after.clone()})
+        for item in &items{
+            let w=locked.get(&item.path.root).ok_or(Error::Scope)?;
+            let raw=encode_backup(w,before,after,item)?;
+            persist_backup(w,before,after,item,&raw)?;
+        }
+        Ok(Self{locked,items,before:before.clone(),after:after.clone(),backups})
     }
+    pub(super) fn backup_index(&self)->&BackupIndex{&self.backups}
     pub(super) fn recover(source:&Source,before:&Revision,after:&Revision,
-        controls:&BTreeMap<String,PathBuf>,evidence:Hash)->Result<Self>{
+        controls:&BTreeMap<String,PathBuf>,evidence:Hash,backups:&BackupIndex)->Result<Self>{
         let changes=entries(before,after)?;
+        if backups.len()!=changes.len(){return Err(checkpoint_error());}
         let roots:BTreeSet<_>=changes.iter().map(|(p,_,_)|p.root.clone()).collect();
         let locked=lock_roots(source,before,&roots,controls,None)?;
         let observation=source.capture(Some(before),evidence,true)?;
@@ -217,7 +287,8 @@ impl Batch{
         for (path,old,new) in changes{
             if !source.allows(&path){return Err(Error::Scope.into());}
             let w=locked.get(&path.root).ok_or(Error::Scope)?;
-            let backup=load_backup(w,before,after,&path,old.as_ref(),new.as_ref())?;
+            let expected=*backups.get(&id(before,after,&path)).ok_or_else(checkpoint_error)?;
+            let backup=load_backup(w,before,after,&path,old.as_ref(),new.as_ref(),expected)?;
             let item=Item{path,old,new,original_mode:backup.mode,original:backup.bytes,replacement:vec![]};
             let file=actual.get(&item.path).copied();
             if file==item.old.as_ref(){
@@ -229,7 +300,7 @@ impl Batch{
             }
             items.push(item);
         }
-        Ok(Self{locked,items,before:before.clone(),after:after.clone()})
+        Ok(Self{locked,items,before:before.clone(),after:after.clone(),backups:backups.clone()})
     }
     pub(super) fn apply(self,source:&Source,evidence:Hash)->BatchOutcome{self.execute(source,evidence,false)}
     pub(super) fn rollback(self,source:&Source,evidence:Hash)->BatchOutcome{self.execute(source,evidence,true)}

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap,BTreeSet}, fs::{self, File, OpenOptions}, io::{self,Write}, path::{Path,PathBuf}};
 
-const MAX_RECORD:usize=64*1024;
+const MAX_RECORD:usize=2*1024*1024;
 const MAGIC:&[u8;8]=b"RUSTAP01";
 #[derive(Debug)]
 pub enum IntentError {
@@ -33,6 +33,8 @@ struct Record {
     before:Hash,
     after:Hash,
     roots:BTreeMap<String,Hash>,
+    #[serde(default)]
+    backups:Option<BTreeMap<String,Hash>>,
 }
 fn digest(bytes:&[u8])->Hash{Sha256::digest(bytes).into()}
 impl Record {
@@ -54,7 +56,7 @@ impl Record {
             let path=root.to_str().ok_or(Error::Path)?;
             roots.insert(name.clone(),digest(path.as_bytes()));
         }
-        Ok(Self{version:1,scope:source.scope().clone(),before:before.hash(),after:after.hash(),roots})
+        Ok(Self{version:1,scope:source.scope().clone(),before:before.hash(),after:after.hash(),roots,backups:None})
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -115,15 +117,17 @@ impl Journal {
         let expected:Hash=raw[8..40].try_into().map_err(|_|IntentError::Corrupt)?;
         if digest(&raw[40..])!=expected{return Err(IntentError::Corrupt);}
         let record:Record=serde_json::from_slice(&raw[40..]).map_err(|_|IntentError::Corrupt)?;
-        if record.version!=1{return Err(IntentError::Corrupt);}
+        if record.version!=1 || record.backups.as_ref().is_some_and(|index| index.is_empty() || index.len()>2*crate::sync::MAX_FILES || index.iter().any(|(id,hash)|!crate::valid_hash(id)||!valid(*hash))){return Err(IntentError::Corrupt);}
         Ok(Some(record))
     }
     pub fn pending(&self)->Result<bool>{Ok(self.read()?.is_some())}
 
     fn bind(&self,source:&Source,before:&Revision,after:&Revision)->Result<Record>{
         if source.roots_overlap(&self.root){return Err(Error::Scope.into());}
-        let record=Record::new(source,before,after)?;
-        if self.read()?.as_ref()!=Some(&record){return Err(Error::Stale.into());}
+        let mut expected=Record::new(source,before,after)?;
+        let record=self.read()?.ok_or(Error::Stale)?;
+        expected.backups=record.backups.clone();
+        if record!=expected{return Err(Error::Stale.into());}
         Ok(record)
     }
 
@@ -188,8 +192,9 @@ impl Journal {
         for control in controls.values(){
             if super::overlap(&crate::private_dir(control)?,&self.root){return Err(Error::Scope.into());}
         }
-        let record=Record::new(source,before,candidate.revision())?;
+        let mut record=Record::new(source,before,candidate.revision())?;
         let batch=super::files::Batch::prepare(source,before,candidate,controls,evidence)?;
+        record.backups=Some(batch.backup_index().clone());
         self.persist(&record)?;
         Ok(batch.apply(source,evidence))
     }
@@ -202,14 +207,15 @@ impl Journal {
         controls:&BTreeMap<String,PathBuf>,evidence:Hash,approved:bool,writers_stopped:bool)
         ->Result<BatchOutcome>{
         if !approved || !writers_stopped || !valid(evidence){return Err(Error::Scope.into());}
-        self.bind(source,before,after)?;
+        let record=self.bind(source,before,after)?;
+        let backups=record.backups.as_ref().ok_or(Error::Evidence)?;
         for control in controls.values(){
             if super::overlap(&crate::private_dir(control)?,&self.root){return Err(Error::Scope.into());}
         }
         let state=self.inspect(source,before,after,evidence,true,true)?;
         if state==State::Diverged{return Err(Error::Conflict.into());}
         if state==State::Before{return Ok(super::files::BatchOutcome::Applied{completed:0});}
-        let batch=super::files::Batch::recover(source,before,after,controls,evidence)?;
+        let batch=super::files::Batch::recover(source,before,after,controls,evidence,backups)?;
         Ok(batch.rollback(source,evidence))
     }
 
@@ -245,7 +251,7 @@ impl Journal {
     pub fn rollback(&mut self,source:&Source,before:&Revision,after:&Revision,
         controls:&BTreeMap<String,PathBuf>,evidence:Hash,approved:bool,writers_stopped:bool)->Result<Outcome>{
         if !approved || !writers_stopped || !valid(evidence){return Err(Error::Scope.into());}
-        self.bind(source,before,after)?;
+        if self.bind(source,before,after)?.backups.is_some(){return Err(Error::State.into());}
         let delta=Delta::between(before,after)?;
         let roots:BTreeSet<_>=delta.changes.iter().filter_map(|change|match change {
             Change::Put{after,..}=>Some(after.path.root.clone()),

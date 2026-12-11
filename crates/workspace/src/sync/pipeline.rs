@@ -80,6 +80,7 @@ pub fn publish_bundle(
     }
     mirror.advance(now)?;
     if mirror.revoked || mirror.pending.is_some() { return Err(Error::State.into()); }
+    mirror.check_lease(expected_lease)?;
     let current=mirror.head().cloned().ok_or(Error::State)?;
     if current.hash()!=expected_current { return Err(Error::Stale.into()); }
     let patch::Plan::Ready(manifest)=bundle.plan(base,&current)? else {

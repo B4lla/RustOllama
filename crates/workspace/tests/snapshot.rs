@@ -847,3 +847,40 @@ fn general_batch_rejects_missing_parent_before_source_mutation(){
     assert!(!local.path().join("new-dir").exists());
     assert!(!ok(journal.pending()));
 }
+
+#[cfg(unix)]
+#[test]
+fn general_batch_rejects_modified_backup_metadata_before_rollback(){
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::intent::{Journal,BatchOutcome}};
+    let local=dir();let staging=dir();let control=dir();let intents=dir();
+    ok(fs::write(local.path().join("a"),b"old"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100));receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"old"),b"old".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::remove_file(overlay.path().join("code/a")));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let target=candidate.revision();
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let mut journal=ok(Journal::open(intents.path()));
+    assert!(matches!(journal.apply_files(&source,base,&candidate,base.hash(),target.hash(),&controls,[25;32],true,true),Ok(BatchOutcome::Applied{completed:1})));
+    for entry in ok(fs::read_dir(control.path())){
+        let path=ok(entry).path();
+        if path.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("file-")){
+            let mut value:serde_json::Value=ok(serde_json::from_slice(&ok(fs::read(&path))));
+            value["mode"]=serde_json::json!(0o666);
+            ok(fs::write(path,ok(serde_json::to_vec(&value))));
+        }
+    }
+    drop(journal);let mut journal=ok(Journal::open(intents.path()));
+    assert!(journal.rollback_files(&source,base,target,&controls,[26;32],true,true).is_err());
+    assert!(!local.path().join("a").exists());
+    assert!(ok(journal.pending()));
+}
