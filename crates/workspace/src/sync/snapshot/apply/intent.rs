@@ -1,6 +1,8 @@
 //! Durable local apply intent for crash inspection. It does not roll back
 //! or retry automatically, and it is not the F01 durable job authority.
 use super::{ApplyError, Outcome, Receipt, apply_text_updates, hex, lock_roots, recovery};
+#[cfg(unix)]
+pub use super::files::BatchOutcome;
 use crate::sync::{Change, Delta, Encoding, Error, Hash, Revision, Scope, valid};
 use crate::sync::snapshot::{Snapshot, source::Source};
 use serde::{Deserialize, Serialize};
@@ -38,12 +40,12 @@ impl Record {
         if source.scope()!=before.scope(){return Err(Error::Scope.into());}
         let delta=Delta::between(before,after)?;
         if delta.changes.is_empty(){return Err(Error::Invalid.into());}
-        for change in delta.changes{
-            let Change::Put{before:Some(old),after:new}=change else{return Err(IntentError::Unsupported);};
-            if old.encoding!=Encoding::Utf8 || new.encoding!=Encoding::Utf8
-                || old.executable!=new.executable || old.sha256==new.sha256 {
-                return Err(IntentError::Unsupported);
-            }
+        for change in &delta.changes {
+            let path=match change {
+                Change::Put{after,..}=>&after.path,
+                Change::Remove{before}=>&before.path,
+            };
+            if !source.allows(path){return Err(Error::Scope.into());}
         }
         let mut roots=BTreeMap::new();
         for name in before.manifest().roots(){
@@ -143,7 +145,21 @@ impl Journal {
         }
         if self.pending()?{return Err(Error::State.into());}
         let record=Record::new(source,before,candidate.revision())?;
-        let payload=serde_json::to_vec(&record).map_err(|_|IntentError::Corrupt)?;
+        // Preserve the text-only API contract before recording an intent.
+        for change in Delta::between(before,candidate.revision())?.changes {
+            let Change::Put{before:Some(old),after:new}=change else{return Err(IntentError::Unsupported);};
+            if old.encoding!=Encoding::Utf8 || new.encoding!=Encoding::Utf8
+                || old.executable!=new.executable || old.sha256==new.sha256 {
+                return Err(IntentError::Unsupported);
+            }
+        }
+        self.persist(&record)?;
+        Ok(apply_text_updates(source,before,candidate,expected_before,expected_after,
+            controls,evidence,true,true)?)
+    }
+
+    fn persist(&self,record:&Record)->Result<()> {
+        let payload=serde_json::to_vec(record).map_err(|_|IntentError::Corrupt)?;
         if payload.len()>MAX_RECORD-40{return Err(Error::Limit.into());}
         let mut temp=tempfile::NamedTempFile::new_in(&self.root)?;
         temp.write_all(MAGIC)?;
@@ -152,8 +168,49 @@ impl Journal {
         temp.as_file().sync_all()?;
         temp.persist_noclobber(self.path()).map_err(|e|e.error)?;
         crate::sync_directory(&self.root)?;
-        Ok(apply_text_updates(source,before,candidate,expected_before,expected_after,
-            controls,evidence,true,true)?)
+        Ok(())
+    }
+
+    /// General file operations on Unix with an existing parent directory.
+    /// Preflight and persist every backup before the first source mutation.
+    /// The intent stays pending across failures and after success.
+    #[cfg(unix)]
+    pub fn apply_files(&mut self,source:&Source,before:&Revision,candidate:&Snapshot,
+        expected_before:Hash,expected_after:Hash,controls:&BTreeMap<String,PathBuf>,
+        evidence:Hash,approved:bool,writers_stopped:bool)->Result<BatchOutcome>{
+        if !approved || !writers_stopped || !valid(evidence){return Err(Error::Scope.into());}
+        if before.hash()!=expected_before || candidate.revision().hash()!=expected_after{
+            return Err(Error::Stale.into());
+        }
+        if self.pending()?{return Err(Error::State.into());}
+        if source.roots_overlap(&self.root) || super::overlap(candidate.path(),&self.root)
+            || source.roots_overlap(candidate.path()) {return Err(Error::Scope.into());}
+        for control in controls.values(){
+            if super::overlap(&crate::private_dir(control)?,&self.root){return Err(Error::Scope.into());}
+        }
+        let record=Record::new(source,before,candidate.revision())?;
+        let batch=super::files::Batch::prepare(source,before,candidate,controls,evidence)?;
+        self.persist(&record)?;
+        Ok(batch.apply(source,evidence))
+    }
+
+    /// Reverse a general file batch, including after process restart.
+    /// Only exact before/after file states are accepted; all backups are
+    /// validated before the first rollback mutation. No automatic retry.
+    #[cfg(unix)]
+    pub fn rollback_files(&mut self,source:&Source,before:&Revision,after:&Revision,
+        controls:&BTreeMap<String,PathBuf>,evidence:Hash,approved:bool,writers_stopped:bool)
+        ->Result<BatchOutcome>{
+        if !approved || !writers_stopped || !valid(evidence){return Err(Error::Scope.into());}
+        self.bind(source,before,after)?;
+        for control in controls.values(){
+            if super::overlap(&crate::private_dir(control)?,&self.root){return Err(Error::Scope.into());}
+        }
+        let state=self.inspect(source,before,after,evidence,true,true)?;
+        if state==State::Diverged{return Err(Error::Conflict.into());}
+        if state==State::Before{return Ok(super::files::BatchOutcome::Applied{completed:0});}
+        let batch=super::files::Batch::recover(source,before,after,controls,evidence)?;
+        Ok(batch.rollback(source,evidence))
     }
 
     /// Reopen after interruption with authenticated before/after revisions.
@@ -170,9 +227,10 @@ impl Journal {
         let old:BTreeMap<_,_>=before.manifest().files().map(|f|(&f.path,f)).collect();
         let new:BTreeMap<_,_>=after.manifest().files().map(|f|(&f.path,f)).collect();
         let seen:BTreeMap<_,_>=actual.files().map(|f|(&f.path,f)).collect();
-        if seen.len()!=old.len() || seen.keys().ne(old.keys()){return Ok(State::Diverged);}
-        for (path,file) in seen {
-            if old.get(path).copied()!=Some(file) && new.get(path).copied()!=Some(file){
+        let paths:BTreeSet<_>=old.keys().chain(new.keys()).chain(seen.keys()).copied().collect();
+        for path in paths {
+            let actual=seen.get(path).copied();
+            if actual!=old.get(path).copied() && actual!=new.get(path).copied(){
                 return Ok(State::Diverged);
             }
         }

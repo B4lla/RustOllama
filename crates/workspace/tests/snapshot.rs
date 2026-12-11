@@ -779,3 +779,71 @@ fn durable_rollback_preflights_every_checkpoint_before_mutation(){
     assert_eq!(ok(journal.inspect(&source,base,target,[27;32],true,true)),State::After);
     assert!(ok(journal.pending()));
 }
+
+#[cfg(unix)]
+#[test]
+fn general_batch_add_delete_binary_and_recover_rollback(){
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::intent::{Journal,State,BatchOutcome}};
+    let local=dir();let staging=dir();let control=dir();let intents=dir();
+    ok(fs::write(local.path().join("remove"),b"old"));
+    ok(fs::write(local.path().join("binary"),[0,1,2]));
+    ok(fs::write(local.path().join(".env"),b"secret"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100));receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"old"),b"old".to_vec()),(hash(&[0,1,2]),vec![0,1,2])]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::remove_file(overlay.path().join("code/remove")));
+    ok(fs::write(overlay.path().join("code/binary"),[0,3,4]));
+    ok(fs::write(overlay.path().join("code/created"),b"new"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let target=candidate.revision();
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let mut journal=ok(Journal::open(intents.path()));
+    assert!(matches!(journal.apply_files(&source,base,&candidate,base.hash(),target.hash(),&controls,[25;32],true,true),Ok(BatchOutcome::Applied{completed:3})));
+    assert!(!local.path().join("remove").exists());
+    assert_eq!(ok(fs::read(local.path().join("created"))),b"new");
+    assert_eq!(ok(fs::read(local.path().join("binary"))),[0,3,4]);
+    drop(journal);let mut journal=ok(Journal::open(intents.path()));
+    assert_eq!(ok(journal.inspect(&source,base,target,[26;32],true,true)),State::After);
+    assert!(matches!(journal.rollback_files(&source,base,target,&controls,[27;32],true,true),Ok(BatchOutcome::Applied{completed:3})));
+    assert_eq!(ok(fs::read(local.path().join("remove"))),b"old");
+    assert_eq!(ok(fs::read(local.path().join("binary"))),[0,1,2]);
+    assert!(!local.path().join("created").exists());
+    assert_eq!(ok(fs::read(local.path().join(".env"))),b"secret");
+    ok(journal.finish(&source,base,target,State::Before,[28;32],true,true));
+}
+#[cfg(unix)]
+#[test]
+fn general_batch_rejects_missing_parent_before_source_mutation(){
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::intent::Journal};
+    let local=dir();let staging=dir();let control=dir();let intents=dir();
+    ok(fs::write(local.path().join("a"),b"old"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100));receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"old"),b"old".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::write(overlay.path().join("code/a"),b"changed"));
+    ok(fs::create_dir(overlay.path().join("code/new-dir")));
+    ok(fs::write(overlay.path().join("code/new-dir/file"),b"new"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let mut journal=ok(Journal::open(intents.path()));
+    assert!(journal.apply_files(&source,base,&candidate,base.hash(),candidate.revision().hash(),&controls,[25;32],true,true).is_err());
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"old");
+    assert!(!local.path().join("new-dir").exists());
+    assert!(!ok(journal.pending()));
+}

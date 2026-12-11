@@ -4,6 +4,8 @@
 //! A failed replacement may have taken effect; stop and inspect before retry.
 pub mod intent;
 mod recovery;
+#[cfg(unix)]
+mod files;
 use super::{Snapshot, SnapshotError, source::Source};
 use crate::{Workspace, sync::{Change, Delta, Encoding, Error, Hash, Path as LogicalPath, Revision, Scope, valid}};
 use std::{collections::{BTreeMap,BTreeSet}, path::{Path,PathBuf}};
