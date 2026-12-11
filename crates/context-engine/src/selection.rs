@@ -12,6 +12,8 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod recall;
 pub mod panel;
+#[cfg(feature = "llama-http")]
+pub mod llama_codec;
 
 const MAX_DEPS:usize=32;
 const MAX_CHANGES:usize=256;
