@@ -20,6 +20,9 @@ use ai_domain::{EvidenceId, JobId};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
+mod registered;
+pub use registered::{RegisteredCollector, RegisteredRun};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Authority(JournalError),
