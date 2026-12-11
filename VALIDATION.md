@@ -152,3 +152,8 @@ El helper OpenVINO compiló con SDK 2025.4.0, ejecutó el grafo CPU y
 `ov-capture` validó el protocolo en Rust. No se midió Intel Arc ni NPU
 físicas. Tampoco se incorporó el launcher Arc de #21, que depende de
 componentes del runtime de inferencia.
+
+
+### F22: traslado del launcher Arc desde #21
+
+Parser AGP1, launcher y comparación offline, fixture Rust y CI dedicado extraídos de `0c0386c`. No se ha compilado ni ejecutado esta extracción; las pruebas se solicitan al CI. Generación GGUF y hardware físico pendientes.

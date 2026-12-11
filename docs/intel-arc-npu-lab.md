@@ -7,8 +7,8 @@ helper GGML autónomo. No incluye colocación distribuida, TLS/SSH, relay,
 supervisor RPC o bancos de red. La caché conserva el discriminante RPC
 del formato existente, no ejecuta RPC.
 
-El launcher Arc de Rust y las pruebas de generación siguen en #21 hasta
-aislar las dependencias comunes. No se declara disponible ejecución de
+El launcher `arc-probe` de Rust y la comparación AGP1 offline se trasladan
+ desde #21. La generación GGUF sigue pendiente de separar las dependencias comunes. No se declara disponible ejecución de
 LLM en Arc/NPU, validación con GPU/NPU real, ni selección automática de
 backend. El hardware y el controlador efectivos deben comprobarse en
 el equipo Intel.
