@@ -353,3 +353,53 @@ fn recovery_queue_reports_unreleased_runs_and_fails_on_uncertainty() -> io::Resu
     assert!(!queue()?.status.success());
     Ok(())
 }
+
+#[test]
+fn incomplete_reservation_is_visible_and_never_reported_as_released() -> io::Result<()> {
+    use ai_runtime_llamacpp::{rpc_admission::NodeAllocation, rpc_store::ReservationIntent};
+    let dir = init()?;
+    let root = dir.path();
+    bind(root)?;
+    let runs = root.join("rpc-runs");
+    private_directory(&runs)?;
+    let path = runs.join("1-42");
+    private_directory(&path)?;
+    let intent = ReservationIntent {
+        version: 1,
+        id: RunId {
+            incarnation: 1,
+            job: 42,
+        },
+        review: [20; 32],
+        allocations: (1u64..=2)
+            .map(|node| NodeAllocation {
+                node,
+                peer_epoch: 1,
+                peer_evidence: [5; 32],
+                pools: vec![(node, 190)],
+            })
+            .collect(),
+    };
+    let marker = path.join("reservation-intent.json");
+    fs::write(&marker, serde_json::to_vec(&intent).map_err(io::Error::other)?)?;
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+    let queue = || command(root, &["lab-rpc-recovery-queue"]).output();
+    let result = queue()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["admission_blocked"], true);
+    assert_eq!(report["entries"][0]["phase"], "PendingReservation");
+    assert_eq!(report["entries"][0]["pending_release"], 2);
+    assert!(report["entries"][0]["revision"].is_null());
+    let inspect = command(root, &["lab-rpc-reservation-intent", "1", "42"]).output()?;
+    assert!(inspect.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["reservation_confirmed"], false);
+    assert_eq!(report["intent"]["allocations"][0]["pools"][0][1], 190);
+    assert!(!path.join("rpc-journal.json").exists());
+    fs::write(&marker, b"invalid")?;
+    assert!(!queue()?.status.success());
+    Ok(())
+}

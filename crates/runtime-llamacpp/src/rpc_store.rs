@@ -142,8 +142,8 @@ pub fn inspect_intent(path: &Path, id: RunId) -> Result<ReservationIntent, Error
 
 fn scan(runs: &Path) -> Result<usize, Error> {
     let mut count = 0;
-    for entry in fs::read_dir(runs)? {
-        count += 1;
+    for (index, entry) in fs::read_dir(runs)?.enumerate() {
+        count = index + 1;
         if count > MAX_RUNS {
             return Err(Error::Limit);
         }

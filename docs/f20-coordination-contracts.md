@@ -114,3 +114,10 @@ original para evitar su sustitución durante la admisión. La inspección del
 manifiesto ayuda a reconciliar una reserva parcial sin inferir su liberación.
 Tres regresiones cubren lock concurrente, fallo parcial y recuperación
 stop-only; no simulan una autoridad física de memoria.
+
+El daemon muestra intentos con manifiesto válido pero sin journal como
+PendingReservation, revision=null y bloqueo activo; el número de nodos
+es el conjunto solicitado, no una medición de reservas adquiridas.
+`lab-rpc-reservation-intent <dir> <incarnation> <job>` expone el manifiesto
+para reconciliación externa, siempre read_only y reservation_confirmed=false.
+Si está corrupto o no existe, la inspección falla. No se elimina el marcador.

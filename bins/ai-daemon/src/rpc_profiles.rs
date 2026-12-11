@@ -3,7 +3,7 @@
 use ai_persistence::Instance;
 use ai_runtime_llamacpp::{
     placement_profile::{MAX_PROFILE_BYTES, Profile},
-    rpc_journal,
+    rpc_journal, rpc_store,
     rpc_supervisor::{NodeState, Phase, RunId},
 };
 use serde::Serialize;
@@ -166,7 +166,7 @@ const MAX_RUN_ENTRIES: usize = 256;
 struct RecoveryEntry {
     incarnation: u64,
     job: u64,
-    revision: u64,
+    revision: Option<u64>,
     phase: String,
     pending_release: usize,
 }
@@ -209,8 +209,24 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
         let id = run_id(&entry.file_name())?;
         let component = format!("{}-{}", id.incarnation, id.job);
         let path = private_subdir(&folder, &component, false)?;
-        let (revision, view) = rpc_journal::inspect(&path)
-            .map_err(|_| io::Error::other("RPC recovery inventory unavailable or busy"))?;
+        let (revision, view) = match rpc_journal::inspect(&path) {
+            Ok(value) => value,
+            Err(rpc_journal::Error::Missing) => {
+                let intent = rpc_store::inspect_intent(&path, id)
+                    .map_err(|_| io::Error::other("RPC reservation intent unavailable"))?;
+                queue.entries.push(RecoveryEntry {
+                    incarnation: id.incarnation,
+                    job: id.job,
+                    revision: None,
+                    phase: "PendingReservation".to_owned(),
+                    pending_release: intent.allocations.len(),
+                });
+                continue;
+            }
+            Err(_) => {
+                return Err(io::Error::other("RPC recovery inventory unavailable or busy"));
+            }
+        };
         if view.id != id {
             return Err(invalid());
         }
@@ -225,7 +241,7 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
         queue.entries.push(RecoveryEntry {
             incarnation: id.incarnation,
             job: id.job,
-            revision,
+            revision: Some(revision),
             phase: format!("{:?}", view.phase),
             pending_release,
         });
@@ -243,6 +259,29 @@ fn print_recovery_queue(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn print_reservation_intent(root: &Path, incarnation: &OsString, job: &OsString) -> io::Result<()> {
+    let id = RunId {
+        incarnation: crate::parse_number(incarnation).map_err(|_| invalid())?,
+        job: crate::parse_number(job).map_err(|_| invalid())?,
+    };
+    if id.incarnation == 0 || id.job == 0 {
+        return Err(invalid());
+    }
+    let folder = private_subdir(root, "rpc-runs", false)?;
+    let path = private_subdir(&folder, &format!("{}-{}", id.incarnation, id.job), false)?;
+    let intent = rpc_store::inspect_intent(&path, id).map_err(|_| invalid())?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "read_only": true,
+            "authority": "none",
+            "reservation_confirmed": false,
+            "intent": intent,
+        })
+    );
+    Ok(())
+}
+
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [cmd, root, rest @ ..] = args else {
         return Ok(false);
@@ -254,7 +293,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         ("lab-set-rpc-profile" | "lab-get-rpc-profile" | "lab-preview-rpc-profile", [_]) => {}
         ("lab-list-rpc-profiles" | "lab-rpc-recovery-queue", []) => {}
         ("lab-clear-rpc-profile", [_, confirm]) if confirm == "--confirm" => {}
-        ("lab-rpc-status", [_, _]) => {}
+        ("lab-rpc-status" | "lab-rpc-reservation-intent", [_, _]) => {}
         _ => return Ok(false),
     }
     let root = ai_ipc::linux::checked_directory(Path::new(root))?;
@@ -267,6 +306,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         }
         match (command, rest) {
             ("lab-rpc-status", [incarnation, job]) => journal_status(&root, incarnation, job)?,
+            ("lab-rpc-reservation-intent", [incarnation, job]) => {
+                print_reservation_intent(&root, incarnation, job)?
+            }
             ("lab-list-rpc-profiles", []) => list_profiles(&root, uid)?,
             ("lab-rpc-recovery-queue", []) => print_recovery_queue(&root)?,
             (_, [name] | [name, _]) => profile_command(command, &root, name, uid)?,
