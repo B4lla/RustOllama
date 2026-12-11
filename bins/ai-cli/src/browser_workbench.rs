@@ -58,6 +58,7 @@ enum Command {
     OnlineReload,
     OwnedLocalhost { port: u16, route: String, pid: u32, started_utc_ticks: u64, sha256: String },
     ReloadLocalhost { sha256: String },
+    DiscoverLocalhost,
     PreviewFrame { start: usize },
     StaticFrame,
     ContextAddLines { start: usize, count: usize },
@@ -76,6 +77,9 @@ fn kind(label: &str) -> io::Result<RenderKind> {
 
 // The session owner chooses this transport at startup, not through JSONL.
 trait Transport {
+    fn discover(&mut self, _: &Path) -> io::Result<Value> {
+        Err(failure("workspace discovery not enabled"))
+    }
     fn context_enabled(&self) -> bool { false }
     fn confirm_context(&mut self, _: HumanReview<'_>) -> io::Result<bool> {
         Err(failure("context confirmation not enabled"))
@@ -103,6 +107,9 @@ struct Graphical<'a> {
 }
 #[cfg(windows)]
 impl Transport for Graphical<'_> {
+    fn discover(&mut self, root: &Path) -> io::Result<Value> {
+        crate::browser_remote::discover_workspace(self.exe, self.hash, root)
+    }
     fn context_enabled(&self) -> bool { true }
     fn confirm_context(&mut self, review: HumanReview<'_>) -> io::Result<bool> {
         crate::browser_remote::confirm_context(self.exe, self.hash, review)
@@ -190,6 +197,7 @@ fn dispatch(
         ContextAddLines { .. } | ContextAddFragment { .. } | ContextItems => {
             return Err(failure("context command requires session host"));
         }
+        DiscoverLocalhost => return transport.discover(root),
         Tabs => return model.tabs_view(scope, rev),
         PreviewFrame { start } => return model.preview_frame(scope, rev, start),
         StaticFrame => return model.static_frame(scope, rev),

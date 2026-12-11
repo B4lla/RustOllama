@@ -132,7 +132,7 @@ internal static class WorkspaceLaunch
             throw new InvalidDataException("A lowercase SHA-256 is required.");
     }
 
-    private static string Local(string raw, bool directory)
+    internal static string Local(string raw, bool directory)
     {
         if (raw.Length is < 4 or > 1024 || !char.IsAsciiLetter(raw[0]) || raw[1] != ':' ||
             raw[2] is not ('\\' or '/') || raw[3..].Contains(':') ||

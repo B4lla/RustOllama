@@ -19,6 +19,8 @@ internal static class Program
                 return RemoteConfirmation.Run(args);
             if (args.Length > 0 && args[0] is ("--remote-dns" or "--remote-get" or "--remote-html-get" or "--remote-json-get"))
                 return RemoteText.Run(args);
+            if (args is ["--workspace-listeners", var root])
+                return LoopbackOwner.Discover(root);
             if (args is ["--workspace-launch", var review, var reviewSha])
                 return WorkspaceLaunch.Run(review, reviewSha);
             if (args.Length > 0 && args[0] is ("--loopback-review" or "--loopback-check"))
@@ -117,6 +119,9 @@ internal static class Program
             using var lifetime = new System.Windows.Forms.Timer { Interval = 100 };
             bool closing = false, canExit = false, initializing = false, controllerAttempted = false;
             bool viewReleased = false, capturing = false;
+            // Keep at most one owned background preview alive. The timer
+            // counts time without focus, not keyboard/mouse activity elsewhere.
+            var lastForeground = Stopwatch.StartNew();
             CoreWebView2Environment? liveEnvironment = null;
             uint? exitPid = null;
             bool normalExit = false;
@@ -147,6 +152,13 @@ internal static class Program
             {
                 if (!closing && owner?.IsCompleted == true)
                     RequestClose(owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1);
+                if (!closing && owner is not null && rendered && !smoke && !capture)
+                {
+                    if (form.ContainsFocus && form.WindowState != FormWindowState.Minimized)
+                        lastForeground.Restart();
+                    else if (lastForeground.Elapsed >= TimeSpan.FromMinutes(2))
+                        RequestClose(0);
+                }
                 if (!closing) return;
 
                 if (!initializing && !capturing && !viewReleased)
@@ -318,7 +330,11 @@ internal static class Program
                             if (owner is not null) Console.WriteLine(visual ? "READY: owned WebView2 static artifact rendered" : "READY: owned WebView2 source rendered");
                             else RequestClose(0);
                         }
-                        else if (rendered) view.Visible = true;
+                        else if (rendered)
+                        {
+                            lastForeground.Restart();
+                            view.Visible = true;
+                        }
                         else
                         {
                             Console.Error.WriteLine($"WebView2 local navigation did not complete: {e.WebErrorStatus}.");
