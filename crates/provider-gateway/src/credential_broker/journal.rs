@@ -185,6 +185,7 @@ pub struct DurableBroker {
     live: Option<Grant>,
     poisoned: bool,
     connector_outcome: Option<Outcome>,
+    native_terminal: Option<super::native_adapter::Terminal>,
 }
 
 impl DurableBroker {
@@ -192,7 +193,7 @@ impl DurableBroker {
         let broker = Broker::new(epoch, now)?;
         let epochs = vec![epoch];
         journal.insert(&Checkpoint::capture(&broker, &epochs, None)).await?;
-        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None })
+        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None, native_terminal: None })
     }
 
     /// Requires a trusted expected revision and a fresh random epoch.
@@ -213,7 +214,7 @@ impl DurableBroker {
         broker.evidence = c.evidence.into_iter().collect();
         let mut epochs = c.epochs;
         epochs.push(epoch);
-        let mut this = Self { broker, journal, revision, epochs, hold: c.hold.map(|mut h| { h.service = ServiceWire::from_service(h.service.service()); h }), live: None, poisoned: false, connector_outcome: None };
+        let mut this = Self { broker, journal, revision, epochs, hold: c.hold.map(|mut h| { h.service = ServiceWire::from_service(h.service.service()); h }), live: None, poisoned: false, connector_outcome: None, native_terminal: None };
         this.persist().await?;
         Ok(this)
     }
@@ -270,6 +271,7 @@ impl DurableBroker {
         self.hold = Some(Hold::from_dispatch(&dispatch));
         self.live = Some(grant);
         self.connector_outcome = None;
+        self.native_terminal = None;
         self.persist().await?;
         Ok(dispatch)
     }
@@ -283,7 +285,7 @@ impl DurableBroker {
     /// that journal so a cancellation cannot take the non-vault release path.
     pub async fn use_vault_secret<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
         live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
-        if matches!(&d.access().operation, Operation::Connector(_)) {
+        if matches!(&d.access().operation, Operation::Connector(_) | Operation::Native(_)) {
             return Err(JournalError::Broker(Error::Denied));
         }
         self.use_vault_secret_inner(vault, now, d, live, consume).await
@@ -345,10 +347,46 @@ impl DurableBroker {
         Ok(result)
     }
 
+    /// Invoke an already authenticated official local native session, never
+    /// read subscription tokens from the OS vault. Durable dispatch precedes
+    /// the one-shot adapter call; crash or invalid evidence retains the hold.
+    pub fn execute_native(&mut self, now: u64, d: &Dispatch, live: &Live, reviewed_request: &[u8],
+        host: &super::native_adapter::HostObservation, adapter: &mut impl super::native_adapter::LocalNativeAdapter)
+        -> Result<super::native_adapter::Terminal, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = match super::native_adapter::prepare(now, d, live, reviewed_request, host, adapter.surface()) {
+            Ok(p) => p,
+            Err(error) => {
+                self.broker.interrupt(now, &d.grant())?;
+                return Err(JournalError::Broker(if error == super::native_adapter::Error::Budget { Error::Budget } else { Error::Denied }));
+            }
+        };
+        if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
+            return Err(JournalError::Busy);
+        }
+        let terminal = match adapter.execute(&prepared, reviewed_request).verified(&prepared) {
+            Ok(value) => value,
+            Err(error) => {
+                self.broker.interrupt(now, &d.grant())?;
+                return Err(JournalError::Broker(if error == super::native_adapter::Error::Budget { Error::Budget } else { Error::Evidence }));
+            }
+        };
+        self.native_terminal = Some(terminal);
+        Ok(terminal)
+    }
+
     pub async fn finish(&mut self, now: u64, d: Dispatch, result: ResultMetadata, live: &Live) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
         if matches!(&d.access().operation, Operation::Connector(_))
             && (self.connector_outcome != Some(result.outcome) || !result.zero_additional_cost) {
+            self.broker.interrupt(now, &d.grant())?;
+            return Err(JournalError::Broker(Error::Evidence));
+        }
+        if matches!(&d.access().operation, Operation::Native(_))
+            && !self.native_terminal.is_some_and(|t| t.outcome == result.outcome
+                && t.tokens == result.tokens && t.zero_additional_cost == result.zero_additional_cost
+                && t.effects_resolved == result.effects_resolved) {
             self.broker.interrupt(now, &d.grant())?;
             return Err(JournalError::Broker(Error::Evidence));
         }
@@ -478,6 +516,7 @@ impl DurableBroker {
         self.hold = None;
         self.live = None;
         self.connector_outcome = None;
+        self.native_terminal = None;
         self.persist().await
     }
 

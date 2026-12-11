@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used,clippy::expect_used)]
 use ai_provider_gateway::{self as p,credential_broker as c};
+use sha2::Digest;
 use ai_domain::{ConversationId,EvidenceId,JobId,OwnerId,WorkspaceId,RunId,Version,Support};
 fn ev(id:&str)->EvidenceId { EvidenceId::parse(id).unwrap() }
 fn scope(chat:&str)->p::Scope { p::Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),
@@ -117,7 +118,7 @@ fn missing_redaction_cleanup_or_oversized_result_holds_effect() {
     }
 }
 fn native(billing:p::Billing)->(c::Access,c::Live) {
-    let mut a=access();a.credential.account=account("provider");a.credential.service=c::Service::NativeProvider;
+    let mut a=access();a.credential.account=account("provider");a.credential.account.provider=p::ProviderId::parse("codex").unwrap();a.credential.service=c::Service::NativeProvider;
     let model=p::ModelId::parse("model").unwrap();
     let profile=p::AccountSnapshot{key:a.credential.account.clone(),scope:a.job.scope.clone(),state:p::AccountState::Active,
         billing,valid_until_ms:200};
@@ -126,7 +127,7 @@ fn native(billing:p::Billing)->(c::Access,c::Live) {
     let binding=p::Binding::admit(p::Selection{scope:profile.scope.clone(),account:profile.key.clone(),model,
         mode:p::Mode::NativeAgent,effort:None},&profile,&negotiated,0).unwrap();
     let thread=p::ThreadBinding::new(p::ThreadId::parse("thread").unwrap(),binding,p::ThreadOrigin::New).unwrap();
-    a.operation=c::Operation::Native(Box::new(c::NativeOperation{thread,request_sha256:[42;32],max_tokens:100}));
+    a.operation=c::Operation::Native(Box::new(c::NativeOperation{thread,request_sha256:sha2::Sha256::digest(b"fixture prompt").into(),max_tokens:100}));
     let mut l=live(&a);l.provider=Some(c::ProviderLive{profile,negotiated,native_use_authorized:true,zero_additional_cost_confirmed:true});
     (a,l)
 }
@@ -736,17 +737,99 @@ mod remote_result_tests {
             let p=pool().await;let (a,l)=native(p::Billing::Subscription);
             let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
             let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
-            let completion=Completion { tokens:Some(12),zero_additional_cost:approved,..completed() };
-            let receipt=b.complete_remote(4,d,ev("completed"),completion,&l).await;
+            let host=host(&a);
+            let mut adapter=NativeFixture{calls:0,terminal:terminal(&host,approved)};
+            let execution=b.execute_native(4,&d,&l,b"fixture prompt",&host,&mut adapter);
             if approved {
+                assert!(execution.is_ok());
+                let completion=Completion { tokens:Some(12),zero_additional_cost:true,..completed() };
+                let receipt=b.complete_remote(5,d,ev("completed"),completion,&l).await.unwrap();
                 b.release(&g).await.unwrap();
-                assert_eq!(b.publish_remote(5,receipt.unwrap(),a.node,&l).unwrap(),
+                assert_eq!(b.publish_remote(6,receipt,a.node,&l).unwrap(),
                     br#"{"version":1,"action":"native_provider","status":"completed"}"#);
             } else {
-                assert!(receipt.is_err());assert!(b.dispatch_held());
+                assert!(execution.is_err());assert!(b.dispatch_held());
+                assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
             }
         }
     }
+
+    fn host(a:&c::Access)->c::native_adapter::HostObservation {
+        use c::native_adapter::{HostObservation,Surface};
+        let c::Operation::Native(op)=&a.operation else {panic!("native fixture")};
+        HostObservation { surface:Surface::CodexAppServer,account:a.credential.account.clone(),thread:op.thread.clone(),
+            credential_locator:a.credential.id,credential_generation:a.credential.generation,policy_revision:a.policy_revision,
+            request_sha256:op.request_sha256,session:[55;32],observed_ms:1,valid_until_ms:100,
+            subscription_surface_verified:true,official_session_verified:true,delegation_permitted:true,
+            account_and_thread_verified:true,no_api_fallback:true,isolated_profile_verified:true,supervisor_verified:true,
+            budget_enforced:true,no_raw_output_verified:true }
+    }
+    fn terminal(host:&c::native_adapter::HostObservation,approved:bool)->c::native_adapter::Terminal {
+        c::native_adapter::Terminal {outcome:c::Outcome::Completed,session:host.session,request_sha256:host.request_sha256,
+            tokens:Some(12),zero_additional_cost:approved,effects_resolved:true,permissions_resolved:true,terminal_event_verified:true}
+    }
+    struct NativeFixture {calls:usize,terminal:c::native_adapter::Terminal}
+    impl c::native_adapter::LocalNativeAdapter for NativeFixture {
+        fn surface(&self)->c::native_adapter::Surface {c::native_adapter::Surface::CodexAppServer}
+        fn execute(&mut self,p:&c::native_adapter::Prepared,request:&[u8])->c::native_adapter::Terminal {
+            self.calls+=1;assert_eq!(p.account().provider.as_str(),"codex");
+            assert_eq!(request,b"fixture prompt");assert_eq!(p.max_tokens(),100);self.terminal
+        }
+    }
+
+    #[tokio::test]
+    async fn native_request_session_and_host_proof_are_exact() {
+        for case in 0..5 {
+            let p=pool().await;let (a,l)=native(p::Billing::Subscription);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();let mut host=host(&a);
+            match case {
+                1=>host.credential_generation+=1,
+                2=>host.no_api_fallback=false,
+                3=>host.surface=c::native_adapter::Surface::ClaudeSubscription,
+                4=>host.delegation_permitted=false,
+                _=>{},
+            }
+            let mut adapter=NativeFixture{calls:0,terminal:terminal(&host,true)};
+            let payload:&[u8]=if case==0 {b"changed"}else{b"fixture prompt"};
+            assert!(b.execute_native(4,&d,&l,payload,&host,&mut adapter).is_err());
+            assert_eq!(adapter.calls,0);assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_terminal_requires_real_adapter_and_exact_completion() {
+        for case in 0..3 {
+            let p=pool().await;let (a,l)=native(p::Billing::Subscription);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();let host=host(&a);
+            let mut adapter=NativeFixture{calls:0,terminal:terminal(&host,true)};
+            if case!=0 {
+                b.execute_native(4,&d,&l,b"fixture prompt",&host,&mut adapter).unwrap();
+                assert!(b.execute_native(4,&d,&l,b"fixture prompt",&host,&mut adapter).is_err());
+                assert_eq!(adapter.calls,1);
+            }
+            let completion=Completion {tokens:Some(if case==1 {13}else{12}),outcome:if case==2 {c::Outcome::FailedClean}else{c::Outcome::Completed},..completed()};
+            assert!(b.complete_remote(5,d,ev("completed"),completion,&l).await.is_err());
+            assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_unresolved_permissions_missing_usage_and_wrong_session_hold() {
+        for case in 0..5 {
+            let p=pool().await;let (a,l)=native(p::Billing::Subscription);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();let host=host(&a);let mut t=terminal(&host,true);
+            match case {0=>t.permissions_resolved=false,1=>t.tokens=None,2=>t.session=[56;32],
+                3=>t.terminal_event_verified=false,_=>t.tokens=Some(101)}
+            let mut adapter=NativeFixture{calls:0,terminal:t};
+            assert!(b.execute_native(4,&d,&l,b"fixture prompt",&host,&mut adapter).is_err());
+            assert_eq!(adapter.calls,1);assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+            assert!(b.release(&g).await.is_err());
+        }
+    }
+
 }
 
 mod git_adapter_tests {

@@ -7,6 +7,7 @@ pub mod journal;
 pub mod remote_result;
 pub mod git_adapter;
 pub mod connector_adapter;
+pub mod native_adapter;
 use super::{AccountKey,AccountSnapshot,Billing,Binding,Mode,Negotiated,Scope,ThreadBinding};
 use ai_domain::{EvidenceId,JobId,RunId};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};

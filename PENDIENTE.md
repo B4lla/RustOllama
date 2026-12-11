@@ -133,6 +133,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F12a/F19e recibo remoto finito, digest/longitud exactos, publicación one-shot tras cierre y revalidación; seis tests SQLx escritos, no ejecutados.
 - [x] F12a/F19e consumidor Git tipado, target/params exactos, plan CLI/API acotado y bridge durable one-shot; cinco tests escritos, no ejecutados.
 - [x] F12a/F19e conectores de lectura tipados, cuenta/tenant/recurso y coste exactos, custodia durable, recibo y upgrade journal V1→V2; cinco tests SQLx escritos, no ejecutados.
+- [x] F12a/F19e consumidor nativo por sesión oficial, payload digest, no token/fallback, evidencia terminal y presupuesto vinculados a dispatch; 3 tests nuevos y 1 ampliado, no ejecutados.
+- [ ] F12a/F19e enlazar LocalNativeAdapter a F13/F14 reales; Claude API-only del lab no admite A2, verificar superficie de suscripción oficial permitida antes de habilitar.
 - [ ] F12a/F19e implementar adapters oficiales de conectores, scopes/egress/identidad reales y conectar marketplace; sin HTTP/MCP efectivo.
 - [ ] F12a/F19e LocalGitAdapter de producción con supervisor F05, GCM/SSH y cuenta real, egress y staging seguros, PR API oficial y push con precondition física; sin ejecución Git.
 - [ ] F12a/F19e integrar migración única con F01, inventario/restore, ancla autenticada antirrollback, integración de latches durables globales con host y pruebas de caída.
