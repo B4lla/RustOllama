@@ -148,6 +148,51 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
         let now=self.time()?;
         self.control.recover(now).map_err(|_|Error::Uncertain)
     }
+    /// Called only by the trusted local UI event loop. This is deliberately
+    /// not a frame command; the peer cannot submit a key over the socket.
+    /// No pending/partial frame may be overtaken by a local event.
+    pub fn local_terminal(&mut self,key:&super::super::SessionKey,sequence:u64,
+        action:crate::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<crate::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        if self.shutdown||self.control.fault{return Err(Error::Closed);}
+        if sequence==0||!action.valid(){return Err(Error::Denied);}
+        let principal={
+            let peer=self.peer.as_ref().ok_or(Error::Denied)?;
+            if peer.header_len!=0||peer.body_len!=0||!peer.output.is_empty(){
+                return Err(Error::Busy);
+            }
+            peer.connection.principal.clone()
+        };
+        self.control.key(&principal,key).map_err(|_|Error::Denied)?;
+        if self.authority.authenticate_local_human(&principal).is_err(){
+            self.close()?;return Err(Error::Denied);
+        }
+        self.time()?;
+        self.authority.authenticate_terminal_event(&principal,key,sequence,&action)
+            .map_err(Error::Wire)?;
+        let now=self.time()?;
+        if self.authority.authenticate_local_human(&principal).is_err(){
+            self.close()?;return Err(Error::Denied);
+        }
+        let now=self.time()?.max(now);
+        let result=match self.control.local_terminal(&principal,key,sequence,action,now){
+            Ok(result)=>result,
+            Err(e)=>{
+                // A failed native effect may have reached the terminal.
+                // Do not leave a route available for retry after uncertainty.
+                let mapped=Connection::map(e);
+                if matches!(mapped,WireError::Uncertain|WireError::Clock){
+                    self.close()?;
+                }
+                return Err(Error::Wire(mapped));
+            }
+        };
+        if self.authority.authenticate_local_human(&principal).is_err(){
+            self.close()?;return Err(Error::Uncertain);
+        }
+        self.time()?;
+        Ok(result)
+    }
     pub fn tick(&mut self)->Result<Progress,Error>{
         self.time()?;
         // Revoke on authentication loss even when no requests arrive.

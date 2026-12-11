@@ -156,3 +156,5 @@ F14 single-use cgroup launch capability and PTY stdio ownership implemented; no 
 F14 Linux platform composition implemented; no tests/build executed by request. Atomic launcher remains unimplemented. See docs/evidence/f14-claude-ipc-wire/linux-platform.md.
 
 F14 supervisor local typed terminal action path implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/local-supervisor-input.md.
+
+F14 local daemon terminal event routing and Linux composition helper implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/local-daemon-input.md.

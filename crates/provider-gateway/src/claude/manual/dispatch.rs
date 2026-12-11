@@ -116,6 +116,14 @@ impl<H:Host> Dispatcher<H>{
         self.supervisor.resume_prepared(&ticket.preview,now)?;
         Ok(())
     }
+    /// Local event path is private to the trusted controller; no general
+    /// terminal or mutable platform handle is exposed to the caller.
+    fn local_terminal(&mut self,ticket:&Ticket,sequence:u64,
+        action:super::live_surface::local_panel::LocalAction,now:u64)
+        ->Result<super::live_surface::local_panel::LocalResult,Error>{
+        if self.active.as_ref()!=Some(ticket){return Err(Error::Correlation);}
+        self.supervisor.local_terminal(&ticket.preview,sequence,action,now).map_err(Error::from)
+    }
     /// Cleanup is deliberately independent of current authorization, so an
     /// expired or revoked login never prevents stopping an owned process.
     pub fn stop(&mut self,ticket:&Ticket,now:u64)->Result<(),Error>{

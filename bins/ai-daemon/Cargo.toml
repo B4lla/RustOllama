@@ -19,6 +19,7 @@ ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true 
 [features]
 claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
+claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]
 
 [dev-dependencies]
 tempfile.workspace = true

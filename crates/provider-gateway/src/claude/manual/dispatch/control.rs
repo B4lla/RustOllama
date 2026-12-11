@@ -45,6 +45,7 @@ struct Session {
     principal:Principal,
     ticket:Ticket,
     last_sequence:u64,
+    last_local_sequence:u64,
     confirmed:bool,
     disconnected:bool,
     disconnect_failed:bool,
@@ -110,7 +111,7 @@ impl<H:Host> Control<H>{
         let ticket=self.dispatcher.preview(request,attempt,expires_at_ms,now)?;
         let key=SessionKey{epoch:self.epoch.clone(),serial:self.next_serial};
         self.next_serial=next;
-        self.session=Some(Session{key:key.clone(),principal:p,ticket,last_sequence:0,
+        self.session=Some(Session{key:key.clone(),principal:p,ticket,last_sequence:0,last_local_sequence:0,
             confirmed:false,disconnected:false,disconnect_failed:false});
         Ok(key)
     }
@@ -144,6 +145,22 @@ impl<H:Host> Control<H>{
         if !s.confirmed||!self.dispatcher.status().awaiting_resume{return Err(Error::Busy);}
         let ticket=s.ticket.clone();
         self.dispatcher.resume_prepared(&ticket,now)?;Ok(())
+    }
+    /// Separate sequence domain for trusted OS/UI gestures. Wire requests
+    /// cannot reserve this sequence or provide input. Never retry a gesture.
+    fn local_terminal(&mut self,p:&Principal,key:&SessionKey,sequence:u64,
+        action:super::super::live_surface::local_panel::LocalAction,now:u64)
+        ->Result<super::super::live_surface::local_panel::LocalResult,Error>{
+        self.key(p,key)?;
+        self.clock(now)?;
+        if self.fault||!self.dispatcher.status().can_accept_human_input{return Err(Error::Busy);}
+        if !action.valid(){return Err(Error::Principal);}
+        let s=self.session.as_mut().ok_or(Error::Session)?;
+        if !s.confirmed||s.disconnected{return Err(Error::Principal);}
+        if sequence==0||sequence<=s.last_local_sequence{return Err(Error::Sequence);}
+        s.last_local_sequence=sequence;
+        let ticket=s.ticket.clone();
+        self.dispatcher.local_terminal(&ticket,sequence,action,now).map_err(Error::from)
     }
     pub fn stop_or_withdraw(&mut self,p:&Principal,key:&SessionKey,sequence:u64,now:u64)->Result<(),Error>{
         self.key(p,key)?;self.clock(now)?;self.consume(p,key,sequence)?;

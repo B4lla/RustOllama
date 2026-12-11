@@ -474,3 +474,5 @@ F14: capacidad de lanzamiento cgroup de un solo uso, stop ante ACK de spawn perd
 F14 Linux: Platform opt-in compone PTY+cgroup+journal+Panel, prepare/resume/grant/revoke/stop/observe con correlación y liberación independiente. Falta implementador AtomicLauncher real (spawn suspendido, controlling tty, delegación), autenticación, entrada UI real y ConPTY. Sólo desarrollo sin pruebas/build.
 
 F14: ruta local tipada supervisor/host/Platform para tecla y resize, preflight y grant exactos y fallo conservador; pendiente conexión al worker con autenticación de evento nativo y UI, AtomicLauncher real. No compilar/pruebas por petición explícita.
+
+F14: ruta de eventos locales Worker/Control/Dispatcher/Endpoint/Service conectada, broker de gesto exacto por defecto deniega, secuencia separada y sin frame de terminal. Helper Linux opt-in compone platform/daemon; faltan implementaciones reales AtomicLauncher, origen de eventos autenticado, Painter GUI y broker. No compilar/pruebas por petición explícita.

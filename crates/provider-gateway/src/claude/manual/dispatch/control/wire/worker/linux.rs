@@ -135,6 +135,14 @@ impl<H:Host,A:Authority,B:Admission> Endpoint<H,A,B>{
         }
         Ok(progress)
     }
+    /// Trusted in-process local event path, never a socket payload.
+    pub fn local_terminal(&mut self,key:&crate::claude::manual::dispatch::control::SessionKey,
+        sequence:u64,action:crate::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<crate::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        let check=self.listener.as_ref().ok_or(Error::Denied)?.check();
+        if let Err(e)=check{self.shutdown()?;return Err(e);}
+        self.worker.local_terminal(key,sequence,action).map_err(Error::Worker)
+    }
     pub fn shutdown(&mut self)->Result<(),Error>{
         self.listener.take();
         self.worker.shutdown().map_err(Error::Worker)

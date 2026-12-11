@@ -71,6 +71,14 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
     }
     pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
     pub fn stopping(&self)->bool{self.stopping}
+    /// Trusted local UI event only, not a daemon IPC or tool action.
+    /// Broker authenticates the exact physical gesture and session.
+    pub fn local_terminal(&mut self,key:&control::SessionKey,sequence:u64,
+        action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        if self.stopping{return Err(Error::Unresolved);}
+        self.endpoint.local_terminal(key,sequence,action).map_err(Error::Endpoint)
+    }
     /// Poll one bounded unit of work. A socket or ownership error closes
     /// admission; cleanup can continue through the same retained service.
     pub fn tick(&mut self)->Result<worker::Progress,Error>{
@@ -194,4 +202,23 @@ pub async fn remove_stale_socket(dir:&Path)->Result<bool,Error>{
     if journal.pending().map_err(Error::Journal)?{return Err(Error::Unresolved);}
     let result=linux::remove_abandoned_socket(&dir).await.map_err(Error::Endpoint);
     drop(journal);instance.close().await;result
+}
+
+/// Composition helper for the actual Linux platform adapters. This does
+/// not instantiate an AtomicLauncher, authorization broker or GUI.
+#[cfg(feature="claude-native-linux-lab")]
+pub async fn open_native_linux<L,C,V,A,B,D>(dir:&Path,request:Request,
+    launcher:L,clock:C,painter:V,parent:std::path::PathBuf,
+    size:ai_provider_gateway::claude::manual::live_surface::linux_pty::Size,
+    authority:A,observer:Box<dyn config_review::Observer>,broker:B,admission:D)
+    ->Result<Service<ai_provider_gateway::claude::manual::linux_platform::LinuxPlatform<L,C,V>,A,B,D>,Error>
+where
+    L:ai_provider_gateway::claude::manual::linux_platform::AtomicLauncher,
+    C:ai_provider_gateway::claude::manual::live_surface::Clock+Clone,
+    V:ai_provider_gateway::claude::manual::live_surface::local_panel::Painter,
+    A:authorization::Authority,B:wire::Authority,D:Admission,
+{
+    let platform=ai_provider_gateway::claude::manual::linux_platform::LinuxPlatform::new(
+        launcher,clock,painter,parent,size);
+    Service::open(dir,request,platform,authority,observer,broker,admission).await
 }
