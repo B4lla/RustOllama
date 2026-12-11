@@ -144,3 +144,5 @@ F14 ephemeral terminal screen implemented; no tests/build executed by request. S
 F14 Linux PTY transport implemented; no tests/build or lockfile resolution executed by request. See docs/evidence/f14-claude-ipc-wire/linux-pty.md.
 
 F14 local terminal Panel adapter implemented; no builds/tests executed by request. See docs/evidence/f14-claude-ipc-wire/local-terminal-panel.md.
+
+F14 Linux cgroup custody primitive implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/linux-cgroup.md.

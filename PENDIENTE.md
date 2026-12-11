@@ -462,3 +462,5 @@ F14 terminal: Panel local une Surface/Screen/PTY, teclas tipadas de gesto único
 - Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
 - Pendiente de desarrollo: conectar autoridad concreta al supervisor de sesiones Claude y al daemon, bajo lease e identidad F01; no duplicar la migración 0044 de #1 ni habilitar rutas legacy como bypass.
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
+
+F14 Linux: custodia cgroup v2 física opt-in con grupo recién creado, fd retenido, membresía/identidad del proceso, cgroup.kill y retirada no recursiva si vacío; falta delegación exclusiva comprobada, spawn atómico suspendido, vinculación persistida al journal y evidencia de terminal/árbol. No equivale a sandbox ni lanzamiento Claude. Sin pruebas/build por petición explícita.

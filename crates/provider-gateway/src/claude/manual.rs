@@ -354,3 +354,7 @@ pub mod dispatch;
 
 /// Historical reservation recovery without selecting or authorizing a new account.
 pub mod recovery;
+
+/// Retained native cgroup v2 custody; not a sandbox or launcher.
+#[cfg(all(target_os = "linux", feature = "claude-linux-cgroup-lab"))]
+pub mod linux_cgroup;
