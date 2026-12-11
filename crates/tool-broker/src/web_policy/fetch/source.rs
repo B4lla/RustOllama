@@ -66,7 +66,10 @@ impl Document {
             let raw = &lower[i + 1..end];
             let closing = raw.starts_with('/');
             let tag = if closing { &raw[1..] } else { raw };
-            let n = tag.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-').count();
+            let n = tag
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
             if n == 0 || !tag.as_bytes()[0].is_ascii_alphabetic() {
                 return Err(Error::Content);
             }
@@ -78,9 +81,19 @@ impl Document {
             if closing && !rest.trim().is_empty() {
                 return Err(Error::Content);
             }
-            if matches!(name, "svg" | "math" | "template" | "noscript" | "plaintext"
-                | "xmp" | "iframe" | "noembed" | "noframes" | "listing")
-            {
+            if matches!(
+                name,
+                "svg"
+                    | "math"
+                    | "template"
+                    | "noscript"
+                    | "plaintext"
+                    | "xmp"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+                    | "listing"
+            ) {
                 return Err(Error::Content);
             }
             if matches!(name, "script" | "style" | "title" | "textarea") {

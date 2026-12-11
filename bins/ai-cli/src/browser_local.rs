@@ -3,6 +3,7 @@ use ai_tool_broker::web_policy::browser::local_view::{
     Document, MAX_BUNDLE_BYTES, MAX_DOCUMENTS, MAX_FILE_BYTES, Page, Panel, RenderKind, digest,
     safe_path,
 };
+use crate::browser_receipt::Origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -74,7 +75,7 @@ fn linked(meta: &Metadata) -> bool {
     false
 }
 
-fn root(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn root(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(failure("absolute local browser root required"));
     }
@@ -95,7 +96,7 @@ fn root(path: &Path) -> io::Result<PathBuf> {
 
 /// Reviewed local root only. No path opened before every relative component
 /// is checked. Cooperative lab workspace, not a TOCTOU-hardened mount API.
-fn read_file(root: &Path, rel: &str, cap: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file(root: &Path, rel: &str, cap: usize) -> io::Result<Vec<u8>> {
     if !safe_path(rel) {
         return Err(failure("browser path is not a reviewed relative path"));
     }
@@ -216,6 +217,18 @@ enum Request {
     FindAll {
         query: String,
     },
+    ReceiptFragments {
+        tab: u64,
+        path: String,
+        sha256: String,
+        query: String,
+    },
+    ReceiptFragment {
+        tab: u64,
+        path: String,
+        sha256: String,
+        index: usize,
+    },
     StaticPreview {
         tab: u64,
         path: String,
@@ -300,6 +313,7 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
             frame
         }
         Reload { .. } => return Err("reload_requires_host"),
+        ReceiptFragments { .. } | ReceiptFragment { .. } => return Err("receipt_required"),
         Excerpt {
             tab,
             path,
@@ -336,7 +350,16 @@ pub fn session(
 }
 
 pub(crate) fn run_panel(
+    load: impl FnMut() -> io::Result<Panel>,
+    input: impl BufRead,
+    output: impl Write,
+) -> io::Result<()> {
+    run_panel_with_origin(load, None, input, output)
+}
+
+pub(crate) fn run_panel_with_origin(
     mut load: impl FnMut() -> io::Result<Panel>,
+    origin: Option<&Origin>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -372,7 +395,27 @@ pub(crate) fn run_panel(
                     panel.reload_from(fresh).map_err(|_| "reload_failed")?;
                     Ok(json!({"tab":tab,"path":path,"sha256":sha256,"reloaded":true}))
                 }
-                other => command(&mut panel, other),
+                Request::ReceiptFragments { tab, path, sha256, query } => {
+                    let origin = origin.ok_or("receipt_required")?;
+                    let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
+                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    origin.matches(&query)
+                }
+                Request::ReceiptFragment { tab, path, sha256, index } => {
+                    let origin = origin.ok_or("receipt_required")?;
+                    let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
+                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    origin.fragment(index)
+                }
+                Request::StaticPreview { .. } if origin.is_some() => Err("receipt_is_source_only"),
+                other => {
+                    let attach = matches!(&other, Request::Catalog | Request::Excerpt { .. });
+                    let mut data = command(&mut panel, other)?;
+                    if let Some(origin) = origin.filter(|_| attach) {
+                        data["origin"] = origin.metadata.clone();
+                    }
+                    Ok(data)
+                }
             });
         let invalidated = matches!(&result, Err("reload_failed"));
         let reply = match result {

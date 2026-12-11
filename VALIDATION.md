@@ -143,3 +143,7 @@ Pruebas offline escritas para framing HTTP estricto y rechazos del helper antes 
 ## F11 — HTML remoto y corrección CI
 
 CI 48817208141: Ubuntu verde; Windows compiló Rust/.NET y los negativos imprimieron PASS, pero el script devolvió el último exit 1 esperado. Se corrige con exit 0 explícito después de assertions y se aplica rustfmt del CI anterior a browser_owner/browser_remote. Añadidas pruebas de media y extracción exacta/rechazo, además de negativos del modo HTML. Nuevo CI pendiente; no se acredita acceso TLS público.
+
+## F11 — importación de recibos remotos en visor
+
+CI 48818329340 verde Windows/Ubuntu para HTML y texto; aplicado formato del CI general anterior a archivos F11. Añadidas pruebas Rust de importación, búsqueda, copia de cita, rechazo de alteraciones y recarga offline, además de smoke WinForms con recibo sintético. Nuevo CI pendiente; no se acredita autenticidad del recibo ni TLS público.

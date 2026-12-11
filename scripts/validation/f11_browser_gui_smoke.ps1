@@ -50,9 +50,25 @@ try {
     }
     & $shell @args
     if ($LASTEXITCODE -ne 0) { throw "Falló el fixture del visor gráfico: $LASTEXITCODE" }
+    $source = '<p>café</p>'
+    $sourceBytes = $utf8.GetBytes($source)
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceBytes)).ToLowerInvariant()
+    $fragmentDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes('café'))).ToLowerInvariant()
+    $receiptPath = Join-Path $scratch 'receipt.json'
+    $receipt = @{schema=1;type='reviewed_remote_html_source';trust='untrusted_data';media='text/html';url='https://example.com/a';
+        sha256=$digest;text=$source;http_bytes=$sourceBytes.Length+120;body_bytes=$sourceBytes.Length;transport_evidence=('1'*64);
+        extraction=@{status='lexical_source_only';more=$false;runs=@(@{text='café';start_byte=3;end_byte=8;sha256=$fragmentDigest})}}
+    [IO.File]::WriteAllText($receiptPath,(ConvertTo-Json -InputObject $receipt -Depth 8 -Compress),$utf8)
+    $receiptArgs = @('-NoLogo','-NoProfile','-STA','-File',$view,'-Cli',$cliPath,
+        '-CliSha256',(Get-FileHash -LiteralPath $cliPath -Algorithm SHA256).Hash.ToLowerInvariant(),
+        '-Root',$scratch,'-Receipt','receipt.json','-ReceiptSha256',
+        (Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant(),'-SmokeTest')
+    if ($PreviewHost) { $receiptArgs += @('-PreviewHost',$hostPath,'-PreviewHostSha256',$hostSha) }
+    & $shell @receiptArgs
+    if ($LASTEXITCODE -ne 0) { throw "Falló el fixture de recibo remoto: $LASTEXITCODE" }
 } finally {
     # This directory and its three files were created solely by the fixture.
-    foreach ($name in @('page.html','notes.md','visual.html','bundle.json')) {
+    foreach ($name in @('page.html','notes.md','visual.html','bundle.json','receipt.json')) {
         $path = Join-Path $scratch $name
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }

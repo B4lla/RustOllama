@@ -2,10 +2,10 @@
 //! HTML parsing or authentication. Host must enforce transport and live
 //! policy independently, including while a blocking effect is in progress.
 mod source;
-pub use source::{SourceRun, SourceRuns};
 use super::{BodyBudget, Error as PolicyError, RemotePolicy};
 use crate::{Action, Approval, Policy, Request, Scope};
 use sha2::{Digest, Sha256};
+pub use source::{SourceRun, SourceRuns};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},

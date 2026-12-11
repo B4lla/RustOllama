@@ -7,9 +7,11 @@ function Start-LocalBrowserSession {
     param(
         [Parameter(Mandatory)][string]$Cli,
         [Parameter(Mandatory)][string]$CliSha256,
-        [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
+        [Parameter(Mandatory, ParameterSetName='Bundle')][Parameter(Mandatory, ParameterSetName='Receipt')][string]$Root,
         [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
         [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
+        [Parameter(Mandatory, ParameterSetName='Receipt')][string]$Receipt,
+        [Parameter(Mandatory, ParameterSetName='Receipt')][string]$ReceiptSha256,
         [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
         [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
         [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
@@ -21,7 +23,8 @@ function Start-LocalBrowserSession {
     if (-not $IsWindows -or $PSVersionTable.PSVersion.Major -lt 7) {
         throw 'El visor gráfico de laboratorio requiere Windows y PowerShell 7.'
     }
-    $reviewedHash = if ($PSCmdlet.ParameterSetName -ne 'Bundle') { $SourceSha256 } else { $ManifestSha256 }
+    $reviewedHash = if ($PSCmdlet.ParameterSetName -eq 'Receipt') { $ReceiptSha256 }
+        elseif ($PSCmdlet.ParameterSetName -ne 'Bundle') { $SourceSha256 } else { $ManifestSha256 }
     if ($Cli -cnotmatch '^[A-Za-z]:[\\/]' -or $CliSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $reviewedHash -cnotmatch '^[a-f0-9]{64}$') {
         throw 'Indica la ruta local absoluta del CLI y los dos hashes SHA-256 revisados.'
@@ -55,6 +58,8 @@ function Start-LocalBrowserSession {
             $ServerPid.ToString($culture),$ServerStartedUtcTicks.ToString($culture),$Verifier,$VerifierSha256)
     } elseif ($PSCmdlet.ParameterSetName -eq 'Localhost') {
         @('browser','localhost-session',$LocalPort.ToString([Globalization.CultureInfo]::InvariantCulture),$Route,$SourceSha256)
+    } elseif ($PSCmdlet.ParameterSetName -eq 'Receipt') {
+        @('browser','remote-receipt-session',$Root,$Receipt,$ReceiptSha256)
     } else {
         @('browser','session',$Root,$Manifest,$ManifestSha256)
     }

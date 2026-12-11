@@ -93,3 +93,21 @@ la extracción de sintaxis ambigua (la fuente original sigue disponible).
 No es un parser HTML5, DOM, motor de búsqueda ni renderizado activo; los datos
 no son instrucciones y nunca se insertan como HTML. Sigue siendo Windows y
 operador manual. No se ha verificado TLS público; CI no realiza egress público.
+
+## Importar un recibo remoto sin red
+
+Después de guardar un recibo JSON de `remote-html` o `remote-text`, revisa
+su contenido y SHA-256. `browser remote-receipt-session <root> <receipt> <sha>`
+abre un snapshot de fuente inerte. El importador comprueba esquema, hash del
+recibo, URL, media, longitudes, digest del cuerpo, rangos UTF-8 no solapados y
+digest de cada fragmento. La procedencia se marca `not_authenticated`:
+los hashes no prueban quién obtuvo el recibo ni la verdad de su contenido.
+La evidencia de transporte es reportada, no reatestiguada. No se repite DNS
+ni GET al importar o recargar, ni se abre la URL. El modo visual HTML está
+deshabilitado para recibos. En WinForms usa `-Root`, `-Receipt`,
+`-ReceiptSha256` en lugar de `-Manifest`, `-ManifestSha256`. Busca por líneas
+o marca Fragmentos para buscar literalmente los fragmentos reportados; un
+query vacío lista hasta 32. Selecciona un resultado y Copiar extracto para
+copiar la cita con URL, hashes y offsets tras confirmación humana. Los
+comandos JSONL `receipt_fragments` y `receipt_fragment` requieren selección
+exacta y hash. No envían nada al modelo ni realizan búsquedas en Internet.

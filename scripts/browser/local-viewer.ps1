@@ -3,9 +3,11 @@
 param(
     [Parameter(Mandatory)][string]$Cli,
     [Parameter(Mandatory)][string]$CliSha256,
-    [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
+    [Parameter(Mandatory, ParameterSetName='Bundle')][Parameter(Mandatory, ParameterSetName='Receipt')][string]$Root,
     [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
     [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
+    [Parameter(Mandatory, ParameterSetName='Receipt')][string]$Receipt,
+    [Parameter(Mandatory, ParameterSetName='Receipt')][string]$ReceiptSha256,
     [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
     [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
     [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
@@ -29,7 +31,8 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$fromLocalhost = $PSCmdlet.ParameterSetName -ne 'Bundle'
+$fromReceipt = $PSCmdlet.ParameterSetName -eq 'Receipt'
+$fromLocalhost = $PSCmdlet.ParameterSetName -in @('Localhost','OwnedLocalhost')
 $verifyLocalOwner = $PSCmdlet.ParameterSetName -eq 'OwnedLocalhost'
 if ($verifyLocalOwner -and (-not $PreviewHost -or $ServerStartedUtcTicks -le 0)) {
     throw 'La verificación del propietario requiere un host revisado y una hora de inicio válida.'
@@ -45,6 +48,10 @@ if ($fromLocalhost) {
         $sessionArgs.Verifier = $PreviewHost
         $sessionArgs.VerifierSha256 = $PreviewHostSha256
     }
+} elseif ($fromReceipt) {
+    $sessionArgs.Root = $Root
+    $sessionArgs.Receipt = $Receipt
+    $sessionArgs.ReceiptSha256 = $ReceiptSha256
 } else {
     $sessionArgs.Root = $Root
     $sessionArgs.Manifest = $Manifest
@@ -62,6 +69,7 @@ $script:previewQuarantined = $false
 $script:previewTimer = $null
 $script:catalogHashes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $script:currentPath = $null
+$script:receiptOrigin = $null
 
 function Request([hashtable]$request) {
     $reply = Invoke-LocalBrowserRequest $script:session $request
@@ -90,7 +98,7 @@ function Button($bar, [string]$label, [scriptblock]$action) {
 
 function UpdatePreviewButton {
     $script:previewButton.Enabled = [bool]$PreviewHost -and -not $script:previewQuarantined -and $null -ne $script:tab -and $null -eq $script:preview
-    $script:visualButton.Enabled = $script:previewButton.Enabled -and $script:currentPath -and $script:currentPath.EndsWith('.html', [StringComparison]::Ordinal)
+    $script:visualButton.Enabled = -not $fromReceipt -and $script:previewButton.Enabled -and $script:currentPath -and $script:currentPath.EndsWith('.html', [StringComparison]::Ordinal)
 }
 
 function OpenPreview {
@@ -216,8 +224,17 @@ function MoveSource([bool]$NewTab) {
 
 function FindSource {
     $script:hits.Items.Clear()
-    if ([string]::IsNullOrWhiteSpace($script:query.Text)) { return }
-    if ($script:allSources.Checked) {
+    if ([string]::IsNullOrWhiteSpace($script:query.Text) -and -not ($fromReceipt -and $script:fragmentMode.Checked)) { return }
+    if ($fromReceipt -and $script:fragmentMode.Checked) {
+        if ($null -eq $script:tab) { return }
+        $matches = Request @{op='receipt_fragments';tab=$script:tab;path=$script:currentPath;
+            sha256=$script:catalogHashes[$script:currentPath];query=$script:query.Text}
+        foreach ($hit in $matches['hits']) {
+            [void]$script:hits.Items.Add([pscustomobject]@{Path=$script:currentPath;Line=[long]$hit['line'];
+                Index=[long]$hit['index'];Hash=[string]$hit['sha256'];Start=[long]$hit['start_byte'];End=[long]$hit['end_byte'];
+                Caption=('Fragmento {0} · línea {1}' -f ($hit['index']+1),$hit['line'])})
+        }
+    } elseif ($script:allSources.Checked) {
         $matches = Request @{ op = 'find_all'; query = $script:query.Text }
         foreach ($hit in $matches['hits']) {
             $path = [string]$hit['path']
@@ -238,6 +255,31 @@ function FindSource {
     $script:status.Text = 'Coincidencias por línea: {0}{1}. Selecciona una para ir a ella.' -f $script:hits.Items.Count, $tail
 }
 
+function CheckReceiptOrigin($origin) {
+    if (-not $fromReceipt) { return }
+    foreach ($key in @('type','trust','authenticity','url','media','path','receipt_sha256','document_sha256','reported_transport_evidence','extraction_status','reported_more','fragment_count')) {
+        if ($origin[$key] -cne $script:receiptOrigin[$key]) { throw 'La procedencia del recibo no coincide.' }
+    }
+}
+
+function CurrentFragment {
+    $hit = $script:hits.SelectedItem
+    if (-not $fromReceipt -or $null -eq $hit -or $null -eq $hit.PSObject.Properties['Index'] -or
+        $hit.Path -cne $script:currentPath) { throw 'Selecciona un fragmento del recibo.' }
+    $f = Request @{op='receipt_fragment';tab=$script:tab;path=$script:currentPath;
+        sha256=$script:catalogHashes[$script:currentPath];index=$hit.Index}
+    CheckReceiptOrigin $f['origin']
+    $bytes = [Text.UTF8Encoding]::new($false,$true).GetBytes([string]$f['text'])
+    if ($f['type'] -cne 'imported_remote_fragment' -or $f['trust'] -cne 'untrusted_data' -or
+        $f['index'] -ne $hit.Index -or $f['start_byte'] -ne $hit.Start -or $f['end_byte'] -ne $hit.End -or
+        $f['line'] -ne $hit.Line -or $bytes.Length -lt 1 -or $bytes.Length -gt 8192 -or
+        $hit.End - $hit.Start -ne $bytes.Length -or $f['excerpt_sha256'] -cne $hit.Hash -or
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $hit.Hash) {
+        throw 'El fragmento no coincide con la selección revisada.'
+    }
+    return $f
+}
+
 function CurrentExcerpt {
     if ($null -eq $script:tab -or -not $script:currentPath) { throw 'No hay una página seleccionada.' }
     $count = [Math]::Min($script:pageSize, $script:total - $script:page + 1)
@@ -255,11 +297,12 @@ function CurrentExcerpt {
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $excerpt['excerpt_sha256']) {
         throw 'La integridad del extracto no coincide.'
     }
+    if ($fromReceipt) { CheckReceiptOrigin $excerpt['origin'] }
     return $excerpt
 }
 
 function CopyExcerpt {
-    $excerpt = CurrentExcerpt
+    $excerpt = if ($fromReceipt -and $script:fragmentMode.Checked) { CurrentFragment } else { CurrentExcerpt }
     $answer = [System.Windows.Forms.MessageBox]::Show($script:form,
         'Copiará bytes originales (pueden incluir contenido no visible o sensible) y su procedencia al portapapeles. No se enviará a la IA.',
         'Copiar extracto revisado', 'YesNo', 'Warning')
@@ -297,14 +340,22 @@ try {
     $split.Panel1.Controls.Add($left)
 
     $label = Control Label
-    $label.Text = if ($verifyLocalOwner) { 'Localhost · proceso verificado' }
+    $label.Text = if ($fromReceipt) { 'Recibo remoto · offline' }
+        elseif ($verifyLocalOwner) { 'Localhost · proceso verificado' }
         elseif ($fromLocalhost) { 'Fuente revisada · localhost' } else { 'Archivos revisados · offline' }
     $label.TextAlign = 'MiddleLeft'
     $left.Controls.Add($label, 0, 0)
     $script:catalog = Control ListBox
     $script:catalog.AccessibleName = 'Catálogo de archivos revisados'
     $left.Controls.Add($script:catalog, 0, 1)
-    foreach ($d in (Request @{ op = 'catalog' })['documents']) {
+    $catalog = Request @{op='catalog'}
+    if ($fromReceipt) {
+        $script:receiptOrigin = $catalog['origin']
+        if ($script:receiptOrigin['authenticity'] -cne 'not_authenticated' -or
+            $script:receiptOrigin['receipt_sha256'] -cne $ReceiptSha256) { throw 'Recibo no revisado.' }
+        $script:form.Text = 'RustOllama · Recibo offline (no autenticado) · ' + $script:receiptOrigin['url']
+    }
+    foreach ($d in $catalog['documents']) {
         [void]$script:catalog.Items.Add([string]$d['path'])
         $script:catalogHashes.Add([string]$d['path'], [string]$d['sha256'])
     }
@@ -391,6 +442,13 @@ try {
     $script:allSources.Text = 'Todo el lote'
     $script:allSources.AutoSize = $true
     [void]$search.Controls.Add($script:allSources)
+    $script:fragmentMode = New-Object System.Windows.Forms.CheckBox
+    $script:fragmentMode.Text = 'Fragmentos'
+    $script:fragmentMode.AutoSize = $true
+    $script:fragmentMode.Visible = $fromReceipt
+    $script:fragmentMode.Checked = $fromReceipt
+    $script:fragmentMode.Add_CheckedChanged({ $script:hits.Items.Clear() })
+    [void]$search.Controls.Add($script:fragmentMode)
     $script:copyExcerpt = Button $search 'Copiar extracto' { UiAction { CopyExcerpt } }
     $script:query.Add_KeyDown({
         param($sender, $eventArgs)
@@ -449,7 +507,29 @@ try {
         Write-Output 'PASS: native viewer to owned WebView2 and profile cleanup'
     }
 
-    if ($SmokeTest -and $fromLocalhost) {
+    if ($SmokeTest -and $fromReceipt) {
+        if ($script:catalog.Items.Count -ne 1 -or $script:catalog.Items[0] -cne 'remote.html' -or
+            $script:receiptOrigin['url'] -cne 'https://example.com/a') { throw 'Catálogo remoto incorrecto.' }
+        $script:catalog.SelectedIndex = 0
+        MoveSource $true
+        if ($script:visualButton.Enabled -or -not $script:doc.ReadOnly -or $script:doc.DetectUrls) {
+            throw 'El recibo debe permanecer fuente inerte.'
+        }
+        $script:query.Text = 'café'
+        FindSource
+        if ($script:hits.Items.Count -ne 1) { throw 'No se encontró el fragmento remoto.' }
+        $script:hits.SelectedIndex = 0
+        $f = CurrentFragment
+        if ($f['text'] -cne 'café' -or $f['origin']['authenticity'] -cne 'not_authenticated') {
+            throw 'La cita no conserva bytes y procedencia.'
+        }
+        $script:fragmentMode.Checked = $false
+        $excerpt = CurrentExcerpt
+        if ($excerpt['origin']['url'] -cne 'https://example.com/a') { throw 'Falta procedencia en el extracto.' }
+        ReloadSource
+        Write-Output 'PASS: offline remote receipt, fragment search, citation and reload through WinForms'
+        if ($PreviewHost) { TestOwnedPreview }
+    } elseif ($SmokeTest -and $fromLocalhost) {
         if ($script:catalog.Items.Count -ne 1 -or $script:catalog.Items[0] -cne $Route) {
             throw 'El recorrido localhost requiere una única fuente revisada.'
         }

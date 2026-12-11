@@ -4,8 +4,8 @@
 #[cfg(any(windows, test))]
 mod framing {
     use crate::browser_local::failure;
-    use std::io;
     use ai_tool_broker::web_policy::fetch::Media;
+    use std::io;
 
     pub const MAX_BODY: usize = 256 * 1024;
     pub const MAX_HEADER: usize = 8192;
@@ -116,7 +116,13 @@ mod framing {
             let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 8\r\n\r\n<p>x</p>";
             assert_eq!(source_body(wire, Media::Html)?, b"<p>x</p>");
             assert!(source_body(wire, Media::Plain).is_err());
-            assert!(source_body(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx", Media::Html).is_err());
+            assert!(
+                source_body(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx",
+                    Media::Html
+                )
+                .is_err()
+            );
             Ok(())
         }
 
@@ -277,8 +283,18 @@ mod operator {
         Ok(bytes)
     }
 
-    pub fn run(url: &OsStr, exe: &OsStr, sha: &OsStr, html: bool, mut out: impl Write) -> io::Result<()> {
-        let media = if html { f::Media::Html } else { f::Media::Plain };
+    pub fn run(
+        url: &OsStr,
+        exe: &OsStr,
+        sha: &OsStr,
+        html: bool,
+        mut out: impl Write,
+    ) -> io::Result<()> {
+        let media = if html {
+            f::Media::Html
+        } else {
+            f::Media::Plain
+        };
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() || io::stdout().is_terminal() {
             return Err(failure(
                 "remote-text requires interactive stdin/stderr and redirected stdout",
@@ -311,8 +327,9 @@ mod operator {
         reviewed_exe(exe, sha)?;
         let revision = digest(b"f11-human-remote-source-v2");
         let start = Instant::now();
-        let mut fetch = f::Fetch::new_for(&remote, scope, url.to_owned(), revision, 0, 120_000, media)
-            .map_err(lab_error)?;
+        let mut fetch =
+            f::Fetch::new_for(&remote, scope, url.to_owned(), revision, 0, 120_000, media)
+                .map_err(lab_error)?;
         eprintln!("Reviewed media: {}", media.mime());
         let (dns, policy) = approve(&mut fetch, &remote, revision, start)?;
         fetch
@@ -368,7 +385,16 @@ mod operator {
         let result = helper(
             exe,
             sha,
-            &[if html { "--remote-html-get" } else { "--remote-get" }, host, &address.to_string(), &target],
+            &[
+                if html {
+                    "--remote-html-get"
+                } else {
+                    "--remote-get"
+                },
+                host,
+                &address.to_string(),
+                &target,
+            ],
             MAX_HTTP,
         );
         let wire = match result {
@@ -387,7 +413,11 @@ mod operator {
             evidence: evidence(&get, b"headers", &wire),
             peer,
             status: 200,
-            kind: if html { f::ResponseKind::HtmlUtf8 } else { f::ResponseKind::PlainUtf8 },
+            kind: if html {
+                f::ResponseKind::HtmlUtf8
+            } else {
+                f::ResponseKind::PlainUtf8
+            },
             transport_verified: true,
         };
         fetch

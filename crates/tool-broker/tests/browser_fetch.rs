@@ -510,7 +510,8 @@ fn html_media_and_exact_source_citations() {
     let p = remote();
     let mut x = f::Fetch::new_for(&p, scope(), URL.into(), P, 0, 100, f::Media::Html).unwrap();
     let i = get(&mut x, &p, 1, 2);
-    x.response(&p, P, 2, response(&i, f::ResponseKind::HtmlUtf8, 200, 3)).unwrap();
+    x.response(&p, P, 2, response(&i, f::ResponseKind::HtmlUtf8, 200, 3))
+        .unwrap();
     let body = b"<p>A &amp; B</p><script>hidden</script><!-- secret --><p>End</p>";
     x.chunk(&p, P, 3, &i, body.len() as u64, body).unwrap();
     let f::Progress::Document(doc) = x.finish(&p, P, 4, &i, [4; 32], true).unwrap() else {
@@ -519,9 +520,15 @@ fn html_media_and_exact_source_citations() {
     assert_eq!(doc.media(), f::Media::Html);
     assert_eq!(doc.text().as_bytes(), body);
     let runs = doc.html_source_runs().unwrap();
-    assert_eq!(runs.runs.iter().map(|r| r.text).collect::<Vec<_>>(), ["A &amp; B", "End"]);
+    assert_eq!(
+        runs.runs.iter().map(|r| r.text).collect::<Vec<_>>(),
+        ["A &amp; B", "End"]
+    );
     for run in runs.runs {
-        assert_eq!(&body[run.citation.start..run.citation.end], run.text.as_bytes());
+        assert_eq!(
+            &body[run.citation.start..run.citation.end],
+            run.text.as_bytes()
+        );
         assert_eq!(run.citation.content_sha256, doc.sha256());
         assert_eq!(run.citation.final_url, URL);
     }
@@ -544,8 +551,10 @@ fn html_source_extraction_declines_ambiguous_markup_without_losing_source() {
     ] {
         let mut x = f::Fetch::new_for(&p, scope(), URL.into(), P, 0, 100, f::Media::Html).unwrap();
         let i = get(&mut x, &p, 1, 2);
-        x.response(&p, P, 2, response(&i, f::ResponseKind::HtmlUtf8, 200, 3)).unwrap();
-        x.chunk(&p, P, 3, &i, body.len() as u64, body.as_bytes()).unwrap();
+        x.response(&p, P, 2, response(&i, f::ResponseKind::HtmlUtf8, 200, 3))
+            .unwrap();
+        x.chunk(&p, P, 3, &i, body.len() as u64, body.as_bytes())
+            .unwrap();
         let f::Progress::Document(doc) = x.finish(&p, P, 4, &i, [4; 32], true).unwrap() else {
             panic!("document");
         };
