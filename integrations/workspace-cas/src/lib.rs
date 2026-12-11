@@ -1,11 +1,14 @@
 //! Integration of F04 workspace checkpoints with F03 SharedCas.
-//! Compiles only after PR #5's shared-cas-lab API is present.
+//! Requires PR #5's shared-cas-lab API; integration still uncompiled.
 //! Trusted local use; supplied scope is not authentication.
 use ai_model_store::{Error as CasError, shared::{SharedCas, Scope, RefKey,
     Namespace, Payload, Limits, Snapshot}};
-use ai_workspace::{digest, CheckpointManifest, CheckpointStore, Error, ProjectSession,
-    RestoreReview, RestoreReceipt, Result, Structure, StructureEntry, Workspace,
-    review_restore, restore_checkpoint};
+use ai_workspace::{
+    CheckpointAudit, CheckpointManifest, CheckpointMetadataDelta, CheckpointStore,
+    Error, MetadataCheckpointReview, ProjectSession, RestoreReceipt, RestoreReview,
+    Result, Structure, StructureEntry, Workspace, audit_checkpoint, audit_restored_checkpoint,
+    compare_checkpoint_manifests, digest, inspect_checkpoint, restore_checkpoint, review_restore,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, io::Read, path::Path};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -237,12 +240,21 @@ pub struct CaptureOptions {
 fn capture_with(root:&Path,options:CaptureOptions,source:impl FnOnce(&mut Adapter)->Result<CheckpointManifest>)
     ->Result<CheckpointHandle> {
     let mut a=Adapter::capture(root,options.scope,&options.tag,options.created_ms,options.limits)?;
-    let manifest=source(&mut a)?;
-    let Mode::Capture(c)=&a.mode else{return Err(Error::Conflict);};
-    let handle=c.handle.clone().ok_or(Error::InvalidCheckpoint)?;
-    if manifest.id()?!=handle.manifest_sha256{return Err(Error::InvalidCheckpoint);}
-    a.finish()?;
-    Ok(handle)
+    let result = (|| {
+        let manifest = source(&mut a)?;
+        let Mode::Capture(c) = &a.mode else { return Err(Error::Conflict); };
+        let handle = c.handle.clone().ok_or(Error::InvalidCheckpoint)?;
+        if manifest.id()? != handle.manifest_sha256 {
+            return Err(Error::InvalidCheckpoint);
+        }
+        Ok(handle)
+    })();
+    // Always attempt an orderly close, even after a failed capture.
+    // Never auto-retire live attempt refs or replay an uncertain effect.
+    let closed = a.finish();
+    let result = result?;
+    closed?;
+    Ok(result)
 }
 
 /// Caller supplies a trusted local CAS root and an already-authorized
@@ -260,18 +272,111 @@ pub fn capture_session(project:&ProjectSession,root:&Path,options:CaptureOptions
     capture_with(root,options,|a|project.create_checkpoint(expected,true,a))
 }
 
-pub fn review(root:&Path,scope:Scope,handle:&CheckpointHandle,destination:&Path)->Result<RestoreReview> {
-    let mut a=Adapter::restore(root,scope,handle)?;
-    let result=review_restore(&mut a,&handle.manifest_sha256,destination)?;
-    a.finish()?;
+/// Capture V2 or V3 through the same CAS namespace and snapshot mechanism.
+/// Check the exact metadata review before opening CAS, then check it again
+/// during capture. No new schema, object format or retention authority.
+pub fn capture_workspace_metadata(
+    workspace: &Workspace,
+    root: &Path,
+    options: CaptureOptions,
+    review: &MetadataCheckpointReview,
+    confirmed: bool,
+) -> Result<CheckpointHandle> {
+    preflight(&workspace.structure()?, &review.structure_sha256, confirmed)?;
+    let fresh = if review.directory_modified.is_some() {
+        workspace.review_tree_metadata_checkpoint()?
+    } else {
+        workspace.review_metadata_checkpoint()?
+    };
+    if fresh != *review {
+        return Err(Error::Conflict);
+    }
+    capture_with(root, options, |a| workspace.create_metadata_checkpoint(review, true, a))
+}
+
+pub fn capture_session_metadata(
+    project: &ProjectSession,
+    root: &Path,
+    options: CaptureOptions,
+    review: &MetadataCheckpointReview,
+    confirmed: bool,
+) -> Result<CheckpointHandle> {
+    preflight(&project.structure()?, &review.structure_sha256, confirmed)?;
+    let fresh = if review.directory_modified.is_some() {
+        project.review_tree_metadata_checkpoint()?
+    } else {
+        project.review_metadata_checkpoint()?
+    };
+    if fresh != *review {
+        return Err(Error::Conflict);
+    }
+    capture_with(root, options, |a| project.create_metadata_checkpoint(review, true, a))
+}
+
+/// Scope is supplied by the already-authorized host. Read one exact active
+/// snapshot at a time; even errors attempt an orderly CAS close.
+/// A close failure after an effect is uncertain, not a rollback signal.
+fn with_reader<T>(
+    root: &Path,
+    scope: Scope,
+    handle: &CheckpointHandle,
+    operation: impl FnOnce(&mut Adapter) -> Result<T>,
+) -> Result<T> {
+    let mut a = Adapter::restore(root, scope, handle)?;
+    let result = operation(&mut a);
+    let closed = a.finish();
+    let result = result?;
+    closed?;
     Ok(result)
+}
+
+/// Metadata only; snapshot identity/membership and manifest bytes verified.
+pub fn inspect(root: &Path, scope: Scope, handle: &CheckpointHandle) -> Result<CheckpointManifest> {
+    with_reader(root, scope, handle, |a| inspect_checkpoint(a, &handle.manifest_sha256))
+}
+
+/// Verify all unique CAS payloads against the exact manifest.
+pub fn audit(root: &Path, scope: Scope, handle: &CheckpointHandle) -> Result<CheckpointAudit> {
+    with_reader(root, scope, handle, |a| audit_checkpoint(a, &handle.manifest_sha256))
+}
+
+/// Audit a caller-authorized isolated restored tree, including V2/V3 times.
+/// Reads manifest, not object payloads; never modifies the target.
+pub fn audit_materialized(
+    root: &Path, scope: Scope, handle: &CheckpointHandle, destination: &Path,
+) -> Result<CheckpointAudit> {
+    with_reader(root, scope, handle, |a| audit_restored_checkpoint(a, &handle.manifest_sha256, destination))
+}
+
+/// Load immutable manifests sequentially because SharedCas owns an exclusive
+/// local lock. Both reads enforce the same supplied scope. No claim of an
+/// atomic multi-snapshot observation or live availability after the reads.
+pub fn compare(
+    root: &Path, scope: Scope, before: &CheckpointHandle, after: &CheckpointHandle,
+) -> Result<CheckpointMetadataDelta> {
+    let first = inspect(root, scope.clone(), before)?;
+    let second = inspect(root, scope, after)?;
+    compare_checkpoint_manifests(&first, &second)
+}
+
+pub fn workspace_changes_since(
+    workspace: &Workspace, root: &Path, scope: Scope, handle: &CheckpointHandle,
+) -> Result<CheckpointMetadataDelta> {
+    with_reader(root, scope, handle, |a| workspace.metadata_changes_since_checkpoint(a, &handle.manifest_sha256))
+}
+
+pub fn session_changes_since(
+    project: &ProjectSession, root: &Path, scope: Scope, handle: &CheckpointHandle,
+) -> Result<CheckpointMetadataDelta> {
+    with_reader(root, scope, handle, |a| project.metadata_changes_since_checkpoint(a, &handle.manifest_sha256))
+}
+
+pub fn review(root:&Path,scope:Scope,handle:&CheckpointHandle,destination:&Path)->Result<RestoreReview> {
+    with_reader(root, scope, handle, |a| review_restore(a, &handle.manifest_sha256, destination))
 }
 
 pub fn restore(root:&Path,scope:Scope,handle:&CheckpointHandle,review:&RestoreReview,
     confirmed:bool)->Result<RestoreReceipt> {
     if !confirmed||review.checkpoint!=handle.manifest_sha256{return Err(Error::Conflict);}
-    let mut a=Adapter::restore(root,scope,handle)?;
-    let result=restore_checkpoint(&mut a,review,true)?;
-    a.finish()?;
-    Ok(result)
+    with_reader(root, scope, handle, |a| restore_checkpoint(a, review, true))
 }

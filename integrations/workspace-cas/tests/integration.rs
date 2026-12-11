@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used,clippy::expect_used)]
 use ai_model_store::shared::{SharedCas,Scope,Limits};
 use ai_workspace::{Workspace,ProjectSessions};
-use ai_workspace_cas::{capture_workspace,capture_session,review,restore,CaptureOptions,MAX_OBJECTS};
+use ai_workspace_cas::{
+    capture_workspace, capture_session, capture_workspace_metadata, capture_session_metadata,
+    review, restore, inspect, audit, audit_materialized, compare, workspace_changes_since,
+    session_changes_since, CaptureOptions, MAX_OBJECTS,
+};
 use std::{fs,path::PathBuf};
 use tokio::runtime::Builder;
 
@@ -102,4 +106,120 @@ fn released_snapshot_cannot_restore() {
         s.close().await.unwrap();
     });
     assert!(review(&f.cas,f.scope(),&h,&f.target).is_err());
+}
+
+fn set_mtime(path: &std::path::Path, seconds: u64) {
+    fs::OpenOptions::new().write(true).open(path).unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+}
+
+#[test]
+fn metadata_capture_audit_restore_and_compare_use_existing_cas() {
+    let f = Fixture::new();
+    let w = f.open();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    let first = capture_workspace_metadata(&w, &f.cas, f.options(),
+        &w.review_metadata_checkpoint().unwrap(), true).unwrap();
+    let m = inspect(&f.cas, f.scope(), &first).unwrap();
+    assert_eq!(m.version, 2);
+    assert_eq!(m.id().unwrap(), first.manifest_sha256);
+    let a = audit(&f.cas, f.scope(), &first).unwrap();
+    assert_eq!(a.unique_objects, 2);
+    assert_eq!(a.modified_files, 3);
+
+    set_mtime(&f.root.join("copy"), 1_700_000_002);
+    let mut options = f.options();
+    options.tag = "attempt_2".into();
+    options.created_ms = 2;
+    let second = capture_workspace_metadata(&w, &f.cas, options,
+        &w.review_metadata_checkpoint().unwrap(), true).unwrap();
+    let delta = compare(&f.cas, f.scope(), &first, &second).unwrap();
+    assert!(delta.structure.changes.is_empty());
+    assert_eq!(delta.files.as_ref().unwrap()[0].path, "copy");
+    assert_eq!(workspace_changes_since(&w, &f.cas, f.scope(), &first).unwrap(), delta);
+
+    let r = review(&f.cas, f.scope(), &first, &f.target).unwrap();
+    restore(&f.cas, f.scope(), &first, &r, true).unwrap();
+    assert_eq!(audit_materialized(&f.cas, f.scope(), &first, &f.target).unwrap(), a);
+    set_mtime(&f.target.join("copy"), 1_700_000_004);
+    assert!(audit_materialized(&f.cas, f.scope(), &first, &f.target).is_err());
+}
+
+#[test]
+fn stale_metadata_review_never_writes_cas_references() {
+    let f = Fixture::new();
+    let w = f.open();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    let r = w.review_metadata_checkpoint().unwrap();
+    set_mtime(&f.root.join("copy"), 1_700_000_002);
+    assert!(capture_workspace_metadata(&w, &f.cas, f.options(), &r, true).is_err());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut cas = SharedCas::open(&f.cas).await.unwrap();
+        assert_eq!(cas.maintenance_inventory().await.unwrap().live_refs, 0);
+        cas.close().await.unwrap();
+    });
+}
+
+#[test]
+fn session_metadata_capture_blocks_dirty_buffers_but_comparison_is_read_only() {
+    let f = Fixture::new();
+    let mut sessions = ProjectSessions::default();
+    sessions.open_folder("p", &f.root, &f.control).unwrap();
+    let p = sessions.project_mut("p").unwrap();
+    let r = p.review_metadata_checkpoint().unwrap();
+    let h = capture_session_metadata(p, &f.cas, f.options(), &r, true).unwrap();
+    let b = p.open_buffer("copy").unwrap();
+    p.edit("copy", &b.text_sha256, "unsaved".into()).unwrap();
+    let mut options = f.options();
+    options.tag = "attempt_2".into();
+    options.created_ms = 2;
+    assert!(capture_session_metadata(p, &f.cas, options, &r, true).is_err());
+    let delta = session_changes_since(p, &f.cas, f.scope(), &h).unwrap();
+    assert!(delta.structure.changes.is_empty());
+    assert!(delta.files.unwrap().is_empty());
+    assert_eq!(p.buffer_view("copy").unwrap().text, "unsaved");
+}
+
+#[test]
+fn inspection_audit_and_comparison_fail_wrong_scope_or_released_snapshot() {
+    let f = Fixture::new();
+    let w = f.open();
+    let rev = w.structure().unwrap().structure_sha256;
+    let h = capture_workspace(&w, &f.cas, f.options(), &rev, true).unwrap();
+    let mut other = f.scope();
+    other.project = Some("other".into());
+    assert!(inspect(&f.cas, other.clone(), &h).is_err());
+    assert!(audit(&f.cas, other.clone(), &h).is_err());
+    assert!(compare(&f.cas, other, &h, &h).is_err());
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut cas = SharedCas::open(&f.cas).await.unwrap();
+        let snapshot = cas.snapshot(&f.scope(), &h.cas_snapshot_id).await.unwrap();
+        cas.release_snapshot(&f.scope(), &snapshot, 2, true).await.unwrap();
+        cas.close().await.unwrap();
+    });
+    assert!(inspect(&f.cas, f.scope(), &h).is_err());
+    assert!(audit(&f.cas, f.scope(), &h).is_err());
+    assert!(compare(&f.cas, f.scope(), &h, &h).is_err());
+}
+
+#[test]
+fn v3_manifest_roundtrip_and_v1_metadata_coverage() {
+    let f = Fixture::new();
+    let w = f.open();
+    let old = capture_workspace(&w, &f.cas, f.options(), &w.structure().unwrap().structure_sha256, true).unwrap();
+    let mut options = f.options();
+    options.tag = "attempt_2".into();
+    options.created_ms = 2;
+    let h = capture_workspace_metadata(&w, &f.cas, options,
+        &w.review_tree_metadata_checkpoint().unwrap(), true).unwrap();
+    let m = inspect(&f.cas, f.scope(), &h).unwrap();
+    assert_eq!(m.version, 3);
+    assert_eq!(m.directory_modified.unwrap().len(), 2);
+    assert_eq!(audit(&f.cas, f.scope(), &h).unwrap().modified_directories, 2);
+    let d = compare(&f.cas, f.scope(), &old, &h).unwrap();
+    assert!(d.structure.changes.is_empty());
+    assert!(d.files.is_none() && d.directories.is_none());
 }
