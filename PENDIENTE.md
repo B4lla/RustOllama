@@ -476,3 +476,5 @@ F14 Linux: Platform opt-in compone PTY+cgroup+journal+Panel, prepare/resume/gran
 F14: ruta local tipada supervisor/host/Platform para tecla y resize, preflight y grant exactos y fallo conservador; pendiente conexión al worker con autenticación de evento nativo y UI, AtomicLauncher real. No compilar/pruebas por petición explícita.
 
 F14: ruta de eventos locales Worker/Control/Dispatcher/Endpoint/Service conectada, broker de gesto exacto por defecto deniega, secuencia separada y sin frame de terminal. Helper Linux opt-in compone platform/daemon; faltan implementaciones reales AtomicLauncher, origen de eventos autenticado, Painter GUI y broker. No compilar/pruebas por petición explícita.
+
+F14: broker Linux de admisión por UID/PID de kernel y proceso/ejecutable fijado, recibos aleatorios, aprobación exacta con plazo, revocación y secuencia de evento. Falta NativeUi real con origen de gesto confiable, AtomicLauncher, GUI y autenticación proveedor. Desarrollo sin compilación/pruebas.

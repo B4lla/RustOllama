@@ -184,3 +184,6 @@ mod tests{
         assert_eq!(fs::read(&p).unwrap(),b"replacement");
     }
 }
+
+/// Process-pinned admission and human approval broker for trusted UI integration.
+pub mod broker;

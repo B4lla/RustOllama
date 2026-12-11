@@ -158,3 +158,5 @@ F14 Linux platform composition implemented; no tests/build executed by request. 
 F14 supervisor local typed terminal action path implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/local-supervisor-input.md.
 
 F14 local daemon terminal event routing and Linux composition helper implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/local-daemon-input.md.
+
+F14 process-pinned broker implemented; no builds/tests executed by request. See docs/evidence/f14-claude-ipc-wire/process-pinned-broker.md.
