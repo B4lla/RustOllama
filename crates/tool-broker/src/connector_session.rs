@@ -9,7 +9,7 @@ use crate::{Approval,Decision,Policy,Request,connector_http as http,
 use std::{future::Future,net::{IpAddr,Ipv4Addr}};
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Expired,Stale,Random,OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error)}
+pub enum Error{Denied,Expired,Stale,Random,Discovery(crate::oauth_discovery::Error),OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error)}
 type Result<T>=std::result::Result<T,Error>;
 /// Callback belongs to the authenticated host/UI. It must return a fresh
 /// exact Approval only after genuine user consent. Never synthesize Ask
@@ -235,4 +235,90 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     if work.is_err(){batch.abandon(last).map_err(Error::OAuth)?;}
     let local=book.finish_revocation(binding,&batch,last).map_err(Error::OAuth)?;
     Ok(Disconnected{local,remote_requested,statuses:batch.statuses()})
+}
+
+
+/// Explicitly registered public client and chosen issuer, obtained from
+/// trusted host configuration. These are not provider credentials.
+/// Neither a discovered issuer nor a seed profile grants network access.
+pub struct DiscoverySelection<'a>{
+    pub issuer:&'a str,
+    pub client_id:&'a str,
+    pub scopes:Vec<String>,
+}
+struct DiscoveryClock{last:u64,deadline:u64,blocked:bool}
+impl DiscoveryClock{
+    fn observe(&mut self,host:&mut impl Host)->Option<u64>{
+        if self.blocked{return None;}
+        let Some(now)=host.current().filter(|n|*n>=self.last&&*n<self.deadline)else{
+            self.blocked=true;return None;
+        };
+        self.last=now;Some(now)
+    }
+    fn now(&mut self,host:&mut impl Host)->Result<u64>{self.observe(host).ok_or(Error::Expired)}
+    fn remaining(&mut self,host:&mut impl Host)->Result<std::time::Duration>{
+        let now=self.now(host)?;
+        Ok(std::time::Duration::from_millis(self.deadline-now))
+    }
+}
+async fn discover_document<H,C,F>(session:&mut crate::oauth_discovery::Session,scope:&crate::Scope,
+    remote:&RemotePolicy,policy:&Policy,clock:&mut DiscoveryClock,host:&mut H,mut cancel:F)->Result<()>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    let t=clock.now(host)?;
+    let fetch=session.next(scope,t).map_err(Error::Discovery)?;
+    let description=format!("Review {:?} OAuth metadata for {}",fetch.kind(),fetch.url());
+    let stage=ask(host,policy,fetch.request(),&description,clock.deadline)?;
+    clock.now(host)?;
+    let dns=http::metadata_dns(remote,&fetch).map_err(Error::Http)?;
+    let a=ask(host,policy,dns.request(),&format!("Resolve reviewed metadata host for {}",fetch.url()),clock.deadline)?;
+    let t=clock.now(host)?;
+    let auth=policy.authorize(dns.request(),Some(a),t).map_err(|_|Error::Denied)?;
+    let remaining=clock.remaining(host)?;
+    let answers=tokio::time::timeout(remaining,http::resolve(dns,auth,t,cancel()))
+        .await.map_err(|_|Error::Expired)?.map_err(Error::Http)?;
+    let selected=answers.iter().find_map(|ip|match ip{IpAddr::V4(v)=>Some(*v),_=>None})
+        .ok_or(Error::Denied)?;
+    clock.now(host)?;
+    let req=http::metadata_get(remote,&fetch,&answers,selected).map_err(Error::Http)?;
+    let get=ask(host,policy,&req,&format!("GET reviewed metadata {} via {selected}:443",fetch.url()),clock.deadline)?;
+    let remaining=clock.remaining(host)?;
+    tokio::time::timeout(remaining,http::fetch_metadata(remote,session,fetch,scope,
+        &answers,selected,policy,stage,get,||clock.observe(host),cancel()))
+        .await.map_err(|_|Error::Expired)?.map_err(Error::Http)?;
+    clock.now(host)?;Ok(())
+}
+/// Discover metadata for an exact installed connector. Resource and issuer
+/// each get stage, DNS and HTTPS approvals. A named issuer not advertised
+/// by the live resource fails closed; no automatic registration, OIDC
+/// fallback, browser launch or token exchange. The caller must keep the
+/// authenticated host fence and supply the reviewed existing client ID.
+/// This read-only discovery does not bypass a provider setup blocker.
+pub async fn discover_oauth_metadata<H,C,F>(manager:&ConnectorManager,binding:&oauth::Binding,
+    entry:&Entry,selection:DiscoverySelection<'_>,remote:&RemotePolicy,policy:&Policy,
+    deadline:u64,host:&mut H,host_authorized:bool,mut cancel:F)->Result<oauth::Metadata>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    if !host_authorized{return Err(Error::Denied);}
+    installed(manager,binding,entry)?;
+    // A built-in ID must not impersonate a different endpoint/config.
+    if super::marketplace_catalog::initial::profile(&entry.key.id).is_some(){
+        super::marketplace_catalog::initial::matches(entry).map_err(|_|Error::Stale)?;
+    }
+    let now=clock(host,deadline)?;
+    if deadline.checked_sub(now).is_none_or(|d|d==0||d>300_000){return Err(Error::Expired);}
+    let mut time=DiscoveryClock{last:now,deadline,blocked:false};
+    let scope=&binding.scope;
+    let mut session=crate::oauth_discovery::Session::start(scope.clone(),entry,fresh()?,now,deadline,true)
+        .map_err(Error::Discovery)?;
+    discover_document(&mut session,scope,remote,policy,&mut time,host,&mut cancel).await?;
+    let t=time.now(host)?;
+    if !session.issuers(scope,t).map_err(Error::Discovery)?.iter().any(|i|i==selection.issuer){
+        return Err(Error::Denied);
+    }
+    // Choice was explicitly supplied by the host; the next stage request
+    // binds the resource document and issuer URL and requires separate Ask.
+    session.choose(scope,selection.issuer,t,true).map_err(Error::Discovery)?;
+    discover_document(&mut session,scope,remote,policy,&mut time,host,&mut cancel).await?;
+    let t=time.now(host)?;
+    installed(manager,binding,entry)?;
+    session.finish(scope,entry,selection.client_id,selection.scopes,t,true).map_err(Error::Discovery)
 }

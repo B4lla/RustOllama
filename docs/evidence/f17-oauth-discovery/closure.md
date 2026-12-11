@@ -11,3 +11,7 @@ cargo test --locked -p ai-tool-broker --features mcp-http-lab --test oauth_disco
 cargo test --locked -p ai-tool-broker --all-features
 ```
 Pendientes interoperabilidad completa RFC/MCP, vault/daemon/UI, validación TLS, registro/refresh efectivo, legacy y revocación remota.
+
+## Consumidor foreground de descubrimiento OAuth
+
+connector_session::discover_oauth_metadata enlaza instalación/binding exactos, Session de metadata, selección host explícita de issuer/client_id/scopes y transporte HTTPS existente. Dos documentos, tres aprobaciones por documento (stage, DNS, GET), timeout global acotado y reloj que bloquea retroceso/revocación. Los IDs iniciales se contrastan con draft local exacto. No registro dinámico ni OIDC fallback, no credencial ni conexión activa; devuelve Metadata para la revisión posterior de browser/PKCE, sin saltarse requisitos de proveedor. Host productivo/journal/registro real siguen pendientes. Sin ejecución de red, compilación ni validación manual.
