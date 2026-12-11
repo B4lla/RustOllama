@@ -1,0 +1,38 @@
+name: PR21 lockfile reconciliation
+on:
+  push:
+    branches: [integration/pr21-lock-repair]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - area: F20
+            ref: 35b7624fe80992198e228f7e40a846e5ad9fdd92
+          - area: F23
+            ref: 04364b4b164b7bc826244b61aaae453f55604400
+          - area: F22
+            ref: 82db27b54d4436b7dc607d7317f2908469ecd63b
+    name: Resolve ${{ matrix.area }} lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Resolve missing workspace edges without upgrading unrelated pins
+        env:
+          CARGO_TERM_COLOR: never
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          cargo +1.85.1 metadata --format-version 1 --all-features > /dev/null
+          cargo +1.85.1 metadata --locked --format-version 1 --all-features > /dev/null
+          git diff --stat -- Cargo.lock
+          echo BEGIN_RESOLVED_LOCKFILE
+          cat Cargo.lock
+          echo END_RESOLVED_LOCKFILE
