@@ -269,7 +269,15 @@ impl DurableBroker {
     pub(crate) fn emergency_stop(&mut self) -> Vec<Grant> {
         self.poisoned = true;
         let _ = self.broker.set_available(self.broker.now, false, false);
+        self.signal_stops();
         self.broker.stop_required()
+    }
+    pub(crate) fn signal_stops(&self) {
+        if let Some(flight) = &self.flight {
+            if self.poisoned || !self.broker.available || self.broker.phase(&flight.grant) != Some(Phase::Dispatched) {
+                flight.stop.request();
+            }
+        }
     }
     pub(crate) fn check_pair<B: OsStore>(&self, vault: &DurableVault<B>) -> Result<(), JournalError> {
         if !vault.owner_matches(&self.journal.owner) || self.installation() != vault.installation() {
@@ -328,6 +336,7 @@ impl DurableBroker {
         Ok(())
     }
     async fn persist(&mut self) -> Result<(), JournalError> {
+        self.signal_stops();
         self.poisoned = true;
         self.revision = self.journal.save(self.revision,
             &Checkpoint::capture(&self.broker, &self.epochs, self.hold.clone())).await?;
@@ -368,7 +377,9 @@ impl DurableBroker {
 
     pub fn revalidate(&mut self, now: u64, d: &Dispatch, live: &Live) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
-        Ok(self.broker.revalidate(now, d, live)?)
+        let result = self.broker.revalidate(now, d, live);
+        self.signal_stops();
+        Ok(result?)
     }
 
     /// Bridge to the durable vault. Record the dependency before touching
@@ -470,16 +481,19 @@ impl DurableBroker {
     // Tighten (never extend) the execution deadline using local host proof
     // and slot expiry. Maintenance can observe it while the effect runs.
     fn limit_flight(&mut self, now: u64, d: &Dispatch, deadline: u64) -> Result<u64, JournalError> {
-        let deadline = deadline.min(d.deadline_ms());
-        if now >= deadline || self.flight.is_some() { return Err(JournalError::Busy); }
+        if self.flight.is_some() { return Err(JournalError::Busy); }
         let entry = self.broker.entries.get_mut(&d.grant().id).ok_or(JournalError::Broker(Error::Stale))?;
+        let deadline = deadline.min(d.deadline_ms()).min(entry.live_deadline)
+            .min(entry.effect_deadline.unwrap_or(d.deadline_ms()));
+        if now >= deadline { return Err(JournalError::Busy); }
         entry.effect_deadline = Some(entry.effect_deadline.unwrap_or(deadline).min(deadline));
         entry.live_deadline = entry.live_deadline.min(deadline);
         Ok(deadline)
     }
 
     fn register_flight(&mut self, now: u64, d: &Dispatch, deadline: u64,
-        expected: super::supervised::Expected, launched: Result<Hash, super::supervised::LaunchError>)
+        expected: super::supervised::Expected, launched: Result<Hash, super::supervised::LaunchError>,
+        stop: super::supervised::StopSource)
         -> Result<super::supervised::Ticket, JournalError> {
         let handle = match launched {
             Ok(handle) if valid(handle) => handle,
@@ -488,7 +502,7 @@ impl DurableBroker {
                 return Err(JournalError::Recovery);
             }
         };
-        let flight = super::supervised::Flight { grant: d.grant(), handle, deadline_ms: deadline, expected };
+        let flight = super::supervised::Flight { grant: d.grant(), handle, deadline_ms: deadline, expected, stop };
         let ticket = flight.ticket();
         self.flight = Some(flight);
         Ok(ticket)
@@ -505,8 +519,9 @@ impl DurableBroker {
         if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
             return Err(JournalError::Busy);
         }
-        let launched = supervisor.launch(&d.grant(), &prepared);
-        self.register_flight(now, d, deadline, super::supervised::Expected::Git, launched)
+        let (stop, control) = super::supervised::StopSource::pair(deadline);
+        let launched = supervisor.launch(&d.grant(), &prepared, control);
+        self.register_flight(now, d, deadline, super::supervised::Expected::Git, launched, stop)
     }
 
     pub(crate) async fn launch_connector<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
@@ -517,9 +532,10 @@ impl DurableBroker {
         self.broker.revalidate(now, d, live)?;
         let prepared = super::connector_adapter::prepare(now, d, request, host).map_err(|_| JournalError::Broker(Error::Denied))?;
         let deadline = self.limit_flight(now, d, slot_deadline.min(host.valid_until_ms))?;
+        let (stop, control) = super::supervised::StopSource::pair(deadline);
         let mut launched = None;
         self.use_vault_secret_inner(vault, now, d, live, |secret| {
-            let result = supervisor.launch(&d.grant(), &prepared, secret);
+            let result = supervisor.launch(&d.grant(), &prepared, secret, control);
             let ok = result.as_ref().is_ok_and(|handle| valid(*handle));
             launched = Some(result);
             if ok { Ok(()) } else { Err(()) }
@@ -527,7 +543,7 @@ impl DurableBroker {
         // The vault helper revalidates Live. Restore the tightened limit.
         self.limit_flight(now, d, deadline)?;
         self.register_flight(now, d, deadline, super::supervised::Expected::Connector,
-            launched.ok_or(JournalError::Recovery)?)
+            launched.ok_or(JournalError::Recovery)?, stop)
     }
 
     pub(crate) fn launch_native(&mut self, now: u64, d: &Dispatch, live: &Live, request: &[u8],
@@ -541,8 +557,9 @@ impl DurableBroker {
         if self.hold.as_ref().is_some_and(|h| h.vault_use) || !self.broker.claim_local_secret(now, d)? {
             return Err(JournalError::Busy);
         }
-        let launched = supervisor.launch(&d.grant(), &prepared, request);
-        self.register_flight(now, d, deadline, super::supervised::Expected::Native(prepared), launched)
+        let (stop, control) = super::supervised::StopSource::pair(deadline);
+        let launched = supervisor.launch(&d.grant(), &prepared, request, control);
+        self.register_flight(now, d, deadline, super::supervised::Expected::Native(prepared), launched, stop)
     }
 
     /// The supervisor reports a typed terminal event. Correlation failure,
@@ -552,10 +569,13 @@ impl DurableBroker {
         ticket: super::supervised::Ticket, event: super::supervised::Observation) -> Result<Outcome, JournalError> {
         use super::supervised::{Expected, Terminal};
         self.same_live(&d.grant())?;
-        self.broker.revalidate(now, d, live)?;
+        let validation = self.broker.revalidate(now, d, live);
+        self.signal_stops();
+        validation?;
         let flight = self.flight.as_ref().ok_or(JournalError::Recovery)?;
         if flight.grant != d.grant() || !flight.matches(&ticket, &event) || now >= flight.deadline_ms {
             self.broker.interrupt(now, &d.grant())?;
+            self.signal_stops();
             return Err(JournalError::Broker(Error::Evidence));
         }
         let flight = self.flight.take().ok_or(JournalError::Recovery)?;
@@ -679,12 +699,16 @@ impl DurableBroker {
 
     pub fn interrupt(&mut self, now: u64, grant: &Grant) -> Result<(), JournalError> {
         self.healthy()?;
-        Ok(self.broker.interrupt(now, grant)?)
+        let result = self.broker.interrupt(now, grant);
+        self.signal_stops();
+        Ok(result?)
     }
 
     pub fn advance(&mut self, now: u64) -> Result<(), JournalError> {
         self.healthy()?;
-        Ok(self.broker.advance(now)?)
+        let result = self.broker.advance(now);
+        self.signal_stops();
+        Ok(result?)
     }
 
     pub async fn reconcile_live(&mut self, now: u64, grant: &Grant, evidence: EvidenceId, confirmed: bool,
@@ -792,6 +816,7 @@ impl DurableBroker {
         }
         // Do not write an external anchor/SQLite on every idle timer tick.
         // Clock advances in memory; durable effects persist their clock.
+        self.signal_stops();
         if new_count != 0 { self.persist().await?; }
         let deferred = self.hold.is_some() || vault.pending().is_some();
         if !deferred {

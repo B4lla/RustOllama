@@ -334,7 +334,7 @@ impl Broker {
             self.transition(d.grant.id,Phase::Unknown,None,None)?;return Err(err);
         }
         let e=self.entries.get_mut(&d.grant.id).ok_or(Error::State)?;
-        e.live_deadline=live.valid_until_ms.min(d.deadline_ms);
+        e.live_deadline=live.valid_until_ms.min(d.deadline_ms).min(e.effect_deadline.unwrap_or(d.deadline_ms));
         e.observed_ms=live.observed_ms;e.live_evidence=live.evidence.clone();
         Ok(())
     }

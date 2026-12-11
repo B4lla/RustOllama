@@ -68,6 +68,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Servicio host de credenciales | Journals anclados, flujo tipado, mantenimiento Tokio y shutdown/stop | 5 tests SQLx escritos; integración daemon/lease/OS/anchor/supervisor reales pendiente |
 | Recuperación coordinada | Plan revision-bound, hold/intent correlacionados, cuarentena y servicio suspendido | 5 tests SQLx escritos; supervisor físico, anchor/OS y validación pendientes |
 | Supervisión split-phase | Launch breve, ticket/terminal correlacionados, deadline, revocación entre fases | 5 tests SQLx escritos; supervisor físico y pruebas Git/native/Windows pendientes |
+| Cancelación local | Tokio watch por ejecución, deadline efectivo y señal de parada | 4 tests nuevos/fixtures ampliados; cancelación física y validación pendientes |
 | Otros proveedores / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |

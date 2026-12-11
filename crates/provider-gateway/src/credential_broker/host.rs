@@ -128,7 +128,9 @@ impl<B: OsStore> Service<B> {
         self.verify().await?;
         self.admit(now, d.access())?;
         let deadline = self.vault.current_deadline(&d.access().credential, now).ok_or(JournalError::Vault)?;
-        Ok(self.broker.launch_git(now, d, live, repo, request, host, deadline, supervisor)?)
+        let result = self.broker.launch_git(now, d, live, repo, request, host, deadline, supervisor);
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn launch_connector(&mut self, now: u64, d: &Dispatch, live: &Live, request: &connector_adapter::Request,
         host: &connector_adapter::HostObservation, supervisor: &mut impl supervised::ConnectorSupervisor)
@@ -136,14 +138,18 @@ impl<B: OsStore> Service<B> {
         self.verify().await?;
         self.admit(now, d.access())?;
         let deadline = self.vault.current_deadline(&d.access().credential, now).ok_or(JournalError::Vault)?;
-        Ok(self.broker.launch_connector(&mut self.vault, now, d, live, request, host, deadline, supervisor).await?)
+        let result = self.broker.launch_connector(&mut self.vault, now, d, live, request, host, deadline, supervisor).await;
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn launch_native(&mut self, now: u64, d: &Dispatch, live: &Live, request: &[u8],
         host: &native_adapter::HostObservation, supervisor: &mut impl supervised::NativeSupervisor)
         -> Result<supervised::Ticket, Error> {
         self.verify().await?;
         self.admit(now, d.access())?;
-        Ok(self.broker.launch_native(now, d, live, request, host, supervisor)?)
+        let result = self.broker.launch_native(now, d, live, request, host, supervisor);
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn accept_terminal(&mut self, now: u64, d: &Dispatch, live: &Live, ticket: supervised::Ticket,
         event: supervised::Observation) -> Result<Outcome, Error> {
@@ -199,19 +205,27 @@ impl<B: OsStore> Service<B> {
     }
     pub async fn revoke_account(&mut self, now: u64, account: &AccountKey) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
-        Ok(self.broker.revoke_account(now, account).await?)
+        let result = self.broker.revoke_account(now, account).await;
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn revoke_node(&mut self, now: u64, node: Hash) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
-        Ok(self.broker.revoke_node(now, node).await?)
+        let result = self.broker.revoke_node(now, node).await;
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn revoke_job(&mut self, now: u64, job: &JobId) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
-        Ok(self.broker.revoke_job(now, job).await?)
+        let result = self.broker.revoke_job(now, job).await;
+        self.broker.signal_stops();
+        Ok(result?)
     }
     pub async fn interrupt(&mut self, now: u64, grant: &Grant) -> Result<(), Error> {
         self.verify().await?;
-        Ok(self.broker.interrupt(now, grant)?)
+        let result = self.broker.interrupt(now, grant);
+        self.broker.signal_stops();
+        Ok(result?)
     }
     /// Stop request acceptance is not evidence that effects have stopped.
     /// Only the trusted host/operator may reconcile with fresh evidence.
@@ -219,13 +233,16 @@ impl<B: OsStore> Service<B> {
         effects_resolved: bool, zero_additional_cost: bool) -> Result<(), Error> {
         self.verify().await?;
         self.broker.reconcile_live(now, grant, evidence, confirmed, effects_resolved, zero_additional_cost).await?;
+        self.broker.signal_stops();
         self.broker.close_dispatch(&mut self.vault, grant).await?;
         self.git_outcome = None;
         Ok(())
     }
     pub async fn set_available(&mut self, now: u64, available: bool, confirmed: bool) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
-        Ok(self.broker.set_available(now, available, confirmed).await?)
+        let result = self.broker.set_available(now, available, confirmed).await;
+        self.broker.signal_stops();
+        Ok(result?)
     }
 
     async fn tick(&mut self, now: u64, warning_ms: u64) -> Result<maintenance::Report, Error> {

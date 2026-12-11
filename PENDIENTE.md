@@ -139,6 +139,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F12a/F19e servicio host serializado con journals anclados/owner/installation, verificación previa, flujo de operaciones y mantenimiento Tokio/shutdown/stop; cinco tests SQLx escritos, no ejecutados.
 - [x] F12a/F19e recuperación coordinada offline con plan revision-bound, correlación hold/intent y suspensión/ revocación antes de cuarentena; completar exige slot actual y outcome Git. Cinco tests SQLx escritos, no ejecutados.
 - [x] F12a/F19e supervisión split-phase Git/connector/native, ticket lineal, terminal exacto, deadline y revocación entre inicio y resultado; cinco tests SQLx escritos, no ejecutados.
+- [x] F12a/F19e canal cancelación Tokio por flight, deadline efectivo y señal inmediata, cobertura Git/native split y ampliación connector; cuatro tests nuevos, no ejecutados.
 - [ ] F12a/F19e implementar supervisors físicos y stop concurrente real F05/F13/F14/F19, pruebas split Git/native y Windows; retirar rutas sync de producto.
 - [ ] F12a/F19e conectar Service/maintain al daemon bajo lease F01 real y supervisores/IPC F05/F19; verificar backend OS/anchor y recuperación antes de habilitar en producto.
 - [ ] F12a/F19e conectar store monotónico autenticado externo, lease F01 y scheduler/supervisor reales, recuperación administrativa de mismatch sin rollback.
