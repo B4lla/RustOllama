@@ -179,6 +179,8 @@ impl Conversation {
         }
         Ok(())
     }
+    // Keep host clock, identity and sequence explicit at this boundary.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_frame(
         &mut self,
         h: &Harness,
@@ -340,6 +342,7 @@ impl Conversation {
         let Content::Question { key: q, .. } = &b.content else {
             return Err(Error::Question.into());
         };
+        let q = q.as_ref();
         if self
             .delivery_route
             .as_ref()

@@ -71,6 +71,7 @@ impl Store {
         let Content::Question { key: q, spec } = &b.content else {
             return Err(Error::Question);
         };
+        let q = q.as_ref();
         let (r, status, version, values) = h
             .question()
             .filter(|(r, ..)| &r.key == q)
@@ -106,6 +107,7 @@ impl Store {
         let Content::Question { key: q, .. } = &b.content else {
             return Err(Error::Question.into());
         };
+        let q = q.as_ref();
         Ok(h.answer_question(
             elapsed_ms,
             questions::Update {

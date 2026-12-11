@@ -499,7 +499,7 @@ pub struct Key {
 pub enum Content {
     Visual(Body),
     Question {
-        key: questions::Key,
+        key: Box<questions::Key>,
         spec: questions::Spec,
     },
 }
@@ -709,7 +709,7 @@ impl Store {
             }
             let p = Proposal::parse(raw)?;
             let fingerprint = p.body.fingerprint()?;
-            if p.provenance.needs_evidence() != !p.evidence.is_empty() {
+            if p.provenance.needs_evidence() == p.evidence.is_empty() {
                 return Err(Error::Reference);
             }
             let mut evidence = Vec::new();
@@ -843,7 +843,7 @@ impl Store {
             || self
                 .blocks
                 .values()
-                .any(|b| matches!(&b.content,Content::Question{key,..} if key==q))
+                .any(|b| matches!(&b.content,Content::Question{key,..} if key.as_ref()==q))
         {
             return Err(Error::Conflict);
         }
@@ -863,7 +863,7 @@ impl Store {
             provenance: Provenance::Proposal,
             evidence: vec![],
             content: Content::Question {
-                key: q.clone(),
+                key: Box::new(q.clone()),
                 spec: request.spec.clone(),
             },
             fallback,
@@ -884,7 +884,7 @@ impl Store {
             return Err(Error::Question);
         };
         Ok(h.question().is_some_and(|(r, status, _, _)| {
-            &r.key == q
+            &r.key == q.as_ref()
                 && status == questions::Status::Pending
                 && elapsed_ms >= r.created_ms
                 && elapsed_ms < r.expires_ms

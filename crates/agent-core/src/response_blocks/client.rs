@@ -282,6 +282,7 @@ impl ClientSession {
                         "evidence":b.evidence.iter().map(|e|e.as_str()).collect::<Vec<_>>(),
                         "checked":c.checked(&key,user).ok()}),
                     Content::Question { key: q, spec } => {
+                        let q = q.as_ref();
                         let live = c.question(&key, user, h, now).ok();
                         let historical = h.question_history().iter().find(|x| &x.key == q);
                         let expired = h

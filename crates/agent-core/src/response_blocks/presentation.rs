@@ -75,6 +75,7 @@ impl Conversation {
             {
                 let form = match &block.content {
                     Content::Question { key, .. } => {
+                        let key = key.as_ref();
                         if let Ok(view) = self.question(&block.key, user, h, now) {
                             Some(FormState::Live(view))
                         } else {
@@ -124,6 +125,8 @@ impl Conversation {
         let literal = self.copy(key, user, kind).map_err(CopyError::Block)?;
         clipboard.write_text(&literal)
     }
+    // The consumer provides a bounded, explicit sort/filter/page request.
+    #[allow(clippy::too_many_arguments)]
     pub fn table_rows(
         &self,
         key: &Key,
@@ -165,6 +168,7 @@ impl Conversation {
         let Content::Question { key: q, .. } = &b.content else {
             return Err(Error::Question.into());
         };
+        let q = q.as_ref();
         // Check before touching the harness clock or cancelling anything.
         if !h.question().is_some_and(|(r, ..)| &r.key == q) {
             return Err(Error::Stale.into());

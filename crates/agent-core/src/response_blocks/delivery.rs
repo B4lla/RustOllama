@@ -131,6 +131,7 @@ impl Conversation {
         let Content::Question { key: q, .. } = &b.content else {
             return Err(Error::Question.into());
         };
+        let q = q.as_ref();
         let (r, status, version, _) = h
             .question()
             .filter(|(r, ..)| &r.key == q)
@@ -209,6 +210,7 @@ impl Conversation {
         let Content::Question { key: q, .. } = &block.content else {
             return Err(Error::Question.into());
         };
+        let q = q.as_ref();
         if h.state() != RunState::Model
             || h.delivery_in_progress
             || h.turn.is_some()

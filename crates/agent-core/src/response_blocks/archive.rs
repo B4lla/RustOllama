@@ -172,7 +172,7 @@ fn validate(w: &Wire) -> Result<(), Error> {
             } => {
                 body.fingerprint()?;
                 if original_evidence.len() > 32
-                    || original_provenance.needs_evidence() != !original_evidence.is_empty()
+                    || original_provenance.needs_evidence() == original_evidence.is_empty()
                     || original_evidence.iter().any(|e| !id(e))
                     || original_evidence.iter().collect::<BTreeSet<_>>().len()
                         != original_evidence.len()
