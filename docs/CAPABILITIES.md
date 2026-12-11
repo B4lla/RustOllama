@@ -60,6 +60,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autoridad durable de credenciales | Singleton CAS, revocaciones persistidas, épocas y evidencia, hold global de dispatch, bridge vault | 4 tests SQLx escritos; integración F01, ancla, backend y validación pendientes |
 | Redacción de diagnóstico privado | Captura acotada, supresión por defecto, patrones conocidos, bridge durable | 8 tests escritos; no garantiza detección universal ni autorización de salida remota, sin ejecución |
 | Recibo remoto de credenciales | Wire finito, hash/longitud, entrega lineal tras cierre y revalidación | 6 tests SQLx escritos; mTLS y envío real, artefactos y consumidores pendientes |
+| Consumidor Git de credenciales | Target HTTPS/refs tipados, digests, plan clone/fetch/PR, dispatch one-shot | 5 tests escritos; proceso/GCM/SSH/API/egress reales y push pendientes |
 | Otros proveedores / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |

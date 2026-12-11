@@ -257,6 +257,9 @@ impl DurableBroker {
     pub async fn use_vault_secret<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
         live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
+        if self.broker.entries.get(&d.grant().id).is_some_and(|e| e.local_secret_claimed) {
+            return Err(JournalError::Busy);
+        }
         let hold = self.hold.as_mut().ok_or(JournalError::Recovery)?;
         if hold.vault_use { return Err(JournalError::Busy); }
         hold.vault_use = true;
@@ -287,6 +290,39 @@ impl DurableBroker {
         self.broker.finish(now, d, result, live)?;
         // Retain hold until the consumer and (if used) vault are finalized.
         self.persist().await
+    }
+
+    /// One-shot principal-side Git dispatch. Only an authenticated host
+    /// registry may supply the resolved target and adapter observation.
+    /// The persisted dispatch hold already exists before the adapter call.
+    /// The caller must obtain a fresh clock/live observation to complete
+    /// the operation; no successful remote receipt is created here.
+    pub fn execute_git(&mut self, now: u64, d: &Dispatch, live: &Live,
+        repository: &super::git_adapter::Repository, request: &super::git_adapter::Request,
+        host: &super::git_adapter::HostObservation, adapter: &mut impl super::git_adapter::LocalGitAdapter)
+        -> Result<Outcome, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = match super::git_adapter::prepare(now, d, repository, request, host) {
+            Ok(p) => p,
+            Err(_) => {
+                self.broker.interrupt(now, &d.grant())?;
+                return Err(JournalError::Broker(Error::Denied));
+            }
+        };
+        if self.hold.as_ref().is_some_and(|h| h.vault_use) {
+            return Err(JournalError::Busy);
+        }
+        // Reuse the local one-shot effect latch: neither the Git adapter
+        // nor the secret consumer may start a second effect for this grant.
+        if !self.broker.claim_local_secret(now, d)? {
+            return Err(JournalError::Broker(Error::State));
+        }
+        let outcome = adapter.execute(&prepared);
+        if outcome == Outcome::Ambiguous {
+            self.broker.interrupt(now, &d.grant())?;
+        }
+        Ok(outcome)
     }
 
     /// Build a finite, non-secret wire projection and commit its exact

@@ -637,3 +637,124 @@ mod remote_result_tests {
         }
     }
 }
+
+mod git_adapter_tests {
+    use super::*;
+    use ai_provider_gateway::credential_broker::{git_adapter as git, journal as j, remote_result::Completion};
+    use sqlx::sqlite::SqlitePoolOptions;
+    async fn pool() -> sqlx::SqlitePool {
+        let p=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f12a-f19e-credential-broker/credential-journal-candidate.sql"))
+            .execute(&p).await.unwrap();
+        p
+    }
+    fn target() -> git::Repository { git::Repository::github("Example","Project").unwrap() }
+    fn fetch() -> git::Request {
+        git::Request::Fetch {branch:git::Branch::new("feature/demo").unwrap(),staging:[42;32]}
+    }
+    fn observation(a: &c::Access, staging: Option<c::Hash>) -> git::HostObservation {
+        let c::Operation::Git(g)=&a.operation else {panic!("git fixture")};
+        git::HostObservation {repository:g.repository,remote:g.remote,parameters:g.parameters,
+            account:a.credential.account.clone(),policy_revision:a.policy_revision,staging,observed_ms:1,valid_until_ms:100,
+            executable_verified:true,isolated_config:true,local_account_verified:true,exact_egress_verified:true,
+            process_tree_supervised:true,staging_verified:true}
+    }
+    async fn broker_with(p: &sqlx::SqlitePool) -> j::DurableBroker {
+        j::DurableBroker::initialize(j::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap()
+    }
+    async fn dispatch(b: &mut j::DurableBroker, a: &c::Access, l: &c::Live) -> c::Dispatch {
+        let r=b.review(1,a.clone(),l,ev("review"),20).unwrap();
+        let g=b.issue(2,r,l,[11;32],true,true).await.unwrap();
+        b.redeem(3,g,a.node,l).await.unwrap()
+    }
+    struct Adapter {calls:usize,outcome:c::Outcome}
+    impl git::LocalGitAdapter for Adapter {
+        fn execute(&mut self, p:&git::Prepared) -> c::Outcome {
+            self.calls+=1;
+            assert_eq!(p.account(),&account("git"));
+            match p.invocation() {
+                git::Invocation::Git {args,staging,fresh}=>{
+                    assert_eq!(*staging,[42;32]);
+                    assert!(args.contains(&"http.followRedirects=false".to_owned()));
+                    assert!(args.contains(&"https://github.com/example/project.git".to_owned()));
+                    assert!(args.contains(&"--no-recurse-submodules".to_owned()));
+                    if *fresh {assert!(args.contains(&"--bare".to_owned()));}
+                    else {assert!(args.contains(&"refs/heads/feature/demo:refs/rustollama/incoming/feature/demo".to_owned()));}
+                },
+                git::Invocation::GitHubPullRequest {path}=>assert_eq!(path,"/repos/example/project/pulls/18"),
+            }
+            self.outcome
+        }
+    }
+    #[test]
+    fn rejects_urls_injection_and_invalid_branches() {
+        for value in ["https://evil", "a@b", "..", "a/b", "-option", "a.git", "a%2fb"] {
+            assert!(git::Repository::github("owner",value).is_err());
+        }
+        for value in ["-option","HEAD","refs/heads/main","foo..bar","a/.hidden","a.lock","a//b","a:b","a@{1}","a*"] {
+            assert!(git::Branch::new(value).is_err());
+        }
+        assert_eq!(target().https_url(),"https://github.com/example/project.git");
+    }
+
+    #[tokio::test]
+    async fn executes_only_exact_reviewed_fetch_once_and_completes_receipt() {
+        let p=pool().await;let mut b=broker_with(&p).await;let repo=target();let req=fetch();
+        let mut a=access();a.operation=c::Operation::Git(req.operation(&repo).unwrap());let l=live(&a);
+        let host=observation(&a,Some([42;32]));let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+        let mut adapter=Adapter{calls:0,outcome:c::Outcome::Completed};
+        assert_eq!(b.execute_git(4,&d,&l,&repo,&req,&host,&mut adapter),Ok(c::Outcome::Completed));
+        assert!(b.execute_git(5,&d,&l,&repo,&req,&host,&mut adapter).is_err());
+        assert_eq!(adapter.calls,1);
+        let receipt=b.complete_remote(6,d,ev("result"),Completion{outcome:c::Outcome::Completed,
+            tokens:None,zero_additional_cost:true,effects_resolved:true},&l).await.unwrap();
+        b.release(&g).await.unwrap();
+        assert_eq!(b.publish_remote(7,receipt,a.node,&l).unwrap(),br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn wrong_target_staging_account_or_host_proof_never_executes() {
+        for case in 0..5 {
+            let p=pool().await;let mut b=broker_with(&p).await;let repo=target();let req=fetch();
+            let mut a=access();a.operation=c::Operation::Git(req.operation(&repo).unwrap());let l=live(&a);
+            let mut host=observation(&a,Some([42;32]));let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+            let mut adapter=Adapter{calls:0,outcome:c::Outcome::Completed};
+            let wrong_repo=git::Repository::github("example","other").unwrap();
+            match case {
+                1=>host.staging=Some([43;32]),
+                2=>host.account=account("other"),
+                3=>host.isolated_config=false,
+                4=>host.valid_until_ms=4,
+                _=>{},
+            }
+            assert!(b.execute_git(4,&d,&l,if case==0 {&wrong_repo}else{&repo},&req,&host,&mut adapter).is_err());
+            assert_eq!(adapter.calls,0);assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn clone_pr_and_ambiguous_result_are_typed() {
+        for req in [git::Request::Clone{branch:git::Branch::new("develop").unwrap(),staging:[42;32]},
+                    git::Request::PullRequestRead{number:18}] {
+            let p=pool().await;let mut b=broker_with(&p).await;let repo=target();
+            let mut a=access();a.operation=c::Operation::Git(req.operation(&repo).unwrap());let l=live(&a);
+            let staging=if matches!(&req,git::Request::Clone{..}){Some([42;32])}else{None};
+            let host=observation(&a,staging);let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+            let mut adapter=Adapter{calls:0,outcome:c::Outcome::Ambiguous};
+            assert_eq!(b.execute_git(4,&d,&l,&repo,&req,&host,&mut adapter),Ok(c::Outcome::Ambiguous));
+            assert_eq!(adapter.calls,1);assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn push_is_not_enabled_by_review_alone() {
+        let p=pool().await;let mut b=broker_with(&p).await;let repo=target();let req=fetch();
+        let mut a=access();let mut op=req.operation(&repo).unwrap();
+        op.action=c::GitAction::Push;op.push_precondition=Some([91;32]);
+        a.operation=c::Operation::Git(op);let l=live(&a);
+        let host=observation(&a,Some([42;32]));let d=dispatch(&mut b,&a,&l).await;
+        let mut adapter=Adapter{calls:0,outcome:c::Outcome::Completed};
+        assert!(b.execute_git(4,&d,&l,&repo,&req,&host,&mut adapter).is_err());
+        assert_eq!(adapter.calls,0);
+    }
+}
