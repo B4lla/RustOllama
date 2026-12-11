@@ -101,9 +101,9 @@ impl PendingReceipt {
             }
             Operation::Native(op) => {
                 if !completion.zero_additional_cost
-                    || !completion
+                    || completion
                         .tokens
-                        .is_some_and(|tokens| tokens <= op.max_tokens)
+                        .is_none_or(|tokens| tokens > op.max_tokens)
                 {
                     return Err(Error::Budget);
                 }

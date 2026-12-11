@@ -678,7 +678,7 @@ mod vault_tests {
 
 mod durable_vault_tests {
     use super::*;
-    use ai_provider_gateway::credential_vault::{self as v, OsStore as _, journal as j};
+    use ai_provider_gateway::credential_vault::{self as v, journal as j};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -3219,40 +3219,37 @@ mod durable_vault_tests {
             self.signal.clone()
         }
 
-        fn collect_terminal(
+        async fn collect_terminal(
             &mut self,
             grant: c::Grant,
             handle: c::Hash,
-        ) -> impl std::future::Future<Output = Result<c::supervised::Observation, c::host::Error>> + '_
-        {
-            async move {
-                if let Some(wait) = &mut self.ready {
-                    (&mut *wait).await.map_err(|_| c::host::Error::Recovery)?;
-                }
-                self.ready = None;
-                if self.mode == 1 {
-                    return Err(c::host::Error::Recovery);
-                }
-                let stopped = *self.stopped.borrow()
-                    || self
-                        .launch
-                        .control
-                        .as_ref()
-                        .is_some_and(|control| control.stop_requested());
-                Ok(c::supervised::Observation {
-                    grant,
-                    handle: if self.mode == 2 { [74; 32] } else { handle },
-                    terminal: c::supervised::Terminal::Connector {
-                        outcome: if stopped {
-                            c::Outcome::Ambiguous
-                        } else {
-                            c::Outcome::Completed
-                        },
-                        effects_resolved: !stopped,
-                        zero_additional_cost: !stopped,
-                    },
-                })
+        ) -> Result<c::supervised::Observation, c::host::Error> {
+            if let Some(wait) = &mut self.ready {
+                (&mut *wait).await.map_err(|_| c::host::Error::Recovery)?;
             }
+            self.ready = None;
+            if self.mode == 1 {
+                return Err(c::host::Error::Recovery);
+            }
+            let stopped = *self.stopped.borrow()
+                || self
+                    .launch
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.stop_requested());
+            Ok(c::supervised::Observation {
+                grant,
+                handle: if self.mode == 2 { [74; 32] } else { handle },
+                terminal: c::supervised::Terminal::Connector {
+                    outcome: if stopped {
+                        c::Outcome::Ambiguous
+                    } else {
+                        c::Outcome::Completed
+                    },
+                    effects_resolved: !stopped,
+                    zero_additional_cost: !stopped,
+                },
+            })
         }
     }
     fn managed(mode: u8, ready: Option<tokio::sync::oneshot::Receiver<()>>) -> ManagedCollector {

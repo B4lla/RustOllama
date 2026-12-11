@@ -559,7 +559,7 @@ pub fn audit_checkpoint(store: &mut impl CheckpointStore, id: &str) -> Result<Ch
         let content = store.get_object(&hash, *bytes as usize)?;
         verify_object(entry, &content)?;
     }
-    Ok(audit_summary(id, &manifest)?)
+    audit_summary(id, &manifest)
 }
 
 /// Compare two manifests of the same original workspace. Only metadata

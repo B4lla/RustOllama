@@ -118,6 +118,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
     }
 
     /// Read-only Git operations. Push uses its separately reviewed plan.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn start_git(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,
@@ -152,6 +156,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 
     /// Existing branch update only, with the broker's exact old/new SHA
     /// and second confirmation checks. No generic mutation or retry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn start_push(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,
@@ -186,6 +194,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 
     /// Only the already authenticated official provider session. No API
     /// credentials or alternate provider may be substituted by a collector.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn start_native(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,

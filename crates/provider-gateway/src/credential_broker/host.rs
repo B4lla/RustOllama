@@ -341,6 +341,10 @@ impl<B: OsStore> Service<B> {
         Ok(dispatch)
     }
     /// Synchronous laboratory adapter; does not support concurrent stops.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn execute_git(
         &mut self,
         now: u64,
@@ -395,6 +399,10 @@ impl<B: OsStore> Service<B> {
     /// Preferred production-facing contract: launch briefly under the
     /// service lock, then let the external supervisor run independently.
     /// The caller must release the mutex after each launch/terminal call.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn launch_git(
         &mut self,
         now: u64,
@@ -418,6 +426,10 @@ impl<B: OsStore> Service<B> {
         Ok(result?)
     }
     /// Explicit mutation path; no use of the synchronous Git adapter.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn launch_push(
         &mut self,
         now: u64,
@@ -854,6 +866,10 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
     /// Redeem and launch under the same service lock. Host evidence must
     /// be independently obtained from an authenticated registry. A
     /// fresh clock sample after redemption bounds the actual launch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn start(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,
@@ -872,6 +888,10 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
 
     /// Register the actual cancellation channel before releasing the
     /// durable service mutex. Collection remains outside that mutex.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn start_registered(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,
@@ -897,6 +917,10 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     async fn start_inner(
         service: Arc<Mutex<Service<B>>>,
         clock: &impl Clock,

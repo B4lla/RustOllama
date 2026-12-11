@@ -78,12 +78,14 @@ fn approval(review: &ManagedRestoreReview) -> Result<String> {
 }
 
 fn create_stage(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     builder.create(path)?;
     if private_dir(path)? != path {
         return Err(Error::UnsafePath);

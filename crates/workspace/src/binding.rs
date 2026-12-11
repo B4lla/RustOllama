@@ -144,7 +144,7 @@ fn absolute_pointer_matches(pointer: &str, expected: &Path) -> bool {
             return false;
         }
         let normalized = pointer.replace('/', "\\");
-        return normalized == expected;
+        normalized == expected
     }
     #[cfg(not(windows))]
     false
