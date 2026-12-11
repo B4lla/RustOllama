@@ -7,6 +7,9 @@ use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase { Idle, Ready, Working, Cancelling, Cancelled, WorkerFailed, Observed }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadKind { Ipc, Catalog, History, Preferences, Operations, Inventory }
+
 pub struct DiagnosticRequest {
     revision: u64,
     directory: PathBuf,
@@ -42,24 +45,21 @@ pub(crate) struct DiagnosticQueue {
     running: Option<(u64, Arc<AtomicBool>)>,
     snapshot: Option<DiagnosticSnapshot>,
     origin: Option<Panel>,
+    kind: Option<ReadKind>,
     replay: Option<ReplayScope>,
     catalog: Option<CatalogCapture>,
     history: Option<crate::history_capture::HistoryCapture>,
-    history_active: bool,
     preferences: Option<crate::preferences_capture::Capture>,
-    preferences_active: bool,
     preferences_applied: bool,
     operations: Option<crate::operations_capture::Capture>,
-    operations_active: bool,
     inventory: Option<crate::model_inventory::Request>,
-    inventory_active: bool,
     catalog_result: Option<Result<CatalogSnapshot, CatalogFailure>>,
     catalog_start: usize,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, preferences: None, preferences_active: false, preferences_applied: false, operations: None, operations_active: false, inventory: None, inventory_active: false, catalog_result: None, catalog_start: 0 }
+            pending: None, running: None, snapshot: None, origin: None, kind: None, replay: None, catalog: None, history: None, preferences: None, preferences_applied: false, operations: None, inventory: None, catalog_result: None, catalog_start: 0 }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -110,7 +110,15 @@ impl DiagnosticQueue {
         self.catalog_configured(panel) || (crate::diagnostic_view::supports_panel(panel) && self.supported())
     }
     fn clear_observation(&mut self) {
-        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false; self.preferences_active = false; self.preferences_applied = false; self.operations_active = false; self.inventory_active = false;
+        self.clear_result();
+        self.kind = None;
+        self.origin = None;
+    }
+    fn clear_result(&mut self) {
+        self.snapshot = None;
+        self.catalog_result = None;
+        self.catalog_start = 0;
+        self.preferences_applied = false;
     }
     fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
         if panel == Panel::Audit { self.replay.clone() } else { None }
@@ -145,7 +153,7 @@ impl DiagnosticQueue {
             && self.revision < u64::MAX).then_some(Action::PreferencesCaptureRead(self.revision))
     }
     fn preferences_apply_action(&self, panel: Panel) -> Option<Action> {
-        if !self.preferences_configured(panel) || self.origin != Some(panel) || !self.preferences_active ||
+        if !self.preferences_configured(panel) || self.origin != Some(panel) || self.kind != Some(ReadKind::Preferences) ||
             self.preferences_applied || self.phase != Phase::Observed || self.revision == u64::MAX { return None; }
         self.catalog_result.as_ref()?.as_ref().ok()?.appearance()?;
         Some(Action::PreferencesCaptureApply(self.revision))
@@ -158,13 +166,19 @@ impl DiagnosticQueue {
         Some(appearance)
     }
     pub(crate) fn invalidate_appearance_action(&mut self) {
-        if self.preferences_active && !self.preferences_applied && self.phase == Phase::Observed {
+        if self.kind == Some(ReadKind::Preferences) && !self.preferences_applied && self.phase == Phase::Observed {
             let _ = self.advance();
         }
     }
     fn cancel_action(&self) -> Option<Action> {
         (self.phase == Phase::Working && (self.pending.is_some() || self.running.is_some()))
             .then_some(Action::DiagnosticCancel(self.revision))
+    }
+    fn cancel_for(&self, panel: Panel) -> Option<Action> {
+        // IPC has a deliberately shared diagnostic group; file/store reads do not.
+        if self.origin == Some(panel) || (self.kind == Some(ReadKind::Ipc) && crate::diagnostic_view::supports_panel(panel)) {
+            self.cancel_action()
+        } else { None }
     }
     #[cfg(test)]
     fn refresh_action(&self) -> Option<Action> { self.refresh_action_for(Panel::Overview) }
@@ -190,7 +204,7 @@ impl DiagnosticQueue {
         if self.operations_configured(panel) {
             controls.push(ControlSpec { id: "operations-read", label: if panel == Panel::Cluster { Text::ResourcesRead } else { Text::OperationsRead }, action: self.operations_action(panel), selected: false });
         }
-        controls.push(ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false });
+        controls.push(ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_for(panel), selected: false });
         if self.catalog_configured(panel) || self.history_configured(panel) || self.inventory_configured(panel) || (self.operations_configured(panel) && matches!(panel, Panel::Models | Panel::Jobs)) {
             for (id, label, next) in [("catalog-previous", Text::Previous, false), ("catalog-next", Text::Next, true)] {
                 controls.push(ControlSpec { id, label, action: self.catalog_page_action(panel, next), selected: false });
@@ -234,17 +248,16 @@ impl DiagnosticQueue {
                 else { let Some(directory) = self.directory.clone() else { return false; }; directory };
             if !self.advance() { return false; }
             self.clear_observation(); // never display a previous result as fresh
-            self.history_active = history;
-            self.preferences_active = preferences;
-            self.operations_active = operations;
-            self.inventory_active = inventory;
+            self.kind = Some(if inventory { ReadKind::Inventory } else if operations { ReadKind::Operations }
+                else if preferences { ReadKind::Preferences } else if history { ReadKind::History }
+                else if catalog.is_some() { ReadKind::Catalog } else { ReadKind::Ipc });
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
                 replay: self.replay_for(panel), catalog, cancelled: Arc::new(AtomicBool::new(false)) });
             return true;
         }
-        if self.cancel_action() == Some(action) { self.cancel(); return true; }
+        if self.cancel_for(panel) == Some(action) { self.cancel(); return true; }
         false
     }
     fn cancel(&mut self) {
@@ -254,15 +267,7 @@ impl DiagnosticQueue {
             flag.store(true, Ordering::Release);
             self.phase = Phase::Cancelling;
         } else { return; }
-        let preferences = self.preferences_active;
-        let operations = self.operations_active;
-        let inventory = self.inventory_active;
-        let history = self.history_active;
-        self.clear_observation();
-        self.preferences_active = preferences;
-        self.operations_active = operations;
-        self.inventory_active = inventory;
-        self.history_active = history;
+        self.clear_result();
         let _ = self.advance();
     }
     pub(crate) fn origin(&self)->Panel{self.origin.unwrap_or(Panel::Overview)}
@@ -313,15 +318,7 @@ impl DiagnosticQueue {
         if *running != revision { return false; }
         let cancelled = flag.load(Ordering::Acquire);
         self.running = None;
-        let preferences = self.preferences_active;
-        let operations = self.operations_active;
-        let inventory = self.inventory_active;
-        let history = self.history_active;
-        self.clear_observation();
-        self.preferences_active = preferences;
-        self.operations_active = operations;
-        self.inventory_active = inventory;
-        self.history_active = history;
+        self.clear_result();
         self.phase = if cancelled { Phase::Cancelled } else { Phase::WorkerFailed };
         let _ = self.advance();
         true
@@ -330,15 +327,33 @@ impl DiagnosticQueue {
         self.phase==Phase::WorkerFailed||self.snapshot.is_some_and(DiagnosticSnapshot::failed)
             || self.catalog_result.as_ref().is_some_and(Result::is_err)
     }
+    fn display_kind(&self, panel: Panel) -> Option<ReadKind> {
+        if self.origin == Some(panel) {
+            if let Some(kind) = self.kind { return Some(kind); }
+        }
+        // An explicitly configured IPC surface remains separate from an
+        // offline source. In the absence of IPC, prefer direct inventory.
+        if self.directory.is_some() && crate::diagnostic_view::supports_panel(panel) { return Some(ReadKind::Ipc); }
+        if self.inventory_configured(panel) { return Some(ReadKind::Inventory); }
+        if self.operations_configured(panel) { return Some(ReadKind::Operations); }
+        if self.preferences_configured(panel) { return Some(ReadKind::Preferences); }
+        if self.catalog_configured(panel) { return Some(ReadKind::Catalog); }
+        if self.history_configured(panel) { return Some(ReadKind::History); }
+        crate::diagnostic_view::supports_panel(panel).then_some(ReadKind::Ipc)
+    }
+    fn phase_for(&self, panel: Panel, kind: ReadKind) -> Phase {
+        if self.kind == Some(kind) && (self.origin == Some(panel) ||
+            (kind == ReadKind::Ipc && crate::diagnostic_view::supports_panel(panel))) {
+            self.phase
+        } else { Phase::Ready }
+    }
+    fn draining_other(&self, panel: Panel, kind: ReadKind) -> bool {
+        self.running.is_some() && self.phase == Phase::Cancelling &&
+            (self.origin != Some(panel) || self.kind != Some(kind))
+    }
     pub(crate) fn lines(&self, panel:Panel, locale: Locale) -> Vec<String> {
-        if self.inventory_configured(panel) && (self.inventory_active || !self.operations_configured(panel)) { return self.catalog_lines(panel, locale); }
-        if self.operations_configured(panel) && (self.operations_active || !crate::diagnostic_view::supports_panel(panel) || self.directory.is_none()) {
-            return self.catalog_lines(panel, locale);
-        }
-        if self.preferences_configured(panel) && (self.preferences_active || self.directory.is_none()) {
-            return self.catalog_lines(panel, locale);
-        }
-        if self.catalog_configured(panel) || self.history_configured(panel) { return self.catalog_lines(panel, locale); }
+        let Some(kind) = self.display_kind(panel) else { return Vec::new(); };
+        if kind != ReadKind::Ipc { return self.catalog_lines(panel, locale, kind); }
         if !crate::diagnostic_view::supports_panel(panel){return Vec::new();}
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines_for(panel,locale); }
@@ -348,7 +363,8 @@ impl DiagnosticQueue {
             self.append_replay_hint(panel, locale, &mut lines);
             return lines;
         }
-        let status = match self.phase {
+        let status = match self.phase_for(panel, kind) {
+            _ if self.draining_other(panel, kind) => tr("Another read is draining; no diagnostic request sent here.", "Otra lectura está finalizando; no se ha enviado diagnóstico aquí."),
             Phase::Ready | Phase::Idle => tr("Ready. No request sent.", "Preparado. No se ha enviado ninguna consulta."),
             Phase::Working => tr("Reading local diagnostics…", "Consultando diagnóstico local…"),
             Phase::Cancelling => tr("Cancelling; waiting for the current I/O to finish.", "Cancelando; esperando a que termine la E/S actual."),
@@ -360,19 +376,21 @@ impl DiagnosticQueue {
         self.append_replay_hint(panel, locale, &mut lines);
         lines
     }
-    fn catalog_lines(&self, panel: Panel, locale: Locale) -> Vec<String> {
+    fn catalog_lines(&self, panel: Panel, locale: Locale, kind: ReadKind) -> Vec<String> {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
-        let history = self.history_configured(panel) && (self.history_active || !self.catalog_configured(panel));
-        let header = if self.inventory_configured(panel) && (self.inventory_active || !self.operations_configured(panel)) { crate::model_inventory::header(locale) }
-            else if self.operations_configured(panel) { crate::operations_capture::header(panel, locale) }
-            else if self.preferences_configured(panel) { crate::preferences_capture::header(locale) }
-            else if history { crate::history_capture::header(locale) } else { catalog_capture::header(locale) };
-        if self.origin == Some(panel) {
+        let header = match kind {
+            ReadKind::Inventory => crate::model_inventory::header(locale),
+            ReadKind::Operations => crate::operations_capture::header(panel, locale),
+            ReadKind::Preferences => crate::preferences_capture::header(locale),
+            ReadKind::History => crate::history_capture::header(locale),
+            ReadKind::Catalog | ReadKind::Ipc => catalog_capture::header(locale),
+        };
+        if self.origin == Some(panel) && self.kind == Some(kind) {
             if let Some(result) = &self.catalog_result {
                 return match result {
                     Ok(snapshot) => {
                         let mut lines = snapshot.lines(locale, self.catalog_start);
-                        if self.preferences_active && self.preferences_applied {
+                        if kind == ReadKind::Preferences && self.preferences_applied {
                             lines.push(tr("Apply action consumed; no database write. Read again for another review.",
                                 "Acción de aplicar consumida; sin escritura en base de datos. Lee de nuevo para otra revisión.").into());
                         }
@@ -383,13 +401,15 @@ impl DiagnosticQueue {
                 };
             }
         }
-        let status = match self.phase {
-            Phase::Working if self.inventory_active => tr("Reading local model store…", "Consultando almacén local de modelos…"),
+        let status = match self.phase_for(panel, kind) {
+            _ if self.draining_other(panel, kind) => tr("Another read is draining; no observation retained here.", "Otra lectura está finalizando; sin observación conservada aquí."),
+            Phase::Working if kind == ReadKind::Inventory => tr("Reading local model store…", "Consultando almacén local de modelos…"),
             Phase::Working if panel == Panel::Cluster => tr("Reading local resource hint…", "Consultando estimación de recursos locales…"),
             Phase::Working => tr("Reading capture…", "Leyendo captura…"),
             Phase::Cancelling => tr("Cancelling previous read…", "Cancelando lectura anterior…"),
             Phase::Cancelled => tr("Cancelled. No capture retained.", "Cancelada. No se conserva la captura."),
             Phase::WorkerFailed => tr("Worker unavailable. Retry explicitly.", "Worker no disponible. Reintenta explícitamente."),
+            _ if kind == ReadKind::Inventory => tr("Ready for explicit local store read; no model activation.", "Preparado para lectura explícita del almacén; sin activar modelos."),
             _ if panel == Panel::Cluster => tr("Ready for explicit local observation; no remote connection.", "Preparado para observación local explícita; sin conexión remota."),
             _ => tr("Ready for explicit capture read; no database connection.", "Preparado para leer captura explícita; sin conexión a la base de datos."),
         };
@@ -420,8 +440,52 @@ mod tests {
     fn stage(q: &mut DiagnosticQueue) {
         assert!(q.advance());
         q.phase = Phase::Working;
+        q.kind = Some(ReadKind::Ipc);
         q.pending = Some(DiagnosticRequest { revision: q.revision,
             directory: PathBuf::from("unused"), replay: None, catalog: None, cancelled: Arc::new(AtomicBool::new(false)) });
+    }
+    #[test]
+    fn mixed_inventory_and_capture_keep_exact_source_on_failure() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let args = ["fixtures","--operations-capture","unused-m","unused-u","unused-p","unused-s","unused-j"]
+            .into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(capture)) = crate::operations_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let args = vec!["fixtures".into(),"--model-store-view".into(),dir.path().as_os_str().to_owned()];
+        let (_,Some(inventory)) = crate::model_inventory::split_startup_args(args)? else {panic!("missing store");};
+        let mut q = DiagnosticQueue::default();q.configure_operations(capture);q.configure_inventory(inventory);
+        assert_eq!(q.display_kind(Panel::Models),Some(ReadKind::Inventory));
+        let Some(action)=q.operations_action(Panel::Models) else{panic!("missing operation");};
+        assert!(q.apply_on(Panel::Models,action));
+        let Some(req)=q.take() else{panic!("missing work");};
+        assert!(q.start_failed(req.revision()));
+        assert_eq!(q.display_kind(Panel::Models),Some(ReadKind::Operations));
+        assert_eq!(q.lines(Panel::Models,Locale::En).first().map(String::as_str),Some(crate::operations_capture::header(Panel::Models,Locale::En)));
+        let Some(action)=q.inventory_action(Panel::Models) else{panic!("missing store action");};
+        assert!(q.apply_on(Panel::Models,action));
+        let Some(req)=q.take() else{panic!("missing work");};
+        assert!(q.complete(req.run()));
+        assert!(q.failed());
+        assert_eq!(q.lines(Panel::Models,Locale::En).first().map(String::as_str),Some(crate::model_inventory::header(Locale::En)));
+        assert!(!q.lines(Panel::Providers,Locale::En).join(" ").contains("failed"));
+        Ok(())
+    }
+    #[test]
+    fn cancelled_source_drains_without_leaking_into_destination() -> std::io::Result<()> {
+        let args = ["fixtures","--operations-capture","unused-m","unused-u","unused-p","unused-s","unused-j"]
+            .into_iter().map(std::ffi::OsString::from).collect();
+        let (_,Some(capture))=crate::operations_capture::split_startup_args(args)? else{panic!("missing capture");};
+        let mut q=DiagnosticQueue::default();q.configure_operations(capture);
+        let Some(read)=q.operations_action(Panel::Cluster) else{panic!("missing read");};
+        assert!(q.apply_on(Panel::Cluster,read));
+        let Some(req)=q.take() else{panic!("missing work");};
+        assert!(q.cancel_for(Panel::Models).is_none());
+        q.navigate(Panel::Cluster,Panel::Models);
+        assert!(q.lines(Panel::Models,Locale::En).join(" ").contains("Another read is draining"));
+        assert!(q.operations_action(Panel::Models).is_none());
+        assert!(q.complete(req.run()));
+        assert!(!q.lines(Panel::Models,Locale::En).join(" ").contains("Cancelled"));
+        assert!(q.operations_action(Panel::Models).is_some());
+        Ok(())
     }
     #[test]
     fn inventory_cancel_drops_late_result() -> std::io::Result<()> {

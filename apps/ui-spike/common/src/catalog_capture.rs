@@ -193,11 +193,11 @@ fn tr(locale: Locale, en: &'static str, es: &'static str) -> &'static str {
 }
 pub(crate) fn failure_text(locale: Locale, failure: Failure) -> &'static str {
     match failure {
-        Failure::Io => tr(locale, "Capture I/O failed", "Fallo de E/S de la captura"),
-        Failure::UnsafeFile => tr(locale, "Expected regular capture file", "Se requiere un archivo de captura regular"),
+        Failure::Io => tr(locale, "Review I/O failed", "Fallo de E/S de la revisión"),
+        Failure::UnsafeFile => tr(locale, "Unsafe or unexpected file", "Archivo inseguro o inesperado"),
         Failure::Changed => tr(locale, "Capture changed during read", "La captura cambió durante la lectura"),
-        Failure::Limit => tr(locale, "Capture exceeds page or byte limit", "La captura excede los límites de página o bytes"),
-        Failure::Invalid => tr(locale, "Invalid catalog capture", "Captura de catálogo inválida"),
+        Failure::Limit => tr(locale, "Review exceeds configured limits", "La revisión excede los límites configurados"),
+        Failure::Invalid => tr(locale, "Invalid review data", "Datos de revisión inválidos"),
         Failure::Cancelled => tr(locale, "Capture cancelled", "Captura cancelada"),
         Failure::Busy => tr(locale, "Store busy; retry explicitly", "Almacén ocupado; reintenta explícitamente"),
     }

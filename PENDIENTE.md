@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] PR-03: consolidación del lifecycle de lecturas de diagnóstico/capturas/CAS con identidad de fuente tipada, errores y estados por panel, cancelación revisionada y drenaje sin contaminar otros paneles. Orden de cierre PTY posterior a la revisión válida de borradores; bloquear entrada tras stop nativo. Pruebas de regresión de fuentes y arranque combinado escritas (4), no ejecutadas.
+- [ ] **Residual de aceptación PR-03:** pruebas de los cuatro modos de build común, GPUI/Floem y features, lockfiles, ejecución física y conexión autenticada. No se ha acreditado la compilación.
+
 - [x] PR-03: reconciliación de rama con develop fijado en `b9d5e52bf44a1078ea8ba9701d73e03b68b75762`: conservar cambios independientes de UI y servicios, unificar referencias CAS/performance y documentación de ambos lados; sin modificar develop. Revisión estructural del árbol y checksums de rutas reconciliadas; compilación, ejecución y aceptación aún pendientes.
 - [ ] **Cierre PR-03:** elegir toolkit con evidencia del equipo de referencia y conectar los servicios autenticados de producto. La sincronización de rama no acredita ninguna de esas dos tareas. Validar lockfile raíz y resolver lockfiles separados common/GPUI/Floem antes de pruebas.
 

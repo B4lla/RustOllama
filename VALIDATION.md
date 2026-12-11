@@ -177,3 +177,6 @@ Integración solicitada en develop: se conservan resultados históricos de otras
 ## Reconciliación PR-03 con develop
 
 La integración de la rama con `b9d5e52bf44a1078ea8ba9701d73e03b68b75762` conserva evidencia histórica de develop, que no valida el workbench modificado. No se ha ejecutado cargo/rustc ni pruebas nuevas. La UI mantiene workspaces Cargo separados; deben resolverse sus lockfiles y revisarse las dependencias transitivas. Verificar el lockfile raíz y CI, después ejecutar los comandos del README de UI en Windows/Linux. La elección del toolkit y el IPC de producto siguen pendientes.
+
+
+PR-03 consolidación de estado: cuatro pruebas de regresión escritas, no ejecutadas. Sin toolchain Cargo/Rust en el entorno de esta fase. Ver matriz explícita de comandos en apps/ui-spike/README.md. No se ha generado evidencia ni lockfiles.

@@ -1304,7 +1304,10 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
     Ok((root,dir,slot))
 }
 pub fn model_from_args() -> io::Result<Model> {
-    let (args, replay_scope) = diagnostic_view::split_replay_args(std::env::args_os().skip(1).collect())?;
+    model_from_startup_args(std::env::args_os().skip(1).collect())
+}
+fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
+    let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     let (args, planning_review) = service_review::split_planning_args(args)?;
     let (args, service_review) = service_review::split_startup_args(args)?;
@@ -1511,3 +1514,65 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
 #[cfg(test)]
 #[path = "model_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod integrated_startup_tests {
+    use super::*;
+    use std::ffi::OsString;
+    #[test]
+    fn all_review_sources_configure_passively_in_documented_order() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut args = vec![root.as_os_str().to_owned()];
+        args.extend(["--catalog-capture","unused-chats","unused-workspaces","unused-projects","w",
+            "--history-capture","unused-history","chat","0",
+            "--preferences-capture","unused-theme","unused-language","global","global",
+            "--operations-capture","unused-models","unused-usage","unused-policy","unused-summary","unused-jobs",
+            "--model-store-view"].into_iter().map(OsString::from));
+        args.push(root.join("missing-store").into_os_string());
+        #[cfg(feature="manual-pty")]
+        args.extend([OsString::from("--human-pty-lab"), root.join("missing.exe").into_os_string(),
+            OsString::from("a".repeat(64)),root.join("missing-cwd").into_os_string()]);
+        args.extend([OsString::from("--service-review"),root.join("manifest").into_os_string(),root.join("provider").into_os_string(),
+            OsString::from("--planning-review"),root.join("context").into_os_string(),root.join("agents").into_os_string(),
+            OsString::from("--diagnostic-dir"),root.join("missing-ipc").into_os_string(),
+            OsString::from("--diagnostic-replay"),OsString::from("run"),OsString::from("client")]);
+        let mut model=model_from_startup_args(args)?;
+        for panel in [Panel::Chat,Panel::Library,Panel::Settings,Panel::Models,Panel::Providers,
+            Panel::Jobs,Panel::Cluster,Panel::Studio,Panel::Context,Panel::Agents,Panel::Audit] {
+            assert!(model.dispatch(Action::Select(panel)));
+            assert!(model.diagnostic_visible());
+            assert!(!model.diagnostic_ready());
+            assert!(!model.diagnostic_controls().is_empty());
+        }
+        #[cfg(feature="manual-pty")]
+        {
+            assert!(model.dispatch(Action::Select(Panel::Terminal)));
+            assert!(model.manual_pty_visible());
+            assert!(model.manual_pty_draft().is_none());
+        }
+        assert!(!root.join("missing-store").exists());
+        assert!(!root.join("missing-ipc").exists());
+        assert!(!root.join("manifest").exists());
+        Ok(())
+    }
+    #[test]
+    fn duplicate_or_out_of_order_review_flags_rejected_before_io() -> io::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let p=dir.path().join("missing-root").into_os_string();
+        let file=dir.path().join("missing").into_os_string();
+        let review=OsString::from("--service-review");
+        let plan=OsString::from("--planning-review");
+        let dash=OsString::from("-");
+        for args in [
+            vec![p.clone(),review.clone(),file.clone(),dash.clone(),review.clone(),file.clone(),dash.clone()],
+            vec![p.clone(),plan,file.clone(),dash.clone(),review,file,dash],
+        ] {
+            let Err(error)=model_from_startup_args(args) else{panic!("invalid args accepted");};
+            assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
+        }
+        assert!(!dir.path().join("missing-root").exists());
+        Ok(())
+    }
+}

@@ -570,3 +570,21 @@ Agents example (read-only local plan, no dispatch):
 {"scope":{"owner":"o","workspace":"w","project":"p","conversation":"c"},"parent":"run","limits":{"tasks":4,"parallel":2,"tokens":100,"deadline_ms":1000,"result_bytes":100},"tools":["read"],"agents":[{"id":"a","role":"reviewer","model":"local-model","tools":["read"]}],"tasks":[{"id":"first","agent":"a","goal":"review","acceptance":"report","snapshot_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":[],"tools":["read"],"tokens":20,"deadline_ms":800}]}
 ```
 16 agents and 32 tasks max; topological order required; local opaque model identifiers; only read/search; no actual grants, isolated writes, provider placement, start, cancel or result acceptance. Delegation::submit validates a temporary lifetime token reservation and dependencies. At most eight task rows displayed, remaining count explicit. The supervisor is destroyed after validation; nothing reaches daemon. Six tests written, none executed: `cargo test --manifest-path apps/ui-spike/common/Cargo.toml planning_review` and `cargo test --manifest-path apps/ui-spike/common/Cargo.toml service_review`. Corrected earlier malformed marketplace matches! guard. Existing workspace crates added as path dependencies; lockfiles pending. Browser engine and authenticated product services remain pending.
+
+## Integrated review lifecycle regression
+
+The diagnostic queue tracks one typed read source rather than four independent flags. Only the same source/panel can display a file/store result or its failure, while IPC observations retain their deliberately shared group semantics. During cancellation, another panel reports draining, not a local failure or observation. The direct CAS default and offline model capture have separate labels. PTY window close requests validate dirty-document reviews before starting native cleanup, and a native stop request suppresses input. Startup argument composition can be tested without replacing process arguments. Four new regression tests written, none executed.
+
+Validation matrix (resolve each independent workspace lockfile explicitly before using `--locked`; do not commit generated locks without review):
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --locked
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --locked --features diagnostic-ipc
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --locked --features manual-pty
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --locked --all-features
+cargo check --manifest-path apps/ui-spike/gpui/Cargo.toml --locked --all-features
+cargo check --manifest-path apps/ui-spike/floem/Cargo.toml --locked --all-features
+cargo test --locked -p ai-model-store inventory
+```
+
+Run on Windows and Linux; diagnostic transport is Linux-only, and native execution/IME/OS window-close evidence remains separate from compiler results. No claim that these commands currently pass.

@@ -76,7 +76,7 @@ fn uncertain(p:Option<Phase>)->bool{match p{
 impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn visible(&self,p:Panel)->bool{p==Panel::Terminal&&self.config.is_some()}
-    fn active(&self)->bool{matches!(self.phase,Some(Phase::Active(s)) if s.exit.is_none())&&!self.closing&&!self.lost}
+    fn active(&self)->bool{matches!(self.phase,Some(Phase::Active(s)) if s.exit.is_none()&&!s.stop_requested)&&!self.closing&&!self.lost}
     fn finished(&self)->bool{matches!(self.phase,Some(Phase::Finished(_)))}
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
@@ -146,7 +146,7 @@ impl View{
                 Err(_)=>{self.read_failed=true;self.output.clear();}},
             Ok(None)=>{},Err(_)=>{self.read_failed=true;self.output.clear();}
         }
-        if self.finished()||self.lost{self.draft.clear();}
+        if !self.active(){self.draft.clear();}
     }
     fn launch(&mut self){
         let Review::Ready(p)=std::mem::replace(&mut self.review,Review::Consumed)else{return;};
@@ -203,6 +203,7 @@ impl View{
             let status=match self.phase{
                 Some(Phase::Opening)=>tr(l,"Opening","Abriendo"),
                 Some(Phase::Active(_)) if self.closing=>tr(l,"Close requested; awaiting receipt","Cierre solicitado; esperando recibo"),
+                Some(Phase::Active(s)) if s.stop_requested=>tr(l,"Native stop requested; no new input","Parada nativa solicitada; sin entrada nueva"),
                 Some(Phase::Active(_))=>tr(l,"Active at last observation","Activa en última observación"),
                 Some(Phase::Closing)=>tr(l,"Closing; no new controls","Cerrando; sin nuevos controles"),
                 Some(Phase::Finished(Completion::NotOpened))=>tr(l,"Not opened","No abierta"),
