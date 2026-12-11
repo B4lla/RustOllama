@@ -232,3 +232,24 @@ fn rejects_symlink_source_and_blob_directory() -> Test {
     assert!(matches!(Store::open(d.path()), Err(Error::UnsafePath)));
     Ok(())
 }
+
+#[test]
+fn existing_open_is_non_initializing_and_blob_verification_is_bounded() -> Test {
+    let dir = setup()?;
+    assert!(Store::open_existing(dir.path()).is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    let file = model(dir.path())?;
+    let store = Store::open(dir.path())?;
+    let imported = store.import(&file, None, None, limits(), |_| true)?;
+    assert!(matches!(Store::open_existing(dir.path()), Err(Error::Busy)));
+    drop(store);
+    let store = Store::open_existing(dir.path())?;
+    let id = &imported.manifest_sha256;
+    let bytes = imported.manifest.bytes;
+    assert!(matches!(
+        store.verify_bounded(id, bytes - 1),
+        Err(Error::Limit)
+    ));
+    assert_eq!(store.verify_bounded(id, bytes)?, imported.manifest);
+    Ok(())
+}

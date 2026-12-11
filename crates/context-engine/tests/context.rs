@@ -333,7 +333,15 @@ fn policy() -> Policy {
 }
 #[test]
 fn thresholds_respect_window_and_reserve() {
-    assert_eq!(policy().threshold(budget()), Ok(Some(750)));
+    assert_eq!(policy().threshold(budget()), Ok(Some(660)));
+    assert_eq!(
+        Policy {
+            mode: Mode::Percent(100),
+            ..policy()
+        }
+        .threshold(budget()),
+        Ok(Some(880))
+    );
     let p = Policy {
         mode: Mode::Absolute(400_000),
         ..policy()

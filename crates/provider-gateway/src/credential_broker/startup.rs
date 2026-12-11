@@ -14,11 +14,7 @@ use crate::credential_vault::{
 };
 use ai_domain::OwnerId;
 use sqlx::SqlitePool;
-use std::{
-    fs::OpenOptions,
-    path::Path,
-    sync::Arc,
-};
+use std::{fs::OpenOptions, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -71,7 +67,9 @@ impl Lease {
             return Err(Error::Lease);
         }
         fs2::FileExt::try_lock_exclusive(&file).map_err(|_| Error::Lease)?;
-        Ok(Self { _guard: Box::new(file) })
+        Ok(Self {
+            _guard: Box::new(file),
+        })
     }
 
     /// Transfer ownership of the already acquired canonical host lease.
@@ -184,27 +182,48 @@ impl Configuration {
     /// session and verifies the persistent independent collection boundary.
     #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
     pub fn linux_application_backup_anchor(
-        pool: SqlitePool, owner: OwnerId, installation: Hash, lease: Lease,
-        collection: &str, boundary_verified: bool,
+        pool: SqlitePool,
+        owner: OwnerId,
+        installation: Hash,
+        lease: Lease,
+        collection: &str,
+        boundary_verified: bool,
     ) -> Result<Self, Error> {
         let witness = crate::credential_vault::linux_store::LinuxApplicationAnchor::open(
-            owner.clone(), installation, collection, boundary_verified,
-        ).map_err(|_| Error::Anchor)?;
+            owner.clone(),
+            installation,
+            collection,
+            boundary_verified,
+        )
+        .map_err(|_| Error::Anchor)?;
         Self::new(pool, owner, installation, Arc::new(witness), lease)
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
-    pub async fn reopen_linux(self, clock: &impl host::Clock, collection: &str,
+    pub async fn reopen_linux(
+        self,
+        clock: &impl host::Clock,
+        collection: &str,
         local_verified: bool,
     ) -> Result<Started<crate::credential_vault::linux_store::LinuxStore>, Error> {
-        self.reopen(clock, || crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)).await
+        self.reopen(clock, || {
+            crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)
+        })
+        .await
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
-    pub async fn provision_linux(self, clock: &impl host::Clock, confirmed: bool,
-        collection: &str, local_verified: bool,
+    pub async fn provision_linux(
+        self,
+        clock: &impl host::Clock,
+        confirmed: bool,
+        collection: &str,
+        local_verified: bool,
     ) -> Result<Started<crate::credential_vault::linux_store::LinuxStore>, Error> {
-        self.provision(clock, confirmed, || crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)).await
+        self.provision(clock, confirmed, || {
+            crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)
+        })
+        .await
     }
 
     fn keys(&self) -> Result<(anchor::Key, anchor::Key), Error> {

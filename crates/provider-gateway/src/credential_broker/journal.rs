@@ -160,7 +160,7 @@ impl Checkpoint {
     }
 
     fn validate(&self) -> Result<(), JournalError> {
-        if !matches!(self.version, 1 | 2 | 3)
+        if !matches!(self.version, 1..=3)
             || (self.version == 3) != self.available.is_some()
             || self.epochs.is_empty()
             || !unique(&self.epochs, MAX_EPOCHS)
@@ -812,6 +812,10 @@ impl DurableBroker {
 
     /// Typed connector path is the only durable broker entry point for
     /// connector custody. No generic callback exposed to workers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn execute_connector<B: OsStore>(
         &mut self,
         vault: &mut DurableVault<B>,
@@ -957,6 +961,10 @@ impl DurableBroker {
         Ok(ticket)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub(crate) fn launch_git(
         &mut self,
         now: u64,
@@ -990,6 +998,10 @@ impl DurableBroker {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub(crate) fn launch_push(
         &mut self,
         now: u64,
@@ -1017,12 +1029,16 @@ impl DurableBroker {
             now,
             d,
             deadline,
-            super::supervised::Expected::Push(prepared),
+            super::supervised::Expected::Push(Box::new(prepared)),
             launched,
             stop,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub(crate) async fn launch_connector<B: OsStore>(
         &mut self,
         vault: &mut DurableVault<B>,
@@ -1086,7 +1102,7 @@ impl DurableBroker {
             now,
             d,
             deadline,
-            super::supervised::Expected::Native(prepared),
+            super::supervised::Expected::Native(Box::new(prepared)),
             launched,
             stop,
         )
@@ -1211,6 +1227,10 @@ impl DurableBroker {
     /// The persisted dispatch hold already exists before the adapter call.
     /// The caller must obtain a fresh clock/live observation to complete
     /// the operation; no successful remote receipt is created here.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub fn execute_git(
         &mut self,
         now: u64,
@@ -1581,6 +1601,10 @@ impl DurableBroker {
     /// durable intent; ambiguous effects require reconciliation, not replay.
     /// A known-deleted old slot can be used to resume with newly supplied
     /// secret bytes and a fresh explicit confirmation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep authenticated inputs and operation evidence explicit at this boundary"
+    )]
     pub async fn rotate_vault<B: OsStore>(
         &mut self,
         vault: &mut DurableVault<B>,

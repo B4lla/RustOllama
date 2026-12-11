@@ -23,8 +23,8 @@ pub struct Policy {
     pub max_attempts: u32,
 }
 impl Policy {
-    /// Percentage uses effective window, including output reservation; reject
-    /// unreachable thresholds instead of silently clamping a user setting.
+    /// Percentage uses the effective INPUT budget after output reserve and
+    /// margin (D57 R2). Reject unreachable absolute thresholds.
     pub fn threshold(self, budget: Budget) -> Result<Option<u64>, Error> {
         let limit = budget.input_limit()?;
         if self.cooldown_ms == 0 || self.min_reduction == 0 || self.max_attempts == 0 {
@@ -34,7 +34,7 @@ impl Policy {
             Mode::Native | Mode::Manual => return Ok(None),
             Mode::Absolute(n) => n,
             Mode::Percent(p) if (1..=100).contains(&p) => {
-                ((u128::from(budget.window) * u128::from(p)) / 100) as u64
+                ((u128::from(limit) * u128::from(p)) / 100) as u64
             }
             Mode::Percent(_) => return Err(Error::Invalid),
         };
