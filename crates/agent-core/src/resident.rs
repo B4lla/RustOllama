@@ -70,11 +70,13 @@ pub fn configuration(pin: &ModelPin, effective: [u8; 32]) -> [u8; 32] {
     digest(&bytes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Queued,
-    Starting(Start),
+    // Keep the 272-byte start ticket out of the hot state representation.
+    Starting(Box<Start>),
     Leased(Lease),
+    Streaming(Lease),
     Drained(Lease),
     Stopping(Stop),
     Finished,
@@ -151,8 +153,8 @@ impl ResidentTurn {
     pub fn request_id(&self) -> u64 {
         self.request_id
     }
-    pub fn state(&self) -> State {
-        self.state
+    pub fn state(&self) -> &State {
+        &self.state
     }
     fn elapsed(&self, now: u64) -> Result<u64> {
         now.checked_sub(self.origin_ms).ok_or(Error::Invalid)
@@ -207,7 +209,7 @@ impl ResidentTurn {
                 if start.request_id == self.request_id && start.key == self.key =>
             {
                 pool.check_start(now, **start)?;
-                self.state = State::Starting(**start);
+                self.state = State::Starting(Box::new(**start));
             }
             pool::Dispatch::Lease(lease) if lease.request_id == self.request_id => {
                 pool.check_lease(now, *lease, self.key)?;
@@ -236,11 +238,22 @@ impl ResidentTurn {
     ) -> Result<()> {
         self.verify_pool(pool)?;
         self.verify_driver(driver)?;
-        let State::Starting(start) = self.state else {
+        let State::Starting(start) = &self.state else {
             return Err(Error::State);
         };
+        let start = **start;
+        if health.runner != start.runner {
+            return Err(Error::Stale);
+        }
         driver.tick(self.elapsed(now)?)?;
-        match pool.report_ready(now, start, health)? {
+        let ready = match pool.report_ready(now, start, health) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.abort(driver, pool, now)?;
+                return Err(error.into());
+            }
+        };
+        match ready {
             pool::Ready::Granted(lease) => {
                 self.state = State::Leased(lease);
                 Ok(())
@@ -288,6 +301,26 @@ impl ResidentTurn {
         }
         let request = self.request.take().ok_or(Error::State)?;
         let deadline = self.deadline_ms.min(lease.deadline_ms);
+        self.state = State::Streaming(lease);
+        // Once polled, dropping the future is an ambiguous transport end.
+        // Keep the supervisor stop ticket and reservation even if the caller
+        // abandons the future instead of resolving its cancellation signal.
+        let mut guard = StreamingGuard {
+            turn: self,
+            driver,
+            pool,
+            last_ms: started,
+            armed: true,
+        };
+        let turn = &mut *guard.turn;
+        let driver = &mut *guard.driver;
+        let pool = &mut *guard.pool;
+        let last_ms = &mut guard.last_ms;
+        let mut clock = || {
+            let timestamp = now();
+            *last_ms = (*last_ms).max(timestamp);
+            timestamp
+        };
         let work = async {
             let wire = serde_json::json!({"model":&endpoint.alias,"messages":[{"role":"user","content":&request.text}],
                 "stream":true,"stream_options":{"include_usage":true},"max_tokens":request.turn.max_output});
@@ -306,7 +339,7 @@ impl ResidentTurn {
                     r=&mut send=>break r.map_err(|_|Error::Http)?,
                     _=tokio::time::sleep(Duration::from_millis(50))=>{
                         if !live() { return Err(Error::Revoked); }
-                        self.live(driver,pool,now(),lease)?;
+                        turn.live(driver,pool,clock(),lease)?;
                     }
                 }
             };
@@ -334,7 +367,7 @@ impl ResidentTurn {
                         r=&mut read=>break r.map_err(|_|Error::Http)?,
                         _=tokio::time::sleep(Duration::from_millis(50))=>{
                             if !live() { return Err(Error::Revoked); }
-                            self.live(driver,pool,now(),lease)?;
+                            turn.live(driver,pool,clock(),lease)?;
                         }
                     }
                 };
@@ -344,15 +377,15 @@ impl ResidentTurn {
                 if !live() {
                     return Err(Error::Revoked);
                 }
-                let timestamp = now();
-                self.live(driver, pool, timestamp, lease)?;
-                let elapsed = self.elapsed(timestamp)?;
+                let timestamp = clock();
+                turn.live(driver, pool, timestamp, lease)?;
+                let elapsed = turn.elapsed(timestamp)?;
                 let mut consumer_failed = false;
                 decoder
                     .push(&chunk, |event| {
                         let line = serde_json::to_vec(&event).map_err(io::Error::other)?;
                         driver
-                            .chat_line(elapsed, &self.binding, &line)
+                            .chat_line(elapsed, &turn.binding, &line)
                             .map_err(|_| {
                                 consumer_failed = true;
                                 io::Error::other("agent rejected stream event")
@@ -370,7 +403,7 @@ impl ResidentTurn {
             if !live() {
                 return Err(Error::Revoked);
             }
-            self.live(driver, pool, now(), lease)?;
+            turn.live(driver, pool, clock(), lease)?;
             Ok(())
         };
         let outcome = tokio::select! {
@@ -378,18 +411,22 @@ impl ResidentTurn {
             _=cancel=>Err(Error::Cancelled),
             r=tokio::time::timeout(Duration::from_millis(deadline-started),work)=>r.unwrap_or(Err(Error::Deadline)),
         };
-        match outcome {
+        let result = match outcome {
             Ok(()) => {
-                self.state = State::Drained(lease);
+                turn.state = State::Drained(lease);
                 Ok(())
             }
             Err(error) => {
                 // HTTP cancellation does not prove generation stopped.
                 // Keep reservation charged and surface stop to supervisor.
-                self.abort(driver, pool, now())?;
-                Err(error)
+                match turn.abort(driver, pool, clock()) {
+                    Ok(_) => Err(error),
+                    Err(stop_error) => Err(stop_error),
+                }
             }
-        }
+        };
+        guard.armed = matches!(guard.turn.state, State::Streaming(_));
+        result
     }
 
     /// Positive supervisor observation that generation ended and runner is
@@ -405,7 +442,12 @@ impl ResidentTurn {
         let State::Drained(lease) = self.state else {
             return Err(Error::State);
         };
-        self.live(driver, pool, now, lease)?;
+        if let Err(error) = self.live(driver, pool, now, lease) {
+            if self.verify_pool(pool).is_ok() {
+                let _ = self.abort(driver, pool, now);
+            }
+            return Err(error);
+        }
         if let Err(error) = pool.finish(now, lease, pool::Finish::Completed, Some(health)) {
             // Bad health quarantines the runner. Preserve the stop state
             // instead of leaving the model turn active with an unusable lease.
@@ -448,17 +490,17 @@ impl ResidentTurn {
         } else {
             Ok(())
         };
-        let result = match self.state {
+        let result = match &self.state {
             State::Queued => {
                 pool.cancel_queued(now, self.request_id)?;
                 self.state = State::Finished;
                 None
             }
             State::Starting(start) => Some(self.stop_runner(pool, now, start.runner)?),
-            State::Leased(lease) | State::Drained(lease) => {
+            State::Leased(lease) | State::Streaming(lease) | State::Drained(lease) => {
                 Some(self.stop_runner(pool, now, lease.runner)?)
             }
-            State::Stopping(stop) => Some(stop),
+            State::Stopping(stop) => Some(*stop),
             State::Finished => None,
         };
         if let Some(stop) = result {
@@ -483,6 +525,24 @@ impl ResidentTurn {
             }
             pool::Phase::Quarantined => Ok(pool.stop_idle_or_uncertain(now, runner)?),
             _ => Err(Error::State),
+        }
+    }
+}
+
+// No async work or new wall-clock sample in Drop. The last observed
+// monotonic time is enough to record a best-effort stop for this exact lease.
+// A failed stop remains visible as Streaming; never manufacture release.
+struct StreamingGuard<'a, S: JournalSink> {
+    turn: &'a mut ResidentTurn,
+    driver: &'a mut Driver<S>,
+    pool: &'a mut Pool,
+    last_ms: u64,
+    armed: bool,
+}
+impl<S: JournalSink> Drop for StreamingGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.turn.abort(self.driver, self.pool, self.last_ms);
         }
     }
 }

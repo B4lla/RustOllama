@@ -986,7 +986,7 @@ mod resident_tests {
         let State::Starting(start) = t.state() else {
             panic!("expected start");
         };
-        start
+        **start
     }
     fn health(s: pool::Start, seq: u64) -> pool::Health {
         pool::Health {
@@ -1031,6 +1031,7 @@ mod resident_tests {
         let State::Leased(lease) = t.state() else {
             panic!("expected lease");
         };
+        let lease = *lease;
         assert_eq!(lease.request_id, t.request_id());
         assert!(p.check_lease(103, lease, s.key).is_ok());
         let mut forged = lease;
@@ -1040,7 +1041,7 @@ mod resident_tests {
         assert_eq!(stop.runner, s.runner);
         assert_eq!(p.reserved().unwrap().ram, 100);
         assert!(p.check_lease(104, lease, s.key).is_err());
-        assert_eq!(t.state(), State::Stopping(stop));
+        assert_eq!(t.state(), &State::Stopping(stop));
         p.report_exit(
             105,
             pool::Exit {
@@ -1077,7 +1078,7 @@ mod resident_tests {
             ),
             Err(bridge::Error::Stale)
         ));
-        assert_eq!(t.state(), State::Queued);
+        assert_eq!(t.state(), &State::Queued);
     }
     #[test]
     fn no_completion_without_drained_stream_and_health() {
@@ -1114,6 +1115,65 @@ mod resident_tests {
         assert!(matches!(result, Err(bridge::Error::Cancelled)));
         assert!(matches!(t.state(), State::Stopping(_)));
         assert_eq!(p.reserved().unwrap().ram, 100);
+    }
+    #[test]
+    fn resident_state_is_compact_and_bad_health_requests_stop() {
+        assert!(std::mem::size_of::<State>() <= 128);
+        let mut p = pool();
+        let mut d = driver(Mode::ChatOnly, false);
+        let mut t = enqueue(&mut d, &mut p);
+        let s = start(&mut d, &mut p, &mut t);
+        let mut wrong = health(s, 1);
+        wrong.effective_key.model = [99; 32];
+        assert!(matches!(
+            t.ready(&mut d, &mut p, 103, wrong),
+            Err(bridge::Error::Pool(pool::Error::Evidence))
+        ));
+        assert!(matches!(t.state(), State::Stopping(_)));
+        assert_eq!(d.harness().state(), RunState::Interrupted);
+        assert_eq!(p.reserved().unwrap().ram, 100);
+    }
+
+    #[tokio::test]
+    async fn dropping_polled_transport_requests_exact_stop_without_release() {
+        use std::{future::Future, net::TcpListener, task::Poll};
+        // Actual loopback socket with no response. A polled HTTP request
+        // cannot finish; dropping the future exercises the cancellation guard.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p = pool();
+        let mut d = driver(Mode::ChatOnly, false);
+        let mut t = enqueue(&mut d, &mut p);
+        let s = start(&mut d, &mut p, &mut t);
+        t.ready(&mut d, &mut p, 103, health(s, 1)).unwrap();
+        let endpoint = bridge::Endpoint::new(
+            s.runner,
+            s.key,
+            listener.local_addr().unwrap().port(),
+            "local".into(),
+            "a".repeat(64),
+        )
+        .unwrap();
+        let mut transport = Box::pin(t.send(
+            &mut d,
+            &mut p,
+            &endpoint,
+            || 104,
+            || true,
+            std::future::pending(),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(transport.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(transport);
+        let State::Stopping(stop) = t.state() else {
+            panic!("expected stop after dropping polled future");
+        };
+        assert_eq!(stop.runner, s.runner);
+        assert_eq!(d.harness().state(), RunState::Interrupted);
+        assert_eq!(p.reserved().unwrap().ram, 100);
+        assert!(t.complete(&mut d, &mut p, 105, health(s, 2)).is_err());
     }
 }
 
