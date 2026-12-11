@@ -141,3 +141,104 @@ fn executable_mode_and_link_rejection() {
     assert!(matches!(snap.verify(),Err(SnapshotError::Storage(ai_workspace::Error::UnsafePath))));
     assert_eq!(ok(fs::read(outside)),b"abc");
 }
+
+fn pinned_overlay(parent: &std::path::Path) -> (Mirror, Revision, ai_workspace::sync::Lease, snapshot::Snapshot, Source) {
+    use ai_workspace::sync::Pin;
+    let (mut m, rev, stage, mut source) = fixture(vec![file("code","a",b"abc"), file("code","b",b"abc")]);
+    receipts(&mut m,&stage);
+    ok(m.publish(3,Publication { stage: stage.clone(), manifest: rev.manifest().hash(), evidence: [9;32], committed_and_pinned: true }));
+    let overlay = ok(snapshot::prepare_overlay(&mut m,4,rev.hash(),parent,&mut source));
+    let lease = ok(m.pin(5,Pin { scope: scope(), node: stage.node, job: "job".into(),
+        revision: rev.hash(), evidence: [10;32], verified_overlay_and_pin: true },90));
+    (m, rev, lease, overlay, source)
+}
+#[test]
+fn overlay_capture_and_candidate_preserve_base_and_exclude_outputs() {
+    use snapshot::overlay::{Rules,capture};
+    let parent = dir();
+    let (mut m, base, lease, overlay, mut source) = pinned_overlay(parent.path());
+    ok(fs::write(overlay.path().join("code/a"),b"new"));
+    ok(fs::remove_file(overlay.path().join("code/b")));
+    ok(fs::write(overlay.path().join("code/c"),b"added"));
+    ok(fs::write(overlay.path().join("code/.env"),b"secret"));
+    ok(fs::create_dir(overlay.path().join("code/generated")));
+    ok(fs::write(overlay.path().join("code/generated/out"),b"ignored"));
+    let rules = ok(Rules::new(&base,vec![Path { root:"code".into(), relative:"generated".into() }]));
+    let bundle = ok(capture(&mut m,6,&lease,&overlay,&rules,[11;32],true));
+    assert_eq!(bundle.delta().changes.len(),3);
+    assert_eq!(ok(bundle.changed_blob(&scope(),hash(b"new"))),Some(b"new".as_slice()));
+    assert_eq!(ok(bundle.changed_blob(&scope(),hash(b"secret"))),None);
+    assert_eq!(ok(bundle.changed_blob(&scope(),hash(b"abc"))),None);
+    assert_eq!(bundle.revision().manifest().files().count(),2);
+    let candidate = ok(bundle.prepare_candidate(&base,&base,base.hash(),[12;32],true,parent.path(),&mut source));
+    assert_eq!(ok(fs::read(candidate.path().join("code/a"))),b"new");
+    assert!(!candidate.path().join("code/b").exists());
+    assert_eq!(ok(fs::read(candidate.path().join("code/c"))),b"added");
+    ok(candidate.verify());
+    assert_eq!(m.head().map(Revision::hash),Some(base.hash()));
+}
+#[test]
+fn overlay_rule_cannot_hide_tracked_file_and_capture_requires_live_lease() {
+    use snapshot::overlay::{Rules,capture};
+    let parent = dir();
+    let (mut m, base, lease, overlay, _) = pinned_overlay(parent.path());
+    assert!(matches!(Rules::new(&base,vec![Path { root:"code".into(), relative:"A".into() }]),
+        Err(SnapshotError::Protocol(Error::Conflict))));
+    let rules = ok(Rules::new(&base,vec![]));
+    assert!(matches!(capture(&mut m,6,&lease,&overlay,&rules,[11;32],false),
+        Err(SnapshotError::Protocol(Error::Scope))));
+    assert!(matches!(capture(&mut m,95,&lease,&overlay,&rules,[11;32],true),
+        Err(SnapshotError::Protocol(Error::Stale))));
+}
+#[test]
+fn overlay_candidate_requires_approval_and_exact_current_revision() {
+    use snapshot::overlay::{Rules,capture};
+    let parent = dir();
+    let (mut m, base, lease, overlay, mut source) = pinned_overlay(parent.path());
+    ok(fs::write(overlay.path().join("code/a"),b"remote"));
+    let rules = ok(Rules::new(&base,vec![]));
+    let bundle = ok(capture(&mut m,6,&lease,&overlay,&rules,[11;32],true));
+    assert!(matches!(bundle.prepare_candidate(&base,&base,base.hash(),[12;32],false,parent.path(),&mut source),
+        Err(SnapshotError::Protocol(Error::Scope))));
+    assert!(matches!(bundle.prepare_candidate(&base,&base,[99;32],[12;32],true,parent.path(),&mut source),
+        Err(SnapshotError::Protocol(Error::Stale))));
+    let current = ok(Revision::new(scope(),2,Some(base.hash()),[13;32],
+        ok(Manifest::new(base.manifest().roots().to_vec(),vec![file("code","a",b"local"),file("code","b",b"abc")],true))));
+    assert!(matches!(bundle.prepare_candidate(&base,&current,current.hash(),[12;32],true,parent.path(),&mut source),
+        Err(SnapshotError::Protocol(Error::Conflict))));
+    assert!(matches!(bundle.changed_blob(&Scope { project:[99;32], ..scope() },hash(b"remote")),
+        Err(SnapshotError::Protocol(Error::Scope))));
+}
+#[test]
+fn unchanged_overlay_preserves_original_metadata() {
+    use snapshot::overlay::{Rules,capture};
+    let parent = dir();
+    let (mut m, base, lease, overlay, _) = pinned_overlay(parent.path());
+    let rules = ok(Rules::new(&base,vec![]));
+    let bundle = ok(capture(&mut m,6,&lease,&overlay,&rules,[11;32],true));
+    assert!(bundle.delta().changes.is_empty());
+    assert_eq!(bundle.revision().manifest(),base.manifest());
+}
+#[test]
+fn root_names_must_be_portable() {
+    assert!(matches!(Manifest::new(vec!["CON".into()],vec![],true),Err(Error::Path)));
+    assert!(matches!(Manifest::new(vec!["target".into()],vec![],true),Err(Error::Path)));
+}
+#[cfg(unix)]
+#[test]
+fn overlay_capture_rejects_link_and_missing_root() {
+    use snapshot::overlay::{Rules,capture};
+    use std::os::unix::fs::symlink;
+    let parent = dir();
+    let (mut m, base, lease, overlay, _) = pinned_overlay(parent.path());
+    let rules = ok(Rules::new(&base,vec![]));
+    let outside = parent.path().join("outside");
+    ok(fs::write(&outside,b"private"));
+    ok(symlink(&outside,overlay.path().join("code/link")));
+    assert!(matches!(capture(&mut m,6,&lease,&overlay,&rules,[11;32],true),
+        Err(SnapshotError::Storage(ai_workspace::Error::UnsafePath))));
+    ok(fs::remove_file(overlay.path().join("code/link")));
+    ok(fs::remove_dir(overlay.path().join("empty")));
+    assert!(matches!(capture(&mut m,7,&lease,&overlay,&rules,[11;32],true),
+        Err(SnapshotError::Protocol(Error::Conflict))));
+}

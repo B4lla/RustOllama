@@ -55,7 +55,7 @@ pub struct File {
 fn check_path(p: &Path) -> Result<(),Error> {
     // Conservative portable subset, not a proof of containment. Reject
     // Unicode aliases until platform-specific handling is implemented.
-    if !id(&p.root) || !p.relative.is_ascii() { return Err(Error::Path); }
+    if !id(&p.root) || super::segments(&p.root).is_err() || !p.relative.is_ascii() { return Err(Error::Path); }
     let parts = super::segments(&p.relative).map_err(|_| Error::Path)?;
     if parts.len() > 64 || parts.iter().any(|name| {
         let n = name.to_ascii_lowercase();
@@ -78,7 +78,7 @@ impl Manifest {
         if roots.is_empty() || roots.len() > MAX_ROOTS || files.len() > MAX_FILES { return Err(Error::Limit); }
         roots.sort();
         let mut folded_roots = BTreeSet::new();
-        for r in &roots { if !id(r) || !folded_roots.insert(r.to_ascii_lowercase()) { return Err(Error::Path); } }
+        for r in &roots { if !id(r) || super::segments(r).is_err() || !folded_roots.insert(r.to_ascii_lowercase()) { return Err(Error::Path); } }
         let mut map = BTreeMap::new();
         let mut names: BTreeMap<(String,String),String> = BTreeMap::new();
         let mut blob_sizes = BTreeMap::new();

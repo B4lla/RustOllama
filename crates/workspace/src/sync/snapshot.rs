@@ -1,6 +1,7 @@
 //! Physical, private materialization of an exact revision from authorized
 //! scoped blobs. No CAS implementation, persistent publication or sandbox.
 //! The caller owns authorization, OS isolation, pinning and retention.
+pub mod overlay;
 use super::{Encoding, Error, Hash, LineEndings, Mirror, Revision, Scope, Stage};
 use sha2::{Digest, Sha256};
 use std::{
