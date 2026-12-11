@@ -242,6 +242,87 @@ SQLite smoke validation: the staged SQL migration and queries passed 14 assertio
 
 Integración de develop b8b208b en la rama #15: manifiestos y Cargo.lock conservados íntegros; hooks de preguntas y herramientas reaplicados sobre Harness revisado, incluyendo interrupt/replan. CI pendiente; no se certifica compilación.
 
+## F09 imágenes (incremento independiente)
+
+Siete pruebas Rust escritas, no ejecutadas. Feature `image-lab` opt-in con dependencia candidata; revisión de lockfile/seguridad pendiente. Ver `docs/evidence/f09-image-attachments/closure.md`. No se acredita soporte multimodal efectivo ni límites OS.
+
+## F09 ingesta Unicode y retrieval
+
+Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa en este commit. Ver `docs/evidence/f09-text-retrieval/closure.md`. No se acredita FTS5, OCR, PDF ni tokenizer real.
+
+## F09 documentos y fragmentación
+
+Diez pruebas nuevas escritas, no ejecutadas; dos dependencias opcionales internas, adaptador externo pdftotext candidato no instalado. No existe sandbox ni extracción verificada. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+## F09 selección e invalidación
+
+Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. Ver `docs/evidence/f09-attachment-selection/closure.md`. Revocación en memoria no equivale a autorización autenticada, borrado durable ni watcher real.
+
+## F09 FTS5 persistente
+
+Siete pruebas Rust nuevas escritas, no ejecutadas. SQLx ya fijado en workspace, feature opt-in `fts-lab`. Sin migraciones en DB principal; falta verificar SQLite/FTS5, lockfile, cuota física y seguridad de fichero. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+## F09 búsqueda estructural y reconciliación
+
+Once pruebas nuevas escritas, no ejecutadas. Feature opt-in `syntax-lab` con cinco dependencias candidatas; verificar resolución, MSRV, ABI, licencias y toolchain C. No hay watcher OS, almacenamiento coordinado ni indexación semántica. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+## F09 búsqueda combinada persistente
+
+Siete pruebas nuevas escritas, no ejecutadas; caché dedicada esquema 2, v1 requiere reconstrucción explícita. Sin dependencias nuevas. Ver `docs/evidence/f09-combined-retrieval/closure.md`. No se acredita embeddings, watcher, cuotas físicas ni autorización efectiva.
+
+## F09 watcher nativo y chunks AST
+
+Siete pruebas nuevas escritas, no ejecutadas. Feature `watcher-lab` con notify candidato; no smoke nativo ni escaneo real autorizado. Fragmentación AST integrada sin cambio de esquema. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+## F09 embeddings lazy y recuperación híbrida
+
+Seis pruebas nuevas escritas, no ejecutadas. Caché esquema 3; v1/v2 requieren reconstrucción explícita. Sin nuevas dependencias. Sin productor local efectivo ni calidad/compatibilidad medida. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.
+
+## F09 ciclo de indexación
+
+Siete pruebas nuevas escritas, no ejecutadas. Sin nuevas dependencias ni cambio de esquema. Reconciliación de scans autorizados y ACK escritos; no acredita escaneo autenticado, fence durable, integración CAS/daemon ni watcher real. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+## F09 OCR y contexto
+
+Cinco pruebas nuevas escritas, no ejecutadas; feature ocr-lab reutiliza document/image-lab, adaptadores manuales no instalados. Sin sandbox, generación OCR comprobada, captioning ni tokenizer. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+## F09 multimodal y selección de adjuntos
+
+Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de caption, refs de hunks y estado de draft; no runtime de visión, parser integrado, UI real ni tokenizer. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+## F09 lifecycle y consentimiento de exportación
+
+Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin transporte ni ACL/journal durable, sin aislamiento OS. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
+
+### F09 — captura de terminal y contexto local
+
+Tres pruebas de contrato adicionales escritas (91 acumuladas en PR #22), no ejecutadas. Sin dependencias nuevas. Validación y wiring host pendientes: docs/evidence/f09-attachment-context-ledger/closure.md.
+
+
+### F09 — journal persistente de revocación
+
+Cinco pruebas adicionales escritas (96 acumuladas en PR #22), no ejecutadas. SQLite privada dedicada, no migración principal ni nueva dependencia externa. Ver docs/evidence/f09-attachment-journal/closure.md. Pendiente ejecución, integración daemon/ACL y pruebas de recuperación de proceso/almacenamiento reales.
+
+
+### F09 — adaptador real de workspace
+
+Cinco pruebas adicionales escritas (101 acumuladas PR #22), no ejecutadas. Feature workspace-attachments-lab conecta ai-workspace, journal y FTS; ver docs/evidence/f09-workspace-attachments/closure.md. Pendiente Cargo/CI, CAS F01 y wiring daemon/UI.
+
+
+### F09 — referencias y carpetas
+
+Cuatro pruebas nuevas escritas (105 acumuladas PR #22), no ejecutadas; ver docs/evidence/f09-workspace-references/closure.md. Pendiente parser/UI, CAS, autoridad y validación.
+
+
+### F09 — resultados de ejecución y Git
+
+Cuatro pruebas adicionales escritas (109 acumuladas PR #22), no ejecutadas. Adaptadores de tipos reales terminal y Git; no invocación ni transporte. Ver docs/evidence/f09-execution-attachments/closure.md.
+
+### F09 — integración de develop
+
+Reconciliación estructural de ramas; 109 pruebas escritas sin ejecutar. Cargo.lock de develop conservado, pendiente resolver dependencias F09 y verificar --locked. Ver docs/evidence/f09-integration/closure.md.
+
 ## F20: coordinación extraída
 
 Linux, Rust 1.85.1: 61 pruebas del crate con `rpc-journal,rpc-layer-trace`,
@@ -272,6 +353,10 @@ En la rama apilada #29, Actions 48824368732 confirmó las suites Rust F20 en Lin
 ### F20: conciliación con develop
 
 Se conserva la base e2052a9 y se integra exclusivamente la extracción F20 de 0806381, con su historial. Los fixtures nativos CPU/RPC y la matriz Linux/Windows ya pasaron en las ramas apiladas #29 e integración anterior; se exige repetir CI sobre esta rama actualizada. Sin soporte físico ni integración UI/daemon.
+
+### F20: sincronización con develop 599c748
+
+Se incorporan los 20 commits concurrentes de contexto/adjuntos/retrieval, sin modificar esos módulos. Se reaplican las 31 rutas de F20, resolviendo VALIDATION y el manifiesto sin descartar los cambios de otras áreas. CI pendiente sobre este head; los contratos de 752b150 ya pasaron en Linux y Windows.
 
 ## F23: contratos de transportes separados
 
@@ -325,6 +410,10 @@ Se integran las entradas residuales de #21 en PENDIENTE.md, DECISIONES_PENDIENTE
 
 Se conserva la base F20 752b150 y la configuración TLS; se recuperan las tres entradas documentales sobre develop e2052a9 ya reconciliadas en 7fee2d3. Los cinco jobs F23 pasaron en 4983c97 (incluidas pruebas de fallos SSH, campaña iperf/RPC loopback y migración). Se solicita CI sobre el árbol actualizado. No se declaran validadas rutas físicas ni integración de producto.
 
+### F23: sincronización con F20 35b7624
+
+Se preservan los nuevos cambios de contexto de develop 599c748 y se reconcilian las entradas de transición de documentación sin sobrescribir las aportaciones F09. Sin cambios de lógica de transporte respecto de f0fdf3f. CI pendiente.
+
 ## F22: probes Intel separados del supervisor RPC
 
 Linux, Rust 1.85.1: 85 pruebas de ai-runtime con native-probe-lab,
@@ -368,3 +457,7 @@ CI 48827643104 y 48827725550 detectó E0004 tras recuperar BackendRequest::Vulka
 ### F22/F20/F23: apilado final sobre develop
 
 Se conserva el árbol funcional combinado de 7fee2d3, que ya incluye develop e2052a9, y se reúnen los historiales de F22 y F23 actualizado f0fdf3f. Se incorporan los workflows F20/F23 reforzados. La PR F22 se apila temporalmente sobre F23 para evitar duplicar conflictos de features y lockfile. Los contratos F22 y la referencia CPU de 844b333 terminaron en verde; el CI combinado anterior ef0a949 también completó la campaña nativa. El árbol actual requiere repetir CI. No se declaran validadas GPU/NPU físicas, integración daemon/UI ni reservas reales.
+
+### F22: sincronización con F23 04364b4
+
+Se conserva la base F09 de develop 599c748 y se reaplica el incremento Arc íntegro, sin alterar código de contexto ni de transportes. Los archivos añadidos de F20, F23 y F22 se reconstruyeron desde sus diffs y se comprobaron contra sus manifiestos SHA-256. Los gates de laboratorio no sustituyen integración física ni de producto. CI del nuevo head pendiente.
