@@ -1608,10 +1608,16 @@ impl DurableBroker {
             .check_rotation(now, old, &new, mode)
             .map_err(|_| JournalError::Vault)?;
         self.revoke_credential(now, old.locator).await?;
-        vault.remove(now, &mut self.broker, old, true).await.map_err(|_| JournalError::Vault)?;
+        vault
+            .remove(now, &mut self.broker, old, true)
+            .await
+            .map_err(|_| JournalError::Vault)?;
         // Do not write the replacement until physical removal (or verified
         // NotFound) and its tombstone have both committed successfully.
-        vault.create(now, new, secret, true).await.map_err(|_| JournalError::Vault)
+        vault
+            .create(now, new, secret, true)
+            .await
+            .map_err(|_| JournalError::Vault)
     }
 
     /// Durable global revocation precedes the vault's own deletion intent.

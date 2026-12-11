@@ -2053,6 +2053,182 @@ mod durable_vault_tests {
         ));
     }
 
+    #[derive(Clone, Default)]
+    struct UnverifiedAnchor {
+        inner: AnchorFixture,
+        mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    }
+    impl c::anchor::Store for UnverifiedAnchor {
+        fn read(&self, key: &c::anchor::Key) -> Result<Option<c::anchor::Stamp>, c::anchor::Error> {
+            use std::sync::atomic::Ordering;
+            if self.mode.load(Ordering::SeqCst) == 3 {
+                return Err(c::anchor::Error::Unavailable);
+            }
+            c::anchor::Store::read(&self.inner, key)
+        }
+
+        fn compare_exchange(
+            &self,
+            key: &c::anchor::Key,
+            expected: Option<c::anchor::Stamp>,
+            mut next: c::anchor::Stamp,
+        ) -> Result<(), c::anchor::Error> {
+            use std::sync::atomic::Ordering;
+            match self.mode.load(Ordering::SeqCst) {
+                1 => Ok(()), // acknowledged but lost
+                2 => {
+                    next.digest[0] ^= 1;
+                    c::anchor::Store::compare_exchange(&self.inner, key, expected, next)
+                }
+                4 => {
+                    c::anchor::Store::compare_exchange(&self.inner, key, expected, next)?;
+                    self.mode.store(3, Ordering::SeqCst);
+                    Ok(())
+                }
+                _ => c::anchor::Store::compare_exchange(&self.inner, key, expected, next),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_ack_without_verified_stamp_never_commits_registry_or_effect() {
+        use std::sync::atomic::Ordering;
+        for mode in [1, 2, 4] {
+            let p = pool().await;
+            let anchor = UnverifiedAnchor::default();
+            let store = Store::default();
+            let vj = || {
+                j::SqliteJournal::anchored(
+                    p.clone(),
+                    scope("chat").owner,
+                    c::anchor::Binding::new(
+                        c::anchor::Key::new([90; 32], scope("chat").owner, c::anchor::Kind::Vault)
+                            .unwrap(),
+                        Box::new(anchor.clone()),
+                    ),
+                )
+                .unwrap()
+            };
+            let mut vault = j::DurableVault::initialize(store.clone(), vj(), 0)
+                .await
+                .unwrap();
+            anchor.mode.store(mode, Ordering::SeqCst);
+            let a = access();
+            assert!(vault.create(1, slot(&a), secret(), true).await.is_err());
+            assert!(store.0.borrow().is_empty());
+            assert!(!vault.is_current(&a.credential, 1));
+            let rev: i64 = sqlx::query_scalar("SELECT revision FROM credential_registry")
+                .fetch_one(&p)
+                .await
+                .unwrap();
+            assert_eq!(rev, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_provision_ack_without_stamp_never_creates_authority() {
+        use std::sync::atomic::Ordering;
+        for mode in [1, 2, 4] {
+            let p = pool().await;
+            let anchor = UnverifiedAnchor::default();
+            anchor.mode.store(mode, Ordering::SeqCst);
+            let journal = c::journal::SqliteAuthorityJournal::anchored(
+                p.clone(),
+                scope("chat").owner,
+                c::anchor::Binding::new(
+                    c::anchor::Key::new(
+                        [90; 32],
+                        scope("chat").owner,
+                        c::anchor::Kind::Authority,
+                    )
+                    .unwrap(),
+                    Box::new(anchor),
+                ),
+            )
+            .unwrap();
+            assert!(
+                c::journal::DurableBroker::initialize(journal, [10; 32], 0)
+                    .await
+                    .is_err()
+            );
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credential_authority")
+                .fetch_one(&p)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0);
+        }
+    }
+
+    /// Real Windows credential store, synthetic metadata and in-memory anchor.
+    /// Run only in a disposable Windows logon with no other vault writer.
+    /// Never uses a personal account or a real provider token.
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    #[tokio::test]
+    #[ignore = "requires disposable Windows logon and exclusive writer"]
+    async fn windows_vault_startup_reopen_and_verified_delete() {
+        use c::startup::{Lease, Started};
+        use v::windows_store::WindowsStore;
+
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential.lease");
+        std::fs::File::create(&path).unwrap();
+        let mut s = slot(&access());
+        getrandom::fill(&mut s.locator).unwrap();
+        assert_ne!(s.locator, [0; 32]);
+        let target = format!(
+            "RustOllama.v1.{}",
+            s.locator.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let Started::Suspended(mut service) = startup_config(&p, &anchor, &path)
+            .provision_windows(&HostClock(1), true)
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected recovery");
+        };
+        service.set_available(2, true, true).await.unwrap();
+        service.create(3, s.clone(), secret(), true).await.unwrap();
+        drop(service);
+
+        // Independent OS observation under the same cooperative lease.
+        {
+            let _lease = Lease::acquire(&path).unwrap();
+            let mut backend = WindowsStore::open().unwrap();
+            let mut bytes = backend.read(&target).unwrap();
+            let matched = bytes == b"fixture-only-secret";
+            bytes.fill(0);
+            std::hint::black_box(&mut bytes);
+            assert!(matched);
+        }
+
+        let Started::Suspended(mut service) = startup_config(&p, &anchor, &path)
+            .reopen_windows(&HostClock(4))
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected recovery");
+        };
+        assert!(!service.available());
+        service.set_available(5, true, true).await.unwrap();
+        assert_eq!(
+            service
+                .select_credential(5, &s.account, v::Purpose::Git)
+                .await
+                .unwrap()
+                .id,
+            s.locator
+        );
+        service.revoke_account(6, &s.account).await.unwrap();
+        let plan = service.plan_account_cleanup(6, &s.account).await.unwrap();
+        assert_eq!(service.cleanup_account(6, plan, true).await.unwrap(), 1);
+        drop(service);
+        let _lease = Lease::acquire(&path).unwrap();
+        let mut backend = WindowsStore::open().unwrap();
+        assert!(matches!(backend.read(&target), Err(v::BackendError::NotFound)));
+    }
+
     #[tokio::test]
     async fn anchor_ahead_after_sql_failure_blocks_reopen_and_effects() {
         use c::anchor::Kind;

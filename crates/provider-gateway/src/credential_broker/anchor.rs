@@ -108,18 +108,29 @@ impl Binding {
         Ok(())
     }
     pub(crate) fn provision(&self, raw: &str) -> Result<(), Error> {
-        self.store
-            .compare_exchange(&self.key, None, self.stamp(0, raw))
+        let stamp = self.stamp(0, raw);
+        self.store.compare_exchange(&self.key, None, stamp)?;
+        // An acknowledgement without independent observation is not enough
+        // to authorize a subsequent database write or effect.
+        if self.store.read(&self.key)? != Some(stamp) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
     }
     /// Advance BEFORE the database CAS. A crash in between produces a
     /// mismatch and blocks reopening. Never roll the external anchor back.
     pub(crate) fn advance(&self, revision: u64, previous: &str, next: &str) -> Result<(), Error> {
         let next_revision = revision.checked_add(1).ok_or(Error::Invalid)?;
         self.verify(revision, previous)?;
+        let stamp = self.stamp(next_revision, next);
         self.store.compare_exchange(
             &self.key,
             Some(self.stamp(revision, previous)),
-            self.stamp(next_revision, next),
-        )
+            stamp,
+        )?;
+        if self.store.read(&self.key)? != Some(stamp) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
     }
 }
