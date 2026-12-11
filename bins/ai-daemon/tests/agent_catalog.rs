@@ -2258,3 +2258,92 @@ async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage
     assert!(details["run"]["tasks"][0]["reported_tokens"].is_null());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestResult {
+    use ai_daemon::inference_worker::gateway as host;
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let (mut gateway, live, handle, dispatch) =
+        gateway_launch(54, runtime, model, Sha256::digest(b"hello").into())?;
+    let clock = Instant::now() - Duration::from_millis(5);
+    let active = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        clock,
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let progress = active
+        .subscribe_progress(&mut gateway, &live, &handle)
+        .map_err(core_error)?;
+    let native_cli = std::env::var_os("RUSTOLLAMA_F15_NATIVE_CLI")
+        .ok_or_else(|| io::Error::other("missing native CLI"))?;
+    let mut observer = tokio::process::Command::new(native_cli)
+        .arg("lab-watch-delegation")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipe = observer
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no inherited pipe"))?;
+
+    let (outcome, relayed) = tokio::join!(
+        active.finish(&mut gateway, &live, std::future::pending()),
+        progress.relay_to_native(pipe)
+    );
+    relayed?;
+    let text = good(observer.wait_with_output().await?)?;
+    assert!(text.contains("Generating:"));
+    assert!(text.ends_with("Awaiting review: 3 sampled, 5 prompt tokens\n"));
+    assert!(!text.contains("hello") && !text.contains("aaa") && !text.contains("evidence"));
+    assert!(matches!(
+        outcome.map_err(core_error)?,
+        host::Outcome::AwaitingReview(_)
+    ));
+
+    // Broken progress pipe cannot drive the worker or publish a result.
+    let (mut next, live, handle, dispatch) =
+        gateway_launch(55, runtime, model, Sha256::digest(b"hello").into())?;
+    let other = directory()?;
+    good(result(other.path(), "init", "owner", &[], None)?)?;
+    let active = host::start(
+        &mut next,
+        &live,
+        &handle,
+        &dispatch,
+        other.path(),
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let observer = active
+        .subscribe_progress(&mut next, &live, &handle)
+        .map_err(core_error)?;
+    let (pipe, reader) = tokio::io::duplex(16);
+    drop(reader);
+    assert!(
+        matches!(observer.relay_to_native(pipe).await, Err(error) if error.kind() == io::ErrorKind::BrokenPipe)
+    );
+    assert!(matches!(
+        active
+            .finish(&mut next, &live, std::future::pending())
+            .await
+            .map_err(core_error)?,
+        host::Outcome::AwaitingReview(_)
+    ));
+    Ok(())
+}

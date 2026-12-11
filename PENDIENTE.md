@@ -32,6 +32,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: conciliación manual de una plaza GGUF en Linux tras cambio de arranque; un run nuevo puede usarla sin repetir el anterior. [Alcance](docs/adr/f15-reboot-reconciliation.md).
 - [x] PR-12, F15: vista de estado JSON v1 por catálogo, paginada y sin resultados ni credenciales de recuperación. [Uso y límites](docs/adr/f15-delegation-status.md).
 - [x] PR-12, F15: progreso local del bridge con contadores en vivo, cancelación sin uso parcial y recibo del resultado revisado que alimenta la vista de estado. [Protocolo y pruebas](docs/adr/f15-live-progress.md).
+- [x] PR-12, F15: cliente nativo CLI para progreso en vivo por pipe heredado, sin resultados ni control del worker. [Prueba de integración](docs/adr/f15-native-progress-observer.md).
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 

@@ -1,5 +1,8 @@
 //! Coalescing local observations, with no text, model output or authority.
+use ai_ipc::delegation::Update;
 use serde::Serialize;
+use std::{io, time::Duration};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -26,6 +29,37 @@ pub enum Progress {
 }
 
 impl Progress {
+    fn client_update(self) -> io::Result<Update> {
+        let count = |value| u16::try_from(value).map_err(|_| io::ErrorKind::InvalidData.into());
+        let count: fn(u64) -> io::Result<u16> = count;
+        Ok(match self {
+            Self::Started => Update::Started,
+            Self::LoadingModel => Update::LoadingModel,
+            Self::EvaluatingPrompt { prompt_tokens } => {
+                Update::EvaluatingPrompt(count(prompt_tokens)?)
+            }
+            Self::Generating {
+                prompt_tokens,
+                sampled_tokens,
+            } => Update::Generating {
+                prompt: count(prompt_tokens)?,
+                sampled: count(sampled_tokens)?,
+            },
+            Self::AwaitingReview {
+                prompt_tokens,
+                completion_tokens,
+            } => Update::AwaitingReview {
+                prompt: count(prompt_tokens)?,
+                completion: count(completion_tokens)?,
+            },
+            Self::Cancelled => Update::Cancelled,
+            Self::TimedOut => Update::TimedOut,
+            Self::Failed => Update::Failed,
+            Self::AuthorizationLost => Update::AuthorizationLost,
+            Self::UnconfirmedExit => Update::UnconfirmedExit,
+        })
+    }
+
     fn is_interim(self) -> bool {
         matches!(
             self,
@@ -44,6 +78,29 @@ pub struct ProgressReceiver(watch::Receiver<Progress>);
 impl ProgressReceiver {
     pub fn current(&self) -> Progress {
         *self.0.borrow()
+    }
+
+    /// One-way relay for the stdin of a trusted local native client. The
+    /// host supplies an inherited pipe, not an address or client request.
+    /// Disconnecting or timing out never cancels the independent worker.
+    pub async fn relay_to_native(mut self, mut pipe: impl AsyncWrite + Unpin) -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(35), async {
+            let mut last = None;
+            let mut state = self.current();
+            loop {
+                if last != Some(state) {
+                    let update = state.client_update()?;
+                    pipe.write_all(&update.encode()?).await?;
+                    if update.terminal() {
+                        return pipe.shutdown().await;
+                    }
+                    last = Some(state);
+                }
+                state = self.changed().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+            }
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     pub async fn changed(&mut self) -> Option<Progress> {
