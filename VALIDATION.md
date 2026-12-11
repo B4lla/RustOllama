@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Cancelación confirmada desde el host local
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 28 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se rechazó cancelar sin confirmación, con otra cuenta, con otro handle o después del cierre. Una petición retirada no detuvo el worker; la petición correcta esperó a que saliera y la CLI de sólo lectura recibió el cierre. La prueba con el catálogo bloqueado distinguió salida confirmada de recibo no guardado. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-host-cancel-control.md). Sin integrar al cliente gráfico, al daemon de producto o a plataformas remotas.
+
 ## PR-12 — Recibo de cierre sin resultado antes del archivo final
 
 Linux, Rust 1.85.1: 52 pruebas de núcleo, 28 del daemon y nueve opt-in con llama.cpp y GGUF sintético. Se confirmó la salida al cancelar durante generación y tras revocar el permiso. La CLI de otro proceso vio una tarea cancelada antes de archivar el run, sin uso parcial. Con el catálogo bloqueado, el recibo exacto pudo publicarse después sin otro lanzamiento ni cambios en el trabajo pendiente. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-durable-worker-stop.md). No acredita Windows, remoto ni integración del daemon de producto.

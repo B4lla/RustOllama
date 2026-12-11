@@ -2271,6 +2271,35 @@ async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage
     Ok(())
 }
 
+async fn pause_fixture_worker(launches: &[u8]) -> Result<rustix::process::Pid, Box<dyn Error>> {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::time::Duration;
+
+    let journal: Value = serde_json::from_slice(launches)?;
+    let raw = journal["launches"][0]["process"]["worker"]["pid"]
+        .as_i64()
+        .ok_or_else(|| io::Error::other("missing child PID"))?;
+    let pid =
+        Pid::from_raw(i32::try_from(raw)?).ok_or_else(|| io::Error::other("invalid child PID"))?;
+    assert!(raw > 0);
+    // The pinned worker cannot exit while it waits for its first prompt.
+    // Pausing it avoids racing the tiny model in these lifecycle tests.
+    kill_process(pid, Signal::STOP)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let path = format!("/proc/{raw}/status");
+        loop {
+            let status = fs::read_to_string(&path)?;
+            if status.lines().any(|line| line.starts_with("State:\tT")) {
+                return Ok::<(), io::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+
+    Ok(pid)
+}
+
 #[tokio::test]
 #[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
 async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestResult {
@@ -2426,7 +2455,7 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
 #[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
 async fn native_client_reattaches_to_the_same_live_worker() -> TestResult {
     use ai_daemon::inference_worker::gateway::{self as host, ViewError};
-    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::process::{Signal, kill_process};
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
@@ -2453,27 +2482,7 @@ async fn native_client_reattaches_to_the_same_live_worker() -> TestResult {
 
     let path = dir.path().join("dispatch-intents.v1.json");
     let before = fs::read(&path)?;
-    let journal: Value = serde_json::from_slice(&before)?;
-    let raw = journal["launches"][0]["process"]["worker"]["pid"]
-        .as_i64()
-        .ok_or_else(|| io::Error::other("missing child PID"))?;
-    let pid =
-        Pid::from_raw(i32::try_from(raw)?).ok_or_else(|| io::Error::other("invalid child PID"))?;
-    assert!(raw > 0);
-    // Pause only the test's own child so the reattach assertions cannot
-    // race a fast synthetic model. Dropping the run still kills this child.
-    kill_process(pid, Signal::STOP)?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let path = format!("/proc/{raw}/status");
-        loop {
-            let status = fs::read_to_string(&path)?;
-            if status.lines().any(|line| line.starts_with("State:\tT")) {
-                return Ok::<(), io::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await??;
+    let pid = pause_fixture_worker(&before).await?;
 
     let native_cli = std::env::var_os("RUSTOLLAMA_F15_NATIVE_CLI")
         .ok_or_else(|| io::Error::other("missing native CLI"))?;
@@ -2629,7 +2638,7 @@ async fn real_gateway_retries_only_the_stop_receipt_when_storage_is_busy() -> Te
     let (files, runtime, model) = crash_gguf_files()?;
     let (mut gateway, live, handle, dispatch) =
         gateway_launch(60, runtime, model, Sha256::digest(b"hello").into())?;
-    let run = host::start(
+    let mut run = host::start(
         &mut gateway,
         &live,
         &handle,
@@ -2640,20 +2649,24 @@ async fn real_gateway_retries_only_the_stop_receipt_when_storage_is_busy() -> Te
         "hello".into(),
     )
     .map_err(core_error)?;
+    let control = run.enable_cancellation().map_err(core_error)?;
     let monitor = run
         .subscribe_progress(&mut gateway, &live, &handle)
         .map_err(core_error)?;
     let journal = dir.path().join("dispatch-intents.v1.json");
     let before = fs::read(&journal)?;
+    pause_fixture_worker(&before).await?;
     let lock = File::options()
         .read(true)
         .write(true)
         .open(dir.path().join("agent-catalog.lock"))?;
     FileExt::try_lock_exclusive(&lock)?;
 
-    let result = run
-        .finish(&mut gateway, &live, std::future::ready(()))
-        .await;
+    let (observed, result) = tokio::join!(
+        control.request(&live.session, &handle, true),
+        run.finish(&mut gateway, &live, std::future::pending())
+    );
+    assert_eq!(observed, host::CancelStatus::StoppedReceiptPending);
     let Err(host::Error::StopCheckpoint {
         error: agent_catalog::Error::Busy,
         pending,
@@ -2690,6 +2703,135 @@ async fn real_gateway_retries_only_the_stop_receipt_when_storage_is_busy() -> Te
     assert_eq!(saved["launches"], original["launches"]);
     assert_eq!(saved["entries"], original["entries"]);
     let status = catalog_status(dir.path(), &selector)?;
+    assert_eq!(status["task"]["source"], "task_receipt");
+    assert_eq!(status["task"]["outcome"], "cancelled");
+    assert!(status["task"]["reported_tokens"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn native_client_observes_only_a_confirmed_cancel_of_its_exact_worker() -> TestResult {
+    use ai_daemon::inference_worker::gateway::{self as host, CancelStatus};
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let snap = Sha256::digest(b"hello").into();
+    let (mut gateway, live, handle, dispatch) = gateway_launch(61, runtime, model, snap)?;
+    let (.., other, _) = gateway_launch(62, runtime, model, snap)?;
+    let mut run = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let control = run.enable_cancellation().map_err(core_error)?;
+    assert!(matches!(run.enable_cancellation(), Err(CancelStatus::Busy)));
+    let views = run.enable_live_views().map_err(core_error)?;
+    let monitor = run
+        .subscribe_correlated(&mut gateway, &live, &handle)
+        .map_err(core_error)?;
+    let journal = fs::read(dir.path().join("dispatch-intents.v1.json"))?;
+    let pid = pause_fixture_worker(&journal).await?;
+
+    assert_eq!(
+        control.request(&live.session, &handle, false).await,
+        CancelStatus::Denied
+    );
+    {
+        let abandoned = control.request(&live.session, &handle, true);
+        tokio::pin!(abandoned);
+        std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            assert!(abandoned.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            control.request(&live.session, &handle, true).await,
+            CancelStatus::Busy
+        );
+        // No supervisor poll yet: dropping the awaiting request withdraws it.
+    }
+
+    let executable = std::env::var_os("RUSTOLLAMA_F15_NATIVE_CLI")
+        .ok_or_else(|| io::Error::other("missing native CLI"))?;
+    let mut cli = tokio::process::Command::new(executable)
+        .args(["lab-watch-delegation", "--correlate"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipe = cli
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no pipe"))?;
+
+    let operator = async {
+        // Attach after the abandoned command has been drained, proving the
+        // earlier queue entry did not stop the worker or close its inbox.
+        let view = views
+            .attach(&live.session, &handle)
+            .await
+            .map_err(core_error)?;
+        drop(view);
+        let mut foreign = live.session.clone();
+        foreign.account = [94; 32];
+        assert_eq!(
+            control.request(&foreign, &handle, true).await,
+            CancelStatus::Denied
+        );
+        assert_eq!(
+            control.request(&live.session, &other, true).await,
+            CancelStatus::Denied
+        );
+        assert_eq!(
+            control.request(&live.session, &handle, true).await,
+            CancelStatus::Stopped
+        );
+        assert_eq!(
+            control.request(&live.session, &handle, true).await,
+            CancelStatus::TooLate
+        );
+        Ok::<(), io::Error>(())
+    };
+    let (outcome, operated, relayed) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            run.finish(&mut gateway, &live, std::future::pending()),
+            operator,
+            monitor.relay_to_native(pipe)
+        )
+    })
+    .await?;
+    operated?;
+    relayed?;
+    assert!(matches!(
+        outcome.map_err(core_error)?,
+        host::Outcome::Cancelled
+    ));
+    assert!(
+        !Path::new("/proc")
+            .join(pid.as_raw_nonzero().to_string())
+            .exists(),
+        "the exact test worker must be reaped before success"
+    );
+    let stdout = good(cli.wait_with_output().await?)?;
+    assert!(stdout.ends_with("Cancelled\n"));
+    assert!(!stdout.contains("hello") && !stdout.contains("aaa"));
+    let key = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Run key: "))
+        .ok_or_else(|| io::Error::other("CLI did not receive the exact run reference"))?;
+    let status = catalog_status(dir.path(), &["--run", key, "--task", "task"])?;
     assert_eq!(status["task"]["source"], "task_receipt");
     assert_eq!(status["task"]["outcome"], "cancelled");
     assert!(status["task"]["reported_tokens"].is_null());

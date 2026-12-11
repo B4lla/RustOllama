@@ -31,6 +31,10 @@ use tokio::{
     time::{sleep_until, timeout_at},
 };
 
+mod cancellation;
+
+pub use cancellation::{CancelControl, CancelStatus};
+
 const MAX_ACTIVE_VIEWS: usize = 2;
 const VIEW_QUEUE: usize = 4;
 
@@ -65,6 +69,7 @@ pub struct GatewayRun {
     catalog: PathBuf,
     correlation: Correlation,
     views: Option<ViewRequests>,
+    cancellation: Option<cancellation::Inbox>,
 }
 
 /// A private host inbox for this worker only. Not a client transport;
@@ -215,6 +220,7 @@ pub fn start(
         catalog,
         correlation,
         views: None,
+        cancellation: None,
     })
 }
 
@@ -239,6 +245,21 @@ impl GatewayRun {
             send,
             deadline: self.running.deadline,
         })
+    }
+
+    /// Installs a separate host-only control, not a view or a wire endpoint.
+    /// The caller services it concurrently with this worker's `finish`.
+    pub fn enable_cancellation(&mut self) -> Result<CancelControl, CancelStatus> {
+        if self.cancellation.is_some() {
+            return Err(CancelStatus::Busy);
+        }
+        let deadline = self.running.deadline;
+        let reply_by = deadline
+            .checked_add(crate::delegation_worker::REAP)
+            .ok_or(CancelStatus::TooLate)?;
+        let (control, inbox) = cancellation::channel(deadline, reply_by);
+        self.cancellation = Some(inbox);
+        Ok(control)
     }
 
     /// An exact, live handle is required at subscription time. The receiver
@@ -294,6 +315,7 @@ impl GatewayRun {
         let now = elapsed(running.parent_start)?;
         let mut outcome = Outcome::AuthorizationLost;
         let mut generated = None;
+        let mut stop_reply = None;
         tokio::pin!(cancel);
         if live.session == self.session
             && gateway
@@ -313,6 +335,30 @@ impl GatewayRun {
                     biased;
                     _ = &mut cancel => { outcome = Outcome::Cancelled; break; }
                     _ = &mut deadline => { outcome = Outcome::TimedOut; break; }
+                    request = cancellation::next(&mut self.cancellation) => {
+                        if request.reply.is_closed() {
+                            continue;
+                        }
+                        if request.session != self.session || request.handle != self.handle {
+                            let _ = request.reply.send(CancelStatus::Denied);
+                            continue;
+                        }
+                        if Instant::now() >= running.deadline {
+                            let _ = request.reply.send(CancelStatus::TooLate);
+                            continue;
+                        }
+                        let now = elapsed(running.parent_start)?;
+                        if gateway.checkpoint_dispatch(now, live, &running.dispatch).is_err()
+                            || !matches!(gateway.cancel(now, live, &self.handle, true),
+                                Ok(Some(dispatch)) if dispatch == running.dispatch)
+                        {
+                            let _ = request.reply.send(CancelStatus::Denied);
+                            continue;
+                        }
+                        stop_reply = Some(request.reply);
+                        outcome = Outcome::Cancelled;
+                        break;
+                    }
                     result = &mut generation => {
                         match result {
                             Ok(value) => generated = Some(value),
@@ -356,7 +402,11 @@ impl GatewayRun {
         // Once generation has ended (including cancel/expiry), do not admit
         // new readers while awaiting a physical exit or a review.
         drop(self.views.take());
+        cancellation::close(self.cancellation.take());
         if !reap(&mut running.child).await {
+            if let Some(reply) = stop_reply {
+                let _ = reply.send(CancelStatus::Unconfirmed);
+            }
             gateway.lost(elapsed(running.parent_start)?, &running.dispatch)?;
             return Err(Error::UnconfirmedExit);
         }
@@ -410,6 +460,14 @@ impl GatewayRun {
         // This is the observed live outcome, not a promise that the journal
         // was updated. Only the exact receipt can be retried if it was not.
         running.progress.publish(phase);
+        if let Some(reply) = stop_reply {
+            let status = if saved.is_ok() {
+                CancelStatus::Stopped
+            } else {
+                CancelStatus::StoppedReceiptPending
+            };
+            let _ = reply.send(status);
+        }
         if let Err(error) = saved {
             return Err(Error::StopCheckpoint {
                 error,

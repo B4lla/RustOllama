@@ -27,7 +27,7 @@ use tokio::{
 const MAX_INPUT: usize = 256 * 1024;
 const MAX_OUTPUT: u64 = 512;
 const MAX_RUN: Duration = Duration::from_secs(10);
-const REAP: Duration = Duration::from_secs(3);
+pub(crate) const REAP: Duration = Duration::from_secs(3);
 pub const WORKER: &str = "lab-f15-inspect-text-v1";
 pub const PROFILE_MODEL: &str = "lab-text-inspection-no-model";
 
