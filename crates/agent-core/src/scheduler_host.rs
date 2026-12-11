@@ -49,6 +49,9 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe message-ledger-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA
+scheduler-probe message-ledger-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA REVIEW_SHA --confirm-reconcile-ledger
+scheduler-probe message-restore-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA CANDIDATE_DIR
 scheduler-probe message-delete-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA
 scheduler-probe message-delete-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA REVIEW_SHA --confirm-delete-message
 scheduler-probe message-delete-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA
@@ -158,17 +161,35 @@ fn read_message(p:&Path)->Result<String>{
     let text=String::from_utf8(raw).map_err(|_|"invalid UTF-8 message")?;
     prompt_digest(&text).map_err(error)?;Ok(text)
 }
+fn message_registry(root:&Root,path:&Path)->Result<Option<PathBuf>>{
+    let Some(value)=std::env::var_os("RUSTOLLAMA_SCHEDULER_MESSAGE_TOMBSTONES") else{return Ok(None);};
+    let p=directory(Path::new(&value))?;
+    for other in [root.path.as_path(),path]{
+        if p.starts_with(other)||other.starts_with(&p){return Err("message registry overlaps scheduler or vault".into());}
+    }
+    if let Some(value)=std::env::var_os("RUSTOLLAMA_SCHEDULER_TOMBSTONES"){
+        let other=directory(Path::new(&value))?;
+        if p.starts_with(&other)||other.starts_with(&p){return Err("message and result registries must be separate".into());}
+    }
+    Ok(Some(p))
+}
 fn message_store(root:&Root,path:&Path)->Result<MessageStore>{
     let p=directory(path)?;
     if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
+    if message_registry(root,&p)?.is_some(){return Err("configured message registry requires sealed mode".into());}
     MessageStore::open(&p).map_err(error)
 }
 fn sealed_message_store(root:&Root,path:&Path,scope:&Scope,spec:&sealed_result::KeySpec,init:bool)->Result<MessageStore>{
     let p=directory(path)?;
     if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
-    let key=sealed_result::key(spec,&[root.path.as_path(),p.as_path()])?;
-    if init{MessageStore::initialize_sealed(&p,scope,key,true).map_err(error)}
-    else{MessageStore::open_sealed(&p,scope,key).map_err(error)}
+    let registry=message_registry(root,&p)?;
+    let mut roots=vec![root.path.as_path(),p.as_path()];
+    if let Some(r)=&registry{roots.push(r.as_path());}
+    let key=sealed_result::key(spec,&roots)?;
+    if init{
+        if registry.is_some(){return Err("initialize empty vault before configuring registry, then reconcile".into());}
+        MessageStore::initialize_sealed(&p,scope,key,true).map_err(error)
+    }else{MessageStore::open_sealed_with_registry(&p,scope,key,registry.as_deref()).map_err(error)}
 }
 struct Root{path:PathBuf,_lease:File}
 impl Root{
@@ -314,6 +335,21 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("message-ledger-preview",[src,key,sha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::reconcile_messages(&root,&scope,Path::new(src),&spec,None).await?;
+        },
+        ("message-ledger-apply",[src,key,sha,review,c]) if c=="--confirm-reconcile-ledger"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::reconcile_messages(&root,&scope,Path::new(src),&spec,Some(review)).await?;
+        },
+        ("message-restore-review",[src,key,sha,candidate])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::restore_messages(&root,&scope,Path::new(src),&spec,Path::new(candidate)).await?;
         },
         ("message-delete-preview",[src,key,sha,job,rev])=>{
             let root=Root::lock(Path::new(&a[1]))?;

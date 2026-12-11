@@ -124,3 +124,7 @@ Configurar `RUSTOLLAMA_SCHEDULER_TOMBSTONES` a directorio privado separado de sc
 ## Prompts terminales y claves (ADR-116)
 
 `message-delete-preview/apply/status` permite eliminar sólo prompt cifrado one-shot terminal exacto; conserva historial y marcador autenticado dentro del vault. `message-deleted-review` y `result-ledger-keys` revisan dependencias locales de claves, sin autorizar retirada. Rotación de prompts con marcadores falla cerrada; no restaurar vault antiguo sin reconciliar marcadores. Ver `docs/adr/116-scheduler-terminal-prompt-deletion.md`.
+
+## Registro externo de prompts (ADR-117)
+
+Configurar `RUSTOLLAMA_SCHEDULER_MESSAGE_TOMBSTONES` a directorio privado separado de scheduler, vaults, registro de resultados y backups. `message-ledger-preview/apply` vincula y reconcilia, `message-restore-review` revisa IDs bloqueados. Rotación v2 sólo copia mensajes vigentes y conserva vínculo externo. Mantener claves históricas y autoridad/configuración fuera del rollback. No autoriza restore, cutover ni purga global. Ver `docs/adr/117-scheduler-external-prompt-registry.md`.

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-117): registro externo de tombstones de prompts, unión no-clobber, publicación previa, rotación de mensajes vigentes vinculada a registro y revisión de candidatos. Un test escrito no ejecutado.
+- [ ] F16 producto: autoridad global anti-rollback y restore/cutover integrado, autenticación histórica externa, dependencias globales de claves, elegibilidad adicional de históricos, validación física y broker/IPC.
+
 - [x] F16 (ADR-116): borrado manual de prompt sellado one-shot terminal con verificación de referencia, tombstone autenticado en vault, guard publish/resolve/verify y revisión de dependencias locales de claves de prompts/resultados. Dos tests escritos no ejecutados.
 - [ ] F16: externalizar tombstones de prompts, rotación preservando evidencia y revisión de backups, soportar históricos elegibles adicionales sin romper recurrencia/recuperación, autoridad global anti-rollback y gates de producto.
 

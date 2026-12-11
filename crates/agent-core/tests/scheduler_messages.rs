@@ -168,3 +168,39 @@ async fn recurring_or_recoverable_missed_message_remains_protected(){
     let e=EditorSession::open(q.into_store(),s).await.unwrap();
     assert!(e.terminal_message(&one.id,one.revision).is_err());
 }
+
+#[tokio::test]
+async fn external_prompt_registry_survives_old_vault_and_rotation(){
+    let source=private_temp();let target=private_temp();let registry=private_temp();let candidate=private_temp();
+    let s=scope();let j=job("remove");let mut keep=job("keep");keep.id="keep".into();keep.revision=[3;32];
+    let m=MessageStore::initialize_sealed(source.path(),&s,zeroize::Zeroizing::new([7;32]),true).unwrap();
+    m.publish(&s,&j,"remove",true).unwrap();m.publish(&s,&keep,"keep",true).unwrap();
+    // Simulate older payload backup using exact ciphertext bytes.
+    let old=std::fs::read_dir(source.path()).unwrap().filter_map(|e|{let e=e.unwrap();
+        if e.file_name().to_string_lossy().ends_with(".sealed"){Some((e.file_name(),std::fs::read(e.path()).unwrap()))}else{None}
+    }).collect::<Vec<_>>();
+    drop(m);
+    let p=MessageStore::reconcile_registry(source.path(),&s,zeroize::Zeroizing::new([7;32]),registry.path(),None).unwrap();
+    MessageStore::reconcile_registry(source.path(),&s,zeroize::Zeroizing::new([7;32]),registry.path(),p["review_sha256"].as_str()).unwrap();
+    assert!(MessageStore::open_sealed(source.path(),&s,zeroize::Zeroizing::new([7;32])).is_err());
+    let m=MessageStore::open_sealed_with_registry(source.path(),&s,zeroize::Zeroizing::new([7;32]),Some(registry.path())).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();q.cancel(&s,&j.id,10).await.unwrap();
+    let e=EditorSession::open(q.into_store(),s.clone()).await.unwrap();
+    let p=e.delete_terminal_message(&j.id,j.revision,&m,None,false).unwrap();
+    e.delete_terminal_message(&j.id,j.revision,&m,p["review_sha256"].as_str(),false).unwrap();
+    let jobs=[j.clone(),keep.clone()];
+    let r=m.rotate_copy(&s,&jobs,target.path(),zeroize::Zeroizing::new([8;32]),None).unwrap();
+    assert_eq!(r.records,1);
+    m.rotate_copy(&s,&jobs,target.path(),zeroize::Zeroizing::new([8;32]),Some(&r.review_sha256)).unwrap();
+    for (name,bytes) in &old{
+        let p=candidate.path().join(name);std::fs::write(&p,bytes).unwrap();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o600)).unwrap();}
+    }
+    assert_eq!(m.restore_review(&s,candidate.path()).unwrap()["blocked_count"],1);
+    drop(m);
+    assert!(MessageStore::open_sealed(target.path(),&s,zeroize::Zeroizing::new([8;32])).is_err());
+    let m=MessageStore::open_sealed_with_registry(target.path(),&s,zeroize::Zeroizing::new([8;32]),Some(registry.path())).unwrap();
+    assert!(m.verify(&s,&keep).is_ok());assert!(m.publish(&s,&j,"remove",true).is_err());
+}

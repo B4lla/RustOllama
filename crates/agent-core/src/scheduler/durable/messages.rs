@@ -27,6 +27,68 @@ const LOCK:&str="messages.lock";
 const DELETED_PREFIX:&str="message-deleted-";
 const MAX_DELETED:usize=4096;
 const MAX_DELETED_BYTES:u64=16384;
+const REGISTRY_ANCHOR:&str="message-deletion-registry.v1";
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryBinding{version:u32,registry:PathBuf,scope:ScopeWire}
+struct Registry{binding:RegistryBinding,_lease:Option<File>}
+fn separate(a:&Path,b:&Path)->Result<()>{
+    if a.starts_with(b)||b.starts_with(a){return Err(MessageError::Denied);}Ok(())
+}
+fn marker_name(name:&str)->Result<&str>{
+    let id=name.strip_prefix(DELETED_PREFIX).and_then(|v|v.strip_suffix(".json")).ok_or(MessageError::Invalid)?;
+    if !valid_digest(id){return Err(MessageError::Invalid);}Ok(id)
+}
+fn read_anchor(root:&Path)->Result<Option<RegistryBinding>>{
+    let p=root.join(REGISTRY_ANCHOR);
+    if !present(&p)?{return Ok(None);}
+    Ok(Some(serde_json::from_slice(&read_bytes(&p,MAX_DELETED_BYTES)?).map_err(|_|MessageError::Invalid)?))
+}
+fn put_exact(root:&Path,path:&Path,raw:&[u8])->Result<()>{
+    if present(path)?{
+        if read_bytes(path,MAX_DELETED_BYTES)?!=raw{return Err(MessageError::Conflict);}Ok(())
+    }else{write_new(root,path,raw)}
+}
+fn registry_lock(path:&Path,scope:&Scope)->Result<Registry>{
+    let root=directory(path)?;
+    let p=root.join(LOCK);present(&p)?;
+    let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+    let f=opts.open(&p)?;checked_file(&p)?;
+    fs2::FileExt::try_lock_exclusive(&f).map_err(|_|MessageError::Busy)?;
+    Ok(Registry{binding:RegistryBinding{version:1,registry:root,scope:ScopeWire::from(scope)},_lease:Some(f)})
+}
+fn validate_deleted(p:&DeletePlan,name:&str,scope:&ScopeWire)->Result<()>{
+    if p.version!=1||p.id!=name||&p.scope!=scope||!super::id_ok(&p.job)||p.revision==[0;32]||
+        !valid_digest(&p.key_sha256)||!valid_digest(&p.ciphertext_sha256)||p.bytes==0||p.bytes>MAX_RECORD_BYTES+OVERHEAD||
+        p.id!=hex(&Sha256::digest(encoded(&("rustollama-message-key-v1",&p.scope,&p.job,p.revision))?)){
+        return Err(MessageError::Conflict);
+    }Ok(())
+}
+fn registry_records(b:&RegistryBinding)->Result<BTreeMap<String,Vec<u8>>>{
+    let mut out=BTreeMap::new();
+    for e in fs::read_dir(&b.registry)?{
+        let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
+        checked_file(&e.path())?;
+        if n==LOCK||n==REGISTRY_ANCHOR{continue;}
+        let id=marker_name(&n)?;
+        let raw=read_bytes(&e.path(),MAX_DELETED_BYTES)?;
+        let t:Deleted=serde_json::from_slice(&raw).map_err(|_|MessageError::Invalid)?;
+        validate_deleted(&t.plan,id,&b.scope)?;
+        if out.insert(id.to_owned(),raw).is_some()||out.len()>MAX_DELETED{return Err(MessageError::Limit);}
+    }Ok(out)
+}
+fn union_records(a:&BTreeMap<String,Vec<u8>>,b:&BTreeMap<String,Vec<u8>>)->Result<BTreeMap<String,Vec<u8>>>{
+    let mut out=a.clone();
+    for (id,raw) in b{
+        if let Some(old)=out.get(id){if old!=raw{return Err(MessageError::Conflict);}}
+        else{out.insert(id.clone(),raw.clone());}
+    }
+    if out.len()>MAX_DELETED{return Err(MessageError::Limit);}Ok(out)
+}
+fn fingerprints(rows:&BTreeMap<String,Vec<u8>>)->BTreeMap<String,String>{
+    rows.iter().map(|(id,raw)|(id.clone(),hex(&Sha256::digest(raw)))).collect()
+}
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeletePlan{
@@ -132,7 +194,7 @@ fn write_new(root:&Path,path:&Path,raw:&[u8])->Result<()>{
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct RotationReview{pub review_sha256:String,pub records:usize,pub bytes:u64,pub old_key_sha256:String,pub new_key_sha256:String}
-pub struct MessageStore{root:PathBuf,_lease:File,sealed:Option<Sealed>}
+pub struct MessageStore{root:PathBuf,_lease:File,sealed:Option<Sealed>,registry:Option<Registry>}
 impl MessageStore{
     fn lock(root:&Path)->Result<Self>{
         let root=directory(root)?;
@@ -141,12 +203,12 @@ impl MessageStore{
         #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
         let lease=opts.open(&p)?;checked_file(&p)?;
         fs2::FileExt::try_lock_exclusive(&lease).map_err(|_|MessageError::Busy)?;
-        Ok(Self{root,_lease:lease,sealed:None})
+        Ok(Self{root,_lease:lease,sealed:None,registry:None})
     }
     /// Legacy only; never silently open a sealed root.
     pub fn open(root:&Path)->Result<Self>{
         let s=Self::lock(root)?;
-        if present(&s.root.join(MARKER))?{return Err(MessageError::Denied);}
+        if present(&s.root.join(MARKER))?||present(&s.root.join(REGISTRY_ANCHOR))?{return Err(MessageError::Denied);}
         s.inventory()?;Ok(s)
     }
     fn vault_binding(&self,scope:&Scope,key:&[u8;32])->VaultBinding{
@@ -167,12 +229,73 @@ impl MessageStore{
         s.sealed=Some(Sealed{binding,key});Ok(s)
     }
     pub fn open_sealed(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>)->Result<Self>{
+        Self::open_sealed_with_registry(root,scope,key,None)
+    }
+    fn open_material(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>)->Result<Self>{
         let mut s=Self::lock(root)?;
         let binding=s.vault_binding(scope,&key);
         let stored:VaultBinding=serde_json::from_slice(&read_bytes(&s.root.join(MARKER),16384)?)
             .map_err(|_|MessageError::Invalid)?;
         if stored!=binding{return Err(MessageError::Denied);}
-        s.sealed=Some(Sealed{binding,key});s.inventory()?;Ok(s)
+        s.sealed=Some(Sealed{binding,key});Ok(s)
+    }
+    pub fn open_sealed_with_registry(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>,registry:Option<&Path>)->Result<Self>{
+        let mut s=Self::open_material(root,scope,key)?;
+        match (read_anchor(&s.root)?,registry){
+            (None,None)=>{},
+            (Some(local),Some(path))=>{
+                let path=directory(path)?;separate(&s.root,&path)?;
+                let r=registry_lock(&path,scope)?;
+                if local!=r.binding||read_anchor(&path)?!=Some(r.binding.clone()){return Err(MessageError::Conflict);}
+                s.registry=Some(r);
+                // All locally authenticated markers must be in the external
+                // ledger. Missing copies require explicit reconciliation.
+                let local=s.local_marker_bytes()?;
+                let remote=s.external_records()?;
+                if union_records(&local,&remote)?!=remote{return Err(MessageError::Conflict);}
+            },
+            _=>return Err(MessageError::Denied),
+        }
+        s.inventory()?;Ok(s)
+    }
+    /// Explicit initial binding or repair after restoring an older vault.
+    /// The external registry is not recreated if a local anchor existed.
+    pub fn reconcile_registry(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>,registry:&Path,expected:Option<&str>)->Result<serde_json::Value>{
+        let s=Self::open_material(root,scope,key)?;
+        let registry=directory(registry)?;separate(&s.root,&registry)?;
+        let r=registry_lock(&registry,scope)?;
+        let local_anchor=read_anchor(&s.root)?;let remote_anchor=read_anchor(&registry)?;
+        for anchor in [&local_anchor,&remote_anchor].into_iter().flatten(){if anchor!=&r.binding{return Err(MessageError::Conflict);}}
+        if local_anchor.is_some()&&remote_anchor.is_none(){return Err(MessageError::Conflict);}
+        let local=s.local_marker_bytes()?;
+        let remote=registry_records(&r.binding)?;
+        if remote_anchor.is_none()&&!remote.is_empty(){return Err(MessageError::Conflict);}
+        let union=union_records(&local,&remote)?;
+        let sealed=s.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-registry-reconcile-v1",&sealed.binding,
+            &r.binding,local_anchor.is_some(),remote_anchor.is_some(),fingerprints(&local),fingerprints(&remote)))?));
+        if let Some(expected)=expected{
+            if expected!=review{return Err(MessageError::Conflict);}
+            let anchor=encoded(&r.binding)?;
+            if anchor.len() as u64>MAX_DELETED_BYTES{return Err(MessageError::Limit);}
+            put_exact(&registry,&registry.join(REGISTRY_ANCHOR),&anchor)?;
+            for (id,raw) in &union{put_exact(&registry,&registry.join(format!("{DELETED_PREFIX}{id}.json")),raw)?;}
+            put_exact(&s.root,&s.root.join(REGISTRY_ANCHOR),&anchor)?;
+            if registry_records(&r.binding)?!=union{return Err(MessageError::Conflict);}
+        }
+        Ok(serde_json::json!({"review_sha256":review,"local_records":local.len(),"external_records":remote.len(),
+            "union_records":union.len(),"applied":expected.is_some(),"local_tags_verified":true,
+            "external_historical_tags_verified":false,"deletion_authorized":false}))
+    }
+    fn local_marker_bytes(&self)->Result<BTreeMap<String,Vec<u8>>>{
+        self.deleted_inventory()?.keys().map(|id|Ok((id.clone(),read_bytes(&self.deletion_path(id)?,MAX_DELETED_BYTES)?))).collect()
+    }
+    fn external_records(&self)->Result<BTreeMap<String,Vec<u8>>>{
+        match &self.registry{Some(r)=>registry_records(&r.binding),None=>Ok(BTreeMap::new())}
+    }
+    fn registry_marker(&self,id:&str)->Result<Option<PathBuf>>{
+        if !valid_digest(id){return Err(MessageError::Invalid);}
+        Ok(self.registry.as_ref().map(|r|r.binding.registry.join(format!("{DELETED_PREFIX}{id}.json"))))
     }
     pub fn is_sealed(&self)->bool{self.sealed.is_some()}
     fn check_scope(&self,scope:&Scope)->Result<()>{
@@ -208,7 +331,10 @@ impl MessageStore{
         Ok(self.root.join(format!("{DELETED_PREFIX}{name}.json")))
     }
     fn guard(&self,b:&Binding)->Result<()>{
-        if present(&self.deletion_path(&id(b)?)?)?{return Err(MessageError::Denied);}Ok(())
+        let name=id(b)?;
+        if present(&self.deletion_path(&name)?)?{return Err(MessageError::Denied);}
+        if let Some(p)=self.registry_marker(&name)?{if present(&p)?{return Err(MessageError::Denied);}}
+        Ok(())
     }
     fn deleted_inventory(&self)->Result<BTreeMap<String,Deleted>>{
         let mut records=BTreeMap::new();
@@ -237,7 +363,7 @@ impl MessageStore{
         for e in fs::read_dir(&self.root)?{
             let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
             checked_file(&e.path())?;
-            if n==LOCK||self.is_sealed()&&(n==MARKER||n.starts_with(DELETED_PREFIX)){continue;}
+            if n==LOCK||self.is_sealed()&&(n==MARKER||n==REGISTRY_ANCHOR||n.starts_with(DELETED_PREFIX)){continue;}
             let key=n.strip_suffix(if self.is_sealed(){".sealed"}else{".json"}).ok_or(MessageError::Invalid)?;
             if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(MessageError::Invalid);}
             count+=1;if count>MAX_RECORDS{return Err(MessageError::Limit);}
@@ -277,11 +403,21 @@ impl MessageStore{
     /// No text or plaintext digest is returned to the caller.
     fn rotation_inventory(&self,scope:&Scope,jobs:&[Job])->Result<BTreeMap<String,(Binding,String,u64)>>{
         self.check_scope(scope)?;
-        if !self.is_sealed()||jobs.len()>MAX_RECORDS||!self.deleted_inventory()?.is_empty(){return Err(MessageError::Denied);}
-        let mut inventory=BTreeMap::new();
+        let local=self.local_marker_bytes()?;
+        let remote=self.external_records()?;
+        if !self.is_sealed()||jobs.len()>MAX_RECORDS||(!local.is_empty()&&self.registry.is_none()){
+            return Err(MessageError::Denied);
+        }
+        let mut inventory=BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
         for job in jobs{
             let b=binding(scope,job)?;let name=id(&b)?;
+            if !seen.insert(name.clone()){return Err(MessageError::Conflict);}
             let p=self.path(&b)?;
+            if remote.contains_key(&name){
+                // Refuse to migrate a resurrected payload, even if authentic.
+                if present(&p)?{return Err(MessageError::Denied);}
+                continue;
+            }
             // Authenticate using the full v1 AAD, not just the filename.
             let r=self.read(&p,&b)?;
             let raw=read_bytes(&p,MAX_RECORD_BYTES+OVERHEAD)?;
@@ -292,7 +428,7 @@ impl MessageStore{
         }
         // Reject unlisted files (including orphaned material), duplicates
         // and absent references; never silently omit historical records.
-        if self.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
+        if self.inventory()?!=inventory.len()||local.keys().any(|id|!seen.contains(id)){return Err(MessageError::Conflict);}
         Ok(inventory)
     }
     /// Only EditorSession may call after checking a terminal reference.
@@ -303,14 +439,28 @@ impl MessageStore{
         let b=binding(scope,job)?;let name=id(&b)?;let path=self.path(&b)?;
         let marker=self.deletion_path(&name)?;
         let records=self.deleted_inventory()?;
+        let remote=self.external_records()?;
+        let remote_marker=self.registry_marker(&name)?;
         let exists=present(&path)?;
+        // A historical external marker may belong to a prior vault/key.
+        // Never reinterpret it as permission to delete another ciphertext.
+        if let Some(raw)=remote.get(&name){
+            let t:Deleted=serde_json::from_slice(raw).map_err(|_|MessageError::Invalid)?;
+            if t.plan.root!=self.root||t.plan.key_sha256!=s.binding.key_sha256{
+                if status_only&&expected.is_none(){return Ok(serde_json::json!({"id":name,"tombstoned":true,
+                    "payload_present":exists,"external_tombstone":true,"historical_key_required":t.plan.key_sha256}));}
+                return Err(MessageError::Denied);
+            }
+            t.verify(&s.key)?;
+        }
+        let external_intent=remote.get(&name).map(|raw|serde_json::from_slice::<Deleted>(raw).map_err(|_|MessageError::Invalid)).transpose()?;
         let material=||->Result<(String,u64)>{
             let r=self.read(&path,&b)?;
             if r.binding!=b{return Err(MessageError::Conflict);}
             let raw=read_bytes(&path,MAX_RECORD_BYTES+OVERHEAD)?;
             Ok((hex(&Sha256::digest(&raw)),raw.len() as u64))
         };
-        let plan=if let Some(t)=records.get(&name){
+        let plan=if let Some(t)=records.get(&name).or(external_intent.as_ref()){
             let p=&t.plan;
             if p.job!=job.id||p.revision!=job.revision||generation<p.generation{return Err(MessageError::Conflict);}
             if exists&&material()? != (p.ciphertext_sha256.clone(),p.bytes){return Err(MessageError::Conflict);}
@@ -318,7 +468,7 @@ impl MessageStore{
         }else{
             if status_only{return Ok(serde_json::json!({"id":name,"tombstoned":false,"payload_present":exists}));}
             if !exists{return Err(MessageError::Missing);}
-            if records.len()>=MAX_DELETED{return Err(MessageError::Limit);}
+            if records.len()>=MAX_DELETED||remote.len()>=MAX_DELETED{return Err(MessageError::Limit);}
             let (ciphertext_sha256,bytes)=material()?;
             DeletePlan{version:1,root:self.root.clone(),scope:ScopeWire::from(scope),job:job.id.clone(),revision:job.revision,
                 id:name.clone(),key_sha256:s.binding.key_sha256.clone(),generation,ciphertext_sha256,bytes}
@@ -326,11 +476,15 @@ impl MessageStore{
         let review=deletion_review(&plan)?;
         if let Some(expected)=expected{
             if expected!=review{return Err(MessageError::Conflict);}
-            if !records.contains_key(&name){
-                let raw=encoded(&Deleted::create(plan.clone(),&s.key)?)?;
-                if raw.len() as u64>MAX_DELETED_BYTES{return Err(MessageError::Limit);}
-                write_new(&self.root,&marker,&raw)?;
+            let raw=if let Some(raw)=remote.get(&name){raw.clone()}
+                else if records.contains_key(&name){read_bytes(&marker,MAX_DELETED_BYTES)?}
+                else{encoded(&Deleted::create(plan.clone(),&s.key)?)?};
+            if raw.len() as u64>MAX_DELETED_BYTES{return Err(MessageError::Limit);}
+            if let Some(p)=&remote_marker{
+                let registry=self.registry.as_ref().ok_or(MessageError::Denied)?;
+                put_exact(&registry.binding.registry,p,&raw)?;
             }
+            put_exact(&self.root,&marker,&raw)?;
             let t:Deleted=serde_json::from_slice(&read_bytes(&marker,MAX_DELETED_BYTES)?).map_err(|_|MessageError::Invalid)?;
             t.verify(&s.key)?;if t.plan!=plan{return Err(MessageError::Conflict);}
             if present(&path)?{
@@ -342,8 +496,35 @@ impl MessageStore{
         }
         Ok(serde_json::json!({"review_sha256":review,"id":name,"generation":plan.generation,
             "ciphertext_sha256":plan.ciphertext_sha256,"key_sha256":plan.key_sha256,"bytes":plan.bytes,
-            "tombstoned":present(&marker)?,"payload_present":present(&path)?,"applied":expected.is_some(),
+            "tombstoned":present(&marker)?||remote_marker.as_ref().map(|p|present(p)).transpose()?.unwrap_or(false),
+            "payload_present":present(&path)?,"applied":expected.is_some(),
             "history_preserved":true,"external_copies_removed":false,"secure_erase":false}))
+    }
+    /// Inspect a staged vault's filenames without opening or decrypting it.
+    /// Scope and external anchor must be current; no permission to restore.
+    pub fn restore_review(&self,scope:&Scope,candidate:&Path)->Result<serde_json::Value>{
+        self.check_scope(scope)?;
+        let registry=self.registry.as_ref().ok_or(MessageError::Denied)?;
+        let candidate=directory(candidate)?;separate(&candidate,&self.root)?;separate(&candidate,&registry.binding.registry)?;
+        let staged=Self::lock(&candidate)?;
+        let remote=self.external_records()?;
+        let mut files=BTreeMap::new();
+        for e in fs::read_dir(&staged.root)?{
+            let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
+            let m=checked_file(&e.path())?;
+            if n==LOCK||n==MARKER||n==REGISTRY_ANCHOR{continue;}
+            if n.starts_with(DELETED_PREFIX){marker_name(&n)?;continue;}
+            let id=n.strip_suffix(".sealed").or_else(||n.strip_suffix(".json")).ok_or(MessageError::Invalid)?;
+            if !valid_digest(id)||m.len()==0||m.len()>MAX_RECORD_BYTES+OVERHEAD{return Err(MessageError::Invalid);}
+            if files.insert(id.to_owned(),(m.len(),remote.contains_key(id))).is_some()||files.len()>MAX_RECORDS{
+                return Err(MessageError::Conflict);
+            }
+        }
+        let blocked:Vec<_>=files.iter().filter(|(_,(_,blocked))|*blocked).map(|(id,_)|id).collect();
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-restore-review-v1",&registry.binding,
+            &staged.root,&files,fingerprints(&remote)))?));
+        Ok(serde_json::json!({"review_sha256":review,"records":files.len(),"blocked_ids":blocked,
+            "blocked_count":blocked.len(),"payloads_verified":false,"restore_authorized":false,"cutover":false}))
     }
     pub fn deleted_review(&self,scope:&Scope)->Result<serde_json::Value>{
         self.check_scope(scope)?;
@@ -356,9 +537,16 @@ impl MessageStore{
                 "key_sha256":p.key_sha256,"ciphertext_sha256":p.ciphertext_sha256,
                 "payload_present":present(&self.root.join(format!("{id}.sealed")))?}));
         }
-        let review=hex(&Sha256::digest(encoded(&("rustollama-message-deleted-review-v1",&s.binding,&rows))?));
+        let remote=self.external_records()?;
+        let mut external_keys:BTreeMap<String,Vec<String>>=BTreeMap::new();
+        for (id,raw) in &remote{
+            let t:Deleted=serde_json::from_slice(raw).map_err(|_|MessageError::Invalid)?;
+            external_keys.entry(t.plan.key_sha256).or_default().push(id.clone());
+        }
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-deleted-review-v2",&s.binding,&rows,fingerprints(&remote)))?));
         Ok(serde_json::json!({"review_sha256":review,"records":rows,"required_key_sha256":s.binding.key_sha256,
-            "key_retirement_authorized":false,"historical_tags_verified":true,"external_copies_reviewed":false}))
+            "key_retirement_authorized":false,"historical_tags_verified":true,"external_copies_reviewed":false,
+            "external_required_keys":external_keys,"external_historical_tags_verified":false}))
     }
     /// A4 retention inventory. Complete exact historical bindings are mandatory;
     /// absence of a known reference is not permission to remove any record.
@@ -368,10 +556,11 @@ impl MessageStore{
         let records:Vec<_>=inventory.iter().map(|(id,(binding,hash,len))|
             serde_json::json!({"id":id,"job":binding.job,"revision":binding.revision,
                 "ciphertext_sha256":hash,"bytes":len,"disposition":"protected_historical_reference"})).collect();
-        let review=hex(&Sha256::digest(encoded(&("rustollama-message-retention-v1",&sealed.binding,&records))?));
+        let deleted=fingerprints(&self.external_records()?);
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-retention-v2",&sealed.binding,&records,&deleted))?));
         Ok(serde_json::json!({"review_sha256":review,"key_sha256":sealed.binding.key_sha256,
             "records":records,"bytes":inventory.values().map(|(_,_,n)|*n).sum::<u64>(),
-            "inventory_complete":true,"deletion_authorized":false,"retention":"until_manual_deletion"}))
+            "inventory_complete":true,"deletion_authorized":false,"retention":"until_manual_deletion","external_tombstone_hashes":deleted}))
     }
     /// Read-only preview except for cooperative destination lock creation.
     /// Apply writes only to a separate empty root, publishes marker last.
@@ -386,12 +575,16 @@ impl MessageStore{
             let e=e?;checked_file(&e.path())?;
             if e.file_name()!=LOCK{return Err(MessageError::Conflict);}
         }
+        if let Some(registry)=&self.registry{separate(&target.root,&registry.binding.registry)?;}
         let new_binding=target.vault_binding(scope,&new_key);
         if old.binding.key_sha256==new_binding.key_sha256{return Err(MessageError::Denied);}
         let inventory=self.rotation_inventory(scope,jobs)?;
+        let external=self.external_records()?;
         let evidence:Vec<_>=inventory.iter().map(|(id,(_,hash,len))|(id,hash,len)).collect();
+        let registry_binding=self.registry.as_ref().map(|r|&r.binding);
         let review=RotationReview{
-            review_sha256:hex(&Sha256::digest(encoded(&("rustollama-message-rotation-v1",&old.binding,&new_binding,&evidence))?)),
+            review_sha256:hex(&Sha256::digest(encoded(&("rustollama-message-rotation-v2",&old.binding,&new_binding,&evidence,
+                registry_binding,fingerprints(&external)))?)),
             records:inventory.len(),bytes:inventory.values().map(|(_,_,n)|*n).sum(),
             old_key_sha256:old.binding.key_sha256.clone(),new_key_sha256:new_binding.key_sha256.clone(),
         };
@@ -411,6 +604,15 @@ impl MessageStore{
             if check.binding!=record.binding||check.text!=record.text{return Err(MessageError::Conflict);}
         }
         if target.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
+        // Source holds the external lock. Bind destination before its
+        // live marker; an old reader rejects the extra anchor.
+        if let Some(registry)=&self.registry{
+            separate(&target.root,&registry.binding.registry)?;
+            let anchor=encoded(&registry.binding)?;
+            if anchor.len() as u64>MAX_DELETED_BYTES{return Err(MessageError::Limit);}
+            write_new(&target.root,&target.root.join(REGISTRY_ANCHOR),&anchor)?;
+            if self.external_records()?!=external{return Err(MessageError::Conflict);}
+        }
         let sealed=target.sealed.as_ref().ok_or(MessageError::Denied)?;
         let marker=encoded(&sealed.binding)?;
         if marker.len()>16384{return Err(MessageError::Limit);}

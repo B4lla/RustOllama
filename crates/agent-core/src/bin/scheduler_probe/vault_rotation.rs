@@ -1,6 +1,6 @@
 //! Offline verified key rotation to a different root. Neither cutover nor
 //! deletion of old keys/material is performed by these commands.
-use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output,digest};
+use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output,digest,message_registry,sealed_message_store};
 use super::sealed_result::{self,KeySpec};
 use crate::scheduler::durable::{editor::EditorSession,messages::MessageStore,sqlite::SqliteCheckpointStore};
 use serde::Deserialize;
@@ -31,8 +31,7 @@ pub(super) async fn delete_message(root:&Root,scope:&Scope,source:&Path,key:&Key
     let source=directory(source)?;
     if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
     super::local_recovery::check_result_registry(&root.path,&source,scope)?;
-    let material=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
-    let messages=MessageStore::open_sealed(&source,scope,material).map_err(error)?;
+    let messages=sealed_message_store(root,&source,scope,key,false)?;
     let mut conn=root.connect(false,true).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let q=EditorSession::open(store,scope.clone()).await.map_err(error)?;
@@ -45,16 +44,30 @@ pub(super) async fn deleted_messages(root:&Root,scope:&Scope,source:&Path,key:&K
     let source=directory(source)?;
     if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
     super::local_recovery::check_result_registry(&root.path,&source,scope)?;
-    let material=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
-    let messages=MessageStore::open_sealed(&source,scope,material).map_err(error)?;
+    let messages=sealed_message_store(root,&source,scope,key,false)?;
     output(&messages.deleted_review(scope).map_err(error)?)
+}
+pub(super) async fn reconcile_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,expected:Option<&str>)->Result<()>{
+    if let Some(h)=expected{digest(h)?;}
+    quiescent(root,scope).await?;
+    let source=directory(source)?;
+    if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
+    let registry=message_registry(root,&source)?.ok_or("configure message tombstone registry")?;
+    let material=sealed_result::key(key,&[root.path.as_path(),source.as_path(),registry.as_path()])?;
+    output(&MessageStore::reconcile_registry(&source,scope,material,&registry,expected).map_err(error)?)
+}
+pub(super) async fn restore_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,candidate:&Path)->Result<()>{
+    quiescent(root,scope).await?;
+    let candidate=directory(candidate)?;
+    if candidate.starts_with(&root.path)||root.path.starts_with(&candidate){return Err("candidate overlaps scheduler".into());}
+    let store=sealed_message_store(root,source,scope,key,false)?;
+    output(&store.restore_review(scope,&candidate).map_err(error)?)
 }
 pub(super) async fn review_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,manifest:&Path)->Result<()>{
     quiescent(root,scope).await?;
     let source=directory(source)?;
     if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
-    let key=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
-    let src=MessageStore::open_sealed(&source,scope,key).map_err(error)?;
+    let src=sealed_message_store(root,&source,scope,key,false)?;
     let mut conn=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let mut jobs=Vec::new();
@@ -73,8 +86,12 @@ pub(super) async fn messages(root:&Root,scope:&Scope,source:&Path,destination:&P
     let source=directory(source)?;let destination=directory(destination)?;
     let dirs=[root.path.as_path(),source.as_path(),destination.as_path()];
     for (i,a) in dirs.iter().enumerate(){for b in &dirs[i+1..]{if a.starts_with(b)||b.starts_with(a){return Err("distinct rotation roots required".into());}}}
-    let old_key=sealed_result::key(old,&dirs)?;let new_key=sealed_result::key(new,&dirs)?;
-    let src=MessageStore::open_sealed(&source,scope,old_key).map_err(error)?;
+    let registry=message_registry(root,&source)?;
+    if message_registry(root,&destination)?!=registry{return Err("registry configuration changed".into());}
+    let mut key_roots=dirs.to_vec();if let Some(r)=&registry{key_roots.push(r.as_path());}
+    sealed_result::validate_key_location(old,&key_roots)?;
+    let new_key=sealed_result::key(new,&key_roots)?;
+    let src=sealed_message_store(root,&source,scope,old,false)?;
     let mut conn=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let mut jobs=Vec::new();
