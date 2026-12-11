@@ -160,7 +160,7 @@ fn journal_status(root: &Path, incarnation: &OsString, job: &OsString) -> io::Re
     Ok(())
 }
 
-const MAX_RUN_ENTRIES: usize = 256;
+const MAX_RUN_ENTRIES: usize = rpc_store::MAX_RUNS;
 
 #[derive(Serialize)]
 struct RecoveryEntry {
@@ -176,6 +176,7 @@ struct RecoveryQueue {
     read_only: bool,
     admission_blocked: bool,
     entries: Vec<RecoveryEntry>,
+    capacity_exhausted: bool,
 }
 
 fn run_id(component: &OsString) -> io::Result<RunId> {
@@ -194,6 +195,7 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
         read_only: true,
         admission_blocked: false,
         entries: Vec::new(),
+        capacity_exhausted: false,
     };
     match fs::symlink_metadata(root.join("rpc-runs")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(queue),
@@ -205,10 +207,12 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
         if index >= MAX_RUN_ENTRIES {
             return Err(invalid());
         }
+        queue.capacity_exhausted = index + 1 == MAX_RUN_ENTRIES;
         let entry = entry?;
         let id = run_id(&entry.file_name())?;
         let component = format!("{}-{}", id.incarnation, id.job);
         let path = private_subdir(&folder, &component, false)?;
+        rpc_store::inspect_schedule(&path, id).map_err(|_| invalid())?;
         if rpc_store::inspect_release(&path, id)
             .map_err(|_| invalid())?
             .is_some()
@@ -257,13 +261,44 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
     queue
         .entries
         .sort_by_key(|entry| (entry.incarnation, entry.job));
-    queue.admission_blocked = !queue.entries.is_empty();
+    queue.admission_blocked = queue.capacity_exhausted || !queue.entries.is_empty();
     Ok(queue)
 }
 
 fn print_recovery_queue(root: &Path) -> io::Result<()> {
     let queue = recovery_queue(root)?;
     println!("{}", serde_json::to_string(&queue).map_err(|_| invalid())?);
+    Ok(())
+}
+
+fn print_schedule_history(root: &Path) -> io::Result<()> {
+    // All paths are under the already authenticated local-owner instance.
+    // The existing Instance lease serializes cooperating daemon writers.
+    let runs = root.join("rpc-runs");
+    match fs::symlink_metadata(&runs) {
+        Ok(_) => {
+            private_subdir(root, "rpc-runs", false)?;
+            for (index, entry) in fs::read_dir(&runs)?.enumerate() {
+                if index >= MAX_RUN_ENTRIES {
+                    return Err(invalid());
+                }
+                let id = run_id(&entry?.file_name())?;
+                private_subdir(&runs, &format!("{}-{}", id.incarnation, id.job), false)?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let entries = rpc_store::schedule_history(&runs)
+        .map_err(|_| io::Error::other("RPC schedule inventory unavailable or invalid"))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "read_only": true,
+            "execution_enabled": false,
+            "entries": entries,
+        })
+    );
     Ok(())
 }
 
@@ -299,7 +334,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     };
     match (command, rest) {
         ("lab-set-rpc-profile" | "lab-get-rpc-profile" | "lab-preview-rpc-profile", [_]) => {}
-        ("lab-list-rpc-profiles" | "lab-rpc-recovery-queue", []) => {}
+        ("lab-list-rpc-profiles" | "lab-rpc-recovery-queue" | "lab-rpc-schedule-history", []) => {}
         ("lab-clear-rpc-profile", [_, confirm]) if confirm == "--confirm" => {}
         ("lab-rpc-status" | "lab-rpc-reservation-intent", [_, _]) => {}
         _ => return Ok(false),
@@ -319,6 +354,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
             }
             ("lab-list-rpc-profiles", []) => list_profiles(&root, uid)?,
             ("lab-rpc-recovery-queue", []) => print_recovery_queue(&root)?,
+            ("lab-rpc-schedule-history", []) => print_schedule_history(&root)?,
             (_, [name] | [name, _]) => profile_command(command, &root, name, uid)?,
             _ => return Err(invalid().into()),
         }

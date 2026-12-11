@@ -406,3 +406,111 @@ fn incomplete_reservation_is_visible_and_never_reported_as_released() -> io::Res
     assert!(!queue()?.status.success());
     Ok(())
 }
+
+
+#[test]
+fn schedule_inventory_reports_pending_and_released_without_mutation() -> io::Result<()> {
+    use ai_runtime_llamacpp::{
+        rpc_admission::NodeAllocation,
+        rpc_store::{ReleasedAllocation, ReservationIntent, ReservationRelease, ScheduleBinding},
+    };
+    let dir = init()?;
+    let root = dir.path();
+    let history = || command(root, &["lab-rpc-schedule-history"]).output();
+    assert!(!history()?.status.success());
+    bind(root)?;
+    let result = history()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["entries"], serde_json::json!([]));
+    assert!(!root.join("rpc-runs").exists());
+    let runs = root.join("rpc-runs");
+    private_directory(&runs)?;
+    let path = runs.join("1-42");
+    private_directory(&path)?;
+    let id = RunId {
+        incarnation: 1,
+        job: 42,
+    };
+    let intent = ReservationIntent {
+        version: 1,
+        id,
+        review: [20; 32],
+        allocations: (1u64..=2)
+            .map(|node| NodeAllocation {
+                node,
+                peer_epoch: 1,
+                peer_evidence: [5; 32],
+                pools: vec![(node, 190)],
+            })
+            .collect(),
+    };
+    let binding = ScheduleBinding {
+        version: 1,
+        id,
+        review: intent.review,
+        scope: [21; 32],
+        job: "schedule-a".to_owned(),
+        due_ms: 100,
+        attempt: 1,
+        worker: "worker-a".to_owned(),
+        revision: [22; 32],
+        policy: [23; 32],
+        model: [24; 32],
+    };
+    let write = |name: &str, data: Vec<u8>| -> io::Result<()> {
+        let file = path.join(name);
+        fs::write(&file, data)?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))
+    };
+    write(
+        "reservation-intent.json",
+        serde_json::to_vec(&intent).map_err(io::Error::other)?,
+    )?;
+    let bytes = serde_json::to_vec(&binding).map_err(io::Error::other)?;
+    write("schedule-binding.json", bytes.clone())?;
+    let result = history()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["read_only"], true);
+    assert_eq!(report["execution_enabled"], false);
+    assert_eq!(report["entries"][0]["binding"]["job"], "schedule-a");
+    assert!(report["entries"][0]["outcome"].is_null());
+    let release = ReservationRelease {
+        version: 1,
+        id,
+        review: intent.review,
+        released: intent
+            .allocations
+            .iter()
+            .map(|allocation| ReleasedAllocation {
+                allocation: allocation.clone(),
+                reservation_absence: [51; 32],
+                grant_absence: [52; 32],
+                acquisition_fenced: [53; 32],
+            })
+            .collect(),
+    };
+    write(
+        "reservation-release.json",
+        serde_json::to_vec(&release).map_err(io::Error::other)?,
+    )?;
+    let result = history()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["entries"][0]["outcome"], "Failed");
+    assert_eq!(fs::read(path.join("schedule-binding.json"))?, bytes);
+    assert!(!path.join("rpc-journal.json").exists());
+    write("schedule-binding.json", b"invalid".to_vec())?;
+    assert!(!history()?.status.success());
+    assert!(
+        !command(root, &["lab-rpc-recovery-queue"])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}

@@ -231,3 +231,9 @@ ordenados por run ID, con resultado sólo si hay liberación completa.
 Rechaza duplicados de scope/job/due, ficheros inválidos y journal ocupado;
 no crea ficheros ni reactiva ejecuciones. Se comparte la lectura de
 resultados con la reconciliación del scheduler. Límite de 256 directorios.
+
+El daemon ofrece lab-rpc-schedule-history con owner local y lease de
+instancia, exclusivamente lectura, sin crear carpetas en instancia vacía.
+El inventario de recuperación también verifica bindings y marca bloqueo al
+alcanzar el límite de directorios, aunque todos estén liberados. Prueba
+CLI de owner, inventario pendiente/liberado y corrupción añadida.
