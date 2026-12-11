@@ -12,6 +12,8 @@ mod windows_fence;
 mod fence_evidence;
 #[path="bin/scheduler_probe/local_approval.rs"]
 mod local_approval;
+#[path="bin/scheduler_probe/vault_rotation.rs"]
+mod vault_rotation;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
@@ -47,6 +49,10 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe message-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json
+scheduler-probe message-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json REVIEW_SHA --confirm-copy
+scheduler-probe result-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA
+scheduler-probe result-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVIEW_SHA --confirm-copy
 scheduler-probe approval-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA --confirm-require-approval
 scheduler-probe approval-issue ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-issue
 scheduler-probe approval-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA
@@ -290,6 +296,30 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("message-rotation-preview",[src,dst,old,oldsha,new,newsha,manifest])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            vault_rotation::messages(&root,&scope,Path::new(src),Path::new(dst),&old,&new,Path::new(manifest),None).await?;
+        },
+        ("message-rotation-apply",[src,dst,old,oldsha,new,newsha,manifest,review,c]) if c=="--confirm-copy"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            vault_rotation::messages(&root,&scope,Path::new(src),Path::new(dst),&old,&new,Path::new(manifest),Some(review)).await?;
+        },
+        ("result-rotation-preview",[src,dst,old,oldsha,new,newsha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            vault_rotation::results(&root,&scope,Path::new(src),Path::new(dst),&old,&new,None).await?;
+        },
+        ("result-rotation-apply",[src,dst,old,oldsha,new,newsha,review,c]) if c=="--confirm-copy"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            vault_rotation::results(&root,&scope,Path::new(src),Path::new(dst),&old,&new,Some(review)).await?;
         },
         ("approval-init",[key,sha,c]) if c=="--confirm-require-approval"=>{
             let root=Root::lock(Path::new(&a[1]))?;

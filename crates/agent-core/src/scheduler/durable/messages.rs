@@ -8,6 +8,7 @@ use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Component,Path,PathBuf}};
 use tempfile::NamedTempFile;
+use std::collections::BTreeMap;
 use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
 use zeroize::Zeroizing;
 const MARKER:&str="message-vault.v1";
@@ -100,6 +101,8 @@ fn write_new(root:&Path,path:&Path,raw:&[u8])->Result<()>{
     #[cfg(unix)] File::open(root)?.sync_all()?;
     Ok(())
 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct RotationReview{pub review_sha256:String,pub records:usize,pub bytes:u64,pub old_key_sha256:String,pub new_key_sha256:String}
 pub struct MessageStore{root:PathBuf,_lease:File,sealed:Option<Sealed>}
 impl MessageStore{
     fn lock(root:&Path)->Result<Self>{
@@ -211,6 +214,72 @@ impl MessageStore{
         let r=self.read(&path,&b)?;
         if r.binding!=b{return Err(MessageError::Conflict);}
         Ok(Zeroizing::new(r.text))
+    }
+    /// Verify a complete inventory using exact historical job revisions.
+    /// No text or plaintext digest is returned to the caller.
+    fn rotation_inventory(&self,scope:&Scope,jobs:&[Job])->Result<BTreeMap<String,(Binding,String,u64)>>{
+        self.check_scope(scope)?;
+        if !self.is_sealed()||jobs.len()>MAX_RECORDS{return Err(MessageError::Denied);}
+        let mut inventory=BTreeMap::new();
+        for job in jobs{
+            let b=binding(scope,job)?;let name=id(&b)?;
+            let p=self.path(&b)?;
+            // Authenticate using the full v1 AAD, not just the filename.
+            let r=self.read(&p,&b)?;
+            let raw=read_bytes(&p,MAX_RECORD_BYTES+OVERHEAD)?;
+            if r.binding!=b{return Err(MessageError::Conflict);}
+            if inventory.insert(name,(b,hex(&Sha256::digest(&raw)),raw.len() as u64)).is_some(){
+                return Err(MessageError::Conflict);
+            }
+        }
+        // Reject unlisted files (including orphaned material), duplicates
+        // and absent references; never silently omit historical records.
+        if self.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
+        Ok(inventory)
+    }
+    /// Read-only preview except for cooperative destination lock creation.
+    /// Apply writes only to a separate empty root, publishes marker last.
+    /// No cutover, overwrite or deletion of original records/keys.
+    pub fn rotate_copy(&self,scope:&Scope,jobs:&[Job],destination:&Path,
+        new_key:Zeroizing<[u8;32]>,expected:Option<&str>)->Result<RotationReview>{
+        let old=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let destination=directory(destination)?;
+        if destination.starts_with(&self.root)||self.root.starts_with(&destination){return Err(MessageError::Denied);}
+        let mut target=Self::lock(&destination)?;
+        for e in fs::read_dir(&target.root)?{
+            let e=e?;checked_file(&e.path())?;
+            if e.file_name()!=LOCK{return Err(MessageError::Conflict);}
+        }
+        let new_binding=target.vault_binding(scope,&new_key);
+        if old.binding.key_sha256==new_binding.key_sha256{return Err(MessageError::Denied);}
+        let inventory=self.rotation_inventory(scope,jobs)?;
+        let evidence:Vec<_>=inventory.iter().map(|(id,(_,hash,len))|(id,hash,len)).collect();
+        let review=RotationReview{
+            review_sha256:hex(&Sha256::digest(encoded(&("rustollama-message-rotation-v1",&old.binding,&new_binding,&evidence))?)),
+            records:inventory.len(),bytes:inventory.values().map(|(_,_,n)|*n).sum(),
+            old_key_sha256:old.binding.key_sha256.clone(),new_key_sha256:new_binding.key_sha256.clone(),
+        };
+        let Some(expected)=expected else{return Ok(review);};
+        if expected!=review.review_sha256{return Err(MessageError::Conflict);}
+        target.sealed=Some(Sealed{binding:new_binding,key:new_key});
+        for (name,(b,source_hash,_)) in &inventory{
+            let p=self.path(b)?;
+            let source=read_bytes(&p,MAX_RECORD_BYTES+OVERHEAD)?;
+            if hex(&Sha256::digest(&source))!=*source_hash{return Err(MessageError::Conflict);}
+            let record=self.read(&p,b)?;
+            let raw=Zeroizing::new(encoded(&record)?);
+            let material=target.seal(b,&raw)?;
+            let output=target.root.join(format!("{name}.sealed"));
+            write_new(&target.root,&output,&material)?;
+            let check=target.read(&output,b)?;
+            if check.binding!=record.binding||check.text!=record.text{return Err(MessageError::Conflict);}
+        }
+        if target.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
+        let sealed=target.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let marker=encoded(&sealed.binding)?;
+        if marker.len()>16384{return Err(MessageError::Limit);}
+        write_new(&target.root,&target.root.join(MARKER),&marker)?;
+        Ok(review)
     }
     pub fn verify(&self,scope:&Scope,job:&Job)->Result<MessageReceipt>{
         let text=self.resolve(scope,job)?;receipt(&binding(scope,job)?,&text,true)

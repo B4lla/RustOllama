@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-111): rotación copy-only de vaults sellados de mensajes/resultados, revisión por digest, verificación completa, publicación marker al final y conservación de origen/claves. Dos tests escritos no ejecutados.
+- [ ] F16 producto: cutover y política de retención/destrucción de claves, rotación de autoridad, broker/worker, proveedores, IPC, compilación/lockfile y pruebas físicas.
+
 - [x] F16 (ADR-110): política local de aprobación, ticket autenticado ligado a config/scope/raíces y consumo de un solo lanzamiento, revocación previa y rechazo de fallback. Dos tests escritos, no ejecutados.
 - [ ] F16 producto: autenticación real worker/broker, proveedores, IPC, rotación/retención, revisión de dependencia Windows, validación física y compilación/lockfile.
 

@@ -105,3 +105,24 @@ async fn sealed_material_is_resolved_only_after_durable_start(){
     let r=q.start_with_message(&s,&l,&auth,&m).await.unwrap();
     assert_eq!(r.text(),"sealed");assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Running);
 }
+
+#[test]
+fn sealed_rotation_requires_complete_inventory_and_preserves_source(){
+    use zeroize::Zeroizing;
+    let src=private_temp();let dst=private_temp();let s=scope();let a=job("first");
+    let mut b=job("second");b.id="j2".into();b.revision=[3;32];
+    let old=||Zeroizing::new([7;32]);let new=||Zeroizing::new([8;32]);
+    let m=MessageStore::initialize_sealed(src.path(),&s,old(),true).unwrap();
+    m.publish(&s,&a,"first",true).unwrap();m.publish(&s,&b,"second",true).unwrap();
+    assert!(m.rotate_copy(&s,&[a.clone()],dst.path(),new(),None).is_err());
+    let jobs=[a.clone(),b.clone()];
+    let review=m.rotate_copy(&s,&jobs,dst.path(),new(),None).unwrap();
+    assert_eq!(review.records,2);
+    assert!(m.rotate_copy(&s,&jobs,dst.path(),new(),Some(&"0".repeat(64))).is_err());
+    assert!(MessageStore::open_sealed(dst.path(),&s,new()).is_err());
+    m.rotate_copy(&s,&jobs,dst.path(),new(),Some(&review.review_sha256)).unwrap();
+    assert!(m.verify(&s,&a).is_ok());
+    let dest=MessageStore::open_sealed(dst.path(),&s,new()).unwrap();
+    assert!(dest.verify(&s,&a).is_ok());assert!(dest.verify(&s,&b).is_ok());
+    drop(dest);assert!(MessageStore::open_sealed(dst.path(),&s,old()).is_err());
+}

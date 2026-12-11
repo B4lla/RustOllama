@@ -135,15 +135,93 @@ pub(super) fn init(root:&Root,results:&Root,scope:&Scope,spec:&KeySpec)->Result<
     publish(&results.path.join(MARKER),&serde_json::to_vec(&binding(root,results,scope,spec))?)?;
     output(&serde_json::json!({"sealed":true,"key_sha256":spec.sha256,"existing_results_migrated":false}))
 }
+fn validate_inventory(root:&Path,sealed:bool)->Result<()>{
+    let mut count=0;
+    for entry in fs::read_dir(root)?{
+        let e=entry?;let m=private_file(&e.path())?;
+        let n=e.file_name().into_string().map_err(|_|"invalid vault name")?;
+        if n=="scheduler-editor.lock"||sealed&&n==MARKER{continue;}
+        digest(n.strip_suffix(if sealed{".sealed"}else{".json"}).ok_or("mixed or incomplete result vault")?)?;
+        if m.len()==0||m.len()>if sealed{MAX_SEALED}else{MAX_PLAIN}{return Err("result record size".into());}
+        count+=1;if count>512{return Err("result vault capacity".into());}
+    }
+    Ok(())
+}
+/// Exact bounded inventory, also prevents plaintext fallback into a partial
+/// sealed copy. Never considers unexpected files to be absent results.
+fn inventory(root:&Path,sealed:bool)->Result<std::collections::BTreeMap<String,(String,u64)>>{
+    let mut records=std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root)?{
+        let entry=entry?;let p=entry.path();private_file(&p)?;
+        let name=entry.file_name().into_string().map_err(|_|"invalid vault name")?;
+        if name=="scheduler-editor.lock"||sealed&&name==MARKER{continue;}
+        let id=name.strip_suffix(if sealed{".sealed"}else{".json"}).ok_or("mixed or incomplete result vault")?;
+        digest(id)?;
+        let raw=read(&p,if sealed{MAX_SEALED}else{MAX_PLAIN})?;
+        if records.insert(id.to_owned(),(sha(&raw),raw.len() as u64)).is_some()||records.len()>512{
+            return Err("result vault inventory limit".into());
+        }
+    }
+    Ok(records)
+}
+#[derive(Serialize)]
+pub(super) struct RotationReview{review_sha256:String,records:usize,bytes:u64,old_key_sha256:String,new_key_sha256:String}
+/// Copy all authenticated envelopes. The filename ID is their exact AAD.
+/// This is ciphertext migration, not proof of execution or checkpoint lineage.
+pub(super) fn rotate_copy(root:&Root,source:&Root,target:&Root,scope:&Scope,old:&KeySpec,new:&KeySpec,expected:Option<&str>)->Result<RotationReview>{
+    if old.sha256==new.sha256{return Err("rotation requires a different key".into());}
+    let dirs=[root.path.as_path(),source.path.as_path(),target.path.as_path()];
+    for (i,p) in dirs.iter().enumerate(){for q in &dirs[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct rotation roots required".into());}}}
+    validate_key_location(old,&dirs)?;validate_key_location(new,&dirs)?;
+    let source_vault=Vault::open(root,source,scope,Some(old))?;
+    let target_vault=Vault{key:Some(key(new,&dirs)?)};
+    for entry in fs::read_dir(&target.path)?{
+        let e=entry?;private_file(&e.path())?;
+        if e.file_name()!="scheduler-editor.lock"{return Err("rotation destination not empty".into());}
+    }
+    let old_binding=binding(root,source,scope,old);
+    let new_binding=binding(root,target,scope,new);
+    let records=inventory(&source.path,true)?;
+    for (id,(fingerprint,_)) in &records{
+        let raw=read(&source.path.join(source_vault.filename(id)),MAX_SEALED)?;
+        if sha(&raw)!=*fingerprint{return Err("source changed".into());}
+        let plain=source_vault.decode(id,raw)?;
+        let r:super::local_dispatch::ResultRecord=serde_json::from_slice(&plain).map_err(|_|"invalid result record")?;
+        if !source_vault.accepts_worker(&r.lease.worker)||r.lease.attempt==0||r.revision==[0;32]||
+            r.text.len()>1024*1024||r.prompt_tokens.checked_add(r.completion_tokens)!=Some(r.total_tokens)||
+            !matches!(r.finish.as_str(),"stop"|"length"){return Err("invalid result material".into());}
+    }
+    let review=RotationReview{review_sha256:sha(&serde_json::to_vec(&("rustollama-result-rotation-v1",&old_binding,&new_binding,&records))?),
+        records:records.len(),bytes:records.values().map(|(_,len)|*len).sum(),old_key_sha256:old.sha256.clone(),new_key_sha256:new.sha256.clone()};
+    let Some(expected)=expected else{return Ok(review);};
+    if expected!=review.review_sha256{return Err("rotation review changed".into());}
+    for (id,(fingerprint,_)) in &records{
+        let raw=read(&source.path.join(source_vault.filename(id)),MAX_SEALED)?;
+        if sha(&raw)!=*fingerprint{return Err("source changed".into());}
+        let plain=source_vault.decode(id,raw)?;
+        let material=target_vault.encode(id,&plain)?;
+        let destination=target.path.join(target_vault.filename(id));
+        publish(&destination,&material)?;
+        let check=target_vault.decode(id,read(&destination,MAX_SEALED)?)?;
+        if check.as_slice()!=plain.as_slice(){return Err("rotation verification failed".into());}
+    }
+    if inventory(&target.path,true)?.keys().ne(records.keys()){return Err("rotation inventory mismatch".into());}
+    publish(&target.path.join(MARKER),&serde_json::to_vec(&new_binding)?)?;
+    Ok(review)
+}
 pub(super) struct Vault{key:Option<Zeroizing<[u8;32]>>}
 impl Vault{
     pub(super) fn open(root:&Root,results:&Root,scope:&Scope,spec:Option<&KeySpec>)->Result<Self>{
         let marker=results.path.join(MARKER);
         match (present(&marker)?,spec){
-            (false,None)=>Ok(Self{key:None}),
+            (false,None)=>{
+                validate_inventory(&results.path,false)?;
+                Ok(Self{key:None})
+            },
             (true,Some(spec))=>{
                 let b:Binding=serde_json::from_slice(&read(&marker,16384)?).map_err(|_|"invalid vault binding")?;
                 if b!=binding(root,results,scope,spec){return Err("vault binding mismatch".into());}
+                validate_inventory(&results.path,true)?;
                 Ok(Self{key:Some(key(spec,&[root.path.as_path(),results.path.as_path()])?)})
             },
             _=>Err("vault mode or key mismatch; no plaintext fallback".into()),
@@ -201,6 +279,15 @@ mod tests{
         let mut changed=a.to_vec();let last=changed.len()-1;changed[last]^=1;
         assert!(v.decode(&id,changed).is_err());
         assert!(v.decode(&id,b"private result".to_vec()).is_err());Ok(())
+    }
+    #[test]
+    fn partial_sealed_copy_cannot_open_as_legacy()->Result<()>{
+        let d=tempfile::tempdir()?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700))?;}
+        let id="a".repeat(64);
+        publish(&d.path().join(format!("{id}.sealed")),b"partial")?;
+        assert!(validate_inventory(d.path(),false).is_err());
+        Ok(())
     }
     #[test]
     fn legacy_mode_is_not_sealed()->Result<()>{

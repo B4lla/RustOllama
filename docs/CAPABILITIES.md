@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Rotación de vaults F16 (lab) | Copia offline a raíz separada con clave nueva, inventario exacto, preview/apply y verificación, marker al final | 2 Rust escritas, no ejecutadas; no cutover, borrado de claves ni rotación de autoridad |
 | Aprobación local de lanzamiento F16 (lab) | Política opt-in permanente, tag AEAD, scope/config/raíces, consumo durable y revocación previa | 2 Rust escritas, no ejecutadas; sin identidad de worker ni broker de producto |
 | Fencing Windows F16 (lab) | Job Object anónimo por intento, handle vivo, kill-on-close, registro común, observación Linux tras reinicio | 3 pruebas escritas (1 ignorada), no ejecutadas; sin prueba física, recovery autenticado ni producto |
 | Fencing Linux F16 (lab) | cgroup delegado por intento, attach antes de prompt, kill/empty y preflight de host | 3 Rust escritas, no ejecutadas; sin prueba física, Windows Job Object, broker ni protección hostil |
