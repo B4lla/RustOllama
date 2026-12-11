@@ -4542,3 +4542,162 @@ async fn owner_cli_control_disconnect_does_not_cancel_worker_or_accept_result() 
     assert!(terminal.get("approved_result").is_none());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_parent_receives_only_the_approved_child_artifact() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+
+    for choice in ["return", "accept", "stale"] {
+        let lab = ModelProfileFixture::new()?;
+        let imported = lab.import(&gguf)?;
+        good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+        let mut create = lab
+            .command("chat")
+            .args(["create", "2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let parent_profile = EDIT
+            .replace("reader", "main")
+            .replace("researcher", "reviewer");
+        create
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?
+            .write_all(parent_profile.as_bytes())?;
+        good(create.wait_with_output()?)?;
+        let command = |revision: &str, recipient: &str| {
+            let mut c = lab.command("chat");
+            c.args(["run-local-parent", revision, "reader", recipient])
+                .arg(lab.store.path())
+                .arg(&executable)
+                .args([&hash, "8", "256", "--confirm-isolated-cpu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        };
+        let missing = command("3", "main").output()?;
+        assert!(!missing.status.success() && missing.stdout.is_empty());
+        good(
+            lab.command("chat")
+                .args(["select-model", "3", "main"])
+                .arg(lab.store.path())
+                .arg(&imported.manifest_sha256)
+                .output()?,
+        )?;
+        let same = command("4", "reader").output()?;
+        assert!(!same.status.success() && same.stdout.is_empty());
+        let journal = lab.catalog.path().join("dispatch-intents.v1.json");
+        assert!(!journal.exists());
+
+        let mut child = tokio::process::Command::from(command("4", "main"))
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        let mut out = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdout"))?,
+        );
+        input.write_all(b"hello\nsummarize\n").await?;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(8), out.read_line(&mut line)).await??;
+        let child_preview: Value = serde_json::from_str(&line)?;
+        assert_eq!(child_preview["task"], "local-task");
+        assert_eq!(child_preview["return_to_parent_allowed"], true);
+        assert_eq!(child_preview["generation"]["text"], "aaa");
+        let checkpoint: Value = serde_json::from_slice(&fs::read(&journal)?)?;
+        assert_eq!(checkpoint["entries"].as_array().map(Vec::len), Some(1));
+        let challenge = child_preview["review"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing challenge"))?;
+        let choice_line = if choice == "stale" {
+            format!("return {}\n", "0".repeat(64))
+        } else {
+            format!("{choice} {challenge}\n")
+        };
+        input.write_all(choice_line.as_bytes()).await?;
+        if choice == "return" {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(8), out.read_line(&mut line)).await??;
+            let main: Value = serde_json::from_str(&line)?;
+            assert_eq!(main["status"], "awaiting_review");
+            assert_eq!(main["task"], "local-parent");
+            assert!(main.get("return_to_parent_allowed").is_none());
+            let during: Value = serde_json::from_slice(&fs::read(&journal)?)?;
+            assert_eq!(during["entries"].as_array().map(Vec::len), Some(2));
+            assert_eq!(during["closed"][0]["tasks"][0]["agent"], "reader");
+            let main_review = main["review"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing parent challenge"))?;
+            assert_ne!(main_review, challenge);
+            input
+                .write_all(format!("export {main_review}\n").as_bytes())
+                .await?;
+        }
+        drop(input);
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(8), out.read_to_string(&mut line)).await??;
+        good(child.wait_with_output().await?)?;
+        let terminal: Value = serde_json::from_str(&line)?;
+        let key = terminal["run"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing run key"))?;
+        assert!(terminal["tasks"][0].get("approved_result").is_none());
+        if choice == "return" {
+            assert_eq!(terminal["status"], "accepted");
+            let child_hash = format!(
+                "{:x}",
+                Sha256::digest(br#"{"text":"aaa","prompt_tokens":5,"completion_tokens":3}"#)
+            );
+            let exact = format!(
+                r#"{{"version":1,"task":"summarize","reviewed_subagent_text":"aaa","artifact_sha256":"{child_hash}"}}"#
+            );
+            assert_eq!(
+                terminal["tasks"][1]["approved_result"]["snapshot_sha256"],
+                format!("{:x}", Sha256::digest(exact))
+            );
+            let view = good(
+                lab.command("chat")
+                    .args(["status", "--run", key, "--task", "local-parent"])
+                    .output()?,
+            )?;
+            let parent_status: Value = serde_json::from_str(&view)?;
+            assert_eq!(parent_status["task"]["agent"], "main");
+            assert_eq!(parent_status["task"]["outcome"], "accepted");
+            assert!(!view.contains("summarize") && !view.contains("\"aaa\""));
+        } else {
+            assert_eq!(terminal["status"], "incomplete");
+            assert_eq!(terminal["tasks"][1]["status"], "not_started");
+            assert_eq!(terminal["tasks"][1]["reason"], "not_forwarded");
+            let after: Value = serde_json::from_slice(&fs::read(&journal)?)?;
+            assert_eq!(after["entries"].as_array().map(Vec::len), Some(1));
+            assert_eq!(
+                terminal["tasks"][0]["status"],
+                if choice == "accept" {
+                    "accepted"
+                } else {
+                    "rejected"
+                }
+            );
+        }
+    }
+    Ok(())
+}

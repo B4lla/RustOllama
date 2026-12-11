@@ -5,7 +5,7 @@ use ai_agent_core::delegation::{
     Access, Limits, Model, State, Task,
     orchestration::{
         self as o,
-        catalog::{ModelPin, RunConfig},
+        catalog::{AgentProfile, ModelPin, RunConfig},
     },
 };
 use ai_daemon::{
@@ -18,13 +18,14 @@ use ai_daemon::{
     inference_worker::{self as worker, Files, Outcome},
 };
 use ai_domain::{EvidenceId, RunId};
+use ai_model_store::Store;
 use ai_persistence::Instance;
 use ai_tool_broker::Scope;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
@@ -37,6 +38,7 @@ use tokio::{
 
 const SINGLE: &[&str] = &["local-task"];
 const CHAIN: &[&str] = &["local-task", "local-followup"];
+const PARENT: &[&str] = &["local-task", "local-parent"];
 // Budget for one worker + output + review + bounded bookkeeping.
 const STAGE_WINDOW: u64 = 70_000;
 const PROMPT_LIMIT: usize = 4096;
@@ -58,28 +60,63 @@ pub(crate) struct LocalRun {
     tokens: u64,
     context: Option<Approved>,
     chain: bool,
+    parent: Option<(String, u64)>,
     control: bool,
 }
 
 impl LocalRun {
-    pub(crate) fn parse(args: &[OsString], chain: bool) -> Result<Self, Failure> {
-        let [
-            rev,
-            agent,
-            store,
-            bridge,
-            hash,
-            tokens,
-            confirm,
-            context @ ..,
-        ] = args
-        else {
-            return Err(invalid("run-local requires explicit isolated CPU confirmation").into());
+    pub(crate) fn parse(args: &[OsString], mode: &OsStr) -> Result<Self, Failure> {
+        let (rev, agent, store, bridge, hash, tokens, confirm, context, parent) = match args {
+            [
+                rev,
+                agent,
+                parent,
+                store,
+                bridge,
+                hash,
+                tokens,
+                parent_tokens,
+                confirm,
+                context @ ..,
+            ] if mode == "run-local-parent" => {
+                let parent = parse_agent(parent)?.to_owned();
+                let parent_tokens = crate::parse_number(parent_tokens)?;
+                if !(2..=512).contains(&parent_tokens) || parent == parse_agent(agent)? {
+                    return Err(
+                        invalid("expected distinct profiles and 2–512 parent tokens").into(),
+                    );
+                }
+                (
+                    rev,
+                    agent,
+                    store,
+                    bridge,
+                    hash,
+                    tokens,
+                    confirm,
+                    context,
+                    Some((parent, parent_tokens)),
+                )
+            }
+            [
+                rev,
+                agent,
+                store,
+                bridge,
+                hash,
+                tokens,
+                confirm,
+                context @ ..,
+            ] if mode == "run-local" || mode == "run-local-chain" => (
+                rev, agent, store, bridge, hash, tokens, confirm, context, None,
+            ),
+            _ => {
+                return Err(
+                    invalid("local execution requires explicit isolated CPU confirmation").into(),
+                );
+            }
         };
-        let agent = agent
-            .to_str()
-            .filter(|s| ai_ipc::delegation::valid_task_id(s))
-            .ok_or_else(|| invalid("invalid subagent identifier"))?;
+        let agent = parse_agent(agent)?;
         let tokens: u64 = crate::parse_number(tokens)?;
         let revision: u64 = crate::parse_number(rev)?;
         if confirm != "--confirm-isolated-cpu"
@@ -111,7 +148,8 @@ impl LocalRun {
             bridge_digest,
             tokens,
             context: Approved::parse(context)?,
-            chain,
+            chain: mode == "run-local-chain",
+            parent,
             control,
         })
     }
@@ -127,29 +165,49 @@ impl LocalRun {
         scope: &Scope,
     ) -> Result<(), Failure> {
         let profile = saved_profile(catalog, scope, self.revision, &self.agent)?;
-        let local_host = cpu_route(&profile, scope)?;
+        let child_host = cpu_route(&profile, scope)?;
+        if self.context.is_some() {
+            require_context_read(&profile)?;
+        }
+        // Resolve both saved profiles and their own verified assets before
+        // either worker starts. No model output can select the recipient.
+        let main_profile = if let Some((id, _)) = &self.parent {
+            let main = saved_profile(catalog, scope, self.revision, id)?;
+            let main_host = cpu_route(&main, scope)?;
+            Some((main, main_host))
+        } else {
+            None
+        };
+        let store = existing_model_store(&self.store)?;
+        let child_cpu = PreparedCpu::new(
+            &profile,
+            child_host,
+            &store,
+            &self.bridge,
+            self.bridge_digest,
+        )?;
+        let parent_cpu = main_profile
+            .as_ref()
+            .map(|(main, host)| {
+                PreparedCpu::new(main, *host, &store, &self.bridge, self.bridge_digest)
+            })
+            .transpose()?;
         let selected = match self.context {
-            Some(selection) => {
-                require_context_read(&profile)?;
-                Some(
-                    selection
-                        .materialize(db, uid, scope, self.revision, &self.agent)
-                        .await?,
-                )
-            }
+            Some(selection) => Some(
+                selection
+                    .materialize(db, uid, scope, self.revision, &self.agent)
+                    .await?,
+            ),
             None => None,
         };
-        let pin = ModelPin::parse(&profile.local_model)
-            .ok_or_else(|| invalid("select an installed GGUF before running"))?;
-        let store = existing_model_store(&self.store)?;
-        let (manifest, blob) = store.locate(pin.manifest_sha256)?;
-        if manifest.blob_sha256 != pin.blob_sha256 {
-            return Err(invalid("selected GGUF manifest does not match the saved weights").into());
-        }
-        let files = Files::verify(&self.bridge, self.bridge_digest, &blob, pin.blob_digest)
-            .map_err(debug)?;
         let mut stop = StopSignals::register()?;
-        let ids = if self.chain { CHAIN } else { SINGLE };
+        let ids = if self.parent.is_some() {
+            PARENT
+        } else if self.chain {
+            CHAIN
+        } else {
+            SINGLE
+        };
         let (input, mut reviews) = input(ids.len(), self.control)?;
         let prompts = tokio::select! {
             biased;
@@ -162,43 +220,43 @@ impl LocalRun {
             if prompt.trim().is_empty() || prompt.contains('\0') {
                 return Err(invalid("prompt cannot be empty or contain NUL").into());
             }
+            let is_parent = index == 1 && self.parent.is_some();
             let prompt = match &selected {
-                Some(selection) => selection.prompt(&prompt)?,
-                None => prompt,
+                Some(selection) if !is_parent => selection.prompt(&prompt)?,
+                _ => prompt,
             };
-            let snapshot = Sha256::digest(prompt.as_bytes()).into();
-            let dependencies = index
-                .checked_sub(1)
-                .map(|i| ids[i].into())
-                .into_iter()
-                .collect();
-            tasks.push(Task {
-                id: (*id).into(),
-                agent: self.agent.clone(),
-                goal: "Complete one explicitly provided local prompt".into(),
-                acceptance: "Return only to the local operator for review".into(),
-                snapshot,
-                dependencies,
-                tools: Default::default(),
-                access: Access::ReadOnly,
-                tokens: self.tokens,
-                deadline_ms: STAGE_WINDOW * (index as u64 + 1),
-            });
-            steps.push(Step {
+            let mut step = Step {
                 id,
                 prompt,
-                snapshot,
+                snapshot: [0; 32],
                 fence: random()?,
                 challenge: hex(&random()?),
                 cancel_key: self.control.then(random).transpose()?.map(|key| hex(&key)),
-            });
+            };
+            if !is_parent {
+                let deps = index
+                    .checked_sub(1)
+                    .map(|i| ids[i].into())
+                    .into_iter()
+                    .collect();
+                tasks.push(step.freeze(&self.agent, self.tokens, index, deps));
+            }
+            steps.push(step);
         }
         let epoch = random()?;
         let parent = RunId::parse(&format!("local-{}", hex(&epoch)))?;
         let node_epoch = boot_fingerprint()?;
         // A host check gates this opt-in route. It is not a shared F21
         // reservation, cgroup measurement, or an OOM guarantee.
-        check_memory(manifest.bytes)?;
+        check_memory(child_cpu.bytes)?;
+        let (parent_budget, agent_ids) = if let Some((id, tokens)) = &self.parent {
+            (*tokens, vec![self.agent.clone(), id.clone()])
+        } else {
+            (
+                self.tokens * (ids.len() as u64 - 1),
+                vec![self.agent.clone()],
+            )
+        };
         let mut coord = open_saved_run(
             catalog,
             scope,
@@ -209,12 +267,12 @@ impl LocalRun {
                 limits: Limits {
                     tasks: ids.len(),
                     parallel: 1,
-                    tokens: self.tokens * ids.len() as u64,
+                    tokens: self.tokens + parent_budget,
                     deadline_ms: STAGE_WINDOW * ids.len() as u64,
                     result_bytes: 256,
                 },
                 parent_tools: Default::default(),
-                agent_ids: vec![self.agent],
+                agent_ids,
             },
         )?;
         coord.submit_batch(scope, &parent, tasks).map_err(debug)?;
@@ -230,7 +288,34 @@ impl LocalRun {
         };
         let mut results = Vec::with_capacity(ids.len());
         let mut output_available = true;
-        for (index, step) in steps.into_iter().enumerate() {
+        let mut handoff: Option<Handoff> = None;
+        for (index, mut step) in steps.into_iter().enumerate() {
+            let cpu = if index == 1 {
+                if let Some((main, budget)) = &self.parent {
+                    let Some(approved) = handoff.take() else {
+                        results.push(
+                            json!({"task":step.id,"status":"not_started","reason":"not_forwarded"}),
+                        );
+                        break;
+                    };
+                    let Some(prompt) = approved.prompt(&step.prompt)? else {
+                        results.push(json!({"task":step.id,"status":"not_started","reason":"parent_input_too_large"}));
+                        break;
+                    };
+                    step.prompt = prompt;
+                    let main_task = step.freeze(main, *budget, index, vec![ids[0].into()]);
+                    run.coord
+                        .submit_batch(scope, &parent, vec![main_task])
+                        .map_err(debug)?;
+                    parent_cpu
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing parent CPU preflight"))?
+                } else {
+                    &child_cpu
+                }
+            } else {
+                &child_cpu
+            };
             let now = run.advance()?;
             match run.coord.state(scope, &parent, step.id).map_err(debug)? {
                 State::Blocked => {
@@ -249,7 +334,7 @@ impl LocalRun {
                 results.push(json!({"task":step.id,"status":"timed_out"}));
                 continue;
             }
-            if index != 0 && (stop.stop_pending().await || check_memory(manifest.bytes).is_err()) {
+            if index != 0 && (stop.stop_pending().await || check_memory(cpu.bytes).is_err()) {
                 run.coord.cancel(scope, &parent, step.id).map_err(debug)?;
                 results.push(json!({"task":step.id,"status":"cancelled"}));
                 break;
@@ -258,9 +343,9 @@ impl LocalRun {
                 epoch,
                 fence: step.fence,
                 node_epoch,
-                local_host,
+                local_host: cpu.host,
                 snapshot: step.snapshot,
-                weights: pin.blob_digest,
+                weights: cpu.weights,
                 runtime: self.bridge_digest,
             };
             let dispatch = launch.admit(
@@ -268,7 +353,7 @@ impl LocalRun {
                 scope,
                 &parent,
                 step.id,
-                profile.local_model.clone(),
+                cpu.model.clone(),
                 now,
             )?;
             let run_key = if self.control {
@@ -283,10 +368,10 @@ impl LocalRun {
             let running = worker::start(
                 &mut run.coord,
                 catalog,
-                &files,
+                &cpu.files,
                 &dispatch,
                 started,
-                step.prompt,
+                std::mem::take(&mut step.prompt),
             )
             .map_err(debug)?;
             let input_available = match (&run_key, &step.cancel_key) {
@@ -315,18 +400,17 @@ impl LocalRun {
                 .finish(&mut run.coord, cancellation)
                 .await
                 .map_err(debug)?;
-            let (mut value, visible) = run
+            let (mut value, visible, approved) = run
                 .settle(
-                    step.id,
-                    step.snapshot,
-                    &step.challenge,
+                    &step,
                     outcome,
+                    index == 0 && self.parent.is_some(),
                     &mut reviews,
                     &mut stop,
                 )
                 .await?;
             output_available &= visible;
-            if self.chain || self.control {
+            if self.chain || self.control || self.parent.is_some() {
                 // Capture physical release + terminal state before a later
                 // dispatch is even considered. A journal error fails closed.
                 let receipt = run
@@ -335,6 +419,7 @@ impl LocalRun {
                     .map_err(debug)?;
                 record_terminal_task(catalog, scope, &receipt)?;
             }
+            handoff = approved;
             value["task"] = json!(step.id);
             results.push(value);
         }
@@ -349,7 +434,7 @@ impl LocalRun {
                 io::Error::other("local output unavailable; terminal history persisted").into(),
             );
         }
-        let terminal = if self.chain {
+        let terminal = if self.chain || self.parent.is_some() {
             let accepted = results.iter().all(|result| result["status"] == "accepted");
             json!({"status":if accepted {"accepted"} else {"incomplete"},"run":key,"tasks":results})
         } else {
@@ -371,6 +456,96 @@ struct Step {
     cancel_key: Option<String>,
 }
 
+impl Step {
+    fn freeze(
+        &mut self,
+        agent: &str,
+        tokens: u64,
+        index: usize,
+        dependencies: Vec<String>,
+    ) -> Task {
+        self.snapshot = Sha256::digest(self.prompt.as_bytes()).into();
+        Task {
+            id: self.id.into(),
+            agent: agent.into(),
+            goal: "Complete one explicitly provided local prompt".into(),
+            acceptance: "Return only to the local operator for review".into(),
+            snapshot: self.snapshot,
+            dependencies,
+            tools: Default::default(),
+            access: Access::ReadOnly,
+            tokens,
+            deadline_ms: STAGE_WINDOW * (index as u64 + 1),
+        }
+    }
+}
+
+struct PreparedCpu {
+    weights: o::Digest,
+    host: Option<o::Digest>,
+    model: String,
+    bytes: u64,
+    files: Files,
+}
+
+impl PreparedCpu {
+    fn new(
+        profile: &AgentProfile,
+        host: Option<o::Digest>,
+        store: &Store,
+        bridge: &Path,
+        digest: o::Digest,
+    ) -> Result<Self, Failure> {
+        let pin = ModelPin::parse(&profile.local_model)
+            .ok_or_else(|| invalid("select an installed GGUF before running"))?;
+        let (manifest, blob) = store.locate(pin.manifest_sha256)?;
+        if manifest.blob_sha256 != pin.blob_sha256 {
+            return Err(invalid("selected GGUF manifest does not match the saved weights").into());
+        }
+        let files = Files::verify(bridge, digest, &blob, pin.blob_digest).map_err(debug)?;
+        Ok(Self {
+            weights: pin.blob_digest,
+            host,
+            model: profile.local_model.clone(),
+            bytes: manifest.bytes,
+            files,
+        })
+    }
+}
+
+/// Internal transfer from the exact accepted result. No caller-supplied
+/// artifact, transcript, credentials or tools cross this boundary.
+struct Handoff {
+    digest: o::Digest,
+    text: String,
+}
+
+impl Handoff {
+    fn prompt(&self, instruction: &str) -> Result<Option<String>, Failure> {
+        #[derive(serde::Serialize)]
+        struct Received<'a> {
+            version: u8,
+            task: &'a str,
+            reviewed_subagent_text: &'a str,
+            artifact_sha256: String,
+        }
+        let prompt = serde_json::to_string(&Received {
+            version: 1,
+            task: instruction,
+            reviewed_subagent_text: &self.text,
+            artifact_sha256: hex(&self.digest),
+        })?;
+        Ok((prompt.len() <= PROMPT_LIMIT).then_some(prompt))
+    }
+}
+
+fn parse_agent(value: &OsStr) -> Result<&str, Failure> {
+    Ok(value
+        .to_str()
+        .filter(|s| ai_ipc::delegation::valid_task_id(s))
+        .ok_or_else(|| invalid("invalid local profile identifier"))?)
+}
+
 struct ActiveRun<'a> {
     scope: &'a Scope,
     parent: &'a RunId,
@@ -387,18 +562,20 @@ impl ActiveRun<'_> {
 
     async fn settle(
         &mut self,
-        task: &str,
-        snapshot: o::Digest,
-        challenge: &str,
+        step: &Step,
         outcome: Outcome,
+        allow_return: bool,
         reviews: &mut Reviews,
         stop: &mut StopSignals,
-    ) -> Result<(serde_json::Value, bool), Failure> {
+    ) -> Result<(serde_json::Value, bool, Option<Handoff>), Failure> {
+        let task = step.id;
+        let snapshot = step.snapshot;
+        let challenge = &step.challenge;
         let generation = match outcome {
             Outcome::AwaitingReview(generation) => generation,
-            Outcome::Cancelled => return Ok((json!({"status":"cancelled"}), true)),
-            Outcome::TimedOut => return Ok((json!({"status":"timed_out"}), true)),
-            Outcome::Failed => return Ok((json!({"status":"failed"}), true)),
+            Outcome::Cancelled => return Ok((json!({"status":"cancelled"}), true, None)),
+            Outcome::TimedOut => return Ok((json!({"status":"timed_out"}), true, None)),
+            Outcome::Failed => return Ok((json!({"status":"failed"}), true, None)),
         };
         let proof = self
             .coord
@@ -407,10 +584,13 @@ impl ActiveRun<'_> {
             .result
             .evidence
             .clone();
-        let visible = json!({"status":"awaiting_review", "task":task, "generation":generation, "review":challenge});
+        let mut visible = json!({"status":"awaiting_review", "task":task, "generation":generation, "review":challenge});
+        if allow_return {
+            visible["return_to_parent_allowed"] = json!(true);
+        }
         let output = output_line(visible).await.is_ok();
         let review = if output {
-            reviews.get(challenge, stop).await
+            reviews.get(challenge, stop, allow_return).await
         } else {
             ReviewChoice::Reject
         };
@@ -421,7 +601,7 @@ impl ActiveRun<'_> {
             .map_err(debug)?
             != State::AwaitingReview
         {
-            return Ok((json!({"status":"timed_out"}), output));
+            return Ok((json!({"status":"timed_out"}), output, None));
         }
         let accepted = review != ReviewChoice::Reject;
         self.coord
@@ -439,14 +619,23 @@ impl ActiveRun<'_> {
             )
             .map_err(debug)?;
         let mut terminal = json!({"status":if accepted { "accepted" } else { "rejected" }});
-        if review == ReviewChoice::Export {
+        let mut approved = None;
+        if matches!(review, ReviewChoice::Export | ReviewChoice::Return) {
             let result = self
                 .coord
                 .aggregate(self.scope, self.parent, &[task.to_owned()], snapshot)
                 .map_err(debug)?;
-            terminal["approved_result"] = export_result(&result, &generation)?;
+            let (receipt, digest) = export_result(&result, &generation)?;
+            if review == ReviewChoice::Export {
+                terminal["approved_result"] = receipt;
+            } else {
+                approved = Some(Handoff {
+                    digest,
+                    text: generation.text,
+                });
+            }
         }
-        Ok((terminal, output))
+        Ok((terminal, output, approved))
     }
 }
 
@@ -455,13 +644,14 @@ enum ReviewChoice {
     Reject,
     Accept,
     Export,
+    Return,
 }
 
 /// Export the exact accepted review artifact, to this local caller only.
 fn export_result(
     result: &o::Aggregate,
     generation: &worker::Generation,
-) -> Result<serde_json::Value, Failure> {
+) -> Result<(serde_json::Value, o::Digest), Failure> {
     let [accepted] = result.results.as_slice() else {
         return Err(invalid("expected one reviewed result").into());
     };
@@ -477,10 +667,13 @@ fn export_result(
     {
         return Err(invalid("reviewed result does not match the output").into());
     }
-    Ok(json!({
-        "version":1,"snapshot_sha256":hex(&result.snapshot),"artifact_sha256":hex(&digest),
-        "result_evidence":accepted.result_evidence.as_str(),"generation":generation,
-    }))
+    Ok((
+        json!({
+            "version":1,"snapshot_sha256":hex(&result.snapshot),"artifact_sha256":hex(&digest),
+            "result_evidence":accepted.result_evidence.as_str(),"generation":generation,
+        }),
+        digest,
+    ))
 }
 
 struct Launch {
@@ -668,7 +861,12 @@ impl Reviews {
         std::future::pending::<()>().await;
     }
 
-    async fn get(&mut self, challenge: &str, stop: &mut StopSignals) -> ReviewChoice {
+    async fn get(
+        &mut self,
+        challenge: &str,
+        stop: &mut StopSignals,
+        allow_return: bool,
+    ) -> ReviewChoice {
         let interactive = self.request.is_some();
         if self
             .request
@@ -680,21 +878,30 @@ impl Reviews {
         tokio::select! {
             biased;
             _ = stop.wait() => ReviewChoice::Reject,
-            choice = timeout(REVIEW_WAIT, self.read_review(challenge, interactive)) =>
+            choice = timeout(REVIEW_WAIT, self.read_review(challenge, interactive, allow_return)) =>
                 choice.unwrap_or(ReviewChoice::Reject),
         }
     }
 
-    async fn read_review(&mut self, challenge: &str, interactive: bool) -> ReviewChoice {
+    async fn read_review(
+        &mut self,
+        challenge: &str,
+        interactive: bool,
+        allow_return: bool,
+    ) -> ReviewChoice {
         let accept = format!("accept {challenge}");
         let export = format!("export {challenge}");
         let reject = format!("reject {challenge}");
+        let handoff = format!("return {challenge}");
         while let Some(Ok(line)) = self.reply.recv().await {
             if line == accept {
                 return ReviewChoice::Accept;
             }
             if line == export {
                 return ReviewChoice::Export;
+            }
+            if allow_return && line == handoff {
+                return ReviewChoice::Return;
             }
             if interactive || line == reject {
                 return ReviewChoice::Reject;
@@ -771,4 +978,26 @@ async fn output_line(value: serde_json::Value) -> Result<(), Failure> {
         })?;
     timeout(OUTPUT_WAIT, receipt).await???;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_bounds_encoded_input_and_keeps_model_text_separate() -> Result<(), Failure> {
+        let mut handoff = Handoff {
+            digest: [3; 32],
+            text: "\"text\"\nwith controls\t".into(),
+        };
+        let received = handoff
+            .prompt("parent goal")?
+            .ok_or_else(|| invalid("expected parent frame"))?;
+        let framed: serde_json::Value = serde_json::from_str(&received)?;
+        assert_eq!(framed["task"], "parent goal");
+        assert_eq!(framed["reviewed_subagent_text"], handoff.text);
+        handoff.text = "\"".repeat(PROMPT_LIMIT / 2);
+        assert!(handoff.prompt("parent goal")?.is_none());
+        Ok(())
+    }
 }

@@ -1,5 +1,25 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: recepción revisada en el perfil principal local
+
+Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 del daemon
+y una unitaria del encuadre del principal) y 17 opt-in. Se ejecutaron
+dos perfiles distintos con llama.cpp y GGUF sintético. Se comprobó el
+SHA-256 del encuadre entregado al principal, la revisión independiente
+y el perfil correcto en historial. Aceptar sin transferir, dar una clave
+incorrecta, repetir perfil o no fijar el modelo principal impidió el segundo
+despacho. Build offline con lockfile, formato y Clippy estricto de los
+targets modificados correctos.
+
+Dos pruebas de sockets del binario completo,
+`idle_listener_returns_and_cleans_up` y
+`replay_through_authenticated_listener_requires_explicit_grant`, devolvieron
+`Operation not permitted` también en la base `49c3eae` reconstruida con
+sus fuentes verificadas en el mismo entorno. No se declaran verdes.
+No se ejecutaron UI, Windows, remoto ni integración con proveedores.
+[Comandos](docs/adr/f15-local-parent-result.md).
+
+
 ## PR-12 F15: cancelación dirigida por la CLI local
 
 Linux, Rust 1.85.1: 91 pruebas enfocadas (55 de núcleo y 36 de daemon)
