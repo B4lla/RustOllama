@@ -66,3 +66,5 @@ F24 CI real 965555e: 48848823572 Linux/Windows 172 tests correctos por plataform
 Bridge F20→F24: alineación con collector/provenance, artefacto de estrategia independiente y único por run, RAM obligatoria y energía cero rechazada. Cinco tests escritos en total, pendientes de CI.
 
 F24 CI real e16065c: run 48851698607 Linux/Windows 177 pruebas por plataforma, incluidos 5 del bridge runtime; check daemon y Cargo.lock correctos; CI general 48851698447 falló. Nuevo bridge data parallel con trabajos independientes, full replica de un nodo por recibo, clock común autenticado, overlap real de inferencia, baseline serial, unión de intervalos por fase y wall time del lote; 5 tests escritos, pendientes de CI. No se acredita despacho físico.
+
+D198 data parallel: request ID no reutilizable entre sesiones, fencing de ACK discordante y expiración, pending/expire para stop exacto, cleanup con reloj evita publicar resultados vencidos y retiene créditos ante fallo ledger. Cuatro regresiones nuevas, más rechazo de calidad fallida en bridge independiente; nueve tests nuevos entre ambos incrementos pendientes de CI. Sin nueva inferencia física.

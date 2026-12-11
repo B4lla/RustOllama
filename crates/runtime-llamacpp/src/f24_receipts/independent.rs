@@ -76,6 +76,7 @@ pub fn collect(manifest: Manifest, batch: Batch, jobs: &[JobRun<'_>],
         return Err(Error::Unsupported);
     }
     let obs=&batch.observation;
+    if !obs.quality_passed { return Err(Error::Incomplete); }
     let (baseline,measured_candidate)=validate_observation(manifest,obs,batch.trace,batch.placement)?;
     if !(2..=MAX_JOBS).contains(&jobs.len()) || obs.ttft_samples_micros.len()!=jobs.len()
         || !present(batch.clock) || batch.end_micros.checked_sub(batch.start_micros)!=Some(obs.elapsed_micros) {
@@ -258,6 +259,8 @@ mod tests {
     fn refuses_unverified_batch_and_failed_cleanup(){
         let (m,b)=fixture(false);let a=run(1,1,0);let mut c=run(2,2,20);
         assert_eq!(collect(m,b.clone(),&[job(1,&a),job(2,&c)],limits(),&mut Auth(false)),Err(Error::Unauthenticated));
+        let mut bad=b.clone();bad.observation.quality_passed=false;
+        assert_eq!(collect(m,bad,&[job(1,&a),job(2,&c)],limits(),&mut Auth(true)),Err(Error::Incomplete));
         c.cleanup=Cleanup::Unconfirmed;
         assert_eq!(collect(m,b,&[job(1,&a),job(2,&c)],limits(),&mut Auth(true)),Err(Error::Incomplete));
     }

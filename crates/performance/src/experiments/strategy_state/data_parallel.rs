@@ -87,6 +87,7 @@ impl From<planning::Error> for Failure {
 struct Entry {
     intent: Intent,
     state: State,
+    last_clock: u64,
 }
 
 pub struct Controller<'a> {
@@ -96,6 +97,7 @@ pub struct Controller<'a> {
     ledger: &'a mut planning::Ledger,
     jobs: BTreeMap<u64, Entry>,
     sessions: BTreeSet<Digest>,
+    requests: BTreeSet<Digest>,
     reservations: BTreeSet<Digest>,
     evidence: BTreeSet<Digest>,
     stopped: bool,
@@ -130,7 +132,7 @@ impl<'a> Controller<'a> {
         }
         Ok(Self {
             scope, snapshot, replicas: map, ledger, jobs: BTreeMap::new(),
-            sessions: BTreeSet::new(), reservations: BTreeSet::new(),
+            sessions: BTreeSet::new(), requests: BTreeSet::new(), reservations: BTreeSet::new(),
             evidence: BTreeSet::new(), stopped: false, fenced: false,
         })
     }
@@ -178,7 +180,7 @@ impl<'a> Controller<'a> {
             return Err(Error::Budget.into());
         }
         if self.jobs.contains_key(&job.id) || self.sessions.contains(&job.session.session)
-            || self.reservations.contains(&job.reservation)
+            || self.requests.contains(&job.request) || self.reservations.contains(&job.reservation)
         {
             return Err(Error::Duplicate.into());
         }
@@ -197,8 +199,9 @@ impl<'a> Controller<'a> {
         }
         self.ledger.reserve(job.id, &replica.demands)?;
         self.sessions.insert(job.session.session);
+        self.requests.insert(job.request);
         self.reservations.insert(job.reservation);
-        self.jobs.insert(job.id, Entry { intent, state: State::Reserved });
+        self.jobs.insert(job.id, Entry { intent, state: State::Reserved, last_clock: now });
         Ok(intent)
     }
 
@@ -209,9 +212,10 @@ impl<'a> Controller<'a> {
     {
         let entry = self.jobs.get_mut(&intent.job.id).ok_or(Error::WrongState)?;
         if entry.intent != intent || entry.state != State::Reserved {
+            if entry.state != State::Released { entry.state = State::Unknown; self.fenced = true; }
             return Err(Error::Drift.into());
         }
-        if now >= intent.job.deadline || !present(receipt)
+        if now < entry.last_clock || now >= intent.job.deadline || !present(receipt)
             || self.evidence.contains(&receipt) || !authority.started(intent, receipt)
         {
             entry.state = State::Unknown;
@@ -219,6 +223,7 @@ impl<'a> Controller<'a> {
             return Err(Error::Unconfirmed.into());
         }
         self.evidence.insert(receipt);
+        entry.last_clock = now;
         entry.state = State::Running;
         Ok(())
     }
@@ -226,6 +231,7 @@ impl<'a> Controller<'a> {
     pub fn lost(&mut self, intent: Intent) -> Result<(), Failure> {
         let entry = self.jobs.get_mut(&intent.job.id).ok_or(Error::WrongState)?;
         if entry.intent != intent || entry.state == State::Released {
+            if entry.state != State::Released { entry.state = State::Unknown; self.fenced = true; }
             return Err(Error::Drift.into());
         }
         entry.state = State::Unknown;
@@ -233,14 +239,42 @@ impl<'a> Controller<'a> {
         Ok(())
     }
 
+    /// Exact outstanding intents for host stop/recovery; does not release credits.
+    pub fn pending(&self) -> Vec<(Intent, State)> {
+        self.jobs.values().filter(|e| e.state != State::Released)
+            .map(|e| (e.intent, e.state)).collect()
+    }
+
+    /// Expiry or a backwards host clock is uncertain physical state.
+    /// Return the exact intents that must be stopped/reconciled, once.
+    pub fn expire(&mut self, now: u64) -> Vec<Intent> {
+        let mut expired = Vec::new();
+        for entry in self.jobs.values_mut() {
+            if matches!(entry.state, State::Reserved | State::Running | State::Stopping)
+                && (now < entry.last_clock || now >= entry.intent.job.deadline) {
+                entry.state = State::Unknown;
+                self.fenced = true;
+                expired.push(entry.intent);
+            }
+        }
+        expired
+    }
+
     /// Cleanup works even after stop or quarantine. A result from an unknown
     /// job is not published by this coordinator; host may audit it separately.
-    pub fn cleaned(&mut self, receipt: Cleanup, authority: &mut impl Authority)
+    pub fn cleaned(&mut self, receipt: Cleanup, now: u64, authority: &mut impl Authority)
         -> Result<Option<Digest>, Failure>
     {
         let entry = self.jobs.get_mut(&receipt.intent.job.id).ok_or(Error::WrongState)?;
         if entry.intent != receipt.intent || entry.state == State::Released {
+            if entry.state != State::Released { entry.state = State::Unknown; self.fenced = true; }
             return Err(Error::Drift.into());
+        }
+        // Late cleanup can still reconcile physical absence but never publish
+        // a result after the reviewed job deadline or a clock regression.
+        if now < entry.last_clock || now >= receipt.intent.job.deadline {
+            entry.state = State::Unknown;
+            self.fenced = true;
         }
         if !present(receipt.evidence) || self.evidence.contains(&receipt.evidence)
             || receipt.result.is_some_and(|d| !present(d) || d == receipt.evidence)
@@ -251,8 +285,13 @@ impl<'a> Controller<'a> {
             return Err(Error::Unconfirmed.into());
         }
         let result = if entry.state == State::Running { receipt.result } else { None };
-        self.ledger.release(receipt.intent.job.id, true)?;
+        if let Err(e) = self.ledger.release(receipt.intent.job.id, true) {
+            entry.state = State::Unknown;
+            self.fenced = true;
+            return Err(e.into());
+        }
         self.evidence.insert(receipt.evidence);
+        entry.last_clock = now;
         entry.state = State::Released;
         Ok(result)
     }
@@ -302,11 +341,11 @@ mod tests {
         assert_eq!(c.available(2)?, 30);
         c.started(a, d(101), 101, &mut Auth(true))?;
         c.started(b, d(102), 101, &mut Auth(true))?;
-        assert_eq!(c.cleaned(clean(a, 103), &mut Auth(true))?, Some(d(104)));
+        assert_eq!(c.cleaned(clean(a, 103), 102, &mut Auth(true))?, Some(d(104)));
         assert_eq!(c.available(1)?, 100);
         assert_eq!(c.available(2)?, 30);
         c.stop();
-        assert_eq!(c.cleaned(clean(b, 105), &mut Auth(true))?, None);
+        assert_eq!(c.cleaned(clean(b, 105), 102, &mut Auth(true))?, None);
         assert!(c.drained());
         Ok(())
     }
@@ -320,7 +359,7 @@ mod tests {
         b.session.session = a.job.session.session;
         assert_eq!(c.reserve(b,100,&mut Auth(true)), Err(Error::Duplicate.into()));
         assert_eq!(c.reserve(job(2,1),100,&mut Auth(true)), Err(Error::Busy.into()));
-        c.cleaned(clean(a, 103), &mut Auth(true))?;
+        c.cleaned(clean(a, 103), 102, &mut Auth(true))?;
         assert_eq!(c.reserve(b,100,&mut Auth(true)), Err(Error::Duplicate.into()));
         Ok(())
     }
@@ -334,9 +373,66 @@ mod tests {
         assert!(c.fenced());
         assert_eq!(c.available(1)?,30);
         assert_eq!(c.reserve(job(2,2),101,&mut Auth(true)),Err(Error::WrongState.into()));
-        assert_eq!(c.cleaned(clean(a,103),&mut Auth(false)),Err(Error::Unconfirmed.into()));
+        assert_eq!(c.cleaned(clean(a,103), 102, &mut Auth(false)),Err(Error::Unconfirmed.into()));
         assert_eq!(c.available(1)?,30);
-        assert_eq!(c.cleaned(clean(a,103),&mut Auth(true))?,None);
+        assert_eq!(c.cleaned(clean(a,103), 102, &mut Auth(true))?,None);
+        assert_eq!(c.available(1)?,100);
+        Ok(())
+    }
+
+    #[test]
+    fn request_identity_cannot_be_replayed_on_another_session() -> Result<(), Failure> {
+        let mut ledger = ledger()?;
+        let mut c = Controller::new(d(90),d(91),vec![replica(1),replica(2)],&mut ledger)?;
+        let a = c.reserve(job(1,1),100,&mut Auth(true))?;
+        let mut b = job(2,2);
+        b.request = a.job.request;
+        assert_eq!(c.reserve(b,101,&mut Auth(true)),Err(Error::Duplicate.into()));
+        c.cleaned(clean(a,103),102,&mut Auth(true))?;
+        assert_eq!(c.reserve(b,103,&mut Auth(true)),Err(Error::Duplicate.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_job_is_fenced_and_late_cleanup_never_publishes() -> Result<(), Failure> {
+        let mut ledger=ledger()?;
+        let mut c=Controller::new(d(90),d(91),vec![replica(1),replica(2)],&mut ledger)?;
+        let a=c.reserve(job(1,1),100,&mut Auth(true))?;
+        c.started(a,d(101),101,&mut Auth(true))?;
+        assert_eq!(c.expire(120),vec![a]);
+        assert!(c.expire(121).is_empty());
+        assert_eq!(c.pending(),vec![(a,State::Unknown)]);
+        assert_eq!(c.available(1)?,30);
+        assert_eq!(c.cleaned(clean(a,103),121,&mut Auth(true))?,None);
+        assert_eq!(c.available(1)?,100);
+        assert!(c.pending().is_empty());
+        assert!(c.fenced());
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_ack_fences_active_job_and_preserves_credit() -> Result<(), Failure> {
+        let mut ledger=ledger()?;
+        let mut c=Controller::new(d(90),d(91),vec![replica(1),replica(2)],&mut ledger)?;
+        let a=c.reserve(job(1,1),100,&mut Auth(true))?;
+        let mut wrong=a;wrong.job.request=d(99);
+        assert_eq!(c.started(wrong,d(101),101,&mut Auth(true)),Err(Error::Drift.into()));
+        assert!(c.fenced());
+        assert_eq!(c.pending(),vec![(a,State::Unknown)]);
+        assert_eq!(c.available(1)?,30);
+        assert_eq!(c.cleaned(clean(a,103),102,&mut Auth(true))?,None);
+        assert_eq!(c.available(1)?,100);
+        Ok(())
+    }
+
+    #[test]
+    fn late_result_is_discarded_even_without_expire_tick() -> Result<(), Failure> {
+        let mut ledger=ledger()?;
+        let mut c=Controller::new(d(90),d(91),vec![replica(1),replica(2)],&mut ledger)?;
+        let a=c.reserve(job(1,1),100,&mut Auth(true))?;
+        c.started(a,d(101),101,&mut Auth(true))?;
+        assert_eq!(c.cleaned(clean(a,103),120,&mut Auth(true))?,None);
+        assert!(c.fenced());
         assert_eq!(c.available(1)?,100);
         Ok(())
     }
