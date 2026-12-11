@@ -106,8 +106,14 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         (ticket, registry, stop): (supervised::Ticket, StopRegistry, StopOnDrop),
     ) -> Self {
         Self {
-            stop, service, dispatch, ticket, supervisor, terminal: None,
-            collection_failed: false, registry,
+            stop,
+            service,
+            dispatch,
+            ticket,
+            supervisor,
+            terminal: None,
+            collection_failed: false,
+            registry,
         }
     }
 
@@ -123,11 +129,22 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         host: &git_adapter::HostObservation,
         mut supervisor: S,
     ) -> Result<Self, Error>
-    where S: supervised::GitSupervisor {
+    where
+        S: supervised::GitSupervisor,
+    {
         let mut authority = service.lock().await;
         let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
-        let launch = authority.launch_git(now, &dispatch, live, repository, request, host,
-            &mut supervisor).await;
+        let launch = authority
+            .launch_git(
+                now,
+                &dispatch,
+                live,
+                repository,
+                request,
+                host,
+                &mut supervisor,
+            )
+            .await;
         let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
         drop(authority);
         Ok(Self::assembled(service, dispatch, supervisor, registered))
@@ -146,11 +163,22 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         host: &git_adapter::PushObservation,
         mut supervisor: S,
     ) -> Result<Self, Error>
-    where S: supervised::PushSupervisor {
+    where
+        S: supervised::PushSupervisor,
+    {
         let mut authority = service.lock().await;
         let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
-        let launch = authority.launch_push(now, &dispatch, live, repository, plan, host,
-            &mut supervisor).await;
+        let launch = authority
+            .launch_push(
+                now,
+                &dispatch,
+                live,
+                repository,
+                plan,
+                host,
+                &mut supervisor,
+            )
+            .await;
         let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
         drop(authority);
         Ok(Self::assembled(service, dispatch, supervisor, registered))
@@ -168,23 +196,32 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         host: &native_adapter::HostObservation,
         mut supervisor: S,
     ) -> Result<Self, Error>
-    where S: supervised::NativeSupervisor {
+    where
+        S: supervised::NativeSupervisor,
+    {
         let mut authority = service.lock().await;
         let (dispatch, now) = Self::begin(&mut authority, clock, grant, peer, live).await?;
-        let launch = authority.launch_native(now, &dispatch, live, request, host,
-            &mut supervisor).await;
+        let launch = authority
+            .launch_native(now, &dispatch, live, request, host, &mut supervisor)
+            .await;
         let registered = Self::register(&mut authority, now, grant, launch, &supervisor).await?;
         drop(authority);
         Ok(Self::assembled(service, dispatch, supervisor, registered))
     }
 
-    pub fn deadline_ms(&self) -> u64 { self.ticket.deadline_ms() }
+    pub fn deadline_ms(&self) -> u64 {
+        self.ticket.deadline_ms()
+    }
 
     pub async fn collect(&mut self) -> Result<(), Error> {
         if self.collection_failed || self.terminal.is_some() {
             return Err(Error::Recovery);
         }
-        match self.supervisor.collect_terminal(self.dispatch.grant(), self.ticket.handle).await {
+        match self
+            .supervisor
+            .collect_terminal(self.dispatch.grant(), self.ticket.handle)
+            .await
+        {
             Ok(terminal) => {
                 self.terminal = Some(terminal);
                 Ok(())
@@ -205,8 +242,16 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         live: &Live,
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
-        let Self { mut stop, service, dispatch, ticket, supervisor: _supervisor,
-            terminal, collection_failed, registry } = self;
+        let Self {
+            mut stop,
+            service,
+            dispatch,
+            ticket,
+            supervisor: _supervisor,
+            terminal,
+            collection_failed,
+            registry,
+        } = self;
         let mut authority = service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
         let grant = dispatch.grant();
@@ -220,15 +265,30 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             }
         };
         let (tokens, zero_additional_cost) = match &event.terminal {
-            supervised::Terminal::Native(terminal) => (terminal.tokens, terminal.zero_additional_cost),
+            supervised::Terminal::Native(terminal) => {
+                (terminal.tokens, terminal.zero_additional_cost)
+            }
             _ => (None, false),
         };
         let handle = ticket.handle;
-        let outcome = authority.accept_terminal(now, &dispatch, live, ticket, event).await?;
+        let outcome = authority
+            .accept_terminal(now, &dispatch, live, ticket, event)
+            .await?;
         let now = Self::sample(&mut authority, clock)?;
-        let receipt = authority.complete(now, dispatch, evidence, remote_result::Completion {
-            outcome, tokens, zero_additional_cost, effects_resolved: true,
-        }, live).await?;
+        let receipt = authority
+            .complete(
+                now,
+                dispatch,
+                evidence,
+                remote_result::Completion {
+                    outcome,
+                    tokens,
+                    zero_additional_cost,
+                    effects_resolved: true,
+                },
+                live,
+            )
+            .await?;
         if let Err(error) = registry.release(&grant, handle) {
             authority.fail_closed();
             return Err(error);

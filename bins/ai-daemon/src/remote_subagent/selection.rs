@@ -124,7 +124,14 @@ impl ProfileAuto {
             // delivered the prompt. Never try another candidate afterward.
             let reply = timeout(
                 TOTAL,
-                peer.launch_profile(catalog, scope, self.revision, &self.agent, prompt, Some(opening)),
+                peer.launch_profile(
+                    catalog,
+                    scope,
+                    self.revision,
+                    &self.agent,
+                    prompt,
+                    Some(opening),
+                ),
             )
             .await
             .map_err(|_| bad("selected remote outcome unknown; no retry or fallback"))??;

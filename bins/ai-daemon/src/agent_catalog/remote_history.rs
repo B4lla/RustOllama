@@ -222,7 +222,11 @@ impl Query {
         };
         let (rows, next_after) = match self {
             Self::Page { after } => {
-                let start = after.as_deref().map(offset).transpose()?.map_or(0, |i| i + 1);
+                let start = after
+                    .as_deref()
+                    .map(offset)
+                    .transpose()?
+                    .map_or(0, |i| i + 1);
                 let end = (start + PAGE).min(value.attempts.len());
                 let next_after = if end < value.attempts.len() {
                     Some(value.attempts[end - 1].dispatch.attempt.as_str())

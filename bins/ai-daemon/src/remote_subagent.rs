@@ -258,9 +258,7 @@ impl ProfileRemote {
         let completed = timeout(TOTAL, async {
             PreparedPeer::connect(self.peer.command(), offer)
                 .await?
-                .launch_profile(
-                    catalog, scope, self.revision, &self.agent, prompt, None,
-                )
+                .launch_profile(catalog, scope, self.revision, &self.agent, prompt, None)
                 .await
         })
         .await
