@@ -3,6 +3,8 @@
 //! verify the source snapshot and scoped CAS/physical publication receipts.
 //! This is distinct from the F04 local filesystem observation manifest.
 pub mod remote_tests;
+pub mod transfer;
+pub mod patch;
 use sha2::{Digest as _, Sha256};
 use std::{collections::{BTreeMap, BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 static NEXT_MIRROR: AtomicU64=AtomicU64::new(1);
