@@ -20,3 +20,5 @@ hardware-fit selecciona un modelo instalado, verifica su manifest/blob y compara
 ## Preferencia de modelo predeterminado
 
 Módulo default_model y fragmento SQL no numerado: selección no portable de biblioteca y manifest exactos, herencia session/project/workspace/global, revisiones monotónicas incluso al volver a heredar, fingerprint de estado previo/proyectado y revisión de biblioteca, owner/UID y transacción CAS. Biblioteca registrada y habilitada al seleccionar; si se deshabilita después, resolución muestra ese estado sin sustituir el modelo. Comandos daemon lab-show/preview/apply-default-model. No prueba existencia del manifest, no concede lease ni selección activa; runtime debe consultar inventario autoritativo PR #1 y verificar binding/hash/admisión. Schema staged, no activado. Sin compilación/validación manual.
+
+Adaptador daemon model_marketplace::Library::verify_preferred conecta selección exacta guardada y biblioteca habilitada con inventario CAS y rehash del manifest/blob, revalida preferencia y binding tras observación. Sin fallback ni lease/runtime activo. Host resolver, migración coordinada e inventario/leases autoritativos siguen pendientes.

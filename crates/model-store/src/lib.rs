@@ -195,6 +195,28 @@ impl Store {
         for name in ["blobs", "manifests", "tags", "staging"] { ensure_dir(&root.join(name))?; }
         Ok(Self { _lock: lock, root })
     }
+    /// Open an established private CAS without creating its lock or any
+    /// directory. A missing or malformed layout requires explicit host
+    /// reconciliation, never implicit initialization during selection.
+    pub fn open_existing(root:&Path)->Result<Self>{
+        private_dir(root)?;
+        let root=root.canonicalize()?;
+        let lock_path=root.join("model-store.lock");
+        existing(&lock_path)?;
+        let lock=OpenOptions::new().read(true).write(true).open(lock_path)?;
+        match FileExt::try_lock_exclusive(&lock){
+            Ok(())=>{},
+            Err(e) if e.raw_os_error()==fs2::lock_contended_error().raw_os_error()=>return Err(Error::Busy),
+            Err(e)=>return Err(e.into()),
+        }
+        for name in ["blobs","manifests","tags","staging"]{private_dir(&root.join(name))?;}
+        Ok(Self{_lock:lock,root})
+    }
+    /// Point-in-time path comparison for a trusted host resolver. Not an
+    /// independent volume, inode or OS identity proof.
+    pub fn matches_root(&self,root:&Path)->Result<bool>{
+        private_dir(root)?;Ok(root.canonicalize()?==self.root)
+    }
     fn blob(&self, id: &str) -> Result<PathBuf> { require_id(id)?; Ok(self.root.join("blobs").join(id)) }
     fn manifest_path(&self, id: &str) -> Result<PathBuf> { require_id(id)?; Ok(self.root.join("manifests").join(id)) }
     fn tag_path(&self, tag: &str) -> Result<PathBuf> {

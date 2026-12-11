@@ -79,6 +79,17 @@ impl Instance{
         if rows.len()>MAX_LIBRARIES as usize{return Err(Error::Invalid);}
         let result=rows.into_iter().map(decode).collect::<Result<Vec<_>>>()?;tx.commit().await?;Ok(result)
     }
+    /// Read one exact owner-local binding. An asserted owner name is not
+    /// authentication: the trusted caller must obtain UID/owner from its
+    /// authenticated host context.
+    pub async fn model_library_for_owner(&self,uid:u32,expected_owner:&str,id:Hash)->Result<Option<Snapshot>>{
+        if id==[0;32]{return Err(Error::Invalid);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid).await?;
+        if owner!=expected_owner{return Err(Error::Denied);}
+        let result=read(&mut tx,&owner,id).await?;
+        tx.commit().await?;Ok(result)
+    }
     /// Host must independently validate a private path and stable volume
     /// identity. No portable import, no path derivation from model input.
     pub async fn preview_model_library(&self,uid:u32,binding:Binding,expected:u64,requested:Policy,

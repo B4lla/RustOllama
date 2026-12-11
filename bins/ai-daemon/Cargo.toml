@@ -7,9 +7,11 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+model-marketplace = ["dep:ai-model-store"]
 credential-marketplace = ["dep:ai-tool-broker", "dep:ai-provider-gateway"]
 
 [dependencies]
+ai-model-store = { path = "../../crates/model-store", optional = true }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 ai-ipc = { path = "../../crates/ipc" }

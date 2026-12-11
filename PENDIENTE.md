@@ -384,3 +384,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F17 persistencia no portable de restricciones con preview/apply owner y consumidor operacional daemon; schema staged, autoridad #13, host/UI pendientes.
 - [x] F17 CLI de reclamación informativa con selección explícita y bloqueo por refs incompletas; borrado físico sigue bloqueado por autoridad refs/leases/journal. Sin validación ejecutada.
+
+- [x] F17 adaptador in-process model-marketplace conecta binding/owner/cuota guardados, CAS establecido y selección preferida rehashada, con revisión de registro/política. Pendiente resolver OS, fence/leases, migración #1 y UI.
+- [ ] Validación diferida: Cargo.lock previo desalineado tras integración #18; nueva dependencia interna opcional ai-model-store de ai-daemon requiere regeneración coordinada y comprobación --locked. No generar lock manual ni ejecutar compilación por solicitud del usuario.

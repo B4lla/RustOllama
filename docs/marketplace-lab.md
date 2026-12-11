@@ -138,3 +138,7 @@ connector_session::refresh y disconnect consumen custodia viva; rotación y revo
 ## Restricciones persistentes y revisión de reclamación
 
 `lab-show-safety-settings DIR`, `lab-preview-safety-settings DIR REV MASK TERMINAL_MS TERMINAL_BYTES REDIRECTS WIRE_BYTES DECODED_BYTES` y `lab-apply-safety-settings` con fingerprint. Máscara write=1, execute=2, git=4, network=8, credential=16, delete=32, install=64; bit activo sólo permite Ask cuando autoridad vigente lo admite. Schema coordinado requerido. `model-store-probe reclaim-preview ROOT OWNER_HASH LIBRARY_HASH MAX_ITEMS manifest:SHA256 [orphan:SHA256...]` muestra bloqueos y bytes lógicos, siempre cobertura incompleta y sin autorización de eliminación. Ningún efecto destructivo.
+
+## Biblioteca vinculada al daemon
+
+Feature `model-marketplace` de ai-daemon: `model_marketplace::Host` es contrato in-process para resolver binding estable/privado y mantener fence; `open`, `inventory`, `assess`, `verify_preferred`, `preview_policy` y `PolicyReview::apply` enlazan persistencia owner y CAS establecido. No se crea layout ni se deriva path de hash. No habilita biblioteca fuera de cuota. Pendiente implementación host OS, migración #1, reservas/runtime/IPC y regenerar Cargo.lock coordinadamente. No compilado.
