@@ -62,3 +62,8 @@ Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de ca
 ## F09 lifecycle y consentimiento de exportación
 
 Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin transporte ni ACL/journal durable, sin aislamiento OS. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
+
+### F09 — captura de terminal y contexto local
+
+Tres pruebas de contrato adicionales escritas (91 acumuladas en PR #22), no ejecutadas. Sin dependencias nuevas. Validación y wiring host pendientes: docs/evidence/f09-attachment-context-ledger/closure.md.
