@@ -248,3 +248,9 @@ None mantiene la cuarentena. Un estado presente sin lock no se interpreta
 como adquisición parcial. Un intento terminal no vuelve a despachar efectos.
 El adaptador físico autenticado debe implementar RecoveryHost; este módulo
 no fabrica recibos ni ejecuta comandos de sistema por sí solo.
+
+El daemon ofrece lab-rpc-quarantine <dir> <incarnation> <job> --confirm.
+Requiere owner local y exclusión de instancia, persiste transición stop-only
+sin transmitir ni fabricar recibos. Devuelve solicitudes de parada pendientes,
+no liberación física. Las pruebas cubren recuperación con ausencia no
+confirmada, posterior liberación completa, repetición sin efectos y CLI.

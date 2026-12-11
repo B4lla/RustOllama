@@ -3,7 +3,9 @@
 use ai_persistence::Instance;
 use ai_runtime_llamacpp::{
     placement_profile::{MAX_PROFILE_BYTES, Profile},
-    rpc_journal, rpc_store,
+    rpc_journal,
+    rpc_recovery::{self, RecoveryHost, StopRequest},
+    rpc_store,
     rpc_supervisor::{NodeState, Phase, RunId},
 };
 use serde::Serialize;
@@ -271,6 +273,51 @@ fn print_recovery_queue(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Offline quarantine never claims physical absence. This adapter does not
+/// send commands; an authenticated transport adapter must do that later.
+struct QuarantineOnly;
+
+impl RecoveryHost for QuarantineOnly {
+    fn stop(&mut self, _: StopRequest) -> Option<ai_runtime_llamacpp::rpc_supervisor::Absence> {
+        None
+    }
+
+    fn reconcile_acquisition(
+        &mut self,
+        _: &rpc_store::ReservationIntent,
+    ) -> Option<rpc_store::ReservationRelease> {
+        None
+    }
+}
+
+fn quarantine(root: &Path, incarnation: &OsString, job: &OsString) -> io::Result<()> {
+    let id = RunId {
+        incarnation: crate::parse_number(incarnation).map_err(|_| invalid())?,
+        job: crate::parse_number(job).map_err(|_| invalid())?,
+    };
+    if id.incarnation == 0 || id.job == 0 {
+        return Err(invalid());
+    }
+    let folder = private_subdir(root, "rpc-runs", false)?;
+    private_subdir(&folder, &format!("{}-{}", id.incarnation, id.job), false)?;
+    let mut store = rpc_store::RunStore::open(root).map_err(|_| invalid())?;
+    // Recovery clamps to the journal's saved monotonic clock floor.
+    let report = rpc_recovery::step(&mut store, id, 0, &mut QuarantineOnly)
+        .map_err(|_| io::Error::other("RPC quarantine unavailable or invalid"))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "incarnation": id.incarnation,
+            "job": id.job,
+            "released": report.released,
+            "pending_stop_requests": report.stop_requests,
+            "physical_dispatch": false,
+            "execution_enabled": false,
+        })
+    );
+    Ok(())
+}
+
 fn print_schedule_history(root: &Path) -> io::Result<()> {
     // All paths are under the already authenticated local-owner instance.
     // The existing Instance lease serializes cooperating daemon writers.
@@ -337,6 +384,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         ("lab-list-rpc-profiles" | "lab-rpc-recovery-queue" | "lab-rpc-schedule-history", []) => {}
         ("lab-clear-rpc-profile", [_, confirm]) if confirm == "--confirm" => {}
         ("lab-rpc-status" | "lab-rpc-reservation-intent", [_, _]) => {}
+        ("lab-rpc-quarantine", [_, _, confirm]) if confirm == "--confirm" => {}
         _ => return Ok(false),
     }
     let root = ai_ipc::linux::checked_directory(Path::new(root))?;
@@ -349,6 +397,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         }
         match (command, rest) {
             ("lab-rpc-status", [incarnation, job]) => journal_status(&root, incarnation, job)?,
+            ("lab-rpc-quarantine", [incarnation, job, _]) => quarantine(&root, incarnation, job)?,
             ("lab-rpc-reservation-intent", [incarnation, job]) => {
                 print_reservation_intent(&root, incarnation, job)?
             }

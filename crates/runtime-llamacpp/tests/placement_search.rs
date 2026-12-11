@@ -1227,4 +1227,68 @@ mod admission {
         drop(run);
         assert!(store.check_admission().is_ok());
     }
+
+    #[cfg(all(unix, feature = "rpc-journal"))]
+    #[test]
+    fn recovery_step_never_starts_and_only_releases_confirmed_nodes() {
+        use ai_runtime_llamacpp::{
+            rpc_recovery::{self, RecoveryHost, StopRequest},
+            rpc_store::{ReservationIntent, ReservationRelease, RunStore},
+        };
+
+        struct Host {
+            confirm: bool,
+            requests: Vec<StopRequest>,
+        }
+        impl RecoveryHost for Host {
+            fn stop(&mut self, request: StopRequest) -> Option<Absence> {
+                self.requests.push(request);
+                self.confirm.then_some(Absence {
+                    fence: request.fence,
+                    reservation: request.reservation,
+                    data: request.data,
+                    process_absence: [51; 32],
+                    data_closed: request.data.map(|_| [52; 32]),
+                    reservation_release: [53; 32],
+                })
+            }
+
+            fn reconcile_acquisition(
+                &mut self,
+                _: &ReservationIntent,
+            ) -> Option<ReservationRelease> {
+                None
+            }
+        }
+
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let mut journal = pending
+            .admit(&f.receipts(&plan), f.active(), lifecycle_policy(), 100)
+            .unwrap();
+        assert_eq!(journal.poll(101).unwrap().intents.len(), 1);
+        drop(journal);
+        let mut host = Host {
+            confirm: false,
+            requests: Vec::new(),
+        };
+        let report = rpc_recovery::step(&mut store, ID, 0, &mut host).unwrap();
+        assert!(!report.released);
+        assert_eq!(report.stop_requests, 2);
+        assert_eq!(report.confirmed_absences, 0);
+        assert!(store.check_admission().is_err());
+        host.confirm = true;
+        host.requests.clear();
+        let report = rpc_recovery::step(&mut store, ID, 0, &mut host).unwrap();
+        assert!(report.released);
+        assert_eq!(report.confirmed_absences, 2);
+        assert!(store.check_admission().is_ok());
+        host.requests.clear();
+        let report = rpc_recovery::step(&mut store, ID, 0, &mut host).unwrap();
+        assert!(report.released);
+        assert!(host.requests.is_empty());
+    }
 }

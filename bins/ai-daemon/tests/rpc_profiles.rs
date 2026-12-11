@@ -513,3 +513,32 @@ fn schedule_inventory_reports_pending_and_released_without_mutation() -> io::Res
     );
     Ok(())
 }
+
+#[test]
+fn quarantine_requires_confirmation_and_never_fabricates_release() -> io::Result<()> {
+    let dir = init()?;
+    let root = dir.path();
+    bind(root)?;
+    let runs = root.join("rpc-runs");
+    private_directory(&runs)?;
+    let run = runs.join("1-42");
+    private_directory(&run)?;
+    drop(Journal::begin(&run, spec(), 10).unwrap());
+    let before = fs::read(run.join("rpc-journal.json"))?;
+    let args = ["lab-rpc-quarantine", "1", "42"];
+    assert!(!command(root, &args).output()?.status.success());
+    assert_eq!(fs::read(run.join("rpc-journal.json"))?, before);
+    let result = command(root, &["lab-rpc-quarantine", "1", "42", "--confirm"]).output()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["physical_dispatch"], false);
+    assert_eq!(report["released"], false);
+    assert_eq!(report["pending_stop_requests"], 2);
+    let (_, view) = ai_runtime_llamacpp::rpc_journal::inspect(&run).unwrap();
+    assert_eq!(
+        view.phase,
+        ai_runtime_llamacpp::rpc_supervisor::Phase::Stopping
+    );
+    Ok(())
+}
