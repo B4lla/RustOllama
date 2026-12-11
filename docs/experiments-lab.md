@@ -212,3 +212,7 @@ El Controller data parallel ahora retiene IDs de request además de session/rese
 ### Reconciliación híbrida y caducidad KV
 
 `f24_receipts::hybrid::collect` usa rangos efectivos F20 y mapeo exacto al plan revisado persistido en la reserva. CPU/CUDA, CPU/Vulkan/SYCL y otros híbridos soportados requieren autenticación independiente de dispositivo, pool, pesos/KV y runtime; NPU no representada por F20 se rechaza. Baseline aislada. No infiere tensor collectives. Handoff `expire` y `pending_cleanup` exponen obligación de limpiar ambas reservas incluso sin callback, y distinguen fuente ya liberada; no emiten decode ni fallback vencido. Cuatro y dos pruebas nuevas escritas, pendientes de CI. CI previa 6b4921a: 186 tests Linux/Windows por plataforma.
+
+### Pipeline y microbatching autenticados
+
+`pipeline::Authenticated` encapsula Scheduler sin referencia mutable externa. Revalida autoridad de reserva, plazo y reloj en cada operación, autentica input/dispatch/receipts/target commit/cleanup y expone pending/expire para detener tareas exactas. No libera activaciones/logits ante revocación, expiración ni recibos no autenticados. El Scheduler de bajo nivel sigue disponible para contratos offline. Tres pruebas escritas; nueve pruebas nuevas contando híbrido y prefill/decode, pendientes de CI. No existe aún ejecutor upstream de etapas en esta rama.

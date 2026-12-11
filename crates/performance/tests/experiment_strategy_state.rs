@@ -479,3 +479,65 @@ fn speculative_cycle_rejects_reused_core_receipt_across_steps()->Result<(),Error
     assert_eq!(c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(107)},&mut auth,106),Err(Error::Unconfirmed));
     assert_eq!(c.delivered_tokens(),3);assert_eq!(c.state(),se::State::Unknown);Ok(())
 }
+
+struct PipelineAuthority { live:bool, effect:bool, cleanup:bool }
+impl pipe::Authority for PipelineAuthority{
+    fn admit(&mut self,_:pipe::Config,_:&[pipe::Stage],_:u64)->bool{self.live}
+    fn input(&mut self,_:Digest,_:u32,_:pipe::Input,_:pipe::Phase)->bool{self.effect}
+    fn dispatch(&mut self,_:pipe::Task)->bool{self.effect}
+    fn complete(&mut self,_:pipe::Receipt)->bool{self.effect}
+    fn commit(&mut self,_:Digest,_:pipe::Commit)->bool{self.effect}
+    fn cleanup(&mut self,_:Digest,_:Digest)->bool{self.cleanup}
+}
+fn pipeline_authority()->PipelineAuthority{PipelineAuthority{live:true,effect:true,cleanup:true}}
+#[test]
+fn authenticated_pipeline_dispatches_and_commits_exact_microbatch()->Result<(),Error>{
+    let mut a=pipeline_authority();
+    let mut p=pipe::Authenticated::new(pipeline_config(),&stages(),100,120,&mut a)?;
+    p.submit(1,input(90,91),101,&mut a)?;
+    let t=p.dispatch(102,&mut a)?.ok_or(Error::Unknown)?;
+    assert_eq!(p.pending(),vec![t]);
+    assert_eq!(p.complete(stage_receipt(t,100),103,&mut a)?,None);
+    let next=p.dispatch(104,&mut a)?.ok_or(Error::Unknown)?;
+    let out=p.complete(stage_receipt(next,101),105,&mut a)?.ok_or(Error::Unknown)?;
+    p.commit(pipe::Commit{output:out,target_receipt:d(130),next_history:d(131),
+        output_released:true,finished:true},106,&mut a)?;
+    assert_eq!(p.counters().rounds_committed,1);
+    p.drain()?;p.release(d(150),&mut a)?;
+    assert_eq!(p.state(),pipe::State::Released);Ok(())
+}
+#[test]
+fn authenticated_pipeline_revocation_preserves_exact_pending_task_and_credit()->Result<(),Error>{
+    let mut a=pipeline_authority();
+    let mut p=pipe::Authenticated::new(pipeline_config(),&stages(),100,120,&mut a)?;
+    p.submit(1,input(90,91),101,&mut a)?;
+    let t=p.dispatch(102,&mut a)?.ok_or(Error::Unknown)?;
+    a.live=false;
+    assert_eq!(p.complete(stage_receipt(t,100),103,&mut a),Err(Error::Unconfirmed));
+    assert_eq!(p.state(),pipe::State::Unknown);assert_eq!(p.pending(),vec![t]);
+    assert_eq!(p.credit(0),Some((1,64)));
+    a.cleanup=false;assert_eq!(p.release(d(150),&mut a),Err(Error::Unconfirmed));
+    a.cleanup=true;p.release(d(150),&mut a)?;
+    assert!(p.pending().is_empty());assert_eq!(p.credit(0),Some((0,0)));Ok(())
+}
+#[test]
+fn authenticated_pipeline_expiry_and_unauthenticated_commit_do_not_release_logits()->Result<(),Error>{
+    let mut a=pipeline_authority();
+    let mut p=pipe::Authenticated::new(pipeline_config(),&stages(),100,120,&mut a)?;
+    p.submit(1,input(90,91),101,&mut a)?;
+    let t=p.dispatch(102,&mut a)?.ok_or(Error::Unknown)?;
+    p.complete(stage_receipt(t,100),103,&mut a)?;
+    let next=p.dispatch(104,&mut a)?.ok_or(Error::Unknown)?;
+    let out=p.complete(stage_receipt(next,101),105,&mut a)?.ok_or(Error::Unknown)?;
+    a.effect=false;
+    assert_eq!(p.commit(pipe::Commit{output:out,target_receipt:d(130),next_history:d(131),
+        output_released:true,finished:true},106,&mut a),Err(Error::Unconfirmed));
+    assert_eq!(p.credit(1),Some((1,32)));
+    assert_eq!(p.state(),pipe::State::Unknown);
+    let mut a=pipeline_authority();
+    let mut p=pipe::Authenticated::new(pipeline_config(),&stages(),100,120,&mut a)?;
+    p.submit(1,input(90,91),101,&mut a)?;
+    let t=p.dispatch(102,&mut a)?.ok_or(Error::Unknown)?;
+    assert!(p.expire(120));assert!(!p.expire(121));assert_eq!(p.pending(),vec![t]);
+    assert_eq!(p.complete(stage_receipt(t,100),121,&mut a),Err(Error::WrongState));Ok(())
+}

@@ -330,3 +330,105 @@ impl Scheduler {
         self.batches.clear();self.input_bytes=0;self.state=State::Released;Ok(())
     }
 }
+
+/// Host boundary for authenticated stage dispatch and target commits. No
+/// upstream stage executor is provided by this crate.
+pub trait Authority {
+    fn admit(&mut self, config: Config, stages: &[Stage], deadline: u64) -> bool;
+    fn input(&mut self, reservation: Digest, batch: u32, input: Input, phase: Phase) -> bool;
+    fn dispatch(&mut self, task: Task) -> bool;
+    fn complete(&mut self, receipt: Receipt) -> bool;
+    fn commit(&mut self, reservation: Digest, commit: Commit) -> bool;
+    fn cleanup(&mut self, reservation: Digest, evidence: Digest) -> bool;
+}
+
+/// Owns the low-level scheduler, so a runtime consumer cannot bypass its
+/// authentication and deadline checks via a mutable Scheduler reference.
+/// Host dispatches returned tasks once, and must stop/reconcile on failure.
+pub struct Authenticated {
+    scheduler: Scheduler,
+    deadline: u64,
+    last_clock: u64,
+}
+impl Authenticated {
+    pub fn new(config:Config,stages:&[Stage],now:u64,deadline:u64,authority:&mut impl Authority)
+        ->Result<Self,Error>{
+        if now>=deadline{return Err(Error::Invalid);}
+        let scheduler=Scheduler::new(config,stages)?;
+        if !authority.admit(config,stages,deadline){return Err(Error::Unconfirmed);}
+        Ok(Self{scheduler,deadline,last_clock:now})
+    }
+    pub fn state(&self)->State{self.scheduler.state()}
+    pub fn counters(&self)->Counters{self.scheduler.counters()}
+    pub fn credit(&self,stage:usize)->Option<(u16,u64)>{self.scheduler.credit(stage)}
+    /// Exact currently outstanding tasks. Preserve their identity after loss
+    /// so the host can cancel/reconcile the corresponding physical effects.
+    pub fn pending(&self)->Vec<Task>{
+        self.scheduler.batches.values().filter_map(|b|match b.position{
+            Position::Running(t)=>Some(t),_=>None,
+        }).collect()
+    }
+    fn fence(&mut self){let _=self.scheduler.lost();}
+    fn live(&mut self,now:u64,authority:&mut impl Authority)->Result<(),Error>{
+        if !matches!(self.state(),State::Open|State::Draining){return Err(Error::WrongState);}
+        if now<self.last_clock||now>=self.deadline
+            ||!authority.admit(self.scheduler.config,&self.scheduler.stages,self.deadline){
+            self.fence();return Err(Error::Unconfirmed);
+        }
+        self.last_clock=now;Ok(())
+    }
+    pub fn expire(&mut self,now:u64)->bool{
+        if matches!(self.state(),State::Open|State::Draining)
+            &&(now<self.last_clock||now>=self.deadline){
+            self.fence();return true;
+        }
+        false
+    }
+    pub fn submit(&mut self,batch:u32,input:Input,now:u64,authority:&mut impl Authority)->Result<(),Error>{
+        self.live(now,authority)?;
+        if !authority.input(self.scheduler.config.reservation,batch,input,Phase::Prefill){
+            return Err(Error::Unconfirmed);
+        }
+        self.scheduler.submit(batch,input)
+    }
+    pub fn decode(&mut self,batch:u32,input:Input,now:u64,authority:&mut impl Authority)->Result<(),Error>{
+        self.live(now,authority)?;
+        if !authority.input(self.scheduler.config.reservation,batch,input,Phase::Decode){
+            return Err(Error::Unconfirmed);
+        }
+        self.scheduler.decode(batch,input)
+    }
+    pub fn dispatch(&mut self,now:u64,authority:&mut impl Authority)->Result<Option<Task>,Error>{
+        self.live(now,authority)?;
+        let task=self.scheduler.dispatch()?;
+        if let Some(t)=task{
+            if !authority.dispatch(t){
+                // Even if authorization was denied, retain the exact intent
+                // and credit; do not assume there were no external effects.
+                self.fence();return Err(Error::Unconfirmed);
+            }
+        }
+        Ok(task)
+    }
+    pub fn complete(&mut self,receipt:Receipt,now:u64,authority:&mut impl Authority)
+        ->Result<Option<Output>,Error>{
+        self.live(now,authority)?;
+        if !authority.complete(receipt){self.fence();return Err(Error::Unconfirmed);}
+        self.scheduler.complete(receipt)
+    }
+    pub fn commit(&mut self,commit:Commit,now:u64,authority:&mut impl Authority)->Result<(),Error>{
+        self.live(now,authority)?;
+        if !authority.commit(self.scheduler.config.reservation,commit){
+            self.fence();return Err(Error::Unconfirmed);
+        }
+        self.scheduler.commit(commit)
+    }
+    pub fn drain(&mut self)->Result<(),Error>{self.scheduler.drain()}
+    pub fn lost(&mut self)->Result<(),Error>{self.scheduler.lost()}
+    pub fn release(&mut self,evidence:Digest,authority:&mut impl Authority)->Result<(),Error>{
+        let reservation=self.scheduler.config.reservation;
+        if !matches!(self.state(),State::Draining|State::Unknown){return Err(Error::WrongState);}
+        if !present(evidence)||!authority.cleanup(reservation,evidence){return Err(Error::Unconfirmed);}
+        self.scheduler.release(reservation,evidence,true)
+    }
+}
