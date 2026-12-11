@@ -1,6 +1,7 @@
 //! Bounded binary ingress for one pending mirror stage and blob.
 //! The trusted transport adapter authenticates the peer before calling.
 //! This is not a CAS, durable resume journal or publication receipt.
+pub mod checkpoint;
 use super::{Error, Hash, Mirror, Stage, valid};
 use sha2::{Digest, Sha256};
 

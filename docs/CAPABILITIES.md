@@ -78,6 +78,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | Sync distribuido / tests remotos | Manifests/revisiones/deltas, mirror staging y leases, perfiles exactos y stale de resultados | 17 pruebas escritas, no ejecutadas; sin CAS, watcher, red, ejecución, sandbox ni persistencia |
+| Transferencia F19c y checkpoint | Recepción por chunks y SHA-256, slot físico privado y reanudación explícita de prefijo, planificación de patch por manifest | 13 pruebas nuevas escritas, no ejecutadas; sin transporte, CAS, autoridad durable, Windows ACL o aplicación de patch |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
