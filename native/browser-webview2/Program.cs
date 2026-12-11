@@ -164,7 +164,7 @@ internal static class Program
                 // the profile unless the owning environment confirms exit.
                 releaseProven = viewReleased && !initializing && !capturing
                     && (!controllerAttempted || (browserPid != 0 && exitPid == browserPid));
-                if (!releaseProven && result != 4 && shutdown.ElapsedMilliseconds < 5000) return;
+                if (!releaseProven && result != 4 && shutdown.ElapsedMilliseconds < 10_000) return;
                 if (!releaseProven) result = 4;
                 else if (controllerAttempted && !normalExit && result == 0) result = 1;
                 lifetime.Stop();
@@ -303,6 +303,8 @@ internal static class Program
         }
         finally
         {
+            if (!releaseProven)
+                Console.Error.WriteLine("WebView2 owning browser exit was not confirmed; profile retained.");
             profileRemoved = releaseProven && TidyProfile(profile);
             if (!profileRemoved)
             {
@@ -348,7 +350,7 @@ internal static class Program
 
     private static bool TidyProfile(string root)
     {
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 24; i++)
         {
             try
             {

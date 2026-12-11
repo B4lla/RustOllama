@@ -80,7 +80,7 @@ function Stop-LocalPreviewHost {
     try {
         # EOF requests graceful form close, including during WebView2 startup.
         try { $Child.StandardInput.Close() } catch [IO.IOException] { }
-        if (-not $Child.WaitForExit(7000)) {
+        if (-not $Child.WaitForExit(15000)) {
             throw 'No se confirmó el cierre del host ni la eliminación de su perfil.'
         }
         return $Child.ExitCode

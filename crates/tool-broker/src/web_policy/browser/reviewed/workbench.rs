@@ -1,13 +1,19 @@
 //! Revision-bound read-only host adapter. Each instance belongs to a single
 //! UI-owned workspace; scope is checked, not authenticated here.
 use super::{failure, receipt, search};
+mod context;
+pub use context::{ContextIntent, ContextSelection};
 use crate::Scope;
 use crate::web_policy::browser::local_view::Panel;
 use serde_json::{Value, json};
 use std::io;
 
 enum Snapshot {
-    Page { panel: Panel, origin: receipt::Origin, tab: u64 },
+    Page {
+        panel: Panel,
+        origin: receipt::Origin,
+        tab: u64,
+    },
     Search(search::ReviewedSearch),
 }
 
@@ -15,14 +21,22 @@ pub struct Workbench {
     scope: Scope,
     revision: u64,
     snapshot: Option<Snapshot>,
+    context: context::Gate,
 }
 
 impl Workbench {
     pub fn new(scope: Scope) -> Self {
-        Self { scope, revision: 0, snapshot: None }
+        Self {
+            scope,
+            revision: 0,
+            snapshot: None,
+            context: context::Gate::new(),
+        }
     }
 
-    pub fn revision(&self) -> u64 { self.revision }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 
     fn check(&self, scope: &Scope, revision: u64) -> io::Result<()> {
         if scope != &self.scope || revision != self.revision {
@@ -32,27 +46,45 @@ impl Workbench {
     }
 
     fn next(&self) -> io::Result<u64> {
-        self.revision.checked_add(1).ok_or_else(|| failure("browser revision exhausted"))
+        self.revision
+            .checked_add(1)
+            .ok_or_else(|| failure("browser revision exhausted"))
     }
 
     /// The caller obtains the bytes after explicit local file selection.
     /// A failed import keeps the previous snapshot and revision unchanged.
-    pub fn import_page(&mut self, scope: &Scope, revision: u64, bytes: &[u8], hash: &str) -> io::Result<u64> {
+    pub fn import_page(
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        bytes: &[u8],
+        hash: &str,
+    ) -> io::Result<u64> {
         self.check(scope, revision)?;
         let next = self.next()?;
         let (mut panel, origin) = receipt::parse(bytes, hash)?;
-        let path = origin.metadata()["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
+        let path = origin.metadata()["path"]
+            .as_str()
+            .ok_or_else(|| failure("missing reviewed path"))?;
         let tab = panel.open(path).map_err(|e| failure(e.code()))?;
         self.snapshot = Some(Snapshot::Page { panel, origin, tab });
+        self.context.cancel();
         self.revision = next;
         Ok(next)
     }
 
-    pub fn import_search(&mut self, scope: &Scope, revision: u64, bytes: &[u8], hash: &str) -> io::Result<u64> {
+    pub fn import_search(
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        bytes: &[u8],
+        hash: &str,
+    ) -> io::Result<u64> {
         self.check(scope, revision)?;
         let next = self.next()?;
         let reviewed = search::parse(bytes, hash)?;
         self.snapshot = Some(Snapshot::Search(reviewed));
+        self.context.cancel();
         self.revision = next;
         Ok(next)
     }
@@ -61,6 +93,7 @@ impl Workbench {
         self.check(scope, revision)?;
         let next = self.next()?;
         self.snapshot = None;
+        self.context.cancel();
         self.revision = next;
         Ok(next)
     }
@@ -77,12 +110,20 @@ impl Workbench {
         })
     }
 
-    pub fn page(&self, scope: &Scope, revision: u64, start: usize, count: usize) -> io::Result<Value> {
+    pub fn page(
+        &self,
+        scope: &Scope,
+        revision: u64,
+        start: usize,
+        count: usize,
+    ) -> io::Result<Value> {
         self.check(scope, revision)?;
         let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
             return Err(failure("no reviewed page"));
         };
-        let page = panel.page(*tab, start, count).map_err(|e| failure(e.code()))?;
+        let page = panel
+            .page(*tab, start, count)
+            .map_err(|e| failure(e.code()))?;
         Ok(json!({
             "schema":1,"type":"reviewed_page_lines","trust":"untrusted_data",
             "origin":origin.metadata(),"revision":revision,"total_lines":page.total_lines,

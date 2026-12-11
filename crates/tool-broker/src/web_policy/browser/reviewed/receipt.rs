@@ -1,10 +1,10 @@
 //! Import a human-reviewed offline remote receipt. Digest consistency is not
 //! authenticity: the receipt is not a signed network or authorization record.
-use super::{failure, sha, MAX_RECEIPT_BYTES};
-use ai_domain::{ConversationId, OwnerId, WorkspaceId};
+use super::{MAX_RECEIPT_BYTES, failure, sha};
 use crate::Scope;
 use crate::web_policy::browser::local_view::{Document, Panel, RenderKind, digest};
 use crate::web_policy::{Limits, RemotePolicy};
+use ai_domain::{ConversationId, OwnerId, WorkspaceId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
@@ -213,4 +213,3 @@ pub fn parse(bytes: &[u8], reviewed_hash: &str) -> io::Result<(Panel, Origin)> {
         },
     ))
 }
-

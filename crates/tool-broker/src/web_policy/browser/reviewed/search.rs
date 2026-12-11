@@ -1,7 +1,7 @@
 //! SearXNG JSON adapter for a human-selected HTTPS endpoint.
 //! Results are inert claims by the provider, not fetched pages or verified facts.
-use super::{failure, sha, MAX_RECEIPT_BYTES};
 use super::receipt::validate_url;
+use super::{MAX_RECEIPT_BYTES, failure, sha};
 use crate::web_policy::browser::local_view::digest;
 use crate::web_policy::fetch::{Document, Hash, Media};
 use serde::Deserialize;
@@ -201,9 +201,9 @@ pub fn parse(bytes: &[u8], expected: &str) -> io::Result<ReviewedSearch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_domain::{ConversationId, OwnerId, WorkspaceId};
     use crate::web_policy::{Limits, RemotePolicy, fetch as f};
     use crate::{Action, Decision, Policy, Rule, Scope};
+    use ai_domain::{ConversationId, OwnerId, WorkspaceId};
     use std::net::Ipv4Addr;
 
     #[test]

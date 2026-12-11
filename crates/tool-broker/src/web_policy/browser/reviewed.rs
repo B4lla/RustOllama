@@ -13,7 +13,11 @@ fn failure(message: &'static str) -> io::Error {
 }
 
 fn sha(s: &str) -> io::Result<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
         return Err(failure("review requires lowercase SHA-256"));
     }
     let mut hash = [0; 32];

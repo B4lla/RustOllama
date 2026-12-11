@@ -167,3 +167,7 @@ CI 48823939525 verde Windows/Ubuntu para importación, selección y visor offlin
 ## F11 — contrato de revisión reutilizable por GPUI/Floem
 
 CI 48826488036 anterior verde Windows/Ubuntu. Se centralizan parsers en ai-tool-broker y se añade Workbench revisionado sin efectos externos, con tests de reemplazo, scope y acciones obsoletas; nuevo CI pendiente. PR #3 sigue abierta fuera de develop; no se ha conectado la UI definitiva.
+
+## F11 — contexto local revisado y cierre WebView2
+
+CI 48828056846: Ubuntu verde; Windows Rust y formularios aprobados, captura estática falló por limpieza de perfil no confirmada. Se mantiene cierre fail-closed y se amplían tiempos de salida/eliminación. Aplicados 24 hunks rustfmt anteriores. Nuevo contrato de contexto con Ask, payload exacto local-only, caducidad, consumo único y revocación; pruebas escritas, nuevo CI pendiente. No prueba de envío a IA ni egress.
