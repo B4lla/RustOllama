@@ -170,3 +170,5 @@ F14 terminal failure cleanup, coherent status flags and deferred-approval regres
 F14 retained pidfd process observation implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/pidfd-custody.md.
 
 F14 bounded VT editing and cursor modes implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/vt-screen-editing.md.
+
+F14 retained Windows IPC peer process and local terminal route implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/windows-retained-peer.md.

@@ -2,7 +2,7 @@
 //! launcher/provisioner owns secure pipe creation and peer-token checks.
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
 use super::{Client,Operation,Snapshot,MAX_FRAME};
-use crate::claude::manual::{ProcessRef,os_identity::{self,Comparison}};
+use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
@@ -13,22 +13,21 @@ pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
 pub trait Security{
     fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>;
 }
-pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:ProcessRef,security:B}
+pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B}
 impl<B:Security> Session<B>{
     fn verify(&mut self)->Result<(),Error>{
         let info=self.pipe.info().map_err(|_|Error::Io)?;
         if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
             return Err(Error::Shape);
         }
-        match os_identity::compare(&self.daemon){
-            Ok(Comparison::Same(sample)) if sample.state!=os_identity::ProcessState::ZombieOrDead=>{},
-            _=>return Err(Error::Peer),
-        }
-        self.security.verify_server(&self.pipe,&self.daemon)
+        self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
+        self.security.verify_server(&self.pipe,self.daemon.process())?;
+        self.daemon.require_alive(None).map_err(|_|Error::Peer)
     }
     /// Accept only a handle opened by a trusted local launcher. Verify
     /// before the first byte; no automatic reconnect or provider login.
     pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B)->Result<Self,Error>{
+        let daemon=WindowsRetained::open(&daemon,None).map_err(|_|Error::Peer)?;
         let mut session=Self{pipe,client:Client::new(),daemon,security};
         session.verify()?;Ok(session)
     }

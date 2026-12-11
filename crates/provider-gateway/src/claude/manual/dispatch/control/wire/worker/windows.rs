@@ -2,6 +2,7 @@
 //! remote/TCP fallback. Only a trusted OS provisioner may supply handles;
 //! product activation requires an independent concrete SID/DACL verifier.
 use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
+use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
 use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
 use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
 
@@ -16,12 +17,19 @@ pub trait Security{
     fn verify_listener(&mut self,pipe:&NamedPipeServer)->Result<(),Error>;
     fn admit(&mut self,pipe:&NamedPipeServer)->Result<Principal,Error>;
     fn revalidate(&mut self,pipe:&NamedPipeServer,principal:&Principal)->Result<(),Error>;
+    /// Obtain the actual accepted client process from OS pipe/token evidence
+    /// and compare with trusted launcher identity. Default deny, never a
+    /// PID supplied by a wire request or inferred from the Principal.
+    fn client_process(&mut self,_pipe:&NamedPipeServer,_principal:&Principal)->Result<ProcessRef,Error>{
+        Err(Error::Security)
+    }
 }
 /// Actual unbuffered nonblocking pipe adapter, consumed by the shared worker.
 /// There is no constructor accepting raw/unverified handles for general use.
-pub struct Stream{pipe:NamedPipeServer}
+pub struct Stream{pipe:NamedPipeServer,client:WindowsRetained}
 impl Read for Stream{
     fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+        self.client.require_alive(None).map_err(|_|io::ErrorKind::PermissionDenied)?;
         match self.pipe.try_read(out){
             Err(e) if e.kind()==io::ErrorKind::BrokenPipe=>Ok(0),
             other=>other,
@@ -29,7 +37,10 @@ impl Read for Stream{
     }
 }
 impl Write for Stream{
-    fn write(&mut self,bytes:&[u8])->io::Result<usize>{self.pipe.try_write(bytes)}
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+        self.client.require_alive(None).map_err(|_|io::ErrorKind::PermissionDenied)?;
+        self.pipe.try_write(bytes)
+    }
     // No user-space buffer and no blocking FlushFileBuffers. Successful
     // write means bytes accepted by transport, not consumed by a client.
     fn flush(&mut self)->io::Result<()>{Ok(())}
@@ -67,13 +78,30 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.closed=true;self.waiting.take();
         self.worker.shutdown().map_err(Error::Worker)
     }
+    fn check_peer(&mut self)->Result<(),Error>{
+        let Some(peer)=self.worker.peer.as_ref() else{return Ok(());};
+        let process=peer.stream.client.process();
+        peer.stream.client.require_alive(None).map_err(|_|Error::Security)?;
+        self.security.revalidate(&peer.stream.pipe,&peer.connection.principal)?;
+        if self.security.client_process(&peer.stream.pipe,&peer.connection.principal)?!=*process{
+            return Err(Error::Security);
+        }
+        peer.stream.client.require_alive(None).map_err(|_|Error::Security)
+    }
+    /// Trusted in-process events only. No raw terminal byte wire command.
+    pub fn local_terminal(&mut self,key:&crate::claude::manual::dispatch::control::SessionKey,
+        sequence:u64,action:crate::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<crate::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        if self.closed||!self.worker.connected(){return Err(Error::Closed);}
+        if let Err(e)=self.check_peer(){self.shutdown()?;return Err(e);}
+        let result=self.worker.local_terminal(key,sequence,action).map_err(Error::Worker)?;
+        if let Err(e)=self.check_peer(){self.shutdown()?;return Err(e);}
+        Ok(result)
+    }
     pub fn tick(&mut self)->Result<Progress,Error>{
         // Physical peer security is checked even when idle or no frame
         // arrives; the worker independently checks human authorization.
-        let peer_check=match self.worker.peer.as_ref(){
-            Some(peer)=>self.security.revalidate(&peer.stream.pipe,&peer.connection.principal),
-            None=>Ok(()),
-        };
+        let peer_check=self.check_peer();
         if let Err(e)=peer_check{
             let cleanup=self.shutdown();
             let _=self.worker.tick();
@@ -99,8 +127,12 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         check_shape(&pipe)?;
         self.security.verify_listener(&pipe)?;
         let principal=self.security.admit(&pipe)?;
+        let process=self.security.client_process(&pipe,&principal)?;
+        let client=WindowsRetained::open(&process,None).map_err(|_|Error::Security)?;
         self.security.revalidate(&pipe,&principal)?;
-        self.worker.attach(Stream{pipe},principal).map_err(Error::Worker)?;
+        if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
+        client.require_alive(None).map_err(|_|Error::Security)?;
+        self.worker.attach(Stream{pipe,client},principal).map_err(Error::Worker)?;
         Ok(progress)
     }
 }
