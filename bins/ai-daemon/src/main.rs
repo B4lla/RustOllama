@@ -327,28 +327,25 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             result?;
             println!("cancelled_count={}", ids.len());
         }
+        [cmd, dir, job] if cmd == "run-check-job" => {
+            let id: JobId = parse_id(job)?;
+            let state = supervisor::run_single_check(Path::new(dir), &id).await?;
+            println!("state={}", state.as_str());
+            if state != CheckJobState::Passed {
+                return Err(StoreError::JobCheckFailed.into());
+            }
+        }
         [cmd, dir, job]
             if cmd == "queue-check-job"
-                || cmd == "run-check-job"
                 || cmd == "check-job-status"
                 || cmd == "cancel-check-job" =>
         {
             let id: JobId = parse_id(job)?;
-            let mut db = Instance::open(Path::new(dir)).await?;
+            let db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 if cmd == "queue-check-job" {
                     db.queue_check_job(&id, now_ms()?).await?;
                     println!("state=queued");
-                } else if cmd == "run-check-job" {
-                    let mut clock = maintenance_clock::ClockGuard::new();
-                    clock.sample()?;
-                    let state = db
-                        .run_check_job_guarded(&id, |utc| clock.observe(utc))
-                        .await?;
-                    println!("state={}", state.as_str());
-                    if state != CheckJobState::Passed {
-                        return Err(StoreError::JobCheckFailed);
-                    }
                 } else if cmd == "cancel-check-job" {
                     db.cancel_check_job(&id, now_ms()?).await?;
                     println!("state=cancelled");
@@ -619,12 +616,17 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "serve" => {
             let mut signals = stop_signals::StopSignals::register()?;
-            let db = Instance::open(Path::new(dir)).await?;
+            let mut startup = maintenance_clock::StartupRecovery::begin();
+            let mut db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 if signals.stop_pending().await {
                     return Ok(());
                 }
-                let report = db.recover_interrupted(now_ms()?).await?;
+                let report = startup.recover(&mut db).await?;
+                if signals.stop_pending().await {
+                    return Ok(());
+                }
+                startup.admit(&db).await?;
                 if signals.stop_pending().await {
                     return Ok(());
                 }

@@ -263,6 +263,12 @@ Candidato de 1ddef60 sobre develop b9d5e52, que incluye el pool de PR-10 y Skill
 Rust 1.85.1. Las suites de ai-agent-core, ai-daemon y ai-node-agent pasaron con cargo test --locked --no-fail-fast en Windows x64 (151 pruebas, un fixture ignorado) y Linux x64 (189, dos fixtures ignorados). También pasó Clippy estricto de los tres crates en ambos entornos. Las dos firmas de start conservan visibles los datos de colocación, la reserva exacta y la confirmación de admisión.
 
 Quedan gateway y UI de producto, reconciliación de intentos tras reinicio y workers remotos. El GGUF sintético del ensayo histórico F15 no se volvió a ejecutar en este candidato.
+
+## PR-06 — Workspace reconciliado y puente CAS de laboratorio
+
+Candidato de 9e24c43 sobre develop b9d5e52. Conserva los comandos de revisión y la resolución del lockfile de develop. El núcleo ai-workspace pasó cargo test --locked -p ai-workspace --no-fail-fast en Windows x64 (119) y Linux x64 (123), además de cargo clippy --locked -p ai-workspace --all-targets -- -D warnings en ambos.
+
+En una copia aislada se montaron el crate de modelo y los esquemas F03 de codex/pr05-cas 2578c4d sobre este candidato. cargo test --locked --manifest-path integrations/workspace-cas/Cargo.toml aprobó las cinco pruebas en Windows. La PR-06 conserva el adaptador aislado. Falta integrar la versión definitiva de CAS en develop y revalidar contra ella, además de la autoridad de producto, ACL, watcher y lanzamiento LSP supervisado.
 ## PR-17 — Runtime y coherencia de panel, pendiente de validación
 
 F07 — saneamiento de runtime y coherencia de panel (d0b4f7c, 7197e02). `LlamaCodec::new` recibe `CodecRuntime` (endpoint, binding y atestación del host); no se deriva Debug para no exponer el bearer. `WindowLimits` agrupa cap y reservas en la resolución privada, sin cambiar `discover_window`. La regresión HTTP comprueba atestación ausente, binding incompatible, puerto inválido y bearer vacío antes del transporte. `DurableSource` conserva identidad, recibo y reporte de capacidad de la captura; rechaza paginar si cambia cualquiera, incluso con la misma revisión. Regresión ampliada para recuento nuevo y alta/retirada de capacidad. No se ejecutan compilación, pruebas, Clippy, rustfmt ni CI manual por indicación del usuario; los workflows automáticos del repositorio no se modifican. Gates de autoridad F01/F06, workbench #3 y runtime real siguen pendientes.
@@ -527,6 +533,59 @@ Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candi
 F15c/d: 13 pruebas Rust adicionales escritas, no ejecutadas; 28 nuevas en PR #12 acumuladas. No MCP, SDK, provider, ejecución, transferencia, suspensión física o persistencia. Ver docs/evidence/f15-delegation-gateway/closure.md.
 
 Endurecimiento F15c/d: instancia monotónica local en handles/admission/answer, rechaza reviews de gateway anterior; respuesta válida deja resume pendiente hasta receipt exacto de contexto materializado, deadline original sin extensión y cancelación selectiva si expira. Notificación de pérdida conserva reserva y blocking surface no abre otro job hasta cleanup. Export range incluye sesión/handle/result/artefact evidence/expiry y deniega digest ambiguo. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de materializar contexto, autenticar, persistir y efectuar parada/transferencia.
+F04/F04b/F08a (ADR-054 workspace review): 12 pruebas Rust escritas (una Unix-only), no ejecutadas. Manifiestos, búsqueda global, diff, patch por rangos y merge preview sin dependencias nuevas. No se declaran fases cerradas. Ver `docs/evidence/f04-workspace-review/closure.md`.
+
+F04 incremento revisión global: siete pruebas adicionales escritas (19 en review.rs), cinco comandos opt-in; no ejecutados. No implica integración de producto ni cierre del gate.
+
+F04 estructura: doce pruebas adicionales escritas (una Unix-only), cuatro comandos opt-in, checkpoints de inversa y detección de deriva. No ejecutados. Sin cierre de producto.
+
+F04 sesiones/buffers: once pruebas adicionales escritas, no ejecutadas. `cargo test --locked -p ai-workspace --test session`. No cierre de gates de producto.
+
+F04 diff/sondeo/binarios: diez pruebas adicionales escritas (52 en los cuatro archivos de integración incremental), no ejecutadas. Validar `cargo test --locked -p ai-workspace` y clippy. Sin cierre de gates de producto.
+
+F04 binding: once pruebas adicionales escritas (63 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Sin cierre F01/F04 de producto.
+
+F04c resaltado/LSP: diez pruebas adicionales escritas (73 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test language`. Validar con servidor autorizado, transporte y supervisor antes de declarar integración LSP.
+
+F04c regresión LSP: tres pruebas adicionales, 76 acumuladas, no ejecutadas.
+
+F04 checkpoint: nueve pruebas adicionales escritas (85 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Falta adaptador real CAS, autoridad y validación física.
+
+F04c transporte LSP: cinco pruebas adicionales escritas (90 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test lsp_transport`. Pendiente servidor físico supervisado, Windows/Linux y UI.
+
+F04/F03 adaptador: cinco pruebas adicionales escritas (95 acumuladas). No compilable sobre #6 sola; requiere shared-cas-lab de #5. Tras integración, `cargo test --manifest-path integrations/workspace-cas/Cargo.toml` y clippy, generar lockfile revisado. No ejecutadas.
+
+F04 coordinador de observación: seis pruebas nuevas (101 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test poll_schedule`. Sin evidencia de watcher OS ni cierre de producto.
+
+F04 borrado reversible de subárboles: seis pruebas nuevas (107 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test structure`. Validar fallos de rename/sync, cross-volume, recuperación de cuarentena y ACL Windows/Linux; no cierre de producto.
+
+F04 operaciones estructurales de sesión: ocho pruebas nuevas (115 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test session`. Sin integración host, pruebas de concurrencia física ni cierre de producto.
+
+F04 recuperación de cuarentena: siete pruebas nuevas (122 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test structure`. Fixtures simulan interrupciones; pendiente fault injection físico, Windows/Linux y conexión host.
+
+F04 puente watcher: ocho pruebas nuevas (130 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test watch`. Callbacks simulados desde hilo de prueba, sin evidencia de eventos nativos ni cierre de producto.
+
+F04 importación de worktrees existentes: siete pruebas nuevas (137 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures de metadatos, no prueba con Git real; validar Windows/Linux, punteros y autoridad F01.
+
+F04 punteros relativos de worktree y protección de .git común: ocho pruebas nuevas (145 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only y una Windows-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures, no prueba de compatibilidad física Git; quedan creación/clone supervisados, autoridad F01 y gates Windows/Linux.
+
+F04 creación revisada de worktrees: ocho pruebas nuevas (153 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Creator fixture simula metadata, no invoca Git; faltan host y pruebas físicas, árbol de procesos y reconciliación.
+
+F04 intención durable y recuperación de creación de worktrees: ocho pruebas nuevas (161 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Fixtures simulan efectos inciertos/autoridad, no evidencian supervisor real ni checkout, fsync físico o recuperación ante fallo de energía.
+
+F04 clonación remota revisada: nueve pruebas nuevas (170 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test remote_binding`. Fixtures no acreditan red, credenciales, checkout real ni supervisor. Pendientes política host y validación física.
+
+F04 auditoría y comparación de checkpoints: nueve pruebas nuevas (179 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test checkpoint`. MemoryStore de prueba no acredita almacenamiento durable, ACL ni integración F03/F01. Verificar staging/restore en Windows/Linux.
+
+F04 checkpoints V2 con mtime: siete pruebas nuevas (186 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Validar precisión y rangos NTFS/ext4, set_modified, fallos de sync y compatibilidad adaptador CAS; no prueba de ACL ni durabilidad física.
+
+F04 checkpoints V3 y comparación de metadata: ocho pruebas nuevas (194 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Validar handles de directorios, rango/precisión y fallos de sync en NTFS/ext4; no prueba de ACL ni durabilidad física. V1/V2 compatibilidad por serialización, adaptador CAS pendiente de compilar.
+
+F04 adaptador CAS ampliado: cinco pruebas de integración nuevas (199 acumuladas, 189 núcleo + 10 integración), no ejecutadas. `cargo test --manifest-path integrations/workspace-cas/Cargo.toml` tras integrar #5 y reconciliar dependencias/lockfile. Firmas de #5 inspeccionadas estáticamente, no se afirma compatibilidad compilada.
+
+F04 V4 permisos Unix y preflight: siete casos nuevos escritos, no ejecutados (206 acumulados: 195 núcleo + 11 integración CAS; casos condicionados por plataforma). `cargo test --locked -p ai-workspace --test checkpoint`; integración tras reconciliar #5. Validar chmod/ACL heredadas, exactitud mtime y cleanup en filesystem real. No prueba de Windows ACL ni ownership.
+
+F04 restauración gestionada: nueve pruebas nuevas (215 acumuladas, 204 núcleo + 11 integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Validar fallos físicos de sync/rename, exclusividad de host, staging parcial y adaptador CAS tras #5.
 F06/F06a resilience: 12 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Modo review explícito, sin runtime, autenticación, verificación semántica, journal durable ni efectos. Ver `docs/evidence/f06-agent-resilience/closure.md`.
 
 Incremento F06a — `ai-agent-core::session`: adaptador host-driven propietario de Harness revisado, deltas correlacionados y acotados, cierre explícito, dispatch único tras autorización viva, recibos calculados sobre bytes del host y feedback referencial no confiable al siguiente turno. Pausa cooperativa entre turnos con deadline activo; cancelación/interrupción preservan incertidumbre. Nueve pruebas nuevas escritas, no ejecutadas; sin runtime, tokenizer, sandbox, efectos OS, journal durable ni verificación semántica. Las dependencias de producto siguen abiertas.
@@ -563,6 +622,30 @@ F06a — streaming observable: Driver::stream_preview presta texto acotado y cor
 
 F06a — preparación de merge: confirmado CI completo exitoso de 5ee2b6a5b9f0e14382567fba2e5e2759bad4ae8e (Rust checks 48778888702, Windows/Linux con features F06 y clippy/build; PTY 48778888649). HEAD dd700dc96d3d54c1ad3ecc361f8939f409707820 tuvo únicamente dos diferencias rustfmt observadas en run 48779926526; PTY 48779926538 exitoso. Se aplican exactamente ambos cambios de formato. Nuevo HEAD necesita CI verde antes de merge. La integración de núcleo opt-in no cierra aceptación de producto F06; permanecen pendientes escritura/ejecución aisladas, autoridad F01/F04/F05, tokenizer real, supervisor físico, UI/IPC y persistencia live. No se modifican gates ni checks.
 
+## PR-04 — Revalidación tras integrar la PR-07
+
+Candidato 40c1e75 actualizado hasta develop b9d5e52. Se conservaron las dos entradas de decisiones y se regeneró el manifiesto. El formato del workspace incluye ajustes mecánicos necesarios para el gate de rustfmt tras integrar el código de Skills.
+
+Rust 1.85.1. cargo clippy --locked --workspace --all-targets -- -D warnings y cargo test --workspace --locked --no-fail-fast pasaron en Windows x64 (568 pruebas y dos fixtures ignorados) y Linux x64 (604 y dos), este último bajo Docker Desktop/WSL2 con UID 10001. cargo build --workspace --release --locked pasó en Windows. Quedan la suspensión física, la aceptación de productores externos y la CI del commit que se publique.
+
+
+## PR-04 — Reconciliación de cola y recuperación
+
+Candidato sobre develop ece818e y PR-04 93a2186. Rust 1.85.1. El fallo remoto de Ubuntu y Windows en la ejecución 48645284477 fue la ausencia de Cargo.lock antes de compilar. El lockfile de develop se actualizó con Cargo para la dependencia fijada de Windows.
+
+| Comprobación | Resultado |
+|---|---|
+| cargo fmt --all -- --check y cargo clippy --workspace --all-targets --locked -- -D warnings | PASS en Windows x64 y Linux x64 (Debian Bookworm bajo Docker Desktop/WSL2, UID 10001). |
+| cargo test --workspace --locked | PASS en ambos entornos. Windows informó 564 pruebas aprobadas y 2 fixtures marcados como ignorados. La terminación forzada del daemon, los supervisores concurrentes y la no reejecución pasaron en ambos. |
+| cargo build --workspace --locked | PASS en Linux x64. |
+| python -B scripts/validation/f01_maintenance_windows.py | PASS, 6 pruebas. |
+| python -B scripts/validation/f25_preflight_contract.py | PASS con los bytes LF de referencia. El checkout Windows con core.autocrlf=true altera el hash físico de PLAN.md. En LF pasaron 12 casos y se omitió el de symlink. |
+
+Pendientes de aceptación: suspensión/reanudación física, autoridad y fencing de productores externos, integración del scheduler y validación de CI sobre el commit publicado. PR-01 mueve la persistencia a v43. PR-05 mantiene su scheduler y CAS en revisión independiente. Las comprobaciones anteriores acreditan la integración local con PR-02 y el esquema v12.
+
+## PR-04 + PR-09 — reconciliación de ramas
+
+Base develop `b8b208b97e3124214caf0ceb5bf11ae74ea99fb4`; cabeza previa de PR-04 `f64a06a27313c67ec9c20497dbc238e7e5795873`. Se conservan las pruebas y el importador terminal de historial de PR-09, así como el código de Skills ya presente en develop. La lista de dependencias del paquete local ai-agent-core se toma de su lockfile en develop; se conserva la resolución previa de Windows y la versión de workspace 0.0.52 de PR-04. No se inventan entradas del registro ni checksums, pero el resultado combinado no se ha resuelto ni comprobado con Cargo en este entorno. Ejecutar cargo metadata --locked --format-version 1, los scripts oficiales Linux/Windows y sus features F06, más los tests de recuperación. El CI exitoso anterior de f6c00af no acredita esta reconciliación ni el incremento f64a06a. Gates físicos y de autoridad de #1/#5 pendientes.
 ## Avances de PR #15 — interacción estructurada
 
 F06c questions: 17 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Gate in-memory y pausa del harness; no UI, auth, journal, scheduler, provider callback, model, permisos efectivos ni detección de secretos. Ver `docs/evidence/f06c-question-broker/closure.md`.
