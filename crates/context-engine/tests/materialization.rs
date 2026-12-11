@@ -676,6 +676,12 @@ impl CatalogAuthorization for CatalogGuard{
         assert_eq!(actual,&scope());
         if self.deny_read&&operation==CatalogOperation::Read{Err(c::Error::Protected)}else{Ok(())}
     }
+    fn file(&mut self,actual:&c::Scope,item:&c::Item,reference:&c::retrieval::ChunkRef,
+        _:CatalogOperation)->Result<(),c::Error>{
+        assert_eq!(actual,&scope());assert_eq!(item.id,"file");
+        assert_eq!(reference.source().label.as_str(),"src/lib.rs");
+        Ok(())
+    }
 }
 fn file_session()->s::Session{
     let (mut session,_,_)=fixture();
@@ -744,4 +750,37 @@ fn included_capture_returns_no_partial_result_after_metadata_denial(){
     let mut catalog=OriginCatalog::new(scope(),CatalogGuard{deny_read:true});
     assert!(matches!(session.capture_included(&scope(),&mut catalog,None,16),Err(c::Error::Protected)));
     assert!(matches!(session.capture_included(&scope(),&mut catalog,None,0),Err(c::Error::Invalid)));
+}
+
+
+struct FileGrantGuard{revoked:std::rc::Rc<std::cell::Cell<bool>>,expected:c::Hash}
+impl CatalogAuthorization for FileGrantGuard{
+    fn snapshot(&mut self,_:&c::Scope,_:c::Hash,_:u64)->Result<EvidenceId,c::Error>{Ok(ev("snapshot-grant"))}
+    fn item(&mut self,_:&c::Scope,_:&c::Item,_:CatalogOperation)->Result<(),c::Error>{Ok(())}
+    fn file(&mut self,_:&c::Scope,_:&c::Item,reference:&c::retrieval::ChunkRef,
+        _:CatalogOperation)->Result<(),c::Error>{
+        if self.revoked.get()||reference.source().hash!=self.expected{return Err(c::Error::Protected);}
+        Ok(())
+    }
+}
+#[test]
+fn catalog_file_grant_is_independent_and_rechecked_on_every_capture(){
+    use c::retrieval::{Admission,Index,Label,Limits as RetrievalLimits,QueryBudget};
+    let session=file_session();
+    let mut index=Index::new(scope(),RetrievalLimits{source_bytes:256,index_bytes:1024,
+        chunk_bytes:64,chunk_lines:1,sources:8,chunks:16}).unwrap();
+    let a=index.upsert(&scope(),0,Label::parse("src/lib.rs").unwrap(),Admission::ApprovedLocalText,
+        b"hello context\nother source A\n").unwrap();
+    let b=index.upsert(&scope(),index.revision(),Label::parse("src/copy.rs").unwrap(),
+        Admission::ApprovedLocalText,b"hello context\nother source B\n").unwrap();
+    let budget=QueryBudget{bytes:64,chunks:2};
+    let wrong=index.search(&scope(),index.revision(),std::slice::from_ref(&b),"context",budget).unwrap();
+    let correct=index.search(&scope(),index.revision(),std::slice::from_ref(&a),"context",budget).unwrap();
+    let revoked=std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut catalog=OriginCatalog::new(scope(),FileGrantGuard{revoked:revoked.clone(),expected:a.hash});
+    assert_eq!(catalog.bind_file(&session,"file",&index,std::slice::from_ref(&b),&wrong,0,budget),Err(c::Error::Protected));
+    catalog.bind_file(&session,"file",&index,std::slice::from_ref(&a),&correct,0,budget).unwrap();
+    assert_eq!(session.capture_included(&scope(),&mut catalog,None,1).unwrap().files.page.total,1);
+    revoked.set(true);
+    assert!(matches!(session.capture_included(&scope(),&mut catalog,None,1),Err(c::Error::Protected)));
 }

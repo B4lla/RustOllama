@@ -282,6 +282,16 @@ pub enum CatalogOperation{Register,Read}
 pub trait CatalogAuthorization{
     fn snapshot(&mut self,scope:&Scope,snapshot:Hash,instance:u64)->Result<EvidenceId,Error>;
     fn item(&mut self,scope:&Scope,item:&Item,operation:CatalogOperation)->Result<(),Error>;
+    /// Verify the actual F09 source identity (label, whole-file digest,
+    /// chunk range and lines) and its relationship to the item's origin.
+    /// This is distinct from authorization of the item itself.
+    fn file(&mut self,scope:&Scope,item:&Item,reference:&crate::retrieval::ChunkRef,
+        operation:CatalogOperation)->Result<(),Error>;
+}
+#[derive(PartialEq,Eq)]
+struct CatalogEntry{
+    record:OriginRecord,
+    file:Option<crate::retrieval::ChunkRef>,
 }
 
 /// Concrete bounded metadata catalog. No source body or absolute file path
@@ -289,7 +299,7 @@ pub trait CatalogAuthorization{
 /// maintains a live lease and checks authorization on every operation.
 pub struct OriginCatalog<A>{
     scope:Scope,
-    records:BTreeMap<String,OriginRecord>,
+    records:BTreeMap<String,CatalogEntry>,
     authorization:A,
 }
 impl<A:CatalogAuthorization> OriginCatalog<A>{
@@ -300,12 +310,12 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
         if scope!=&self.scope{return Err(Error::Protected);}
         Ok(())
     }
-    fn insert(&mut self,item:&Item,record:OriginRecord)->Result<(),Error>{
+    fn insert(&mut self,item:&Item,entry:CatalogEntry)->Result<(),Error>{
         if let Some(existing)=self.records.get(&item.id){
-            return if existing==&record{Ok(())}else{Err(Error::Stale)};
+            return if existing==&entry{Ok(())}else{Err(Error::Stale)};
         }
         if self.records.len()>=crate::MAX_ITEMS{return Err(Error::Capacity);}
-        self.records.insert(item.id.clone(),record);
+        self.records.insert(item.id.clone(),entry);
         Ok(())
     }
     /// Register the origin of a file fragment using F09's actual index and
@@ -333,6 +343,7 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
             || u64::try_from(fragment.text.len()).map_err(|_|Error::Overflow)?!=item.bytes{
             return Err(Error::Stale);
         }
+        self.authorization.file(&self.scope,item,fragment.reference,CatalogOperation::Register)?;
         let (first,last)=fragment.reference.lines();
         let record=OriginRecord{
             content:item.content,origin:item.origin.clone(),revision:hint.revision,
@@ -341,7 +352,7 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
                     u64::try_from(last).map_err(|_|Error::Overflow)?))},
         };
         provenance(item,hint.revision,Some(record.clone()))?;
-        self.insert(item,record)
+        self.insert(item,CatalogEntry{record,file:Some(fragment.reference.clone())})
     }
     /// Non-file metadata must come from the trusted skill/instruction or
     /// attachment catalog. Files can only be bound via the exact F09 path.
@@ -352,7 +363,7 @@ impl<A:CatalogAuthorization> OriginCatalog<A>{
         if item.category==Category::File{return Err(Error::Protected);}
         self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
         provenance(item,hint.revision,Some(record.clone()))?;
-        self.insert(item,record)
+        self.insert(item,CatalogEntry{record,file:None})
     }
 }
 impl<A:CatalogAuthorization> PanelAccess for OriginCatalog<A>{
@@ -363,8 +374,11 @@ impl<A:CatalogAuthorization> PanelAccess for OriginCatalog<A>{
     fn origin(&mut self,scope:&Scope,item:&Item)->Result<Option<OriginRecord>,Error>{
         self.check(scope)?;
         self.authorization.item(scope,item,CatalogOperation::Read)?;
-        let record=self.records.get(&item.id);
-        if record.is_some_and(|r|r.content!=item.content||r.origin!=item.origin){return Err(Error::Stale);}
-        Ok(record.cloned())
+        let Some(entry)=self.records.get(&item.id) else{return Ok(None);};
+        if entry.record.content!=item.content||entry.record.origin!=item.origin{return Err(Error::Stale);}
+        if let Some(reference)=&entry.file{
+            self.authorization.file(scope,item,reference,CatalogOperation::Read)?;
+        }
+        Ok(Some(entry.record.clone()))
     }
 }

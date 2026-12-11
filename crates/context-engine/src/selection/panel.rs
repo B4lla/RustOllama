@@ -6,6 +6,7 @@ use ai_domain::EvidenceId;
 use std::collections::BTreeMap;
 
 const MAX_PAGE: usize = 256;
+const MAX_PAGE_SOURCE_IDS: usize = crate::MAX_ITEMS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter { All, Active, Archived, Category(Category), Files, Instructions, IncludedFiles, IncludedInstructions }
@@ -85,7 +86,9 @@ impl Session {
         };
         let active = self.active_set();
         let ranked: BTreeMap<_,_> = self.rank(&[])?.into_iter().map(|r| (r.id.clone(),r)).collect();
-        let mut rows = Vec::new();
+        // Sort borrowed candidates, not fully cloned Rows. Large archived
+        // summary source lists are copied only for the returned page.
+        let mut candidates = Vec::new();
         for id in &self.order {
             let item = self.ledger.items.get(id).ok_or(Error::Missing)?;
             let is_active = active.contains(id);
@@ -103,23 +106,33 @@ impl Session {
             };
             if !include { continue; }
             let rank = ranked.get(id).ok_or(Error::Missing)?;
-            rows.push(Row { id: id.clone(), category: item.category, content: item.content, origin: item.origin.clone(),
-                bytes: item.bytes, availability: rank.availability, active: is_active,
-                pinned: item.pinned, critical: item.critical, priority: rank.priority,
-                last_used_turn: rank.last_used_turn, estimated_tokens: rank.estimated_tokens,
-                source_ids: item.sources.clone() });
+            candidates.push((item,rank,is_active));
         }
         match sort {
             Sort::LedgerOrder => {},
-            Sort::LargestFirst => rows.sort_by(|a,b| b.estimated_tokens.cmp(&a.estimated_tokens)
-                .then_with(|| b.bytes.cmp(&a.bytes))),
-            Sort::RecentFirst => rows.sort_by(|a,b| b.last_used_turn.cmp(&a.last_used_turn)),
+            Sort::LargestFirst => candidates.sort_by(|a,b| b.1.estimated_tokens.cmp(&a.1.estimated_tokens)
+                .then_with(|| b.0.bytes.cmp(&a.0.bytes))),
+            Sort::RecentFirst => candidates.sort_by(|a,b| b.1.last_used_turn.cmp(&a.1.last_used_turn)),
         }
-        let total = rows.len();
+        let total = candidates.len();
         if offset > total { return Err(Error::Stale); }
-        let end = offset.saturating_add(limit).min(total);
+        let mut rows=Vec::with_capacity(limit.min(total-offset));
+        let mut source_ids=0usize;
+        for (item,rank,is_active) in candidates.into_iter().skip(offset).take(limit){
+            let next=source_ids.checked_add(item.sources.len()).ok_or(Error::Overflow)?;
+            if next>MAX_PAGE_SOURCE_IDS{
+                if rows.is_empty(){return Err(Error::Capacity);}
+                break;
+            }
+            source_ids=next;
+            rows.push(Row{id:item.id.clone(),category:item.category,content:item.content,origin:item.origin.clone(),
+                bytes:item.bytes,availability:rank.availability,active:is_active,pinned:item.pinned,
+                critical:item.critical,priority:rank.priority,last_used_turn:rank.last_used_turn,
+                estimated_tokens:rank.estimated_tokens,source_ids:item.sources.clone()});
+        }
+        let end=offset.checked_add(rows.len()).ok_or(Error::Overflow)?;
         let next = (end < total).then_some(Cursor { instance: self.instance,
             snapshot: self.current().fingerprint(), filter, sort, offset: end });
-        Ok(Page { rows: rows.into_iter().skip(offset).take(limit).collect(), total, next })
+        Ok(Page { rows, total, next })
     }
 }
