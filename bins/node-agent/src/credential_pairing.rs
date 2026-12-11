@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File}, io::{self, Read, Write}, path::{Path, PathBuf}};
 
-const NAME: &str = "credential-pairing.v1.json";
+const NAME: &str = "credential-pairing.v2.json";
 const LOCK: &str = "credential-pairing.lock";
 const MAX_PEERS: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
@@ -29,13 +29,13 @@ pub struct Identity { pub node: Hash, pub pin: Hash, pub epoch: u64, pub state: 
 struct Peer { identity: Identity, sequence: u64 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Saved { version: u8, coordinator: Hash, revision: u64, floor: u64, peers: Vec<Peer> }
+struct Saved { version: u8, installation: Hash, coordinator: Hash, revision: u64, floor: u64, peers: Vec<Peer> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope { digest: Hash, payload: String }
 
 fn validate(s: &Saved) -> Result<(), Error> {
-    if s.version != 1 || s.coordinator == [0;32] || s.revision == 0 || s.peers.len() > MAX_PEERS {
+    if s.version != 2 || s.installation == [0;32] || s.coordinator == [0;32] || s.revision == 0 || s.peers.len() > MAX_PEERS {
         return Err(Error::Integrity);
     }
     let mut ids = std::collections::BTreeSet::new();
@@ -92,21 +92,21 @@ pub struct Registry {
     _lease: File,
 }
 impl Registry {
-    pub fn provision(root: &Path, coordinator: Hash, confirmed: bool) -> Result<Self, Error> {
+    pub fn provision(root: &Path, installation: Hash, coordinator: Hash, confirmed: bool) -> Result<Self, Error> {
         if !confirmed { return Err(Error::Scope); }
         let (root, uid) = durable::directory(root).map_err(Error::Directory)?;
-        let saved = Saved { version: 1, coordinator, revision: 1, floor: 0, peers: Vec::new() };
+        let saved = Saved { version: 2, installation, coordinator, revision: 1, floor: 0, peers: Vec::new() };
         validate(&saved)?;
-        if fs::symlink_metadata(root.join(NAME)).is_ok() { return Err(Error::Recovery); }
+        if fs::symlink_metadata(root.join(NAME)).is_ok() || fs::symlink_metadata(root.join("credential-pairing.v1.json")).is_ok() { return Err(Error::Recovery); }
         let lock = durable::lease_named(&root, uid, true, LOCK).map_err(Error::Directory)?;
         write(&root, uid, &saved, true)?;
         Ok(Self { root, uid, saved, poisoned: false, verified: Default::default(), _lease: lock })
     }
-    pub fn recover(root: &Path, coordinator: Hash) -> Result<Self, Error> {
+    pub fn recover(root: &Path, installation: Hash, coordinator: Hash) -> Result<Self, Error> {
         let (root, uid) = durable::directory(root).map_err(Error::Directory)?;
         let lock = durable::lease_named(&root, uid, false, LOCK).map_err(Error::Directory)?;
         let saved = read(&root, uid)?;
-        if saved.coordinator != coordinator { return Err(Error::Scope); }
+        if saved.installation != installation || saved.coordinator != coordinator { return Err(Error::Scope); }
         let mut this = Self { root, uid, saved, poisoned: false, verified: Default::default(), _lease: lock };
         let mut next = this.saved.clone();
         for p in &mut next.peers {
@@ -134,6 +134,7 @@ impl Registry {
     }
     pub fn identity(&self, node: Hash) -> Result<Identity, Error> { Ok(self.peer(node)?.identity) }
     pub fn coordinator_pin(&self) -> Hash { self.saved.coordinator }
+    pub fn installation(&self) -> Hash { self.saved.installation }
     fn pending(&self, node: Hash, pin: Hash, epoch: u64, sequence: u64,
         purpose: Purpose) -> Result<Pending, Error> {
         self.healthy()?;
@@ -294,15 +295,32 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recover_requires_exact_installation_and_pin() {
+        let d = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture directory"));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|_| panic!("fixture permissions"));
+        let registry = Registry::provision(d.path(), [1;32], [2;32], true)
+            .unwrap_or_else(|_| panic!("fixture registry"));
+        assert_eq!(registry.installation(), [1;32]);
+        drop(registry);
+        assert!(Registry::recover(d.path(), [3;32], [2;32]).is_err());
+        assert!(Registry::recover(d.path(), [1;32], [3;32]).is_err());
+        assert!(Registry::recover(d.path(), [1;32], [2;32]).is_ok());
+    }
     #[test]
     fn registry_schema_rejects_duplicate_ids_pins_and_epoch_overflow() {
         let peer = Peer { identity: Identity { node: [1;32], pin: [2;32], epoch: 4, state: State::Active }, sequence: 1 };
-        let mut s = Saved { version: 1, coordinator: [3;32], revision: 1, floor: 4, peers: vec![peer.clone()] };
+        let mut s = Saved { version: 2, installation: [4;32], coordinator: [3;32], revision: 1, floor: 4, peers: vec![peer.clone()] };
         assert!(validate(&s).is_ok());
         s.peers.push(peer);
         assert!(validate(&s).is_err());
         s.peers.pop();
         s.floor = 3;
+        assert!(validate(&s).is_err());
+        s.floor = 4;
+        s.installation = [0;32];
         assert!(validate(&s).is_err());
     }
 }

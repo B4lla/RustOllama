@@ -34,6 +34,7 @@ pub enum Shutdown {
 pub struct Runtime<B> {
     service: Arc<Mutex<host::Service<startup::LeasedStore<B>>>>,
     instance: Arc<Instance>,
+    installation: Hash,
 }
 
 impl<B: OsStore> Runtime<B> {
@@ -51,7 +52,7 @@ impl<B: OsStore> Runtime<B> {
             .await
             .map_err(Error::Storage)?;
         let started = config.reopen(clock, backend).await.map_err(Error::Startup)?;
-        Ok(Self::classify(instance, started))
+        Ok(Self::classify(instance, installation, started))
     }
 
     /// Explicit first installation; no fallback from failed reopen.
@@ -68,14 +69,15 @@ impl<B: OsStore> Runtime<B> {
             .await
             .map_err(Error::Storage)?;
         let started = config.provision(clock, confirmed, backend).await.map_err(Error::Startup)?;
-        Ok(Self::classify(instance, started))
+        Ok(Self::classify(instance, installation, started))
     }
 
-    fn classify(instance: Arc<Instance>, started: startup::Started<B>) -> Startup<B> {
+    fn classify(instance: Arc<Instance>, installation: Hash, started: startup::Started<B>) -> Startup<B> {
         match started {
             startup::Started::Suspended(service) => Startup::Suspended(Self {
                 service: service.shared(),
                 instance,
+                installation,
             }),
             startup::Started::Recovery(session) => Startup::Recovery { instance, session },
         }
@@ -86,6 +88,8 @@ impl<B: OsStore> Runtime<B> {
     pub fn service(&self) -> Arc<Mutex<host::Service<startup::LeasedStore<B>>>> {
         self.service.clone()
     }
+
+    pub fn installation(&self) -> Hash { self.installation }
 
     pub fn instance(&self) -> &Instance {
         &self.instance
@@ -132,6 +136,6 @@ impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
         } else {
             config.reopen_linux(clock, vault_collection, boundary_confirmed).await
         }.map_err(Error::Startup)?;
-        Ok(Self::classify(instance, started))
+        Ok(Self::classify(instance, installation, started))
     }
 }

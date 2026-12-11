@@ -49,6 +49,7 @@ impl<B: OsStore> RemoteRuntime<B> {
     /// before admitting any job. Never reopen a parallel F01 instance.
     pub async fn attach(runtime: Runtime<B>, registry: Registry, limits: Limits,
         clock: &impl host::Clock) -> Result<Self, Error> {
+        if runtime.installation() != registry.installation() { return Err(Error::Scope); }
         let mut this = Self { runtime, registry,
             control: Coordinator::new(limits).map_err(Error::Control)?,
             origin: Instant::now(), enabled: false };
