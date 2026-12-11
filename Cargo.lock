@@ -30,6 +30,7 @@ dependencies = [
 name = "ai-agent-core"
 version = "0.0.51"
 dependencies = [
+ "ai-context-engine",
  "ai-domain",
  "ai-git-inspect",
  "ai-persistence",

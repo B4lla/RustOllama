@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+ai-context-engine = { path = "../context-engine", optional = true, features = ["browser-context-lab"] }
 ai-domain = { path = "../domain" }
 ai-tool-broker = { path = "../tool-broker" }
 ai-workspace = { path = "../workspace", optional = true }
@@ -27,6 +28,7 @@ ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
 reqwest = { workspace = true, optional = true }
 
 [features]
+agent-browser-local-lab = ["agent-resident-lab", "dep:ai-context-engine"]
 agent-history-lab = ["dep:ai-persistence"]
 agent-manual-tools-lab = ["dep:ai-workspace", "dep:ai-git-inspect"]
 agent-resident-lab = ["dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]

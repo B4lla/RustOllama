@@ -32,6 +32,11 @@ impl BrowserContext {
         Ok(Self { scope, ledger })
     }
 
+    /// Exact conversation identity; the caller must authenticate it independently.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     pub fn snapshot(&self) -> [u8; 32] {
         self.ledger.ledger().current().fingerprint()
     }
