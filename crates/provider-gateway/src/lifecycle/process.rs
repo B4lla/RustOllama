@@ -962,6 +962,17 @@ mod tests {
         assert_eq!(pool.views().len(), 1);
     }
     #[test]
+    fn claimed_launch_cannot_be_abandoned_as_never_started() {
+        let (mut pool, start, account, negotiated) = fixture();
+        let prepared = spec(start.clone());
+        let thread = pool.views()[0].thread.clone();
+        claim(&mut pool, 2, &prepared, &review(), &account, &negotiated).unwrap();
+        assert_eq!(pool.abandon_unlaunched(3, start.worker, &thread, &start.run,
+            EvidenceId::parse("absence").unwrap()), Err(super::super::Error::Denied));
+        assert_eq!(pool.views().len(), 1);
+        assert_eq!(pool.retired().count(), 0);
+    }
+    #[test]
     fn exact_launch_claim_is_single_use() {
         let (mut p, start, a, n) = fixture();
         let s = spec(start);

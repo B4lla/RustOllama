@@ -1505,8 +1505,9 @@ mod tests {
             run: RunId::parse("run").unwrap(), observed_ms: 3, expires_ms: 30, evidence: ev("selection"),
             confirmed: true, registry_verified: true, official_route_verified: true, zero_additional_api_cost: true };
         let limits = Limits { workers: 1, startup_ms: 10, run_ms: 20, idle_ms: 5, stop_ms: 5 };
-        for fail in [true, false] {
-            let path = dir.path().join(if fail { "failed" } else { "good" });
+        for mode in ["failed", "good", "recovery-cas", "restart"] {
+            let fail = mode == "failed";
+            let path = dir.path().join(mode);
             let mut j = Journal::create(&path, [9;32]).unwrap();
             registered(&mut j, &account);
             let mut store = Store { head: j.anchor().unwrap(), fail };
@@ -1548,11 +1549,31 @@ mod tests {
                 assert!(j.recover_scoped(&mut store, &mut pool, &mut book, 4,
                     &recovery, &mut Principal(true)).is_err());
                 recovery.effects = ev("effects");
+                if mode == "recovery-cas" {
+                    store.fail = true;
+                    assert!(j.recover_scoped(&mut store, &mut pool, &mut book, 4,
+                        &recovery, &mut Principal(true)).is_err());
+                    assert!(j.require_published(&mut store).is_err());
+                    assert_eq!(pool.views().len(), 1);
+                    assert!(book.pending_run(segment.thread.id()).is_some());
+                    continue;
+                }
+                if mode == "restart" {
+                    drop(j);
+                    j = Journal::open(&path, [9;32]).unwrap();
+                    pool = Pool::new([11;32], limits, 4).unwrap();
+                    book = Book::new([11;32], 4).unwrap();
+                    recovery.worker = None;
+                }
                 let anchor = j.recover_scoped(&mut store, &mut pool, &mut book, 4,
                     &recovery, &mut Principal(true)).unwrap();
                 assert_eq!(anchor, store.head);
                 assert!(pool.views().is_empty());
-                assert!(pool.retired().next().unwrap().reconciliation.is_some());
+                if mode == "restart" {
+                    assert_eq!(pool.retired().count(), 0);
+                } else {
+                    assert!(pool.retired().next().unwrap().reconciliation.is_some());
+                }
                 assert!(book.pending_run(segment.thread.id()).is_none());
                 let v = j.view(&account).unwrap().unwrap();
                 assert_eq!(v.status, Status::Revoked);
