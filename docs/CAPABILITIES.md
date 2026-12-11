@@ -148,3 +148,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: adaptador daemon opcional de biblioteca establecida, cuota guardada, inventario, rehash de preferencia y revisión de política; resolver host/migración/lockfile y runtime pendientes.
 
 - F17: consumidor Linux offline de identidad de biblioteca block-backed, inventario, cuota lógica y rehash de preferencia; binding candidato no registra, no reserva, no autoriza mutaciones.
+
+- F17: caché dedicada owner/UID con lease y consumidor daemon offline de importación/búsqueda de catálogos tipados de modelos/conectores; TTL y generación originales, sin confianza ni inventario instalado inferidos.

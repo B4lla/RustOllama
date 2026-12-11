@@ -118,3 +118,6 @@ impl From<sqlx::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[cfg(target_os = "linux")]
+pub use storage::{LocalMarketplaceCache,MarketplaceSidecarError};

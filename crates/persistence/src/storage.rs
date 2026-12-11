@@ -709,3 +709,80 @@ mod seal_tests {
         Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+mod marketplace_sidecar {
+    use super::*;
+    use crate::marketplace_cache::{Cache,Kind,Snapshot,Hash,Error as CacheError};
+    use sqlx::Connection;
+    const FILE:&str="marketplace.sqlite3";
+    const MAX_FILE:u64=64*1024*1024;
+    #[derive(Debug)]
+    pub enum Error{Storage(StoreError),Cache(CacheError)}
+    impl From<StoreError> for Error{fn from(e:StoreError)->Self{Self::Storage(e)}}
+    impl From<CacheError> for Error{fn from(e:CacheError)->Self{Self::Cache(e)}}
+    impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Storage(e.into())}}
+    impl From<sqlx::Error> for Error{fn from(e:sqlx::Error)->Self{Self::Storage(e.into())}}
+    type Result<T>=std::result::Result<T,Error>;
+    /// Retains both the instance lease (borrow) and dedicated cache lease.
+    /// No public SQL connection or access to authoritative state.
+    pub struct LocalMarketplaceCache<'a>{
+        cache:Cache,owner:Hash,_lease:Lease,_instance:&'a Instance,
+    }
+    impl LocalMarketplaceCache<'_>{
+        pub fn owner(&self)->Hash{self.owner}
+        pub async fn load(&mut self,kind:Kind)->Result<Option<Snapshot>>{Ok(self.cache.load(self.owner,kind).await?)}
+        /// Typed validation belongs to the catalog adapter, not this cache.
+        pub async fn put(&mut self,kind:Kind,expected:u64,bytes:&[u8],hash:Hash,fetched:u64,expires:u64)->Result<u64>{
+            Ok(self.cache.put(self.owner,kind,expected,bytes,hash,fetched,expires).await?)
+        }
+        pub async fn close(self)->Result<()>{self.cache.close().await?;Ok(())}
+    }
+    impl Instance{
+        /// Local operator only: authenticate UID, verify exact owner in
+        /// state DB, then lease a separate private, dedicated directory.
+        /// Explicit initialization stages and publishes only a complete DB.
+        pub async fn marketplace_sidecar(&self,uid:u32,owner:&str,dir:&Path,initialize:bool)->Result<LocalMarketplaceCache<'_>>{
+            if local_uid()?!=uid{return Err(StoreError::OwnerBinding.into());}
+            let actual:Option<String>=sqlx::query_scalar("SELECT owner_id FROM local_owner WHERE singleton=1 AND linux_uid=?")
+                .bind(i64::from(uid)).fetch_optional(&self.pool).await?;
+            if actual.as_deref()!=Some(owner){return Err(StoreError::OwnerBinding.into());}
+            private_directory(dir)?;
+            let dir=dir.canonicalize()?;let instance=self.directory.canonicalize()?;
+            if dir.starts_with(&instance)||instance.starts_with(&dir){return Err(StoreError::UnsafePath.into());}
+            let lease=lease(&dir)?;
+            for e in fs::read_dir(&dir)?{
+                let e=e?;let n=e.file_name();
+                if !matches!(n.to_str(),Some("instance.lock"|"marketplace.sqlite3"|"marketplace.sqlite3-journal")){
+                    return Err(StoreError::UnsafePath.into());
+                }
+                if !regular_if_exists(&e.path())?{return Err(StoreError::UnsafePath.into());}
+                if e.metadata()?.len()>MAX_FILE{return Err(StoreError::Integrity.into());}
+            }
+            let path=dir.join(FILE);
+            let mut h=Sha256::new();h.update(b"f17-linux-owner-v1");h.update((owner.len() as u64).to_le_bytes());h.update(owner.as_bytes());
+            let owner:Hash=h.finalize().into();
+            let opts=|p:&Path|SqliteConnectOptions::new().filename(p).create_if_missing(false)
+                .journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full)
+                .busy_timeout(Duration::from_secs(5));
+            if initialize{
+                if regular_if_exists(&path)?{return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());}
+                require_no_companions(&path)?;
+                let stage=tempfile::Builder::new().prefix(".marketplace-").tempdir_in(&dir)?;
+                private_staging(stage.path())?;
+                let tmp=tempfile::NamedTempFile::new_in(stage.path())?.into_temp_path();
+                let staged:&Path=tmp.as_ref();
+                Cache::create(SqliteConnection::connect_with(&opts(staged)).await?,owner).await?.close().await?;
+                require_no_companions(staged)?;
+                OpenOptions::new().read(true).write(true).open(staged)?.sync_all()?;
+                tmp.persist_noclobber(&path).map_err(|e|e.error)?;
+                sync_published_parent(&dir)?;
+            }
+            if !regular_if_exists(&path)?{return Err(StoreError::MissingDatabase.into());}
+            let cache=Cache::open(SqliteConnection::connect_with(&opts(&path)).await?,owner).await?;
+            Ok(LocalMarketplaceCache{cache,owner,_lease:lease,_instance:self})
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+pub use marketplace_sidecar::{LocalMarketplaceCache,Error as MarketplaceSidecarError};

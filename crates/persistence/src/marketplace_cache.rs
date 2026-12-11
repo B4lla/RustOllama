@@ -63,9 +63,12 @@ impl Cache{
         if digest(bytes)!=hash{return Err(Error::Integrity);}
         if expires_ms.checked_sub(fetched_ms).is_none_or(|d|d==0||d>MAX_TTL){return Err(Error::Invalid);}
         let mut tx=self.conn.begin().await?;binding(&mut tx,owner).await?;
-        let prior:Option<(i64,i64)>=sqlx::query_as("SELECT generation,fetched_ms FROM f17_cache WHERE kind=?").bind(kind.key()).fetch_optional(&mut *tx).await?;
-        if let Some((g,f))=prior{
+        let prior:Option<(i64,i64,i64,Vec<u8>)>=sqlx::query_as("SELECT generation,fetched_ms,expires_ms,digest FROM f17_cache WHERE kind=?").bind(kind.key()).fetch_optional(&mut *tx).await?;
+        if let Some((g,f,e,d))=prior{
             if count(g)?!=expected||fetched_ms<count(f)?{return Err(Error::Stale);}
+            // Replaying the same acquisition must not extend freshness.
+            // New content or TTL needs a distinct acquisition time.
+            if fetched_ms==count(f)?&&(d.as_slice()!=hash||expires_ms!=count(e)?){return Err(Error::Stale);}
         }else if expected!=0{return Err(Error::Stale);}
         let next=expected.checked_add(1).ok_or(Error::Capacity)?;
         sqlx::query("INSERT INTO f17_cache(kind,generation,fetched_ms,expires_ms,digest,payload) VALUES(?,?,?,?,?,?) ON CONFLICT(kind) DO UPDATE SET generation=excluded.generation,fetched_ms=excluded.fetched_ms,expires_ms=excluded.expires_ms,digest=excluded.digest,payload=excluded.payload")

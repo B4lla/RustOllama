@@ -14,3 +14,7 @@ cargo test --locked -p ai-model-store --test marketplace
 cargo test --locked -p ai-tool-broker --test marketplace_catalog
 ```
 Cinco pruebas nuevas escritas, no ejecutadas; sin cambio de migración numerada ni deps. Quedan integración de caché en host, instalación autoritativa, firmas/Registry/OAuth/MCP, schema final de settings, reload, más categorías y UI.
+
+## Consumidor offline de caché en daemon Linux
+
+Instance::marketplace_sidecar exige UID de kernel y owner exacto, directorio privado separado de estado, lease propio, fichero dedicado marketplace.sqlite3 y layout acotado. Init explícito con staging/publish sin sobrescritura; no tocar state.sqlite3. catalog_cache valida payload tipado, SHA y TTL original antes de put, generación CAS y no extender TTL de una adquisición con igual timestamp. Restaura catálogos modelos/conectores con confianza no verificada; marcas vigentes exactas opcionales, nunca restaura inventario instalado, conexión o permisos. Comandos init/import/search por features existentes, solo operador local; IDs de scope de conectores son contexto del catálogo inerte, no autenticación de conversación. No sincronización de red, UI ni validación manual. No nueva dependencia.

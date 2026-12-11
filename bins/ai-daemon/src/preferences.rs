@@ -28,6 +28,8 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(any(feature = "model-marketplace",feature = "credential-marketplace"))]
+    if catalog_cache_command(args).await? { return Ok(true); }
     #[cfg(feature = "model-marketplace")]
     if library_observation_command(args).await? { return Ok(true); }
     if safety_settings_command(args).await? { return Ok(true); }
@@ -522,4 +524,91 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
         Ok(())
     }.await;
     db.close().await;result?;Ok(true)
+}
+
+#[cfg(any(feature = "model-marketplace",feature = "credential-marketplace"))]
+async fn catalog_cache_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    use ai_daemon::catalog_cache as cc;
+    let [cmd,dir,owner,cache_dir,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-init-marketplace-cache"|"lab-import-model-catalog"|"lab-search-model-catalog"|
+        "lab-import-connector-catalog"|"lab-search-connector-catalog"){return Ok(false);}
+    let owner=owner.to_str().ok_or_else(rejected)?;
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
+    let cache_dir=ai_ipc::linux::checked_directory(Path::new(cache_dir))?;
+    let uid=ai_ipc::linux::local_uid()?;
+    let db=Instance::open(&dir).await?;
+    let result=async{
+        let initialize=command=="lab-init-marketplace-cache";
+        if initialize&&(rest.len()!=1||rest[0]!="--confirm"){return Err(rejected());}
+        let mut cache=db.marketplace_sidecar(uid,owner,&cache_dir,initialize).await.map_err(|_|rejected())?;
+        let work=async{
+            let now=u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_|rejected())?.as_millis()).map_err(|_|rejected())?;
+            match(command,rest){
+                ("lab-init-marketplace-cache",[_])=>println!("cache_created=true authoritative_state_changed=false"),
+                #[cfg(feature="model-marketplace")]
+                ("lab-import-model-catalog",[gen,digest,fetched,expires,confirm]) if confirm=="--confirm"=>{
+                    let bytes=bounded_catalog(4*1024*1024)?;
+                    let generation=cc::models::import(&mut cache,number(gen)?,cc::Acquisition{bytes:&bytes,
+                        hash:fingerprint(digest)?,fetched:number(fetched)?,expires:number(expires)?,now}).await.map_err(|_|rejected())?;
+                    println!("generation={generation} network_used=false");
+                },
+                #[cfg(feature="model-marketplace")]
+                ("lab-search-model-catalog",[query])=>{
+                    use ai_model_store::marketplace::Filter;
+                    let mut r=cc::models::load(&mut cache,now).await.map_err(|_|rejected())?;
+                    let owner=cache.owner();let rev=r.catalog.revision();
+                    let f=Filter{query:Some(query.to_str().ok_or_else(rejected)?.to_owned()),..Filter::default()};
+                    let mut cursor=None;
+                    loop{
+                        let page=r.catalog.page(owner,rev,&f,cursor.as_ref(),100,now).map_err(|_|rejected())?;
+                        for c in page.cards{println!("entry={:?} digest={} expired={} favorite={} installed_observed=false",c.entry,hex(c.digest),c.expired,c.favorite);}
+                        cursor=page.next;if cursor.is_none(){break;}
+                    }
+                    println!("generation={} digest={} fetched={} expires={} network_used=false",r.generation,hex(r.hash),r.fetched,r.expires);
+                },
+                #[cfg(feature="credential-marketplace")]
+                ("lab-import-connector-catalog",[workspace,project,conversation,gen,digest,fetched,expires,confirm]) if confirm=="--confirm"=>{
+                    let scope=cache_scope(owner,workspace,project,conversation)?;
+                    let bytes=bounded_catalog(2*1024*1024)?;
+                    let generation=cc::connectors::import(&mut cache,&scope,number(gen)?,cc::Acquisition{bytes:&bytes,
+                        hash:fingerprint(digest)?,fetched:number(fetched)?,expires:number(expires)?,now}).await.map_err(|_|rejected())?;
+                    println!("generation={generation} network_used=false");
+                },
+                #[cfg(feature="credential-marketplace")]
+                ("lab-search-connector-catalog",[workspace,project,conversation,query])=>{
+                    use ai_tool_broker::marketplace_catalog::Filter;
+                    let scope=cache_scope(owner,workspace,project,conversation)?;
+                    let mut r=cc::connectors::load(&mut cache,&scope,now).await.map_err(|_|rejected())?;
+                    let f=Filter{query:Some(query.to_str().ok_or_else(rejected)?.to_owned()),..Filter::default()};
+                    let mut cursor=None;let mut expected=0;
+                    // restore_offline is one catalog revision, independent of DB generation.
+                    expected+=1;
+                    loop{
+                        let page=r.catalog.page(&scope,expected,&f,cursor.as_ref(),100,now).map_err(|_|rejected())?;
+                        for c in page.cards{println!("entry={:?} digest={} freshness={:?} trust=unverified installation=unknown connection=unknown",c.entry,hex(c.digest),c.freshness);}
+                        cursor=page.next;if cursor.is_none(){break;}
+                    }
+                    println!("generation={} digest={} fetched={} expires={} network_used=false",r.generation,hex(r.hash),r.fetched,r.expires);
+                },
+                _=>return Err(rejected()),
+            }
+            Ok::<(),io::Error>(())
+        }.await;
+        let closed=cache.close().await.map_err(|_|rejected());
+        work?;closed?;Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+#[cfg(any(feature="model-marketplace",feature="credential-marketplace"))]
+fn bounded_catalog(max:usize)->io::Result<Vec<u8>>{
+    let mut bytes=Vec::new();io::stdin().lock().take((max+1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty()||bytes.len()>max{return Err(rejected());}Ok(bytes)
+}
+#[cfg(feature="credential-marketplace")]
+fn cache_scope(owner:&str,workspace:&OsString,project:&OsString,conversation:&OsString)->io::Result<ai_tool_broker::Scope>{
+    let project=project.to_str().ok_or_else(rejected)?;
+    ai_tool_broker::Scope::parse_operator_scope(owner,workspace.to_str().ok_or_else(rejected)?,
+        if project=="-"{None}else{Some(project)},conversation.to_str().ok_or_else(rejected)?).map_err(|_|rejected())
 }

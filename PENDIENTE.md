@@ -389,3 +389,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] Validación diferida: Cargo.lock previo desalineado tras integración #18; nueva dependencia interna opcional ai-model-store de ai-daemon requiere regeneración coordinada y comprobación --locked. No generar lock manual ni ejecutar compilación por solicitud del usuario.
 
 - [x] F17 consumidor Linux de observación de bibliotecas establecidas: UUID/dispositivo/directorio, binding exacto, inventario, cuota y preferencia verificada. Pendiente registro/switch autoritativo, formatos de volumen adicionales, compatibilidad de binding previo, leases/runtime, schema #1 y UI. Sin compilación/validación manual.
+
+- [x] F17 integración offline daemon de caché dedicada, init explícito, import/search de catálogos modelos/conectores y restore tipado con TTL y generación. Pendiente fuente remota/sync, marcas editables, cruce inventario CAS, UI/IPC y validación diferida.
