@@ -147,3 +147,51 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         Ok(())
     }
 }
+
+/// Separate offline startup recovery owner. It does not construct a selected
+/// dispatcher or bind a listener, and does not require the old account to
+/// be logged in. Native release must still be independently established.
+pub struct RecoveryService<P:Platform>{
+    recovery:ai_provider_gateway::claude::manual::recovery::Recovery<P>,
+    instance:Instance,
+}
+#[derive(Debug)]
+pub enum RecoveryError{
+    Directory,Owner,Store(StoreError),Journal(journal::Error),
+    Native(ai_provider_gateway::claude::manual::recovery::Error),
+}
+impl<P:Platform> RecoveryService<P>{
+    pub async fn open(dir:&Path,epoch:EpochId,platform:P)->Result<Self,RecoveryError>{
+        let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|RecoveryError::Directory)?;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|RecoveryError::Owner)?;
+        let instance=Instance::open(&dir).await.map_err(RecoveryError::Store)?;
+        let owner=instance.local_owner_id(uid).await.map_err(RecoveryError::Store)?
+            .ok_or(RecoveryError::Owner)?;
+        let journal=Journal::open(&dir).map_err(RecoveryError::Journal)?;
+        let recovery=ai_provider_gateway::claude::manual::recovery::Recovery::open(
+            journal,&owner,epoch,platform).map_err(RecoveryError::Native)?;
+        Ok(Self{recovery,instance})
+    }
+    pub fn status(&self)->ai_provider_gateway::claude::manual::recovery::Status{self.recovery.status()}
+    pub fn reconcile(&mut self)->Result<(),RecoveryError>{
+        self.recovery.reconcile().map_err(RecoveryError::Native)
+    }
+    pub async fn close(self)->Result<(),Self>{
+        if !self.recovery.resolved(){return Err(self);}
+        let Self{recovery,instance}=self;
+        drop(recovery);instance.close().await;Ok(())
+    }
+}
+
+/// Explicit offline socket cleanup. It is intentionally forbidden while
+/// a native reservation is pending, even if the old socket is unreachable.
+pub async fn remove_stale_socket(dir:&Path)->Result<bool,Error>{
+    let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
+    let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
+    let instance=Instance::open(&dir).await.map_err(Error::Store)?;
+    instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
+    let journal=Journal::open(&dir).map_err(Error::Journal)?;
+    if journal.pending().map_err(Error::Journal)?{return Err(Error::Unresolved);}
+    let result=linux::remove_abandoned_socket(&dir).await.map_err(Error::Endpoint);
+    drop(journal);instance.close().await;result
+}

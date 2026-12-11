@@ -442,3 +442,5 @@ F14 validación: run 48832143352 Linux OK (incluye aceptación real del binario 
 F14 IPC: cliente de transporte Linux real implementado con identidad del daemon, frame/deadline y cancelación por ownership; falta conectarlo a la UI y broker/daemon efectivos, transporte Windows. Validación aplazada por petición explícita.
 
 F14 daemon: servicio Linux opt-in claude-session-lab compone Instance + Journal, selección exacta, dispatcher/worker y listener; scheduling independiente, shutdown y drain acotado conservando ownership. Falta proveedor físico, broker humano real, invocación desde aplicación y recuperación de reserva al inicio, Windows. No validación por petición explícita.
+
+F14 recuperación: servicio histórico separado del pin de cuenta, sin login vigente ni IPC, requiere evidencia física de árbol/terminal; mantenimiento offline del socket Linux con doble lease, sin reserva pendiente y confirmación explícita. Pendiente implementación física del proveedor de recuperación y Windows. Sin validación por petición explícita.

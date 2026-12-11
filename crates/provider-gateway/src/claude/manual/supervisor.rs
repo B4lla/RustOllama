@@ -193,6 +193,12 @@ impl<H: Host> Supervisor<H> {
     }
     /// Read persisted historical review and independently reconcile physical release.
     /// A legacy digest-only marker requires an external original review.
+    /// Recovery-only callers use the host's monotonic clock, never a value
+    /// received from a client or a persisted timestamp from another boot.
+    pub(super) fn recover_saved_on_host_clock(&mut self) -> Result<(), Error> {
+        let now = self.host.staged_now_ms().map_err(|_| Error::Backend)?;
+        self.recover_saved(now)
+    }
     pub fn recover_saved(&mut self, now: u64) -> Result<(), Error> {
         self.clock(now)?;
         if !self.recovery_required || self.storage_fault || self.active.is_some() {

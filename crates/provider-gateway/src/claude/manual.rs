@@ -351,3 +351,6 @@ pub mod authorization;
 
 /// Strict route dispatcher for trusted local Claude requests.
 pub mod dispatch;
+
+/// Historical reservation recovery without selecting or authorizing a new account.
+pub mod recovery;

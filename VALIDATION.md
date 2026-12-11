@@ -130,3 +130,5 @@ F14 run 48832143352, source a794d98: Linux diagnostics fully passed, including p
 F14 Linux socket client implementation added; no compilation/tests requested or executed in this increment. See docs/evidence/f14-claude-ipc-wire/linux-client.md.
 
 F14 Linux daemon service composition added; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/daemon-service.md.
+
+F14 startup recovery service and explicit stale socket maintenance implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/startup-recovery.md.

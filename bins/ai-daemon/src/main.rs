@@ -28,6 +28,8 @@ fn print_help() {
     print!("{HELP}");
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
     print!("{}", claude_profiles::HELP);
+    #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+    print!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)\n");
 }
 
 fn now_ms() -> Result<u64, StoreError> {
@@ -216,6 +218,12 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "serve-ipc" => diagnostic::serve(Path::new(dir)).await?,
         #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+        [cmd, dir, confirm] if cmd == "lab-claude-recover-socket" && confirm == "--confirm" => {
+            let removed=ai_daemon::claude_service::remove_stale_socket(Path::new(dir)).await
+                .map_err(|e|std::io::Error::other(format!("Claude socket recovery refused: {e:?}")))?;
+            println!("claude_socket_removed={removed}");
+        }
         [cmd, dir, confirm] if cmd == "lab-recover-ipc-socket" && confirm == "--confirm" => {
             let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
             // Hold the cooperative instance lease during the probe and unlink.

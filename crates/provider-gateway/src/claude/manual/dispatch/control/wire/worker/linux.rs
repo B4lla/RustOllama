@@ -19,6 +19,39 @@ pub struct PeerIdentity { pub uid:u32,pub pid:i32 }
 pub trait Admission {
     fn principal(&mut self,peer:PeerIdentity)->Result<Principal,Error>;
 }
+/// Offline maintenance only: the caller holds both instance and journal
+/// leases. A reachable, inaccessible, timed-out or replaced socket is never
+/// removed. No claim about native process or terminal release follows.
+pub async fn remove_abandoned_socket(dir:&Path)->Result<bool,Error>{
+    use std::time::Duration;
+    let uid=local_uid().map_err(|_|Error::Peer)?;
+    let dir=checked_directory(dir).map_err(|_|Error::Path)?;
+    let path=dir.join(SOCKET_NAME);
+    fn stamp(path:&Path,uid:u32)->Result<Option<(u64,u64,i64,i64)>,Error>{
+        let meta=match fs::symlink_metadata(path){
+            Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+            Err(_)=>return Err(Error::Io),
+        };
+        if !meta.file_type().is_socket()||meta.uid()!=uid||meta.mode()&0o777!=0o600||meta.nlink()!=1{
+            return Err(Error::Path);
+        }
+        Ok(Some((meta.dev(),meta.ino(),meta.ctime(),meta.ctime_nsec())))
+    }
+    let Some(before)=stamp(&path,uid)? else{return Ok(false);};
+    match tokio::time::timeout(Duration::from_secs(5),tokio::net::UnixStream::connect(&path)).await{
+        Ok(Err(e)) if e.kind()==io::ErrorKind::ConnectionRefused=>{},
+        _=>return Err(Error::Denied),
+    }
+    if checked_directory(&dir).map_err(|_|Error::Path)?!=dir||stamp(&path,uid)?!=Some(before){
+        return Err(Error::Path);
+    }
+    fs::remove_file(&path).map_err(|_|Error::Io)?;
+    // Report uncertainty if publication cannot be made durable; never retry
+    // removal on the basis of an old inode observation.
+    fs::File::open(&dir).and_then(|f|f.sync_all()).map_err(|_|Error::Io)?;
+    Ok(true)
+}
+
 pub struct Listener {
     socket:UnixListener,path:PathBuf,uid:u32,device:u64,inode:u64,
 }
