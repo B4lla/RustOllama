@@ -132,3 +132,5 @@ F16 rotación de autoridad local (ADR-112): dos tests escritos no ejecutados; `c
 F16 retención y archivo (ADR-113): dos tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages --test scheduler_recovery`; sin copia real, clave real, eliminación, compilación o validación física/lockfile.
 
 F16 borrado manual local (ADR-114): tres tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery --test scheduler_dispatch`. Sin eliminación real, prueba física de crash/ACL, compilación ni lockfile acreditados.
+
+F16 ledger externo (ADR-115): dos tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery --test scheduler_dispatch`. No registro ni restore real, prueba física/ACL, compilación ni lockfile acreditados.

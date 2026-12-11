@@ -116,3 +116,7 @@ A4: conservar hasta borrado manual. `message-retention-review` autentica inventa
 ## Borrado manual de resultados (ADR-114)
 
 `result-delete-preview`, `result-delete-apply ... REVIEW_SHA --confirm-delete-result` y `result-delete-status` actúan sobre un resultado sellado reconciliado. Tombstone inmutable previo al unlink, reanudación exacta y guard de consumidores actualizados. Conservar raíz scheduler y clave; no restaurar raíz antigua sin reconciliar tombstones. No elimina prompts, historial, archivos externos o claves. Ver `docs/adr/114-scheduler-local-result-tombstones.md`.
+
+## Registro externo y restauración (ADR-115)
+
+Configurar `RUSTOLLAMA_SCHEDULER_TOMBSTONES` a directorio privado separado de scheduler, vault y backups; `result-ledger-preview/apply` vincula y reconcilia sin sobrescribir, `result-restore-review CANDIDATE_DIR` inspecciona colisiones. Mantener registro y configuración fuera del rollback; una raíz restaurada anterior a la vinculación debe reconciliarse antes de uso. No autoriza cutover ni borrado de backups. Ver `docs/adr/115-scheduler-external-tombstone-ledger.md`.

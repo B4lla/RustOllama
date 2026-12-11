@@ -173,6 +173,7 @@ pub(super) fn rotate_copy(root:&Root,source:&Root,target:&Root,scope:&Scope,old:
     let dirs=[root.path.as_path(),source.path.as_path(),target.path.as_path()];
     for (i,p) in dirs.iter().enumerate(){for q in &dirs[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct rotation roots required".into());}}}
     validate_key_location(old,&dirs)?;validate_key_location(new,&dirs)?;
+    super::local_recovery::check_result_registry(&root.path,&target.path,scope)?;
     let source_vault=Vault::open(root,source,scope,Some(old))?;
     let target_vault=Vault{key:Some(key(new,&dirs)?)};
     for entry in fs::read_dir(&target.path)?{
@@ -214,6 +215,7 @@ pub(super) fn rotate_copy(root:&Root,source:&Root,target:&Root,scope:&Scope,old:
 pub(super) struct Vault{key:Option<Zeroizing<[u8;32]>>}
 impl Vault{
     pub(super) fn open(root:&Root,results:&Root,scope:&Scope,spec:Option<&KeySpec>)->Result<Self>{
+        super::local_recovery::check_result_registry(&root.path,&results.path,scope)?;
         let marker=results.path.join(MARKER);
         match (present(&marker)?,spec){
             (false,None)=>{

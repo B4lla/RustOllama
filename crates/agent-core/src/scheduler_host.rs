@@ -53,6 +53,9 @@ scheduler-probe message-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSA
 scheduler-probe approval-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA
 scheduler-probe result-archive-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json
 scheduler-probe result-archive-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json REVIEW_SHA --confirm-copy
+scheduler-probe result-ledger-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
+scheduler-probe result-ledger-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- REVIEW_SHA --confirm-reconcile-ledger
+scheduler-probe result-restore-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CANDIDATE_DIR
 scheduler-probe result-delete-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS
 scheduler-probe result-delete-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS REVIEW_SHA --confirm-delete-result
 scheduler-probe result-delete-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB DUE_MS
@@ -328,6 +331,18 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("result-archive-apply",[src,dst,key,sha,selection,review,c]) if c=="--confirm-copy"=>{
             let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
             local_recovery::archive(Path::new(&a[1]),scope,Path::new(src),Path::new(dst),&spec,Some(Path::new(selection)),Some(review)).await?;
+        },
+        ("result-ledger-preview",[])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_recovery::reconcile_ledger(&root,&scope,None).await?;
+        },
+        ("result-ledger-apply",[review,c]) if c=="--confirm-reconcile-ledger"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_recovery::reconcile_ledger(&root,&scope,Some(review)).await?;
+        },
+        ("result-restore-review",[candidate])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_recovery::restore_ledger_review(&root,&scope,Path::new(candidate)).await?;
         },
         ("result-delete-preview",[src,key,sha,job,due])=>{
             let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};

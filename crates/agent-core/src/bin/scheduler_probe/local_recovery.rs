@@ -242,6 +242,7 @@ pub(super) async fn archive(root:&Path,scope:Scope,source:&Path,destination:&Pat
     for (i,p) in dirs.iter().enumerate(){for q in &dirs[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct archive roots required".into());}}}
     super::sealed_result::validate_key_location(key,&dirs)?;
     let root=Root::lock(&r)?;let source=Root::lock(&s)?;let target=Root::lock(&d)?;
+    check_result_registry(&root.path,&target.path,&scope)?;
     let vault=Vault::open(&root,&source,&scope,Some(key))?;
     let marker_path=target.path.join(ARCHIVE_MARKER);
     if selection.is_none(){
@@ -315,12 +316,19 @@ struct Tombstone{plan:DeletePlan,nonce:[u8;24],tag:[u8;16]}
 fn tombstone_path(root:&Path,id:&str)->Result<PathBuf>{
     super::digest(id)?;Ok(root.join(format!("{TOMBSTONE_PREFIX}{id}.json")))
 }
-pub(super) fn guard_result(root:&Path,id:&str)->Result<()>{
-    match fs::symlink_metadata(tombstone_path(root,id)?){
+fn guard_marker(path:&Path)->Result<()>{
+    match fs::symlink_metadata(path){
         Ok(_)=>Err("result blocked by manual-deletion tombstone".into()),
         Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
         Err(e)=>Err(e.into()),
     }
+}
+pub(super) fn guard_result(root:&Path,id:&str)->Result<()>{
+    guard_marker(&tombstone_path(root,id)?)?;
+    if let Some(binding)=external_binding(root,None)?{
+        guard_marker(&tombstone_path(&binding.registry,id)?)?;
+    }
+    Ok(())
 }
 fn tombstone_limit(root:&Path)->Result<()>{
     let mut count=0;
@@ -333,6 +341,190 @@ fn tombstone_limit(root:&Path)->Result<()>{
         }
     }
     Ok(())
+}
+// The registry location is supplied out of band by the operator/service
+// environment, not discovered from a restored checkpoint. A bound root
+// rejects missing or different configuration. Restoring a pre-binding root
+// requires reconciliation before ordinary use with the configured registry.
+const LEDGER_ENV:&str="RUSTOLLAMA_SCHEDULER_TOMBSTONES";
+const LEDGER_ANCHOR:&str="result-tombstone-ledger.v1.json";
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedgerBinding{
+    version:u32,scheduler:PathBuf,registry:PathBuf,owner:String,workspace:String,
+    project:Option<String>,conversation:Option<String>,
+}
+fn ledger_binding(root:&Path,registry:&Path,scope:&Scope)->LedgerBinding{
+    LedgerBinding{version:1,scheduler:root.to_path_buf(),registry:registry.to_path_buf(),
+        owner:scope.owner.as_str().into(),workspace:scope.workspace.as_str().into(),
+        project:scope.project.as_ref().map(|p|p.as_str().into()),
+        conversation:scope.conversation.as_ref().map(|p|p.as_str().into())}
+}
+fn configured_registry(root:&Path)->Result<Option<PathBuf>>{
+    let Some(value)=std::env::var_os(LEDGER_ENV) else{return Ok(None);};
+    let path=directory(Path::new(&value))?;
+    if root.starts_with(&path)||path.starts_with(root){return Err("external tombstone registry must be separate".into());}
+    Ok(Some(path))
+}
+fn optional_bytes(path:&Path,max:u64)->Result<Option<Vec<u8>>>{
+    if file_present(path)?{Ok(Some(archive_read(path,max)?))}else{Ok(None)}
+}
+fn read_ledger_binding(path:&Path)->Result<Option<LedgerBinding>>{
+    optional_bytes(&path.join(LEDGER_ANCHOR),MAX_TOMBSTONE_BYTES)?
+        .map(|raw|serde_json::from_slice(&raw).map_err(Into::into)).transpose()
+}
+fn check_binding(root:&Path,registry:&Path,b:&LedgerBinding,scope:Option<&Scope>)->Result<()>{
+    if b.version!=1||b.scheduler!=root||b.registry!=registry||
+        scope.is_some_and(|s|ledger_binding(root,registry,s)!=*b){
+        return Err("external tombstone binding mismatch".into());
+    }
+    Ok(())
+}
+fn external_binding(root:&Path,scope:Option<&Scope>)->Result<Option<LedgerBinding>>{
+    let local=read_ledger_binding(root)?;
+    match (configured_registry(root)?,local){
+        (None,None)=>Ok(None),
+        (Some(registry),Some(local))=>{
+            check_binding(root,&registry,&local,scope)?;
+            let external=read_ledger_binding(&registry)?.ok_or("external tombstone anchor missing")?;
+            if external!=local{return Err("external tombstone anchor mismatch".into());}
+            Ok(Some(local))
+        },
+        _=>Err("external tombstone registry requires configuration and reconciliation".into()),
+    }
+}
+pub(super) fn check_result_registry(root:&Path,results:&Path,scope:&Scope)->Result<()>{
+    if let Some(binding)=external_binding(root,Some(scope))?{
+        if results.starts_with(&binding.registry)||binding.registry.starts_with(results){
+            return Err("result vault overlaps external tombstone registry".into());
+        }
+    }
+    Ok(())
+}
+fn ledger_records(path:&Path,b:&LedgerBinding,strict:bool)->Result<BTreeMap<String,Vec<u8>>>{
+    let mut records=BTreeMap::new();
+    for e in fs::read_dir(path)?{
+        let e=e?;let name=e.file_name();
+        let Some(name)=name.to_str() else{
+            if strict{return Err("invalid external ledger filename".into());}else{continue;}
+        };
+        if name==LEDGER_ANCHOR||name=="scheduler-editor.lock"{private_file(&e.path())?;continue;}
+        if !name.starts_with(TOMBSTONE_PREFIX){
+            if strict{return Err("unexpected external ledger entry".into());}else{continue;}
+        }
+        let id=name.strip_prefix(TOMBSTONE_PREFIX).and_then(|n|n.strip_suffix(".json")).ok_or("invalid tombstone filename")?;
+        super::digest(id)?;
+        let raw=archive_read(&e.path(),MAX_TOMBSTONE_BYTES)?;
+        let t:Tombstone=serde_json::from_slice(&raw)?;
+        let p=&t.plan;
+        super::digest(&p.key_sha256)?;super::digest(&p.entry.ciphertext_sha256)?;super::digest(&p.entry.payload_sha256)?;
+        if p.version!=1||p.scheduler!=b.scheduler||p.owner!=b.owner||p.workspace!=b.workspace||
+            p.project!=b.project||p.conversation!=b.conversation||p.entry.id!=id{
+            return Err("tombstone ledger record context mismatch".into());
+        }
+        if records.insert(id.to_owned(),raw).is_some()||records.len()>MAX_TOMBSTONES{
+            return Err("tombstone ledger capacity".into());
+        }
+    }
+    Ok(records)
+}
+fn merge_records(local:&BTreeMap<String,Vec<u8>>,external:&BTreeMap<String,Vec<u8>>)->Result<BTreeMap<String,Vec<u8>>>{
+    let mut union=local.clone();
+    for (id,raw) in external{
+        if let Some(previous)=union.get(id){
+            if previous!=raw{return Err("conflicting tombstone; no automatic winner".into());}
+        }else{union.insert(id.clone(),raw.clone());}
+    }
+    if union.len()>MAX_TOMBSTONES{return Err("tombstone ledger union capacity".into());}
+    Ok(union)
+}
+fn put_exact(path:&Path,raw:&[u8])->Result<()>{
+    if let Some(existing)=optional_bytes(path,MAX_TOMBSTONE_BYTES)?{
+        if existing!=raw{return Err("ledger record conflict".into());}
+        Ok(())
+    }else{archive_publish(path,raw)}
+}
+fn ledger_fingerprints(records:&BTreeMap<String,Vec<u8>>)->BTreeMap<String,String>{
+    records.iter().map(|(id,raw)|(id.clone(),archive_hash(raw))).collect()
+}
+/// Explicit union, never overwrite or delete. For an interrupted reconcile,
+/// obtain a fresh review after re-reading both inventories. A marker absent
+/// on an old scheduler snapshot is repaired only by confirmed reconciliation.
+pub(super) async fn reconcile_ledger(root:&Root,scope:&Scope,expected:Option<&str>)->Result<()>{
+    if let Some(h)=expected{super::digest(h)?;}
+    let registry=configured_registry(&root.path)?.ok_or("set external tombstone registry environment")?;
+    let registry=Root::lock(&registry)?;
+    let b=ledger_binding(&root.path,&registry.path,scope);
+    let local_anchor=read_ledger_binding(&root.path)?;
+    let external_anchor=read_ledger_binding(&registry.path)?;
+    for anchor in [&local_anchor,&external_anchor].into_iter().flatten(){
+        if anchor!=&b{return Err("ledger anchor mismatch".into());}
+    }
+    if local_anchor.is_some()&&external_anchor.is_none(){return Err("previous external ledger anchor missing; do not recreate".into());}
+    let mut conn=root.connect(false,true).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let editor=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+    let generation=editor.generation();drop(editor);conn.close().await?;
+    let local=ledger_records(&root.path,&b,false)?;
+    let external=ledger_records(&registry.path,&b,true)?;
+    if external_anchor.is_none()&&!external.is_empty(){return Err("unbound external ledger contains records".into());}
+    let union=merge_records(&local,&external)?;
+    let local_hashes=ledger_fingerprints(&local);let external_hashes=ledger_fingerprints(&external);
+    let review=archive_hash(&serde_json::to_vec(&("rustollama-tombstone-union-v1",&b,generation,
+        local_anchor.is_some(),external_anchor.is_some(),&local_hashes,&external_hashes))?);
+    if let Some(expected)=expected{
+        if expected!=review{return Err("ledger review changed".into());}
+        let anchor=serde_json::to_vec(&b)?;
+        if anchor.len() as u64>MAX_TOMBSTONE_BYTES{return Err("ledger anchor size".into());}
+        put_exact(&registry.path.join(LEDGER_ANCHOR),&anchor)?;
+        for (id,raw) in &union{put_exact(&tombstone_path(&registry.path,id)?,raw)?;}
+        for (id,raw) in &union{put_exact(&tombstone_path(&root.path,id)?,raw)?;}
+        put_exact(&root.path.join(LEDGER_ANCHOR),&anchor)?;
+        if ledger_records(&root.path,&b,false)?!=union||ledger_records(&registry.path,&b,true)?!=union||
+            external_binding(&root.path,Some(scope))?!=Some(b.clone()){
+            return Err("ledger reconciliation verification failed".into());
+        }
+    }
+    output(&serde_json::json!({"review_sha256":review,"generation":generation,"local_records":local.len(),
+        "external_records":external.len(),"union_records":union.len(),"copy_to_local":union.len()-local.len(),
+        "copy_to_external":union.len()-external.len(),"applied":expected.is_some(),
+        "historical_tags_verified":false,"deletion_authorized":false,"external_registry":b.registry}))
+}
+/// Scan a staged restore without opening it as a live vault or exposing
+/// ciphertext contents. A hit is an exclusion, not permission to unlink.
+pub(super) async fn restore_ledger_review(root:&Root,scope:&Scope,candidate:&Path)->Result<()>{
+    let b=external_binding(&root.path,Some(scope))?.ok_or("external tombstone ledger required")?;
+    let candidate=directory(candidate)?;
+    for p in [&root.path,&b.registry]{
+        if candidate.starts_with(p)||p.starts_with(&candidate){return Err("restore candidate overlaps ledger".into());}
+    }
+    let external=Root::lock(&b.registry)?;let candidate=Root::lock(&candidate)?;
+    let local=ledger_records(&root.path,&b,false)?;
+    let remote=ledger_records(&external.path,&b,true)?;
+    let union=merge_records(&local,&remote)?;
+    if local!=remote{return Err("reconcile both tombstone ledgers first".into());}
+    let mut conn=root.connect(false,true).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let editor=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+    let generation=editor.generation();drop(editor);conn.close().await?;
+    let mut found=BTreeMap::new();let mut count=0usize;
+    for item in fs::read_dir(&candidate.path)?{
+        let item=item?;let meta=private_file(&item.path())?;
+        let name=item.file_name().into_string().map_err(|_|"invalid restore filename")?;
+        if matches!(name.as_str(),"scheduler-editor.lock"|"result-vault.v1"|ARCHIVE_MARKER){continue;}
+        let id=name.strip_suffix(".sealed").or_else(||name.strip_suffix(".json")).ok_or("unexpected restore file")?;
+        super::digest(id)?;
+        count+=1;if count>512||meta.len()==0||meta.len()>MAX_SEALED{return Err("restore inventory limit".into());}
+        if found.insert(id.to_owned(),(name,meta.len(),union.contains_key(id))).is_some(){
+            return Err("duplicate restore result ID".into());
+        }
+    }
+    let blocked:Vec<_>=found.iter().filter(|(_,(_,_,blocked))|*blocked).map(|(id,_)|id).collect();
+    let review=archive_hash(&serde_json::to_vec(&("rustollama-restore-ledger-review-v1",&b,generation,
+        &candidate.path,ledger_fingerprints(&union),&found))?);
+    output(&serde_json::json!({"review_sha256":review,"records":count,"blocked_ids":blocked,
+        "blocked_count":blocked.len(),"tombstone_conflict_free":blocked.is_empty(),
+        "payloads_verified":false,"restore_authorized":false,"cutover":false}))
 }
 fn delete_digest(plan:&DeletePlan)->Result<String>{
     Ok(archive_hash(&serde_json::to_vec(&("rustollama-result-delete-plan-v1",plan))?))
@@ -402,11 +594,22 @@ pub(super) async fn delete_result(root:&Path,scope:Scope,source:&Path,key:&KeySp
     if !vault.sealed()||!vault.accepts_worker(&a.lease.worker){return Err("delete requires sealed attempt mode".into());}
     let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
     let marker=tombstone_path(&root.path,&id)?;
+    let external=external_binding(&root.path,Some(&scope))?;
+    // The scheduler lock is already held; the external lock is acquired
+    // only after it, and shared by reconciliation and delete.
+    let registry=external.as_ref().map(|b|Root::lock(&b.registry)).transpose()?;
+    let external_marker=registry.as_ref().map(|r|tombstone_path(&r.path,&id)).transpose()?;
+    let local_raw=optional_bytes(&marker,MAX_TOMBSTONE_BYTES)?;
+    let external_raw=external_marker.as_ref().map(|p|optional_bytes(p,MAX_TOMBSTONE_BYTES)).transpose()?.flatten();
+    if let (Some(a),Some(b))=(&local_raw,&external_raw){
+        if a!=b{return Err("conflicting deletion ledger records".into());}
+    }
+    let existing_raw=external_raw.as_ref().or(local_raw.as_ref());
     let payload=source.path.join(vault.filename(&id));
-    let existing=file_present(&marker)?;
+    let existing=existing_raw.is_some();
     let present=file_present(&payload)?;
     let plan=if existing{
-        let t:Tombstone=serde_json::from_slice(&archive_read(&marker,MAX_TOMBSTONE_BYTES)?)?;
+        let t:Tombstone=serde_json::from_slice(existing_raw.ok_or("missing deletion intent")?)?;
         t.verify(&material_key)?;
         let p=t.plan;
         if generation<p.generation||p.entry.id!=id||p.entry.selection!=row||p.entry.attempt!=a.lease.attempt||p.entry.revision!=a.revision||
@@ -423,17 +626,25 @@ pub(super) async fn delete_result(root:&Path,scope:Scope,source:&Path,key:&KeySp
         if status_only{return output(&serde_json::json!({"id":id,"tombstoned":false,"payload_present":present}));}
         if !present{return Err("result missing without tombstone".into());}
         tombstone_limit(&root.path)?;
+        if let Some(registry)=&registry{tombstone_limit(&registry.path)?;}
         delete_context(&root,&source,&scope,key,generation,delete_material(&source.path,&vault,&row,a)?)
     };
     let review=delete_digest(&plan)?;
     if let Some(expected)=expected{
         if expected!=review{return Err("delete review changed".into());}
-        if !existing{
-            let t=Tombstone::create(plan.clone(),&material_key)?;
-            let raw=serde_json::to_vec(&t)?;
-            if raw.len() as u64>MAX_TOMBSTONE_BYTES{return Err("tombstone size".into());}
-            archive_publish(&marker,&raw)?;
+        let raw=match existing_raw{
+            Some(raw)=>raw.to_vec(),
+            None=>serde_json::to_vec(&Tombstone::create(plan.clone(),&material_key)?)?,
+        };
+        if raw.len() as u64>MAX_TOMBSTONE_BYTES{return Err("tombstone size".into());}
+        // External intent first, then local. A crash between publications
+        // leaves the external guard effective; exact retry repairs local.
+        if let Some(p)=&external_marker{
+            if external_raw.is_none(){tombstone_limit(&registry.as_ref().ok_or("missing registry")?.path)?;}
+            put_exact(p,&raw)?;
         }
+        if local_raw.is_none(){tombstone_limit(&root.path)?;}
+        put_exact(&marker,&raw)?;
         // Always authenticate persisted intent before removal, including
         // after an interrupted invocation.
         let t:Tombstone=serde_json::from_slice(&archive_read(&marker,MAX_TOMBSTONE_BYTES)?)?;
@@ -444,12 +655,13 @@ pub(super) async fn delete_result(root:&Path,scope:Scope,source:&Path,key:&KeySp
             remove_reviewed(&payload,&plan.entry)?;
         }
     }
-    let blocked=file_present(&marker)?;let remains=file_present(&payload)?;
+    let external_blocked=external_marker.as_ref().map(|p|file_present(p)).transpose()?.unwrap_or(false);
+    let blocked=file_present(&marker)?||external_blocked;let remains=file_present(&payload)?;
     output(&serde_json::json!({"review_sha256":review,"id":id,"generation":plan.generation,
         "ciphertext_sha256":plan.entry.ciphertext_sha256,"bytes":plan.entry.bytes,
         "tombstoned":blocked,"payload_present":remains,"state":if blocked{if remains{"blocked_payload_present"}else{"locally_absent"}}else{"preview"},
         "applied":expected.is_some(),"historical_reference_preserved":true,"external_copies_removed":false,
-        "secure_erase":false,"key_deleted":false}))
+        "secure_erase":false,"key_deleted":false,"external_tombstone":external_blocked}))
 }
 #[cfg(test)]
 mod tests{
@@ -460,6 +672,24 @@ mod tests{
             project:None,conversation:None,key_sha256:"b".repeat(64),generation:3,
             entry:ArchiveEntry{selection:Selection{job:"j".into(),due_ms:1},id:"a".repeat(64),attempt:1,
                 revision:[1;32],ciphertext_sha256:archive_hash(b"sealed"),payload_sha256:"c".repeat(64),bytes:6}}
+    }
+    #[test]
+    fn ledger_union_preserves_both_sides_and_rejects_conflict()->Result<()>{
+        let left=BTreeMap::from([("a".into(),b"one".to_vec())]);
+        let right=BTreeMap::from([("b".into(),b"two".to_vec())]);
+        let union=merge_records(&left,&right)?;
+        assert_eq!(union.len(),2);
+        assert_eq!(merge_records(&union,&left)?,union);
+        assert!(merge_records(&left,&BTreeMap::from([("a".into(),b"other".to_vec())])).is_err());
+        Ok(())
+    }
+    #[test]
+    fn ledger_copy_never_overwrites_and_external_marker_blocks()->Result<()>{
+        let d=tempfile::tempdir()?;let p=delete_fixture();let m=tombstone_path(d.path(),&p.entry.id)?;
+        guard_marker(&m)?;
+        put_exact(&m,b"original")?;put_exact(&m,b"original")?;
+        assert!(put_exact(&m,b"replacement").is_err());
+        assert!(guard_marker(&m).is_err());assert_eq!(fs::read(m)?,b"original");Ok(())
     }
     #[test]
     fn tombstone_authenticates_context_and_key()->Result<()>{

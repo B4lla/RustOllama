@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-115): registro externo de tombstones opt-in, unión revisada no-clobber, publicación externa antes del unlink, guard dual y revisión de candidatos de restauración. Dos tests escritos no ejecutados.
+- [ ] F16 producto: autoridad global anti-rollback y restore integrado, provisión de configuración externa obligatoria al restaurar raíz previa, autenticación histórica, borrado de prompts/copias externas, validación física y gates de broker/IPC.
+
 - [x] F16 (ADR-114): borrado manual de resultado terminal sellado con preview/apply/status, tombstone autenticado previo, reintento exacto y guard de lectura/export/archivo/rotación/dispatch frente a reintroducción local. Tres tests escritos no ejecutados.
 - [ ] F16 producto: tombstones fuera de raíz restaurable y reconciliación backup/restore global, eliminación de prompts históricos y copias externas, retención de claves/anti-replay, exclusión de binarios antiguos y gates de seguridad.
 
