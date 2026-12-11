@@ -3730,18 +3730,27 @@ mod durable_vault_tests {
         let p = pool().await;
         let anchor = AnchorFixture::default();
         let store = Store::default();
-        let (a, req) = connector_access();
-        let l = live(&a);
+        let (mut a, req) = connector_access();
+        a.job.deadline_ms = 2_000;
+        a.limits.effect_ms = 1_000;
+        let mut l = live(&a);
+        l.valid_until_ms = 1_000;
+        // Keep distinguishable logical deadlines without requiring local I/O
+        // to finish inside a three-millisecond monotonic lease.
+        let host_deadline = 700;
         let mut s = slot(&a);
         s.purpose = v::Purpose::Connector;
-        s.expires_ms = 8;
+        s.expires_ms = 800;
         let mut h = anchored_service(&p, &anchor, store).await;
         h.create(1, s, secret(), true).await.unwrap();
-        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let r = h
+            .review(2, a.clone(), &l, ev("review"), 1_000)
+            .await
+            .unwrap();
         let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
         let d = h.redeem(3, g, a.node, &l).await.unwrap();
         let mut host = connector_host(&a, &req);
-        host.valid_until_ms = 7;
+        host.valid_until_ms = host_deadline;
         let mut supervisor = ConnectorLaunch {
             calls: 0,
             handle: [73; 32],
@@ -3752,8 +3761,11 @@ mod durable_vault_tests {
             .launch_connector(4, &d, &l, &req, &host, &mut supervisor)
             .await
             .unwrap();
-        assert_eq!(ticket.deadline_ms(), 7);
-        assert_eq!(supervisor.control.as_ref().unwrap().deadline_ms(), 7);
+        assert_eq!(ticket.deadline_ms(), host_deadline);
+        assert_eq!(
+            supervisor.control.as_ref().unwrap().deadline_ms(),
+            host_deadline
+        );
         let event = c::supervised::Observation {
             grant: g,
             handle: [73; 32],
@@ -3763,7 +3775,11 @@ mod durable_vault_tests {
                 zero_additional_cost: true,
             },
         };
-        assert!(h.accept_terminal(7, &d, &l, ticket, event).await.is_err());
+        assert!(
+            h.accept_terminal(host_deadline, &d, &l, ticket, event)
+                .await
+                .is_err()
+        );
         assert!(h.dispatch_held());
     }
 

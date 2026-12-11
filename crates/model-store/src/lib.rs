@@ -228,8 +228,15 @@ fn publish(temp: NamedTempFile, path: &Path) -> Result<()> {
 }
 
 pub struct Store {
-    _lock: File,
+    lock: File,
     root: PathBuf,
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the open file description.
+        // Release the lock explicitly so it does not outlive the store.
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 impl Store {
     /// Opens/initializes an explicitly provided existing private directory.
@@ -268,7 +275,7 @@ impl Store {
                 private_dir(&root.join(name))?;
             }
         }
-        Ok(Self { _lock: lock, root })
+        Ok(Self { lock, root })
     }
     fn blob(&self, id: &str) -> Result<PathBuf> {
         require_id(id)?;
@@ -465,6 +472,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn dropping_store_unlocks_even_if_a_fork_inherits_the_descriptor() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let store = Store::open(dir.path())?;
+        let inherited_descriptor = store.lock.try_clone()?;
+        drop(store);
+        let reopened = Store::open_existing(dir.path())?;
+        drop(reopened);
+        drop(inherited_descriptor);
+        Ok(())
+    }
+
     #[test]
     fn sha256_known_vector() -> Result<()> {
         let (size, hash) = copy_hash(&b"abc"[..], io::sink(), 3, |_| true)?;
