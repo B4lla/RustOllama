@@ -357,3 +357,8 @@ Se conserva la base e2052a9 y se integra exclusivamente la extracción F20 de 08
 ### F20: sincronización con develop 599c748
 
 Se incorporan los 20 commits concurrentes de contexto/adjuntos/retrieval, sin modificar esos módulos. Se reaplican las 31 rutas de F20, resolviendo VALIDATION y el manifiesto sin descartar los cambios de otras áreas. CI pendiente sobre este head; los contratos de 752b150 ya pasaron en Linux y Windows.
+
+
+### F20: lockfile tras integración F09
+
+CI 48832079344 falló con Cargo --locked porque develop 599c748 incorporó las dependencias opcionales F09 sin resolver su lockfile. Se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649257 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden 38 paquetes requeridos por notify/image/tree-sitter y sus transitivas; ninguna versión previamente fijada desaparece. Se mantienen los gates --locked. CI de compilación pendiente.
