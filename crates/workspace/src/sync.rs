@@ -6,6 +6,7 @@ pub mod remote_tests;
 pub mod transfer;
 pub mod patch;
 pub mod snapshot;
+pub mod journal;
 use sha2::{Digest as _, Sha256};
 use std::{collections::{BTreeMap, BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 static NEXT_MIRROR: AtomicU64=AtomicU64::new(1);
@@ -27,7 +28,8 @@ fn id(s: &str) -> bool {
 fn field(h: &mut Sha256, data: &[u8]) { h.update((data.len() as u64).to_be_bytes()); h.update(data); }
 
 /// Logical IDs supplied by an authorized host; never absolute local paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub workspace: Hash,
     pub project: Hash,
@@ -37,13 +39,17 @@ pub struct Scope {
 impl Scope {
     fn valid(&self) -> bool { [self.workspace,self.project,self.policy,self.epoch].into_iter().all(valid) }
 }
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Path { pub root: String, pub relative: String }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Encoding { Utf8, Binary }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum LineEndings { Lf, Crlf, Mixed, None, Unknown }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct File {
     pub path: Path,
     pub sha256: Hash,
@@ -199,7 +205,8 @@ impl Delta {
         Ok(())
     }
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Node { pub id:Hash,pub epoch:Hash }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Stage {

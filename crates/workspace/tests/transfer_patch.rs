@@ -111,3 +111,48 @@ fn structural_collision_and_tampered_delta_are_rejected() -> Result<(), Error> {
     assert_eq!(patch::plan(&base, &local, &remote, &patch), Err(Error::Conflict));
     Ok(())
 }
+
+struct Sink { hit: bool, fail: bool, calls: usize }
+impl ai_workspace::sync::transfer::ingress::BlobSink for Sink {
+    fn lookup_and_pin(&mut self, _: &ai_workspace::sync::Stage, _: Hash, _: u64) -> Result<Option<ai_workspace::sync::transfer::ingress::Stored>,Error> {
+        self.calls+=1;
+        if self.fail { return Err(Error::Evidence); }
+        Ok(self.hit.then_some(ai_workspace::sync::transfer::ingress::Stored{evidence:[9;32],durable_and_pinned:true}))
+    }
+    fn store_and_pin(&mut self, _: &ai_workspace::sync::Stage, _: Hash, bytes: &[u8]) -> Result<ai_workspace::sync::transfer::ingress::Stored,Error> {
+        self.calls+=1;
+        assert_eq!(bytes,b"abcd");
+        Ok(ai_workspace::sync::transfer::ingress::Stored{evidence:[10;32],durable_and_pinned:!self.fail})
+    }
+}
+#[test]
+fn ingress_reuses_scoped_hit_or_accepts_verified_bytes() -> Result<(),Error> {
+    use ai_workspace::sync::transfer::ingress;
+    let mut m=mirror()?;
+    let stage=m.stage(0,rev(None,vec![file("a",b"abcd")])?,None,true,100)?;
+    let mut sink=Sink{hit:false,fail:false,calls:0};
+    assert_eq!(ingress::reuse(&mut m,1,&stage,&mut sink)?,0);
+    let mut rx=Receiver::begin(&mut m,2,stage.clone(),hash(b"abcd"))?;
+    rx.receive(&mut m,3,&stage,0,b"abcd",hash(b"abcd"))?;
+    ingress::accept(&mut m,4,&stage,rx,&mut sink)?;
+    assert!(m.missing(&stage)?.is_empty());
+    assert_eq!(sink.calls,2);
+    let mut m=mirror()?;
+    let stage=m.stage(0,rev(None,vec![file("a",b"abcd")])?,None,true,100)?;
+    sink.hit=true;
+    assert_eq!(ingress::reuse(&mut m,1,&stage,&mut sink)?,1);
+    assert!(m.missing(&stage)?.is_empty());
+    Ok(())
+}
+#[test]
+fn ingress_reconciles_uncertain_cas_effects() -> Result<(),Error> {
+    use ai_workspace::sync::transfer::ingress;
+    let mut m=mirror()?;
+    let stage=m.stage(0,rev(None,vec![file("a",b"abcd")])?,None,true,100)?;
+    let mut sink=Sink{hit:false,fail:true,calls:0};
+    let mut rx=Receiver::begin(&mut m,1,stage.clone(),hash(b"abcd"))?;
+    rx.receive(&mut m,2,&stage,0,b"abcd",hash(b"abcd"))?;
+    assert_eq!(ingress::accept(&mut m,3,&stage,rx,&mut sink),Err(Error::Evidence));
+    assert_eq!(m.uncertain_stage(),Some(&stage));
+    Ok(())
+}

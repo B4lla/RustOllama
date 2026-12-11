@@ -242,3 +242,62 @@ fn overlay_capture_rejects_link_and_missing_root() {
     assert!(matches!(capture(&mut m,7,&lease,&overlay,&rules,[11;32],true),
         Err(SnapshotError::Protocol(Error::Conflict))));
 }
+
+#[cfg(unix)]
+#[test]
+fn journal_publication_recovery_and_stale_precondition() {
+    use ai_workspace::sync::journal::{Journal, JournalError};
+    let parent = dir();
+    let control = dir();
+    let (mut m, rev, stage, mut source) = fixture(vec![file("code","a",b"abc")]);
+    receipts(&mut m,&stage);
+    let snap = ok(snapshot::prepare_stage(&mut m,2,&stage,parent.path(),&mut source));
+    let mut journal = ok(Journal::open(control.path(),scope(),stage.node.clone()));
+    assert!(matches!(journal.commit(&mut m,3,&stage,&snap,None,[9;32],false),Err(JournalError::Protocol(Error::Evidence))));
+    assert!(matches!(journal.commit(&mut m,4,&stage,&snap,Some([99;32]),[9;32],true),Err(JournalError::Protocol(Error::Stale))));
+    let observed = ok(journal.commit(&mut m,5,&stage,&snap,None,[9;32],true));
+    assert_eq!(observed.revision(),&rev);
+    assert!(m.head().is_none());
+    ok(m.publish(6,Publication { stage:stage.clone(),manifest:rev.manifest().hash(),evidence:[9;32],committed_and_pinned:true }));
+    let next = ok(Revision::new(scope(),2,Some(rev.hash()),[11;32],rev.manifest().clone()));
+    let delta = ok(ai_workspace::sync::Delta::between(&rev,&next));
+    let stage2 = ok(m.stage(7,next.clone(),Some(&delta),false,100));
+    receipts_at(&mut m,&stage2,8);
+    let snap2 = ok(snapshot::prepare_stage(&mut m,9,&stage2,parent.path(),&mut source));
+    assert_eq!(ok(journal.commit(&mut m,10,&stage2,&snap2,Some(rev.hash()),[12;32],true)).revision(),&next);
+    drop(journal);
+    let journal = ok(Journal::open(control.path(),scope(),stage.node.clone()));
+    let mut fresh = ok(Mirror::new(scope(),stage.node,0));
+    assert!(matches!(journal.recover_head(&mut fresh,1,next.hash(),false,true),Err(JournalError::Protocol(Error::Evidence))));
+    assert!(matches!(journal.recover_head(&mut fresh,2,rev.hash(),true,true),Err(JournalError::Protocol(Error::Stale))));
+    ok(journal.recover_head(&mut fresh,3,next.hash(),true,true));
+    assert_eq!(fresh.head(),Some(&next));
+    assert!(fresh.held().is_empty());
+}
+#[cfg(unix)]
+fn receipts_at(m: &mut Mirror, stage: &Stage, now: u64) {
+    for (i,(sha256,bytes)) in ok(m.missing(stage)).into_iter().enumerate() {
+        let mut evidence=[13;32];
+        evidence[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        ok(m.observe_blob(now, BlobReceipt { stage:stage.clone(),sha256,bytes,evidence,scoped_verified:true }));
+    }
+}
+#[cfg(unix)]
+#[test]
+fn journal_rejects_corruption_wrong_scope_and_modified_snapshot() {
+    use ai_workspace::sync::journal::{Journal,JournalError};
+    let parent=dir(); let control=dir();
+    let (mut m,rev,stage,mut source)=fixture(vec![file("code","a",b"abc")]);
+    receipts(&mut m,&stage);
+    let snap=ok(snapshot::prepare_stage(&mut m,2,&stage,parent.path(),&mut source));
+    let mut journal=ok(Journal::open(control.path(),scope(),stage.node.clone()));
+    ok(fs::write(snap.path().join("code/a"),b"bad"));
+    assert!(matches!(journal.commit(&mut m,3,&stage,&snap,None,[9;32],true),Err(JournalError::Snapshot(SnapshotError::Integrity))));
+    ok(fs::write(snap.path().join("code/a"),b"abc"));
+    assert_eq!(ok(journal.commit(&mut m,4,&stage,&snap,None,[9;32],true)).revision(),&rev);
+    drop(journal);
+    assert!(matches!(Journal::open(control.path(),Scope{project:[99;32],..scope()},stage.node.clone()),Err(JournalError::Protocol(Error::Scope))));
+    let path=control.path().join("head.record");
+    let mut raw=ok(fs::read(&path)); raw[40]^=1; ok(fs::write(&path,raw));
+    assert!(matches!(Journal::open(control.path(),scope(),stage.node),Err(JournalError::Corrupt)));
+}

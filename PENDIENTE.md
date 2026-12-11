@@ -146,6 +146,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] F18 producto/F18a: F02 abierta; completar APIs Windows/Linux, hardware, backends, recursos, instalación limitada Windows y Debian LXC, supervisor real, medición y aceptación. D142–D150.
 
 - [x] F19 laboratorio: registro en memoria de huellas, desafíos consumibles, epochs, heartbeats y métricas opcionales, rutas tipadas con mediciones bidireccionales, TTL y selección por objetivo, lease independiente y cuarentena exacta. 14 tests escritos, no ejecutados.
+- [x] F19c laboratorio: journal de head Unix con precondición y recuperación explícita, adapter BlobSink con reutilización y recepción de blobs verificados; cuatro pruebas escritas no ejecutadas. Sin autoridad durable de jobs ni CAS real.
 - [x] F19c laboratorio: captura de cambios de overlay con lease, reglas de exclusión y doble observación; bundle y candidato físico aprobado sin tocar fuente; seis pruebas escritas no ejecutadas. Sin publicación ni transporte.
 - [x] F19c laboratorio: materialización multi-root desde blobs scoped, copia aislada por job, verificación de contenido, inventario y modos; seis pruebas escritas no ejecutadas. Sin publicación durable ni sandbox.
 - [x] F19c laboratorio: slot de transferencia físico y recuperación explícita de prefijo tras reabrir, con binding, integridad, lock y limpieza exacta; seis pruebas escritas no ejecutadas. Sin autoridad durable, CAS ni transporte.

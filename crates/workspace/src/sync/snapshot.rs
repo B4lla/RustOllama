@@ -69,7 +69,7 @@ fn check_bytes(file: &super::File, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(super) fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     crate::plain(&meta)?;
     if !meta.is_dir() { return Err(SnapshotError::Integrity); }

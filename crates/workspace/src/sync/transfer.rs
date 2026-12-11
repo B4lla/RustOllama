@@ -2,6 +2,7 @@
 //! The trusted transport adapter authenticates the peer before calling.
 //! This is not a CAS, durable resume journal or publication receipt.
 pub mod checkpoint;
+pub mod ingress;
 use super::{Error, Hash, Mirror, Stage, valid};
 use sha2::{Digest, Sha256};
 
