@@ -136,6 +136,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F12a/F19e consumidor nativo por sesión oficial, payload digest, no token/fallback, evidencia terminal y presupuesto vinculados a dispatch; 3 tests nuevos y 1 ampliado, no ejecutados.
 - [x] F12a/F19e ciclo local de expiración, renovación/rotación explícitas con revocación y tombstone previos, gap seguro y reconciliación; cinco tests SQLx escritos, no ejecutados.
 - [x] F12a/F19e anclaje externo de ambos diarios con digest/CAS y fail-closed, disponibilidad persistida V3, mantenimiento por lotes y stops; seis tests SQLx escritos, no ejecutados.
+- [x] F12a/F19e servicio host serializado con journals anclados/owner/installation, verificación previa, flujo de operaciones y mantenimiento Tokio/shutdown/stop; cinco tests SQLx escritos, no ejecutados.
+- [ ] F12a/F19e conectar Service/maintain al daemon bajo lease F01 real y supervisores/IPC F05/F19; verificar backend OS/anchor y recuperación antes de habilitar en producto.
 - [ ] F12a/F19e conectar store monotónico autenticado externo, lease F01 y scheduler/supervisor reales, recuperación administrativa de mismatch sin rollback.
 - [ ] F12a/F19e scheduler de expiración autenticado, revocación/renovación oficial de proveedor, conexión a gestión real y validación de fallos OS.
 - [ ] F12a/F19e enlazar LocalNativeAdapter a F13/F14 reales; Claude API-only del lab no admite A2, verificar superficie de suscripción oficial permitida antes de habilitar.

@@ -6,6 +6,7 @@
 pub mod journal;
 pub mod anchor;
 pub mod maintenance;
+pub mod host;
 pub mod remote_result;
 pub mod git_adapter;
 pub mod connector_adapter;

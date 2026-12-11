@@ -769,6 +769,87 @@ mod durable_vault_tests {
         let report=b.maintenance_tick(&mut vault,6,0).await.unwrap();
         assert!(!report.deferred);assert!(report.stop_required.is_empty());assert_eq!(vault.state(&s),Some(v::State::Revoked));
     }
+
+    async fn anchored_service(p:&sqlx::SqlitePool, anchor:&AnchorFixture, store:Store)->c::host::Service<Store> {
+        use c::{anchor::Kind,journal as authority};
+        let b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::anchored(p.clone(),scope("chat").owner,binding(anchor,Kind::Authority)).unwrap(),[10;32],0).await.unwrap();
+        let v=j::DurableVault::initialize(store,j::SqliteJournal::anchored(p.clone(),scope("chat").owner,binding(anchor,Kind::Vault)).unwrap(),0).await.unwrap();
+        c::host::Service::new(b,v).unwrap()
+    }
+    #[tokio::test]
+    async fn host_denies_unanchored_or_mismatched_installations() {
+        use c::{anchor::{Key,Kind,Binding},journal as authority,host};
+        let p=pool().await;let store=Store::default();
+        let b=self::authority(&p).await;
+        let vault=j::DurableVault::initialize(store.clone(),journal(&p),0).await.unwrap();
+        assert!(matches!(host::Service::new(b,vault),Err(host::Error::Unanchored)));
+        let p=pool().await;let anchor=AnchorFixture::default();
+        let b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::anchored(p.clone(),scope("chat").owner,binding(&anchor,Kind::Authority)).unwrap(),[10;32],0).await.unwrap();
+        let different=Binding::new(Key::new([91;32],scope("chat").owner,Kind::Vault).unwrap(),Box::new(anchor.clone()));
+        let vault=j::DurableVault::initialize(store,j::SqliteJournal::anchored(p.clone(),scope("chat").owner,different).unwrap(),0).await.unwrap();
+        assert!(host::Service::new(b,vault).is_err());
+    }
+    #[tokio::test]
+    async fn host_requires_current_slot_and_rejects_revoked_new_slot() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        let a=access();let l=live(&a);let s=slot(&a);
+        assert!(h.review(1,a.clone(),&l,ev("missing"),20).await.is_err());
+        h.create(1,s.clone(),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+        let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        h.revoke_account(3,&a.credential.account).await.unwrap();
+        assert!(h.redeem(3,g,a.node,&l).await.is_err());
+        let next=replacement(&s);
+        assert!(h.create(3,next,secret(),true).await.is_err());
+        assert_eq!(store.0.borrow().len(),1);
+    }
+    #[tokio::test]
+    async fn host_checks_both_anchors_before_effects() {
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store.clone()).await;
+        let a=access();let s=slot(&a);
+        sqlx::query("UPDATE credential_registry SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        assert!(h.create(1,s,secret(),true).await.is_err());
+        assert!(!h.available());assert!(store.0.borrow().is_empty());
+    }
+    struct HostClock(u64);
+    impl c::host::Clock for HostClock {
+        fn now_ms(&self)->Result<u64,c::host::Error>{Ok(self.0)}
+    }
+    #[derive(Default)]
+    struct StopFixture { grants:Vec<c::Grant> }
+    impl c::host::Stopper for StopFixture {
+        fn request_stop(&mut self,grant:&c::Grant)->Result<(),c::host::Error>{self.grants.push(*grant);Ok(())}
+    }
+    #[tokio::test]
+    async fn host_shutdown_persists_suspension_and_requests_stop_without_reconciliation() {
+        use c::host::{maintain,Schedule};
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store).await;let a=access();let l=live(&a);
+        h.create(1,slot(&a),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=h.redeem(3,g,a.node,&l).await.unwrap();
+        let shared=h.shared();let (_tx,rx)=tokio::sync::watch::channel(true);let mut stopper=StopFixture::default();
+        maintain(shared.clone(),&HostClock(4),&mut stopper,Schedule::new(100,0).unwrap(),rx).await.unwrap();
+        assert_eq!(stopper.grants,vec![g]);let h=shared.lock().await;
+        assert!(!h.available());assert!(h.dispatch_held());
+        let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["available"],false);
+    }
+    #[tokio::test]
+    async fn host_storage_failure_stops_active_effect_without_clearing_hold() {
+        use c::host::{maintain,Schedule};
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let mut h=anchored_service(&p,&anchor,store).await;let a=access();let l=live(&a);
+        h.create(1,slot(&a),secret(),true).await.unwrap();
+        let r=h.review(2,a.clone(),&l,ev("review"),20).await.unwrap();let g=h.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=h.redeem(3,g,a.node,&l).await.unwrap();
+        sqlx::query("UPDATE credential_registry SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        let shared=h.shared();let (_tx,rx)=tokio::sync::watch::channel(false);let mut stopper=StopFixture::default();
+        assert!(maintain(shared.clone(),&HostClock(4),&mut stopper,Schedule::new(100,0).unwrap(),rx).await.is_err());
+        assert_eq!(stopper.grants,vec![g]);let h=shared.lock().await;assert!(!h.available());assert!(h.dispatch_held());
+    }
 }
 
 mod durable_broker_tests {

@@ -247,6 +247,40 @@ impl DurableBroker {
 
     pub fn revision(&self) -> u64 { self.revision }
     pub fn anchored(&self) -> bool { self.journal.anchor.is_some() }
+    pub(crate) fn owner(&self) -> &OwnerId { &self.journal.owner }
+    pub(crate) fn check_new_slot(&self, slot: &Slot) -> Result<(), JournalError> {
+        if slot.account.owner != self.journal.owner || self.broker.revoked_accounts.contains(&account_index(&slot.account))
+            || self.broker.revoked_credentials.contains(&slot.locator) || self.broker.locator_accounts.contains_key(&slot.locator)
+            || slot.purpose == crate::credential_vault::Purpose::NativeProvider {
+            return Err(JournalError::Invalid);
+        }
+        Ok(())
+    }
+    pub(crate) fn installation(&self) -> Option<Hash> { self.journal.anchor.as_ref().map(super::anchor::Binding::installation) }
+    pub(crate) async fn verify_current(&self) -> Result<(), JournalError> {
+        self.healthy()?;
+        let (revision, _) = self.journal.load().await?;
+        if revision != self.revision { return Err(JournalError::Stale); }
+        Ok(())
+    }
+    /// Stop locally even when storage cannot be trusted. Do not write to
+    /// a stale journal. The instance is permanently poisoned until reopen.
+    pub(crate) fn emergency_stop(&mut self) -> Vec<Grant> {
+        self.poisoned = true;
+        let _ = self.broker.set_available(self.broker.now, false, false);
+        self.broker.stop_required()
+    }
+    pub(crate) fn check_pair<B: OsStore>(&self, vault: &DurableVault<B>) -> Result<(), JournalError> {
+        if !vault.owner_matches(&self.journal.owner) || self.installation() != vault.installation() {
+            return Err(JournalError::Anchor);
+        }
+        Ok(())
+    }
+    pub(crate) async fn close_dispatch<B: OsStore>(&mut self, vault: &mut DurableVault<B>, grant: &Grant) -> Result<(), JournalError> {
+        self.check_pair(vault)?;
+        if self.hold.as_ref().is_some_and(|h| h.vault_use) { self.release_vault(vault, grant).await }
+        else { self.release(grant).await }
+    }
     pub fn available(&self) -> bool { !self.poisoned && self.broker.available }
     /// A disabled principal stays disabled across restarts. Re-enabling
     /// requires explicit confirmation and no unresolved effect.
@@ -330,6 +364,7 @@ impl DurableBroker {
 
     async fn use_vault_secret_inner<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
         live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
+        self.check_pair(vault)?;
         self.same_live(&d.grant())?;
         if self.broker.entries.get(&d.grant().id).is_some_and(|e| e.local_secret_claimed) {
             return Err(JournalError::Busy);
@@ -543,6 +578,7 @@ impl DurableBroker {
     }
 
     pub async fn release_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, grant: &Grant) -> Result<(), JournalError> {
+        self.check_pair(vault)?;
         self.terminal(grant)?;
         if !self.hold.as_ref().is_some_and(|h| h.vault_use) { return Err(JournalError::Vault); }
         vault.finish_use(&self.broker, grant).await.map_err(|_| JournalError::Vault)?;
@@ -608,7 +644,7 @@ impl DurableBroker {
     pub async fn maintenance_tick<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64,
         warning_ms: u64) -> Result<super::maintenance::Report, JournalError> {
         self.healthy()?;
-        if !vault.owner_matches(&self.journal.owner) { return Err(JournalError::Invalid); }
+        self.check_pair(vault)?;
         let expired = vault.expired_slots(now).map_err(|_| JournalError::Vault)?;
         self.broker.advance(now)?;
         let new_count = expired.iter().filter(|s| !self.broker.revoked_credentials.contains(&s.locator)).count();
@@ -622,8 +658,9 @@ impl DurableBroker {
                 self.broker.revoke_credential(now, slot.locator)?;
             }
         }
-        // Persist clock and revocations even when the expired set is empty.
-        self.persist().await?;
+        // Do not write an external anchor/SQLite on every idle timer tick.
+        // Clock advances in memory; durable effects persist their clock.
+        if new_count != 0 { self.persist().await?; }
         let deferred = self.hold.is_some() || vault.pending().is_some();
         if !deferred {
             vault.mark_expired_batch(now, &expired).await.map_err(|_| JournalError::Vault)?;
@@ -652,6 +689,7 @@ impl DurableBroker {
     pub async fn expire_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, slot: &Slot)
         -> Result<Vec<Grant>, JournalError> {
         self.healthy()?;
+        self.check_pair(vault)?;
         vault.check_expiry(now, slot).map_err(|_| JournalError::Vault)?;
         let stops = self.revoke_credential(now, slot.locator).await?;
         if self.hold.is_none() && vault.pending().is_none() {
@@ -670,6 +708,7 @@ impl DurableBroker {
         old: &Slot, new: Slot, secret: crate::credential_vault::Secret,
         mode: crate::credential_vault::lifecycle::Rotation, confirmed: bool) -> Result<(), JournalError> {
         self.ready()?;
+        self.check_pair(vault)?;
         self.broker.advance(now)?;
         if !confirmed || self.broker.revoked_accounts.contains(&account_index(&old.account))
             || self.broker.revoked_credentials.contains(&new.locator)
@@ -688,6 +727,7 @@ impl DurableBroker {
     pub async fn remove_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, slot: &Slot,
         confirmed: bool) -> Result<(), JournalError> {
         self.healthy()?;
+        self.check_pair(vault)?;
         if !confirmed || vault.state(slot).is_none() { return Err(JournalError::Invalid); }
         self.revoke_credential(now, slot.locator).await?;
         self.ready()?;

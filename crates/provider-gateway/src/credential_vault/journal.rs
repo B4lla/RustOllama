@@ -247,6 +247,15 @@ impl<B: OsStore> DurableVault<B> {
 
     pub fn revision(&self) -> u64 { self.revision }
     pub fn anchored(&self) -> bool { self.journal.anchor.is_some() }
+    pub(crate) fn installation(&self) -> Option<Hash> {
+        self.journal.anchor.as_ref().map(crate::credential_broker::anchor::Binding::installation)
+    }
+    pub(crate) async fn verify_current(&self) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        let (revision, _) = self.journal.load().await?;
+        if revision != self.revision { return Err(Error::Stale); }
+        Ok(())
+    }
     pub(crate) fn owner_matches(&self, owner: &OwnerId) -> bool { &self.journal.owner == owner }
     pub(crate) fn expired_slots(&self, now: u64) -> Result<Vec<Slot>, Error> {
         if self.poisoned { return Err(Error::Poisoned); }

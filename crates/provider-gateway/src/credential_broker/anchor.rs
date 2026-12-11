@@ -43,6 +43,7 @@ pub trait Store: Send + Sync {
 pub struct Binding { key: Key, store: Box<dyn Store> }
 impl Binding {
     pub fn new(key: Key, store: Box<dyn Store>) -> Self { Self { key, store } }
+    pub(crate) fn installation(&self) -> Hash { self.key.installation() }
     pub fn matches(&self, owner: &OwnerId, kind: Kind) -> bool {
         self.key.owner() == owner && self.key.kind() == kind
     }
