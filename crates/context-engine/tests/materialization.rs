@@ -456,3 +456,100 @@ fn panel_pages_scope_filters_and_unknown_counts() {
     assert_eq!(panel.categories[&c::Category::History].archived,1);
     assert!(panel.can_undo);
 }
+
+
+use s::durable::{DurableSession,State};
+
+#[derive(Default)]
+struct FaultStore { inner:MemoryStore, fault:u8 }
+impl Store for FaultStore {
+    fn compare_and_swap(&mut self,scope:&c::Scope,expected:Option<Head>,next:&Record)->Result<(),c::Error>{
+        if self.fault==1{return Err(c::Error::Storage);}
+        self.inner.compare_and_swap(scope,expected,next)?;
+        if self.fault==2{return Err(c::Error::Storage);}
+        Ok(())
+    }
+    fn load(&mut self,scope:&c::Scope)->Result<Option<Record>,c::Error>{self.inner.load(scope)}
+}
+
+#[test]
+fn durable_selection_publishes_then_advances_and_can_recover_undo(){
+    let (session,mut source,mut codec)=fixture();
+    let mut store=MemoryStore::default();
+    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let old=durable.acknowledged_head();
+    let session=durable.session().unwrap();
+    let preview=session.preview(session.review(vec![s::Change::Exclude("history".into())],ev("durable-exclude")).unwrap(),c::Activity::Idle).unwrap();
+    let rendered=session.render_selection(&preview,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    let (head,event)=durable.commit_selection(preview,&rendered,true,&mut store,c::Activity::Idle).unwrap();
+    assert_eq!(head.revision,old.revision+1);
+    assert_eq!(event.after,durable.session().unwrap().current().fingerprint());
+    assert_eq!(store.load(&scope()).unwrap().unwrap().head,head);
+    let restored=DurableSession::recover(&mut store,&recovery(head),c::Activity::Idle).unwrap();
+    assert_eq!(restored.session().unwrap().current().active(),&["system"]);
+    assert!(restored.session().unwrap().preview_undo(ev("durable-undo"),c::Activity::Idle).is_ok());
+    assert_eq!(restored.session().unwrap().occupancy().unwrap().measured_input,None);
+}
+
+#[test]
+fn durable_write_failure_and_lost_ack_block_until_authorized_recovery(){
+    for fault in [1,2]{
+        let (session,mut source,mut codec)=fixture();
+        let mut store=FaultStore::default();
+        let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+        let old=durable.acknowledged_head();
+        let session=durable.session().unwrap();
+        let preview=session.preview(session.review(vec![s::Change::Exclude("history".into())],ev("durable-exclude")).unwrap(),c::Activity::Idle).unwrap();
+        let rendered=session.render_selection(&preview,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+        store.fault=fault;
+        assert!(matches!(durable.commit_selection(preview,&rendered,true,&mut store,c::Activity::Idle),Err(c::Error::Storage)));
+        assert_eq!(durable.state(),State::ReconciliationRequired);
+        assert_eq!(durable.acknowledged_head(),old);
+        assert!(matches!(durable.session(),Err(c::Error::Busy)));
+        let actual=store.load(&scope()).unwrap().unwrap().head;
+        assert_eq!(actual.revision,old.revision+u64::from(fault==2));
+        if fault==2{
+            assert!(matches!(DurableSession::recover(&mut store,&recovery(old),c::Activity::Idle),Err(c::Error::Stale)));
+        }
+        let restored=DurableSession::recover(&mut store,&recovery(actual),c::Activity::Idle).unwrap();
+        assert_eq!(restored.state(),State::Ready);
+        assert_eq!(restored.session().unwrap().current().active().len(),if fault==1{2}else{1});
+    }
+}
+
+#[test]
+fn durable_compaction_publishes_reviewed_summary_and_original_reference(){
+    let (session,mut source,mut codec)=compact_fixture();
+    let mut store=MemoryStore::default();
+    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let mut journal=Journal::default();
+    let mut generator=Generator{output:b"tiny".to_vec(),calls:0};
+    let mut reviewer=ReviewSummary{deny:false};
+    let session=durable.session().unwrap();
+    let plan=session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    let prepared=session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle).unwrap();
+    let (head,event)=durable.finish_compaction(prepared,&mut source,&mut codec,limits(),true,&mut store,c::Activity::Idle).unwrap();
+    assert_eq!(event.summary.as_deref(),Some("sum"));
+    let recovered=DurableSession::recover(&mut store,&recovery(head),c::Activity::Idle).unwrap();
+    assert_eq!(recovered.session().unwrap().current().active(),&["system","sum","recent"]);
+    assert!(recovered.session().unwrap().item("history").is_some());
+    assert_eq!(journal.attempts,1);
+}
+
+#[test]
+fn durable_append_requires_content_and_failed_validation_does_not_publish(){
+    let (session,mut source,_)=fixture();
+    let mut store=MemoryStore::default();
+    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let old=durable.acknowledged_head();
+    let item=item("later",c::Category::History,b"later text");
+    let hint=s::Hint{id:item.id.clone(),content:item.content,revision:None,priority:s::Priority::Normal,
+        last_used_turn:2,dependencies:vec![],terms:vec![],may_exclude:true,evidence:ev("classify")};
+    assert_eq!(durable.append(item.clone(),hint.clone(),2,&mut source,64,&mut store,c::Activity::Idle),Err(c::Error::Missing));
+    assert_eq!(durable.state(),State::Ready);
+    assert_eq!(store.load(&scope()).unwrap().unwrap().head,old);
+    source.data.insert("later".into(),b"later text".to_vec());
+    let head=durable.append(item,hint,2,&mut source,64,&mut store,c::Activity::Idle).unwrap();
+    assert_eq!(head.revision,old.revision+1);
+    assert_eq!(durable.session().unwrap().current().active(),&["system","history","later"]);
+}
