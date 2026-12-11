@@ -263,3 +263,21 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     let report=journal.checkpoint_review(q.into_store(),&s,&f,&[7;32]).await.unwrap();
     assert_eq!(report["disposition"],"completed_consistent");assert_eq!(report["replay_authorized"],false);
 }
+
+#[tokio::test]
+async fn local_setup_is_review_bound_and_single_attempt(){
+    use ai_agent_core::scheduler::durable::local_setup::{self,LocalSetup};
+    let s=scope();let j=job();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();drop(q);
+    let setup=LocalSetup{job:j.id.clone(),revision:j.revision,due_ms:10,grant:"g".into(),valid_from_ms:0,valid_until_ms:90};
+    let r=local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&setup,None).await.unwrap();
+    assert!(local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&setup,Some((r.generation,"bad"))).await.is_err());
+    let applied=local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&setup,Some((r.generation,&r.review_sha256))).await.unwrap();
+    assert_eq!(applied.budget.total_tokens,j.max_tokens);
+    assert_eq!(applied.budget.total_runtime_ms,j.max_runtime_ms);
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,10,"g",90).await.is_ok());
+    assert!(local_setup::inspect(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&j.id,10,"wrong",90).await.is_err());
+    assert!(local_setup::setup(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&setup,None).await.is_err());
+}

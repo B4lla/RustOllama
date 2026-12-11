@@ -2,7 +2,8 @@
 //! No shell, inherited cloud credentials, tool calls, remote endpoints, or
 //! automatic retry after any ambiguous process/output/commit result.
 use super::{Result,Root,private_file,directory,message_store,sealed_message_store,digest,error,output,Scope,Path,File,Read};
-use crate::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
+use crate::scheduler::durable::{DurableScheduler,CheckpointStore,sqlite::SqliteCheckpointStore,local_setup,
+    worker_protocol::{WorkerJournal,WorkerRun,WorkerEvent},
     messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step,JobBinding,inspect_binding}};
 use serde::{Deserialize,Serialize};
 use sqlx::Connection;
@@ -14,6 +15,39 @@ use std::sync::{Arc,atomic::AtomicBool};
 use sha2::{Digest,Sha256};
 use std::{path::PathBuf,process::Stdio,time::{Duration,SystemTime,UNIX_EPOCH},io::Write};
 use tokio::{process::Command,io::{AsyncReadExt,AsyncWriteExt}};
+use crate::scheduler::control::{ClaimRequest,ClockSample,LiveEvidence,CostEvidence,Effect};
+use ai_tool_broker::{Policy,Rule,Decision,Request};
+const CONTROLLED_RUNTIME_MS:u64=900_000;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlledProfile{due_ms:u64,grant:String,worker_key:KeySpec}
+fn exact_allow(r:&Request)->Policy{Policy::new(vec![Rule{scope:r.scope.clone(),action:r.action,decision:Decision::Allow,fingerprint:Some(r.fingerprint)}])}
+fn live()->LiveEvidence{LiveEvidence{account_valid:true,broker_valid:true,cost:CostEvidence::LocalNoExtra,
+    effect:Effect::ModelOnly,interactive_waiting:false}}
+struct LocalClock{session:String,start:std::time::Instant}
+impl LocalClock{
+    fn sample(&self)->Result<ClockSample>{
+        Ok(ClockSample{session:self.session.clone(),monotonic_ms:u64::try_from(self.start.elapsed().as_millis())?,wall_ms:now()?})
+    }
+}
+trait Progress{
+    fn enabled(&self)->bool;
+    async fn beat(&mut self)->Result<()>;
+}
+struct NoProgress;
+impl Progress for NoProgress{
+    fn enabled(&self)->bool{false}
+    async fn beat(&mut self)->Result<()>{Ok(())}
+}
+struct ControlledProgress<'a,'j,S>{q:&'a mut DurableScheduler<S>,run:&'a mut WorkerRun<'j>,scope:&'a Scope,clock:&'a LocalClock}
+impl<S:CheckpointStore> Progress for ControlledProgress<'_,'_,S>{
+    fn enabled(&self)->bool{true}
+    async fn beat(&mut self)->Result<()>{
+        let clock=self.clock.sample()?;
+        let req=self.q.worker_local_liveness_request(self.scope,self.run,&clock,live()).map_err(error)?;
+        self.q.worker_local_liveness(self.scope,self.run,&clock,live(),&exact_allow(&req),None).await.map_err(error)
+    }
+}
 const MAX_OUTPUT:u64=1024*1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +59,8 @@ struct Config{
     startup_seconds:u64,generation_seconds:u64,max_runs:u32,
     #[serde(default)]
     control_dir:Option<PathBuf>,
+    #[serde(default)]
+    controlled:Option<ControlledProfile>,
     #[serde(default)]
     result_key:Option<KeySpec>,
     #[serde(default)]
@@ -68,7 +104,33 @@ fn read_config(p:&Path,expected:Option<&str>)->Result<(Config,String)>{
         digest(&key.sha256)?;
         if [&c.message_key,&c.result_key].into_iter().flatten().any(|k|k.sha256==key.sha256){return Err("approval key must be separate".into());}
     }
+    if let Some(profile)=&c.controlled{
+        digest(&profile.worker_key.sha256)?;
+        if profile.grant.is_empty()||profile.due_ms>=c.valid_until_ms||c.max_runs!=1||c.message_key.is_none()||
+            c.result_key.is_none()||c.approval_key.is_none()||
+            [&c.message_key,&c.result_key,&c.approval_key].into_iter().flatten().any(|k|k.sha256==profile.worker_key.sha256){
+            return Err("controlled profile requires separate sealed keys, exact grant and one run".into());
+        }
+        #[cfg(target_os="linux")]
+        if c.cgroup_parent.is_none(){return Err("controlled execution requires delegated cgroup".into());}
+        #[cfg(windows)]
+        if !c.windows_job{return Err("controlled execution requires Job Object".into());}
+        #[cfg(not(any(windows,target_os="linux")))]
+        return Err("controlled local runtime unsupported".into());
+        #[cfg(windows)]
+        if c.windows_notice.is_some(){return Err("controlled notice delivery not integrated".into());}
+        #[cfg(target_os="linux")]
+        if c.linux_notice.is_some(){return Err("controlled notice delivery not integrated".into());}
+    }
     Ok((c,sha))
+}
+async fn inspect_profile<S:CheckpointStore>(store:S,scope:&Scope,c:&Config)->Result<JobBinding>{
+    if let Some(p)=&c.controlled{
+        let b=local_setup::inspect(store,scope,&c.job,p.due_ms,&p.grant,c.valid_until_ms).await.map_err(error)?;
+        let cap=u64::from(c.context)+u64::from(c.max_output);
+        if cap>b.max_tokens||b.max_runtime_ms>CONTROLLED_RUNTIME_MS{return Err("controlled local reservation/runtime exceeds limits".into());}
+        Ok(b)
+    }else{inspect_binding(store,scope,&c.job).await.map_err(error)}
 }
 fn validate_binding(c:&Config,b:&JobBinding,at:u64)->Result<()>{
     let required=(c.startup_seconds+c.generation_seconds+5)*1000;
@@ -83,11 +145,11 @@ pub(super) async fn review(root:&Root,scope:&Scope,path:&Path)->Result<()>{
     let (c,sha)=read_config(path,None)?;
     let mut conn=root.connect(false,true).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
-    let binding=inspect_binding(store,scope,&c.job).await.map_err(error)?;
+    let binding=inspect_profile(store,scope,&c).await?;
     validate_binding(&c,&binding,now()?)?;
     output(&serde_json::json!({"config_sha256":sha,"binding":binding,"model_sha256":c.model_sha256,
         "backend":c.backend,"max_runs":c.max_runs,"valid_until_ms":c.valid_until_ms,
-        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"sealed_messages_requested":c.message_key.is_some(),"approval_key_requested":c.approval_key.is_some(),"authorization":"operator_review_only"}))?;
+        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"sealed_messages_requested":c.message_key.is_some(),"approval_key_requested":c.approval_key.is_some(),"controlled":c.controlled.is_some(),"authorization":"operator_review_only"}))?;
     conn.close().await?;Ok(())
 }
 pub(super) async fn issue_approval(root:&Root,scope:&Scope,messages:&Path,results:&Path,path:&Path,sha:&str)->Result<()>{
@@ -95,7 +157,7 @@ pub(super) async fn issue_approval(root:&Root,scope:&Scope,messages:&Path,result
     let key=c.approval_key.as_ref().ok_or("approval key required")?;
     let mut conn=root.connect(false,true).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
-    let b=inspect_binding(store,scope,&c.job).await.map_err(error)?;
+    let b=inspect_profile(store,scope,&c).await?;
     let at=now()?;validate_binding(&c,&b,at)?;conn.close().await?;
     super::local_approval::issue(root,scope,key,sha,&c.binding_sha256,messages,results,c.valid_until_ms,c.max_runs,at)
 }
@@ -147,7 +209,7 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
     Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
 }
 struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf,
-    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault,scheduler_root:PathBuf,
+    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Option<Vault>,scheduler_root:PathBuf,
     #[cfg(target_os="linux")]
     fence:Option<super::linux_fence::Parent>,
 }
@@ -155,7 +217,8 @@ impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
         super::local_recovery::guard_result(&self.scheduler_root,&id)?;
-        if !self.vault.accepts_worker(&r.lease.worker){return Err("result worker mode mismatch".into());}
+        let vault=self.vault.as_ref().ok_or("legacy result vault required")?;
+        if !vault.accepts_worker(&r.lease.worker){return Err("result worker mode mismatch".into());}
         let raw=Zeroizing::new(serde_json::to_vec(r)?);
         if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
         let mut count=0;for f in std::fs::read_dir(&self.results)?{
@@ -163,13 +226,13 @@ impl Local{
             if f.file_name()=="scheduler-editor.lock"||f.file_name()=="result-vault.v1"{continue;}
             count+=1;if count>=512{return Err("result capacity".into());}
         }
-        let material=self.vault.encode(&id,&raw)?;
+        let material=vault.encode(&id,&raw)?;
         let mut t=tempfile::NamedTempFile::new_in(&self.results)?;t.write_all(&material)?;t.as_file().sync_all()?;
-        t.persist_noclobber(self.results.join(self.vault.filename(&id))).map_err(|_|"result exists or publication failed")?;
+        t.persist_noclobber(self.results.join(vault.filename(&id))).map_err(|_|"result exists or publication failed")?;
         #[cfg(unix)] File::open(&self.results)?.sync_all()?;
         Ok(())
     }
-    async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<Option<[u8;32]>>{
+    async fn run<P:Progress>(&self,m:&ResolvedMessage,budget:u64,runtime:u64,progress:&mut P)->Result<(ResultRecord,Option<[u8;32]>)>{
         // Rehash the two executable inputs before each attempt. The model
         // hash remains the preflight pin; no claim of hostile writer safety.
         if verify_file(&self.c.probe,&self.c.probe_sha256)?!=self.probe||
@@ -256,18 +319,27 @@ impl Local{
             return Err("runtime pipes unavailable".into());
         };
         let mut out=output.take(MAX_OUTPUT+1);
-        let mut raw=Vec::new();
-        // Drain output concurrently with prompt write; timeout is not proof
-        // of child-tree exit. Any failure remains uncertain, never replay.
-        let result=tokio::select!{
-            biased;
-            _=service_control::cancel_requested(self.control.as_deref(),&self.signal)=>None,
-            result=tokio::time::timeout(Duration::from_millis(runtime),async{
-            let write=async{input.write_all(m.text().as_bytes()).await?;input.shutdown().await?;drop(input);Ok::<(),std::io::Error>(())};
-            let read=async{out.read_to_end(&mut raw).await?;if raw.len() as u64>MAX_OUTPUT{return Err(std::io::Error::other("output cap"));}Ok(())};
-            tokio::try_join!(write,read)?;
-            child.wait().await
-        })=>Some(result),
+        let mut raw=Zeroizing::new(Vec::new());
+        // Keep I/O pinned while heartbeat commits; never cancel a CAS future.
+        let result={
+            let io=tokio::time::timeout(Duration::from_millis(runtime),async{
+                let write=async{input.write_all(m.text().as_bytes()).await?;input.shutdown().await?;drop(input);Ok::<(),std::io::Error>(())};
+                let read=async{out.read_to_end(&mut raw).await?;if raw.len() as u64>MAX_OUTPUT{return Err(std::io::Error::other("output cap"));}Ok(())};
+                tokio::try_join!(write,read)?;child.wait().await
+            });
+            tokio::pin!(io);
+            let timer=tokio::time::sleep(Duration::from_secs(4));tokio::pin!(timer);
+            loop{
+                tokio::select!{
+                    biased;
+                    _=service_control::cancel_requested(self.control.as_deref(),&self.signal)=>break None,
+                    result=&mut io=>break Some(result),
+                    _=&mut timer,if progress.enabled()=>{
+                        if progress.beat().await.is_err(){break None;}
+                        timer.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(4));
+                    }
+                }
+            }
         };
         let status=match result{
             Some(Ok(Ok(s)))=>s,
@@ -307,8 +379,8 @@ impl Local{
         // succeeded. Not proof against arbitrary descendants or hostile binary.
         if !status.success(){return Err("runtime completion uncertain".into());}
         if now()?>deadline{return Err("runtime completed outside approval".into());}
-        let r=decode(&raw,m,budget,u64::from(c.max_output))?;self.publish(&r)?;
-        Ok(release_evidence)
+        let r=decode(&raw,m,budget,u64::from(c.max_output))?;
+        Ok((r,release_evidence))
     }
 }
 impl Executor for Local{
@@ -329,8 +401,8 @@ impl Executor for Local{
         Ok(())
     }
     async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
-        match self.run(&message,max_tokens,runtime_ms).await{
-            Ok(_release_evidence)=>Execution::Completed,
+        match self.run(&message,max_tokens,runtime_ms,&mut NoProgress).await.and_then(|(r,_)|self.publish(&r)){
+            Ok(())=>Execution::Completed,
             Err(_) if !matches!(service_control::stop(self.control.as_deref(),&self.signal),Ok(Stop::None|Stop::Drain))=>Execution::CancelledUncertain,
             Err(_)=>Execution::Uncertain,
         }
@@ -339,6 +411,7 @@ impl Executor for Local{
 pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,config:&Path,sha:&str)->Result<()>{
     let signals=Signals::register()?;
     let (c,_)=read_config(config,Some(sha))?;
+    if c.controlled.is_some(){return Err("use serve-controlled-local for controlled profile".into());}
     let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
     let root=Root::lock(root)?;
     // Read-only preflight BEFORE creating session or modifying checkpoint.
@@ -398,7 +471,7 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     #[cfg(any(windows,target_os="linux"))]
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
-        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault,scheduler_root:root.path.clone(),
+        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault:Some(vault),scheduler_root:root.path.clone(),
         #[cfg(target_os="linux")]
         fence,
     };
@@ -469,5 +542,107 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         if result.is_ok(){s.stage(Stage::Stopped,None)?;}
         else{let _=s.mark_failed();}
     }
+    result
+}
+
+/// Explicit single-occurrence foreground consumer; one-launch approval
+/// is bound to the exact configuration and journal root.
+pub(super) async fn serve_controlled(root:&Path,scope:Scope,messages:&Path,journal:&Path,config:&Path,sha:&str)->Result<()>{
+    let signals=Signals::register()?;
+    let (c,_)=read_config(config,Some(sha))?;
+    let profile=c.controlled.as_ref().ok_or("controlled profile required")?;
+    let due=profile.due_ms;let grant=profile.grant.clone();
+    let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
+    let root=Root::lock(root)?;
+    let msg=directory(messages)?;let journal_path=directory(journal)?;let dir=directory(&c.runtime_dir)?;
+    let ctl=c.control_dir.as_ref().map(|p|directory(p)).transpose()?;
+    let message_registry=super::message_registry(&root,&msg)?;
+    let result_registry=std::env::var_os("RUSTOLLAMA_SCHEDULER_TOMBSTONES").map(|p|directory(Path::new(&p))).transpose()?;
+    let mut roots=vec![root.path.as_path(),msg.as_path(),journal_path.as_path(),dir.as_path()];
+    for p in [&ctl,&message_registry,&result_registry].into_iter().flatten(){roots.push(p.as_path());}
+    for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct controlled roots required".into());}}}
+    let message_spec=c.message_key.as_ref().ok_or("sealed message key required")?;
+    let host_spec=c.result_key.as_ref().ok_or("journal key required")?;
+    let original_approval=c.approval_key.as_ref().ok_or("approval key required")?;
+    let approval_spec=KeySpec{path:original_approval.path.clone(),sha256:original_approval.sha256.clone()};
+    for spec in [message_spec,host_spec,&approval_spec,&profile.worker_key]{super::sealed_result::validate_key_location(spec,&roots)?;}
+    let host_key=super::sealed_result::key(host_spec,&roots)?;
+    let worker_key=super::sealed_result::key(&profile.worker_key,&roots)?;
+    let messages=sealed_message_store(&root,&msg,&scope,message_spec,false)?;
+    let journal=WorkerJournal::open(&journal_path,&scope,host_key,false).map_err(error)?;
+    let binding={
+        let mut conn=root.connect(false,true).await?;
+        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,&scope,&c).await?;
+        validate_binding(&c,&b,now()?)?;conn.close().await?;b
+    };
+    let cap=u64::from(c.context)+u64::from(c.max_output);
+    let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
+    #[cfg(target_os="linux")]
+    let fence=Some(super::linux_fence::Parent::prepare(c.cgroup_parent.as_ref().ok_or("cgroup required")?)?);
+    #[cfg(windows)]
+    {super::windows_fence::Fence::create()?;}
+    super::local_approval::authorize(&root,&scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,now()?,false)?;
+    let control=if let Some(p)=&ctl{Some(Arc::new(Session::create(&root.path,p,&scope,&c.job,sha,t)?))}else{None};
+    let result:Result<()>=async{
+        if let Some(s)=control.as_ref(){s.stage(Stage::Waiting,None)?;}
+        while now()?<due{
+            if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
+            let at=now()?;if at<t||at>=c.valid_until_ms{return Err("clock or approval expired".into());}
+            tokio::time::sleep(Duration::from_millis(due.saturating_sub(at).min(1000))).await;
+        }
+        if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
+        if now()?<t{return Err("clock moved backwards".into());}
+        if verify_file(&c.probe,&c.probe_sha256)?!=probe||verify_file(&c.server,&c.server_sha256)?!=server||
+            verify_file(&c.model,&c.model_sha256)?!=model{return Err("runtime pin changed".into());}
+        let mut conn=root.connect(false,false).await?;
+        let b=inspect_profile(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,&scope,&c).await?;
+        let at=now()?;validate_binding(&c,&b,at)?;
+        if b!=binding{return Err("controlled binding changed".into());}
+        super::local_approval::authorize(&root,&scope,Some(&approval_spec),sha,&c.binding_sha256,&msg,&journal_path,c.valid_until_ms,1,at,true)?;
+        let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.map_err(error)?,scope.clone(),at).await.map_err(error)?;
+        if !q.ready(&scope).map_err(error)?.iter().any(|(id,d)|id==&c.job&&*d==due){return Err("exact occurrence not ready".into());}
+        let mut random=[0_u8;16];getrandom::fill(&mut random).map_err(|_|"session randomness unavailable")?;
+        let clock=LocalClock{session:format!("{:x}",Sha256::digest(random)),start:std::time::Instant::now()};
+        let sample=clock.sample()?;
+        let claim=ClaimRequest{job:c.job.clone(),due_ms:due,worker:"local-controlled".into(),grant,
+            clock:sample.clone(),evidence:live()};
+        let req=q.broker_claim_request(&scope,&claim).map_err(error)?;
+        let f=q.broker_claim(&scope,claim,None,&messages,&exact_allow(&req),None).await.map_err(error)?;
+        let attempt:Result<()>=async{
+            let mut run=q.worker_begin_local(&scope,&f,&journal,worker_key,sample.wall_ms,c.valid_until_ms,cap).map_err(error)?;
+            let sample=clock.sample()?;
+            let req=q.broker_start_request(&scope,&f,&sample,live()).map_err(error)?;
+            let proof=run.local_proof(WorkerEvent::Ready).map_err(error)?;
+            let message=q.worker_start(&scope,&mut run,proof,&sample,live(),&messages,&exact_allow(&req),None).await.map_err(error)?;
+            let local=Local{c,probe,server,model,dir,results:journal_path.clone(),
+                control:control.clone(),signal:Arc::clone(&signals.flag),step_at:sample.wall_ms,vault:None,scheduler_root:root.path.clone(),
+                #[cfg(target_os="linux")] fence};
+            let (mut record,release)={
+                let mut progress=ControlledProgress{q:&mut q,run:&mut run,scope:&scope,clock:&clock};
+                local.run(&message,cap,binding.max_runtime_ms,&mut progress).await?
+            };
+            drop(message);
+            let evidence=release.ok_or("controlled run lacks live release observation")?;
+            let tokens=record.total_tokens;
+            let payload=Zeroizing::new(serde_json::to_vec(&record)?);
+            use zeroize::Zeroize;record.text.zeroize();
+            let payload_sha256=Sha256::digest(&payload).into();
+            let proof=run.local_proof(WorkerEvent::Result{tokens,payload_sha256}).map_err(error)?;
+            let sample=clock.sample()?;
+            q.worker_result(&scope,&mut run,proof,&sample,payload).await.map_err(error)?;
+            let req=q.worker_completion_request(&scope,&run,&sample,live(),evidence).map_err(error)?;
+            q.worker_complete(&scope,&mut run,&sample,live(),evidence,&exact_allow(&req),None).await.map_err(error)?;
+            output(&serde_json::json!({"state":"completed","fence":f,"result_in_worker_journal":true}))
+        }.await;
+        if let Err(err)=attempt{
+            if q.control_info(&scope,&f.lease.job).ok().and_then(|i|i.active)==Some(f.clone()){
+                let _=q.broker_lost(&scope,&f).await;
+            }
+            if let Some(s)=control.as_ref(){let _=s.stage(Stage::NeedsReview,Some(&f.lease));}
+            return Err(err);
+        }
+        drop(q);conn.close().await?;Ok(())
+    }.await;
+    if let Some(s)=control.as_ref(){if result.is_ok(){s.stage(Stage::Stopped,None)?;}else{let _=s.mark_failed();}}
     result
 }

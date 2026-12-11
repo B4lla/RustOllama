@@ -125,6 +125,24 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         }
         Ok(())
     }
+    pub(super) fn local_liveness_request(&self,scope:&Scope,f:&Fence,clock:&ClockSample,e:LiveEvidence,cap:u64)->Result<Request>{
+        let job=self.broker_fenced_job(scope,f)?;
+        if !matches!(job.target,Target::Local{..})||job.cost.is_some()||cap==0||cap>job.max_tokens||
+            !permits(&job,e)||clock.session!=f.session{return Err(BrokerError::Denied);}
+        exact_request(scope,&job,self.generation,"local-liveness",&(f,clock,e,cap))
+    }
+    pub(super) async fn local_liveness(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,e:LiveEvidence,cap:u64,
+        policy:&Policy,approval:Option<Approval>)->Result<()>{
+        self.broker_fenced_job(scope,f)?;
+        let permit=self.local_liveness_request(scope,f,clock,e,cap)
+            .and_then(|req|consume(policy,&req,approval,clock.wall_ms));
+        if let Err(err)=permit{self.worker_lost(scope,f).await?;return Err(err);}
+        if let Err(err)=self.controlled_local_liveness(scope,f,clock,e,cap).await{
+            if self.healthy().is_ok(){self.worker_lost(scope,f).await?;}
+            return Err(err.into());
+        }
+        Ok(())
+    }
     /// The host must verify its real result and release receipts before
     /// supplying this evidence. A valid policy is not proof of release.
     pub fn broker_completion_request(&self,scope:&Scope,f:&Fence,clock:&ClockSample,e:LiveEvidence,

@@ -144,3 +144,7 @@ API `scheduler::durable::worker_protocol`: host provisiona clave de sesión y di
 ## Stream y revisión de worker (ADR-121)
 
 `worker_transport::WorkerChannel` envuelve streams preestablecidos con cifrado, límites, dirección/seq y poison. No escucha conexiones ni aprovisiona identidades. `worker-checkpoint-review` y `worker-checkpoint-verify` comparan diario autenticado con checkpoint actual sin Restore, no autorizan reconciliación. El adaptador local devuelve digest de observación live de fence; integración controlada pendiente. Ver `docs/adr/121-scheduler-worker-stream-and-checkpoint-review.md`.
+
+## Ejecución local controlada (ADR-122)
+
+Preparar one-shot con `controlled-local-preview/apply`, inicializar `worker-journal-init`, configurar `controlled` con due_ms, grant y worker_key distinta, `result_key` como clave host de journal. Revisar configuración y emitir aprobación para MESSAGE_DIR/JOURNAL. `serve-controlled-local` requiere fence físico y aprobación de lanzamiento, espera una ocurrencia, conserva resultado cifrado en journal. Liveness local no mide tokens; uso real final obligatorio. No integración producto ni pruebas físicas. Ver ADR-122.

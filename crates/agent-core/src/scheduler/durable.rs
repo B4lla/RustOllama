@@ -25,6 +25,8 @@ pub mod broker_dispatch;
 pub mod worker_protocol;
 #[cfg(feature="scheduler-lab-operator")]
 pub mod worker_transport;
+#[cfg(feature="scheduler-lab-operator")]
+pub mod local_setup;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod recovery;
 
@@ -445,6 +447,10 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     }
     pub async fn controlled_start(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence)->Result<(),DurableError>{
         self.transition(Operation::ControlledStart,|q|q.controlled_start(scope,f,clock,evidence)).await
+    }
+    #[cfg(feature="scheduler-lab-operator")]
+    async fn controlled_local_liveness(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence,cap:u64)->Result<(),DurableError>{
+        self.transition(Operation::ControlledHeartbeat,|q|q.controlled_local_liveness(scope,f,clock,evidence,cap)).await
     }
     pub async fn controlled_heartbeat(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence,usage:TokenUsage)->Result<(),DurableError>{
         self.transition(Operation::ControlledHeartbeat,|q|q.controlled_heartbeat(scope,f,clock,evidence,usage)).await

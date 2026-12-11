@@ -325,6 +325,25 @@ impl Scheduler {
         a.tokens=tokens;a.heartbeat_until=deadline;
         Ok(())
     }
+    /// Local pinned runtime: full reservation charged before Start.
+    /// Liveness is NOT measured usage. Never available to providers.
+    #[cfg(feature="scheduler-lab-operator")]
+    pub(super) fn controlled_local_liveness(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,
+        evidence:LiveEvidence,cap:u64)->Result<(),Error>{
+        if self.observe_control(scope,f,clock)?!=State::Running{return Err(Error::State);}
+        let e=self.jobs.get(&f.lease.job).ok_or(Error::Missing)?;
+        if self.shared.is_some()||!matches!(e.job.target,Target::Local{..})||e.job.cost.is_some()||
+            cap==0||cap>e.job.max_tokens||evidence.effect!=Effect::ModelOnly||evidence.interactive_waiting{
+            self.request_cancel(f);return Err(Error::Denied);
+        }
+        let auth=match self.fresh_auth(scope,f,evidence){
+            Ok(a)=>a,Err(err)=>{self.request_cancel(f);return Err(err);}
+        };
+        let deadline=clock.monotonic_ms.checked_add(LEASE_MS).ok_or(Error::Clock)?;
+        self.renew_inner(scope,&f.lease,LEASE_MS,&auth)?;
+        let a=self.jobs.get_mut(&f.lease.job).and_then(|e|e.control.as_mut()).and_then(|c|c.active.as_mut()).ok_or(Error::State)?;
+        a.heartbeat_until=deadline;Ok(())
+    }
     /// Relative monotonic timer hint for this host session, not a timer.
     pub fn heartbeat_due(&self,scope:&Scope,f:&Fence)->Result<u64,Error>{
         self.check(scope)?;self.exact_fence(f)?;

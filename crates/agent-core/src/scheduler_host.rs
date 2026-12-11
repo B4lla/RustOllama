@@ -18,6 +18,8 @@ mod vault_rotation;
 mod history_audit;
 #[path="bin/scheduler_probe/worker_review.rs"]
 mod worker_review;
+#[path="bin/scheduler_probe/controlled_setup.rs"]
+mod controlled_setup;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
@@ -86,6 +88,10 @@ scheduler-probe approval-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_
 scheduler-probe approval-issue ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-issue
 scheduler-probe approval-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA
 scheduler-probe approval-revoke ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA --confirm-revoke
+scheduler-probe controlled-local-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json
+scheduler-probe controlled-local-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SETUP.json GENERATION REVIEW_SHA --confirm-controlled-setup
+scheduler-probe worker-journal-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA --confirm-empty-journal
+scheduler-probe serve-controlled-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR JOURNAL CONFIG.json CONFIG_SHA --confirm-controlled-local
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
 scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
 scheduler-probe service-request ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR SESSION_SHA drain|cancel --confirm-stop
@@ -522,6 +528,23 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("approval-revoke",[sha,c]) if c=="--confirm-revoke"=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_approval::status(&root,&scope,sha,true)?;
+        },
+        ("controlled-local-preview",[setup])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::setup(&root,&scope,Path::new(setup),None).await?;
+        },
+        ("controlled-local-apply",[setup,g,review,c]) if c=="--confirm-controlled-setup"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            controlled_setup::setup(&root,&scope,Path::new(setup),Some((n(g)?,review))).await?;
+        },
+        ("worker-journal-init",[journal,key,sha,c]) if c=="--confirm-empty-journal"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            controlled_setup::init_journal(&root,&scope,Path::new(journal),&spec).await?;
+        },
+        ("serve-controlled-local",[messages,journal,config,sha,c]) if c=="--confirm-controlled-local"=>{
+            digest(sha)?;
+            local_dispatch::serve_controlled(Path::new(&a[1]),scope,Path::new(messages),Path::new(journal),Path::new(config),sha).await?;
         },
         ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
             digest(sha)?;

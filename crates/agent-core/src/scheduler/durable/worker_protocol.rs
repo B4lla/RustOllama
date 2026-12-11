@@ -60,7 +60,7 @@ pub struct WorkerTicket{
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
-pub enum WorkerEvent{Ready,Heartbeat{tokens:u64},Result{tokens:u64,payload_sha256:[u8;32]}}
+pub enum WorkerEvent{Ready,Heartbeat{tokens:u64},LocalLiveness{reserved_cap:u64},Result{tokens:u64,payload_sha256:[u8;32]}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frame{ticket:WorkerTicket,sequence:u64,event:WorkerEvent}
@@ -88,6 +88,8 @@ impl WorkerProof{
 struct Intent{
     version:u32,scope:ScopeWire,fence:Fence,ticket:WorkerTicket,
     job_sha256:[u8;32],worker_key_sha256:[u8;32],generation:u64,max_tokens:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    local_cap:Option<u64>,
 }
 fn attempt_id(scope:&ScopeWire,f:&Fence)->Result<[u8;32]>{
     Ok(hash(&bytes(&("rustollama-worker-attempt-v1",scope,f))?))
@@ -245,7 +247,10 @@ impl WorkerJournal{
             match event.proof.frame.event{
                 WorkerEvent::Ready if seq==1=>{},
                 WorkerEvent::Heartbeat{tokens:n} if seq>1&&result.is_none()&&n>=tokens&&n<=intent.max_tokens=>tokens=n,
-                WorkerEvent::Result{tokens:n,payload_sha256} if seq>1&&result.is_none()&&n>=tokens&&n<=intent.max_tokens=>{
+                WorkerEvent::LocalLiveness{reserved_cap} if seq>1&&result.is_none()&&
+                    reserved_cap>0&&reserved_cap<=intent.max_tokens&&intent.local_cap==Some(reserved_cap)=>{},
+                WorkerEvent::Result{tokens:n,payload_sha256} if seq>1&&result.is_none()&&n>=tokens&&n<=intent.max_tokens&&
+                    intent.local_cap.is_none_or(|cap|n<=cap)=>{
                     tokens=n;result=Some(payload_sha256);
                 },
                 _=>return Err(WorkerError::Conflict),
@@ -292,10 +297,15 @@ pub struct WorkerRun<'a>{
 }
 impl WorkerRun<'_>{
     pub fn ticket(&self)->&WorkerTicket{&self.intent.ticket}
+    /// Trusted same-process adapter, not an independent remote peer.
+    pub(crate) fn local_proof(&self,event:WorkerEvent)->Result<WorkerProof>{
+        if self.intent.local_cap.is_none(){return Err(WorkerError::Denied);}
+        WorkerProof::sign(&self.intent.ticket,self.next,event,&self.key)
+    }
     /// Creates a host stream exactly once, while still Claimed. The
     /// endpoint cannot reopen or resume a stream with this run.
     pub fn host_channel<T>(&mut self,stream:T)->Result<super::worker_transport::WorkerChannel<T>>{
-        if self.stage!=Stage::Claimed||self.channel_issued{return Err(WorkerError::Denied);}
+        if self.stage!=Stage::Claimed||self.channel_issued||self.intent.local_cap.is_some(){return Err(WorkerError::Denied);}
         self.channel_issued=true;
         Ok(super::worker_transport::WorkerChannel::host(stream,self.intent.ticket.clone(),
             self.intent.fence.lease.clone(),self.intent.job_sha256,Zeroizing::new(*self.key)))
@@ -325,13 +335,37 @@ impl<S:CheckpointStore> DurableScheduler<S>{
     /// No resume constructor: after loss use broker_lost and recovery review.
     pub fn worker_begin<'a>(&self,scope:&Scope,f:&Fence,journal:&'a WorkerJournal,
         key:Zeroizing<[u8;32]>,now:u64,expires_ms:u64)->Result<WorkerRun<'a>>{
+        self.worker_begin_inner(scope,f,journal,key,now,expires_ms,None)
+    }
+    pub(crate) fn worker_begin_local<'a>(&self,scope:&Scope,f:&Fence,journal:&'a WorkerJournal,
+        key:Zeroizing<[u8;32]>,now:u64,expires_ms:u64,cap:u64)->Result<WorkerRun<'a>>{
+        let job=self.broker_fenced_job(scope,f)?;
+        if !matches!(job.target,crate::scheduler::Target::Local{..})||job.cost.is_some()||cap==0||cap>job.max_tokens{
+            return Err(WorkerError::Denied);
+        }
+        self.worker_begin_inner(scope,f,journal,key,now,expires_ms,Some(cap))
+    }
+    fn worker_begin_inner<'a>(&self,scope:&Scope,f:&Fence,journal:&'a WorkerJournal,
+        key:Zeroizing<[u8;32]>,now:u64,expires_ms:u64,local_cap:Option<u64>)->Result<WorkerRun<'a>>{
         let job=self.broker_fenced_job(scope,f)?;
         if journal.scope!=ScopeWire::from(scope)||self.state(scope,&f.lease.job,f.lease.due_ms)?!=State::Claimed||
             hash(&key[..])==hash(&journal.key[..])||expires_ms<=now||expires_ms>job.expires_ms{return Err(WorkerError::Denied);}
+        if local_cap.is_some(){
+            let fingerprint=hash(&key[..]);
+            for item in fs::read_dir(&journal.root)?{
+                let item=item?;let name=item.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+                if name.starts_with("attempt-")&&name.ends_with("-intent.json"){
+                    let raw=messages::read_bytes(&item.path(),MAX_RECORD)?;
+                    let prior:Signed<Intent>=serde_json::from_slice(&raw).map_err(|_|WorkerError::Invalid)?;
+                    prior.verify("rustollama-worker-intent-v1",&journal.key)?;
+                    if prior.body.worker_key_sha256==fingerprint{return Err(WorkerError::Conflict);}
+                }
+            }
+        }
         let attempt=attempt_id(&journal.scope,f)?;
         let ticket=WorkerTicket{attempt,challenge:randomness()?,worker:f.lease.worker.clone(),session:f.session.clone(),expires_ms};
         let intent=Intent{version:1,scope:journal.scope.clone(),fence:f.clone(),ticket,
-            job_sha256:hash(&bytes(&job)?),worker_key_sha256:hash(&key[..]),generation:self.generation()?,max_tokens:job.max_tokens};
+            job_sha256:hash(&bytes(&job)?),worker_key_sha256:hash(&key[..]),generation:self.generation()?,max_tokens:job.max_tokens,local_cap};
         journal.write(&attempt,"intent.json","rustollama-worker-intent-v1",&intent)?;
         Ok(WorkerRun{journal,intent,key,next:1,stage:Stage::Claimed,tokens:0,last_ms:now,result:None,channel_issued:false})
     }
@@ -363,6 +397,22 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         self.broker_heartbeat(scope,&run.intent.fence,clock,e,TokenUsage::Known(tokens),policy,approval).await?;
         run.tokens=tokens;run.stage=Stage::Running;Ok(())
     }
+    pub(crate) fn worker_local_liveness_request(&self,scope:&Scope,run:&WorkerRun<'_>,clock:&ClockSample,e:LiveEvidence)->Result<Request>{
+        let cap=run.intent.local_cap.ok_or(WorkerError::Denied)?;
+        let proof=run.local_proof(WorkerEvent::LocalLiveness{reserved_cap:cap})?;
+        run.check(scope,clock,&proof,Stage::Running)?;
+        Ok(self.local_liveness_request(scope,&run.intent.fence,clock,e,cap)?)
+    }
+    pub(crate) async fn worker_local_liveness(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,clock:&ClockSample,e:LiveEvidence,
+        policy:&Policy,approval:Option<Approval>)->Result<()>{
+        let cap=run.intent.local_cap.ok_or(WorkerError::Denied)?;
+        let proof=run.local_proof(WorkerEvent::LocalLiveness{reserved_cap:cap})?;
+        run.check(scope,clock,&proof,Stage::Running)?;
+        if let Err(err)=run.record(proof,clock.wall_ms){self.worker_uncertain(scope,run).await?;return Err(err);}
+        run.stage=Stage::Uncertain;
+        self.local_liveness(scope,&run.intent.fence,clock,e,cap,policy,approval).await?;
+        run.stage=Stage::Running;Ok(())
+    }
     /// A frame binds payload hash and cumulative usage. Encrypt and
     /// authenticate persisted bytes before allowing completion review.
     pub async fn worker_result(&mut self,scope:&Scope,run:&mut WorkerRun<'_>,proof:WorkerProof,
@@ -372,7 +422,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         let WorkerEvent::Result{tokens,payload_sha256}=&proof.frame.event else{return Err(WorkerError::Conflict);};
         let (tokens,payload_sha256)=(*tokens,*payload_sha256);
         if self.state(scope,&run.intent.fence.lease.job,run.intent.fence.lease.due_ms)?!=State::Running||
-            tokens<run.tokens||tokens>run.intent.max_tokens||hash(&payload)!=payload_sha256{
+            tokens<run.tokens||tokens>run.intent.max_tokens||run.intent.local_cap.is_some_and(|cap|tokens>cap)||hash(&payload)!=payload_sha256{
             self.worker_uncertain(scope,run).await?;return Err(WorkerError::Denied);
         }
         let persisted=(||{
