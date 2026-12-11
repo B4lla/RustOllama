@@ -15,7 +15,7 @@ pub struct Rules {
     base: Hash,
     prefixes: Vec<LogicalPath>,
 }
-fn covered(prefix: &LogicalPath, path: &LogicalPath) -> bool {
+pub(super) fn covered(prefix: &LogicalPath, path: &LogicalPath) -> bool {
     if prefix.root != path.root { return false; }
     let p = prefix.relative.to_ascii_lowercase();
     let value = path.relative.to_ascii_lowercase();
@@ -102,7 +102,7 @@ impl<S: BlobSource> BlobSource for Combined<'_, S> {
     }
 }
 
-fn classify(bytes: &[u8]) -> (Encoding, LineEndings) {
+pub(super) fn classify(bytes: &[u8]) -> (Encoding, LineEndings) {
     if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return (Encoding::Binary, LineEndings::Unknown);
     }

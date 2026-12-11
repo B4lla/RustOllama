@@ -82,6 +82,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Snapshot/overlay F19c | Copia temporal multi-root desde BlobSource scoped; verificación de bytes, metadata, inventario y permisos Unix | 6 pruebas escritas, no ejecutadas; fuente CAS, publicación, sandbox, ACL Windows y retención pendientes |
 | Retorno de cambios F19c | Captura de overlay, exclusiones, bundle por lease, three-way y candidato físico aprobado | 6 pruebas escritas, no ejecutadas; transporte, aplicación a head y sandbox pendientes |
 | Head durable / ingress F19c | Registro versionado, compare-and-swap, recovery reautorizado y contrato BlobSink con pin/recibos | 4 pruebas escritas, no ejecutadas; Unix fsync, CAS real, F01 jobs, crash, Windows pendientes |
+| Captura fuente F04b/F19c | Roots autorizadas, rescan doble, exclusiones, revisión/delta/no-op y blobs nuevos | 4 pruebas escritas, no ejecutadas; watcher, integración F04 y publicación pendientes |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.

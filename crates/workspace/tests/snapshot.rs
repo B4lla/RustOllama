@@ -301,3 +301,68 @@ fn journal_rejects_corruption_wrong_scope_and_modified_snapshot() {
     let mut raw=ok(fs::read(&path)); raw[40]^=1; ok(fs::write(&path,raw));
     assert!(matches!(Journal::open(control.path(),scope(),stage.node),Err(JournalError::Corrupt)));
 }
+
+#[test]
+fn source_capture_initial_incremental_and_unchanged_without_git() {
+    use snapshot::source::Source as LocalSource;
+    let a=dir(); let b=dir();
+    ok(fs::write(a.path().join("a"),b"abc"));
+    ok(fs::write(a.path().join("b"),b"abc"));
+    ok(fs::write(a.path().join(".env"),b"secret"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),a.path().to_path_buf()),("empty".into(),b.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));
+    assert_eq!(first.revision().sequence(),1);
+    assert_eq!(first.revision().manifest().files().count(),2);
+    assert_eq!(first.excluded_entries(),1);
+    assert_eq!(ok(first.new_blob(&scope(),hash(b"abc"))),Some(b"abc".as_slice()));
+    assert_eq!(ok(first.new_blob(&scope(),hash(b"secret"))),None);
+    let same=ok(source.capture(Some(first.revision()),[21;32],true));
+    assert!(same.unchanged());
+    assert_eq!(same.revision(),first.revision());
+    assert_eq!(ok(same.new_blob(&scope(),hash(b"abc"))),None);
+    ok(fs::write(a.path().join("a"),b"new"));
+    ok(fs::remove_file(a.path().join("b")));
+    let next=ok(source.capture(Some(first.revision()),[22;32],true));
+    assert_eq!(next.revision().sequence(),2);
+    assert_eq!(next.delta().map(|d|d.changes.len()),Some(2));
+    assert_eq!(ok(next.new_blob(&scope(),hash(b"new"))),Some(b"new".as_slice()));
+    assert_eq!(ok(next.new_blob(&scope(),hash(b"abc"))),None);
+}
+#[test]
+fn source_scope_and_policy_changes_are_not_implicit() {
+    use snapshot::source::Source as LocalSource;
+    let a=dir();
+    ok(fs::write(a.path().join("a"),b"abc"));
+    let roots=BTreeMap::from([("code".into(),a.path().to_path_buf())]);
+    assert!(matches!(LocalSource::open(scope(),roots.clone(),vec![],false),Err(SnapshotError::Protocol(Error::Scope))));
+    let source=ok(LocalSource::open(scope(),roots.clone(),vec![],true));
+    assert!(matches!(source.capture(None,[20;32],false),Err(SnapshotError::Protocol(Error::Evidence))));
+    let base=ok(source.capture(None,[20;32],true));
+    let exclude=ok(LocalSource::open(scope(),roots.clone(),vec![Path{root:"code".into(),relative:"a".into()}],true));
+    assert!(matches!(exclude.capture(Some(base.revision()),[21;32],true),Err(SnapshotError::Protocol(Error::Conflict))));
+    let different=ok(LocalSource::open(Scope{project:[99;32],..scope()},roots,vec![],true));
+    assert!(matches!(different.capture(Some(base.revision()),[21;32],true),Err(SnapshotError::Protocol(Error::Scope))));
+}
+#[test]
+fn source_rejects_overlapping_roots_and_oversized_files() {
+    use snapshot::source::Source as LocalSource;
+    let a=dir();
+    let child=a.path().join("child"); ok(fs::create_dir(&child));
+    assert!(matches!(LocalSource::open(scope(),BTreeMap::from([("code".into(),a.path().to_path_buf()),("child".into(),child)]),vec![],true),Err(SnapshotError::Protocol(Error::Conflict))));
+    ok(fs::write(a.path().join("large"),vec![0;ai_workspace::MAX_FILE+1]));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),a.path().to_path_buf())]),vec![],true));
+    assert!(matches!(source.capture(None,[20;32],true),Err(SnapshotError::Storage(ai_workspace::Error::Limit))));
+}
+#[cfg(unix)]
+#[test]
+fn source_refuses_links_instead_of_inferring_deletion() {
+    use snapshot::source::Source as LocalSource;
+    use std::os::unix::fs::symlink;
+    let a=dir(); let b=dir();
+    let file=a.path().join("a"); let outside=b.path().join("outside");
+    ok(fs::write(&file,b"abc")); ok(fs::write(&outside,b"secret"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),a.path().to_path_buf())]),vec![],true));
+    let base=ok(source.capture(None,[20;32],true));
+    ok(fs::remove_file(&file)); ok(symlink(&outside,&file));
+    assert!(matches!(source.capture(Some(base.revision()),[21;32],true),Err(SnapshotError::Storage(ai_workspace::Error::UnsafePath))));
+}
