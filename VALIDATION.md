@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Vista de estado durable de delegaciones
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 27 del daemon y cuatro opt-in con llama.cpp y GGUF sintético. Formato de archivos modificados, Clippy estricto y build correctos. La CLI devuelve 34 runs en dos páginas sin duplicados, rechaza ámbito ajeno y registros contradictorios; los casos GGUF distinguen recibo parcial, archivo completo y salida física sin resultado, sin mostrar prompts, contenido, evidencias ni desafíos. [Uso y reproducción](docs/adr/f15-delegation-status.md). No se acredita UI, telemetría continua, Windows ni remoto.
+
 ## PR-12 — Conciliación manual después de cambio de arranque
 
 Linux, Rust 1.85.1: 51 pruebas de núcleo, 26 del daemon y cuatro opt-in con llama.cpp y GGUF sintético; comprobación de formato, Clippy estricto y build correctos. La prueba de caída usa un supervisor y un bridge reales, después cambia la identidad de arranque guardada en el fixture para validar la CLI sin reiniciar el equipo. Otro proceso confirma el intento exacto; se rechazan una confirmación obsoleta o incompleta, un ámbito ajeno y un recibo alterado. Otra tarea usa la plaza recuperada y genera; la original no se repite ni añade historial. [Comandos y límites](docs/adr/f15-reboot-reconciliation.md). No se acredita un reinicio físico ni integración Windows/remota.

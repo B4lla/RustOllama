@@ -25,6 +25,7 @@ use std::{
 };
 
 mod process;
+mod status;
 use process::{Observation, ProcessPair};
 
 const DATA: &str = "agent-catalog.v1.json";
@@ -44,6 +45,7 @@ const HELP: &str = "ai-daemon lab-agent-catalog init <private-dir> <owner> <work
 ai-daemon lab-agent-catalog show <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog history <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog recovery <private-dir> <owner> <workspace> <project> <chat>
+ai-daemon lab-agent-catalog status <private-dir> <owner> <workspace> <project> <chat> [--after <run-key> | --run <run-key>]
 ai-daemon lab-agent-catalog reconcile-reboot <private-dir> <owner> <workspace> <project> <chat> <challenge> --confirm-previous-host-stopped
 ai-daemon lab-agent-catalog create|update <private-dir> <owner> <workspace> <project> <chat> <expected-revision>
 ai-daemon lab-agent-catalog remove <private-dir> <owner> <workspace> <project> <chat> <expected-revision> <agent-id> --confirm
@@ -770,6 +772,7 @@ enum Change {
     Show,
     History,
     Recovery,
+    Status(status::Query),
     ReconcileReboot(String),
     Create(u64, AgentProfile),
     Update(u64, AgentProfile),
@@ -804,6 +807,13 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
         (Some("show"), []) => Change::Show,
         (Some("history"), []) => Change::History,
         (Some("recovery"), []) => Change::Recovery,
+        (Some("status"), []) => Change::Status(status::Query::Index(None)),
+        (Some("status"), [flag, key]) if flag == "--after" => {
+            Change::Status(status::Query::Index(Some(status::key(key)?)))
+        }
+        (Some("status"), [flag, key]) if flag == "--run" => {
+            Change::Status(status::Query::Run(status::key(key)?))
+        }
         (Some("reconcile-reboot"), [challenge, flag])
             if flag == "--confirm-previous-host-stopped" =>
         {
@@ -868,6 +878,10 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
                 "{}",
                 serde_json::to_string(&view).map_err(|_| Error::Invalid)?
             );
+            return Ok(true);
+        }
+        Change::Status(query) => {
+            status::print(dir, uid, &scope, query)?;
             return Ok(true);
         }
         Change::ReconcileReboot(challenge) => {

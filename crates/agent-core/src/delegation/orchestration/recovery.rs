@@ -32,6 +32,14 @@ impl DispatchIntent {
         self.run_key
     }
 
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
     pub fn task(&self) -> &str {
         &self.task
     }

@@ -539,6 +539,74 @@ fn recovery(dir: &Path) -> Result<Value, Box<dyn Error>> {
     )?)?)?)
 }
 
+fn catalog_status(dir: &Path, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_str(&good(result(
+        dir, "status", "owner", args, None,
+    )?)?)?)
+}
+
+#[test]
+fn status_is_paginated_scoped_and_contains_only_archive_metadata() -> TestResult {
+    use ai_daemon::agent_catalog::record_history;
+    use std::collections::BTreeSet;
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    good(result(dir, "init", "owner", &[], None)?)?;
+    assert_eq!(
+        catalog_status(dir, &[])?,
+        serde_json::json!({
+            "version": 1, "view": "index", "runs": [], "next_after": null
+        })
+    );
+    let scope = host_scope()?;
+    for epoch in 1..=34 {
+        record_history(dir, &scope, &capture(epoch, 10)?)?;
+    }
+    let history_path = dir.join("delegation-history.v1.json");
+    let before = fs::read(&history_path)?;
+    let first = catalog_status(dir, &[])?;
+    let cursor = first["next_after"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing cursor"))?;
+    let second = catalog_status(dir, &["--after", cursor])?;
+    assert_eq!(first["runs"].as_array().map(Vec::len), Some(32));
+    assert_eq!(second["runs"].as_array().map(Vec::len), Some(2));
+    assert!(second["next_after"].is_null());
+    let keys: BTreeSet<_> = [&first, &second]
+        .into_iter()
+        .filter_map(|view| view["runs"].as_array())
+        .flatten()
+        .filter_map(|row| row["run_key"].as_str())
+        .collect();
+    assert_eq!(keys.len(), 34);
+    assert_eq!(keys.iter().nth(31).copied(), Some(cursor));
+    assert!(catalog_status(dir, &["--run", &"f".repeat(64)])?["run"].is_null());
+    assert!(
+        !result(dir, "status", "other-owner", &["--run", cursor], None)?
+            .status
+            .success()
+    );
+    assert!(
+        !result(dir, "status", "owner", &["--after", "malformed"], None)?
+            .status
+            .success()
+    );
+    let detail = catalog_status(dir, &["--run", cursor])?;
+    assert_eq!(detail["run"]["fully_archived"], true);
+    assert_eq!(detail["run"]["recorded_tasks"], 1);
+    assert_eq!(
+        detail["run"]["tasks"][0],
+        serde_json::json!({
+            "task": "task", "agent": "reader", "node": null, "token_budget": 10,
+            "reported_tokens": null, "outcome": "cancelled", "process": null, "source": "archive"
+        })
+    );
+    assert_eq!(fs::read(&history_path)?, before);
+    assert!(!dir.join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
 #[test]
 fn intent_recovery_child_fixture() -> TestResult {
     let Some(dir) = std::env::var_os("RUSTOLLAMA_F15_TEST_RECOVERY_DIR") else {
@@ -654,8 +722,35 @@ fn only_history_with_the_exact_dispatch_accounts_for_an_intent() -> TestResult {
     ));
     assert_eq!(recovery(dir)?["terminal_intents"], 0);
     assert!(original.seal_history(&scope, &parent).is_err());
+    let index = catalog_status(dir, &[])?;
+    let key = index["runs"][0]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    assert_eq!(index["runs"][0]["terminal_tasks"], 0);
+    let status = catalog_status(dir, &["--run", key])?;
+    assert_eq!(status["run"]["tasks"][0]["source"], "dispatch_intent");
+    assert!(status["run"]["tasks"][0]["outcome"].is_null());
+    assert!(status["run"]["tasks"][0]["reported_tokens"].is_null());
+    assert!(status["run"]["tasks"][0]["process"].is_null());
+    assert!(!status.to_string().contains("fingerprint"));
     let closed = finalize(original, dispatch)?;
     record_history(dir, &scope, &closed)?;
+    let history = dir.join("delegation-history.v1.json");
+    let original = fs::read(&history)?;
+    let mut conflicting: Value = serde_json::from_slice(&original)?;
+    conflicting["runs"][0]["tasks"][0]["token_budget"] = serde_json::json!(42);
+    fs::write(&history, serde_json::to_vec(&conflicting)?)?;
+    assert!(!result(dir, "status", "owner", &[], None)?.status.success());
+    assert!(
+        !result(dir, "status", "owner", &["--run", key], None)?
+            .status
+            .success()
+    );
+    fs::write(&history, original)?;
+    let status = catalog_status(dir, &["--run", key])?;
+    assert_eq!(status["run"]["fully_archived"], true);
+    assert_eq!(status["run"]["tasks"][0]["outcome"], "cancelled");
+
     let view = recovery(dir)?;
     assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(0));
     assert_eq!(view["terminal_intents"], 1);
@@ -1662,6 +1757,20 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
     agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
     agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
     assert_eq!(recovery(dir.path())?["terminal_intents"], 1);
+    let key_index = catalog_status(dir.path(), &[])?;
+    let key = key_index["runs"][0]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    assert_eq!(key_index["runs"][0]["fully_archived"], false);
+    let task_status = catalog_status(dir.path(), &["--run", key])?;
+    assert_eq!(task_status["run"]["tasks"][0]["source"], "task_receipt");
+    assert_eq!(task_status["run"]["tasks"][0]["reported_tokens"], 8);
+    assert!(
+        task_status["run"]["tasks"][0]
+            .get("result_evidence")
+            .is_none()
+    );
+    assert!(task_status["run"]["tasks"][0].get("artifact").is_none());
 
     // Check that an altered receipt is rejected instead of releasing the node.
     let journal = dir.path().join("dispatch-intents.v1.json");
@@ -1735,6 +1844,20 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
     fs::write(&journal, original)?;
     agent_catalog::record_history(dir.path(), &live.session.scope, &sealed)?;
     assert_eq!(recovery(dir.path())?["terminal_intents"], 2);
+    let task_status = catalog_status(dir.path(), &["--run", key])?;
+    assert_eq!(task_status["run"]["fully_archived"], true);
+    assert_eq!(task_status["run"]["recorded_tasks"], 2);
+    assert_eq!(task_status["run"]["terminal_tasks"], 2);
+    for task in task_status["run"]["tasks"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("no tasks"))?
+    {
+        assert_eq!(task["source"], "archive");
+        assert_eq!(task["reported_tokens"], 8);
+        assert!(task.get("result_evidence").is_none());
+        assert!(task.get("artifact").is_none());
+    }
+
     Ok(())
 }
 
@@ -1948,6 +2071,17 @@ async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> 
     let attested = fs::read(&journal)?;
     assert_eq!(good(confirm()?)?.trim(), "operator_attested_exit");
     assert_eq!(fs::read(&journal)?, attested);
+    let idx = catalog_status(dir, &[])?;
+    let key = idx["runs"][0]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let projection = catalog_status(dir, &["--run", key])?;
+    assert_eq!(
+        projection["run"]["tasks"][0]["process"],
+        "operator_attested_exit"
+    );
+    assert!(projection["run"]["tasks"][0]["outcome"].is_null());
+    assert!(!projection.to_string().contains("reboot_challenge"));
     let status = recovery(dir)?;
     assert_eq!(
         status["local_processes"][0]["state"],
