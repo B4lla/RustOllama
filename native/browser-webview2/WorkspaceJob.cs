@@ -77,6 +77,16 @@ internal sealed class WorkspaceJob : IDisposable
         }
     }
 
+    // Membership is checked using a retained process handle, not a parent PID
+    // heuristic or runtime executable name. Descendants must remain in this job.
+    internal bool Contains(Process candidate)
+    {
+        if (candidate.HasExited || candidate.SafeHandle.IsInvalid) return false;
+        if (!IsProcessInJob(candidate.SafeHandle, job, out bool member))
+            return false;
+        return member && !candidate.HasExited;
+    }
+
     internal bool Stop()
     {
         var clock = Stopwatch.StartNew();
@@ -246,6 +256,9 @@ internal sealed class WorkspaceJob : IDisposable
     private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern bool TerminateProcess(SafeFileHandle process, uint exitCode);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool IsProcessInJob(SafeProcessHandle process, SafeFileHandle job,
+        [MarshalAs(UnmanagedType.Bool)] out bool result);
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern uint WaitForSingleObject(SafeFileHandle handle, uint timeout);
 }

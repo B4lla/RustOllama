@@ -34,25 +34,29 @@ internal static class WorkspaceLaunch
             int result = 1;
             try
             {
-                using var server = Process.GetProcessById(job.Pid);
-                long started = server.StartTime.ToUniversalTime().Ticks;
-                while (watch.Elapsed < Startup && !job.Exited && !owner.IsCompleted)
+                while (watch.Elapsed < Startup && !owner.IsCompleted)
                 {
-                    if (LoopbackOwner.Listener((uint)job.Pid, review.Port) && !job.Exited)
+                    using var server = FindOwnedListener(job, review.Port);
+                    if (server is not null)
                     {
+                        long started = server.StartTime.ToUniversalTime().Ticks;
                         Console.WriteLine(JsonSerializer.Serialize(new
                         {
                             schema = 1,
                             type = "workspace_loopback",
-                            pid = job.Pid,
+                            pid = server.Id,
                             started_utc_ticks = started,
                             port = review.Port,
                             route = review.Route,
                             sha256 = review.SourceSha,
                         }));
                         Console.Out.Flush();
-                        while (watch.Elapsed < Session && !job.Exited && !owner.IsCompleted)
+                        while (watch.Elapsed < Session && !owner.IsCompleted)
+                        {
+                            if (!job.Contains(server) || !LoopbackOwner.Listener((uint)server.Id, review.Port))
+                                break;
                             Thread.Sleep(100);
+                        }
                         result = owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1;
                         break;
                     }
@@ -73,6 +77,30 @@ internal static class WorkspaceLaunch
             else Console.Error.WriteLine(result == 4 ? "Workspace job cleanup not confirmed." : "Workspace preview ended before its lease was closed.");
             return result;
         }
+    }
+
+    private static Process? FindOwnedListener(WorkspaceJob job, ushort port)
+    {
+        var pid = LoopbackOwner.ListenerPid(port);
+        if (!pid.HasValue) return null;
+        Process? candidate = null;
+        try
+        {
+            candidate = Process.GetProcessById(checked((int)pid.Value));
+            if (!job.Contains(candidate) || !LoopbackOwner.Listener(pid.Value, port)
+                || candidate.HasExited)
+                return null;
+            // Keep the handle alive for the lifetime of the registration.
+            var result = candidate;
+            candidate = null;
+            return result;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
+        {
+            return null;
+        }
+        finally { candidate?.Dispose(); }
     }
 
     private static Review Load(string path, string expected)
