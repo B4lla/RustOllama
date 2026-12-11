@@ -13,5 +13,7 @@ pub mod rpc_mtls;
 pub mod rpc_payload_proxy;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_relay;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_ssh_profile;
 pub mod rpc_supervisor;
 pub mod sse;

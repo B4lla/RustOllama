@@ -3,7 +3,7 @@
 use super::reviewed_probe::{Capped, TextSummary, collect, summarize};
 use super::{Config, GenerationOptions, create_key, failure, generate, ready, stop};
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
-use ai_runtime_llamacpp::phase_timings::PhaseTimings;
+use ai_runtime_llamacpp::{phase_timings::PhaseTimings, rpc_ssh_profile::SshLiveness};
 use ai_runtime_llamacpp::{
     gguf,
     rpc_layer_trace::{self, Observed, Trace, UPSTREAM_COMMIT},
@@ -80,32 +80,6 @@ struct Chat {
     relay_profile: RelayProfile,
     #[serde(default)]
     measure_native_phases: bool,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SshLiveness {
-    #[default]
-    Standard,
-    Quick,
-}
-
-impl SshLiveness {
-    const MISSES: u8 = 2;
-
-    fn interval(self) -> u8 {
-        match self {
-            Self::Standard => 3,
-            Self::Quick => 1,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Quick => "quick",
-        }
-    }
 }
 
 #[derive(Deserialize)]

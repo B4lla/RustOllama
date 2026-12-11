@@ -177,3 +177,8 @@ Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, l
 ### F23: reconciliación de la base F20
 
 Se integra la rama F20 en la rama apilada F23 conservando ambos padres, dependencias TLS y el proxy compartido. Se combina `rpc-lab-runner` con `rpc-transport` y la dependencia serde requerida por el perfil. CI pendiente.
+
+
+### F23: perfiles SSH y pruebas de fallos extraídos
+
+Perfil explícito estándar/rápido, fixtures originales de autenticación, corte, blackhole, bloqueo de worker y campaña iperf/RPC recuperados desde `0c0386c`. CI configura upstream y versión iperf fijados. Sin ejecución de pruebas en esta edición ni evidencia física.

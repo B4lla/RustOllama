@@ -15,10 +15,9 @@ cargo clippy --locked -p ai-runtime-llamacpp --features rpc-mtls --all-targets -
 ```
 
 Se trasladan la herramienta de campaña de enlace y sus pruebas offline.
-Perfiles SSH, timeout de generación sobre un túnel válido y fixture de
-integración combinado quedan preservados en #21 hasta separar la conexión
-con el launcher de inferencia. Moverlos exige conservar
-los recibos de cierre y no convertir una prueba de laboratorio en un SLA.
+El perfil SSH y los fixtures de autenticación, interrupción, blackhole,
+worker atascado y campaña combinada se trasladan con el runner F20 ya
+presente en la base. Los recibos de cierre se conservan; no se declara un SLA.
 
 
 ## Campaña de ruta e inferencia (Linux)
@@ -96,3 +95,98 @@ de dos equipos ni atribuye velocidades a USB-C o RDMA.
 ~~~sh
 python3 -B scripts/validation/f23_route_campaign_test.py
 ~~~
+
+
+## Autenticación OpenSSH real en un solo equipo
+
+El fixture F23 sustituye la simulación del túnel por cliente y servidor
+OpenSSH reales, **aislados en loopback** con un puerto efímero, host key
+fijada e identidad de cliente de un solo uso. No altera el sshd del sistema
+ni las claves del usuario. La configuración privada autoriza sólo el
+forward al worker de la prueba y la orden gestionada exacta; se rechazan
+una clave de host incorrecta, una clave de cliente incorrecta y un forward
+a otro listener privado. El cliente de RustOllama no admite loopback por
+defecto: el fixture declara explícitamente `ssh.loopback_fixture: true`,
+exige worker gestionado, `127.0.0.1`, puerto no privilegiado y no combina
+ese modo con `source_ipv4`. Los requisitos de pin y de claves no cambian.
+Se ofrecen sólo claves públicas, sin login interactivo ni compresión.
+[Política de forward de OpenSSH](https://man.openbsd.org/sshd_config.5#PermitOpen).
+
+Con las mismas rutas del fixture CPU anterior, bajo una cuenta normal:
+
+~~~sh
+PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/validation/f23_openssh_fixture.py \
+  --upstream "$LLAMA_SOURCE" --native-bin "$LLAMA_BUILD/bin" \
+  --runner "$PWD/target/debug/llama-probe" --work-dir "$LAB_PRIVATE_DIR"
+~~~
+
+Requiere `ssh`, `sshd` y `ssh-keygen` instalados. Si la distribución exige
+un directorio de runtime de OpenSSH, éste debe estar preparado desde su
+instalación; el script no lo crea ni necesita elevarse. Las claves y los
+logs son efímeros y de un solo uso. La prueba confirma SSH cifrado y
+autenticado, generación y limpieza **en un host**, y rechaza el reparto de
+capas incorrecto incluso con las claves válidas. Los bytes se miden en el
+relay antes/después del cifrado, no en el cable. No acredita rendimiento o
+aislamiento en dos máquinas físicas, Wi-Fi, Ethernet ni RDMA.
+
+
+### Corte durante generación, salida y recuperación
+
+El mismo comando ejecuta un corte controlado del socket cifrado de OpenSSH
+después de observar el primer texto ya generado y **aún no publicado**.
+La señal de progreso en stderr no contiene texto ni secretos. La prueba
+exige cero bytes en stdout, un solo intento SSH y un diagnóstico que
+mantiene por separado la interrupción y la ausencia de recibo remoto.
+También comprueba cierre de los puertos del fixture y borrado de la clave
+HTTP efímera. Una invocación nueva e independiente funciona tras comprobar
+la limpieza del fixture; no se reintenta ni se reanuda automáticamente.
+
+Que el fixture vea los puertos cerrados no autoriza a RustOllama a
+declarar liberado el worker remoto: sin un recibo autenticado, la limpieza
+es desconocida. Sigue pendiente repetir en hosts físicos con mediciones
+de red. El socket de corte de prueba nunca decodifica el tráfico ni se
+integra en el producto.
+
+### Pérdida silenciosa y perfil rápido opt-in
+
+El fixture también descarta bytes del túnel cifrado en ambas direcciones
+tras el primer fragmento, sin propagar FIN o RST. Comprueba que OpenSSH
+agota sus comprobaciones antes del plazo global de generación y que el
+coordinador no publica ni reintenta. El worker sigue escuchando mientras
+el enlace de prueba permanece bloqueado; sólo al liberar el fixture se
+observa el cierre de esos puertos. No se convierte esa observación en un
+recibo de cleanup remoto, ni se abre automáticamente una nueva sesión.
+
+En el manifiesto del coordinador, `ssh.liveness` admite `standard`
+(por defecto: 3 s entre comprobaciones, 2 sin respuesta) y `quick`
+(opt-in: 1 s, mismo límite). Son comprobaciones cifradas de
+[OpenSSH](https://man.openbsd.org/ssh_config.5#ServerAliveInterval), no un
+reloj exacto ni una prueba de que el worker computa mientras SSH responde.
+Usa `quick` para comparar una red estable. En enlaces congestionados o
+Wi-Fi puede cortar antes una conexión recuperable; elimina el campo para
+volver al perfil normal. En dos pruebas locales: 8,37–8,83 s frente a 2,25–2,48 s.
+No se extrapola ese tiempo a una LAN física.
+
+### Worker atascado con SSH todavía conectado
+
+La opción `generation_idle_seconds` fija un plazo sin texto **después** del
+primer fragmento de una generación distribuida. Por omisión está
+deshabilitada; admite de 1 a 120 segundos y debe ser menor que el límite
+global de generación. Cada fragmento no vacío renueva el reloj. Comentarios
+SSE, metadatos de uso y señales de cierre no lo renuevan. El límite global
+sigue aplicándose al prefill y a toda la solicitud. Una tarea lenta puede
+agotar este límite sin que haya caído la conexión: selecciona un margen
+realista, especialmente con CPU o redes lentas.
+
+El fixture Linux congela exclusivamente el proceso nativo propio, ligado
+a un [descriptor pidfd](https://docs.python.org/3/library/os.html#os.pidfd_open),
+tras observar el primer texto bufferizado. No corta el canal SSH. Con un
+límite de 2 s aborta sin publicar resultado; conserva la sesión de control
+para recibir el recibo autenticado de espera del hijo directo. El fixture
+verifica además la salida del proceso mediante su descriptor y los puertos
+cerrados. No intenta migrar ni reanudar el trabajo. No acredita limpieza
+de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.
+
+
+Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
+[campaña F23 de ruta e inferencia](transport-lab.md#campaña-de-ruta-e-inferencia-linux).
