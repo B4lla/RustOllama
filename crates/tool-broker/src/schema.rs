@@ -69,7 +69,7 @@ fn count(v: &Value, depth: usize, nodes: &mut usize) -> Result<(),Error> {
     }
     Ok(())
 }
-fn parse(raw: &str) -> Result<Value,Error> {
+pub(crate) fn parse(raw: &str) -> Result<Value,Error> {
     if raw.is_empty() || raw.len() > MAX_BYTES { return Err(Error::Size); }
     // serde_json's built-in recursion limit remains enabled. The tighter
     // lab depth/node caps are checked before interpreting the tree.

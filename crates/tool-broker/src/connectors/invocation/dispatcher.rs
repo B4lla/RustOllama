@@ -7,6 +7,7 @@ use super::{Error as GateError, Gate, Outcome, Output, Phase, Review};
 use crate::{Action, Approval, Decision, Policy, Rule, Scope,
     connectors::{Binding, ConnectorManager}, toolset::{PromptSnapshot, ToolKey, ToolRegistry}};
 use ai_domain::{EvidenceId, RunId};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 const MAX_RULES: usize = 256;
 
@@ -19,7 +20,7 @@ pub struct ScopedRule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Gate(GateError), Denied, Stale, Invalid, Limit, Journal, Unresolved, Transport }
+pub enum Error { Gate(GateError), Denied, Stale, Invalid, Limit, Journal, Unresolved, Transport, Cancelled }
 impl From<GateError> for Error {
     fn from(value: GateError) -> Self { Self::Gate(value) }
 }
@@ -119,6 +120,7 @@ pub struct Invocation<'a> {
     schema_sha256: [u8;32],
     arguments_sha256: [u8;32],
     deadline_ms: u64,
+    checkpoint: &'a mut dyn FnMut() -> bool,
 }
 impl<'a> Invocation<'a> {
     pub fn binding(&self) -> &'a Binding { self.binding }
@@ -128,6 +130,15 @@ impl<'a> Invocation<'a> {
     pub fn schema_sha256(&self) -> [u8;32] { self.schema_sha256 }
     pub fn arguments_sha256(&self) -> [u8;32] { self.arguments_sha256 }
     pub fn deadline_ms(&self) -> u64 { self.deadline_ms }
+    /// Check immediately before sending and between I/O steps. False is sticky.
+    pub fn checkpoint(&mut self) -> bool { (self.checkpoint)() }
+}
+/// One-way host cancellation signal. Never reuse for a new call.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+impl Cancellation {
+    pub fn cancel(&self) { self.0.store(true, Ordering::Release); }
+    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::Acquire) }
 }
 pub struct Report {
     pub outcome: Outcome,
@@ -142,6 +153,8 @@ pub trait Transport {
     /// deadline, output cap and physical cancellation before reporting.
     /// Never automatically retry a call. Error means effects are uncertain.
     fn invoke(&mut self, invocation: Invocation<'_>) -> Result<Report, TransportError>;
+    /// Best effort abort/quarantine; not evidence of physical cancellation.
+    fn quarantine(&mut self, fingerprint: [u8;32]);
 }
 
 /// Linear confirmation created by the authenticated host after showing exact
@@ -258,9 +271,19 @@ impl<J: Journal> Dispatcher<J> {
     pub fn execute<T: Transport, C: FnMut() -> u64>(&mut self, manager: &mut ConnectorManager,
         registry: &mut ToolRegistry, binding: &Binding, confirmation: Confirmation,
         transport: &mut T, mut clock: C) -> Result<Output, Error> {
+        self.execute_cancellable(manager, registry, binding, confirmation, transport, &Cancellation::default(), &mut clock)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cancellable<T: Transport, C: FnMut() -> u64>(&mut self, manager: &mut ConnectorManager,
+        registry: &mut ToolRegistry, binding: &Binding, confirmation: Confirmation,
+        transport: &mut T, cancellation: &Cancellation, mut clock: C) -> Result<Output, Error> {
         self.ready()?;
         let now = clock();
         self.gate.advance(now)?;
+        if cancellation.is_cancelled() {
+            self.gate.interrupt(now)?;
+            return Err(Error::Cancelled);
+        }
         if confirmation.revision != self.permissions.revision() { return Err(Error::Stale); }
         let review = confirmation.review;
         let details = self.gate.review_details(&review)?;
@@ -290,24 +313,54 @@ impl<J: Journal> Dispatcher<J> {
         if let Err(e) = self.gate.revalidate(manager, registry, binding, &policy, clock()) {
             self.uncertain(); return Err(e.into());
         }
-        let report = match transport.invoke(Invocation { binding, key: &intent.key,
-            fingerprint: review.request.fingerprint, canonical_arguments: ticket.canonical_arguments(),
-            schema_sha256: review.schema_sha256, arguments_sha256: review.arguments_sha256,
-            deadline_ms: review.deadline_ms.min(intent.approval_expires_ms) }) {
-            Ok(report) => report,
-            Err(_) => { self.uncertain(); return Err(Error::Transport); }
+        let deadline = review.deadline_ms.min(intent.approval_expires_ms);
+        let id = review.request.fingerprint;
+        let mut last = self.gate.now;
+        let mut denied = false;
+        let report = {
+            let mut checkpoint = || {
+                if denied { return false; }
+                let before = clock();
+                if cancellation.is_cancelled() || before < last || before >= deadline || self.current_policy().is_err() {
+                    denied = true; return false;
+                }
+                let after = clock();
+                if cancellation.is_cancelled() || after < before || after >= deadline {
+                    denied = true; return false;
+                }
+                last = after;
+                true
+            };
+            if !checkpoint() { Err(TransportError) } else {
+                transport.invoke(Invocation { binding, key: &intent.key,
+                    fingerprint: id, canonical_arguments: ticket.canonical_arguments(),
+                    schema_sha256: review.schema_sha256, arguments_sha256: review.arguments_sha256,
+                    deadline_ms: deadline, checkpoint: &mut checkpoint })
+            }
         };
+        if denied || cancellation.is_cancelled() {
+            transport.quarantine(id); self.uncertain();
+            return Err(if cancellation.is_cancelled() { Error::Cancelled } else { Error::Denied });
+        }
+        let report = match report {
+            Ok(report) => report,
+            Err(_) => { transport.quarantine(id); self.uncertain(); return Err(Error::Transport); }
+        };
+        if let Err(e) = self.current_policy() { transport.quarantine(id); self.uncertain(); return Err(e); }
         let finished_at = clock();
-        if let Err(e) = self.current_policy() { self.uncertain(); return Err(e); }
+        if finished_at < last || cancellation.is_cancelled() {
+            transport.quarantine(id); self.uncertain();
+            return Err(if cancellation.is_cancelled() { Error::Cancelled } else { Error::Denied });
+        }
         if let Err(e) = self.gate.revalidate(manager, registry, binding, &policy, finished_at) {
-            self.uncertain();
-            return Err(e.into());
+            transport.quarantine(id); self.uncertain(); return Err(e.into());
         }
         if let Err(e) = self.gate.finish(ticket, report.outcome, &report.output, report.evidence, report.effects_resolved, finished_at) {
-            self.uncertain();
-            return Err(e.into());
+            transport.quarantine(id); self.uncertain(); return Err(e.into());
         }
-        self.commit_terminal(&intent)
+        let terminal = self.commit_terminal(&intent);
+        if terminal.is_err() { transport.quarantine(id); }
+        terminal
     }
     fn commit_terminal(&mut self, intent: &Intent) -> Result<Output, Error> {
         let Some(output) = self.gate.records().last().cloned() else {
