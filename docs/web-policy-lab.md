@@ -38,3 +38,44 @@ Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efec
 `browser::artifact::Gate` reutiliza `browser::Pool` y modo Artifact exclusivo. `review/open` requiere Ask + approval exacto, manifest ordenado y hash de paquete, origen/perfil separados y vigencia. `ready/revalidate` comprueba receipts host de aislamiento; no IPC privilegiado ni egress, recursos exactos por path/hash/MIME, sin fallback al disco o red. `inert_text` sólo UTF-8 para texto/Markdown/código. `touch` sólo actividad humana; `expire/close/exited` stop intent y cleanup físico atestiguado. No host real, CSP enforcement, DOM, sandbox, ejecución, store CAS, export, UI o auth. No usar con contenido no confiable hasta cerrar gates.
 
 Ampliación F11c: origen e ID de revisión únicos en el Pool incluso entre Gate distintos; alias de directorios por casefold rechazados, no renovar evidencia ya expirada, inicio/idle acotados, máximo 256 recursos servidos/8 MiB acumulados por preview, mismatch de hash cuarentena. Calculator nativa de enteros acotados con inputs/rango/paso, DAG de operaciones tipadas sin eval, cambios atómicos y revisión local. Export de un archivo nuevo exclusivamente con Write/Ask y aprobación distinta, source/destino/policy/scope/TTL exactos, create-new verificado, Unknown/reconcile sin replay. No escritura/ejecución física, UI, ZIP o publicación. Seis pruebas adicionales escritas, no ejecutadas; integración F06b, host y journal pendientes. Límites provisionales.
+
+## F11 — transporte HTTPS humano de laboratorio (Windows)
+
+El CLI `browser remote-text` utiliza un helper .NET revisado por SHA-256,
+sin navegador ni dependencias Rust adicionales. Requiere stdin y stderr
+interactivos y stdout redirigido. La política sólo contiene el dominio
+explícito, cero redirecciones y un scope sintético de laboratorio. El
+operador escribe YES por separado para DNS y para GET con IP visible.
+El helper consulta A (IPv4), deniega el conjunto si contiene direcciones
+no permitidas, conecta directamente a la IP autorizada en 443 y usa
+SslStream con SNI/hostname y confianza de certificados del sistema.
+No hay proxy HTTP, cookies, credenciales HTTP, redirecciones ni fallback.
+La respuesta HTTP/1.x debe ser 200, text/plain UTF-8, Content-Length
+exacto, sin compresión, chunks, cookies ni upgrade, y terminar en EOF.
+Se acotan 8 s por helper, 8 KiB de cabecera y 256 KiB de cuerpo.
+El recibo JSON final identifica URL, digest, cuerpo y contadores;
+se marca como datos no confiables, no como instrucciones.
+
+```powershell
+cargo build --locked -p ai-cli
+dotnet build native/browser-webview2/BrowserPreview.csproj -c Release
+$helper = (Resolve-Path native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe).Path
+$sha = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash.ToLowerInvariant()
+# Sustituir por una URL HTTPS pública de texto plano revisada.
+# Requiere dos confirmaciones manuales; stdout contiene el recibo sensible.
+.\target\debug\ai-cli.exe browser remote-text 'https://example.com/robots.txt' $helper $sha > remote-text.json
+```
+
+No se promete que ese endpoint responda dentro del subconjunto HTTP.
+El fixture CI es offline: prueba framing y rechazo previo a red, no
+valida un TLS público ni acredita aislamiento OS. Revisión del EXE no
+firma dependencias del directorio, que debe ser confiable. La URL aparece
+en consola y argumentos del proceso; no usar URLs con secretos. El
+helper es una herramienta interna de operador, no un control de
+privilegios frente a ejecución local arbitraria. Se usa NoCheck para
+revocación de certificados; validación normal de cadena/hostname sigue
+activa, pero resolución DNS del sistema y recuperación de cadena pueden
+generar egress adicional. Los contadores son HTTP descifrado, no bytes
+de TLS. No existe revocación concurrente del daemon durante la operación
+ni autenticación real del scope. F05/F09, aislamiento OS, contenido HTML,
+búsqueda, UI remota y acceso de agentes siguen pendientes.

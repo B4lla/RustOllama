@@ -14,6 +14,7 @@ on:
       - 'scripts/validation/f11_browser_gui_smoke.ps1'
       - 'scripts/validation/f11_webview2_frame_smoke.ps1'
       - 'scripts/validation/f11_workspace_preview_smoke.ps1'
+      - 'scripts/validation/f11_remote_text_smoke.ps1'
       - 'scripts/validation/fixtures/f11_workspace_server.rs'
       - 'native/browser-webview2/**'
 permissions:
@@ -49,6 +50,10 @@ jobs:
         shell: pwsh
         working-directory: native/browser-webview2
         run: dotnet build BrowserPreview.csproj -c Release
+      - name: Reject remote helper invalid targets and noninteractive CLI without egress
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f11_remote_text_smoke.ps1
       - name: Check reviewed Rust frame and optional installed WebView2 runtime
         if: runner.os == 'Windows'
         shell: pwsh

@@ -36,41 +36,9 @@ impl OwnerCheck {
         let start = positive::<u64>(ticks)
             .filter(|&s| s > 0 && s <= i64::MAX as u64)
             .ok_or_else(|| failure("invalid reviewed server start time"))?;
-        let expected = sha(hash
-            .to_str()
-            .ok_or_else(|| failure("invalid owner verifier digest"))?)?;
-        let exe = Path::new(exe);
-        if !exe.is_absolute()
-            || !matches!(exe.components().next(),
-                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-            || exe.components().any(|c| matches!(c, Component::ParentDir))
-            || !exe
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-        {
-            return Err(failure(
-                "owner verifier requires an ordinary absolute Windows executable",
-            ));
-        }
-        for path in exe.ancestors() {
-            if symlink_metadata(path)?.file_attributes() & 0x400 != 0 {
-                return Err(failure("owner verifier rejects reparse points"));
-            }
-        }
-        const MAX_EXE: u64 = 32 * 1024 * 1024;
-        let metadata = symlink_metadata(exe)?;
-        if !metadata.is_file() || metadata.len() > MAX_EXE {
-            return Err(failure(
-                "owner verifier must be a bounded regular executable",
-            ));
-        }
-        let mut bytes = Vec::new();
-        File::open(exe)?.take(MAX_EXE + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_EXE || digest(&bytes) != expected {
-            return Err(failure("owner verifier digest differs from review"));
-        }
+        let exe = reviewed_exe(exe, hash)?;
         Ok(Self {
-            exe: exe.to_owned(),
+            exe,
             pid,
             start,
         })
@@ -144,4 +112,42 @@ impl OwnerCheck {
             }
         }
     }
+}
+
+/// Shared local laboratory executable review; not a signature or OS sandbox.
+pub(crate) fn reviewed_exe(exe: &OsStr, hash: &OsStr) -> io::Result<PathBuf> {
+    let expected = sha(hash
+        .to_str()
+        .ok_or_else(|| failure("invalid owner verifier digest"))?)?;
+    let exe = Path::new(exe);
+    if !exe.is_absolute()
+        || !matches!(exe.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || exe.components().any(|c| matches!(c, Component::ParentDir))
+        || !exe
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    {
+        return Err(failure(
+            "owner verifier requires an ordinary absolute Windows executable",
+        ));
+    }
+    for path in exe.ancestors() {
+        if symlink_metadata(path)?.file_attributes() & 0x400 != 0 {
+            return Err(failure("owner verifier rejects reparse points"));
+        }
+    }
+    const MAX_EXE: u64 = 32 * 1024 * 1024;
+    let metadata = symlink_metadata(exe)?;
+    if !metadata.is_file() || metadata.len() > MAX_EXE {
+        return Err(failure(
+            "owner verifier must be a bounded regular executable",
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::open(exe)?.take(MAX_EXE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_EXE || digest(&bytes) != expected {
+        return Err(failure("owner verifier digest differs from review"));
+    }
+    Ok(exe.to_owned())
 }

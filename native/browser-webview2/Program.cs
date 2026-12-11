@@ -13,6 +13,8 @@ internal static class Program
     {
         try
         {
+            if (args.Length > 0 && args[0] is ("--remote-dns" or "--remote-get"))
+                return RemoteText.Run(args);
             if (args is ["--workspace-launch", var review, var reviewSha])
                 return WorkspaceLaunch.Run(review, reviewSha);
             if (args.Length > 0 && args[0] is ("--loopback-review" or "--loopback-check"))
@@ -66,7 +68,8 @@ internal static class Program
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
                                   or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
                                   or TimeoutException or OperationCanceledException or FormatException
-                                  or System.Runtime.InteropServices.COMException or System.Xml.XmlException)
+                                  or System.Runtime.InteropServices.COMException or System.Xml.XmlException
+                                  or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException)
         {
             Console.Error.WriteLine("Browser preview refused an invalid frame or could not initialize safely.");
             return 1;

@@ -135,3 +135,7 @@ Se aplican exactamente los hunks de rustfmt del runner Ubuntu 150089814727
 sobre 15 archivos de F11 (CLI, broker y pruebas). No se reformatean las demás
 áreas: el CI global todavía requiere reconciliación con develop y resolución
 de diferencias ajenas a esta PR. Validación posterior pendiente.
+
+## F11 — transporte HTTPS manual de texto
+
+Pruebas offline escritas para framing HTTP estricto y rechazos del helper antes de DNS/TCP, y negativa de aprobación por stdin redirigido. CI anterior F11 15 verde en Windows y Ubuntu tras formato. Nuevo CI pendiente; prueba pública TLS explícitamente manual, sin prueba de aislamiento OS ni integración F05/F09. No se habilita el transporte para agentes.
