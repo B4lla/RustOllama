@@ -67,3 +67,8 @@ Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin tr
 ### F09 — captura de terminal y contexto local
 
 Tres pruebas de contrato adicionales escritas (91 acumuladas en PR #22), no ejecutadas. Sin dependencias nuevas. Validación y wiring host pendientes: docs/evidence/f09-attachment-context-ledger/closure.md.
+
+
+### F09 — journal persistente de revocación
+
+Cinco pruebas adicionales escritas (96 acumuladas en PR #22), no ejecutadas. SQLite privada dedicada, no migración principal ni nueva dependencia externa. Ver docs/evidence/f09-attachment-journal/closure.md. Pendiente ejecución, integración daemon/ACL y pruebas de recuperación de proceso/almacenamiento reales.

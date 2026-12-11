@@ -305,3 +305,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 
 - F09 PR #22: puente terminal host-fed y attach/detach atómico en Ledger escritos; pendientes captura terminal real, receipts durables, CAS/ACL/daemon/UI y ejecución de pruebas. No considerar cerrados los checks de producto.
+
+
+- F09 PR #22: journal-lab de revocaciones históricas, recuperación de pasos y retirada FTS exacta implementados; pendiente conectar autoridad CAS/ACL, fence daemon, gate de todos los efectos, receipts de contexto/CAS durables, checkpoint confiable y validación. No cerrar aún objetivo de eliminación de producto.

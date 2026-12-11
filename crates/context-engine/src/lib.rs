@@ -12,6 +12,8 @@ pub mod document_attachments;
 pub mod attachment_context;
 pub mod attachment_draft;
 pub mod attachment_lifecycle;
+#[cfg(feature = "journal-lab")]
+pub mod attachment_journal;
 #[cfg(feature = "export-lab")]
 pub mod attachment_export;
 pub mod diff_context;
