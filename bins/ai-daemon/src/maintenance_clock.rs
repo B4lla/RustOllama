@@ -17,7 +17,12 @@ pub struct ClockGuard {
 
 impl ClockGuard {
     pub fn new() -> Self {
-        Self { epoch: Instant::now(), anchor: None, last: None, blocked: false }
+        Self {
+            epoch: Instant::now(),
+            anchor: None,
+            last: None,
+            blocked: false,
+        }
     }
 
     pub fn observe(&mut self, utc_ms: u64) -> Result<(), StoreError> {
@@ -25,14 +30,21 @@ impl ClockGuard {
     }
 
     fn observe_at(&mut self, utc_ms: u64, monotonic: Duration) -> Result<(), StoreError> {
-        if self.blocked { return Err(StoreError::MaintenanceClock); }
-        let consistent = [self.last, self.anchor].into_iter().flatten().all(|(previous_utc, previous_mono)| {
-            utc_ms.checked_sub(previous_utc)
-                .zip(monotonic.checked_sub(previous_mono))
-                .is_some_and(|(wall, elapsed)| {
-                    u128::from(wall).abs_diff(elapsed.as_millis()) <= MAX_SKEW_MS
-                })
-        });
+        if self.blocked {
+            return Err(StoreError::MaintenanceClock);
+        }
+        let consistent =
+            [self.last, self.anchor]
+                .into_iter()
+                .flatten()
+                .all(|(previous_utc, previous_mono)| {
+                    utc_ms
+                        .checked_sub(previous_utc)
+                        .zip(monotonic.checked_sub(previous_mono))
+                        .is_some_and(|(wall, elapsed)| {
+                            u128::from(wall).abs_diff(elapsed.as_millis()) <= MAX_SKEW_MS
+                        })
+                });
         if !consistent {
             self.blocked = true;
             return Err(StoreError::MaintenanceClock);
@@ -68,7 +80,9 @@ impl ClockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ms(value: u64) -> Duration { Duration::from_millis(value) }
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
 
     #[test]
     fn normal_progress_and_small_slew_are_accepted() -> Result<(), StoreError> {
@@ -84,8 +98,14 @@ mod tests {
     fn backward_utc_latches_even_if_clock_recovers() -> Result<(), StoreError> {
         let mut clock = ClockGuard::new();
         clock.observe_at(10000, ms(0))?;
-        assert!(matches!(clock.observe_at(9999, ms(1)), Err(StoreError::MaintenanceClock)));
-        assert!(matches!(clock.observe_at(12000, ms(2000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(9999, ms(1)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            clock.observe_at(12000, ms(2000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -93,10 +113,16 @@ mod tests {
     fn forward_jump_or_stalled_wall_is_rejected() -> Result<(), StoreError> {
         let mut forward = ClockGuard::new();
         forward.observe_at(10000, ms(0))?;
-        assert!(matches!(forward.observe_at(13001, ms(1000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            forward.observe_at(13001, ms(1000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         let mut stalled = ClockGuard::new();
         stalled.observe_at(10000, ms(0))?;
-        assert!(matches!(stalled.observe_at(10000, ms(2001)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            stalled.observe_at(10000, ms(2001)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -106,8 +132,14 @@ mod tests {
         clock.observe_at(10000, ms(0))?;
         clock.observe_at(12000, ms(1000))?;
         clock.observe_at(14000, ms(2000))?;
-        assert!(matches!(clock.observe_at(15001, ms(3000)), Err(StoreError::MaintenanceClock)));
-        assert!(matches!(clock.observe_at(14000, ms(4000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(15001, ms(3000)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            clock.observe_at(14000, ms(4000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -117,7 +149,10 @@ mod tests {
         clock.observe_at(10000, ms(0))?;
         clock.observe_at(10500, ms(1000))?;
         clock.observe_at(12000, ms(4000))?;
-        assert!(matches!(clock.observe_at(12499, ms(4500)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(12499, ms(4500)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -127,9 +162,18 @@ mod tests {
         clock.observe_at(10000, ms(0))?;
         clock.observe_at(20000, ms(10000))?;
         clock.verify_wake(ms(2000))?;
-        assert!(matches!(clock.verify_wake(ms(2001)), Err(StoreError::MaintenanceClock)));
-        assert!(matches!(clock.observe_at(21000, ms(11000)), Err(StoreError::MaintenanceClock)));
-        assert!(matches!(clock.verify_wake(ms(0)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.verify_wake(ms(2001)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            clock.observe_at(21000, ms(11000)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            clock.verify_wake(ms(0)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -138,7 +182,10 @@ mod tests {
         let mut clock = ClockGuard::new();
         clock.observe_at(10000, ms(1000))?;
         clock.observe_at(13000, ms(2000))?;
-        assert!(matches!(clock.observe_at(13000, ms(1999)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(13000, ms(1999)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 }

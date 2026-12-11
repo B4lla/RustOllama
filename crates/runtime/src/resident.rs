@@ -481,10 +481,18 @@ impl Pool {
         self.advance(now)?;
         let r = self.runner(start.runner)?;
         match r.state {
-            State::Starting { request_id, deadline_ms, .. }
-                if request_id == start.request_id && deadline_ms == start.deadline_ms
-                    && r.key == start.key && r.reservation == start.reservation
-                    && r.reservation_evidence == start.reservation_evidence => Ok(()),
+            State::Starting {
+                request_id,
+                deadline_ms,
+                ..
+            } if request_id == start.request_id
+                && deadline_ms == start.deadline_ms
+                && r.key == start.key
+                && r.reservation == start.reservation
+                && r.reservation_evidence == start.reservation_evidence =>
+            {
+                Ok(())
+            }
             _ => Err(Error::Stale),
         }
     }

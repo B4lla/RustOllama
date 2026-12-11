@@ -1,5 +1,12 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+
+## PR-09 — Validación local del harness sobre develop b9d5e52
+
+Rust 1.85.1. El workspace pasó cargo test --workspace --locked --no-fail-fast en Windows x64 (619 pruebas) y Linux x64 (655, con dos fixtures ignorados). El build Windows pasó. En la revisión del candidato, el formato y Clippy estricto del workspace pasaron. Se eliminaron avisos del coordinador y de los fixtures y se mantuvo la misma tabla de transiciones de persistencia. El formato mecánico de Skills y mantenimiento es necesario para el gate heredado de develop.
+
+Quedan runtime y tokenizer físicos, adaptadores mutantes de workspace/terminal/Git con autorización, persistencia de producto y la UI de aprobación. Las pruebas usaron fixtures y no validan ejecución de herramientas o proveedores reales.
+
 ## PR-02 — Incremento pendiente de validación
 
 Se incorporan las pruebas de la cola fija local, guard temporal y selección/claim atómicos sin ejecutarlas. La evidencia histórica de 0.0.51 que sigue abajo no acredita esta PR. Tras reconciliar `develop`, quedan pendientes `cargo fmt --all -- --check`, Clippy, `cargo test --locked -p ai-persistence --test maintenance_jobs`, `cargo test --locked -p ai-daemon --test supervised_maintenance`, `cargo test --locked -p ai-daemon maintenance_clock` y `python -B scripts/validation/f01_maintenance_windows.py`. No se acredita la integración v43 ni la autoridad de producto.

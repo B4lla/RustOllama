@@ -2,31 +2,47 @@
 //! The operator must own a private, quiescent workspace and verify its scope.
 //! No sandbox, atomic workspace snapshot, automatic execution or Git process.
 //! The manual path deliberately cannot issue an isolation-ready attestation.
+use crate::Revision;
 use crate::driver::{Driver, DriverError, Phase};
 use crate::journal::JournalSink;
-use crate::resilience::{CallBinding, Next, MAX_ARTIFACT_BYTES};
+use crate::resilience::{CallBinding, MAX_ARTIFACT_BYTES, Next};
 use crate::session::ToolOutput;
 use crate::tools::{ToolCall, ToolKind, digest};
-use crate::Revision;
 use ai_domain::EvidenceId;
 use ai_tool_broker::{Action, Approval, Decision, Policy, Request, Scope};
+use ai_workspace::{MAX_FILE, Workspace};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ai_workspace::{Workspace, MAX_FILE};
-use serde_json::{Value,json};
 use std::path::Path;
 
 #[derive(Debug)]
 pub enum Error {
-    Driver(DriverError), Workspace(ai_workspace::Error),
-    Git(ai_git_inspect::review::ReviewError), Scope, Stale, Invalid, Limit, Authorization,
+    Driver(DriverError),
+    Workspace(ai_workspace::Error),
+    Git(ai_git_inspect::review::ReviewError),
+    Scope,
+    Stale,
+    Invalid,
+    Limit,
+    Authorization,
 }
-impl From<DriverError> for Error { fn from(e:DriverError)->Self { Self::Driver(e) } }
-impl From<ai_workspace::Error> for Error { fn from(e:ai_workspace::Error)->Self { Self::Workspace(e) } }
+impl From<DriverError> for Error {
+    fn from(e: DriverError) -> Self {
+        Self::Driver(e)
+    }
+}
+impl From<ai_workspace::Error> for Error {
+    fn from(e: ai_workspace::Error) -> Self {
+        Self::Workspace(e)
+    }
+}
 impl From<ai_git_inspect::review::ReviewError> for Error {
-    fn from(e:ai_git_inspect::review::ReviewError)->Self { Self::Git(e) }
+    fn from(e: ai_git_inspect::review::ReviewError) -> Self {
+        Self::Git(e)
+    }
 }
-type Result<T>=std::result::Result<T,Error>;
-const MAX_SEARCH_MATCHES:usize=4096;
+type Result<T> = std::result::Result<T, Error>;
+const MAX_SEARCH_MATCHES: usize = 4096;
 
 /// Exact binding shown to the operator. The caller must obtain the approval
 /// only after showing the pending call and local scope, target and limits.
@@ -40,75 +56,121 @@ pub struct ManualApproval {
 }
 
 /// Target fingerprints are version-local and scoped. Never serialize grants.
-fn target_request(scope:&Scope,binding:&CallBinding,domain:&[u8],fields:&[&[u8]])->Request {
-    let mut hash=Sha256::new();
-    let mut field=|bytes:&[u8]| {
+fn target_request(
+    scope: &Scope,
+    binding: &CallBinding,
+    domain: &[u8],
+    fields: &[&[u8]],
+) -> Request {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    field(b"agent/manual-target/v1");field(domain);
+    field(b"agent/manual-target/v1");
+    field(domain);
     field(binding.run.as_str().as_bytes());
-    field(&binding.call_id.to_le_bytes());field(&binding.revision);
-    field(&binding.request_fingerprint);field(binding.kind.name().as_bytes());
-    for bytes in fields { field(bytes); }
-    Request { scope:scope.clone(),action:Action::Read,fingerprint:hash.finalize().into() }
+    field(&binding.call_id.to_le_bytes());
+    field(&binding.revision);
+    field(&binding.request_fingerprint);
+    field(binding.kind.name().as_bytes());
+    for bytes in fields {
+        field(bytes);
+    }
+    Request {
+        scope: scope.clone(),
+        action: Action::Read,
+        fingerprint: hash.finalize().into(),
+    }
 }
-fn authorize_target(policy:&Policy,request:&Request,approval:Approval,now:u64)->Result<()> {
+fn authorize_target(
+    policy: &Policy,
+    request: &Request,
+    approval: Approval,
+    now: u64,
+) -> Result<()> {
     // Even an action-wide Allow never suffices for manual read targets.
-    if policy.decide(request)!=Decision::Ask { return Err(Error::Authorization); }
-    let grant=policy.authorize(request,Some(approval),now).map_err(|_|Error::Authorization)?;
-    if !grant.matches(request,now) { return Err(Error::Authorization); }
+    if policy.decide(request) != Decision::Ask {
+        return Err(Error::Authorization);
+    }
+    let grant = policy
+        .authorize(request, Some(approval), now)
+        .map_err(|_| Error::Authorization)?;
+    if !grant.matches(request, now) {
+        return Err(Error::Authorization);
+    }
     Ok(())
 }
 
 pub struct ReadTarget {
-    pub scope:Scope,
-    pub binding:CallBinding,
-    pub path:String,
-    pub expected_sha256:String,
+    pub scope: Scope,
+    pub binding: CallBinding,
+    pub path: String,
+    pub expected_sha256: String,
 }
 pub struct GitCapture {
-    pub scope:Scope,
-    pub binding:CallBinding,
-    pub profile_fingerprint:[u8;32],
-    pub before:Vec<u8>,
-    pub staged_changes:Vec<u8>,
-    pub staged_stats:Vec<u8>,
-    pub working_changes:Vec<u8>,
-    pub working_stats:Vec<u8>,
-    pub after:Vec<u8>,
+    pub scope: Scope,
+    pub binding: CallBinding,
+    pub profile_fingerprint: [u8; 32],
+    pub before: Vec<u8>,
+    pub staged_changes: Vec<u8>,
+    pub staged_stats: Vec<u8>,
+    pub working_changes: Vec<u8>,
+    pub working_stats: Vec<u8>,
+    pub after: Vec<u8>,
 }
 
-fn valid_hash(s:&str)->bool {
-    s.len()==64 && s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
-fn encode(v:&Value)->Result<Vec<u8>> {
-    let bytes=serde_json::to_vec(v).map_err(|_|Error::Invalid)?;
-    if bytes.len()>MAX_ARTIFACT_BYTES { return Err(Error::Limit); }
+fn encode(v: &Value) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(v).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(Error::Limit);
+    }
     Ok(bytes)
 }
-fn verify<S:JournalSink>(driver:&Driver<S>,scope:&Scope,binding:&CallBinding,revision:Revision)->Result<()> {
-    if scope!=&driver.harness().scope { return Err(Error::Scope); }
-    if revision!=driver.revision() || binding.revision!=revision
-        || driver.pending_request().is_none_or(|(b,_)|&b!=binding) {
+fn verify<S: JournalSink>(
+    driver: &Driver<S>,
+    scope: &Scope,
+    binding: &CallBinding,
+    revision: Revision,
+) -> Result<()> {
+    if scope != &driver.harness().scope {
+        return Err(Error::Scope);
+    }
+    if revision != driver.revision()
+        || binding.revision != revision
+        || driver.pending_request().is_none_or(|(b, _)| &b != binding)
+    {
         return Err(Error::Stale);
     }
     Ok(())
 }
-fn finish<S:JournalSink>(driver:&mut Driver<S>,now:u64,binding:CallBinding,revision:Revision,
-    evidence:EvidenceId,result:Result<ToolOutput>,
-    store:Option<&mut crate::artifacts::ArtifactStore>)->Result<Next> {
-    let output=match result {
-        Ok(v)=>v,
-        Err(e)=>{
+fn finish<S: JournalSink>(
+    driver: &mut Driver<S>,
+    now: u64,
+    binding: CallBinding,
+    revision: Revision,
+    evidence: EvidenceId,
+    result: Result<ToolOutput>,
+    store: Option<&mut crate::artifacts::ArtifactStore>,
+) -> Result<Next> {
+    let output = match result {
+        Ok(v) => v,
+        Err(e) => {
             // No retry or success receipt when an observation is incomplete.
-            if !matches!(driver.phase(),Phase::Terminal(_)|Phase::StorageFailed) { driver.interrupt(now)?; }
+            if !matches!(driver.phase(), Phase::Terminal(_) | Phase::StorageFailed) {
+                driver.interrupt(now)?;
+            }
             return Err(e);
         }
     };
     match store {
-        Some(s)=>Ok(driver.complete_tool_retained(now,binding,revision,evidence,output,s)?),
-        None=>Ok(driver.complete_tool(now,binding,revision,evidence,output)?),
+        Some(s) => Ok(driver.complete_tool_retained(now, binding, revision, evidence, output, s)?),
+        None => Ok(driver.complete_tool(now, binding, revision, evidence, output)?),
     }
 }
 
@@ -116,101 +178,155 @@ fn finish<S:JournalSink>(driver:&mut Driver<S>,now:u64,binding:CallBinding,revis
 /// session. Paths are not model-selected roots. Windows ACL and concurrent
 /// filesystem safety are not established by this wrapper.
 pub struct ManualWorkspace {
-    workspace:Workspace,
-    scope:Scope,
-    revision:Revision,
-    root_pin:[u8;32],
+    workspace: Workspace,
+    scope: Scope,
+    revision: Revision,
+    root_pin: [u8; 32],
 }
 impl ManualWorkspace {
-    pub fn open(root:&Path,control:&Path,scope:Scope,revision:Revision)->Result<Self> {
-        if revision==[0;32] { return Err(Error::Invalid); }
-        let workspace=Workspace::open(root,control)?;
+    pub fn open(root: &Path, control: &Path, scope: Scope, revision: Revision) -> Result<Self> {
+        if revision == [0; 32] {
+            return Err(Error::Invalid);
+        }
+        let workspace = Workspace::open(root, control)?;
         // Bind the actual canonical directories chosen by the trusted host,
         // not a caller-provided digest or model path. OS identity/TOCTOU
         // safety remains a separate gate.
-        let root=std::fs::canonicalize(root).map_err(ai_workspace::Error::from)?;
-        let control=std::fs::canonicalize(control).map_err(ai_workspace::Error::from)?;
-        let mut h=Sha256::new();
-        for p in [&root,&control] {
-            let bytes=p.as_os_str().as_encoded_bytes();
-            h.update((bytes.len() as u64).to_le_bytes());h.update(bytes);
+        let root = std::fs::canonicalize(root).map_err(ai_workspace::Error::from)?;
+        let control = std::fs::canonicalize(control).map_err(ai_workspace::Error::from)?;
+        let mut h = Sha256::new();
+        for p in [&root, &control] {
+            let bytes = p.as_os_str().as_encoded_bytes();
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
         }
-        Ok(Self { workspace,scope,revision,root_pin:h.finalize().into() })
+        Ok(Self {
+            workspace,
+            scope,
+            revision,
+            root_pin: h.finalize().into(),
+        })
     }
 
     /// Display this target request alongside the harness request before
     /// asking the operator to approve. No file read is performed here.
-    pub fn approval_request<S:JournalSink>(&self,driver:&Driver<S>,target:&ReadTarget)->Result<Request> {
-        verify(driver,&target.scope,&target.binding,self.revision)?;
-        if target.scope!=self.scope || !valid_hash(&target.expected_sha256) { return Err(Error::Scope); }
-        let (call,_)=driver.harness().pending().ok_or(Error::Stale)?;
-        match call {
-            ToolCall::Read(a) if a.path==target.path=>{},
-            ToolCall::Search(a) if a.path==target.path=>{},
-            _=>return Err(Error::Invalid),
+    pub fn approval_request<S: JournalSink>(
+        &self,
+        driver: &Driver<S>,
+        target: &ReadTarget,
+    ) -> Result<Request> {
+        verify(driver, &target.scope, &target.binding, self.revision)?;
+        if target.scope != self.scope || !valid_hash(&target.expected_sha256) {
+            return Err(Error::Scope);
         }
-        Ok(target_request(&target.scope,&target.binding,b"workspace-read",&[
-            &self.root_pin,target.path.as_bytes(),target.expected_sha256.as_bytes(),
-            &(MAX_FILE as u64).to_le_bytes(),&(MAX_SEARCH_MATCHES as u64).to_le_bytes()
-        ]))
+        let (call, _) = driver.harness().pending().ok_or(Error::Stale)?;
+        match call {
+            ToolCall::Read(a) if a.path == target.path => {}
+            ToolCall::Search(a) if a.path == target.path => {}
+            _ => return Err(Error::Invalid),
+        }
+        Ok(target_request(
+            &target.scope,
+            &target.binding,
+            b"workspace-read",
+            &[
+                &self.root_pin,
+                target.path.as_bytes(),
+                target.expected_sha256.as_bytes(),
+                &(MAX_FILE as u64).to_le_bytes(),
+                &(MAX_SEARCH_MATCHES as u64).to_le_bytes(),
+            ],
+        ))
     }
 
     /// Explicitly approved one-shot read/search. Revalidate exact call,
     /// scope, revision and target before the journal emits dispatch intent.
     /// No reads on denied/expired approval; no side effects on the workspace.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute<S:JournalSink>(&self,driver:&mut Driver<S>,policy:&Policy,approval:ManualApproval,
-        target:ReadTarget,evidence:EvidenceId,wall_ms:u64,mut elapsed:impl FnMut()->u64,
-        store:Option<&mut crate::artifacts::ArtifactStore>)->Result<Next> {
-        let now=elapsed();
+    pub fn execute<S: JournalSink>(
+        &self,
+        driver: &mut Driver<S>,
+        policy: &Policy,
+        approval: ManualApproval,
+        target: ReadTarget,
+        evidence: EvidenceId,
+        wall_ms: u64,
+        mut elapsed: impl FnMut() -> u64,
+        store: Option<&mut crate::artifacts::ArtifactStore>,
+    ) -> Result<Next> {
+        let now = elapsed();
         driver.tick(now)?;
-        let exact=self.approval_request(driver,&target)?;
-        authorize_target(policy,&exact,approval.target,wall_ms)?;
-        let dispatch=driver.manual_read_dispatch(now,wall_ms,policy,approval.call,&target.binding)?;
-        let result=self.observe(&dispatch.call,&target);
-        let done=elapsed();
-        finish(driver,done,dispatch.binding,self.revision,evidence,result,store)
+        let exact = self.approval_request(driver, &target)?;
+        authorize_target(policy, &exact, approval.target, wall_ms)?;
+        let dispatch =
+            driver.manual_read_dispatch(now, wall_ms, policy, approval.call, &target.binding)?;
+        let result = self.observe(&dispatch.call, &target);
+        let done = elapsed();
+        finish(
+            driver,
+            done,
+            dispatch.binding,
+            self.revision,
+            evidence,
+            result,
+            store,
+        )
     }
 
-    fn observe(&self,call:&ToolCall,target:&ReadTarget)->Result<ToolOutput> {
-        let report=match call {
-            ToolCall::Read(a)=>{
-                let view=self.workspace.read(&a.path,0,MAX_FILE)?;
-                if view.sha256!=target.expected_sha256 { return Err(Error::Stale); }
-                let start=usize::try_from(a.start_line-1).map_err(|_|Error::Limit)?;
-                let count=usize::try_from(a.lines).map_err(|_|Error::Limit)?;
-                let total=view.text.split_inclusive('\n').count();
+    fn observe(&self, call: &ToolCall, target: &ReadTarget) -> Result<ToolOutput> {
+        let report = match call {
+            ToolCall::Read(a) => {
+                let view = self.workspace.read(&a.path, 0, MAX_FILE)?;
+                if view.sha256 != target.expected_sha256 {
+                    return Err(Error::Stale);
+                }
+                let start = usize::try_from(a.start_line - 1).map_err(|_| Error::Limit)?;
+                let count = usize::try_from(a.lines).map_err(|_| Error::Limit)?;
+                let total = view.text.split_inclusive('\n').count();
                 // A request beyond EOF is not a fabricated empty match.
-                if start>total || (start==total && total!=0) { return Err(Error::Invalid); }
-                let text:String=view.text.split_inclusive('\n').skip(start).take(count).collect();
-                let returned=text.split_inclusive('\n').count();
+                if start > total || (start == total && total != 0) {
+                    return Err(Error::Invalid);
+                }
+                let text: String = view
+                    .text
+                    .split_inclusive('\n')
+                    .skip(start)
+                    .take(count)
+                    .collect();
+                let returned = text.split_inclusive('\n').count();
                 ToolOutput::Read(encode(&json!({"version":1,"kind":"read","path":a.path,
                     "file_sha256":view.sha256,"file_bytes":view.total_bytes,"start_line":a.start_line,
                     "returned_lines":returned,"total_lines":total,
                     "eof":start+returned>=total,"text":text}))?)
             }
-            ToolCall::Search(a)=>{
-                let found=self.workspace.search(&a.path,&a.needle,MAX_SEARCH_MATCHES)?;
-                if found.sha256!=target.expected_sha256 { return Err(Error::Stale); }
+            ToolCall::Search(a) => {
+                let found = self
+                    .workspace
+                    .search(&a.path, &a.needle, MAX_SEARCH_MATCHES)?;
+                if found.sha256 != target.expected_sha256 {
+                    return Err(Error::Stale);
+                }
                 ToolOutput::Search(encode(&json!({"version":1,"kind":"search","path":a.path,
                     "file_sha256":found.sha256,"needle":a.needle,"matches":found.matches,
                     "truncated":found.truncated}))?)
             }
-            _=>return Err(Error::Invalid),
+            _ => return Err(Error::Invalid),
         };
         // Detect observable content drift; this is not TOCTOU containment or
         // proof of global workspace revision stability.
-        let after=self.workspace.read(&target.path,0,0)?;
-        if after.sha256!=target.expected_sha256 { return Err(Error::Stale); }
+        let after = self.workspace.read(&target.path, 0, 0)?;
+        if after.sha256 != target.expected_sha256 {
+            return Err(Error::Stale);
+        }
         Ok(report)
     }
 }
 
-fn bytes_view(raw:&[u8])->Value {
+fn bytes_view(raw: &[u8]) -> Value {
     // Preserve raw bytes; do not make a lossy string an authoritative path.
     json!({"utf8":std::str::from_utf8(raw).ok(),"bytes":raw})
 }
-fn file_view(file:&ai_git_inspect::review::FileReview)->Value {
+fn file_view(file: &ai_git_inspect::review::FileReview) -> Value {
     json!({"kind":format!("{:?}",file.change.kind),"path":bytes_view(&file.change.path),
         "original_path":file.change.original_path.as_deref().map(bytes_view),
         "score":file.change.score,"line_count":format!("{:?}",file.lines)})
@@ -220,66 +336,125 @@ fn file_view(file:&ai_git_inspect::review::FileReview)->Value {
 /// parsers. This does not run Git, and does not prove capture provenance or
 /// a stable filesystem snapshot. Never accept bytes from model output.
 #[allow(clippy::too_many_arguments)]
-pub fn git_approval_request<S:JournalSink>(driver:&Driver<S>,capture:&GitCapture)->Result<Request> {
-    verify(driver,&capture.scope,&capture.binding,driver.revision())?;
-    if capture.binding.kind!=ToolKind::GitInspect || capture.profile_fingerprint==[0;32]
-        || driver.harness().pending_profile().map(|p|p.fingerprint)!=Some(capture.profile_fingerprint) {
+pub fn git_approval_request<S: JournalSink>(
+    driver: &Driver<S>,
+    capture: &GitCapture,
+) -> Result<Request> {
+    verify(driver, &capture.scope, &capture.binding, driver.revision())?;
+    if capture.binding.kind != ToolKind::GitInspect
+        || capture.profile_fingerprint == [0; 32]
+        || driver.harness().pending_profile().map(|p| p.fingerprint)
+            != Some(capture.profile_fingerprint)
+    {
         return Err(Error::Invalid);
     }
-    let captures=[&capture.before,&capture.staged_changes,&capture.staged_stats,
-        &capture.working_changes,&capture.working_stats,&capture.after];
-    if captures.iter().try_fold(0usize,|n,b|n.checked_add(b.len()))
-        .is_none_or(|n|n>4*ai_git_inspect::MAX_BYTES)
-        || captures.iter().any(|b|b.len()>ai_git_inspect::MAX_BYTES) {
+    let captures = [
+        &capture.before,
+        &capture.staged_changes,
+        &capture.staged_stats,
+        &capture.working_changes,
+        &capture.working_stats,
+        &capture.after,
+    ];
+    if captures
+        .iter()
+        .try_fold(0usize, |n, b| n.checked_add(b.len()))
+        .is_none_or(|n| n > 4 * ai_git_inspect::MAX_BYTES)
+        || captures.iter().any(|b| b.len() > ai_git_inspect::MAX_BYTES)
+    {
         return Err(Error::Limit);
     }
-    let hashes:Vec<_>=captures.iter().map(|b|digest(b)).collect();
-    let mut fields:Vec<&[u8]>=vec![&capture.profile_fingerprint];
-    fields.extend(hashes.iter().map(|h|h.as_slice()));
-    Ok(target_request(&capture.scope,&capture.binding,b"git-capture",&fields))
+    let hashes: Vec<_> = captures.iter().map(|b| digest(b)).collect();
+    let mut fields: Vec<&[u8]> = vec![&capture.profile_fingerprint];
+    fields.extend(hashes.iter().map(|h| h.as_slice()));
+    Ok(target_request(
+        &capture.scope,
+        &capture.binding,
+        b"git-capture",
+        &fields,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn inspect_git<S:JournalSink>(driver:&mut Driver<S>,policy:&Policy,approval:ManualApproval,
-    capture:GitCapture,evidence:EvidenceId,wall_ms:u64,mut elapsed:impl FnMut()->u64,
-    store:Option<&mut crate::artifacts::ArtifactStore>)->Result<Next> {
-    let now=elapsed();driver.tick(now)?;
-    let revision=driver.revision();
-    let exact=git_approval_request(driver,&capture)?;
-    authorize_target(policy,&exact,approval.target,wall_ms)?;
-    let captures=[&capture.before,&capture.staged_changes,&capture.staged_stats,
-        &capture.working_changes,&capture.working_stats,&capture.after];
-    let dispatch=driver.manual_read_dispatch(now,wall_ms,policy,approval.call,&capture.binding)?;
-    let result=(|| {
-        let review=ai_git_inspect::review::local_review(&capture.before,
-            (&capture.staged_changes,&capture.staged_stats),
-            (&capture.working_changes,&capture.working_stats),&capture.after)?;
-        let status=&review.observed_status;
-        let head=match &status.head {
-            ai_git_inspect::Head::Unborn=>Value::Null,
-            ai_git_inspect::Head::Commit(oid)=>json!(oid),
+pub fn inspect_git<S: JournalSink>(
+    driver: &mut Driver<S>,
+    policy: &Policy,
+    approval: ManualApproval,
+    capture: GitCapture,
+    evidence: EvidenceId,
+    wall_ms: u64,
+    mut elapsed: impl FnMut() -> u64,
+    store: Option<&mut crate::artifacts::ArtifactStore>,
+) -> Result<Next> {
+    let now = elapsed();
+    driver.tick(now)?;
+    let revision = driver.revision();
+    let exact = git_approval_request(driver, &capture)?;
+    authorize_target(policy, &exact, approval.target, wall_ms)?;
+    let captures = [
+        &capture.before,
+        &capture.staged_changes,
+        &capture.staged_stats,
+        &capture.working_changes,
+        &capture.working_stats,
+        &capture.after,
+    ];
+    let dispatch =
+        driver.manual_read_dispatch(now, wall_ms, policy, approval.call, &capture.binding)?;
+    let result = (|| {
+        let review = ai_git_inspect::review::local_review(
+            &capture.before,
+            (&capture.staged_changes, &capture.staged_stats),
+            (&capture.working_changes, &capture.working_stats),
+            &capture.after,
+        )?;
+        let status = &review.observed_status;
+        let head = match &status.head {
+            ai_git_inspect::Head::Unborn => Value::Null,
+            ai_git_inspect::Head::Commit(oid) => json!(oid),
         };
-        let branch=match &status.branch {
-            ai_git_inspect::Branch::Detached=>Value::Null,
-            ai_git_inspect::Branch::Named(raw)=>bytes_view(raw),
+        let branch = match &status.branch {
+            ai_git_inspect::Branch::Detached => Value::Null,
+            ai_git_inspect::Branch::Named(raw) => bytes_view(raw),
         };
-        let tracking=status.tracking.as_ref().map(|t|json!({"upstream":bytes_view(&t.upstream),
-            "ahead":t.ahead,"behind":t.behind}));
-        let entries:Vec<_>=status.entries.iter().map(|e|json!({
-            "kind":format!("{:?}",e.kind),"path":bytes_view(&e.path),
-            "original_path":e.original_path.as_deref().map(bytes_view),
-            "xy":e.xy,"modes":e.modes,"objects":e.objects,"similarity":e.similarity,
-            "submodule":e.submodule.map(|s|json!({"commit_changed":s.commit_changed,
-                "tracked_dirty":s.tracked_dirty,"untracked_dirty":s.untracked_dirty}))
-        })).collect();
-        let report=encode(&json!({"version":1,"kind":"git_inspect","capture_only":true,
+        let tracking = status.tracking.as_ref().map(|t| {
+            json!({"upstream":bytes_view(&t.upstream),
+            "ahead":t.ahead,"behind":t.behind})
+        });
+        let entries: Vec<_> = status
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "kind":format!("{:?}",e.kind),"path":bytes_view(&e.path),
+                    "original_path":e.original_path.as_deref().map(bytes_view),
+                    "xy":e.xy,"modes":e.modes,"objects":e.objects,"similarity":e.similarity,
+                    "submodule":e.submodule.map(|s|json!({"commit_changed":s.commit_changed,
+                        "tracked_dirty":s.tracked_dirty,"untracked_dirty":s.untracked_dirty}))
+                })
+            })
+            .collect();
+        let report = encode(
+            &json!({"version":1,"kind":"git_inspect","capture_only":true,
             "capture_hashes":captures.iter().map(|b|digest(b)).collect::<Vec<_>>(),
             "head":head,"branch":branch,"tracking":tracking,"entries":entries,
             "staged":review.staged.iter().map(file_view).collect::<Vec<_>>(),
             "working":review.working.iter().map(file_view).collect::<Vec<_>>(),
             "untracked":review.untracked.iter().map(|p|bytes_view(p)).collect::<Vec<_>>(),
-            "conflicts":review.conflicts.iter().map(|p|bytes_view(p)).collect::<Vec<_>>()}))?;
-        Ok(ToolOutput::GitInspect { profile_fingerprint:capture.profile_fingerprint,report })
+            "conflicts":review.conflicts.iter().map(|p|bytes_view(p)).collect::<Vec<_>>()}),
+        )?;
+        Ok(ToolOutput::GitInspect {
+            profile_fingerprint: capture.profile_fingerprint,
+            report,
+        })
     })();
-    finish(driver,elapsed(),dispatch.binding,revision,evidence,result,store)
+    finish(
+        driver,
+        elapsed(),
+        dispatch.binding,
+        revision,
+        evidence,
+        result,
+        store,
+    )
 }
