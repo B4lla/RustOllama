@@ -8,6 +8,7 @@ pub mod compact;
 pub mod onboarding;
 pub mod logout;
 pub mod retirement;
+pub mod admission;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 mod auth_tree;
@@ -257,11 +258,16 @@ impl Process {
         Self::launch_tree(pool, prepared, review, account, negotiated, auth_tree::Tree::default(), clock)
     }
     fn launch_tree(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
-        account: &AccountSnapshot, negotiated: &Negotiated, mut tree: auth_tree::Tree,
+        account: &AccountSnapshot, negotiated: &Negotiated, tree: auth_tree::Tree,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
+        Self::launch_tree_checked(pool, prepared, review, account, negotiated, tree, || Ok(clock()))
+    }
+    fn launch_tree_checked(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
+        account: &AccountSnapshot, negotiated: &Negotiated, mut tree: auth_tree::Tree,
+        authorize: impl FnOnce() -> Result<u64, Error>) -> Result<Self, Error> {
         tree.prepare(prepared.fingerprint())?;
         prepared.verify_files()?;
-        claim(pool, clock(), &prepared, &review, account, negotiated)?;
+        claim(pool, authorize()?, &prepared, &review, account, negotiated)?;
         let mut command = Command::new(&prepared.executable);
         command.arg("app-server").current_dir(&prepared.cwd).env_clear()
             .env("CODEX_HOME", &prepared.profile)

@@ -140,9 +140,7 @@ impl Book{
     /// durable Codex transaction may publish this staged Book.
     pub(crate) fn stage_account_switch(&self, p: &mut Pool, now: u64, r: Handoff) -> Result<Self, Error> {
         if r.kind != Kind::Switch || !r.selected.is_empty() { return Err(Error::Denied); }
-        let mut candidate = Self { epoch: self.epoch, now: self.now, chats: self.chats.clone(),
-            segments: self.segments.clone(), pending: self.pending.clone(), native: self.native.clone(),
-            runs: self.runs.clone(), evidence: self.evidence.clone(), completed: self.completed.clone() };
+        let mut candidate = self.stage();
         if candidate.handoff(p, now, r)?.is_some() { return Err(Error::State); }
         Ok(candidate)
     }
@@ -223,6 +221,11 @@ impl Book{
             return Err(Error::Isolation);
         }
         self.remember(n.evidence.clone());self.native.insert(n.thread.as_str().into(),n);Ok(())
+    }
+    pub(crate) fn stage(&self) -> Self {
+        Self { epoch: self.epoch, now: self.now, chats: self.chats.clone(),
+            segments: self.segments.clone(), pending: self.pending.clone(), native: self.native.clone(),
+            runs: self.runs.clone(), evidence: self.evidence.clone(), completed: self.completed.clone() }
     }
     /// Admission uses the existing Pool and requires explicit exact native
     /// ownership/checkpoint review before reopening a known native thread.

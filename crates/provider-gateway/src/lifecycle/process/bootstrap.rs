@@ -132,8 +132,10 @@ fn encode(method: &str, id: Option<u64>, params: Option<Map<String, Value>>) -> 
 
 impl Process {
     fn bootstrap_live(&mut self, pool: &mut Pool, now: u64, gate: &Gate,
-        account: &AccountSnapshot, negotiated: &Negotiated) -> Result<(), Error> {
+        account: &AccountSnapshot, negotiated: &Negotiated,
+        authorize: &mut impl FnMut(u64) -> Result<(), Error>) -> Result<(), Error> {
         pool.advance(now)?;
+        authorize(now)?;
         let w = pool.worker(self.start.worker)?;
         if self.closed || !w.launch_claimed || self.start.surface != Surface::CodexAppServer
             || !matches!(&w.state, State::Starting(s) if s == &self.start)
@@ -157,22 +159,24 @@ impl Process {
     }
     async fn bootstrap_write(&mut self, pool: &mut Pool, gate: &Gate, account: &AccountSnapshot,
         negotiated: &Negotiated, bytes: &[u8], timeout_ms: u64, clock: &mut impl FnMut() -> u64,
+        authorize: &mut impl FnMut(u64) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let now = clock();
-        self.bootstrap_live(pool, now, gate, account, negotiated)?;
+        self.bootstrap_live(pool, now, gate, account, negotiated, authorize)?;
         let duration = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
         let input = self.input.as_mut().ok_or(Error::State)?;
         tokio::time::timeout(duration, async {
             input.write_all(bytes).await?;
             input.flush().await
         }).await.map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
-        self.bootstrap_live(pool, clock(), gate, account, negotiated)
+        self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)
     }
 
     async fn bootstrap_reply(&mut self, pool: &mut Pool, gate: &Gate,
         account: &AccountSnapshot, negotiated: &Negotiated, ticket: &codex::Ticket,
         step: Step, timeout_ms: u64, clock: &mut impl FnMut() -> u64,
         decode: &mut impl FnMut(Step, &str, Digest) -> Result<Decoded, Error>,
+        authorize: &mut impl FnMut(u64) -> Result<(), Error>,
     ) -> Result<Decoded, Error> {
         let mut frames = framing::Decoder::new(framing::MAX_FRAME_BYTES).map_err(|_| Error::Limit)?;
         // One absolute per-RPC bound across all fragmented reads, not per chunk.
@@ -180,13 +184,13 @@ impl Process {
         let budget = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
         let wall = tokio::time::Instant::now() + budget;
         loop {
-            self.bootstrap_live(pool, clock(), gate, account, negotiated)?;
+            self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)?;
             let mut chunk = [0; READ_BYTES];
             let out = self.output.as_mut().ok_or(Error::State)?;
             let n = tokio::time::timeout_at(wall, out.read(&mut chunk)).await
                 .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
             if n == 0 { return Err(Error::Disconnected); }
-            self.bootstrap_live(pool, clock(), gate, account, negotiated)?;
+            self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)?;
             let mut decoded = None;
             let mut cause = None;
             let result = frames.push(&chunk[..n], |line| {
@@ -220,16 +224,28 @@ impl Process {
         host: &mut impl codex::wire_v2::startup::Host,
         observation: Observation, timeout_ms: u64, clock: impl FnMut() -> u64,
     ) -> Result<(Lease, codex::Session), Error> {
+        self.bootstrap_pinned_checked(pool, review, connection, resume, account, negotiated,
+            decoder, host, observation, timeout_ms, clock, |_| Ok(())).await
+    }
+
+    pub(super) async fn bootstrap_pinned_checked(
+        &mut self, pool: &mut Pool, review: Review, connection: codex::ConnectionId,
+        resume: Option<codex::NativeThreadRef>, account: &AccountSnapshot, negotiated: &Negotiated,
+        decoder: &mut codex::wire_v2::startup::Decoder,
+        host: &mut impl codex::wire_v2::startup::Host,
+        observation: Observation, timeout_ms: u64, clock: impl FnMut() -> u64,
+        authorize: impl FnMut(u64) -> Result<(), Error>,
+    ) -> Result<(Lease, codex::Session), Error> {
         if decoder.release() != self.start.release || decoder.schema() != review.schema {
             return Err(Error::Review);
         }
         let params = codex::wire_v2::requests::initialize(env!("CARGO_PKG_VERSION"))
             .map_err(|_| Error::Review)?;
         let models = codex::wire_v2::requests::model_list().map_err(|_| Error::Review)?;
-        self.bootstrap(pool, review, connection, resume, account, negotiated, params,
+        self.bootstrap_checked(pool, review, connection, resume, account, negotiated, params,
             Some(models), observation, timeout_ms, clock, |step, line, schema| {
                 decoder.decode(step, line, schema, negotiated, host)
-            }).await
+            }, authorize).await
     }
 
     /// Low-level reviewed bootstrap (laboratory API). All bootstrap requests stay on the
@@ -242,8 +258,19 @@ impl Process {
         &mut self, pool: &mut Pool, review: Review, connection: codex::ConnectionId,
         resume: Option<codex::NativeThreadRef>, account: &AccountSnapshot, negotiated: &Negotiated,
         initialize_params: Map<String, Value>, model_params: Option<Map<String, Value>>,
+        observation: Observation, timeout_ms: u64, clock: impl FnMut() -> u64,
+        decode: impl FnMut(Step, &str, Digest) -> Result<Decoded, Error>,
+    ) -> Result<(Lease, codex::Session), Error> {
+        self.bootstrap_checked(pool, review, connection, resume, account, negotiated, initialize_params,
+            model_params, observation, timeout_ms, clock, decode, |_| Ok(())).await
+    }
+    async fn bootstrap_checked(
+        &mut self, pool: &mut Pool, review: Review, connection: codex::ConnectionId,
+        resume: Option<codex::NativeThreadRef>, account: &AccountSnapshot, negotiated: &Negotiated,
+        initialize_params: Map<String, Value>, model_params: Option<Map<String, Value>>,
         observation: Observation, timeout_ms: u64, mut clock: impl FnMut() -> u64,
         mut decode: impl FnMut(Step, &str, Digest) -> Result<Decoded, Error>,
+        mut authorize: impl FnMut(u64) -> Result<(), Error>,
     ) -> Result<(Lease, codex::Session), Error> {
         if self.bootstrap_attempted || self.interrupted_io || self.connection.is_some() || self.closed {
             return Err(Error::State);
@@ -259,7 +286,7 @@ impl Process {
             let mut gate = Gate::new(review, self.start.release, self.start.profile_root,
                 w.review.policy_revision, now, self.start.deadline_ms)?;
             if gate.review.evidence == w.review.evidence { return Err(Error::Review); }
-            self.bootstrap_live(pool, now, &gate, account, negotiated)?;
+            self.bootstrap_live(pool, now, &gate, account, negotiated, &mut authorize)?;
             let mut session = codex::Session::new(connection.clone(), thread, resume).map_err(|_| Error::Review)?;
             let account_params = codex::wire_v2::requests::account_read().map_err(|_| Error::Review)?;
             for (step, params) in [
@@ -270,15 +297,15 @@ impl Process {
                 let operation = step.operation();
                 let ticket = session.begin(operation, account, negotiated, clock()).map_err(|_| Error::Review)?;
                 let bytes = encode(operation.method(), Some(ticket.id()), params)?;
-                self.bootstrap_write(pool, &gate, account, negotiated, &bytes, timeout_ms, &mut clock).await?;
+                self.bootstrap_write(pool, &gate, account, negotiated, &bytes, timeout_ms, &mut clock, &mut authorize).await?;
                 let decoded = self.bootstrap_reply(pool, &gate, account, negotiated, &ticket, step,
-                    timeout_ms, &mut clock, &mut decode).await?;
+                    timeout_ms, &mut clock, &mut decode, &mut authorize).await?;
                 let reply = gate.accept(step, decoded, identity, negotiated)?;
                 session.reply_from_envelope(&connection, codex::Incoming::Success(ticket.id()), reply)
                     .map_err(|_| Error::Review)?;
                 if step == Step::Initialize {
                     let bytes = encode("initialized", None, None)?;
-                    self.bootstrap_write(pool, &gate, account, negotiated, &bytes, timeout_ms, &mut clock).await?;
+                    self.bootstrap_write(pool, &gate, account, negotiated, &bytes, timeout_ms, &mut clock, &mut authorize).await?;
                     session.initialized_sent(&connection).map_err(|_| Error::Review)?;
                 }
             }
@@ -286,7 +313,7 @@ impl Process {
                 return Err(Error::Review);
             }
             let now = clock();
-            self.bootstrap_live(pool, now, &gate, account, negotiated)?;
+            self.bootstrap_live(pool, now, &gate, account, negotiated, &mut authorize)?;
             self.interrupted_io = false;
             let lease = self.ready(pool, now, observation, account, negotiated)?;
             self.connection = Some(connection);

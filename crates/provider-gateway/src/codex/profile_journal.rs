@@ -746,6 +746,21 @@ impl Journal {
         self.append(now,&review.evidence,Change::AcquireScoped{key,generation:review.generation,run:review.run.as_str().into(),claim:Claim{stamp,previous}})?;
         self.anchor()
     }
+    /// Revalidate the exact published scoped claim before bootstrap I/O.
+    /// No worker ID is inferred from disk; the caller checks the live Pool.
+    pub(crate) fn check_reserved_start(&self, store: &mut impl AnchorStore, anchor: Anchor,
+        now: u64, review: &SelectionReview, segment: &Segment,
+    ) -> Result<(), Error> {
+        if self.require_published(store)? != anchor { return Err(Error::Stale); }
+        let key = self.check_selection(now, review)?;
+        self.check_run(&review.snapshot.key, review.generation, &review.run)?;
+        let claim = self.state.scoped.get(&key).ok_or(Error::Review)?;
+        if Stamp::from_segment(segment).as_ref() != Some(&claim.stamp)
+            || self.state.switches.contains_key(&claim.stamp.thread)
+            || self.state.retained_active.contains_key(&key) { return Err(Error::Stale); }
+        Ok(())
+    }
+
     pub fn check_run(&self, account: &AccountKey, generation: u64, run: &RunId) -> Result<(), Error> {
         self.healthy()?;
         let p = self.state.profiles.get(&Key::from(account)).ok_or(Error::State)?;
@@ -1254,6 +1269,77 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    #[test]
+    fn durable_start_stages_pool_and_book_until_anchor_publication() {
+        use crate::{Binding, Capabilities, Mode, ModelId, NegotiationId, Selection, ThreadBinding, ThreadOrigin};
+        use crate::lifecycle::{AccessReview, Limits, Surface, process::{Error as ProcessError, admission::{self, Authority}}};
+        use ai_domain::{ConversationId, WorkspaceId, Support, Version};
+        struct Store { head: Anchor, fail: bool }
+        impl AnchorStore for Store {
+            fn current(&mut self) -> Result<Anchor, Error> { Ok(self.head) }
+            fn compare_and_swap(&mut self, old: Anchor, new: Anchor) -> Result<(), Error> {
+                if self.fail || self.head != old { return Err(Error::Stale); }
+                self.head = new; Ok(())
+            }
+        }
+        struct Principal(bool);
+        impl Authority for Principal {
+            fn revalidate(&mut self, _: &SelectionReview, _: &Segment, _: &AccessReview, _: u64)
+                -> Result<(), ProcessError> {
+                if self.0 { Ok(()) } else { Err(ProcessError::Review) }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let account = key("a");
+        let scope = Scope { owner: account.owner.clone(), workspace: WorkspaceId::parse("ws").unwrap(),
+            project: None, conversation: ConversationId::parse("chat").unwrap() };
+        let snapshot = AccountSnapshot { key: account.clone(), scope: scope.clone(),
+            state: AccountState::Active, billing: Billing::Subscription, valid_until_ms: 1000 };
+        let model = ModelId::parse("model").unwrap();
+        let negotiated = Negotiated { account: account.clone(), model: model.clone(),
+            revision: NegotiationId::parse("fresh").unwrap(), contract: Version::V1, valid_until_ms: 1000,
+            capabilities: Capabilities { agent: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+        let binding = Binding::admit(Selection { scope: scope.clone(), account: account.clone(), model,
+            mode: Mode::NativeAgent, effort: None }, &snapshot, &negotiated, 3).unwrap();
+        let segment = Segment { thread: ThreadBinding::new(ThreadId::parse("thread").unwrap(), binding.clone(), ThreadOrigin::New).unwrap(),
+            workspace_revision: [7;32], policy_revision: [4;32], history: [9;32], generation: 1 };
+        let access = AccessReview { binding, surface: Surface::CodexAppServer, release: [2;32], profile_root: [1;32],
+            native_identity: [6;32], policy_revision: [4;32], evidence: ev("access"),
+            reviewed_at_ms: 3, expires_at_ms: 30, distribution_authorized: true };
+        let selection = || SelectionReview { snapshot: snapshot.clone(), scope: scope.clone(),
+            generation: 1, profile: [1;32], identity: [6;32], release: [2;32], policy: [4;32],
+            run: RunId::parse("run").unwrap(), observed_ms: 3, expires_ms: 30, evidence: ev("selection"),
+            confirmed: true, registry_verified: true, official_route_verified: true, zero_additional_api_cost: true };
+        let limits = Limits { workers: 1, startup_ms: 10, run_ms: 20, idle_ms: 5, stop_ms: 5 };
+        for fail in [true, false] {
+            let path = dir.path().join(if fail { "failed" } else { "good" });
+            let mut j = Journal::create(&path, [9;32]).unwrap();
+            registered(&mut j, &account);
+            let mut store = Store { head: j.anchor().unwrap(), fail };
+            let mut pool = Pool::new([8;32], limits, 0).unwrap();
+            let mut book = Book::new([8;32], 0).unwrap();
+            book.register(&mut pool, 3, segment.clone(), ev("book"), true).unwrap();
+            assert!(admission::reserve_new(&mut pool, &mut book, &mut j, &mut store,
+                &mut Principal(false), 3, segment.clone(), selection(), access.clone(),
+                negotiated.clone(), None).is_err());
+            assert!(pool.views().is_empty());
+            assert_eq!(j.anchor().unwrap(), store.head);
+            let result = admission::reserve_new(&mut pool, &mut book, &mut j, &mut store,
+                &mut Principal(true), 3, segment.clone(), selection(), access.clone(), negotiated.clone(), None);
+            if fail {
+                assert!(result.is_err());
+                assert!(pool.views().is_empty());
+                assert!(book.pending_run(segment.thread.id()).is_none());
+                assert!(j.require_published(&mut store).is_err());
+            } else {
+                let permit = result.unwrap();
+                assert_eq!(permit.anchor(), store.head);
+                assert_eq!(pool.views()[0].worker, permit.start().worker);
+                assert_eq!(book.pending_run(segment.thread.id()).unwrap().run, permit.start().run);
+                assert!(j.check_run(&account, 1, &permit.start().run).is_ok());
+            }
+        }
     }
     #[test]
     fn registration_requires_published_activation_and_removal_requires_logout() {

@@ -127,6 +127,7 @@ impl State {
         }
     }
 }
+#[derive(Clone)]
 struct Worker {
     thread: ThreadBinding,
     review: AccessReview,
@@ -221,6 +222,14 @@ impl Pool {
         Ok(Self { epoch, limits, now: now_ms, next_worker: 0, next_stop: 0, workers: BTreeMap::new(),
             retired: BTreeMap::new(), seen_runs: BTreeSet::new(), profiles: BTreeMap::new(),
             threads: BTreeMap::new(), revoked: BTreeSet::new() })
+    }
+    // Internal candidate only; never export a second live Pool authority.
+    pub(crate) fn stage(&self) -> Self {
+        Self { epoch: self.epoch, limits: self.limits, now: self.now,
+            next_worker: self.next_worker, next_stop: self.next_stop,
+            workers: self.workers.clone(), retired: self.retired.clone(),
+            seen_runs: self.seen_runs.clone(), profiles: self.profiles.clone(),
+            threads: self.threads.clone(), revoked: self.revoked.clone() }
     }
     fn handle(&self, id: u64) -> WorkerId { WorkerId { epoch: self.epoch, id } }
     fn worker(&self, id: WorkerId) -> Result<&Worker, Error> {
