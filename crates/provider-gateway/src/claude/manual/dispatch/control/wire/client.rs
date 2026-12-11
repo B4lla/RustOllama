@@ -175,3 +175,6 @@ mod tests{
         assert!(c.closed());
     }
 }
+
+#[cfg(all(target_os="linux",feature="claude-linux-ipc-lab"))]
+pub mod linux;
