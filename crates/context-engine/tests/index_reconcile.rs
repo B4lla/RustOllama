@@ -22,7 +22,7 @@ fn r(n: &str, t: &str) -> SourceRef {
         hash: content_hash(t.as_bytes()),
     }
 }
-fn changed<'a>(sequence: u64, l: &'a Label) -> Hint<'a> {
+fn changed(sequence: u64, l: &Label) -> Hint<'_> {
     Hint {
         sequence,
         kind: HintKind::Changed,
