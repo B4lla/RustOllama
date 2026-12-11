@@ -16,6 +16,7 @@ $cases = @(
     @{ args=@('--remote-dns','example.invalid') },
     @{ args=@('--remote-get','example.com','127.0.0.1','/') },
     @{ args=@('--remote-html-get','example.com','127.0.0.1','/') },
+    @{ args=@('--remote-json-get','example.com','127.0.0.1','/') },
     @{ args=@('--remote-get','example.com','169.254.169.254','/') },
     @{ args=@('--remote-get','example.com','93.184.216.34','//other') },
     @{ args=@('--remote-get','example.com','93.184.216.34','/%0d%0a') }
@@ -29,6 +30,8 @@ $result = @('YES' | & $cliPath browser remote-text 'https://example.com/' $hostP
 if ($LASTEXITCODE -ne 1 -or $result.Count -ne 0) { throw 'El CLI aceptó aprobación redirigida.' }
 $result = @('YES' | & $cliPath browser remote-html 'https://example.com/' $hostPath $sha)
 if ($LASTEXITCODE -ne 1 -or $result.Count -ne 0) { throw 'El CLI HTML aceptó aprobación redirigida.' }
+$result = @('YES' | & $cliPath browser search 'https://example.com/search' 'rust' $hostPath $sha)
+if ($LASTEXITCODE -ne 1 -or $result.Count -ne 0) { throw 'El CLI search aceptó aprobación redirigida.' }
 Write-Output 'PASS: remote helper rejects unsafe targets and noninteractive approval'
 # Expected failures above must not become the workflow exit status.
 exit 0

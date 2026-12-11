@@ -283,18 +283,12 @@ mod operator {
         Ok(bytes)
     }
 
-    pub fn run(
+    fn fetch_source(
         url: &OsStr,
         exe: &OsStr,
         sha: &OsStr,
-        html: bool,
-        mut out: impl Write,
-    ) -> io::Result<()> {
-        let media = if html {
-            f::Media::Html
-        } else {
-            f::Media::Plain
-        };
+        media: f::Media,
+    ) -> io::Result<(f::Document, usize, f::Hash)> {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() || io::stdout().is_terminal() {
             return Err(failure(
                 "remote-text requires interactive stdin/stderr and redirected stdout",
@@ -386,10 +380,10 @@ mod operator {
             exe,
             sha,
             &[
-                if html {
-                    "--remote-html-get"
-                } else {
-                    "--remote-get"
+                match media {
+                    f::Media::Html => "--remote-html-get",
+                    f::Media::Plain => "--remote-get",
+                    f::Media::Json => "--remote-json-get",
                 },
                 host,
                 &address.to_string(),
@@ -413,10 +407,10 @@ mod operator {
             evidence: evidence(&get, b"headers", &wire),
             peer,
             status: 200,
-            kind: if html {
-                f::ResponseKind::HtmlUtf8
-            } else {
-                f::ResponseKind::PlainUtf8
+            kind: match media {
+                f::Media::Html => f::ResponseKind::HtmlUtf8,
+                f::Media::Plain => f::ResponseKind::PlainUtf8,
+                f::Media::Json => f::ResponseKind::JsonUtf8,
             },
             transport_verified: true,
         };
@@ -446,6 +440,18 @@ mod operator {
         else {
             return Err(failure("unexpected remote redirect"));
         };
+        Ok((doc, wire.len(), evidence(&get, b"eof", &wire)))
+    }
+
+    pub fn run(
+        url: &OsStr,
+        exe: &OsStr,
+        sha: &OsStr,
+        html: bool,
+        mut out: impl Write,
+    ) -> io::Result<()> {
+        let media = if html { f::Media::Html } else { f::Media::Plain };
+        let (doc, http_bytes, transport_evidence) = fetch_source(url, exe, sha, media)?;
         let hash = hex(doc.sha256());
         let excerpts = if html {
             match doc.html_source_runs() {
@@ -466,14 +472,33 @@ mod operator {
             &json!({
                 "schema":1,"type":if html {"reviewed_remote_html_source"} else {"reviewed_remote_plain_text"},
                 "trust":"untrusted_data","media":media.mime(),"url":doc.final_url(),
-                "sha256":hash,"text":doc.text(),"http_bytes":wire.len(),
-                "body_bytes":body.len(),"transport_evidence":hex(evidence(&get,b"eof",&wire)),
+                "sha256":hash,"text":doc.text(),"http_bytes":http_bytes,
+                "body_bytes":doc.text().len(),"transport_evidence":hex(transport_evidence),
                 "extraction":excerpts
             }),
         )?;
         writeln!(out)
     }
+
+    pub fn search(
+        endpoint: &OsStr,
+        query: &OsStr,
+        exe: &OsStr,
+        sha: &OsStr,
+        mut out: impl Write,
+    ) -> io::Result<()> {
+        let endpoint = endpoint.to_str().ok_or_else(|| failure("invalid search endpoint"))?;
+        let query = query.to_str().ok_or_else(|| failure("invalid search query"))?;
+        let url = crate::browser_search::search_url(endpoint, query)?;
+        let (doc, http_bytes, evidence) =
+            fetch_source(OsStr::new(&url), exe, sha, f::Media::Json)?;
+        let result = crate::browser_search::result_receipt(
+            endpoint, query, &doc, http_bytes, evidence,
+        )?;
+        serde_json::to_writer(&mut out, &result)?;
+        writeln!(out)
+    }
 }
 
 #[cfg(windows)]
-pub(crate) use operator::run;
+pub(crate) use operator::{run, search};

@@ -30,7 +30,12 @@ fn receipt() -> Value {
     })
 }
 
-fn invoke(root: &Path, r: &Value, expected: Option<&str>, requests: &[Value]) -> io::Result<Output> {
+fn invoke(
+    root: &Path,
+    r: &Value,
+    expected: Option<&str>,
+    requests: &[Value],
+) -> io::Result<Output> {
     let bytes = serde_json::to_vec(r)?;
     fs::write(root.join("receipt.json"), &bytes)?;
     let hash = hash(&bytes);
@@ -41,7 +46,10 @@ fn invoke(root: &Path, r: &Value, expected: Option<&str>, requests: &[Value]) ->
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("stdin missing"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("stdin missing"))?;
     for request in requests {
         writeln!(stdin, "{request}")?;
     }
@@ -54,21 +62,33 @@ fn import_search_cite_and_reload_without_network() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = receipt();
     let sha = r["sha256"].clone();
-    let out = invoke(tmp.path(), &r, None, &[
-        json!({"op":"catalog"}),
-        json!({"op":"open","path":"remote.html"}),
-        json!({"op":"receipt_fragments","tab":1,"path":"remote.html","sha256":sha,"query":"next"}),
-        json!({"op":"receipt_fragment","tab":1,"path":"remote.html","sha256":sha,"index":1}),
-        json!({"op":"excerpt","tab":1,"path":"remote.html","sha256":sha,"start":1,"lines":1}),
-        json!({"op":"static_preview","tab":1,"path":"remote.html","sha256":sha}),
-        json!({"op":"reload","tab":1,"path":"remote.html","sha256":sha}),
-        json!({"op":"receipt_fragment","tab":1,"path":"remote.html","sha256":"0".repeat(64),"index":0}),
-    ])?;
+    let out = invoke(
+        tmp.path(),
+        &r,
+        None,
+        &[
+            json!({"op":"catalog"}),
+            json!({"op":"open","path":"remote.html"}),
+            json!({"op":"receipt_fragments","tab":1,"path":"remote.html","sha256":sha,"query":"next"}),
+            json!({"op":"receipt_fragment","tab":1,"path":"remote.html","sha256":sha,"index":1}),
+            json!({"op":"excerpt","tab":1,"path":"remote.html","sha256":sha,"start":1,"lines":1}),
+            json!({"op":"static_preview","tab":1,"path":"remote.html","sha256":sha}),
+            json!({"op":"reload","tab":1,"path":"remote.html","sha256":sha}),
+            json!({"op":"receipt_fragment","tab":1,"path":"remote.html","sha256":"0".repeat(64),"index":0}),
+        ],
+    )?;
     assert!(out.status.success());
-    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
-        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    let rows = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows.len(), 8);
-    assert_eq!(rows[0]["data"]["origin"]["authenticity"], "not_authenticated");
+    assert_eq!(
+        rows[0]["data"]["origin"]["authenticity"],
+        "not_authenticated"
+    );
     assert_eq!(rows[2]["data"]["hits"][0]["line"], 3);
     assert_eq!(rows[2]["data"]["hits"][0]["index"], 1);
     assert_eq!(rows[3]["data"]["text"], "next");

@@ -447,7 +447,6 @@ try {
     $script:fragmentMode.AutoSize = $true
     $script:fragmentMode.Visible = $fromReceipt
     $script:fragmentMode.Checked = $fromReceipt
-    $script:fragmentMode.Add_CheckedChanged({ $script:hits.Items.Clear() })
     [void]$search.Controls.Add($script:fragmentMode)
     $script:copyExcerpt = Button $search 'Copiar extracto' { UiAction { CopyExcerpt } }
     $script:query.Add_KeyDown({
@@ -459,6 +458,7 @@ try {
     $script:hits.AccessibleName = 'Documentos y líneas que coinciden'
     $script:hits.DisplayMember = 'Caption'
     $right.Controls.Add($script:hits, 0, 4)
+    $script:fragmentMode.Add_CheckedChanged({ $script:hits.Items.Clear() })
     $script:hits.Add_SelectedIndexChanged({
         if ($null -ne $script:hits.SelectedItem) {
             UiAction {

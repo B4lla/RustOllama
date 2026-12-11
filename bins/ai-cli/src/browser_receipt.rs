@@ -92,7 +92,7 @@ impl Origin {
     }
 }
 
-fn validate_url(url: &str) -> io::Result<()> {
+pub(crate) fn validate_url(url: &str) -> io::Result<()> {
     let host = url
         .strip_prefix("https://")
         .and_then(|u| u.split_once('/'))
@@ -108,10 +108,17 @@ fn validate_url(url: &str) -> io::Result<()> {
     let mut policy = RemotePolicy::new(
         scope.clone(),
         vec![host.to_owned()],
-        Limits { redirects: 0, wire_bytes: 1, decoded_bytes: 1 },
-    ).map_err(|_| failure("invalid imported receipt URL"))?;
+        Limits {
+            redirects: 0,
+            wire_bytes: 1,
+            decoded_bytes: 1,
+        },
+    )
+    .map_err(|_| failure("invalid imported receipt URL"))?;
     policy.set_enabled(true);
-    policy.check_target(&scope, url, 0).map_err(|_| failure("invalid imported receipt URL"))?;
+    policy
+        .check_target(&scope, url, 0)
+        .map_err(|_| failure("invalid imported receipt URL"))?;
     Ok(())
 }
 
@@ -119,8 +126,8 @@ fn parse(bytes: &[u8], expected: [u8; 32], reviewed_hash: &str) -> io::Result<(P
     if digest(bytes) != expected {
         return Err(failure("remote receipt digest mismatch"));
     }
-    let r: Receipt = serde_json::from_slice(bytes)
-        .map_err(|_| failure("invalid remote receipt schema"))?;
+    let r: Receipt =
+        serde_json::from_slice(bytes).map_err(|_| failure("invalid remote receipt schema"))?;
     let html = match (r.kind.as_str(), r.media.as_str()) {
         ("reviewed_remote_plain_text", "text/plain") => false,
         ("reviewed_remote_html_source", "text/html") => true,
@@ -136,7 +143,9 @@ fn parse(bytes: &[u8], expected: [u8; 32], reviewed_hash: &str) -> io::Result<(P
         || digest(r.text.as_bytes()) != hash
         || sha(&r.transport_evidence)? == [0; 32]
     {
-        return Err(failure("remote receipt metadata or source integrity mismatch"));
+        return Err(failure(
+            "remote receipt metadata or source integrity mismatch",
+        ));
     }
     validate_url(&r.url)?;
     let path = if html { "remote.html" } else { "remote.txt" };
@@ -145,7 +154,10 @@ fn parse(bytes: &[u8], expected: [u8; 32], reviewed_hash: &str) -> io::Result<(P
         (false, None) => ("not_applicable".to_owned(), false),
         (true, Some(e)) => {
             if e.runs.len() > 64
-                || !matches!(e.status.as_str(), "lexical_source_only" | "unsupported_markup")
+                || !matches!(
+                    e.status.as_str(),
+                    "lexical_source_only" | "unsupported_markup"
+                )
                 || e.status == "unsupported_markup" && (!e.runs.is_empty() || e.more)
             {
                 return Err(failure("invalid reported extraction"));
@@ -161,7 +173,11 @@ fn parse(bytes: &[u8], expected: [u8; 32], reviewed_hash: &str) -> io::Result<(P
                     return Err(failure("reported fragment integrity mismatch"));
                 }
                 end = run.end_byte;
-                let line = r.text.as_bytes()[..run.start_byte].iter().filter(|&&b| b == b'\n').count() + 1;
+                let line = r.text.as_bytes()[..run.start_byte]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
                 fragments.push(Fragment { run, line });
             }
             (e.status, e.more)
@@ -177,12 +193,23 @@ fn parse(bytes: &[u8], expected: [u8; 32], reviewed_hash: &str) -> io::Result<(P
     });
     let doc = Document::reviewed(
         path.to_owned(),
-        if html { RenderKind::CodeSource } else { RenderKind::Text },
+        if html {
+            RenderKind::CodeSource
+        } else {
+            RenderKind::Text
+        },
         r.text.into_bytes(),
         hash,
-    ).map_err(|e| failure(e.code()))?;
+    )
+    .map_err(|e| failure(e.code()))?;
     let panel = Panel::load(vec![doc]).map_err(|e| failure(e.code()))?;
-    Ok((panel, Origin { metadata, fragments }))
+    Ok((
+        panel,
+        Origin {
+            metadata,
+            fragments,
+        },
+    ))
 }
 
 pub(crate) fn session(
@@ -193,15 +220,24 @@ pub(crate) fn session(
     output: impl Write,
 ) -> io::Result<()> {
     let root = root(Path::new(root_arg))?;
-    let receipt = receipt.to_str().ok_or_else(|| failure("invalid receipt name"))?;
-    let reviewed = expected.to_str().ok_or_else(|| failure("invalid receipt hash"))?;
+    let receipt = receipt
+        .to_str()
+        .ok_or_else(|| failure("invalid receipt name"))?;
+    let reviewed = expected
+        .to_str()
+        .ok_or_else(|| failure("invalid receipt hash"))?;
     let expected = sha(reviewed)?;
-    let mut load = || {
+    let load = || {
         let bytes = read_file(&root, receipt, MAX_RECEIPT)?;
         parse(&bytes, expected, reviewed)
     };
     let (_, origin) = load()?;
     // Each load, including explicit reload, rechecks the exact receipt bytes.
     // No URL in the receipt is ever used to open a socket.
-    run_panel_with_origin(|| load().map(|(panel, _)| panel), Some(&origin), input, output)
+    run_panel_with_origin(
+        || load().map(|(panel, _)| panel),
+        Some(&origin),
+        input,
+        output,
+    )
 }

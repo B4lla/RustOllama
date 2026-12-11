@@ -94,6 +94,7 @@ pub struct DnsReceipt {
 pub enum ResponseKind {
     PlainUtf8,
     HtmlUtf8,
+    JsonUtf8,
     Redirect(String),
 }
 #[derive(Debug, Clone)]
@@ -122,12 +123,14 @@ pub struct Citation {
 pub enum Media {
     Plain,
     Html,
+    Json,
 }
 impl Media {
     pub fn mime(self) -> &'static str {
         match self {
             Self::Plain => "text/plain",
             Self::Html => "text/html",
+            Self::Json => "application/json",
         }
     }
 }
@@ -468,6 +471,7 @@ impl Fetch {
         match &start.kind {
             ResponseKind::PlainUtf8 if start.status == 200 && self.media == Media::Plain => {}
             ResponseKind::HtmlUtf8 if start.status == 200 && self.media == Media::Html => {}
+            ResponseKind::JsonUtf8 if start.status == 200 && self.media == Media::Json => {}
             ResponseKind::Redirect(url) if matches!(start.status, 301 | 302 | 303 | 307 | 308) => {
                 let next = self.hop.checked_add(1).ok_or(Error::Limit)?;
                 if self.visited.contains(url)
@@ -510,7 +514,7 @@ impl Fetch {
             self.interrupt_state();
             return Err(e.into());
         }
-        if matches!(start.kind, ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8) {
+        if matches!(start.kind, ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 | ResponseKind::JsonUtf8) {
             if body
                 .len()
                 .checked_add(decoded.len())
@@ -561,7 +565,7 @@ impl Fetch {
                 self.state = State::NeedDns;
                 Ok(Progress::Redirect)
             }
-            ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 => {
+            ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 | ResponseKind::JsonUtf8 => {
                 let body = String::from_utf8(body).map_err(|_| Error::Content)?;
                 if body
                     .chars()

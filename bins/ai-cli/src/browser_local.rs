@@ -1,9 +1,9 @@
 //! Explicit human entry point into the inert local browser panel.
+use crate::browser_receipt::Origin;
 use ai_tool_broker::web_policy::browser::local_view::{
     Document, MAX_BUNDLE_BYTES, MAX_DOCUMENTS, MAX_FILE_BYTES, Page, Panel, RenderKind, digest,
     safe_path,
 };
-use crate::browser_receipt::Origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -395,16 +395,30 @@ pub(crate) fn run_panel_with_origin(
                     panel.reload_from(fresh).map_err(|_| "reload_failed")?;
                     Ok(json!({"tab":tab,"path":path,"sha256":sha256,"reloaded":true}))
                 }
-                Request::ReceiptFragments { tab, path, sha256, query } => {
+                Request::ReceiptFragments {
+                    tab,
+                    path,
+                    sha256,
+                    query,
+                } => {
                     let origin = origin.ok_or("receipt_required")?;
                     let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
-                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    panel
+                        .verify_selection(tab, &path, expected)
+                        .map_err(|e| e.code())?;
                     origin.matches(&query)
                 }
-                Request::ReceiptFragment { tab, path, sha256, index } => {
+                Request::ReceiptFragment {
+                    tab,
+                    path,
+                    sha256,
+                    index,
+                } => {
                     let origin = origin.ok_or("receipt_required")?;
                     let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
-                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    panel
+                        .verify_selection(tab, &path, expected)
+                        .map_err(|e| e.code())?;
                     origin.fragment(index)
                 }
                 Request::StaticPreview { .. } if origin.is_some() => Err("receipt_is_source_only"),

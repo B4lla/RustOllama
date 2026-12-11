@@ -147,3 +147,11 @@ CI 48817208141: Ubuntu verde; Windows compiló Rust/.NET y los negativos imprimi
 ## F11 — importación de recibos remotos en visor
 
 CI 48818329340 verde Windows/Ubuntu para HTML y texto; aplicado formato del CI general anterior a archivos F11. Añadidas pruebas Rust de importación, búsqueda, copia de cita, rechazo de alteraciones y recarga offline, además de smoke WinForms con recibo sintético. Nuevo CI pendiente; no se acredita autenticidad del recibo ni TLS público.
+
+## F11 — búsqueda SearXNG y corrección de visor
+
+CI 48821458208: Rust tests Windows/Ubuntu aprobados; WinForms falla por
+acceso a Items antes de inicialización. Mover handler de Fragmentos tras
+crear ListBox, quitar mut innecesario, aplicar hunks rustfmt anteriores.
+Añadir fixtures de URL, resultados, Fetch JSON y rechazo de búsqueda por pipe.
+Nuevo CI pendiente; prueba de instancia SearXNG real y TLS público pendientes.

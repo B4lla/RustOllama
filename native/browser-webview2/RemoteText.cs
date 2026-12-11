@@ -24,13 +24,13 @@ internal static class RemoteText
             Console.WriteLine(JsonSerializer.Serialize(addresses.Select(ip => ip.ToString())));
             return 0;
         }
-        if (args is [var mode, var host, var peer, var target] && mode is ("--remote-get" or "--remote-html-get"))
+        if (args is [var mode, var host, var peer, var target] && mode is ("--remote-get" or "--remote-html-get" or "--remote-json-get"))
         {
             ValidateHost(host);
             if (!IPAddress.TryParse(peer, out var address) || address.ToString() != peer || !PublicV4(address))
                 throw new InvalidDataException("Remote peer not allowed.");
             ValidateTarget(target);
-            byte[] wire = GetAsync(host, address, target, mode == "--remote-html-get" ? "text/html" : "text/plain", limit.Token).GetAwaiter().GetResult();
+            byte[] wire = GetAsync(host, address, target, mode switch { "--remote-html-get" => "text/html", "--remote-json-get" => "application/json", _ => "text/plain" }, limit.Token).GetAwaiter().GetResult();
             using Stream output = Console.OpenStandardOutput();
             output.Write(wire);
             output.Flush();

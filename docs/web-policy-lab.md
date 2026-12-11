@@ -111,3 +111,24 @@ query vacío lista hasta 32. Selecciona un resultado y Copiar extracto para
 copiar la cita con URL, hashes y offsets tras confirmación humana. Los
 comandos JSONL `receipt_fragments` y `receipt_fragment` requieren selección
 exacta y hash. No envían nada al modelo ni realizan búsquedas en Internet.
+
+## Búsqueda SearXNG manual (Windows)
+
+`ai-cli browser search <https-endpoint/search> <query> <helper.exe> <helper-sha256>`
+usa una instancia SearXNG explícitamente elegida por el operador, con formato
+JSON habilitado. No se elige servidor público por defecto ni se añaden claves.
+La consulta UTF-8 se codifica como un único parámetro `q` con `format=json`;
+se muestra la URL exacta antes de autorizar DNS y GET por separado. Se aplica
+la misma política HTTPS, IP fijada, límites y framing que a texto/HTML, pero
+con media application/json ligada al fingerprint. El resultado conserva JSON
+original, URL, hash y hasta 20 resultados deduplicados de URL HTTPS y texto
+acotado. Títulos y snippets son datos no confiables, no pruebas de contenido
+ni páginas visitadas. No se siguen enlaces automáticamente; usar `remote-html`
+con una URL elegida exige nuevas confirmaciones. No se envía nada a la IA.
+
+La instancia debe aceptar HTTP/1.x con Content-Length y sin compresión,
+cookies ni redirecciones. No se comprueba disponibilidad externa en CI;
+fixtures sintéticos ejercitan codificación, límites, filtrado y máquina Fetch.
+No se afirma compatibilidad con todas las instancias SearXNG. Consulta y URL
+pueden quedar en argumentos del proceso y en el proveedor elegido; no usar
+secretos. Aún falta UI de búsqueda, aislamiento OS y autenticación/daemon.
