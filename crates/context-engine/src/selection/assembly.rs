@@ -14,7 +14,7 @@ pub struct Limits {
     pub prompt_bytes: usize,
 }
 impl Limits {
-    fn validate(self) -> Result<(), Error> {
+    pub(super) fn validate(self) -> Result<(), Error> {
         if self.fragment_bytes == 0 || self.total_source_bytes < self.fragment_bytes
             || self.prompt_bytes == 0 {
             return Err(Error::Invalid);
@@ -74,6 +74,37 @@ impl LocalPrompt {
 fn digest(bytes: &[u8]) -> Hash { Sha256::digest(bytes).into() }
 
 impl Session {
+    /// Resolve every reference and enforce aggregate limits before I/O.
+    pub(super) fn content_plan<'a>(&'a self, ids:&[String],extra:Option<&'a Item>,
+        limits:Limits)->Result<Vec<(&'a Item,usize)>,Error>{
+        limits.validate()?;
+        if ids.len()>crate::MAX_ITEMS{return Err(Error::Capacity);}
+        let mut total=0usize;
+        let mut plan=Vec::with_capacity(ids.len());
+        for id in ids{
+            let item=extra.filter(|i|&i.id==id).or_else(||self.ledger.items.get(id)).ok_or(Error::Missing)?;
+            let len=usize::try_from(item.bytes).map_err(|_|Error::Capacity)?;
+            total=total.checked_add(len).ok_or(Error::Overflow)?;
+            if len==0||len>limits.fragment_bytes||total>limits.total_source_bytes{return Err(Error::Capacity);}
+            plan.push((item,len));
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn read_verified(&self,source:&mut impl ContentSource,item:&Item,len:usize)->Result<Vec<u8>,Error>{
+        let bytes=source.read(&self.ledger.scope,item,len)?;
+        if bytes.len()!=len||digest(&bytes)!=item.content{return Err(Error::Stale);}
+        Ok(bytes)
+    }
+    /// Initial publication needs all references to exist and authenticate.
+    /// No bytes are retained; authorization of subsequent reads is separate.
+    pub(super) fn verify_initial_content(&self,source:&mut impl ContentSource,limits:Limits)->Result<(),Error>{
+        for (item,len) in self.content_plan(&self.order,None,limits)?{
+            self.read_verified(source,item,len)?;
+        }
+        Ok(())
+    }
+
     fn materialize(
         &self, snapshot: &Snapshot, extra: Option<&Item>, source: &mut impl ContentSource,
         codec: &mut impl PromptCodec, limits: Limits,
@@ -81,21 +112,12 @@ impl Session {
         limits.validate()?;
         let binding = self.ledger.binding;
         if codec.binding() != binding { return Err(Error::Stale); }
-        let mut total = 0usize;
-        let mut fragments = Vec::with_capacity(snapshot.active().len());
-        for id in snapshot.active() {
-            let item = extra.filter(|i| &i.id == id)
-                .or_else(|| self.ledger.items.get(id)).ok_or(Error::Missing)?;
-            let len = usize::try_from(item.bytes).map_err(|_| Error::Capacity)?;
-            total = total.checked_add(len).ok_or(Error::Overflow)?;
-            if len > limits.fragment_bytes || total > limits.total_source_bytes {
-                return Err(Error::Capacity);
-            }
-            let bytes = source.read(&self.ledger.scope, item, len)?;
-            if bytes.len() != len || digest(&bytes) != item.content {
-                return Err(Error::Stale);
-            }
-            fragments.push(Fragment { id: id.clone(), category: item.category, bytes });
+        // Preflight the complete candidate before opening any content.
+        let items = self.content_plan(snapshot.active(), extra, limits)?;
+        let mut fragments = Vec::with_capacity(items.len());
+        for (item,len) in items {
+            let bytes = self.read_verified(source,item,len)?;
+            fragments.push(Fragment { id: item.id.clone(), category: item.category, bytes });
         }
         let bytes = codec.render(&fragments, limits.prompt_bytes)?;
         if bytes.is_empty() || bytes.len() > limits.prompt_bytes { return Err(Error::Capacity); }

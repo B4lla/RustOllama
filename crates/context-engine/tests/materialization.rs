@@ -476,7 +476,7 @@ impl Store for FaultStore {
 fn durable_selection_publishes_then_advances_and_can_recover_undo(){
     let (session,mut source,mut codec)=fixture();
     let mut store=MemoryStore::default();
-    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let mut durable=DurableSession::initialize(session,&mut source,limits(),&mut store,c::Activity::Idle).unwrap();
     let old=durable.acknowledged_head();
     let session=durable.session().unwrap();
     let preview=session.preview(session.review(vec![s::Change::Exclude("history".into())],ev("durable-exclude")).unwrap(),c::Activity::Idle).unwrap();
@@ -496,7 +496,7 @@ fn durable_write_failure_and_lost_ack_block_until_authorized_recovery(){
     for fault in [1,2]{
         let (session,mut source,mut codec)=fixture();
         let mut store=FaultStore::default();
-        let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+        let mut durable=DurableSession::initialize(session,&mut source,limits(),&mut store,c::Activity::Idle).unwrap();
         let old=durable.acknowledged_head();
         let session=durable.session().unwrap();
         let preview=session.preview(session.review(vec![s::Change::Exclude("history".into())],ev("durable-exclude")).unwrap(),c::Activity::Idle).unwrap();
@@ -521,7 +521,7 @@ fn durable_write_failure_and_lost_ack_block_until_authorized_recovery(){
 fn durable_compaction_publishes_reviewed_summary_and_original_reference(){
     let (session,mut source,mut codec)=compact_fixture();
     let mut store=MemoryStore::default();
-    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let mut durable=DurableSession::initialize(session,&mut source,limits(),&mut store,c::Activity::Idle).unwrap();
     let mut journal=Journal::default();
     let mut generator=Generator{output:b"tiny".to_vec(),calls:0};
     let mut reviewer=ReviewSummary{deny:false};
@@ -540,7 +540,7 @@ fn durable_compaction_publishes_reviewed_summary_and_original_reference(){
 fn durable_append_requires_content_and_failed_validation_does_not_publish(){
     let (session,mut source,_)=fixture();
     let mut store=MemoryStore::default();
-    let mut durable=DurableSession::initialize(session,&mut store,c::Activity::Idle).unwrap();
+    let mut durable=DurableSession::initialize(session,&mut source,limits(),&mut store,c::Activity::Idle).unwrap();
     let old=durable.acknowledged_head();
     let item=item("later",c::Category::History,b"later text");
     let hint=s::Hint{id:item.id.clone(),content:item.content,revision:None,priority:s::Priority::Normal,
@@ -627,4 +627,40 @@ fn dashboard_provenance_requires_exact_catalog_identity_and_scope(){
     assert_eq!(access.reads,reads);
     access.deny=false;access.wrong_hash=true;
     assert!(matches!(session.dashboard_page(&scope(),&mut access,Filter::Files,Sort::LedgerOrder,1,None),Err(c::Error::Stale)));
+}
+
+#[test]
+fn full_materialization_budget_is_checked_before_first_read(){
+    let (session,mut source,mut codec)=fixture();
+    // Both fragments fit individually, but the complete candidate does not.
+    let tight=Limits{fragment_bytes:12,total_source_bytes:16,prompt_bytes:256};
+    assert!(matches!(session.render_current(&mut source,&mut codec,tight,c::Activity::Idle),Err(c::Error::Capacity)));
+    assert_eq!(source.reads,0);
+    assert_eq!(codec.calls,0);
+}
+#[test]
+fn durable_initialization_refuses_missing_or_corrupt_content(){
+    for corrupt in [false,true]{
+        let (session,mut source,_)=fixture();
+        let mut store=MemoryStore::default();
+        if corrupt{source.data.insert("history".into(),b"wrong bytes!".to_vec());}
+        else{source.data.remove("history");}
+        assert!(matches!(DurableSession::initialize(session,&mut source,limits(),&mut store,c::Activity::Idle),
+            Err(c::Error::Missing|c::Error::Stale)));
+        assert!(store.load(&scope()).unwrap().is_none());
+    }
+}
+#[test]
+fn compaction_repeated_attempt_is_denied_before_reading_sources(){
+    let (session,mut source,_)=compact_fixture();
+    let mut journal=Journal::default();
+    let mut generator=Generator{output:b"tiny".to_vec(),calls:0};
+    let mut reviewer=ReviewSummary{deny:true};
+    let plan=session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    assert!(matches!(session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle),Err(c::Error::Protected)));
+    let reads=source.reads;
+    let plan=session.plan_compaction(settings(),Trigger::Manual,LOCAL,c::Activity::Idle).unwrap().unwrap();
+    assert!(matches!(session.prepare_compaction(plan,"sum".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle),Err(c::Error::Stale)));
+    assert_eq!(source.reads,reads);
+    assert_eq!(generator.calls,1);
 }

@@ -20,7 +20,11 @@ pub struct DurableSession {
 impl DurableSession {
     /// Initial publication requires all referenced content to be staged
     /// already and the caller to own the chat lease.
-    pub fn initialize(session:Session,store:&mut impl Store,activity:Activity)->Result<Self,Error>{
+    pub fn initialize(session:Session,content:&mut impl ContentSource,limits:Limits,
+        store:&mut impl Store,activity:Activity)->Result<Self,Error>{
+        idle(activity)?;
+        session.validate_active(&session.active_set(),&Default::default())?;
+        session.verify_initial_content(content,limits)?;
         let head=session.save_checkpoint(store,None,activity)?;
         Ok(Self{session,head,state:State::Ready})
     }

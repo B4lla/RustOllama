@@ -202,20 +202,19 @@ impl Session {
             return Err(Error::Capacity);
         }
         let scope = &self.ledger.scope;
-        let mut original = Vec::with_capacity(plan.sources.len());
-        let mut total = 0usize;
-        for id in &plan.sources {
-            let item = self.ledger.items.get(id).ok_or(Error::Missing)?;
-            let size = usize::try_from(item.bytes).map_err(|_| Error::Capacity)?;
-            total = total.checked_add(size).ok_or(Error::Overflow)?;
-            if total > plan.settings.max_source_bytes { return Err(Error::Capacity); }
-            let bytes = store.read(scope,item,size)?;
-            if bytes.len() != size || digest(&bytes) != item.content { return Err(Error::Stale); }
-            original.push(Fragment { id: id.clone(), category: item.category, bytes });
-        }
+        let source_limits=Limits{fragment_bytes:plan.settings.max_source_bytes,
+            total_source_bytes:plan.settings.max_source_bytes,prompt_bytes:plan.settings.max_summary_bytes};
+        let items=self.content_plan(&plan.sources,None,source_limits)?;
+        // Reserve before any source read or model effect. Failed/ambiguous
+        // attempts stay consumed and cannot silently replay content reads.
         journal.reserve(&Attempt { scope: scope.clone(), snapshot: plan.snapshot,
             revision: self.current().revision(), turn: self.turn, trigger: plan.trigger,
             cooldown_turns: plan.settings.cooldown_turns })?;
+        let mut original=Vec::with_capacity(items.len());
+        for (item,size) in items{
+            let bytes=self.read_verified(store,item,size)?;
+            original.push(Fragment{id:item.id.clone(),category:item.category,bytes});
+        }
         let generated = generator.summarize(scope,&original,plan.settings.max_summary_bytes)?;
         if generated.bytes.is_empty() || generated.bytes.len() > plan.settings.max_summary_bytes {
             return Err(Error::Capacity);

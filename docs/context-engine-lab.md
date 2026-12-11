@@ -135,3 +135,9 @@ cargo clippy --locked -p ai-context-engine --all-features --all-targets -- -D wa
 ```
 
 La fixture comprueba el contrato local, no certifica el esquema de una release de llama-server ni el cifrado/ACL de producto. Verificar versión fijada, contexto, special tokens, uso y cancelación con el supervisor real antes de conectar F06.
+
+## Preflight y delimitadores verificados
+
+F07a endurecimiento de integración: preflight completo de referencias y presupuesto antes de leer, inicialización DurableSession exige comprobar originales/resúmenes por contenido/hash antes del primer CAS; reserva journal antes de leer fuentes, incluidos intentos fallidos. LlamaCodec exige catálogo de delimitadores del modelo/template explícitamente verificado, ligado a Binding; rechazo conservador de marcadores literales/control en fuentes y JSON de resumen, no es garantía de escaping ni seguridad semántica. JSON HTTP acotado durante serialización, no después. Seis pruebas Rust nuevas escritas, no ejecutadas; actualización de fixtures del constructor. No UI/IPC, sin prueba de runtime real. F01/F06 y proveedor de catálogo/ACL reales pendientes.
+
+El catálogo completo de delimitadores se aporta desde el runtime/modelo verificados, no se infiere de los mensajes ni se usa una lista genérica. Se rechazan literales incluso en fuentes de confianza; el host debe revisar compatibilidad antes de activar la ruta, no desactivar el control para aceptar contenido. DurableSession::initialize requiere contenido y límites explícitos y no publica un snapshot inicial con referencias faltantes. La reserva de compactación se consume antes de I/O y no se deshace por error. La revisión de autorización viva sigue obligatoria. Los límites son defensivos y no implican validación de hardware.
