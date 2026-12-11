@@ -196,3 +196,18 @@ con cuota de 256 MiB lógicos, 32 entradas y 64 MiB máximo por blob.
 
 F18/F21 y requisitos de identidad física, supervisor de producto, memoria,
 caché y modelos auxiliares permanecen abiertos.
+
+## Adaptador auxiliar IR experimental (OVA1)
+
+El modo interno `aux-ir DEVICE XML BIN` recibe un paquete binario OVA1
+con dimensiones big-endian, IDs u32 y máscara u8. Admite dos inputs i64
+estáticos `input_ids` y `attention_mask` y un output f32 `[batch,width]`,
+sin variables. Máximo 4096 elementos por tensor. No hace reshape, pooling,
+tokenización ni conversión. Ejecuta `infer()` y verifica el dispositivo antes
+y después. La API Rust `ai_runtime::openvino_auxiliary::infer` (feature
+`native-probe-lab`) conecta el paquete con `Prepared`, el modelo XML/BIN,
+el helper revisado y el postprocesamiento. No es un comando público de
+`ov-probe` ni una ruta activa del scheduler. El host debe adquirir reserva
+externa y revisar identidad física, DLL, driver y ACL. La comprobación de
+hashes antes/después no elimina TOCTOU ni demuestra limpieza física.
+Compilación y pruebas físicas pendientes.

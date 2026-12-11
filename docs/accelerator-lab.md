@@ -181,3 +181,15 @@ inferencia real. Los modelos con tensores adicionales, pooling externo o
 esquemas distintos necesitan adaptadores revisados. Siete regresiones escritas,
 no ejecutadas. Tokenización, conversión, SDK, integración física de caché y
 admisión de producto siguen pendientes.
+
+## F22 — adaptador nativo auxiliar OpenVINO
+
+OVA1 implementa `read_model`, `compile_model`, `set_tensor` e `infer` para
+IR auxiliar estático con dos entradas i64 y salida f32 matricial. La API Rust
+opt-in `openvino_auxiliary` enlaza XML/BIN, helper/build, opciones y clave,
+transporta los IDs/máscaras de `Prepared`, valida la captura y devuelve el
+postprocesamiento de embeddings, logits o ranking. Verifica los hashes antes
+y después; no elimina TOCTOU. Tres regresiones de protocolo escritas, no
+ejecutadas. No se asigna un recibo de limpieza física a la salida del hijo
+ni se habilita el scheduler. Requiere modelo/tokenizer real revisado y reservas
+externas; no hay conversión, reshape, pooling ni fallback automático.

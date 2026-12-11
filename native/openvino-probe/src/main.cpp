@@ -236,6 +236,97 @@ void run_trials(ov::CompiledModel& compiled,std::ostream& out,const std::string&
     }
     out<<"END\t"<<trials<<'\n';
 }
+// OVA1: reviewed static two-input auxiliary IR, no implicit reshape or pooling.
+std::uint32_t read_word(std::istream& in) {
+    unsigned char bytes[4]{};
+    in.read(reinterpret_cast<char*>(bytes),4);
+    require(in.gcount()==4);
+    return (static_cast<std::uint32_t>(bytes[0])<<24)
+        |(static_cast<std::uint32_t>(bytes[1])<<16)
+        |(static_cast<std::uint32_t>(bytes[2])<<8)
+        |static_cast<std::uint32_t>(bytes[3]);
+}
+struct AuxBatch {
+    ov::Shape input;
+    ov::Shape output;
+    std::vector<std::int64_t> ids;
+    std::vector<std::int64_t> mask;
+};
+AuxBatch read_aux(std::istream& in) {
+    char magic[4]{};
+    in.read(magic,4);
+    require(in.gcount()==4&&std::string(magic,4)=="OVA1");
+    const auto rows=read_word(in), columns=read_word(in), width=read_word(in);
+    require(rows>0&&rows<=64&&columns>0&&columns<=4096&&width>0&&width<=4096);
+    AuxBatch batch{ov::Shape{rows,columns},ov::Shape{rows,width},{},{}};
+    const auto count=elements(batch.input);
+    elements(batch.output);
+    batch.ids.reserve(count);
+    batch.mask.reserve(count);
+    for(std::size_t i=0;i<count;++i) batch.ids.push_back(read_word(in));
+    for(std::size_t row=0;row<rows;++row) {
+        bool padding=false;
+        for(std::size_t col=0;col<columns;++col) {
+            const auto mask=in.get();
+            require((mask==0||mask==1)&&!(padding&&mask==1)&&!(col==0&&mask==0));
+            padding=mask==0;
+            batch.mask.push_back(mask);
+        }
+    }
+    require(in.peek()==std::char_traits<char>::eof()&&in.eof()&&!in.bad());
+    return batch;
+}
+template<class Inputs,class Outputs>
+void check_aux_ports(const Inputs& inputs,const Outputs& outputs,const AuxBatch& batch) {
+    require(inputs.size()==2&&outputs.size()==1);
+    bool ids=false,mask=false;
+    for(const auto& input:inputs) {
+        const auto names=input.get_names();
+        const bool is_ids=names.count("input_ids")==1;
+        const bool is_mask=names.count("attention_mask")==1;
+        require(is_ids!=is_mask&&input.get_partial_shape().is_static()
+            &&input.get_shape()==batch.input&&input.get_element_type()==ov::element::i64);
+        if(is_ids) { require(!ids); ids=true; }
+        if(is_mask) { require(!mask); mask=true; }
+    }
+    require(ids&&mask&&outputs.front().get_partial_shape().is_static()
+        &&outputs.front().get_shape()==batch.output
+        &&outputs.front().get_element_type()==ov::element::f32);
+}
+void auxiliary(std::ostream& out,const std::string& device,
+               const std::string& xml,const std::string& bin) {
+    const auto batch=read_aux(std::cin);
+    ov::Core core;
+    require(device_id(device)&&available(core).count(device)==1);
+    const auto reading=Clock::now();
+    const auto model=core.read_model(xml,bin);
+    const auto read_ns=elapsed(reading);
+    require(model->get_variables().empty());
+    check_aux_ports(model->inputs(),model->outputs(),batch);
+    const auto compiling=Clock::now();
+    auto compiled=core.compile_model(model,device);
+    const auto compile_ns=elapsed(compiling);
+    effective(compiled,device);
+    check_aux_ports(compiled.inputs(),compiled.outputs(),batch);
+    auto request=compiled.create_infer_request();
+    ov::Tensor ids(ov::element::i64,batch.input);
+    ov::Tensor mask(ov::element::i64,batch.input);
+    std::copy(batch.ids.begin(),batch.ids.end(),ids.data<std::int64_t>());
+    std::copy(batch.mask.begin(),batch.mask.end(),mask.data<std::int64_t>());
+    request.set_tensor("input_ids",ids);
+    request.set_tensor("attention_mask",mask);
+    effective(compiled,device);
+    const auto inferring=Clock::now();
+    request.infer();
+    const auto infer_ns=elapsed(inferring);
+    effective(compiled,device);
+    const auto version=ov::get_openvino_version();
+    require(version.buildNumber!=nullptr);
+    out<<"OVA1\t"<<hex_text(version.buildNumber)<<'\t'<<device<<'\t'
+       <<batch.output[0]<<'\t'<<batch.output[1]<<'\t'
+       <<read_ns<<'\t'<<compile_ns<<'\t'<<infer_ns<<'\n'
+       <<bits(request.get_output_tensor(),batch.output)<<"\nEND\n";
+}
 void run(ov::Core& core,std::ostream& out,const std::string& device,
          const std::string& xml,const std::string& bin) {
     require(device_id(device)&&available(core).count(device)==1);
@@ -308,6 +399,13 @@ int main(int argc,char** argv) {
         } else if(argc==3&&std::string(argv[1])=="graph") {
             ov::Core core;
             run(core,out,argv[2],"","");
+        } else if(argc==5&&std::string(argv[1])=="aux-ir") {
+#ifdef _WIN32
+            require(_setmode(_fileno(stdin),_O_BINARY)!=-1);
+#endif
+            const auto xml=reviewed_path(argv[3],".xml",64ULL*1024*1024);
+            const auto bin=reviewed_path(argv[4],".bin",4ULL*1024*1024*1024);
+            auxiliary(out,argv[2],xml,bin);
         } else if(argc==5&&(std::string(argv[1])=="ir"||std::string(argv[1])=="ir-roundtrip"
                               ||std::string(argv[1])=="ir-cache-export")) {
             const auto xml=reviewed_path(argv[3],".xml",64ULL*1024*1024);

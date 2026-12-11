@@ -216,6 +216,14 @@ impl Prepared {
         self.workload
     }
 
+    pub fn model_spec(&self) -> ModelSpec {
+        self.spec
+    }
+
+    pub fn output_width(&self) -> usize {
+        self.spec.output.width() as usize
+    }
+
     pub fn shape(&self) -> (usize, usize) {
         (self.rows, self.columns)
     }

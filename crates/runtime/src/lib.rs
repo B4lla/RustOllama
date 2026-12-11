@@ -6,6 +6,8 @@ pub mod artifact_cache;
 pub mod auxiliary_task;
 #[cfg(feature = "native-probe-lab")]
 pub mod native_probe;
+#[cfg(feature = "native-probe-lab")]
+pub mod openvino_auxiliary;
 pub mod openvino_probe;
 pub mod resident;
 use serde::Serialize;
