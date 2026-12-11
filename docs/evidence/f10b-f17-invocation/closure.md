@@ -30,3 +30,12 @@ Frontera MCP tipada: Invocation no construible fuera del dispatcher, schema/args
 ## Revocación cooperativa y frontera de resultados
 
 Endurecimiento agrupado: cancelación monotónica host por llamada, checkpoint de política persistente/clock/deadline antes y durante I/O cooperativo, cuarentena tras revocación, respuesta tardía o fallo de journal. Frontera MCP acepta sólo resultados normalizados acotados de texto/structuredContent, valida outputSchema revisado si existe y proyecta metadata fija antes del hash de auditoría; sin texto/valores/hash bruto. Rechaza nombres wire duplicados. Cuatro pruebas nuevas escritas, no ejecutadas. No es redacción selectiva ni salida útil al modelo, no garantiza cancelación física ni atomicidad remota. rmcp real, lease/identidad F01, custodia #18, discovery #23, gates F05/F12 y conformance siguen pendientes; no se añade SDK no validado ni transporte alternativo.
+
+## Historial y restricciones SQL
+
+Journal SQLite: historial acotado y paginado por conversación exacta con cursor opaco, metadata sin payload ni hash de resultado; estados pendientes y terminales, sin snapshot entre páginas. Triggers impiden borrado, modificación de identidad, retroceso/salto de revisión, terminal directo o reescritura y éxito con revisión revocada. recursive_triggers habilitado en el adaptador. No son protección contra administrador SQLite, restore antiguo ni acceso directo. Una prueba Rust adicional escrita, no ejecutada. Contrato SQL independiente ejecutado con SQLite 3.46.1 (PASS: CAS, scope, restart, duplicate, immutable terminal, revocation, pagination, integrity), fixture descartable. El esquema sigue siendo candidato hasta consolidar F01; #18 y #23 abiertas, sin backends reales. No conexión MCP ni migración de producto.
+
+```sh
+python -B scripts/validation/tool_dispatch_sqlite_contract.py crates/tool-broker/sql/tool_dispatch_v1.sql
+cargo test --locked -p ai-tool-broker --test dispatch_sqlite
+```

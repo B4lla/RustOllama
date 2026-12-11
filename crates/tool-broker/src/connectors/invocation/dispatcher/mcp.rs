@@ -119,8 +119,7 @@ impl<S: SdkSession> Transport for McpTransport<S> {
             || self.tools.get(call.key()).is_none_or(|(digest,_)| *digest != call.schema_sha256())
             || <[u8;32]>::from(Sha256::digest(call.canonical_arguments().as_bytes())) != call.arguments_sha256()
             || call.deadline_ms() == 0 {
-            self.closed = true;
-            return Err(TransportError);
+            return self.fail(id);
         }
         if !call.checkpoint() { return self.fail(id); }
         self.used.insert(id);

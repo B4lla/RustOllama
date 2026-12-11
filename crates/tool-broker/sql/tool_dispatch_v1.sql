@@ -35,3 +35,28 @@ CREATE UNIQUE INDEX tool_intent_v1_unresolved
     ON tool_intent_v1(owner, workspace, project, conversation) WHERE outcome IS NULL;
 CREATE UNIQUE INDEX tool_intent_v1_evidence
     ON tool_intent_v1(owner, workspace, evidence) WHERE evidence IS NOT NULL;
+
+-- Append-only intent/terminal metadata; no in-place identity changes or replay.
+CREATE INDEX tool_intent_v1_history ON tool_intent_v1(owner, workspace, project, conversation);
+CREATE TRIGGER tool_permission_v1_update BEFORE UPDATE ON tool_permission_v1
+WHEN NEW.owner IS NOT OLD.owner OR NEW.workspace IS NOT OLD.workspace
+    OR NEW.revision != OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'invalid policy transition'); END;
+CREATE TRIGGER tool_permission_v1_no_delete BEFORE DELETE ON tool_permission_v1
+BEGIN SELECT RAISE(ABORT, 'policy deletion prohibited'); END;
+CREATE TRIGGER tool_intent_v1_insert BEFORE INSERT ON tool_intent_v1
+WHEN NEW.outcome IS NOT NULL OR NEW.revision IS NOT (
+    SELECT revision FROM tool_permission_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace)
+BEGIN SELECT RAISE(ABORT, 'invalid intent admission'); END;
+CREATE TRIGGER tool_intent_v1_update BEFORE UPDATE ON tool_intent_v1
+WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL
+    OR NEW.rowid IS NOT OLD.rowid OR NEW.fingerprint IS NOT OLD.fingerprint
+    OR NEW.owner IS NOT OLD.owner OR NEW.workspace IS NOT OLD.workspace
+    OR NEW.project IS NOT OLD.project OR NEW.conversation IS NOT OLD.conversation
+    OR NEW.run IS NOT OLD.run OR NEW.call_id IS NOT OLD.call_id
+    OR NEW.revision IS NOT OLD.revision OR NEW.intent IS NOT OLD.intent
+    OR (NEW.outcome != 'ambiguous' AND NEW.revision IS NOT (
+        SELECT revision FROM tool_permission_v1 WHERE owner=NEW.owner AND workspace=NEW.workspace))
+BEGIN SELECT RAISE(ABORT, 'invalid terminal transition'); END;
+CREATE TRIGGER tool_intent_v1_no_delete BEFORE DELETE ON tool_intent_v1
+BEGIN SELECT RAISE(ABORT, 'intent deletion prohibited'); END;

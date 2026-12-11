@@ -100,6 +100,48 @@ pub struct Recovery {
     intent: String,
 }
 
+/// Opaque in-process keyset cursor. Bound to the exact conversation.
+#[derive(Clone)]
+pub struct AuditCursor { scope: Scope, before: i64 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub fingerprint: [u8;32],
+    pub run: RunId,
+    pub call: u64,
+    pub permission_revision: u64,
+    pub outcome: Option<Outcome>,
+    pub evidence: Option<EvidenceId>,
+    pub output_bytes: Option<usize>,
+}
+pub struct AuditPage {
+    pub entries: Vec<AuditEntry>,
+    pub next: Option<AuditCursor>,
+}
+const MAX_AUDIT_PAGE: usize = 64;
+type AuditRow = (i64, Vec<u8>, String, i64, i64, Option<String>, Option<String>, Option<Vec<u8>>, Option<i64>);
+fn audit_entry(row: &AuditRow) -> Result<AuditEntry> {
+    let (_,fingerprint,run,call,revision,state,evidence,hash,bytes)=row;
+    if !(1..=128).contains(call) || *revision <= 0 { return Err(JournalError); }
+    let (outcome,evidence,output_bytes)=match (state,evidence,hash,bytes) {
+        (None,None,None,None) => (None,None,None),
+        (Some(state),Some(evidence),Some(hash),Some(bytes)) => {
+            if hash.len()!=32 || !(0..=262144).contains(bytes) { return Err(JournalError); }
+            let state=match state.as_str() {
+                "completed"=>Outcome::Completed, "failed_clean"=>Outcome::FailedClean,
+                "cancelled_clean"=>Outcome::CancelledClean, "ambiguous"=>Outcome::Ambiguous,
+                _=>return Err(JournalError),
+            };
+            if state==Outcome::Ambiguous && (*bytes!=0 || hash.iter().any(|b|*b!=0)) { return Err(JournalError); }
+            (Some(state),Some(EvidenceId::parse(evidence).map_err(|_|JournalError)?),
+                Some(usize::try_from(*bytes).map_err(|_|JournalError)?))
+        }
+        _=>return Err(JournalError),
+    };
+    Ok(AuditEntry { fingerprint: fingerprint.as_slice().try_into().map_err(|_|JournalError)?,
+        run:RunId::parse(run).map_err(|_|JournalError)?,call:u64::try_from(*call).map_err(|_|JournalError)?,
+        permission_revision:u64::try_from(*revision).map_err(|_|JournalError)?,outcome,evidence,output_bytes })
+}
+
 pub struct SqliteJournal {
     anchor: Scope,
     options: SqliteConnectOptions,
@@ -109,7 +151,7 @@ impl SqliteJournal {
         if !path.is_absolute() || !path.is_file() { return Err(JournalError); }
         let anchor = Permissions::new(scope).anchor;
         let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
-            .foreign_keys(true).synchronous(SqliteSynchronous::Full).busy_timeout(Duration::from_secs(3));
+            .foreign_keys(true).pragma("recursive_triggers","ON").synchronous(SqliteSynchronous::Full).busy_timeout(Duration::from_secs(3));
         Ok(Self { anchor, options })
     }
     fn check(&self, scope: &Scope) -> Result<()> {
@@ -133,6 +175,32 @@ impl SqliteJournal {
                 .bind(self.anchor.owner.as_str()).bind(self.anchor.workspace.as_str())
                 .execute(&mut db).await.map_err(|_| JournalError)?;
             Ok(())
+        })
+    }
+    /// Metadata-only history in reverse insertion order, bounded to one chat.
+    /// No raw intent, arguments, result or hash of result returned.
+    /// Not a transactional snapshot across pages; terminal status may change.
+    pub fn history(&self, scope: &Scope, cursor: Option<&AuditCursor>, limit: usize) -> Result<AuditPage> {
+        self.check(scope)?;
+        let conversation=chat(scope)?;
+        if !(1..=MAX_AUDIT_PAGE).contains(&limit) || cursor.is_some_and(|c| &c.scope!=scope || c.before<=0) {
+            return Err(JournalError);
+        }
+        let before=cursor.map(|c| c.before);
+        self.block(async {
+            let mut db=self.connect().await?;
+            // Require explicit provisioning, never mistake missing root for an empty history.
+            self.load_policy_on(&mut db,scope).await?;
+            let rows: Vec<AuditRow>=sqlx::query_as(
+                "SELECT rowid,fingerprint,run,call_id,revision,outcome,evidence,output_hash,output_bytes FROM tool_intent_v1 WHERE owner=? AND workspace=? AND project=? AND conversation=? AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT ?")
+                .bind(scope.owner.as_str()).bind(scope.workspace.as_str()).bind(project(scope)).bind(conversation)
+                .bind(before).bind(before).bind(i64::try_from(limit+1).map_err(|_|JournalError)?)
+                .fetch_all(&mut db).await.map_err(|_|JournalError)?;
+            let entries=rows.iter().take(limit).map(audit_entry).collect::<Result<Vec<_>>>()?;
+            let next=if rows.len()>limit {
+                Some(AuditCursor { scope:scope.clone(),before:rows[limit-1].0 })
+            } else {None};
+            Ok(AuditPage {entries,next})
         })
     }
     pub fn pending(&self, scope: &Scope) -> Result<Option<Recovery>> {

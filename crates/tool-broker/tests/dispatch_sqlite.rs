@@ -115,3 +115,31 @@ fn terminal_record_is_exact_and_evidence_cannot_repeat() {
     assert!(j.complete(&next, &output(&next)).is_err());
     assert!(!j.is_clear(&scope()).unwrap());
 }
+
+#[test]
+fn scoped_history_paginates_without_exposing_raw_intent() {
+    let dir = db();
+    let mut j = open(&dir);
+    assert!(j.history(&scope(),None,1).is_err());
+    j.provision().unwrap();
+    grant(&mut j);
+    let first=intent(1);
+    j.begin(&first).unwrap();
+    j.complete(&first,&output(&first)).unwrap();
+    let second=intent(2);
+    j.begin(&second).unwrap();
+    let page=j.history(&scope(),None,1).unwrap();
+    assert_eq!(page.entries[0].fingerprint,[2;32]);
+    assert_eq!(page.entries[0].outcome,None);
+    let cursor=page.next.unwrap();
+    let mut other=scope();
+    other.conversation=Some(ConversationId::parse("other").unwrap());
+    assert!(j.history(&other,Some(&cursor),1).is_err());
+    assert!(j.history(&scope(),None,0).is_err());
+    assert!(j.history(&scope(),None,65).is_err());
+    let last=j.history(&scope(),Some(&cursor),1).unwrap();
+    assert_eq!(last.entries[0].fingerprint,[1;32]);
+    assert_eq!(last.entries[0].outcome,Some(Outcome::Completed));
+    assert_eq!(last.entries[0].output_bytes,Some(8));
+    assert!(last.next.is_none());
+}
