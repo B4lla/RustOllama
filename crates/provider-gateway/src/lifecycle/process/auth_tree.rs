@@ -59,6 +59,10 @@ impl Tree {
     pub(super) async fn release_gate(&mut self, _child: &mut Child,
         _input: &mut tokio::process::ChildStdin, _output: &mut tokio::process::ChildStdout,
         _wall: Instant) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &mut self.group {
+            return group.release_gate(_child, _input, _output, _wall).await;
+        }
         #[cfg(windows)]
         if let Some(job) = &mut self.job {
             return job.release_gate(_child, _input, _output, _wall).await;

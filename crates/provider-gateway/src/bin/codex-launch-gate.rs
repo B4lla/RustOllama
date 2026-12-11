@@ -1,11 +1,11 @@
-//! Linux-only trusted gate. The parent attaches this exact owned child
-//! to an exclusive cgroup. Only then may the child exec Codex in place.
-//! No stdin handshake, fork, shell, credential reads or arbitrary argv.
-//! A trusted installation and restricted migration are prerequisites;
-//! this is not clone3(CLONE_INTO_CGROUP) or a general security sandbox.
+//! Reviewed native launch gate for Linux and Windows. The parent first
+//! assigns the helper to its dedicated group and then authorizes release
+//! over a private stdio handshake. No RPC, shell, credential reads or
+//! arbitrary provider argv. Trusted installation and restricted migration
+//! are prerequisites; this is not atomic kernel process creation.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{fs::{self, File}, io::{self, Read}, os::unix::{fs::MetadataExt, process::CommandExt},
+    use std::{fs::{self, File}, io::{self, Read, Write}, os::unix::{fs::MetadataExt, process::CommandExt},
         path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
     use sha2::{Digest as _, Sha256};
@@ -93,6 +93,7 @@ mod linux {
         let ino = number(args.next().ok_or_else(invalid)?)?;
         let target = PathBuf::from(args.next().ok_or_else(invalid)?);
         let expected = digest(args.next().ok_or_else(invalid)?)?;
+        let fingerprint = digest(args.next().ok_or_else(invalid)?)?;
         if args.next().is_some() || !target.is_absolute() || fs::canonicalize(&target)? != target
             || !fs::symlink_metadata(&target)?.is_file() || std::env::current_exe()? == target {
             return Err(invalid());
@@ -104,13 +105,27 @@ mod linux {
             }
             check_path(&path, dev, ino)?;
             if member(&path, std::process::id())? {
+                // Parent owns the pipe and sends no RPC until ACK. EOF or
+                // wrong release means no provider exec. A blocked read is
+                // bounded by the parent's supervised deadline/kill.
+                let mut frame = [0;40];
+                std::io::stdin().read_exact(&mut frame)?;
+                if &frame[..8] != b"RACDX01!" || frame[8..] != fingerprint {
+                    return Err(invalid());
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
                 verify_binary(&target, expected, deadline)?;
                 check_path(&path, dev, ino)?;
                 if Instant::now() >= deadline || !member(&path, std::process::id())? {
                     return Err(invalid());
                 }
-                // exec replaces this same PID; inherited stdin/stdout are
-                // untouched. The parent retains its original child handle.
+                {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(b"RACDXOK!")?;
+                    out.flush()?;
+                }
+                // exec replaces this same PID. Stdio is inherited after
+                // the one private release frame, no provider RPC consumed.
                 return Err(Command::new(&target).arg("app-server").exec());
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -7,7 +7,7 @@ use super::Error;
 use crate::lifecycle::Digest;
 use std::{fs::{self, File, OpenOptions}, io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt, path::{Path, PathBuf}, time::Duration};
-use tokio::{process::Child, time::{Instant, sleep_until}};
+use tokio::{process::{Child, ChildStdin, ChildStdout}, io::{AsyncReadExt, AsyncWriteExt}, time::{Instant, sleep_until, timeout_at}};
 
 const MAX_CONTROL_BYTES: u64 = 256 * 1024;
 
@@ -83,6 +83,8 @@ pub struct GateReview {
     pub immutable_paths_verified: bool,
 }
 struct Gate { executable: PathBuf, digest: Digest }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateState { Waiting, Attempted, Released }
 
 pub struct Group {
     path: PathBuf,
@@ -93,6 +95,7 @@ pub struct Group {
     fingerprint: Digest,
     armed: bool,
     gate: Option<Gate>,
+    gate_state: GateState,
 }
 impl Group {
     pub fn open(path: &Path, review: Review) -> Result<Self, Error> {
@@ -109,7 +112,7 @@ impl Group {
         let procs = control(path, "cgroup.procs", true, true)?;
         let kill_file = control(path, "cgroup.kill", false, true)?;
         let mut group = Self { path: path.into(), directory, events, procs, kill_file,
-            fingerprint: review.fingerprint, armed: false, gate: None };
+            fingerprint: review.fingerprint, armed: false, gate: None, gate_state: GateState::Waiting };
         group.require_empty()?;
         Ok(group)
     }
@@ -158,8 +161,43 @@ impl Group {
         if expected == [0;32] { return Err(Error::Review); }
         let digest: String = expected.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
         command.arg(&self.path).arg(meta.dev().to_string()).arg(meta.ino().to_string())
-            .arg(executable).arg(digest);
+            .arg(executable).arg(digest)
+            .arg(self.fingerprint.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
         Ok(command)
+    }
+    /// Membership alone never releases the provider. The principal must
+    /// pass the same fresh authorization boundary as Windows before RPC.
+    pub(super) async fn release_gate(&mut self, child: &mut Child,
+        input: &mut ChildStdin, output: &mut ChildStdout, wall: Instant) -> Result<(), Error> {
+        if self.gate.is_none() { return Ok(()); }
+        if self.gate_state != GateState::Waiting || Instant::now() >= wall {
+            return Err(Error::State);
+        }
+        self.check_member(child)?;
+        self.gate_state = GateState::Attempted;
+        let mut frame = [0;40];
+        frame[..8].copy_from_slice(b"RACDX01!");
+        frame[8..].copy_from_slice(&self.fingerprint);
+        let mut reply = [0;8];
+        let result = timeout_at(wall, async {
+            input.write_all(&frame).await?;
+            input.flush().await?;
+            output.read_exact(&mut reply).await?;
+            Ok::<(), std::io::Error>(())
+        }).await;
+        let result = match result {
+            Ok(Ok(())) if &reply == b"RACDXOK!" && Instant::now() < wall => self.check_member(child),
+            Ok(Ok(())) => Err(Error::Review),
+            Ok(Err(_)) => Err(Error::Io),
+            Err(_) => Err(Error::Timeout),
+        };
+        if let Err(e) = result {
+            let _ = self.kill();
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        self.gate_state = GateState::Released;
+        Ok(())
     }
     fn check_handles(&self) -> Result<(), Error> {
         same_handle(&self.path, &self.directory, true)?;
