@@ -451,7 +451,6 @@ pub fn observed_matches(
         && observed.ranges == candidate.ranges)
 }
 
-
 /// Selection is a proposal only. The caller must acquire real reservations
 /// and revalidate observed placement before authorizing an inference attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

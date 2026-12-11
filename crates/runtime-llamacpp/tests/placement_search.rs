@@ -325,7 +325,7 @@ fn explicit_manual_split_uses_calibration_and_shared_capacity() {
             &remote,
             policy(),
             &[1, 2],
-            SelectionMode::Manual(&ranges),
+            SelectionMode::Manual(&ranges)
         ),
         Err(SelectionError::NoFeasiblePlacement)
     );
@@ -345,7 +345,7 @@ fn explicit_manual_split_uses_calibration_and_shared_capacity() {
             &remote,
             policy(),
             &[1, 2],
-            SelectionMode::Manual(&gap),
+            SelectionMode::Manual(&gap)
         ),
         Err(SelectionError::InvalidSelection)
     );
@@ -358,7 +358,7 @@ fn explicit_manual_split_uses_calibration_and_shared_capacity() {
             &remote,
             policy(),
             &[1],
-            SelectionMode::Manual(&ranges),
+            SelectionMode::Manual(&ranges)
         ),
         Err(SelectionError::InvalidSelection)
     );
@@ -395,7 +395,7 @@ fn local_only_excludes_unavailable_remote_and_auto_requires_complete_search() {
             &overhead(2, 2),
             limited,
             &[1, 2],
-            SelectionMode::Automatic,
+            SelectionMode::Automatic
         ),
         Err(SelectionError::IncompleteSearch)
     );
@@ -408,7 +408,7 @@ fn local_only_excludes_unavailable_remote_and_auto_requires_complete_search() {
             &[],
             policy(),
             &[1, 1],
-            SelectionMode::Automatic,
+            SelectionMode::Automatic
         ),
         Err(SelectionError::InvalidSelection)
     );
