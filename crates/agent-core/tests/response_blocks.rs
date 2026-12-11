@@ -469,6 +469,7 @@ fn answered_conversation()->(Harness,b::conversation::Conversation,b::Key){
     let mut h=harness("chat");let mut c=b::conversation::Conversation::new(&h).unwrap();
     form(&mut h);
     let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    c.bind_answer_route(&q,&owner(),&h,3,delivery_route()).unwrap();
     c.answer(&q,&owner(),&mut h,4,0,"submit".into(),vec![
         edit("mode",Value::Single("b".into())),edit("count",Value::Number(3))],true).unwrap();
     (h,c,q)
@@ -488,15 +489,19 @@ impl b::delivery::AnswerTransport for TestAnswerTransport{
 #[test]
 fn answer_delivery_is_bound_to_route_and_consumes_only_once(){
     use b::delivery::{Outcome,Status,DeliveryError};
-    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let (mut h,mut c,q)=answered_conversation();let route=delivery_route();
     let mut wrong=route.clone();wrong.binding=[8;32];
     let mut t=TestAnswerTransport{route:wrong,outcome:Outcome::Accepted{observed_ms:6,evidence:EvidenceId::parse("ack").unwrap()},calls:0,payload:vec![]};
     let ev=EvidenceId::parse("resume").unwrap();
     assert_eq!(c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t),Err(DeliveryError::Route));
     assert_eq!(t.calls,0);assert!(h.question().is_some());
+    let switched=t.route.clone();
+    assert_eq!(c.deliver_answer(&q,&owner(),&mut h,5,1,&switched,ev.clone(),true,&mut t),Err(DeliveryError::Route));
+    assert_eq!(t.calls,0);
     t.route=route.clone();
     let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t).unwrap();
     assert_eq!(receipt.status,Status::Accepted);assert_eq!(t.calls,1);
+    assert_eq!(c.delivery_receipt(&q,&owner()).unwrap(),Some(&receipt));
     let payload:serde_json::Value=serde_json::from_slice(&t.payload).unwrap();
     assert_eq!(payload["answers"]["count"]["value"],3);
     assert!(payload.get("policy_revision").is_none());
@@ -507,7 +512,7 @@ fn answer_delivery_is_bound_to_route_and_consumes_only_once(){
 #[test]
 fn ambiguous_answer_delivery_cannot_resume_or_retry(){
     use b::delivery::{Outcome,Status};
-    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let (mut h,mut c,q)=answered_conversation();let route=delivery_route();
     let mut t=TestAnswerTransport{route:route.clone(),outcome:Outcome::Unknown{observed_ms:6},calls:0,payload:vec![]};
     let ev=EvidenceId::parse("resume").unwrap();
     let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t).unwrap();
@@ -520,9 +525,28 @@ fn ambiguous_answer_delivery_cannot_resume_or_retry(){
 #[test]
 fn stale_acknowledgement_is_unknown_even_if_adapter_reports_success(){
     use b::delivery::{Outcome,Status};
-    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let (mut h,mut c,q)=answered_conversation();let route=delivery_route();
     let mut t=TestAnswerTransport{route:route.clone(),outcome:Outcome::Accepted{observed_ms:25,evidence:EvidenceId::parse("ack").unwrap()},calls:0,payload:vec![]};
     let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,EvidenceId::parse("resume").unwrap(),true,&mut t).unwrap();
     assert_eq!(receipt.status,Status::Unknown);assert!(receipt.evidence.is_none());
     assert!(h.needs_reconciliation());assert_eq!(h.state(),ai_domain::RunState::Cancelled);
+}
+
+#[test]
+fn route_is_immutable_and_direct_resume_cannot_bypass_bound_delivery(){
+    use b::{conversation::Conversation,delivery::DeliveryError};
+    let mut h=harness("chat");let mut c=Conversation::new(&h).unwrap();
+    form(&mut h);
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    let route=delivery_route();
+    c.bind_answer_route(&q,&owner(),&h,3,route.clone()).unwrap();
+    c.bind_answer_route(&q,&owner(),&h,3,route.clone()).unwrap();
+    let mut switched=route.clone();switched.binding=[9;32];
+    assert_eq!(c.bind_answer_route(&q,&owner(),&h,3,switched),Err(DeliveryError::Route));
+    c.answer(&q,&owner(),&mut h,4,0,"submit".into(),vec![
+        edit("mode",Value::Single("b".into())),edit("count",Value::Number(3))],true).unwrap();
+    assert_eq!(c.bind_answer_route(&q,&owner(),&h,4,route),Err(DeliveryError::State));
+    assert!(matches!(c.resume(&q,&owner(),&mut h,5,1,P,EvidenceId::parse("resume").unwrap(),true),
+        Err(b::consumer::AnswerError::Block(b::Error::Conflict))));
+    assert!(h.question().is_some());
 }

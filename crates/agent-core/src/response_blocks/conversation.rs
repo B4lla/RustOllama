@@ -15,11 +15,13 @@ pub struct Conversation {
     pub(super) run:RunId,
     turns:BTreeMap<u32,Store>,
     frame:Option<(Context,String,super::stream::Frame)>,
+    pub(super) delivery_route:Option<(questions::Key,super::delivery::Route)>,
+    pub(super) delivery_receipts:BTreeMap<u32,super::delivery::Receipt>,
 }
 impl Conversation {
     pub fn new(h:&Harness)->Result<Self,Error>{
         if h.scope.conversation.is_none(){return Err(Error::Scope);}
-        Ok(Self{scope:h.scope.clone(),run:h.run.clone(),turns:BTreeMap::new(),frame:None})
+        Ok(Self{scope:h.scope.clone(),run:h.run.clone(),turns:BTreeMap::new(),frame:None,delivery_route:None,delivery_receipts:BTreeMap::new()})
     }
     pub(super) fn host(&self,h:&Harness,user:&OwnerId)->Result<(),Error>{
         if self.scope!=h.scope||self.run!=h.run||&self.scope.owner!=user{return Err(Error::Scope);}
@@ -159,6 +161,7 @@ impl Conversation {
         let s=self.store(key,user)?;
         let b=s.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
         let Content::Question{key:q,..}=&b.content else{return Err(Error::Question.into());};
+        if self.delivery_route.as_ref().is_some_and(|(bound,_)|bound==q){return Err(Error::Conflict.into());}
         Ok(h.resume_question(elapsed_ms,questions::Resume{key:q.clone(),version,
             current_revision:h.revision,current_policy:policy,evidence,preconditions_confirmed:confirmed})?)
     }

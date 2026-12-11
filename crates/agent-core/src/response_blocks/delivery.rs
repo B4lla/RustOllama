@@ -77,12 +77,41 @@ struct Wire<'a>{
     answers:&'a BTreeMap<String,questions::Value>,
 }
 impl Conversation {
+    /// Pin the original reviewed provider route while the question is pending.
+    /// The caller is the trusted adapter that created the broker request.
+    /// An account/session change cannot replace the original binding after ask.
+    pub fn bind_answer_route(&mut self,key:&Key,user:&OwnerId,h:&Harness,now:u64,route:Route)
+        ->Result<(),DeliveryError>{
+        self.host(h,user)?;
+        let s=self.store(key,user)?;
+        let b=s.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
+        let Content::Question{key:q,..}=&b.content else{return Err(Error::Question.into());};
+        let (r,status,version,_)=h.question().filter(|(r,..)|&r.key==q).ok_or(Error::Stale)?;
+        if status!=questions::Status::Pending||version!=0||h.state()!=RunState::Model
+            ||now<h.elapsed||now<r.created_ms||now>=r.expires_ms{return Err(DeliveryError::State);}
+        if route.scope!=self.scope||route.run!=self.run||!valid(route.binding)
+            ||route.policy_revision!=q.policy_revision||now>=route.valid_until_ms{
+            return Err(DeliveryError::Route);
+        }
+        if let Some((bound,prior))=&self.delivery_route{
+            if bound==q{return if prior==&route{Ok(())}else{Err(DeliveryError::Route)};}
+        }
+        self.delivery_route=Some((q.clone(),route));Ok(())
+    }
+    /// Redacted receipt for an already consumed question; not proof of
+    /// model execution. Never includes the answer bytes or provider request ID.
+    pub fn delivery_receipt(&self,key:&Key,user:&OwnerId)->Result<Option<&Receipt>,DeliveryError>{
+        let s=self.store(key,user)?;
+        let b=s.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
+        if !matches!(&b.content,Content::Question{..}){return Err(Error::Question.into());}
+        Ok(self.delivery_receipts.get(&key.context.turn))
+    }
     /// An actual user submission must already exist in the broker. Preflight
     /// never releases the question on a stale/foreign/expired provider route.
     /// The exclusive Harness borrow prevents concurrent inference; a panic
     /// during the host call leaves it blocked until cancellation/deadline.
     #[allow(clippy::too_many_arguments)]
-    pub fn deliver_answer(&self,key:&Key,user:&OwnerId,h:&mut Harness,now:u64,
+    pub fn deliver_answer(&mut self,key:&Key,user:&OwnerId,h:&mut Harness,now:u64,
         version:u32,expected:&Route,resume_evidence:EvidenceId,confirmed:bool,
         transport:&mut impl AnswerTransport)->Result<Receipt,DeliveryError>{
         self.host(h,user)?;
@@ -93,6 +122,7 @@ impl Conversation {
             ||now<h.elapsed||now>=h.limits.deadline_ms{return Err(DeliveryError::State);}
         let (r,status,current,values)=h.question().filter(|(r,..)|&r.key==q).ok_or(Error::Stale)?;
         if status!=questions::Status::Answered||version!=current{return Err(DeliveryError::State);}
+        if !self.delivery_route.as_ref().is_some_and(|(bound,route)|bound==q&&route==expected){return Err(DeliveryError::Route);}
         if !confirmed||!valid(expected.binding)||expected.scope!=self.scope
             ||expected.run!=self.run||expected.policy_revision!=q.policy_revision
             ||now>=expected.valid_until_ms||now>=r.expires_ms
@@ -105,7 +135,10 @@ impl Conversation {
             request_id:r.provider_request.clone(),bytes};
         // Resume consumes the broker response once and validates fresh policy
         // and workspace revision. No authority is carried in the JSON packet.
-        self.resume(key,user,h,now,version,expected.policy_revision,resume_evidence.clone(),confirmed)?;
+        let q=q.clone();
+        h.resume_question(now,questions::Resume{key:q.clone(),version,current_revision:h.revision,
+            current_policy:expected.policy_revision,evidence:resume_evidence.clone(),preconditions_confirmed:confirmed})
+            .map_err(DeliveryError::Broker)?;
         h.delivery_in_progress=true;
         let outcome=transport.submit(&packet);
         let (mut status,observed,evidence)=match outcome{
@@ -115,7 +148,7 @@ impl Conversation {
         };
         // An invalid receipt or stale route cannot certify successful delivery.
         if observed<now||observed>=deadline||transport.live_route().as_ref()!=Some(expected)
-            ||evidence.as_ref().is_some_and(|e|e==&resume_evidence){
+            ||evidence.as_ref().is_some_and(|e|e==&resume_evidence||self.delivery_receipts.values().any(|r|r.evidence.as_ref()==Some(e))){
             status=Status::Unknown;
         }
         h.delivery_in_progress=false;
@@ -129,7 +162,9 @@ impl Conversation {
             // Cancellation is a local terminal transition, not remote rollback.
             let _=h.cancel(now.max(observed.min(deadline)));
         }
-        Ok(Receipt{turn:q.turn,version,status,observed_ms:observed,
-            evidence:if status==Status::Accepted{evidence}else{None}})
+        let receipt=Receipt{turn:q.turn,version,status,observed_ms:observed,
+            evidence:if status==Status::Accepted{evidence}else{None}};
+        self.delivery_receipts.insert(q.turn,receipt.clone());
+        Ok(receipt)
     }
 }
