@@ -92,6 +92,7 @@ pub struct Session {
     request: Request,
     state: State,
     last_time: u64,
+    receipt_not_before: u64,
     pool: Digest,
     reason: Option<StopReason>,
     failed: Option<Receipt>,
@@ -129,6 +130,7 @@ impl Session {
             request,
             state: State::Idle,
             last_time: now,
+            receipt_not_before: now,
             pool: [0; 32],
             reason: None,
             failed: None,
@@ -203,6 +205,7 @@ impl Session {
         }
         let l = self.prepare(self.request.primary, mem, now, 1)?;
         self.pool = l.pool;
+        self.receipt_not_before = now;
         self.state = State::Starting(l);
         Ok(l)
     }
@@ -227,6 +230,7 @@ impl Session {
                 Error::Evidence
             });
         }
+        self.receipt_not_before = now;
         self.state = State::Running(l);
         Ok(())
     }
@@ -290,6 +294,7 @@ impl Session {
         }
         if r.requested != l.key
             || r.workload != self.request.workload
+            || r.observed_at < self.receipt_not_before
             || !fresh(r.observed_at, now, self.request.max_age)
         {
             self.state = State::Uncertain(l);
@@ -365,7 +370,13 @@ impl Session {
         if key != target.observation.key || mem.pool != self.pool {
             return Err(Error::Policy);
         }
+        // A pre-cleanup memory sample cannot establish the available pool
+        // for the next attempt, even if it is still within the freshness TTL.
+        if mem.observed_at <= failed.observed_at {
+            return Err(Error::Stale);
+        }
         let l = self.prepare(target, mem, now, 2)?;
+        self.receipt_not_before = now;
         self.state = State::Starting(l);
         self.failed = None;
         Ok(l)

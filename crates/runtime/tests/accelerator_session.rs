@@ -109,7 +109,9 @@ fn timeout_fallback_once_same_pool() {
     s.report(l.fence, receipt(l.key, Outcome::Timeout, true, 31), 31)
         .unwrap();
     assert_eq!(s.state(), State::AwaitingFallback);
-    let f = s.start_fallback(target(Device::Cpu), memory(), 32).unwrap();
+    let mut m = memory();
+    m.observed_at = 32;
+    let f = s.start_fallback(target(Device::Cpu), m, 32).unwrap();
     assert_eq!(f.fence.attempt, 2);
     assert_eq!(f.deadline, 52);
     s.started(f.fence, f.key, 33).unwrap();
@@ -223,4 +225,49 @@ fn late_completion_not_success() {
     s.report(l.fence, receipt(l.key, Outcome::Completed, true, 30), 30)
         .unwrap();
     assert_eq!(s.terminal(), Some(Terminal::Deadline));
+}
+
+#[test]
+fn old_receipt_cannot_confirm_cleanup_of_new_attempt() {
+    let mut s = session();
+    let l = s.start(memory(), 20).unwrap();
+    let r = receipt(l.key, Outcome::RuntimeFailure, true, 19);
+    assert_eq!(s.report(l.fence, r, 21), Err(Error::Evidence));
+    assert_eq!(s.state(), State::Uncertain(l));
+    assert!(s.start_fallback(target(Device::Cpu), memory(), 22).is_err());
+}
+
+#[test]
+fn completion_before_effective_start_is_uncertain() {
+    let mut s = session();
+    let l = s.start(memory(), 10).unwrap();
+    s.started(l.fence, l.key, 12).unwrap();
+    let r = receipt(l.key, Outcome::Completed, true, 11);
+    assert_eq!(s.report(l.fence, r, 13), Err(Error::Evidence));
+    assert_eq!(s.state(), State::Uncertain(l));
+}
+
+#[test]
+fn fallback_requires_memory_sample_after_cleanup_and_fences_old_receipts() {
+    let mut s = session();
+    let l = s.start(memory(), 10).unwrap();
+    s.report(
+        l.fence,
+        receipt(l.key, Outcome::RuntimeFailure, true, 11),
+        11,
+    )
+    .unwrap();
+    let mut m = memory();
+    m.observed_at = 11;
+    assert_eq!(
+        s.start_fallback(target(Device::Cpu), m, 12),
+        Err(Error::Stale)
+    );
+    assert_eq!(s.state(), State::AwaitingFallback);
+    m.observed_at = 12;
+    let f = s.start_fallback(target(Device::Cpu), m, 13).unwrap();
+    assert_eq!(f.fence.attempt, 2);
+    let r = receipt(f.key, Outcome::RuntimeFailure, true, 12);
+    assert_eq!(s.report(f.fence, r, 14), Err(Error::Evidence));
+    assert_eq!(s.state(), State::Uncertain(f));
 }
