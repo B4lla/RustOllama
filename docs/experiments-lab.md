@@ -100,7 +100,7 @@ Se reserva contabilidad antes de commit, no se autoriza ejecución física antes
 
 `backend::prepare_launch` consume Admission y vuelve a comprobar flags, catálogo, configuración, reserva, TTL, recuperación global y autorización del supervisor antes de persistir Launch. LaunchPermit no clonable sólo se devuelve después de commit. El host debe consumirlo una vez antes de expiry y no reconstruirlo del journal. `confirm_started` liga ejecución física al intent mediante recibo autenticado del supervisor; resultado incierto conserva reserva y exige reconciliación. Reapertura transforma admisiones en Unknown y no reemite launch. Eventos legacy siguen siendo decodificables; no se cambia el esquema SQL. El supervisor físico de PR #21 y autenticación/CAS de PR #1 siguen pendientes de wiring; no se modifica daemon compartido, transportes ni interfaz.
 
-6 tests adicionales escritos (4 procedencia y 2 backend SQLite), no ejecutados. Fixtures no establecen autenticación real. El repositorio de esta rama no contiene Cargo.lock: generar/resolver lock según política de integración antes de usar --locked. 
+6 tests adicionales escritos (4 procedencia y 2 backend SQLite), no ejecutados. Fixtures no establecen autenticación real. El repositorio de esta rama no contiene Cargo.lock: generar/resolver lock según política de integración antes de usar --locked.
 
 ## D198 planificador de etapas densas
 

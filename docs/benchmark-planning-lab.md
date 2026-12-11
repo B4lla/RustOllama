@@ -24,3 +24,14 @@ cargo clippy --locked -p ai-performance --all-targets -- -D warnings
 ```
 
 Generar/revisar lockfile según README primero. El script comprueba aritmética sintética independientemente, no código Rust. Para producto: resolver F20/F20a y F02/F18/F19; fijar matriz de modelos, backends, contexto, batch, KV, rutas, cold/warm, calibración por fase, ancho de banda de memoria, matmul, potencia y calidad; capturar evidencia cruda repetida local/remota, comprobar que el cambio de contexto/enlace cambia recomendación cuando corresponde, no superar pools compartidos, excluir nodo lento con evidencia, probar contención/OOM/caídas y limpieza. Persistencia versionada por claves y fechas e invalidación por cambios, UI de motivos y gates F21a antes de F22/F25. No ejecutar benchmark agresivo ni anunciar mejoras físicas desde fixtures.
+
+## F21: series de repeticiones y comparación conservadora
+
+El módulo `series` consume recibos existentes de `planning` y artefactos referenciados, agrupados por escenario exacto (workload/environment/context/cache/output/pools). Exige warmup y al menos cinco repeticiones para elegibilidad, orden temporal, frescura explícita, evidencia no repetida dentro de la serie, calidad/cleanup y cobertura de pools. Registra fallos sin descartarlos; cualquier fallo impide elegibilidad. Mediana entera, mínimo/máximo, p95 nearest-rank sólo con >=20 muestras y umbral explícito, potencia desconocida si faltan muestras, máximo de picos incluyendo warmup. Latencia total agregada por ejecución, no suma de medianas. Comparación de escenarios equivalentes exige margen explícito y rangos sin solape; no es prueba de significancia ni autorización de placement. No crea un recibo físico sintético, no modifica rank/ledger.
+
+```sh
+cargo test --locked -p ai-performance --test series
+cargo test --locked -p ai-performance --test planning
+```
+
+10 pruebas nuevas escritas, no ejecutadas. Sin colector de runtime, hash canónico de escenario, persistencia/CAS, mediciones físicas, validación independiente de procedencia, histéresis de producto ni integración automática.

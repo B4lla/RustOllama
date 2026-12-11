@@ -8,12 +8,22 @@ license.workspace = true
 
 [features]
 f24-experiments = ["dep:ai-performance"]
+default = []
+rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
+rpc-node-control = ["rpc-journal", "dep:ai-node-agent"]
+rpc-layer-trace = []
+rpc-transport = ["tokio/net", "dep:serde"]
+rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
 
 [dependencies]
 ai-performance = { path = "../performance", optional = true }
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
+ai-node-agent = { path = "../../bins/node-agent", optional = true }
 serde_json.workspace = true
+serde = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 reqwest.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
@@ -22,6 +32,11 @@ getrandom.workspace = true
 [[bin]]
 name = "llama-probe"
 path = "src/main.rs"
+
+[[bin]]
+name = "rpc-journal-inspect"
+path = "src/bin/rpc-journal-inspect.rs"
+required-features = ["rpc-journal"]
 
 [lints]
 workspace = true

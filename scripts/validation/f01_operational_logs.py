@@ -19,8 +19,9 @@ class Contract(unittest.TestCase):
         self.assertEqual(len(events), 7)
         self.assertEqual({code for _, _, code in events}, {
             'starting', 'ready', 'idle', 'stopped', 'failed', 'peer_rejected', 'session_rejected'})
-        literal = re.search(r'Ok\(format!\(("(?:\\.|[^"\\])*")\)\)', SOURCE).group(1)
-        template = json.loads(literal)
+        literal = re.search(r'Ok\(format!\(\s*("(?:\\.|[^"\\])*")\s*\)\)', SOURCE)
+        self.assertIsNotNone(literal)
+        template = json.loads(literal.group(1))
         for _, level, code in events:
             record = template.format(timestamp_ms=2**64 - 1, level=level, code=code)
             self.assertTrue(record.endswith('\n'))
@@ -32,7 +33,7 @@ class Contract(unittest.TestCase):
         self.assertIn('Duration::from_secs(30 * 24 * 60 * 60)', SOURCE)
         self.assertIn('NAMES: [&str; 3]', SOURCE)
         self.assertIn('meta.len().saturating_add(size) > MAX_BYTES', SOURCE)
-        self.assertIn('now.duration_since(meta.modified()?).is_ok_and', SOURCE)
+        self.assertRegex(SOURCE, r'now\s*\.duration_since\(meta\.modified\(\)\?\)\s*\.is_ok_and')
         self.assertIn('day(now)? > day(meta.modified()?)?', SOURCE)
 
     def test_sink_does_not_take_payload(self):

@@ -134,32 +134,54 @@ fn measured(m: Measurement) -> bool {
             .is_some()
 }
 
-fn check(value: Option<bool>) -> Result<(), Outcome> {
+enum StrategyRejection {
+    MissingEvidence,
+    InvalidEvidence,
+    NotComparable,
+    Consistency,
+    TargetTopology,
+}
+
+fn check(value: Option<bool>) -> Result<(), StrategyRejection> {
     match value {
         Some(true) => Ok(()),
-        Some(false) => Err(Outcome::RejectConsistency),
-        None => Err(Outcome::MissingEvidence),
+        Some(false) => Err(StrategyRejection::Consistency),
+        None => Err(StrategyRejection::MissingEvidence),
     }
 }
 
-fn strategy_gate(s: Strategy, w: Workload) -> Result<(), Outcome> {
+impl From<StrategyRejection> for Outcome {
+    fn from(rejection: StrategyRejection) -> Self {
+        match rejection {
+            StrategyRejection::MissingEvidence => Outcome::MissingEvidence,
+            StrategyRejection::InvalidEvidence => Outcome::InvalidEvidence,
+            StrategyRejection::NotComparable => Outcome::NotComparable,
+            StrategyRejection::Consistency => Outcome::RejectConsistency,
+            StrategyRejection::TargetTopology => Outcome::RejectTargetTopology,
+        }
+    }
+}
+
+fn strategy_gate(s: Strategy, w: Workload) -> Result<(), StrategyRejection> {
     match s {
-        Strategy::DataParallel if w != Workload::IndependentJobs => Err(Outcome::NotComparable),
+        Strategy::DataParallel if w != Workload::IndependentJobs => {
+            Err(StrategyRejection::NotComparable)
+        }
         Strategy::Pipeline {
             microbatches,
             rpc_gate_failed,
         } => {
             if w != Workload::ConcurrentGenerations || microbatches < 2 {
-                return Err(Outcome::NotComparable);
+                return Err(StrategyRejection::NotComparable);
             }
             if rpc_gate_failed == [0; 32] {
-                return Err(Outcome::MissingEvidence);
+                return Err(StrategyRejection::MissingEvidence);
             }
             Ok(())
         }
         Strategy::Tensor {
             suitable_link_evidence,
-        } if suitable_link_evidence == [0; 32] => Err(Outcome::MissingEvidence),
+        } if suitable_link_evidence == [0; 32] => Err(StrategyRejection::MissingEvidence),
         Strategy::PrefillDecode { consistency_passed } => check(consistency_passed),
         Strategy::DistributedKv {
             transfer_micros,
@@ -167,7 +189,7 @@ fn strategy_gate(s: Strategy, w: Workload) -> Result<(), Outcome> {
             isolation_passed,
         } => {
             if transfer_micros == 0 || rebuild_micros == 0 {
-                return Err(Outcome::InvalidEvidence);
+                return Err(StrategyRejection::InvalidEvidence);
             }
             check(isolation_passed)
         }
@@ -178,7 +200,7 @@ fn strategy_gate(s: Strategy, w: Workload) -> Result<(), Outcome> {
             verifier_passed,
         } => {
             if proposed == 0 || accepted > proposed || coordination_micros == 0 {
-                return Err(Outcome::InvalidEvidence);
+                return Err(StrategyRejection::InvalidEvidence);
             }
             check(verifier_passed)
         }
@@ -195,12 +217,12 @@ fn strategy_gate(s: Strategy, w: Workload) -> Result<(), Outcome> {
                 || routed_tokens == 0
                 || (per_token_weight_streaming && expert_weight_bytes == 0)
             {
-                return Err(Outcome::InvalidEvidence);
+                return Err(StrategyRejection::InvalidEvidence);
             }
             check(routing_preserved)?;
             check(all_experts_available)?;
             if per_token_weight_streaming && target_is_1gbe {
-                return Err(Outcome::RejectTargetTopology);
+                return Err(StrategyRejection::TargetTopology);
             }
             Ok(())
         }
@@ -306,8 +328,8 @@ pub fn evaluate(
     {
         return Outcome::InvalidEvidence;
     }
-    if let Err(outcome) = strategy_gate(experiment.strategy, candidate.workload) {
-        return outcome;
+    if let Err(rejection) = strategy_gate(experiment.strategy, candidate.workload) {
+        return rejection.into();
     }
     match compare_trials(baseline.trial, candidate.trial, policy.comparison, now) {
         Ok(Decision::EligibleForReview) => (),

@@ -1,0 +1,54 @@
+name: F05 native terminal laboratory
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/f05-pty-lab.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/terminal/**'
+      - 'crates/tool-broker/**'
+permissions:
+  contents: read
+jobs:
+  terminal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust 1.85.1
+        run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - name: Verify the default build without PTY
+        run: cargo +1.85.1 test --locked -p ai-terminal -p ai-tool-broker
+      - name: Verify opt-in PTY contracts
+        run: cargo +1.85.1 test --locked -p ai-terminal -p ai-tool-broker --features ai-terminal/pty-lab
+      - name: Verify the read-only ANSI grid and bounded parser graph
+        shell: bash
+        run: |
+          cargo +1.85.1 test --locked -p ai-terminal --features vt-lab
+          graph=$(cargo +1.85.1 tree --locked -p ai-terminal --features vt-lab -e features -i vte)
+          printf '%s\n' "$graph"
+          if grep -F 'vte feature "std"' <<< "$graph"; then
+            echo "vte/std would remove the parser's OSC storage cap"
+            exit 1
+          fi
+      - name: Open real PTYs and verify interactive worker and native close paths
+        timeout-minutes: 2
+        env:
+          RUSTOLLAMA_PTY_CANARY: inherited-by-test-runner-only
+        run: cargo +1.85.1 test --locked -p ai-terminal --features vt-lab --test pty native_pty_ -- --ignored --nocapture --test-threads=1
+      - name: Lint scoped terminal changes
+        run: cargo +1.85.1 clippy --locked -p ai-terminal --features vt-lab --all-targets -- -D warnings
+      - name: Verify Linux session cleanup while retaining the leader
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          cargo +1.85.1 test --locked -p ai-terminal --features linux-session-lab --test pty linux_scope_is_separately_reviewed
+          cargo +1.85.1 test --locked -p ai-terminal --features linux-session-lab --test pty native_linux_scope_ -- --ignored --nocapture --test-threads=1
+          cargo +1.85.1 clippy --locked -p ai-terminal --features vt-lab,linux-session-lab --all-targets -- -D warnings

@@ -2,3 +2,5 @@
 pub mod control;
 pub mod inventory;
 pub mod supervisor;
+
+pub mod resources;

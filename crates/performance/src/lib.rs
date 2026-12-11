@@ -1,6 +1,7 @@
 //! Deterministic, synthetic inputs shared by native UI candidates. Not benchmarks.
 pub mod experiments;
 pub mod planning;
+pub mod series;
 pub mod transport;
 
 use std::{

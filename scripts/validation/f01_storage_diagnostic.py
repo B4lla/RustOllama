@@ -24,11 +24,12 @@ class Contract(unittest.TestCase):
 
     def test_candidate_guards(self):
         for guard in ('source.mount.kind == MountKind::LocalCandidate', 'target.mount.kind == MountKind::LocalCandidate',
-                      '!target.mount.read_only', 'state.database_present && state.private_modes',
+                      '!target.mount.read_only',
                       'target.available >= state.observed_bytes', 'disjoint(&source.path, &target.path',
                       'target.meta.mode() & 0o7777 == 0o700', 'MOUNTINFO_LIMIT + 1',
                       'meta.nlink() != 1', 'checked_add(meta.len())'):
             self.assertIn(guard, SOURCE)
+        self.assertRegex(SOURCE, r'state\.database_present\s*&&\s*state\.private_modes')
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux filesystem observation only')
     def test_modes_links_sizes_and_space(self):
