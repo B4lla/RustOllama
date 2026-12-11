@@ -182,3 +182,8 @@ Se integra la rama F20 en la rama apilada F23 conservando ambos padres, dependen
 ### F23: perfiles SSH y pruebas de fallos extraídos
 
 Perfil explícito estándar/rápido, fixtures originales de autenticación, corte, blackhole, bloqueo de worker y campaña iperf/RPC recuperados desde `0c0386c`. CI configura upstream y versión iperf fijados. Sin ejecución de pruebas en esta edición ni evidencia física.
+
+
+### F20/F23: corrección de CI
+
+Actions 48824368721 y 48824368732: cargo test pasó en Windows/Linux y route-contracts pasó en Linux. Clippy estricto falló por el cfg `arc-lab` residual en `reviewed_probe.rs`; CI general falló por formato (job 150121461167). Se integra el fix F20 `0806381` y se aplican las sugerencias exactas de rustfmt al módulo de perfil SSH y al runner. Se conservan los ADR F20. No se relajan controles. Nueva ejecución de CI pendiente.

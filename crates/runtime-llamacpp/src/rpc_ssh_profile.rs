@@ -39,7 +39,10 @@ mod tests {
         assert_eq!(SshLiveness::MISSES, 2);
         assert_eq!(SshLiveness::Standard.label(), "standard");
         assert_eq!(SshLiveness::Quick.label(), "quick");
-        assert!(matches!(serde_json::from_str::<SshLiveness>("\"quick\""), Ok(SshLiveness::Quick)));
+        assert!(matches!(
+            serde_json::from_str::<SshLiveness>("\"quick\""),
+            Ok(SshLiveness::Quick)
+        ));
         assert!(serde_json::from_str::<SshLiveness>("\"automatic\"").is_err());
     }
 }
