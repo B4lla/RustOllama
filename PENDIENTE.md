@@ -436,3 +436,5 @@ F14 aceptación de perfiles: dos pruebas end-to-end del binario ai-daemon en pro
 - Workflow de diagnóstico específico Linux/Windows añadido sin sustituir el gate de lockfile revisado; genera candidato sólo si falta, conserva artifact y ejecuta pruebas focalizadas. Falta ejecución real, revisión/commit de Cargo.lock y corrección de fallos que se observen. No acreditar login ni terminal mediante fixtures.
 
 F14 CI: ejecución 48831582392 real. Core/IPC Claude Linux y Windows superados, cinco pruebas de perfiles Linux superadas, fixtures Windows 64 passed/2 ignored; siete fallos daemon ajenos al flujo por reactor Tokio en local_uid. Corregido UID síncrono con rustix 1.1.6 ya transitivo; rerun, aceptación binario y nuevo lockfile pendientes. No afirmar terminal/login real.
+
+F14 validación: run 48832143352 Linux OK (incluye aceptación real del binario y las 21 pruebas daemon; regresión UID superada). Candidato Cargo.lock de ambos runners idéntico, revisado y versionado; falta CI general con lockfile tracked, auditoría de dependencias, Windows perfiles, GUI, autenticación/terminal Claude reales. No cerrar los 17 objetivos de producto por fixtures.
