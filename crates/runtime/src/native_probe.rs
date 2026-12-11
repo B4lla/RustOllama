@@ -5,7 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -114,6 +115,51 @@ pub fn read_reviewed_capture(raw: &OsStr, limit: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// A level-triggered stop flag plus a monotonic wall-time deadline.
+/// Closing the last sender is a stop request, never permission to proceed.
+pub(crate) struct Control {
+    stop: watch::Receiver<bool>,
+    deadline: Instant,
+}
+
+impl Control {
+    pub(crate) fn new(stop: watch::Receiver<bool>, limit: Duration) -> io::Result<Self> {
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .ok_or_else(|| err("native deadline overflow"))?;
+        Ok(Self { stop, deadline })
+    }
+
+    pub(crate) fn check(&self) -> io::Result<Duration> {
+        if *self.stop.borrow() || self.stop.has_changed().is_err() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "native stop requested"));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "native deadline exceeded"));
+        }
+        Ok(remaining)
+    }
+
+    async fn stopped(&mut self) {
+        loop {
+            if *self.stop.borrow_and_update() {
+                return;
+            }
+            if self.stop.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_stop(control: Option<&mut Control>) {
+    match control {
+        Some(control) => control.stopped().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 pub struct Helper {
     executable: PathBuf,
     digest: [u8; 32],
@@ -168,6 +214,30 @@ impl Helper {
         stdout_cap: usize,
         input: Option<&[u8]>,
     ) -> io::Result<Vec<u8>> {
+        self.capture_inner(args, stdout_cap, input, None).await
+    }
+
+    pub(crate) async fn capture_controlled(
+        &self,
+        args: &[&str],
+        stdout_cap: usize,
+        input: Option<&[u8]>,
+        control: &mut Control,
+    ) -> io::Result<Vec<u8>> {
+        self.capture_inner(args, stdout_cap, input, Some(control)).await
+    }
+
+    async fn capture_inner(
+        &self,
+        args: &[&str],
+        stdout_cap: usize,
+        input: Option<&[u8]>,
+        mut control: Option<&mut Control>,
+    ) -> io::Result<Vec<u8>> {
+        let limit = match control.as_deref() {
+            Some(control) => self.deadline.min(control.check()?),
+            None => self.deadline,
+        };
         let mut command = Command::new(&self.executable);
         command
             .args(args)
@@ -196,6 +266,10 @@ impl Helper {
                 command.env(key, value);
             }
         }
+        // No child is started if cancellation arrived during setup.
+        if let Some(control) = control.as_deref() {
+            control.check()?;
+        }
         let mut child = command
             .spawn()
             .map_err(|_| err("native probe could not start"))?;
@@ -207,8 +281,14 @@ impl Helper {
             let stderr = stderr.ok_or_else(|| err("stderr unavailable"))?;
             tokio::select! {
                 biased;
-                signal = tokio::signal::ctrl_c() => { signal?; Err(err("cancelled")) }
-                result = timeout(self.deadline, async {
+                _ = wait_stop(control.as_deref_mut()) => {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "native stop requested"))
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+                }
+                result = timeout(limit, async {
                     let (data, _, status, ()) = tokio::try_join!(
                         bounded(stdout, stdout_cap, true), bounded(stderr, MAX_STDERR, false), child.wait(),
                         async {
@@ -224,11 +304,17 @@ impl Helper {
                         return Err(err("native probe failed"));
                     }
                     Ok(data)
-                }) => result.map_err(|_| err("deadline exceeded"))?,
+                }) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"))?,
             }
         }.await;
+        // Reap even on a cooperative stop or timeout. Do not drop this
+        // future on cancellation; kill_on_drop is only a last resort.
         reap_direct_child(&mut child).await?;
-        result
+        let data = result?;
+        if let Some(control) = control.as_deref() {
+            control.check()?;
+        }
+        Ok(data)
     }
 }
 
@@ -270,4 +356,30 @@ async fn reap_direct_child(child: &mut Child) -> io::Result<()> {
 // the direct child does not prove a driver allocation or process tree was released.
 pub fn publish(data: &[u8]) -> io::Result<()> {
     io::stdout().lock().write_all(data)
+}
+
+#[cfg(test)]
+mod control_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn stop_is_level_triggered_and_closed_sender_fails_closed() {
+        let (sender, receiver) = watch::channel(false);
+        let control = Control::new(receiver, Duration::from_secs(60)).unwrap();
+        assert!(control.check().is_ok());
+        sender.send_replace(true);
+        assert_eq!(control.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let (sender, receiver) = watch::channel(false);
+        let control = Control::new(receiver, Duration::from_secs(60)).unwrap();
+        drop(sender);
+        assert_eq!(control.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn zero_deadline_never_admits_native_work() {
+        let (_sender, receiver) = watch::channel(false);
+        let control = Control::new(receiver, Duration::ZERO).unwrap();
+        assert_eq!(control.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 }

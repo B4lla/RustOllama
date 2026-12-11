@@ -255,3 +255,21 @@ los métodos directos `infer/store/load` siguen siendo diagnósticos manuales,
 no rutas de producto. Fresh/ReviewedCache distinguen compilación/importación
 explícitas, no garantizan caché física fría/caliente. El scheduler y las pruebas
 físicas siguen pendientes.
+
+### Parada cooperativa por intento
+
+`stop_channel(launch)` devuelve un `StopHandle` clonable y un receptor de
+un solo uso. `dispatch_controlled` comprueba el launch exacto. Otro componente
+puede solicitar parada con el fence de ese intento; no hay reset ni señal
+sobre intentos posteriores. Cerrar todos los emisores equivale a detener.
+El helper verifica la señal y el deadline monotónico antes de lanzar, durante
+stdin/stdout/espera y después de terminar. La ruta de caché también lo usa.
+Se intenta matar y esperar al hijo directo (hasta cinco segundos adicionales
+para reap) antes de devolver error; el timeout de ejecución ya no abandona
+por diseño la future del helper. Hashing y lecturas síncronas no se pueden
+interrumpir de inmediato; se comprueba la señal antes de iniciar el hijo y
+se rechaza cualquier resultado tardío. Si se cancela tras consumir el permiso,
+el intento queda incierto y requiere reconciliación externa. Antes de consumir
+el permiso, el host debe cancelar o reconciliar el launch reservado. Una
+parada posterior a la entrega de una captura debe tramitarse con el coordinador
+antes de publicar. No se afirma terminación del árbol ni limpieza del driver.

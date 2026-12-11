@@ -1,17 +1,18 @@
 //! Opt-in native OpenVINO auxiliary IR adapter, not production admission.
 //! A direct-child capture does not prove physical device identity or cleanup.
 use crate::accelerator::{Backend, CacheState, CompileCacheKey, Device, Digest, Format, Key};
-use crate::accelerator_session::{Launch, PoolCoordinator};
+use crate::accelerator_session::{Fence, Launch, PoolCoordinator};
 use crate::auxiliary_dispatch::{self, Captured, Ticket};
 use crate::artifact_cache::{self, Cache, Expected, Insert, Key as ArtifactKey, Space};
 use crate::auxiliary_task::{Output, Prepared};
-use crate::native_probe::{Helper, err, reviewed_file};
+use crate::native_probe::{Control, Helper, err, reviewed_file};
 use crate::openvino_probe::{Family, device_family};
 use sha2::{Digest as Hash, Sha256};
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::watch;
 
 const MAX_ELEMENTS: usize = 4096;
 const MAX_CAPTURE: usize = 64 * 1024;
@@ -229,6 +230,7 @@ pub enum DispatchMode<'a> {
 #[derive(Debug)]
 pub enum DispatchError {
     Deadline,
+    Cancelled,
     Gate(auxiliary_dispatch::Error),
     Io(io::Error),
 }
@@ -242,12 +244,51 @@ pub struct DispatchCapture {
     pub infer_ns: u64,
 }
 
+/// A stop handle cannot affect a different attempt. All clones can request
+/// stop, but none can reset the flag. The receiver is consumed by dispatch.
+#[derive(Clone)]
+pub struct StopHandle {
+    fence: Fence,
+    sender: watch::Sender<bool>,
+}
+
+impl StopHandle {
+    pub fn fence(&self) -> Fence {
+        self.fence
+    }
+
+    pub fn request_stop(&self, fence: Fence) -> bool {
+        if fence != self.fence || self.sender.is_closed() {
+            return false;
+        }
+        self.sender.send_replace(true);
+        true
+    }
+}
+
+pub struct AttemptControl {
+    launch: Launch,
+    receiver: watch::Receiver<bool>,
+}
+
+pub fn stop_channel(launch: Launch) -> (StopHandle, AttemptControl) {
+    let (sender, receiver) = watch::channel(false);
+    (
+        StopHandle { fence: launch.fence, sender },
+        AttemptControl { launch, receiver },
+    )
+}
+
+fn dispatch_error(error: io::Error) -> DispatchError {
+    match error.kind() {
+        io::ErrorKind::Interrupted => DispatchError::Cancelled,
+        io::ErrorKind::TimedOut => DispatchError::Deadline,
+        _ => DispatchError::Io(error),
+    }
+}
+
 impl Invocation<'_> {
-    /// Cooperating pool admission for one fresh or reviewed-cache attempt.
-    /// The clock is in seconds. An outer deadline bounds asynchronous work;
-    /// synchronous file hashing is checked again after returning. An error,
-    /// timeout or dropped future never establishes physical cleanup.
-    /// The caller still needs independent host evidence before publication.
+    /// Backwards-compatible invocation without an external stop handle.
     pub async fn dispatch(
         &self,
         pool: &mut PoolCoordinator,
@@ -255,43 +296,51 @@ impl Invocation<'_> {
         now: u64,
         mode: DispatchMode<'_>,
     ) -> Result<DispatchCapture, DispatchError> {
+        let (handle, control) = stop_channel(launch);
+        let result = self.dispatch_controlled(pool, launch, now, mode, control).await;
+        drop(handle);
+        result
+    }
+
+    /// The stop handle is usable from another task while this future owns the
+    /// local pool. Stop/deadline is handled inside the helper to reap its
+    /// direct child before returning. Physical cleanup still requires review.
+    /// Dropping the future is not the supported cancellation path.
+    pub async fn dispatch_controlled(
+        &self,
+        pool: &mut PoolCoordinator,
+        launch: Launch,
+        now: u64,
+        mode: DispatchMode<'_>,
+        attempt: AttemptControl,
+    ) -> Result<DispatchCapture, DispatchError> {
         self.check().map_err(DispatchError::Io)?;
-        if self.key != launch.key {
+        if self.key != launch.key || attempt.launch != launch {
             return Err(DispatchError::Gate(auxiliary_dispatch::Error::Binding));
         }
         let seconds = launch.deadline.checked_sub(now).ok_or(DispatchError::Deadline)?;
         let limit = Duration::from_secs(seconds.min(600));
-        if limit.is_zero() || self.helper.deadline() > limit {
-            return Err(DispatchError::Deadline);
-        }
+        let mut control = Control::new(attempt.receiver, limit).map_err(dispatch_error)?;
+        control.check().map_err(dispatch_error)?;
         let ticket = Ticket::claim(pool, launch, self.prepared, now)
             .map_err(DispatchError::Gate)?;
         let cache_state = match &mode {
             DispatchMode::Fresh => CacheState::Cold,
             DispatchMode::ReviewedCache { .. } => CacheState::Warm,
         };
-        let started = Instant::now();
-        let result = tokio::time::timeout(limit, async {
-            match mode {
-                DispatchMode::Fresh => self.infer().await,
-                DispatchMode::ReviewedCache {
-                    cache,
-                    compiler,
-                    review,
-                    max_age,
-                } => self.load(cache, compiler, review, now, max_age).await,
+        let result = match mode {
+            DispatchMode::Fresh => self.fresh_packet_controlled(false, Some(&mut control))
+                .await
+                .and_then(|raw| self.decode(&raw)),
+            DispatchMode::ReviewedCache { cache, compiler, review, max_age } => {
+                self.load_inner(cache, compiler, review, now, max_age, Some(&mut control)).await
             }
-        })
-        .await;
-        let run = match result {
-            Ok(Ok(run)) if started.elapsed() < limit => run,
-            Ok(Err(error)) => {
+        };
+        let run = match result.and_then(|run| control.check().map(|_| run)) {
+            Ok(run) => run,
+            Err(error) => {
                 ticket.fail().map_err(DispatchError::Gate)?;
-                return Err(DispatchError::Io(error));
-            }
-            _ => {
-                ticket.fail().map_err(DispatchError::Gate)?;
-                return Err(DispatchError::Deadline);
+                return Err(dispatch_error(error));
             }
         };
         if (cache_state == CacheState::Warm) != run.import_ns.is_some() {
@@ -348,22 +397,28 @@ impl Invocation<'_> {
     }
 
     async fn fresh_packet(&self, export: bool) -> io::Result<Vec<u8>> {
+        self.fresh_packet_controlled(export, None).await
+    }
+
+    async fn fresh_packet_controlled(
+        &self,
+        export: bool,
+        control: Option<&mut Control>,
+    ) -> io::Result<Vec<u8>> {
         self.check()?;
         let input = encode(self.prepared)?;
         self.recheck()?;
-        let raw = self
-            .helper
-            .capture_with_input(
-                &[
-                    if export { "aux-ir-export" } else { "aux-ir" },
-                    self.device,
-                    path_arg(&self.model.xml, "xml")?,
-                    path_arg(&self.model.bin, "bin")?,
-                ],
-                if export { MAX_PACKET } else { MAX_CAPTURE },
-                Some(&input),
-            )
-            .await?;
+        let args = [
+            if export { "aux-ir-export" } else { "aux-ir" },
+            self.device,
+            path_arg(&self.model.xml, "xml")?,
+            path_arg(&self.model.bin, "bin")?,
+        ];
+        let cap = if export { MAX_PACKET } else { MAX_CAPTURE };
+        let raw = match control {
+            Some(control) => self.helper.capture_controlled(&args, cap, Some(&input), control).await?,
+            None => self.helper.capture_with_input(&args, cap, Some(&input)).await?,
+        };
         self.recheck()?;
         Ok(raw)
     }
@@ -377,6 +432,14 @@ impl Invocation<'_> {
     }
 
     async fn import(&self, blob: &[u8]) -> io::Result<Run> {
+        self.import_controlled(blob, None).await
+    }
+
+    async fn import_controlled(
+        &self,
+        blob: &[u8],
+        control: Option<&mut Control>,
+    ) -> io::Result<Run> {
         self.check()?;
         if blob.is_empty() || blob.len() > MAX_BLOB {
             return Err(err("auxiliary compiled blob limit"));
@@ -384,10 +447,11 @@ impl Invocation<'_> {
         let mut input = encode(self.prepared)?;
         input.extend_from_slice(blob);
         self.recheck()?;
-        let raw = self
-            .helper
-            .capture_with_input(&["aux-ir-import", self.device], MAX_CAPTURE, Some(&input))
-            .await?;
+        let args = ["aux-ir-import", self.device];
+        let raw = match control {
+            Some(control) => self.helper.capture_controlled(&args, MAX_CAPTURE, Some(&input), control).await?,
+            None => self.helper.capture_with_input(&args, MAX_CAPTURE, Some(&input)).await?,
+        };
         self.recheck()?;
         let mut run = self.decode(&raw)?;
         run.import_ns = Some(run.compile_ns);
@@ -461,6 +525,18 @@ impl Invocation<'_> {
         now: u64,
         max_age: u64,
     ) -> io::Result<Run> {
+        self.load_inner(cache, compiler, review, now, max_age, None).await
+    }
+
+    async fn load_inner(
+        &self,
+        cache: &mut Cache,
+        compiler: Digest,
+        review: CacheReview,
+        now: u64,
+        max_age: u64,
+        control: Option<&mut Control>,
+    ) -> io::Result<Run> {
         let (key, id) = self.cache_identity(cache.space(), compiler)?;
         if id != review.id || self.prepared.workload() != review.workload {
             return Err(err("auxiliary cache review identity mismatch"));
@@ -479,7 +555,7 @@ impl Invocation<'_> {
         {
             return Err(err("auxiliary cache bytes changed"));
         }
-        let imported = self.import(&blob).await;
+        let imported = self.import_controlled(&blob, control).await;
         drop(item);
         let imported = imported?;
         if imported.raw_output_sha256 != review.output_sha256 {
@@ -622,6 +698,28 @@ mod tests {
             task: Task::Classification,
         };
         (Prepared::new(spec, key, &[&[1, 2], &[3]]).unwrap(), key)
+    }
+
+    #[test]
+    fn stop_handle_is_bound_to_attempt_and_cannot_reset() {
+        let (_, key) = fixture();
+        let launch = Launch {
+            fence: Fence { incarnation: 1, job: 1, attempt: 1 },
+            key,
+            deadline: 100,
+            pool: [11; 32],
+            peak: 100,
+        };
+        let (handle, attempt) = stop_channel(launch);
+        let wrong = Fence { attempt: 2, ..launch.fence };
+        assert!(!handle.request_stop(wrong));
+        assert!(!*attempt.receiver.borrow());
+        assert!(handle.clone().request_stop(launch.fence));
+        assert!(*attempt.receiver.borrow());
+        assert!(!handle.request_stop(wrong));
+        assert!(*attempt.receiver.borrow());
+        drop(attempt);
+        assert!(!handle.request_stop(launch.fence));
     }
 
     #[test]

@@ -227,3 +227,21 @@ revisión incorrecta o calidad rechazada no lo entregan. Un rechazo consume la
 captura y obliga a reconciliar si el estado no es terminal. Seis regresiones
 escritas, no ejecutadas. No se afirma integración de scheduler real, leases
 físicos ni capacidad de autenticar evidencias por sí solo.
+
+## F22 — cancelación cooperativa y plazo monotónico
+
+`StopHandle` liga la señal a un fence y `AttemptControl` al launch completo.
+La señal persistente se comparte por watch, no permite reset, y el cierre de
+los emisores cancela. `dispatch_controlled` transporta el mismo control por
+la ruta fresca o desde caché; el helper comprueba antes del spawn, selecciona
+cancelación/timeout junto a I/O y espera, intenta reap del hijo directo y
+rechaza una captura si ya venció o se pidió detener. Se distinguen cancelación,
+plazo e I/O. No se usa un timeout exterior que abandone la espera del helper.
+El plazo puede excederse por trabajo síncrono o por la espera de limpieza
+(hasta cinco segundos adicionales). No se libera el pool ni se inventa una
+confirmación de limpieza; una parada después del permiso deja cuarentena.
+El coordinador aún requiere un supervisor de producto y reservas físicas.
+Tres regresiones escritas sobre flag persistente, cierre, plazo y fence, sin
+ejecutar. Las señales después de devolver la captura deben entrar en el
+coordinador antes de su publicación. No abandonar la future como mecanismo
+de cancelación.
