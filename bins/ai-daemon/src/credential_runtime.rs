@@ -1,0 +1,112 @@
+//! Compose the authenticated F01 instance with the principal-local broker.
+//! No default backend, implicit provisioning, grant issuance or readiness
+//! claim. The production host must supply an independent anchor and real
+//! OS credential backend. The canonical writer lease remains held by
+//! the runtime and all live service/recovery guards.
+use ai_persistence::{Instance, StoreError};
+use ai_provider_gateway::{
+    credential_broker::{Hash, anchor, host, recovery, startup},
+    credential_vault::{BackendError, OsStore},
+};
+use std::sync::Arc;
+use tokio::sync::{Mutex, watch};
+
+#[derive(Debug)]
+pub enum Error {
+    Storage(StoreError),
+    Startup(startup::Error),
+}
+
+pub enum Startup<B> {
+    Suspended(Runtime<B>),
+    Recovery {
+        instance: Arc<Instance>,
+        session: recovery::Session<startup::LeasedStore<B>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    Suspended,
+    ReconciliationRequired,
+}
+
+pub struct Runtime<B> {
+    service: Arc<Mutex<host::Service<startup::LeasedStore<B>>>>,
+    instance: Arc<Instance>,
+}
+
+impl<B: OsStore> Runtime<B> {
+    /// Reopen existing journals, retaining the already-held F01 lease.
+    /// Missing anchors must not trigger first-install provisioning.
+    pub async fn reopen(
+        instance: Instance,
+        installation: Hash,
+        witness: Arc<dyn anchor::Store>,
+        clock: &impl host::Clock,
+        backend: impl FnOnce() -> Result<B, BackendError>,
+    ) -> Result<Startup<B>, Error> {
+        let (instance, config) = instance
+            .attach_credential_host(installation, witness)
+            .await
+            .map_err(Error::Storage)?;
+        let started = config.reopen(clock, backend).await.map_err(Error::Startup)?;
+        Ok(Self::classify(instance, started))
+    }
+
+    /// Explicit first installation; no fallback from failed reopen.
+    pub async fn provision(
+        instance: Instance,
+        installation: Hash,
+        witness: Arc<dyn anchor::Store>,
+        clock: &impl host::Clock,
+        confirmed: bool,
+        backend: impl FnOnce() -> Result<B, BackendError>,
+    ) -> Result<Startup<B>, Error> {
+        let (instance, config) = instance
+            .attach_credential_host(installation, witness)
+            .await
+            .map_err(Error::Storage)?;
+        let started = config.provision(clock, confirmed, backend).await.map_err(Error::Startup)?;
+        Ok(Self::classify(instance, started))
+    }
+
+    fn classify(instance: Arc<Instance>, started: startup::Started<B>) -> Startup<B> {
+        match started {
+            startup::Started::Suspended(service) => Startup::Suspended(Self {
+                service: service.shared(),
+                instance,
+            }),
+            startup::Started::Recovery(session) => Startup::Recovery { instance, session },
+        }
+    }
+
+    /// Trusted supervisors use the same service/registry, never an alternate
+    /// broker instance. Do not expose this handle to a remote caller.
+    pub fn service(&self) -> Arc<Mutex<host::Service<startup::LeasedStore<B>>>> {
+        self.service.clone()
+    }
+
+    pub fn instance(&self) -> &Instance {
+        &self.instance
+    }
+
+    /// The daemon shutdown coordinator owns the watch sender. Await this
+    /// future to completion; never abort it during a durable write. A pending
+    /// dispatch is NOT evidence of clean shutdown. Keep this runtime/lease
+    /// until trusted supervisors have provided reconciliation evidence.
+    pub async fn maintain_until_shutdown(
+        &mut self,
+        clock: &impl host::Clock,
+        schedule: host::Schedule,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Shutdown, host::Error> {
+        host::maintain_registered(self.service.clone(), clock, schedule, shutdown).await?;
+        let service = self.service.lock().await;
+        Ok(if service.dispatch_held() {
+            Shutdown::ReconciliationRequired
+        } else {
+            Shutdown::Suspended
+        })
+    }
+}

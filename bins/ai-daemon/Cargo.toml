@@ -6,7 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+credential-host = ["ai-persistence/credential-host", "dep:ai-provider-gateway"]
+
 [dependencies]
+ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
