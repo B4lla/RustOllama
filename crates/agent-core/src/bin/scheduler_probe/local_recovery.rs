@@ -526,6 +526,23 @@ pub(super) async fn restore_ledger_review(root:&Root,scope:&Scope,candidate:&Pat
         "blocked_count":blocked.len(),"tombstone_conflict_free":blocked.is_empty(),
         "payloads_verified":false,"restore_authorized":false,"cutover":false}))
 }
+/// Structural key dependencies; never a key retirement authorization.
+pub(super) async fn ledger_keys(root:&Root,scope:&Scope)->Result<()>{
+    let b=external_binding(&root.path,Some(scope))?.ok_or("external tombstone ledger required")?;
+    let external=Root::lock(&b.registry)?;
+    let local=ledger_records(&root.path,&b,false)?;
+    let remote=ledger_records(&external.path,&b,true)?;
+    let union=merge_records(&local,&remote)?;
+    let mut keys:BTreeMap<String,Vec<String>>=BTreeMap::new();
+    for (id,raw) in &union{
+        let t:Tombstone=serde_json::from_slice(raw)?;
+        keys.entry(t.plan.key_sha256).or_default().push(id.clone());
+    }
+    let review=archive_hash(&serde_json::to_vec(&("rustollama-result-ledger-keys-v1",&b,&keys,ledger_fingerprints(&union)))?);
+    output(&serde_json::json!({"review_sha256":review,"required_key_fingerprints":keys,
+        "records":union.len(),"reconciled":local==remote,"historical_tags_verified":false,
+        "key_retirement_authorized":false,"external_copies_reviewed":false}))
+}
 fn delete_digest(plan:&DeletePlan)->Result<String>{
     Ok(archive_hash(&serde_json::to_vec(&("rustollama-result-delete-plan-v1",plan))?))
 }

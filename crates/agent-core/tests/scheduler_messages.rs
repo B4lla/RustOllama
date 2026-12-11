@@ -126,3 +126,45 @@ fn sealed_rotation_requires_complete_inventory_and_preserves_source(){
     assert!(dest.verify(&s,&a).is_ok());assert!(dest.verify(&s,&b).is_ok());
     drop(dest);assert!(MessageStore::open_sealed(dst.path(),&s,old()).is_err());
 }
+
+#[tokio::test]
+async fn terminal_message_deletion_is_reviewed_and_blocks_republication(){
+    let d=private_temp();let s=scope();let j=job("retain");
+    let m=MessageStore::initialize_sealed(d.path(),&s,zeroize::Zeroizing::new([7;32]),true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let store=SqliteCheckpointStore::install(&mut conn).await.unwrap();
+    let mut q=DurableScheduler::initialize(store,s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();m.publish(&s,&j,"retain",true).unwrap();
+    let e=EditorSession::open(q.into_store(),s.clone()).await.unwrap();
+    assert!(e.delete_terminal_message(&j.id,j.revision,&m,None,false).is_err());drop(e);
+    let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.unwrap(),s.clone(),0).await.unwrap();
+    q.cancel(&s,&j.id,10).await.unwrap();
+    let e=EditorSession::open(q.into_store(),s.clone()).await.unwrap();
+    let r=e.delete_terminal_message(&j.id,j.revision,&m,None,false).unwrap();
+    let digest=r["review_sha256"].as_str().unwrap();
+    assert!(e.delete_terminal_message(&j.id,j.revision,&m,Some("wrong"),false).is_err());
+    assert!(m.verify(&s,&j).is_ok());
+    let done=e.delete_terminal_message(&j.id,j.revision,&m,Some(digest),false).unwrap();
+    assert_eq!(done["payload_present"],false);
+    assert!(m.verify(&s,&j).is_err());assert!(m.publish(&s,&j,"retain",true).is_err());
+    assert!(e.delete_terminal_message(&j.id,j.revision,&m,Some(digest),false).is_ok());
+    let r=m.deleted_review(&s).unwrap();assert_eq!(r["records"].as_array().unwrap().len(),1);
+    drop(m);
+    let m=MessageStore::open_sealed(d.path(),&s,zeroize::Zeroizing::new([7;32])).unwrap();
+    assert!(m.publish(&s,&j,"retain",true).is_err());
+}
+#[tokio::test]
+async fn recurring_or_recoverable_missed_message_remains_protected(){
+    let s=scope();let mut j=job("protected");
+    j.recurring=true;
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();q.cancel(&s,&j.id,10).await.unwrap();
+    let e=EditorSession::open(q.into_store(),s.clone()).await.unwrap();
+    assert!(e.terminal_message(&j.id,j.revision).is_err());drop(e);
+    let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.unwrap(),s.clone(),0).await.unwrap();
+    let mut one=job("missed");one.id="missed".into();one.revision=[3;32];
+    q.register(&s,one.clone()).await.unwrap();q.advance(30).await.unwrap();
+    let e=EditorSession::open(q.into_store(),s).await.unwrap();
+    assert!(e.terminal_message(&one.id,one.revision).is_err());
+}

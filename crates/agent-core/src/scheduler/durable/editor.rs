@@ -57,6 +57,24 @@ impl<S:CheckpointStore> EditorSession<S>{
         Ok(Self{store,scope,state,generation,bytes,poisoned:false})
     }
     pub fn generation(&self)->u64{self.generation}
+    /// A finite, irrevocably terminal one-shot only. Never infer eligibility
+    /// from pause, age, or exhausted recurring horizon.
+    pub fn terminal_message(&self,job:&str,revision:Revision)->Result<Job,DurableError>{
+        if self.poisoned{return Err(DurableError::Poisoned);}
+        let e=self.state.jobs.get(job).ok_or(reject(Error::Missing))?;
+        if e.job.revision!=revision{return Err(reject(Error::Stale));}
+        if e.job.recurring||e.plan.is_some()||e.records.len()!=1||
+            !e.records.values().all(|r|r.lease.is_none()&&matches!(r.state,State::Succeeded|State::Failed|State::Cancelled)){
+            return Err(reject(Error::State));
+        }
+        Ok(e.job.clone())
+    }
+    /// Requires the host's exclusive scheduler lock throughout the session.
+    pub fn delete_terminal_message(&self,job:&str,revision:Revision,messages:&super::messages::MessageStore,
+        expected:Option<&str>,status_only:bool)->super::messages::Result<serde_json::Value>{
+        let job=self.terminal_message(job,revision)?;
+        messages.delete_terminal(&self.scope,&job,self.generation,expected,status_only)
+    }
     fn message_job(edit:&Edit)->Result<&Job,super::messages::MessageError>{
         match edit{Edit::Register{job,..}|Edit::Replace{job,..}=>Ok(job),_=>Err(super::messages::MessageError::Invalid)}
     }

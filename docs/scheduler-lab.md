@@ -120,3 +120,7 @@ A4: conservar hasta borrado manual. `message-retention-review` autentica inventa
 ## Registro externo y restauración (ADR-115)
 
 Configurar `RUSTOLLAMA_SCHEDULER_TOMBSTONES` a directorio privado separado de scheduler, vault y backups; `result-ledger-preview/apply` vincula y reconcilia sin sobrescribir, `result-restore-review CANDIDATE_DIR` inspecciona colisiones. Mantener registro y configuración fuera del rollback; una raíz restaurada anterior a la vinculación debe reconciliarse antes de uso. No autoriza cutover ni borrado de backups. Ver `docs/adr/115-scheduler-external-tombstone-ledger.md`.
+
+## Prompts terminales y claves (ADR-116)
+
+`message-delete-preview/apply/status` permite eliminar sólo prompt cifrado one-shot terminal exacto; conserva historial y marcador autenticado dentro del vault. `message-deleted-review` y `result-ledger-keys` revisan dependencias locales de claves, sin autorizar retirada. Rotación de prompts con marcadores falla cerrada; no restaurar vault antiguo sin reconciliar marcadores. Ver `docs/adr/116-scheduler-terminal-prompt-deletion.md`.

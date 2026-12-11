@@ -25,6 +25,30 @@ async fn quiescent(root:&Root,scope:&Scope)->Result<()>{
     let session=EditorSession::open(store,scope.clone()).await.map_err(error)?;
     drop(session);conn.close().await?;Ok(())
 }
+pub(super) async fn delete_message(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,job:&str,revision:[u8;32],
+    expected:Option<&str>,status_only:bool)->Result<()>{
+    if let Some(h)=expected{digest(h)?;}
+    let source=directory(source)?;
+    if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
+    super::local_recovery::check_result_registry(&root.path,&source,scope)?;
+    let material=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
+    let messages=MessageStore::open_sealed(&source,scope,material).map_err(error)?;
+    let mut conn=root.connect(false,true).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let q=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+    let review=q.delete_terminal_message(job,revision,&messages,expected,status_only).map_err(error)?;
+    drop(q);conn.close().await?;
+    output(&review)
+}
+pub(super) async fn deleted_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec)->Result<()>{
+    quiescent(root,scope).await?;
+    let source=directory(source)?;
+    if source.starts_with(&root.path)||root.path.starts_with(&source){return Err("distinct message root required".into());}
+    super::local_recovery::check_result_registry(&root.path,&source,scope)?;
+    let material=sealed_result::key(key,&[root.path.as_path(),source.as_path()])?;
+    let messages=MessageStore::open_sealed(&source,scope,material).map_err(error)?;
+    output(&messages.deleted_review(scope).map_err(error)?)
+}
 pub(super) async fn review_messages(root:&Root,scope:&Scope,source:&Path,key:&KeySpec,manifest:&Path)->Result<()>{
     quiescent(root,scope).await?;
     let source=directory(source)?;

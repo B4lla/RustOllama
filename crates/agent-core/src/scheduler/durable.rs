@@ -130,7 +130,7 @@ pub trait CheckpointStore {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ScopeWire {
     owner: String, workspace: String, project: Option<String>, conversation: Option<String>,

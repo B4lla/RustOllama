@@ -24,6 +24,35 @@ pub const MAX_MESSAGE_BYTES:usize=64*1024;
 const MAX_RECORD_BYTES:u64=512*1024;
 const MAX_RECORDS:usize=512;
 const LOCK:&str="messages.lock";
+const DELETED_PREFIX:&str="message-deleted-";
+const MAX_DELETED:usize=4096;
+const MAX_DELETED_BYTES:u64=16384;
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeletePlan{
+    version:u32,root:PathBuf,scope:ScopeWire,job:String,revision:Revision,
+    id:String,key_sha256:String,generation:u64,ciphertext_sha256:String,bytes:u64,
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deleted{plan:DeletePlan,nonce:[u8;24],tag:[u8;16]}
+fn valid_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn deletion_review(p:&DeletePlan)->Result<String>{Ok(hex(&Sha256::digest(encoded(&("rustollama-message-deletion-review-v1",p))?)))}
+impl Deleted{
+    fn aad(p:&DeletePlan)->Result<Vec<u8>>{encoded(&("rustollama-message-deletion-intent-v1",p))}
+    fn create(plan:DeletePlan,key:&[u8;32])->Result<Self>{
+        let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|MessageError::Invalid)?;
+        let mut nonce=[0_u8;24];getrandom::fill(&mut nonce).map_err(|_|MessageError::Io)?;
+        let tag=cipher.encrypt(XNonce::from_slice(&nonce),Payload{msg:&[],aad:&Self::aad(&plan)?}).map_err(|_|MessageError::Invalid)?;
+        Ok(Self{plan,nonce,tag:tag.try_into().map_err(|_|MessageError::Invalid)?})
+    }
+    fn verify(&self,key:&[u8;32])->Result<()>{
+        let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|MessageError::Invalid)?;
+        let plain=cipher.decrypt(XNonce::from_slice(&self.nonce),Payload{msg:&self.tag,aad:&Self::aad(&self.plan)?})
+            .map_err(|_|MessageError::Conflict)?;
+        if !plain.is_empty(){return Err(MessageError::Conflict);}Ok(())
+    }
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum MessageError{Invalid,Denied,Missing,Conflict,Limit,Io,Busy,Scheduler(DurableError)}
 impl From<io::Error> for MessageError{fn from(_:io::Error)->Self{Self::Io}}
@@ -174,12 +203,41 @@ impl MessageStore{
         if r.version!=1||r.binding!=*b{return Err(MessageError::Conflict);}
         receipt(&r.binding,&r.text,false)?;Ok(r)
     }
+    fn deletion_path(&self,name:&str)->Result<PathBuf>{
+        if !valid_digest(name){return Err(MessageError::Invalid);}
+        Ok(self.root.join(format!("{DELETED_PREFIX}{name}.json")))
+    }
+    fn guard(&self,b:&Binding)->Result<()>{
+        if present(&self.deletion_path(&id(b)?)?)?{return Err(MessageError::Denied);}Ok(())
+    }
+    fn deleted_inventory(&self)->Result<BTreeMap<String,Deleted>>{
+        let mut records=BTreeMap::new();
+        for e in fs::read_dir(&self.root)?{
+            let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
+            if !n.starts_with(DELETED_PREFIX){continue;}
+            let name=n.strip_prefix(DELETED_PREFIX).and_then(|n|n.strip_suffix(".json")).ok_or(MessageError::Invalid)?;
+            if !valid_digest(name){return Err(MessageError::Invalid);}
+            let s=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+            let t:Deleted=serde_json::from_slice(&read_bytes(&e.path(),MAX_DELETED_BYTES)?).map_err(|_|MessageError::Invalid)?;
+            t.verify(&s.key)?;
+            let p=&t.plan;
+            if p.version!=1||p.id!=name||p.root!=self.root||p.scope!=s.binding.scope||p.key_sha256!=s.binding.key_sha256||
+                !super::id_ok(&p.job)||p.revision==[0;32]||!valid_digest(&p.ciphertext_sha256)||
+                p.bytes==0||p.bytes>MAX_RECORD_BYTES+OVERHEAD||
+                p.id!=hex(&Sha256::digest(encoded(&("rustollama-message-key-v1",&p.scope,&p.job,p.revision))?)){
+                return Err(MessageError::Conflict);
+            }
+            if records.insert(name.to_owned(),t).is_some()||records.len()>MAX_DELETED{return Err(MessageError::Limit);}
+        }
+        Ok(records)
+    }
     fn inventory(&self)->Result<usize>{
+        let _deleted=self.deleted_inventory()?;
         let mut count=0;
         for e in fs::read_dir(&self.root)?{
             let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
             checked_file(&e.path())?;
-            if n==LOCK||self.is_sealed()&&n==MARKER{continue;}
+            if n==LOCK||self.is_sealed()&&(n==MARKER||n.starts_with(DELETED_PREFIX)){continue;}
             let key=n.strip_suffix(if self.is_sealed(){".sealed"}else{".json"}).ok_or(MessageError::Invalid)?;
             if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(MessageError::Invalid);}
             count+=1;if count>MAX_RECORDS{return Err(MessageError::Limit);}
@@ -194,7 +252,7 @@ impl MessageStore{
     pub fn publish(&self,scope:&Scope,job:&Job,text:&str,confirmed:bool)->Result<MessageReceipt>{
         if !confirmed{return Err(MessageError::Denied);}
         self.check_scope(scope)?;
-        let b=binding(scope,job)?;let mut result=receipt(&b,text,false)?;let path=self.path(&b)?;
+        let b=binding(scope,job)?;self.guard(&b)?;let mut result=receipt(&b,text,false)?;let path=self.path(&b)?;
         if present(&path)?{
             let old=self.read(&path,&b)?;
             if old.binding!=b||old.text!=text{return Err(MessageError::Conflict);}
@@ -209,7 +267,7 @@ impl MessageStore{
     }
     fn resolve(&self,scope:&Scope,job:&Job)->Result<Zeroizing<String>>{
         self.check_scope(scope)?;
-        let b=binding(scope,job)?;let path=self.path(&b)?;
+        let b=binding(scope,job)?;self.guard(&b)?;let path=self.path(&b)?;
         if !present(&path)?{return Err(MessageError::Missing);}
         let r=self.read(&path,&b)?;
         if r.binding!=b{return Err(MessageError::Conflict);}
@@ -219,7 +277,7 @@ impl MessageStore{
     /// No text or plaintext digest is returned to the caller.
     fn rotation_inventory(&self,scope:&Scope,jobs:&[Job])->Result<BTreeMap<String,(Binding,String,u64)>>{
         self.check_scope(scope)?;
-        if !self.is_sealed()||jobs.len()>MAX_RECORDS{return Err(MessageError::Denied);}
+        if !self.is_sealed()||jobs.len()>MAX_RECORDS||!self.deleted_inventory()?.is_empty(){return Err(MessageError::Denied);}
         let mut inventory=BTreeMap::new();
         for job in jobs{
             let b=binding(scope,job)?;let name=id(&b)?;
@@ -236,6 +294,71 @@ impl MessageStore{
         // and absent references; never silently omit historical records.
         if self.inventory()?!=inventory.len(){return Err(MessageError::Conflict);}
         Ok(inventory)
+    }
+    /// Only EditorSession may call after checking a terminal reference.
+    pub(super) fn delete_terminal(&self,scope:&Scope,job:&Job,generation:u64,
+        expected:Option<&str>,status_only:bool)->Result<serde_json::Value>{
+        self.check_scope(scope)?;
+        let s=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let b=binding(scope,job)?;let name=id(&b)?;let path=self.path(&b)?;
+        let marker=self.deletion_path(&name)?;
+        let records=self.deleted_inventory()?;
+        let exists=present(&path)?;
+        let material=||->Result<(String,u64)>{
+            let r=self.read(&path,&b)?;
+            if r.binding!=b{return Err(MessageError::Conflict);}
+            let raw=read_bytes(&path,MAX_RECORD_BYTES+OVERHEAD)?;
+            Ok((hex(&Sha256::digest(&raw)),raw.len() as u64))
+        };
+        let plan=if let Some(t)=records.get(&name){
+            let p=&t.plan;
+            if p.job!=job.id||p.revision!=job.revision||generation<p.generation{return Err(MessageError::Conflict);}
+            if exists&&material()? != (p.ciphertext_sha256.clone(),p.bytes){return Err(MessageError::Conflict);}
+            p.clone()
+        }else{
+            if status_only{return Ok(serde_json::json!({"id":name,"tombstoned":false,"payload_present":exists}));}
+            if !exists{return Err(MessageError::Missing);}
+            if records.len()>=MAX_DELETED{return Err(MessageError::Limit);}
+            let (ciphertext_sha256,bytes)=material()?;
+            DeletePlan{version:1,root:self.root.clone(),scope:ScopeWire::from(scope),job:job.id.clone(),revision:job.revision,
+                id:name.clone(),key_sha256:s.binding.key_sha256.clone(),generation,ciphertext_sha256,bytes}
+        };
+        let review=deletion_review(&plan)?;
+        if let Some(expected)=expected{
+            if expected!=review{return Err(MessageError::Conflict);}
+            if !records.contains_key(&name){
+                let raw=encoded(&Deleted::create(plan.clone(),&s.key)?)?;
+                if raw.len() as u64>MAX_DELETED_BYTES{return Err(MessageError::Limit);}
+                write_new(&self.root,&marker,&raw)?;
+            }
+            let t:Deleted=serde_json::from_slice(&read_bytes(&marker,MAX_DELETED_BYTES)?).map_err(|_|MessageError::Invalid)?;
+            t.verify(&s.key)?;if t.plan!=plan{return Err(MessageError::Conflict);}
+            if present(&path)?{
+                if material()? != (plan.ciphertext_sha256.clone(),plan.bytes){return Err(MessageError::Conflict);}
+                fs::remove_file(&path)?;
+                #[cfg(unix)] File::open(&self.root)?.sync_all()?;
+                if present(&path)?{return Err(MessageError::Conflict);}
+            }
+        }
+        Ok(serde_json::json!({"review_sha256":review,"id":name,"generation":plan.generation,
+            "ciphertext_sha256":plan.ciphertext_sha256,"key_sha256":plan.key_sha256,"bytes":plan.bytes,
+            "tombstoned":present(&marker)?,"payload_present":present(&path)?,"applied":expected.is_some(),
+            "history_preserved":true,"external_copies_removed":false,"secure_erase":false}))
+    }
+    pub fn deleted_review(&self,scope:&Scope)->Result<serde_json::Value>{
+        self.check_scope(scope)?;
+        let s=self.sealed.as_ref().ok_or(MessageError::Denied)?;
+        let records=self.deleted_inventory()?;
+        let mut rows=Vec::new();
+        for (id,t) in &records{
+            let p=&t.plan;
+            rows.push(serde_json::json!({"id":id,"job":p.job,"revision":p.revision,"generation":p.generation,
+                "key_sha256":p.key_sha256,"ciphertext_sha256":p.ciphertext_sha256,
+                "payload_present":present(&self.root.join(format!("{id}.sealed")))?}));
+        }
+        let review=hex(&Sha256::digest(encoded(&("rustollama-message-deleted-review-v1",&s.binding,&rows))?));
+        Ok(serde_json::json!({"review_sha256":review,"records":rows,"required_key_sha256":s.binding.key_sha256,
+            "key_retirement_authorized":false,"historical_tags_verified":true,"external_copies_reviewed":false}))
     }
     /// A4 retention inventory. Complete exact historical bindings are mandatory;
     /// absence of a known reference is not permission to remove any record.

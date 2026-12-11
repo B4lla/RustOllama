@@ -49,6 +49,11 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe message-delete-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA
+scheduler-probe message-delete-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA REVIEW_SHA --confirm-delete-message
+scheduler-probe message-delete-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA JOB REVISION_SHA
+scheduler-probe message-deleted-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA
+scheduler-probe result-ledger-keys ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe message-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA REVISIONS.json
 scheduler-probe approval-retention-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA
 scheduler-probe result-archive-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST KEY_REF KEY_SHA SELECTION.json
@@ -309,6 +314,30 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("message-delete-preview",[src,key,sha,job,rev])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::delete_message(&root,&scope,Path::new(src),&spec,job,digest(rev)?,None,false).await?;
+        },
+        ("message-delete-apply",[src,key,sha,job,rev,review,c]) if c=="--confirm-delete-message"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::delete_message(&root,&scope,Path::new(src),&spec,job,digest(rev)?,Some(review),false).await?;
+        },
+        ("message-delete-status",[src,key,sha,job,rev])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::delete_message(&root,&scope,Path::new(src),&spec,job,digest(rev)?,None,true).await?;
+        },
+        ("message-deleted-review",[src,key,sha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            vault_rotation::deleted_messages(&root,&scope,Path::new(src),&spec).await?;
+        },
+        ("result-ledger-keys",[])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_recovery::ledger_keys(&root,&scope).await?;
         },
         ("message-retention-review",[src,key,sha,manifest])=>{
             let root=Root::lock(Path::new(&a[1]))?;

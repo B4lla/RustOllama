@@ -134,3 +134,5 @@ F16 retención y archivo (ADR-113): dos tests escritos no ejecutados; `cargo tes
 F16 borrado manual local (ADR-114): tres tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery --test scheduler_dispatch`. Sin eliminación real, prueba física de crash/ACL, compilación ni lockfile acreditados.
 
 F16 ledger externo (ADR-115): dos tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery --test scheduler_dispatch`. No registro ni restore real, prueba física/ACL, compilación ni lockfile acreditados.
+
+F16 borrado de prompt terminal (ADR-116): dos tests de integración escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`. No borrado real, compilación ni validación física/lockfile.
