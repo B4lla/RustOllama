@@ -94,6 +94,8 @@ pub struct RunWriter<'a> {
     sequence: u64,
     state: RunState,
     last_ms: u64,
+    guarded: bool,
+    blocked: bool,
 }
 
 impl RunWriter<'_> {
@@ -113,10 +115,47 @@ impl RunWriter<'_> {
         origin: Origin,
         state: RunState,
     ) -> Result<()> {
-        if terminal(self.state)
-            || matches!(state, RunState::Queued | RunState::Interrupted)
-            || timestamp_ms < self.last_ms
-        {
+        if self.guarded || self.blocked {
+            return Err(StoreError::MaintenanceClock);
+        }
+        self.record_inner(|| Ok(timestamp_ms), origin, state).await
+    }
+
+    /// For an admitted live producer, obtain a fresh local UTC observation
+    /// inside the transaction. A failed or cancelled write seals the writer;
+    /// recovery must classify the run instead of replaying an uncertain effect.
+    /// Origin is metadata, not authentication or a provider clock.
+    pub async fn record_guarded(
+        &mut self,
+        sample: impl FnOnce() -> Result<u64>,
+        origin: Origin,
+        state: RunState,
+    ) -> Result<()> {
+        if !self.guarded || self.blocked {
+            return Err(StoreError::MaintenanceClock);
+        }
+        self.blocked = true;
+        self.record_inner(sample, origin, state).await?;
+        self.blocked = false;
+        Ok(())
+    }
+
+    async fn record_inner(
+        &mut self,
+        sample: impl FnOnce() -> Result<u64>,
+        origin: Origin,
+        state: RunState,
+    ) -> Result<()> {
+        if terminal(self.state) || matches!(state, RunState::Queued | RunState::Interrupted) {
+            return Err(StoreError::InvalidEvent);
+        }
+        let mut tx = self.instance.pool.begin().await?;
+        let timestamp_ms = if self.guarded {
+            guarded_clock_in_tx(&mut tx, sample).await?
+        } else {
+            sample()?
+        };
+        if timestamp_ms < self.last_ms {
             return Err(StoreError::InvalidEvent);
         }
         let sequence = self
@@ -135,14 +174,39 @@ impl RunWriter<'_> {
             state,
         })
         .map_err(|_| StoreError::InvalidEvent)?;
-        self.instance
-            .append_event_if_current(&event, self.sequence, self.state)
-            .await?;
+        Instance::append_event_in_transaction(
+            &mut tx,
+            &event,
+            None,
+            Some((self.sequence, self.state)),
+        )
+        .await?;
+        tx.commit().await?;
         self.sequence = sequence;
         self.state = state;
         self.last_ms = timestamp_ms;
         Ok(())
     }
+}
+
+/// Sample after reading both durable projections in the same transaction
+/// that will mutate a live run or a fixed maintenance job.
+pub(crate) async fn guarded_clock_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    sample: impl FnOnce() -> Result<u64>,
+) -> Result<u64> {
+    let floor: Option<i64> = sqlx::query_scalar(RECOVERY_FLOOR_SQL)
+        .fetch_one(&mut **tx)
+        .await?;
+    let now = sample()?;
+    if floor.is_some_and(|floor| floor < 0) {
+        return Err(StoreError::Integrity);
+    }
+    let signed = integer(now)?;
+    if floor.is_some_and(|floor| floor > signed) {
+        return Err(StoreError::MaintenanceClock);
+    }
+    Ok(now)
 }
 
 /// Shared preflight for recovery transactions, including post-reap recovery.
@@ -181,11 +245,43 @@ impl Instance {
         run: &RunId,
         timestamp_ms: u64,
     ) -> Result<RunWriter<'_>> {
+        self.admit_run_writer_inner(owner, run, || Ok(timestamp_ms), false)
+            .await
+    }
+
+    /// Live admission for trusted host producers. The caller supplies its
+    /// local guarded clock, not a remote provider timestamp or permission.
+    /// A rejected clock leaves the queued event untouched.
+    pub async fn admit_run_writer_guarded(
+        &mut self,
+        owner: &OwnerId,
+        run: &RunId,
+        sample: impl FnOnce() -> Result<u64>,
+    ) -> Result<RunWriter<'_>> {
+        self.admit_run_writer_inner(owner, run, sample, true).await
+    }
+
+    async fn admit_run_writer_inner(
+        &mut self,
+        owner: &OwnerId,
+        run: &RunId,
+        sample: impl FnOnce() -> Result<u64>,
+        guarded: bool,
+    ) -> Result<RunWriter<'_>> {
+        let mut tx = self.pool.begin().await?;
         let row: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
             "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
-            .bind(owner.as_str()).bind(run.as_str()).fetch_optional(&self.pool).await?;
+            .bind(owner.as_str()).bind(run.as_str()).fetch_optional(&mut *tx).await?;
         let (correlation, created, sequence, last, state) = row.ok_or(StoreError::InvalidEvent)?;
-        if state != "queued" || sequence != 1 || timestamp_ms < unsigned(last)? {
+        if state != "queued" || sequence != 1 {
+            return Err(StoreError::InvalidEvent);
+        }
+        let timestamp_ms = if guarded {
+            guarded_clock_in_tx(&mut tx, sample).await?
+        } else {
+            sample()?
+        };
+        if timestamp_ms < unsigned(last)? {
             return Err(StoreError::InvalidEvent);
         }
         let correlation = CorrelationId::parse(&correlation).map_err(|_| StoreError::Integrity)?;
@@ -202,8 +298,9 @@ impl Instance {
             state: RunState::Preparing,
         })
         .map_err(|_| StoreError::InvalidEvent)?;
-        self.append_event_if_current(&event, 1, RunState::Queued)
+        Self::append_event_in_transaction(&mut tx, &event, None, Some((1, RunState::Queued)))
             .await?;
+        tx.commit().await?;
         Ok(RunWriter {
             instance: self,
             owner: owner.clone(),
@@ -213,6 +310,8 @@ impl Instance {
             sequence: 2,
             state: RunState::Preparing,
             last_ms: timestamp_ms,
+            guarded,
+            blocked: false,
         })
     }
 
@@ -263,6 +362,18 @@ impl Instance {
         binding: Option<(u32, &SessionId)>,
         fence: Option<(u64, RunState)>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::append_event_in_transaction(&mut tx, event, binding, fence).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn append_event_in_transaction(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        event: &RunEvent,
+        binding: Option<(u32, &SessionId)>,
+        fence: Option<(u64, RunState)>,
+    ) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted {
             return Err(StoreError::InvalidEvent);
         }
@@ -273,10 +384,9 @@ impl Instance {
         let run = event.run().as_str();
         let correlation = event.correlation().as_str();
         let state = state_name(event.state());
-        let mut tx = self.pool.begin().await?;
         let existing: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
             "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
-            .bind(owner).bind(run).fetch_optional(&mut *tx).await?;
+            .bind(owner).bind(run).fetch_optional(&mut **tx).await?;
         match existing {
             None => {
                 if fence.is_some() {
@@ -287,14 +397,14 @@ impl Instance {
                 }
                 sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
                     .bind(owner).bind(run).bind(correlation).bind(created).bind(timestamp).bind(seq).bind(state)
-                    .execute(&mut *tx).await?;
+                    .execute(&mut **tx).await?;
                 if let Some((uid, session)) = binding {
                     let changed = sqlx::query(include_str!("../queries/bind_new_run_session.sql"))
                         .bind(i64::from(uid))
                         .bind(owner)
                         .bind(run)
                         .bind(session.as_str())
-                        .execute(&mut *tx)
+                        .execute(&mut **tx)
                         .await?
                         .rows_affected();
                     if changed != 1 {
@@ -321,7 +431,7 @@ impl Instance {
                     return Err(StoreError::InvalidEvent);
                 }
                 let update = sqlx::query("UPDATE run SET last_ms=?,last_seq=?,state=? WHERE owner_id=? AND run_id=? AND last_seq=?")
-                    .bind(timestamp).bind(seq).bind(state).bind(owner).bind(run).bind(last).execute(&mut *tx).await?;
+                    .bind(timestamp).bind(seq).bind(state).bind(owner).bind(run).bind(last).execute(&mut **tx).await?;
                 if update.rows_affected() != 1 {
                     return Err(StoreError::InvalidEvent);
                 }
@@ -329,8 +439,7 @@ impl Instance {
         }
         sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) VALUES(?,?,?,?,1,0,?,?)")
             .bind(owner).bind(run).bind(seq).bind(timestamp).bind(origin_name(event.origin())).bind(state)
-            .execute(&mut *tx).await?;
-        tx.commit().await?;
+            .execute(&mut **tx).await?;
         Ok(())
     }
     /// Bounded per-run replay, owner scoped. Owner ID is not a credential.

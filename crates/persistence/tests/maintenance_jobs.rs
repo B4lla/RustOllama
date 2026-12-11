@@ -1895,3 +1895,176 @@ async fn readiness_rechecks_combined_run_floor_after_recovery() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn live_writer_uses_combined_floor_and_cannot_bypass_guard() -> TestResult {
+    use ai_domain::{
+        CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version,
+    };
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("producer")?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(),
+        owner: owner.clone(),
+        correlation: CorrelationId::parse("corr")?,
+        version: Version::V1,
+        sequence: 1,
+        created_ms: 100,
+        timestamp_ms: 100,
+        origin: Origin::Local,
+        state: RunState::Queued,
+    })?)
+    .await?;
+    db.queue_check_job(&JobId::parse("other-job")?, 500)
+        .await?;
+    assert!(matches!(
+        db.admit_run_writer_guarded(&owner, &run, || Ok(499))
+            .await,
+        Err(StoreError::MaintenanceClock)
+    ));
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 1);
+    {
+        let mut writer = db
+            .admit_run_writer_guarded(&owner, &run, || Ok(500))
+            .await?;
+        assert!(matches!(
+            writer.record(501, Origin::Local, RunState::Model).await,
+            Err(StoreError::MaintenanceClock)
+        ));
+        writer
+            .record_guarded(|| Ok(501), Origin::ExternalProvider, RunState::Model)
+            .await?;
+        writer
+            .record_guarded(|| Ok(502), Origin::ExternalProvider, RunState::Completed)
+            .await?;
+        assert_eq!(writer.sequence(), 4);
+    }
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 4);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_writer_failure_seals_attempt_until_recovery() -> TestResult {
+    use ai_domain::{
+        CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version,
+    };
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("producer")?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(),
+        owner: owner.clone(),
+        correlation: CorrelationId::parse("corr")?,
+        version: Version::V1,
+        sequence: 1,
+        created_ms: 100,
+        timestamp_ms: 100,
+        origin: Origin::Local,
+        state: RunState::Queued,
+    })?)
+    .await?;
+    {
+        let mut writer = db
+            .admit_run_writer_guarded(&owner, &run, || Ok(110))
+            .await?;
+        writer
+            .record_guarded(|| Ok(120), Origin::Local, RunState::Model)
+            .await?;
+        assert!(matches!(
+            writer
+                .record_guarded(
+                    || Err(StoreError::MaintenanceClock),
+                    Origin::RemoteNode,
+                    RunState::Completed
+                )
+                .await,
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            writer
+                .record_guarded(|| Ok(140), Origin::RemoteNode, RunState::Completed)
+                .await,
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert_eq!(writer.sequence(), 3);
+    }
+    assert_eq!(
+        db.recover_interrupted_guarded(|| Ok(150))
+            .await?
+            .report
+            .interrupted,
+        1
+    );
+    let events = db.events_after(&owner, &run, 0, 10).await?;
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].event.state(), RunState::Interrupted);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_maintenance_rejects_future_run_floor_at_each_entry() -> TestResult {
+    use ai_domain::{
+        CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version,
+    };
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let id = JobId::parse("expired")?;
+    db.schedule_check_job(
+        &id,
+        100,
+        CheckWindow {
+            not_before_ms: 200,
+            expires_ms: 300,
+        },
+    )
+    .await?;
+    let pending = JobId::parse("pending")?;
+    db.queue_check_job(&pending, 100).await?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: RunId::parse("future-run")?,
+        owner: OwnerId::parse("owner")?,
+        correlation: CorrelationId::parse("corr")?,
+        version: Version::V1,
+        sequence: 1,
+        created_ms: i64::MAX as u64,
+        timestamp_ms: i64::MAX as u64,
+        origin: Origin::Local,
+        state: RunState::Queued,
+    })?)
+    .await?;
+    assert!(matches!(
+        db.expire_check_queue_guarded(|_| Ok(())).await,
+        Err(StoreError::MaintenanceClock)
+    ));
+    assert!(matches!(
+        db.run_check_job_guarded(&pending, |_| Ok(())).await,
+        Err(StoreError::MaintenanceClock)
+    ));
+    assert!(matches!(
+        db.run_next_check_job_guarded(|_| Ok(())).await,
+        Err(StoreError::MaintenanceClock)
+    ));
+    for job in [&id, &pending] {
+        assert_eq!(
+            db.check_job_status(job)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .state,
+            CheckJobState::Queued
+        );
+        assert_eq!(
+            db.check_job_history(job)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .len(),
+            1
+        );
+    }
+    db.close().await;
+    Ok(())
+}

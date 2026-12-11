@@ -26,3 +26,14 @@ Validar RunWriter y consumidores run-check-job/lab-expire-check-windows. La admi
 
 
 Incremento de primera muestra Windows y entrega incierta de RUN: ejecutar `cargo test --locked -p ai-daemon relative_clock_checks_first_sample_and_exact_tolerance`, `cargo test --locked -p ai-daemon handshake_tests` y `cargo test --locked -p ai-daemon --test supervised_maintenance`. Los tres tests nuevos son de regresión determinista; el fallo de pipe simulado no prueba una terminación física ni una carrera real de entrega. Verificar los casos sin RUN previamente existentes y la suspensión real en Windows.
+
+## Frontera de productores — pruebas de regresión
+
+```sh
+cargo test --locked -p ai-persistence --test maintenance_jobs live_writer
+cargo test --locked -p ai-persistence --test maintenance_jobs guarded_maintenance_rejects_future_run_floor_at_each_entry
+cargo test --locked -p ai-persistence --test maintenance_jobs
+cargo test --locked -p ai-daemon --test supervised_maintenance
+```
+
+Verificar el cierre del escritor tras muestra fallida y que la recuperación registra Interrupted sin replay. La muestra simulada no acredita efectos externos ni una cancelación física. Las llamadas de scheduler PR-05 trabajan sobre checkpoint propio; no se puede aplicar este suelo SQLite a ese checkpoint como si ambos compartieran transacción o lease. Pendiente integración de identidad, permisos, leases y evidencia de salida.

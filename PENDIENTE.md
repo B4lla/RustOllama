@@ -4,6 +4,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+- [x] PR-04: API de escritor live con muestra guardada y suelo combinado transaccional, sellado ante fallo y uso del suelo compartido para claim/finish/expiración de checks; integración de productores y scheduler externo todavía pendiente.
 - [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).
 
 - [x] PR-02: seis objetivos de código de la cola fija local: admisión/cancelación atómica de lotes, inventario paginado, selección y claim en una sola transacción, expiración y recuperación sin replay, guard UTC/monotónico y suelo durable. Ver ADR-054 de observación de cola.

@@ -1,6 +1,6 @@
 //! Durable execution of a fixed, internal SQLite integrity check. Offline trusted
 //! operator only; this does not authorize shell commands, sandboxed jobs or IPC.
-use crate::{Instance, Result, StoreError, storage::integrity};
+use crate::{Instance, Result, StoreError, events::guarded_clock_in_tx, storage::integrity};
 use ai_domain::JobId;
 use std::{
     collections::BTreeSet,
@@ -426,15 +426,13 @@ impl Instance {
         observe: impl FnOnce(u64) -> Result<()>,
     ) -> Result<CheckQueueMutation> {
         let mut tx = self.pool.begin().await?;
-        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
-            .fetch_one(&mut *tx)
-            .await?;
-        let now = now_ms()?;
-        let at_ms = unsigned(now)?;
-        observe(at_ms)?;
-        if floor.is_some_and(|floor| floor > now) {
-            return Err(StoreError::MaintenanceClock);
-        }
+        let at_ms = guarded_clock_in_tx(&mut tx, || {
+            let at = unsigned(now_ms()?)?;
+            observe(at)?;
+            Ok(at)
+        })
+        .await?;
+        let now = integer(at_ms)?;
         let changed = sqlx::query(include_str!("../queries/expire_check_windows.sql"))
             .bind(now)
             .execute(&mut *tx)
@@ -799,14 +797,14 @@ impl Instance {
         mut observe: impl FnMut(u64) -> Result<()>,
     ) -> Result<CheckDispatchOutcome> {
         let mut tx = self.pool.begin().await?;
-        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
-            .fetch_one(&mut *tx)
-            .await?;
-        let claim_ms = now_ms()?;
-        observe(unsigned(claim_ms)?)?;
-        if floor.is_some_and(|floor| floor > claim_ms) {
-            return Err(StoreError::MaintenanceClock);
-        }
+        let claim_ms = integer(
+            guarded_clock_in_tx(&mut tx, || {
+                let at = unsigned(now_ms()?)?;
+                observe(at)?;
+                Ok(at)
+            })
+            .await?,
+        )?;
         let id = match explicit {
             Some(id) => id.clone(),
             None => {
@@ -846,14 +844,14 @@ impl Instance {
             CheckJobState::Failed
         };
         let mut tx = self.pool.begin().await?;
-        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
-            .fetch_one(&mut *tx)
-            .await?;
-        let finish_ms = now_ms()?;
-        observe(unsigned(finish_ms)?)?;
-        if floor.is_some_and(|floor| floor > finish_ms) {
-            return Err(StoreError::MaintenanceClock);
-        }
+        let finish_ms = integer(
+            guarded_clock_in_tx(&mut tx, || {
+                let at = unsigned(now_ms()?)?;
+                observe(at)?;
+                Ok(at)
+            })
+            .await?,
+        )?;
         let result = sqlx::query(include_str!("../queries/finish_check_job.sql"))
             .bind(state.as_str())
             .bind(finish_ms)
