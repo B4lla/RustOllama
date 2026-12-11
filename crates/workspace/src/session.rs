@@ -527,7 +527,8 @@ impl ProjectSession {
         if self.buffers.values().any(Buffer::dirty) {
             return Err(Error::Conflict);
         }
-        self.workspace.create_metadata_checkpoint(review, confirmed, store)
+        self.workspace
+            .create_metadata_checkpoint(review, confirmed, store)
     }
 
     /// This comparison is disk-only; dirty buffers remain untouched and
@@ -546,7 +547,8 @@ impl ProjectSession {
         store: &mut impl super::CheckpointStore,
         checkpoint: &str,
     ) -> Result<super::CheckpointMetadataDelta> {
-        self.workspace.metadata_changes_since_checkpoint(store, checkpoint)
+        self.workspace
+            .metadata_changes_since_checkpoint(store, checkpoint)
     }
 
     pub fn structure(&self) -> Result<Structure> {
@@ -829,7 +831,11 @@ impl ProjectSessions {
     ) -> Result<WatchSignal> {
         self.enable_polling(id, now, debounce)?;
         let (inbox, signal) = wake.registration();
-        let schedule = self.project_mut(id)?.schedule.as_mut().ok_or(Error::Unsupported)?;
+        let schedule = self
+            .project_mut(id)?
+            .schedule
+            .as_mut()
+            .ok_or(Error::Unsupported)?;
         schedule.inbox = Some(inbox);
         Ok(signal)
     }
@@ -842,9 +848,12 @@ impl ProjectSessions {
         now.checked_add(MAX_DEBOUNCE).ok_or(Error::Limit)?;
         let mut count = 0;
         for project in self.sessions.values_mut() {
-            let Some(schedule) = project.schedule.as_mut() else { continue; };
-            let Some(overflow) = schedule.inbox.as_ref().and_then(WatchInbox::take)
-                else { continue; };
+            let Some(schedule) = project.schedule.as_mut() else {
+                continue;
+            };
+            let Some(overflow) = schedule.inbox.as_ref().and_then(WatchInbox::take) else {
+                continue;
+            };
             schedule.hint(now, overflow)?;
             count += 1;
         }

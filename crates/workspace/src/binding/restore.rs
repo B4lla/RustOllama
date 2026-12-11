@@ -3,8 +3,10 @@
 use super::*;
 use crate::{
     CheckpointStore, RestoreReceipt, RestoreReview, StructureEntry,
-    checkpoint::{destination, load, materialize_checkpoint, restore_receipt,
-        restore_review_for, verify_materialized},
+    checkpoint::{
+        destination, load, materialize_checkpoint, restore_receipt, restore_review_for,
+        verify_materialized,
+    },
     review_restore,
 };
 
@@ -21,7 +23,10 @@ pub struct ManagedRestoreReview {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase { Prepared, Ready }
+enum Phase {
+    Prepared,
+    Ready,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +70,9 @@ fn staging_path(review: &RestoreReview) -> Result<PathBuf> {
 
 fn approval(review: &ManagedRestoreReview) -> Result<String> {
     Ok(digest(&serde_json::to_vec(&(
-        "rust-ai-managed-restore-v1", &review.restore, &review.staging,
+        "rust-ai-managed-restore-v1",
+        &review.restore,
+        &review.staging,
         &review.registry_sha256,
     ))?))
 }
@@ -89,9 +96,13 @@ impl FolderBindings {
     fn restore_paths(&self, review: &ManagedRestoreReview) -> Result<()> {
         let target = &review.restore.destination;
         let parent = private_dir(target.parent().ok_or(Error::UnsafePath)?)?;
-        let name = target.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::UnsafePath)?;
         crate::segments(name)?;
-        if parent.join(name) != *target || staging_path(&review.restore)? != review.staging
+        if parent.join(name) != *target
+            || staging_path(&review.restore)? != review.staging
             || overlaps(target, &review.staging)
         {
             return Err(Error::UnsafePath);
@@ -118,7 +129,10 @@ impl FolderBindings {
     /// path must be absent and outside every locally registered root/control.
     /// The host additionally protects CAS roots and unregistered live roots.
     pub fn review_managed_restore(
-        &self, store: &mut impl CheckpointStore, checkpoint: &str, path: &Path,
+        &self,
+        store: &mut impl CheckpointStore,
+        checkpoint: &str,
+        path: &Path,
     ) -> Result<ManagedRestoreReview> {
         absent(&self.directory.join(INTENT_FILE))?;
         absent(&self.directory.join(remote::CLONE_INTENT))?;
@@ -126,7 +140,10 @@ impl FolderBindings {
         let restore = review_restore(store, checkpoint, path)?;
         let staging = staging_path(&restore)?;
         let mut review = ManagedRestoreReview {
-            restore, staging, registry_sha256: self.registry_sha256()?, approval: String::new(),
+            restore,
+            staging,
+            registry_sha256: self.registry_sha256()?,
+            approval: String::new(),
         };
         self.restore_paths(&review)?;
         absent(&review.staging)?;
@@ -199,24 +216,43 @@ impl FolderBindings {
     /// then rename and sync parent. Never delete or replay on uncertain failure.
     /// Caller owns host authorization, scope and exclusive private parent.
     pub fn restore_managed(
-        &mut self, store: &mut impl CheckpointStore, review: &ManagedRestoreReview,
+        &mut self,
+        store: &mut impl CheckpointStore,
+        review: &ManagedRestoreReview,
         confirmed: bool,
     ) -> Result<RestoreReceipt> {
-        if !confirmed || self.review_managed_restore(store, &review.restore.checkpoint,
-            &review.restore.destination)? != *review
+        if !confirmed
+            || self.review_managed_restore(
+                store,
+                &review.restore.checkpoint,
+                &review.restore.destination,
+            )? != *review
         {
             return Err(Error::Conflict);
         }
         let manifest = load(store, &review.restore.checkpoint)?;
-        let prepared = Intent { version: 1, review: review.clone(), phase: Phase::Prepared };
+        let prepared = Intent {
+            version: 1,
+            review: review.clone(),
+            phase: Phase::Prepared,
+        };
         self.write_restore_intent(&prepared, None)?;
         create_stage(&review.staging)?;
         let total = materialize_checkpoint(store, &manifest, &review.staging)?;
-        let ready = Intent { phase: Phase::Ready, ..prepared.clone() };
+        let ready = Intent {
+            phase: Phase::Ready,
+            ..prepared.clone()
+        };
         self.write_restore_intent(&ready, Some(&prepared))?;
         destination(&review.restore.destination)?;
         fs::rename(&review.staging, &review.restore.destination)?;
-        sync_directory(review.restore.destination.parent().ok_or(Error::UnsafePath)?)?;
+        sync_directory(
+            review
+                .restore
+                .destination
+                .parent()
+                .ok_or(Error::UnsafePath)?,
+        )?;
         self.clear_restore_intent(&ready)?;
         Ok(restore_receipt(&review.restore, total))
     }
@@ -225,12 +261,15 @@ impl FolderBindings {
     /// A complete-looking Prepared stage is still partial: durable Ready was
     /// never observed. Invalid Ready or published content fails closed.
     pub fn review_managed_restore_recovery(
-        &self, store: &mut impl CheckpointStore,
+        &self,
+        store: &mut impl CheckpointStore,
     ) -> Result<RestoreRecoveryReview> {
         let intent = self.read_restore_intent()?;
         let r = &intent.review;
         let manifest = load(store, &r.restore.checkpoint)?;
-        if restore_review_for(&manifest, &r.restore.checkpoint, &r.restore.destination)? != r.restore {
+        if restore_review_for(&manifest, &r.restore.checkpoint, &r.restore.destination)?
+            != r.restore
+        {
             return Err(Error::InvalidCheckpoint);
         }
         let stage = directory_present(&r.staging)?;
@@ -250,19 +289,31 @@ impl FolderBindings {
         };
         let registry_sha256 = self.registry_sha256()?;
         let approval = digest(&serde_json::to_vec(&(
-            "rust-ai-managed-restore-recovery-v1", &intent, state, &registry_sha256,
+            "rust-ai-managed-restore-recovery-v1",
+            &intent,
+            state,
+            &registry_sha256,
         ))?);
-        Ok(RestoreRecoveryReview { original: intent.review, state, registry_sha256, approval })
+        Ok(RestoreRecoveryReview {
+            original: intent.review,
+            state,
+            registry_sha256,
+            approval,
+        })
     }
 
     /// Explicit recovery never reads object payloads or deletes a stage.
     /// Ready means the original materializer reported sync/audit success;
     /// Windows parent-directory durability is not established by std.
     pub fn recover_managed_restore(
-        &mut self, store: &mut impl CheckpointStore, review: &RestoreRecoveryReview,
-        confirmed: bool, authority: &mut impl RestoreRecoveryAuthority,
+        &mut self,
+        store: &mut impl CheckpointStore,
+        review: &RestoreRecoveryReview,
+        confirmed: bool,
+        authority: &mut impl RestoreRecoveryAuthority,
     ) -> Result<Option<RestoreReceipt>> {
-        if !confirmed || review.state == RestoreRecoveryState::PartialStage
+        if !confirmed
+            || review.state == RestoreRecoveryState::PartialStage
             || self.review_managed_restore_recovery(store)? != *review
         {
             return Err(Error::Conflict);
@@ -277,13 +328,17 @@ impl FolderBindings {
             RestoreRecoveryState::NoArtifacts => None,
             RestoreRecoveryState::ReadyToPublish | RestoreRecoveryState::Published => {
                 let manifest = load(store, &r.restore.checkpoint)?;
-                let total = manifest.source.entries.values().try_fold(0u64, |total, entry| {
-                    let bytes = match entry {
-                        StructureEntry::File { bytes, .. } => *bytes,
-                        _ => 0,
-                    };
-                    total.checked_add(bytes).ok_or(Error::Limit)
-                })?;
+                let total = manifest
+                    .source
+                    .entries
+                    .values()
+                    .try_fold(0u64, |total, entry| {
+                        let bytes = match entry {
+                            StructureEntry::File { bytes, .. } => *bytes,
+                            _ => 0,
+                        };
+                        total.checked_add(bytes).ok_or(Error::Limit)
+                    })?;
                 if review.state == RestoreRecoveryState::ReadyToPublish {
                     verify_materialized(&r.staging, &manifest)?;
                     destination(&r.restore.destination)?;

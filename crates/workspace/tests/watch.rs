@@ -1,6 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ai_workspace::{BufferStatus, ProjectSessions, WatchWake};
-use std::{fs, path::PathBuf, thread, time::{Duration, Instant}};
+use std::{
+    fs,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -16,7 +21,11 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         fs::create_dir(&control).unwrap();
         fs::write(root.join("a"), "base").unwrap();
-        Self { _dir: d, root, control }
+        Self {
+            _dir: d,
+            root,
+            control,
+        }
     }
     fn open(&self, s: &mut ProjectSessions, id: &str) {
         s.open_folder(id, &self.root, &self.control).unwrap();
@@ -39,13 +48,21 @@ fn burst_from_callback_thread_coalesces_to_one_wake_and_scan() {
         for _ in 0..10_000 {
             signal.notify(false).unwrap();
         }
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     assert!(wake.wait_timeout(Duration::ZERO).unwrap());
     assert!(!wake.wait_timeout(Duration::ZERO).unwrap());
     assert_eq!(s.drain_watch_hints(t).unwrap(), 1);
     assert_eq!(s.next_poll_deadline(), Some(t + DELAY));
     assert!(s.poll_due(t, 1).unwrap().is_empty());
-    let report = s.poll_due(t + DELAY, 1).unwrap().pop().unwrap().result.unwrap();
+    let report = s
+        .poll_due(t + DELAY, 1)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .result
+        .unwrap();
     assert_eq!(report.sequence, 2);
     assert!(report.changes.is_some());
     assert_eq!(s.next_poll_deadline(), None);
@@ -149,7 +166,13 @@ fn callback_during_backoff_does_not_bypass_retry() {
     assert!(s.poll_due(t, 1).unwrap().is_empty());
     assert_eq!(s.next_poll_deadline(), Some(t + DELAY));
     fs::rename(&missing, &f.root).unwrap();
-    let report = s.poll_due(t + DELAY, 1).unwrap().pop().unwrap().result.unwrap();
+    let report = s
+        .poll_due(t + DELAY, 1)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .result
+        .unwrap();
     assert_eq!(report.sequence, 2);
 }
 
@@ -185,6 +208,9 @@ fn watcher_hint_preserves_unsaved_buffer_and_observes_conflict() {
     signal.notify(true).unwrap();
     let report = s.poll_due(t, 1).unwrap().pop().unwrap().result.unwrap();
     assert_eq!(report.buffers["a"].status, BufferStatus::Conflict);
-    assert_eq!(s.project("p").unwrap().buffer_view("a").unwrap().text, "mine");
+    assert_eq!(
+        s.project("p").unwrap().buffer_view("a").unwrap().text,
+        "mine"
+    );
     assert_eq!(fs::read_to_string(f.root.join("a")).unwrap(), "theirs");
 }

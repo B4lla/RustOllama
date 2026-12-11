@@ -16,10 +16,14 @@ mod session;
 mod structure;
 mod tree;
 mod watch;
-pub use watch::{WatchSignal, WatchWake};
 pub use binding::{
-    BindingReview, ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState, CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, RemoteCloner, FolderBinding, FolderBindings, FolderOrigin, GitHead, GitRoot, WorktreeCreateRequest, WorktreeCreateReview, WorktreeCreator, WorktreeRecoveryAuthority, WorktreeRecoveryReview, WorktreeRecoveryState, inspect_git_root, inspect_git_worktree,
+    BindingReview, CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, FolderBinding,
+    FolderBindings, FolderOrigin, GitHead, GitRoot, ManagedRestoreReview, RemoteCloner,
+    RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState, WorktreeCreateRequest,
+    WorktreeCreateReview, WorktreeCreator, WorktreeRecoveryAuthority, WorktreeRecoveryReview,
+    WorktreeRecoveryState, inspect_git_root, inspect_git_worktree,
 };
+pub use watch::{WatchSignal, WatchWake};
 mod checkpoint;
 mod diff;
 mod lsp;
@@ -27,11 +31,10 @@ mod lsp_transport;
 mod syntax;
 pub use checkpoint::{
     CheckpointAudit, CheckpointManifest, CheckpointMetadataDelta, CheckpointStore, FileModified,
-    MetadataCheckpointReview, TimestampChange, UnixModeChange,
-    RestoreReceipt, RestoreReview,
+    MetadataCheckpointReview, RestoreReceipt, RestoreReview, TimestampChange, UnixModeChange,
     audit_checkpoint, audit_restored_checkpoint, compare_checkpoint_manifests,
-    compare_checkpoint_metadata, compare_checkpoints, inspect_checkpoint,
-    restore_checkpoint, review_restore,
+    compare_checkpoint_metadata, compare_checkpoints, inspect_checkpoint, restore_checkpoint,
+    review_restore,
 };
 pub use diff::{BufferSide, DiffHunk, DiffInput, TextDiff, TextVersion, diff_text};
 pub use lsp::{
@@ -47,8 +50,7 @@ pub use session::{
 };
 pub use structure::{
     QuarantineReview, QuarantineState, Structure, StructureChange, StructureDelta, StructureEntry,
-    StructureOp, StructureResult,
-    StructureReview, TreeItem, compare_structures,
+    StructureOp, StructureResult, StructureReview, TreeItem, compare_structures,
 };
 pub use syntax::{Highlight, HighlightSpan, Language, TokenKind, highlight, language_for_path};
 pub use tree::{

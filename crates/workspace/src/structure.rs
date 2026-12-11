@@ -320,7 +320,10 @@ fn quarantine_members(
             Some(TreeItem::Directory) if metadata.is_dir() => {
                 for child in fs::read_dir(&target)? {
                     let child = child?;
-                    let name = child.file_name().into_string().map_err(|_| Error::UnsafePath)?;
+                    let name = child
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| Error::UnsafePath)?;
                     let logical = format!("{member}/{name}");
                     validate_path(&logical)?;
                     if !entries.contains_key(&logical) {
@@ -875,7 +878,10 @@ impl Workspace {
             }
             let entry = entry?;
             let name = entry.file_name();
-            if let Some(id) = name.to_str().and_then(|s| s.strip_prefix("structure-trash-")) {
+            if let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("structure-trash-"))
+            {
                 if !valid_hash(id) {
                     return Err(Error::InvalidCheckpoint);
                 }

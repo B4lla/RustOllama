@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ai_workspace::{FolderBindings, FolderOrigin, GitHead, ProjectSessions, inspect_git_root, inspect_git_worktree};
+use ai_workspace::{
+    FolderBindings, FolderOrigin, GitHead, ProjectSessions, inspect_git_root, inspect_git_worktree,
+};
 use std::{fs, path::PathBuf};
 
 struct Fixture {
@@ -224,8 +226,16 @@ fn worktree(f: &Fixture) -> PathBuf {
     let base = f.root.parent().unwrap();
     let admin = base.join("main/.git/worktrees/linked");
     fs::create_dir_all(&admin).unwrap();
-    fs::write(f.root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    fs::write(
+        f.root.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", f.root.join(".git").display()),
+    )
+    .unwrap();
     fs::write(admin.join("commondir"), "../..\n").unwrap();
     fs::write(admin.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
     admin
@@ -236,10 +246,20 @@ fn linked_worktree_import_persists_explicit_admin_and_reopens() {
     let f = Fixture::new();
     let admin = worktree(&f);
     let mut store = f.store();
-    let review = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
-    assert_eq!(review.git.as_ref().unwrap().head, GitHead::Symbolic { reference: "refs/heads/feature".into() });
+    let review = store
+        .review_worktree("w", "p", &f.root, &f.control, &admin)
+        .unwrap();
+    assert_eq!(
+        review.git.as_ref().unwrap().head,
+        GitHead::Symbolic {
+            reference: "refs/heads/feature".into()
+        }
+    );
     assert_eq!(review.binding.origin, FolderOrigin::ExistingGitWorktree);
-    assert_eq!(review.binding.worktree_admin.as_deref(), Some(admin.as_path()));
+    assert_eq!(
+        review.binding.worktree_admin.as_deref(),
+        Some(admin.as_path())
+    );
     assert!(store.register(&review, false).is_err());
     store.register(&review, true).unwrap();
     drop(store);
@@ -257,18 +277,40 @@ fn linked_worktree_cannot_use_unapproved_pointer() {
     let admin = worktree(&f);
     fs::write(f.root.join(".git"), "gitdir: ../outside\n").unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
-    fs::write(f.root.join(".git"), format!("gitdir: {}\n", admin.with_file_name("other").display())).unwrap();
+    fs::write(
+        f.root.join(".git"),
+        format!("gitdir: {}\n", admin.with_file_name("other").display()),
+    )
+    .unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
-    assert!(f.store().review("w", "p", &f.root, &f.control, FolderOrigin::ExistingGitWorktree).is_err());
+    assert!(
+        f.store()
+            .review(
+                "w",
+                "p",
+                &f.root,
+                &f.control,
+                FolderOrigin::ExistingGitWorktree
+            )
+            .is_err()
+    );
 }
 
 #[test]
 fn linked_worktree_rejects_bad_backlink_and_commondir() {
     let f = Fixture::new();
     let admin = worktree(&f);
-    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join("other").display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", f.root.join("other").display()),
+    )
+    .unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
-    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", f.root.join(".git").display()),
+    )
+    .unwrap();
     fs::write(admin.join("commondir"), "../../../elsewhere\n").unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
 }
@@ -278,10 +320,14 @@ fn linked_worktree_head_drift_invalidates_registration() {
     let f = Fixture::new();
     let admin = worktree(&f);
     let mut store = f.store();
-    let r = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    let r = store
+        .review_worktree("w", "p", &f.root, &f.control, &admin)
+        .unwrap();
     fs::write(admin.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
     assert!(store.register(&r, true).is_err());
-    let fresh = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    let fresh = store
+        .review_worktree("w", "p", &f.root, &f.control, &admin)
+        .unwrap();
     store.register(&fresh, true).unwrap();
     let mut sessions = ProjectSessions::default();
     fs::write(admin.join("gitdir"), "invalid\n").unwrap();
@@ -293,14 +339,20 @@ fn linked_worktree_admin_cannot_overlap_writable_control() {
     let f = Fixture::new();
     let admin = worktree(&f);
     let store = f.store();
-    assert!(store.review_worktree("w", "p", &f.root, admin.parent().unwrap(), &admin).is_err());
+    assert!(
+        store
+            .review_worktree("w", "p", &f.root, admin.parent().unwrap(), &admin)
+            .is_err()
+    );
 }
 
 #[test]
 fn standard_binding_retains_v1_serialization_without_admin() {
     let f = Fixture::new();
     let mut store = f.store();
-    let r = store.review("w", "p", &f.root, &f.control, FolderOrigin::Folder).unwrap();
+    let r = store
+        .review("w", "p", &f.root, &f.control, FolderOrigin::Folder)
+        .unwrap();
     assert!(r.binding.worktree_admin.is_none());
     store.register(&r, true).unwrap();
     let raw = fs::read_to_string(f.registry.join("folder-bindings.json")).unwrap();
@@ -324,7 +376,11 @@ fn linked_worktree_rejects_symlink_admin_and_head() {
 
 fn relative_worktree(f: &Fixture) -> PathBuf {
     let admin = worktree(f);
-    fs::write(f.root.join(".git"), "gitdir: ../main/.git/worktrees/linked\n").unwrap();
+    fs::write(
+        f.root.join(".git"),
+        "gitdir: ../main/.git/worktrees/linked\n",
+    )
+    .unwrap();
     fs::write(admin.join("gitdir"), "../../../../root/.git\n").unwrap();
     admin
 }
@@ -334,23 +390,46 @@ fn relative_worktree_can_register_and_reopen() {
     let f = Fixture::new();
     let admin = relative_worktree(&f);
     let mut store = f.store();
-    let review = store.review_worktree("w", "relative", &f.root, &f.control, &admin).unwrap();
-    assert_eq!(review.git.as_ref().unwrap().head, GitHead::Symbolic { reference: "refs/heads/feature".into() });
+    let review = store
+        .review_worktree("w", "relative", &f.root, &f.control, &admin)
+        .unwrap();
+    assert_eq!(
+        review.git.as_ref().unwrap().head,
+        GitHead::Symbolic {
+            reference: "refs/heads/feature".into()
+        }
+    );
     store.register(&review, true).unwrap();
     drop(store);
     let store = f.store();
     let mut sessions = ProjectSessions::default();
     store.reopen("w", "relative", &mut sessions).unwrap();
-    assert_eq!(sessions.project_mut("relative").unwrap().open_buffer("a").unwrap().text, "hello");
+    assert_eq!(
+        sessions
+            .project_mut("relative")
+            .unwrap()
+            .open_buffer("a")
+            .unwrap()
+            .text,
+        "hello"
+    );
 }
 
 #[test]
 fn relative_worktree_accepts_optional_dot_and_mixed_absolute_pointer() {
     let f = Fixture::new();
     let admin = relative_worktree(&f);
-    fs::write(f.root.join(".git"), "gitdir: ./../main/.git/worktrees/linked\r\n").unwrap();
+    fs::write(
+        f.root.join(".git"),
+        "gitdir: ./../main/.git/worktrees/linked\r\n",
+    )
+    .unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_ok());
-    fs::write(admin.join("gitdir"), format!("{}\n", f.root.join(".git").display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", f.root.join(".git").display()),
+    )
+    .unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_ok());
 }
 
@@ -370,7 +449,11 @@ fn relative_worktree_refuses_detours_and_nonmatching_paths() {
         fs::write(f.root.join(".git"), format!("gitdir: {marker}\n")).unwrap();
         assert!(inspect_git_worktree(&f.root, &admin).is_err(), "{marker}");
     }
-    fs::write(f.root.join(".git"), "gitdir: ../main/.git/worktrees/linked\n").unwrap();
+    fs::write(
+        f.root.join(".git"),
+        "gitdir: ../main/.git/worktrees/linked\n",
+    )
+    .unwrap();
     fs::write(admin.join("gitdir"), "../../../../root/elsewhere/../.git\n").unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
 }
@@ -382,7 +465,11 @@ fn relative_pointer_never_follows_symlink_detour() {
     let admin = relative_worktree(&f);
     let alias = f.root.parent().unwrap().join("alias");
     std::os::unix::fs::symlink(f.root.parent().unwrap().join("main"), &alias).unwrap();
-    fs::write(f.root.join(".git"), "gitdir: ../alias/.git/worktrees/linked\n").unwrap();
+    fs::write(
+        f.root.join(".git"),
+        "gitdir: ../alias/.git/worktrees/linked\n",
+    )
+    .unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_err());
 }
 
@@ -391,7 +478,11 @@ fn relative_pointer_never_follows_symlink_detour() {
 fn relative_worktree_accepts_windows_separators() {
     let f = Fixture::new();
     let admin = relative_worktree(&f);
-    fs::write(f.root.join(".git"), r"gitdir: ..\main\.git\worktrees\linked").unwrap();
+    fs::write(
+        f.root.join(".git"),
+        r"gitdir: ..\main\.git\worktrees\linked",
+    )
+    .unwrap();
     fs::write(admin.join("gitdir"), r"..\..\..\..\root\.git").unwrap();
     fs::write(admin.join("commondir"), r"..\..").unwrap();
     assert!(inspect_git_worktree(&f.root, &admin).is_ok());
@@ -405,9 +496,17 @@ fn entire_common_git_directory_is_protected_from_control_and_registry() {
     let control = common.join("control");
     fs::create_dir(&control).unwrap();
     let store = f.store();
-    assert!(store.review_worktree("w", "p", &f.root, &control, &admin).is_err());
+    assert!(
+        store
+            .review_worktree("w", "p", &f.root, &control, &admin)
+            .is_err()
+    );
     let other = FolderBindings::open(&control).unwrap();
-    assert!(other.review_worktree("w", "p", &f.root, &f.control, &admin).is_err());
+    assert!(
+        other
+            .review_worktree("w", "p", &f.root, &f.control, &admin)
+            .is_err()
+    );
 }
 
 #[test]
@@ -416,19 +515,31 @@ fn registering_worktree_protects_common_git_directory_from_later_bindings() {
     let admin = relative_worktree(&f);
     let common = admin.parent().unwrap().parent().unwrap();
     let mut store = f.store();
-    let review = store.review_worktree("w", "p", &f.root, &f.control, &admin).unwrap();
+    let review = store
+        .review_worktree("w", "p", &f.root, &f.control, &admin)
+        .unwrap();
     store.register(&review, true).unwrap();
     let other = f.root.parent().unwrap().join("other");
     let bad_control = common.join("control");
     fs::create_dir(&other).unwrap();
     fs::create_dir(&bad_control).unwrap();
-    assert!(store.review("w", "q", &other, &bad_control, FolderOrigin::Folder).is_err());
+    assert!(
+        store
+            .review("w", "q", &other, &bad_control, FolderOrigin::Folder)
+            .is_err()
+    );
     let safe_control = f.root.parent().unwrap().join("safe-control");
     fs::create_dir(&safe_control).unwrap();
-    assert!(store.review("w", "q", &bad_control, &safe_control, FolderOrigin::Folder).is_err());
+    assert!(
+        store
+            .review("w", "q", &bad_control, &safe_control, FolderOrigin::Folder)
+            .is_err()
+    );
     let main = common.parent().unwrap();
     fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    let r = store.review("w", "main", main, &safe_control, FolderOrigin::ExistingGit).unwrap();
+    let r = store
+        .review("w", "main", main, &safe_control, FolderOrigin::ExistingGit)
+        .unwrap();
     store.register(&r, true).unwrap();
     drop(store);
     assert_eq!(f.store().list().len(), 2);
@@ -444,9 +555,15 @@ fn existing_control_inside_common_git_blocks_worktree_registration() {
     fs::create_dir(&other).unwrap();
     fs::create_dir(&bad_control).unwrap();
     let mut store = f.store();
-    let r = store.review("w", "q", &other, &bad_control, FolderOrigin::Folder).unwrap();
+    let r = store
+        .review("w", "q", &other, &bad_control, FolderOrigin::Folder)
+        .unwrap();
     store.register(&r, true).unwrap();
-    assert!(store.review_worktree("w", "p", &f.root, &f.control, &admin).is_err());
+    assert!(
+        store
+            .review_worktree("w", "p", &f.root, &f.control, &admin)
+            .is_err()
+    );
 }
 
 // The creator fixture only writes metadata. It is not a Git process,
@@ -474,11 +591,26 @@ impl CreateFixture {
         fs::create_dir(source.join(".git")).unwrap();
         fs::write(source.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(source.join("a"), "source edits").unwrap();
-        Self { _dir: d, registry, source, source_control, destination, control }
+        Self {
+            _dir: d,
+            registry,
+            source,
+            source_control,
+            destination,
+            control,
+        }
     }
     fn store(&self) -> FolderBindings {
         let mut store = FolderBindings::open(&self.registry).unwrap();
-        let r = store.review("w", "source", &self.source, &self.source_control, FolderOrigin::ExistingGit).unwrap();
+        let r = store
+            .review(
+                "w",
+                "source",
+                &self.source,
+                &self.source_control,
+                FolderOrigin::ExistingGit,
+            )
+            .unwrap();
         store.register(&r, true).unwrap();
         store
     }
@@ -502,17 +634,30 @@ struct Creator {
     move_source_head: bool,
 }
 impl ai_workspace::WorktreeCreator for Creator {
-    fn create_detached(&mut self, r: &ai_workspace::WorktreeCreateReview) -> ai_workspace::Result<()> {
+    fn create_detached(
+        &mut self,
+        r: &ai_workspace::WorktreeCreateReview,
+    ) -> ai_workspace::Result<()> {
         self.calls += 1;
         fs::create_dir(&r.request.destination)?;
         if self.fail {
             return Err(ai_workspace::Error::Conflict);
         }
         fs::create_dir_all(&r.expected_admin)?;
-        fs::write(r.request.destination.join(".git"), format!("gitdir: {}\n", r.expected_admin.display()))?;
-        fs::write(r.expected_admin.join("gitdir"), format!("{}\n", r.request.destination.join(".git").display()))?;
+        fs::write(
+            r.request.destination.join(".git"),
+            format!("gitdir: {}\n", r.expected_admin.display()),
+        )?;
+        fs::write(
+            r.expected_admin.join("gitdir"),
+            format!("{}\n", r.request.destination.join(".git").display()),
+        )?;
         fs::write(r.expected_admin.join("commondir"), "../..\n")?;
-        let oid = if self.wrong_head { "b".repeat(40) } else { r.request.commit_oid.clone() };
+        let oid = if self.wrong_head {
+            "b".repeat(40)
+        } else {
+            r.request.commit_oid.clone()
+        };
         fs::write(r.expected_admin.join("HEAD"), format!("{oid}\n"))?;
         fs::write(r.request.destination.join("a"), "checkout fixture")?;
         if self.move_source_head {
@@ -534,18 +679,33 @@ fn worktree_creation_review_is_read_only_and_binds_exact_commit() {
     assert!(store.create_worktree(&review, false, &mut creator).is_err());
     let mut tampered = review.clone();
     tampered.request.commit_oid = "b".repeat(40);
-    assert!(store.create_worktree(&tampered, true, &mut creator).is_err());
+    assert!(
+        store
+            .create_worktree(&tampered, true, &mut creator)
+            .is_err()
+    );
     assert_eq!(creator.calls, 0);
     let b = store.create_worktree(&review, true, &mut creator).unwrap();
     assert_eq!(creator.calls, 1);
     assert_eq!(b.origin, FolderOrigin::ExistingGitWorktree);
     assert_eq!(b.worktree_admin.as_ref(), Some(&review.expected_admin));
     assert_eq!(fs::read(f.source.join("a")).unwrap(), b"source edits");
-    assert_eq!(fs::read(f.source.join(".git/HEAD")).unwrap(), b"ref: refs/heads/main\n");
+    assert_eq!(
+        fs::read(f.source.join(".git/HEAD")).unwrap(),
+        b"ref: refs/heads/main\n"
+    );
     let mut sessions = ProjectSessions::default();
     store.reopen("w", "source", &mut sessions).unwrap();
     store.reopen("w", "task", &mut sessions).unwrap();
-    assert_eq!(sessions.project_mut("task").unwrap().open_buffer("a").unwrap().text, "checkout fixture");
+    assert_eq!(
+        sessions
+            .project_mut("task")
+            .unwrap()
+            .open_buffer("a")
+            .unwrap()
+            .text,
+        "checkout fixture"
+    );
     assert!(store.create_worktree(&review, true, &mut creator).is_err());
     assert_eq!(creator.calls, 1);
 }
@@ -569,7 +729,12 @@ fn worktree_creation_refuses_invalid_oid_scope_and_nested_destinations() {
     let f = CreateFixture::new();
     let store = f.store();
     let mut req = f.request();
-    for oid in ["HEAD".to_owned(), "0".repeat(40), "-bad".into(), "A".repeat(40)] {
+    for oid in [
+        "HEAD".to_owned(),
+        "0".repeat(40),
+        "-bad".into(),
+        "A".repeat(40),
+    ] {
         req.commit_oid = oid;
         assert!(store.review_worktree_creation(&req).is_err());
     }
@@ -599,7 +764,10 @@ fn failed_creation_keeps_artifacts_without_binding_or_retry() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let review = store.review_worktree_creation(&f.request()).unwrap();
-    let mut creator = Creator { fail: true, ..Creator::default() };
+    let mut creator = Creator {
+        fail: true,
+        ..Creator::default()
+    };
     assert!(store.create_worktree(&review, true, &mut creator).is_err());
     assert!(f.destination.exists());
     assert!(store.get("task").is_err());
@@ -612,7 +780,10 @@ fn wrong_detached_head_is_not_registered() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let review = store.review_worktree_creation(&f.request()).unwrap();
-    let mut creator = Creator { wrong_head: true, ..Creator::default() };
+    let mut creator = Creator {
+        wrong_head: true,
+        ..Creator::default()
+    };
     assert!(store.create_worktree(&review, true, &mut creator).is_err());
     assert!(store.get("task").is_err());
     assert!(review.expected_admin.is_dir());
@@ -623,7 +794,10 @@ fn source_head_drift_during_creation_is_not_registered() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let review = store.review_worktree_creation(&f.request()).unwrap();
-    let mut creator = Creator { move_source_head: true, ..Creator::default() };
+    let mut creator = Creator {
+        move_source_head: true,
+        ..Creator::default()
+    };
     assert!(store.create_worktree(&review, true, &mut creator).is_err());
     assert!(store.get("task").is_err());
     assert!(f.destination.is_dir());
@@ -646,15 +820,27 @@ struct RecoveryAuthority {
     deny: bool,
 }
 impl ai_workspace::WorktreeRecoveryAuthority for RecoveryAuthority {
-    fn verify_quiescent(&mut self, _: &ai_workspace::WorktreeRecoveryReview) -> ai_workspace::Result<()> {
+    fn verify_quiescent(
+        &mut self,
+        _: &ai_workspace::WorktreeRecoveryReview,
+    ) -> ai_workspace::Result<()> {
         self.calls += 1;
-        if self.deny { Err(ai_workspace::Error::Conflict) } else { Ok(()) }
+        if self.deny {
+            Err(ai_workspace::Error::Conflict)
+        } else {
+            Ok(())
+        }
     }
 }
 
-struct UncertainCreator { artifacts: bool }
+struct UncertainCreator {
+    artifacts: bool,
+}
 impl ai_workspace::WorktreeCreator for UncertainCreator {
-    fn create_detached(&mut self, r: &ai_workspace::WorktreeCreateReview) -> ai_workspace::Result<()> {
+    fn create_detached(
+        &mut self,
+        r: &ai_workspace::WorktreeCreateReview,
+    ) -> ai_workspace::Result<()> {
         if self.artifacts {
             let mut creator = Creator::default();
             ai_workspace::WorktreeCreator::create_detached(&mut creator, r)?;
@@ -670,7 +856,11 @@ fn durable_worktree_intent_survives_reopen_and_adopts_complete_artifacts() {
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
     let mut creator = UncertainCreator { artifacts: true };
-    assert!(store.create_worktree(&creation, true, &mut creator).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut creator)
+            .is_err()
+    );
     assert!(store.get("task").is_err());
     drop(store);
     let mut store = FolderBindings::open(&f.registry).unwrap();
@@ -678,17 +868,35 @@ fn durable_worktree_intent_survives_reopen_and_adopts_complete_artifacts() {
     assert_eq!(review.state, WorktreeRecoveryState::ReadyToAdopt);
     assert_eq!(review.creation, creation);
     let mut authority = RecoveryAuthority::default();
-    assert!(store.recover_worktree(&review, false, &mut authority).is_err());
+    assert!(
+        store
+            .recover_worktree(&review, false, &mut authority)
+            .is_err()
+    );
     assert_eq!(authority.calls, 0);
     authority.deny = true;
-    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert!(
+        store
+            .recover_worktree(&review, true, &mut authority)
+            .is_err()
+    );
     assert!(store.get("task").is_err());
     authority.deny = false;
-    let binding = store.recover_worktree(&review, true, &mut authority).unwrap().unwrap();
+    let binding = store
+        .recover_worktree(&review, true, &mut authority)
+        .unwrap()
+        .unwrap();
     assert_eq!(binding.root, f.destination);
-    assert_eq!(fs::read(f.destination.join("a")).unwrap(), b"checkout fixture");
+    assert_eq!(
+        fs::read(f.destination.join("a")).unwrap(),
+        b"checkout fixture"
+    );
     assert!(store.review_worktree_recovery().is_err());
-    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert!(
+        store
+            .recover_worktree(&review, true, &mut authority)
+            .is_err()
+    );
 }
 
 #[test]
@@ -697,12 +905,21 @@ fn missing_artifacts_require_explicit_abandonment_before_retry() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: false }).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut UncertainCreator { artifacts: false })
+            .is_err()
+    );
     assert!(store.review_worktree_creation(&f.request()).is_err());
     let review = store.review_worktree_recovery().unwrap();
     assert_eq!(review.state, WorktreeRecoveryState::NoArtifacts);
     let mut authority = RecoveryAuthority::default();
-    assert!(store.recover_worktree(&review, true, &mut authority).unwrap().is_none());
+    assert!(
+        store
+            .recover_worktree(&review, true, &mut authority)
+            .unwrap()
+            .is_none()
+    );
     assert!(store.review_worktree_creation(&f.request()).is_ok());
     assert!(!f.destination.exists());
 }
@@ -713,12 +930,23 @@ fn partial_artifacts_are_preserved_and_cannot_be_adopted() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    let mut creator = Creator { fail: true, ..Creator::default() };
-    assert!(store.create_worktree(&creation, true, &mut creator).is_err());
+    let mut creator = Creator {
+        fail: true,
+        ..Creator::default()
+    };
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut creator)
+            .is_err()
+    );
     let review = store.review_worktree_recovery().unwrap();
     assert_eq!(review.state, WorktreeRecoveryState::Partial);
     let mut authority = RecoveryAuthority::default();
-    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert!(
+        store
+            .recover_worktree(&review, true, &mut authority)
+            .is_err()
+    );
     assert_eq!(authority.calls, 0);
     assert!(f.destination.exists());
     assert!(store.review_worktree_creation(&f.request()).is_err());
@@ -729,11 +957,19 @@ fn recovery_refuses_stale_review_and_wrong_head() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut UncertainCreator { artifacts: true })
+            .is_err()
+    );
     let review = store.review_worktree_recovery().unwrap();
     fs::write(creation.expected_admin.join("HEAD"), "b".repeat(40)).unwrap();
     let mut authority = RecoveryAuthority::default();
-    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert!(
+        store
+            .recover_worktree(&review, true, &mut authority)
+            .is_err()
+    );
     assert_eq!(authority.calls, 0);
     assert!(store.get("task").is_err());
     assert!(f.destination.is_dir());
@@ -745,14 +981,28 @@ fn already_registered_result_can_acknowledge_without_duplicate_binding() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut UncertainCreator { artifacts: true })
+            .is_err()
+    );
     // Simulate the durable binding having been published before intent cleanup.
-    let r = store.review_worktree("w", "task", &f.destination, &f.control, &creation.expected_admin).unwrap();
+    let r = store
+        .review_worktree(
+            "w",
+            "task",
+            &f.destination,
+            &f.control,
+            &creation.expected_admin,
+        )
+        .unwrap();
     store.register(&r, true).unwrap();
     let recovery = store.review_worktree_recovery().unwrap();
     assert_eq!(recovery.state, WorktreeRecoveryState::AlreadyRegistered);
     let before = store.revision().unwrap();
-    store.recover_worktree(&recovery, true, &mut RecoveryAuthority::default()).unwrap();
+    store
+        .recover_worktree(&recovery, true, &mut RecoveryAuthority::default())
+        .unwrap();
     assert_eq!(store.revision().unwrap(), before);
     assert_eq!(store.list().len(), 2);
     assert!(store.review_worktree_recovery().is_err());
@@ -763,7 +1013,11 @@ fn corrupt_intent_is_not_overwritten_or_removed() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: false }).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut UncertainCreator { artifacts: false })
+            .is_err()
+    );
     let path = f.registry.join("worktree-create-intent.json");
     fs::write(&path, "corrupt").unwrap();
     assert!(store.review_worktree_recovery().is_err());
@@ -776,7 +1030,9 @@ fn successful_creation_clears_durable_intent() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    store.create_worktree(&creation, true, &mut Creator::default()).unwrap();
+    store
+        .create_worktree(&creation, true, &mut Creator::default())
+        .unwrap();
     assert!(!f.registry.join("worktree-create-intent.json").exists());
     assert!(store.get("task").is_ok());
 }
@@ -786,18 +1042,26 @@ fn recovery_approval_invalidated_by_registry_change() {
     let f = CreateFixture::new();
     let mut store = f.store();
     let creation = store.review_worktree_creation(&f.request()).unwrap();
-    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    assert!(
+        store
+            .create_worktree(&creation, true, &mut UncertainCreator { artifacts: true })
+            .is_err()
+    );
     let old = store.review_worktree_recovery().unwrap();
     let other = f.source.parent().unwrap().join("other");
     let control = other.with_file_name("other-control");
     fs::create_dir(&other).unwrap();
     fs::create_dir(&control).unwrap();
-    let r = store.review("w", "other", &other, &control, FolderOrigin::Folder).unwrap();
+    let r = store
+        .review("w", "other", &other, &control, FolderOrigin::Folder)
+        .unwrap();
     store.register(&r, true).unwrap();
     let mut authority = RecoveryAuthority::default();
     assert!(store.recover_worktree(&old, true, &mut authority).is_err());
     assert_eq!(authority.calls, 0);
     let fresh = store.review_worktree_recovery().unwrap();
-    store.recover_worktree(&fresh, true, &mut authority).unwrap();
+    store
+        .recover_worktree(&fresh, true, &mut authority)
+        .unwrap();
     assert_eq!(store.list().len(), 3);
 }

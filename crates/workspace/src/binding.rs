@@ -21,8 +21,10 @@ const MAX_INTENT: usize = 64 * 1024;
 const INTENT_FILE: &str = "worktree-create-intent.json";
 mod remote;
 mod restore;
-pub use restore::{ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState};
 pub use remote::{CloneAuthority, CloneRecoveryReview, CloneRequest, CloneReview, RemoteCloner};
+pub use restore::{
+    ManagedRestoreReview, RestoreRecoveryAuthority, RestoreRecoveryReview, RestoreRecoveryState,
+};
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -120,7 +122,11 @@ fn read_git_head(git: &Path) -> Result<GitRoot> {
 fn absolute_pointer_matches(pointer: &str, expected: &Path) -> bool {
     use std::path::Component;
     let path = Path::new(pointer);
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
         return false;
     }
     if path == expected {
@@ -128,8 +134,12 @@ fn absolute_pointer_matches(pointer: &str, expected: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let Some(expected) = expected.to_str() else { return false; };
-        let Some(expected) = expected.strip_prefix(r"\\?\") else { return false; };
+        let Some(expected) = expected.to_str() else {
+            return false;
+        };
+        let Some(expected) = expected.strip_prefix(r"\\?\") else {
+            return false;
+        };
         if expected.as_bytes().get(1) != Some(&b':') {
             return false;
         }
@@ -149,17 +159,29 @@ fn relative_pointer_matches(pointer: &str, base: &Path, expected: &Path) -> bool
     use std::path::Component;
     let base: Vec<_> = base.components().collect();
     let expected: Vec<_> = expected.components().collect();
-    let common = base.iter().zip(&expected).take_while(|(a, b)| a == b).count();
+    let common = base
+        .iter()
+        .zip(&expected)
+        .take_while(|(a, b)| a == b)
+        .count();
     if common == 0
-        || base[common..].iter().any(|c| !matches!(c, Component::Normal(_)))
-        || expected[common..].iter().any(|c| !matches!(c, Component::Normal(_)))
+        || base[common..]
+            .iter()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || expected[common..]
+            .iter()
+            .any(|c| !matches!(c, Component::Normal(_)))
     {
         return false;
     }
     let mut parts = vec![".."; base.len() - common];
     for component in &expected[common..] {
-        let Component::Normal(name) = component else { return false; };
-        let Some(name) = name.to_str() else { return false; };
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return false;
+        };
         parts.push(name);
     }
     if parts.is_empty() {
@@ -178,7 +200,10 @@ fn pointer_matches(pointer: &str, base: &Path, expected: &Path) -> bool {
     let path = Path::new(pointer);
     if path.is_absolute() {
         absolute_pointer_matches(pointer, expected)
-    } else if path.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+    } else if path
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
         false
     } else {
         relative_pointer_matches(pointer, base, expected)
@@ -209,7 +234,9 @@ pub fn inspect_git_worktree(root: &Path, admin: &Path) -> Result<GitRoot> {
     }
     let marker = root.join(".git");
     let forward = read_bounded(&marker, MAX_POINTER)?;
-    let target = single_line(&forward)?.strip_prefix("gitdir: ").ok_or(Error::Unsupported)?;
+    let target = single_line(&forward)?
+        .strip_prefix("gitdir: ")
+        .ok_or(Error::Unsupported)?;
     if !pointer_matches(target, &root, &admin) {
         return Err(Error::Conflict);
     }
@@ -366,7 +393,9 @@ fn absent(path: &Path) -> Result<()> {
 
 fn commit_oid_valid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64)
-        && oid.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         && oid.bytes().any(|b| b != b'0')
 }
 
@@ -476,10 +505,17 @@ impl FolderBindings {
             if let Some(admin) = &binding.worktree_admin {
                 let common = worktree_common(admin)?;
                 if overlaps(common, &self.directory)
-                    || self.registry.bindings.values().any(|b| overlaps(common, &b.control)
-                        || b.root.starts_with(common))
-                    || self.registry.bindings.values().any(|b| b.project_id != binding.project_id
-                        && b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
+                    || self
+                        .registry
+                        .bindings
+                        .values()
+                        .any(|b| overlaps(common, &b.control) || b.root.starts_with(common))
+                    || self.registry.bindings.values().any(|b| {
+                        b.project_id != binding.project_id
+                            && b.worktree_admin
+                                .as_ref()
+                                .is_some_and(|p| overlaps(admin, p))
+                    })
                 {
                     return Err(Error::Conflict);
                 }
@@ -525,7 +561,14 @@ impl FolderBindings {
         control: &Path,
         admin: &Path,
     ) -> Result<BindingReview> {
-        self.review_inner(workspace, project, root, control, FolderOrigin::ExistingGitWorktree, Some(admin))
+        self.review_inner(
+            workspace,
+            project,
+            root,
+            control,
+            FolderOrigin::ExistingGitWorktree,
+            Some(admin),
+        )
     }
 
     fn review_inner(
@@ -580,9 +623,13 @@ impl FolderBindings {
                 let common = worktree_common(admin)?;
                 if overlaps(common, &control)
                     || overlaps(common, &self.directory)
-                    || self.registry.bindings.values().any(|b| overlaps(common, &b.control)
-                        || b.root.starts_with(common)
-                        || b.worktree_admin.as_ref().is_some_and(|p| overlaps(admin, p)))
+                    || self.registry.bindings.values().any(|b| {
+                        overlaps(common, &b.control)
+                            || b.root.starts_with(common)
+                            || b.worktree_admin
+                                .as_ref()
+                                .is_some_and(|p| overlaps(admin, p))
+                    })
                 {
                     return Err(Error::Conflict);
                 }
@@ -641,7 +688,8 @@ impl FolderBindings {
             return Err(Error::Limit);
         }
         let source = self.get(&request.source_project_id)?;
-        if source.workspace_id != request.workspace_id || source.origin != FolderOrigin::ExistingGit {
+        if source.workspace_id != request.workspace_id || source.origin != FolderOrigin::ExistingGit
+        {
             return Err(Error::Conflict);
         }
         if private_dir(&source.root)? != source.root {
@@ -649,7 +697,11 @@ impl FolderBindings {
         }
         let source_head = inspect_git_root(&source.root)?.head;
         let parent = private_dir(request.destination.parent().ok_or(Error::UnsafePath)?)?;
-        let name = request.destination.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        let name = request
+            .destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::UnsafePath)?;
         // Restrict Git's generated admin name to a portable, unambiguous
         // basename. No option-like names, punctuation, or device aliases.
         if !valid_id(name) || name.starts_with('-') {
@@ -745,7 +797,9 @@ impl FolderBindings {
             &request.control,
             &review.expected_admin,
         )?;
-        let expected = GitHead::Detached { oid: request.commit_oid.clone() };
+        let expected = GitHead::Detached {
+            oid: request.commit_oid.clone(),
+        };
         if binding_review.git.as_ref().map(|g| &g.head) != Some(&expected)
             || binding_review.registry_sha256 != review.registry_sha256
         {
@@ -767,7 +821,9 @@ impl FolderBindings {
         let mut stage = tempfile::NamedTempFile::new_in(&self.directory)?;
         stage.write_all(&bytes)?;
         stage.as_file().sync_all()?;
-        stage.persist_noclobber(self.directory.join(INTENT_FILE)).map_err(|e| e.error)?;
+        stage
+            .persist_noclobber(self.directory.join(INTENT_FILE))
+            .map_err(|e| e.error)?;
         sync_directory(&self.directory)
     }
 
@@ -807,7 +863,11 @@ impl FolderBindings {
             return Err(Error::Conflict);
         }
         let parent = private_dir(r.destination.parent().ok_or(Error::UnsafePath)?)?;
-        let name = r.destination.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        let name = r
+            .destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::UnsafePath)?;
         if !valid_id(name) || name.starts_with('-') {
             return Err(Error::UnsafePath);
         }
@@ -825,11 +885,17 @@ impl FolderBindings {
         let has_root = directory_present(&r.destination)?;
         let has_admin = directory_present(&creation.expected_admin)?;
         let state = match (has_root, has_admin) {
-            (false, false) if self.get(&r.project_id).is_err() => WorktreeRecoveryState::NoArtifacts,
-            (true, false) | (false, true) if self.get(&r.project_id).is_err() => WorktreeRecoveryState::Partial,
+            (false, false) if self.get(&r.project_id).is_err() => {
+                WorktreeRecoveryState::NoArtifacts
+            }
+            (true, false) | (false, true) if self.get(&r.project_id).is_err() => {
+                WorktreeRecoveryState::Partial
+            }
             (true, true) => {
                 let git = inspect_git_worktree(&r.destination, &creation.expected_admin)?;
-                let expected = GitHead::Detached { oid: r.commit_oid.clone() };
+                let expected = GitHead::Detached {
+                    oid: r.commit_oid.clone(),
+                };
                 if git.head != expected {
                     return Err(Error::Conflict);
                 }
@@ -844,8 +910,13 @@ impl FolderBindings {
                     }
                     WorktreeRecoveryState::AlreadyRegistered
                 } else {
-                    self.review_worktree(&r.workspace_id, &r.project_id, &r.destination,
-                        &r.control, &creation.expected_admin)?;
+                    self.review_worktree(
+                        &r.workspace_id,
+                        &r.project_id,
+                        &r.destination,
+                        &r.control,
+                        &creation.expected_admin,
+                    )?;
                     WorktreeRecoveryState::ReadyToAdopt
                 }
             }
@@ -858,7 +929,12 @@ impl FolderBindings {
             state,
             &registry_sha256,
         ))?);
-        Ok(WorktreeRecoveryReview { creation, state, registry_sha256, approval })
+        Ok(WorktreeRecoveryReview {
+            creation,
+            state,
+            registry_sha256,
+            approval,
+        })
     }
 
     /// Explicitly adopt a verified result, acknowledge an already-published
@@ -870,7 +946,8 @@ impl FolderBindings {
         confirmed: bool,
         authority: &mut impl WorktreeRecoveryAuthority,
     ) -> Result<Option<FolderBinding>> {
-        if !confirmed || self.review_worktree_recovery()? != *review
+        if !confirmed
+            || self.review_worktree_recovery()? != *review
             || review.state == WorktreeRecoveryState::Partial
         {
             return Err(Error::Conflict);
@@ -884,10 +961,17 @@ impl FolderBindings {
             WorktreeRecoveryState::NoArtifacts => None,
             WorktreeRecoveryState::AlreadyRegistered => Some(self.get(&r.project_id)?.clone()),
             WorktreeRecoveryState::ReadyToAdopt => {
-                let fresh = self.review_worktree(&r.workspace_id, &r.project_id, &r.destination,
-                    &r.control, &review.creation.expected_admin)?;
+                let fresh = self.review_worktree(
+                    &r.workspace_id,
+                    &r.project_id,
+                    &r.destination,
+                    &r.control,
+                    &review.creation.expected_admin,
+                )?;
                 if fresh.git.as_ref().map(|g| &g.head)
-                    != Some(&GitHead::Detached { oid: r.commit_oid.clone() })
+                    != Some(&GitHead::Detached {
+                        oid: r.commit_oid.clone(),
+                    })
                 {
                     return Err(Error::Conflict);
                 }
@@ -971,9 +1055,14 @@ impl FolderBindings {
         }
         match b.origin {
             FolderOrigin::Folder => {}
-            FolderOrigin::ExistingGit => { inspect_git_root(&b.root)?; }
+            FolderOrigin::ExistingGit => {
+                inspect_git_root(&b.root)?;
+            }
             FolderOrigin::ExistingGitWorktree => {
-                let admin = b.worktree_admin.as_deref().ok_or(Error::InvalidCheckpoint)?;
+                let admin = b
+                    .worktree_admin
+                    .as_deref()
+                    .ok_or(Error::InvalidCheckpoint)?;
                 if private_dir(admin)? != admin {
                     return Err(Error::UnsafePath);
                 }

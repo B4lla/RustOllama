@@ -67,22 +67,37 @@ fn validate_remote(remote: &str) -> Result<()> {
     let rest = remote.strip_prefix("https://").ok_or(Error::Unsupported)?;
     let (host, path) = rest.split_once('/').ok_or(Error::Unsupported)?;
     let labels: Vec<_> = host.split('.').collect();
-    if host.len() > 253 || labels.len() < 2
-        || !labels.last().is_some_and(|s| s.bytes().any(|b| b.is_ascii_lowercase()))
+    if host.len() > 253
+        || labels.len() < 2
+        || !labels
+            .last()
+            .is_some_and(|s| s.bytes().any(|b| b.is_ascii_lowercase()))
         || labels.iter().any(|label| {
-            label.is_empty() || label.len() > 63
-                || label.starts_with('-') || label.ends_with('-')
-                || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
     {
         return Err(Error::Unsupported);
     }
     let components: Vec<_> = path.split('/').collect();
-    if components.len() < 2 || components.len() > 16 || components.iter().any(|part| {
-        part.is_empty() || part.len() > 255 || part.starts_with(['.', '-'])
-            || part.ends_with('.') || part.contains("..")
-            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    }) {
+    if components.len() < 2
+        || components.len() > 16
+        || components.iter().any(|part| {
+            part.is_empty()
+                || part.len() > 255
+                || part.starts_with(['.', '-'])
+                || part.ends_with('.')
+                || part.contains("..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+    {
         return Err(Error::Unsupported);
     }
     Ok(())
@@ -90,27 +105,36 @@ fn validate_remote(remote: &str) -> Result<()> {
 
 fn approval(review: &CloneReview) -> Result<String> {
     Ok(digest(&serde_json::to_vec(&(
-        "rust-ai-remote-clone-v1", &review.request, &review.registry_sha256,
+        "rust-ai-remote-clone-v1",
+        &review.request,
+        &review.registry_sha256,
     ))?))
 }
 
 impl FolderBindings {
     fn clone_paths(&self, request: &CloneRequest) -> Result<CloneRequest> {
         validate_remote(&request.remote)?;
-        if !valid_id(&request.workspace_id) || !valid_id(&request.project_id)
-            || !commit_oid_valid(&request.commit_oid) || !request.destination.is_absolute()
+        if !valid_id(&request.workspace_id)
+            || !valid_id(&request.project_id)
+            || !commit_oid_valid(&request.commit_oid)
+            || !request.destination.is_absolute()
         {
             return Err(Error::Unsupported);
         }
         let parent = private_dir(request.destination.parent().ok_or(Error::UnsafePath)?)?;
-        let name = request.destination.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        let name = request
+            .destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::UnsafePath)?;
         if !valid_id(name) || name.starts_with('-') {
             return Err(Error::UnsafePath);
         }
         super::super::segments(name)?;
         let destination = parent.join(name);
         let control = private_dir(&request.control)?;
-        if overlaps(&destination, &control) || overlaps(&destination, &self.directory)
+        if overlaps(&destination, &control)
+            || overlaps(&destination, &self.directory)
             || overlaps(&control, &self.directory)
         {
             return Err(Error::Conflict);
@@ -130,7 +154,11 @@ impl FolderBindings {
                 }
             }
         }
-        Ok(CloneRequest { destination, control, ..request.clone() })
+        Ok(CloneRequest {
+            destination,
+            control,
+            ..request.clone()
+        })
     }
 
     /// Review only; no DNS, filesystem creation or credential lookup.
@@ -156,20 +184,29 @@ impl FolderBindings {
     }
 
     fn publish_clone_intent(&self, review: &CloneReview) -> Result<()> {
-        let bytes = serde_json::to_vec(&Intent { version: 1, review: review.clone() })?;
+        let bytes = serde_json::to_vec(&Intent {
+            version: 1,
+            review: review.clone(),
+        })?;
         if bytes.len() > MAX_INTENT {
             return Err(Error::Limit);
         }
         let mut stage = tempfile::NamedTempFile::new_in(&self.directory)?;
         stage.write_all(&bytes)?;
         stage.as_file().sync_all()?;
-        stage.persist_noclobber(self.directory.join(CLONE_INTENT)).map_err(|e| e.error)?;
+        stage
+            .persist_noclobber(self.directory.join(CLONE_INTENT))
+            .map_err(|e| e.error)?;
         sync_directory(&self.directory)
     }
 
     fn read_clone_intent(&self) -> Result<CloneReview> {
-        let intent: Intent = serde_json::from_slice(&read_bounded(&self.directory.join(CLONE_INTENT), MAX_INTENT)?)?;
-        if intent.version != 1 || !valid_hash(&intent.review.registry_sha256)
+        let intent: Intent = serde_json::from_slice(&read_bounded(
+            &self.directory.join(CLONE_INTENT),
+            MAX_INTENT,
+        )?)?;
+        if intent.version != 1
+            || !valid_hash(&intent.review.registry_sha256)
             || approval(&intent.review)? != intent.review.approval
             || self.clone_paths(&intent.review.request)? != intent.review.request
         {
@@ -191,9 +228,17 @@ impl FolderBindings {
         if private_dir(&r.destination)? != r.destination {
             return Err(Error::Conflict);
         }
-        let binding = self.review(&r.workspace_id, &r.project_id, &r.destination, &r.control, FolderOrigin::ExistingGit)?;
+        let binding = self.review(
+            &r.workspace_id,
+            &r.project_id,
+            &r.destination,
+            &r.control,
+            FolderOrigin::ExistingGit,
+        )?;
         if binding.git.as_ref().map(|g| &g.head)
-            != Some(&GitHead::Detached { oid: r.commit_oid.clone() })
+            != Some(&GitHead::Detached {
+                oid: r.commit_oid.clone(),
+            })
         {
             return Err(Error::Conflict);
         }
@@ -229,10 +274,16 @@ impl FolderBindings {
         let r = &creation.request;
         let present = directory_present(&r.destination)?;
         let state = if let Ok(existing) = self.get(&r.project_id) {
-            if !present || existing.workspace_id != r.workspace_id || existing.root != r.destination
-                || existing.control != r.control || existing.origin != FolderOrigin::ExistingGit
+            if !present
+                || existing.workspace_id != r.workspace_id
+                || existing.root != r.destination
+                || existing.control != r.control
+                || existing.origin != FolderOrigin::ExistingGit
                 || existing.worktree_admin.is_some()
-                || inspect_git_root(&r.destination)?.head != (GitHead::Detached { oid: r.commit_oid.clone() })
+                || inspect_git_root(&r.destination)?.head
+                    != (GitHead::Detached {
+                        oid: r.commit_oid.clone(),
+                    })
             {
                 return Err(Error::Conflict);
             }
@@ -246,9 +297,17 @@ impl FolderBindings {
         };
         let registry_sha256 = self.registry_sha256()?;
         let approval = digest(&serde_json::to_vec(&(
-            "rust-ai-remote-clone-recovery-v1", &creation, state, &registry_sha256,
+            "rust-ai-remote-clone-recovery-v1",
+            &creation,
+            state,
+            &registry_sha256,
         ))?);
-        Ok(CloneRecoveryReview { creation, state, registry_sha256, approval })
+        Ok(CloneRecoveryReview {
+            creation,
+            state,
+            registry_sha256,
+            approval,
+        })
     }
 
     /// Require independent host verification, and re-check the review after
@@ -259,7 +318,10 @@ impl FolderBindings {
         confirmed: bool,
         authority: &mut impl CloneAuthority,
     ) -> Result<Option<FolderBinding>> {
-        if !confirmed || self.review_clone_recovery()? != *review || review.state == WorktreeRecoveryState::Partial {
+        if !confirmed
+            || self.review_clone_recovery()? != *review
+            || review.state == WorktreeRecoveryState::Partial
+        {
             return Err(Error::Conflict);
         }
         authority.verify_quiescent(review)?;
@@ -272,7 +334,9 @@ impl FolderBindings {
                 let binding = self.clone_binding_review(&review.creation)?;
                 Some(self.register(&binding, true)?)
             }
-            WorktreeRecoveryState::AlreadyRegistered => Some(self.get(&review.creation.request.project_id)?.clone()),
+            WorktreeRecoveryState::AlreadyRegistered => {
+                Some(self.get(&review.creation.request.project_id)?.clone())
+            }
             WorktreeRecoveryState::Partial => return Err(Error::Conflict),
         };
         self.clear_clone_intent(&review.creation)?;

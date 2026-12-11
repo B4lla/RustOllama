@@ -460,10 +460,15 @@ fn interrupted_tree(f: &Fixture, w: &Workspace, moved: bool) -> (String, PathBuf
     let op = delete_tree("src");
     let before = w.structure().unwrap().structure_sha256;
     let review = w.review_structure(&before, &op).unwrap();
-    let quarantine = f.control.join(format!("structure-trash-{}", review.checkpoint));
+    let quarantine = f
+        .control
+        .join(format!("structure-trash-{}", review.checkpoint));
     fs::create_dir(&quarantine).unwrap();
     // Existing quarantine prevents actual rename but the record is published.
-    assert!(w.apply_structure(&before, &op, &review.approval, true).is_err());
+    assert!(
+        w.apply_structure(&before, &op, &review.approval, true)
+            .is_err()
+    );
     if moved {
         fs::rename(f.root.join("src"), quarantine.join("tree")).unwrap();
     }

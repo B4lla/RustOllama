@@ -47,8 +47,13 @@ impl WatchWake {
     pub(crate) fn registration(&self) -> (WatchInbox, WatchSignal) {
         let state = Arc::new(AtomicU8::new(IDLE));
         (
-            WatchInbox { state: state.clone() },
-            WatchSignal { state, wake: self.tx.clone() },
+            WatchInbox {
+                state: state.clone(),
+            },
+            WatchSignal {
+                state,
+                wake: self.tx.clone(),
+            },
         )
     }
 }
@@ -74,9 +79,11 @@ impl WatchSignal {
             if previous >= next {
                 return Ok(());
             }
-            if self.state.compare_exchange_weak(
-                previous, next, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
+            if self
+                .state
+                .compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 // Full already means the host has a pending wake. A signal
                 // racing with close may leave a harmless extra wake token.
                 return match self.wake.try_send(()) {
