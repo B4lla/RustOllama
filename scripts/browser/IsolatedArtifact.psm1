@@ -2,6 +2,9 @@
 # Only reviewed, explicitly enumerated bytes are mapped into the disposable VM.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Module-owned stage records: caller objects are handles, not launch authority.
+$script:Stages = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+
 
 function Get-ArtifactRelativePath([string]$Path) {
     if ($Path.Length -lt 1 -or $Path.Length -gt 256 -or $Path.Contains('\') -or
@@ -46,7 +49,7 @@ function New-IsolatedArtifactStage {
     $size = 0L
     foreach ($key in $Files.Keys) {
         $relative = Get-ArtifactRelativePath ([string]$key)
-        if (-not $paths.Add($relative) -or $Files[$key] -isnot [byte[]] -or -not $Hashes.ContainsKey($key)) { throw 'Recurso duplicado o ausente.' }
+        if (-not $paths.Add($relative) -or $Files[$key] -isnot [byte[]] -or -not ($Hashes.Keys -ccontains $key)) { throw 'Recurso duplicado o ausente.' }
         $bytes = [byte[]]$Files[$key]
         $size += $bytes.Length
         if ($bytes.Length -lt 1 -or $bytes.Length -gt 2MB -or $size -gt 8MB -or
@@ -61,6 +64,7 @@ function New-IsolatedArtifactStage {
         }
     }
 
+    if ($script:Stages.Count -ge 4) { throw 'Límite de copias aisladas pendientes.' }
     $stage = [IO.Directory]::CreateTempSubdirectory('RustOllama.ActiveArtifact.').FullName
     try {
         $mapping = [IO.Directory]::CreateDirectory((Join-Path $stage 'guest')).FullName
@@ -110,7 +114,13 @@ function New-IsolatedArtifactStage {
             $xml.WriteEndElement()
             $xml.WriteEndElement()
         } finally { $xml.Dispose() }
-        return [pscustomobject]@{ Directory=$stage; Configuration=$config; Entry=$entry; FileCount=$exact.Count; Bytes=$size; Serve=[bool]$Serve }
+        $id=[Guid]::NewGuid().ToString('N')
+        $expected=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        foreach ($relative in $exact.Keys) { $expected.Add(('guest/payload/'+$relative),(Get-ArtifactHash $exact[$relative])) }
+        if ($Serve) { $expected.Add('guest/guest-static-server.ps1',(Get-ArtifactHash $bootstrap)) }
+        $expected.Add('preview.wsb',(Get-ArtifactHash ([IO.File]::ReadAllBytes($config))))
+        $script:Stages.Add($id,@{ Directory=$stage; Configuration=$config; Expected=$expected; Attempted=$false })
+        return [pscustomobject]@{ Id=$id; Directory=$stage; Configuration=$config; Entry=$entry; FileCount=$exact.Count; Bytes=$size; Serve=[bool]$Serve }
     } catch {
         # No VM has been launched yet. Only the directory we just created.
         [IO.Directory]::Delete($stage,$true)
@@ -157,17 +167,70 @@ function Read-IsolatedArtifactBundle {
     return New-IsolatedArtifactStage -Entry $review.entry -Files $files -Hashes $hashes -Serve:$Serve
 }
 
+# Verify the entire tree, not only the requested HTML. No extra files or
+# directories may enter the read-only guest mapping after review.
+function Get-RegisteredArtifactStage($Stage) {
+    if ($null -eq $Stage -or $Stage.Id -isnot [string] -or -not $script:Stages.ContainsKey($Stage.Id)) {
+        throw 'Copia no registrada en esta sesión.'
+    }
+    $record=$script:Stages[$Stage.Id]
+    if ($Stage.Directory -cne $record.Directory -or $Stage.Configuration -cne $record.Configuration) {
+        throw 'Identidad de copia modificada.'
+    }
+    return $record
+}
+function Assert-RegisteredArtifactTree($Record) {
+    $directory=Get-ArtifactOrdinaryPath $Record.Directory $true
+    $expectedDirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($relative in $Record.Expected.Keys) {
+        $parts=$relative.Split('/')
+        for ($i=1;$i -lt $parts.Count;$i++) { [void]$expectedDirs.Add(($parts[0..($i-1)] -join '/')) }
+    }
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $pending=[Collections.Generic.Stack[string]]::new()
+    $pending.Push($directory)
+    $count=0
+    while ($pending.Count -gt 0) {
+        $current=$pending.Pop()
+        foreach ($child in Get-ChildItem -LiteralPath $current -Force) {
+            if (++$count -gt 1024 -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Árbol de copia no admitido.'
+            }
+            $relative=[IO.Path]::GetRelativePath($directory,$child.FullName).Replace('\','/')
+            if ($child -is [IO.DirectoryInfo]) {
+                if (-not $expectedDirs.Contains($relative)) { throw 'Directorio adicional no revisado.' }
+                $pending.Push($child.FullName)
+            } elseif ($child -is [IO.FileInfo]) {
+                if (-not $Record.Expected.ContainsKey($relative) -or -not $seen.Add($relative) -or $child.Length -gt 2MB) {
+                    throw 'Archivo adicional o fuera de límite.'
+                }
+                $stream=[IO.File]::Open($child.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+                try {
+                    if ($stream.Length -gt 2MB) { throw 'Archivo fuera de límite.' }
+                    $bytes=[byte[]]::new([int]$stream.Length)
+                    $stream.ReadExactly($bytes)
+                } finally { $stream.Dispose() }
+                if ((Get-ArtifactHash $bytes) -cne $Record.Expected[$relative]) { throw 'Archivo de copia modificado.' }
+            } else { throw 'Entrada no admitida.' }
+        }
+    }
+    if ($seen.Count -ne $Record.Expected.Count) { throw 'Faltan archivos revisados.' }
+}
 function Start-IsolatedArtifact {
     param([Parameter(Mandatory)]$Stage)
+    $record=Get-RegisteredArtifactStage $Stage
+    if ($record.Attempted) { throw 'Ya se solicitó el lanzamiento de esta copia; no se reintenta.' }
+    Assert-RegisteredArtifactTree $record
     $sandbox = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsSandbox.exe'
     if (-not [IO.File]::Exists($sandbox)) { throw 'Windows Sandbox no está disponible. No se usará un navegador del host.' }
     $sandbox = Get-ArtifactOrdinaryPath $sandbox $false
-    $config = Get-ArtifactOrdinaryPath $Stage.Configuration $false
+    $config = Get-ArtifactOrdinaryPath $record.Configuration $false
     if ([IO.Path]::GetExtension($config) -cne '.wsb') { throw 'Configuración de sandbox inválida.' }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $sandbox
     $info.UseShellExecute = $false
     $info.ArgumentList.Add($config)
+    $record.Attempted=$true
     $child = [Diagnostics.Process]::Start($info)
     if ($null -eq $child) { throw 'No se inició Windows Sandbox.' }
     # The launcher may delegate to a separate sandbox service. Process exit
@@ -179,8 +242,9 @@ function Start-IsolatedArtifact {
 function Remove-IsolatedArtifactStage {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Stage,[switch]$GuestClosed)
-    if (-not $GuestClosed) { throw 'No se confirmó cierre del guest.' }
-    $directory = Get-ArtifactOrdinaryPath $Stage.Directory $true
+    $record=Get-RegisteredArtifactStage $Stage
+    if ($record.Attempted -and -not $GuestClosed) { throw 'No se confirmó cierre del guest.' }
+    $directory = Get-ArtifactOrdinaryPath $record.Directory $true
     $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
     if ([IO.Path]::GetDirectoryName($directory) -ine $temp -or
         [IO.Path]::GetFileName($directory) -notmatch '^RustOllama\.ActiveArtifact\.[A-Za-z0-9_-]+$') {
@@ -202,6 +266,7 @@ function Remove-IsolatedArtifactStage {
         }
     }
     [IO.Directory]::Delete($directory,$true)
+    [void]$script:Stages.Remove($Stage.Id)
 }
 
 # Explicit file list selected by the operator. Read and hash bounded bytes

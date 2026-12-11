@@ -533,7 +533,7 @@ try {
         $stage = New-IsolatedArtifactStage -Entry $entry -Files $files -Hashes $hashes
         $message = "Ejecutar el HTML revisado y su JavaScript dentro de Windows Sandbox, sin red?`r`n$entry`r`nSólo se comparte esta copia. No se incluyen recursos externos."
         if ([Windows.Forms.MessageBox]::Show($form,$message,'Vista activa aislada','YesNo','Question','Button2') -ne 'Yes') {
-            [IO.Directory]::Delete($stage.Directory,$true)
+            Remove-IsolatedArtifactStage -Stage $stage
             return
         }
         # Keep the stage on uncertain launch or cleanup. No host fallback.

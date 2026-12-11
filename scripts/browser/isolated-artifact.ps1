@@ -17,5 +17,5 @@ try {
     Write-Output "Copia temporal: $location"
     Write-Output 'Borra esta carpeta sólo después de confirmar que Windows Sandbox está cerrado.'
 } finally {
-    if (-not $launched) { [IO.Directory]::Delete($stage.Directory,$true) }
+    if (-not $launched) { Remove-IsolatedArtifactStage -Stage $stage }
 }
