@@ -53,7 +53,7 @@ impl<'a> Terminal<'a>{
     pub fn truncated(&self)->bool{self.truncated}
     pub fn completion(&self)->c::Completion{self.completion}
     pub fn prepare(&self,range:Range<usize>,limit:usize,evidence:EvidenceId,
-        approved:bool)->Result<c::Prepared<'a>,Error>{
+        approved:bool)->Result<c::Prepared<'_>,Error>{
         let capture=c::TerminalCapture{source:&self.source,run:self.run,command:self.command,
             stream:self.stream,completion:self.completion,truncated:self.truncated,text:self.text};
         c::terminal(&self.scope,self.revision,&capture,approved,range,limit,evidence).map_err(Error::Prepare)
