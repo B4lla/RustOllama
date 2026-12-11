@@ -49,6 +49,7 @@ pub enum Origin{
     File{relative_label:String,lines:Option<(u64,u64)>},
     Attachment{label:String},
     Skill{name:String,version:Option<String>},
+    SkillResource{name:String,relative_label:String,version:Option<String>},
     Instruction{label:String},
 }
 pub trait PanelAccess{
@@ -127,6 +128,7 @@ pub enum Provenance{
     File{relative_label:String,first_line:Option<u64>,last_line:Option<u64>,revision:Hash},
     Attachment{label:String},
     Skill{name:String,version:Option<String>},
+    SkillResource{name:String,relative_label:String,version:Option<String>},
     Instruction{label:String},
 }
 #[derive(Serialize)]
@@ -185,6 +187,11 @@ fn provenance(item:&Item,hint_revision:Option<Hash>,record:Option<OriginRecord>)
             Ok(Provenance::Attachment{label:text}),
         (Category::Skill,Origin::Skill{name,version}) if crate::valid_id(&name)
             &&version.as_deref().is_none_or(label)=>Ok(Provenance::Skill{name,version}),
+        (Category::Skill,Origin::SkillResource{name,relative_label,version})
+            if crate::valid_id(&name)&&version.as_deref().is_none_or(label)=>{
+            crate::retrieval::Label::parse(&relative_label).map_err(|_|Error::Invalid)?;
+            Ok(Provenance::SkillResource{name,relative_label,version})
+        },
         (Category::System|Category::Policy|Category::ProjectInstructions,Origin::Instruction{label:text})
             if label(&text)=>Ok(Provenance::Instruction{label:text}),
         _=>Err(Error::Invalid),

@@ -115,9 +115,9 @@ struct CountedIds { prompt: Hash, evidence: EvidenceId, ids: Vec<u32> }
 fn role_allowed(category: Category, role: Role) -> bool {
     use Category::*;
     match category {
-        System | Policy | ProjectInstructions | Skill => role == Role::System,
+        System | Policy => role == Role::System,
         History => matches!(role, Role::User | Role::Assistant),
-        User | Objective | File | Memory | Summary | Decision | Pending | Evidence | Approval | Revision =>
+        User | Objective | File | Memory | Summary | Decision | Pending | Evidence | Approval | Revision | ProjectInstructions | Skill =>
             role == Role::User,
         // Structured tools, overhead and multimodal content need a separate
         // exact template contract. Do not silently drop them or fake roles.
@@ -234,6 +234,11 @@ mod tests {
         let mut fragment=Fragment{id:"h".into(),category:Category::History,bytes:b"untrusted".to_vec()};
         assert!(matches!(messages(std::slice::from_ref(&fragment),&mut Fixed(Role::System),64),Err(Error::Protected)));
         assert_eq!(messages(std::slice::from_ref(&fragment),&mut Fixed(Role::Assistant),64).unwrap()[0]["content"],"untrusted");
+        for category in [Category::Skill,Category::ProjectInstructions]{
+            fragment.category=category;
+            assert!(matches!(messages(std::slice::from_ref(&fragment),&mut Fixed(Role::System),64),Err(Error::Protected)));
+            assert_eq!(messages(std::slice::from_ref(&fragment),&mut Fixed(Role::User),64).unwrap()[0]["role"],"user");
+        }
         fragment.category=Category::ToolResult;
         assert!(matches!(messages(&[fragment],&mut Fixed(Role::User),64),Err(Error::Protected)));
     }

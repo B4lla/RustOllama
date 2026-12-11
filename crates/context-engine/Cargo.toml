@@ -9,9 +9,12 @@ license.workspace = true
 [features]
 llama-http = ["dep:reqwest"]
 sqlite-store = ["dep:sqlx", "dep:tokio"]
+skill-panel = ["dep:ai-agent-core", "dep:ai-tool-broker"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
+ai-agent-core = { path = "../agent-core", optional = true, features = ["skill-studio-lab"] }
+ai-tool-broker = { path = "../tool-broker", optional = true }
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
