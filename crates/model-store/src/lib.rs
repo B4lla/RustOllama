@@ -210,10 +210,13 @@ fn copy_hash(
     Ok((total, format!("{:x}", hash.finalize())))
 }
 fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
+    verify_file_with_progress(path,size,hash,|_|true)
+}
+fn verify_file_with_progress(path: &Path, size: u64, hash: &str, progress: impl FnMut(u64)->bool) -> Result<()> {
     if existing(path)?.len() != size {
         return Err(Error::Integrity);
     }
-    let (actual_size, actual_hash) = copy_hash(File::open(path)?, io::sink(), size, |_| true)?;
+    let (actual_size, actual_hash) = copy_hash(File::open(path)?, io::sink(), size, progress)?;
     if actual_size != size || actual_hash != hash {
         return Err(Error::Integrity);
     }
@@ -457,11 +460,16 @@ impl Store {
 
     /// Bound work before opening the blob. No parser or runtime is launched.
     pub fn verify_bounded(&self, id: &str, max_bytes: u64) -> Result<Manifest> {
-        let m = self.inspect(id)?;
-        if m.bytes == 0 || m.bytes > max_bytes {
-            return Err(Error::Limit);
-        }
-        verify_file(&self.blob(&m.blob_sha256)?, m.bytes, &m.blob_sha256)?;
+        self.verify_bounded_with_progress(id,max_bytes,|_|true)
+    }
+
+    /// Same complete blob verification, with cooperative cancellation after
+    /// each bounded read. No successful receipt until size and hash agree.
+    pub fn verify_bounded_with_progress(&self,id:&str,max_bytes:u64,mut progress:impl FnMut(u64)->bool)->Result<Manifest>{
+        if !progress(0){return Err(Error::Cancelled);}
+        let m=self.inspect(id)?;
+        if m.bytes==0||m.bytes>max_bytes{return Err(Error::Limit);}
+        verify_file_with_progress(&self.blob(&m.blob_sha256)?,m.bytes,&m.blob_sha256,progress)?;
         Ok(m)
     }
     /// Return the recorded blob's local path under this store's lease.
