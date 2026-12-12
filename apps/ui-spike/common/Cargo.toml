@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ai-ui-spike-common"
+version = "0.0.51"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[features]
+default = []
+diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
+manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
+offline-db = ["dep:ai-persistence", "dep:tokio"]
+
+[dependencies]
+ai-performance = { path = "../../../crates/performance" }
+ai-git-inspect = { path = "../../../crates/git-inspect" }
+ai-workspace = { path = "../../../crates/workspace" }
+ai-model-store = { path = "../../../crates/model-store" }
+ai-terminal = { path = "../../../crates/terminal", optional = true }
+ai-domain = { path = "../../../crates/domain" }
+ai-context-engine = { path = "../../../crates/context-engine" }
+ai-agent-core = { path = "../../../crates/agent-core" }
+ai-tool-broker = { path = "../../../crates/tool-broker" }
+ai-provider-gateway = { path = "../../../crates/provider-gateway" }
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+sha2 = "=0.10.8"
+getrandom = "=0.3.2"
+unicode-segmentation = "=1.12.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ai-ipc = { path = "../../../crates/ipc", optional = true }
+ai-persistence = { path = "../../../crates/persistence", optional = true }
+tokio = { version = "=1.44.2", features = ["rt", "net", "time"], optional = true }
+
+[dev-dependencies]
+tempfile = "=3.19.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

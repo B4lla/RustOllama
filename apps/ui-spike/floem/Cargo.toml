@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ai-ui-spike-floem"
+version = "0.0.51"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[features]
+default = []
+diagnostic-ipc = ["ai-ui-spike-common/diagnostic-ipc"]
+offline-db = ["ai-ui-spike-common/offline-db"]
+
+[dependencies]
+ai-ui-spike-common = { path = "../common" }
+floem = "=0.2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

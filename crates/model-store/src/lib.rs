@@ -3,6 +3,7 @@
 pub mod acquisition;
 pub mod catalog;
 pub mod compatibility;
+pub mod inventory;
 pub mod marketplace;
 pub mod upstream;
 pub mod ollama;
