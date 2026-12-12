@@ -8,12 +8,16 @@ license.workspace = true
 
 [features]
 f24-experiments = ["dep:ai-performance"]
+rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 
 [dependencies]
 ai-performance = { path = "../performance", optional = true }
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
 serde_json.workspace = true
+serde = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 reqwest.workspace = true
 tokio.workspace = true
 tempfile.workspace = true

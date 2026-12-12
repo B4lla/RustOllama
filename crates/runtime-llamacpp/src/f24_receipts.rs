@@ -175,6 +175,9 @@ fn validate_observation(
 pub mod hybrid;
 /// Independent full-replica job batches, not distributed single-generation layers.
 pub mod independent;
+/// Durable F20 joint-run completion, with exact F24 ticket and cleanup binding.
+#[cfg(feature = "rpc-journal")]
+pub mod joint;
 /// Verified speculative and MoE receipts (no inferred strategy support).
 pub mod specialized;
 
