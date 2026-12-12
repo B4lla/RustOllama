@@ -26,7 +26,7 @@ async fn preflight_counts_tombstones_and_never_authorizes() -> TestResult {
     db.delete_conversation(42, &chat, 101).await?;
     db.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.sqlite_schema, 14);
+    assert_eq!(report.sqlite_schema, 18);
     assert!(report.sqlite_allocated_bytes > 0);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(report.fixture_blocked);
@@ -88,7 +88,7 @@ async fn fixture_inventory_stays_unknown_for_cas_even_if_sqlite_empty() -> TestR
     let dir = private_dir()?;
     Instance::initialize(dir.path()).await?.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.tables.len(), 22);
+    assert_eq!(report.tables.len(), 39);
     assert!(!report.fixture_blocked);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(!report.backup_authorized());
@@ -111,6 +111,31 @@ async fn logical_cas_rows_block_fixture_backup_and_restore_audit() -> TestResult
     assert!(report.fixture_blocked);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert_eq!(report.tables.iter().find(|t| t.table == "cas_blob").map(|t| t.rows), Some(1));
+    let mut db = Instance::open(dir.path()).await?;
+    let target = dest.path().join("snapshot.sqlite3");
+    assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));
+    assert!(!target.exists());
+    let mut candidate = Instance::initialize(dest.path()).await?;
+    candidate.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    assert!(matches!(db.audit_restore_candidate(&mut candidate).await, Err(StoreError::RestoreAuditUnavailable)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_policy_without_cas_still_blocks_fixture_backup_and_audit() -> TestResult {
+    let dir = private_dir()?;
+    let dest = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    db.close().await;
+    let options = SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    sqlx::query("INSERT INTO tool_policy_revision(owner_id,scope_kind,scope_id,revision_no,policy_hash,created_ms) VALUES('alice',0,'global',1,?,1)")
+        .bind(vec![1_u8; 32]).execute(&pool).await?;
+    pool.close().await;
+    let report = Instance::backup_preflight(dir.path()).await?;
+    assert!(report.fixture_blocked);
+    assert_eq!(report.tables.iter().find(|t| t.table == "tool_policy_revision").map(|t| t.rows), Some(1));
     let mut db = Instance::open(dir.path()).await?;
     let target = dest.path().join("snapshot.sqlite3");
     assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));

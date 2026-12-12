@@ -155,6 +155,23 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 14, name: "cas_blob", columns: &["hash", "bytes", "committed_ms"] },
     TableSpec { since: 14, name: "cas_ref", columns: &["owner_id", "scope_kind", "scope_id", "namespace", "object_id", "blob_hash", "created_ms", "deleted_ms", "pinned"] },
     TableSpec { since: 14, name: "cas_lease", columns: &["owner_id", "scope_kind", "scope_id", "namespace", "object_id", "lease_id", "acquired_ms", "expires_ms", "released_ms"] },
+    TableSpec { since: 15, name: "model_revision", columns: &["owner_id", "model_id", "revision_no", "created_ms", "scope_kind", "scope_id", "namespace", "manifest_ref", "manifest_hash"] },
+    TableSpec { since: 15, name: "model_tag_revision", columns: &["owner_id", "tag", "version", "model_id", "revision_no", "recorded_ms"] },
+    TableSpec { since: 15, name: "workspace_revision", columns: &["owner_id", "workspace_id", "revision_id", "epoch", "seq", "parent_id", "created_ms", "scope_kind", "namespace", "manifest_ref", "manifest_hash"] },
+    TableSpec { since: 16, name: "scheduled_job", columns: &["owner_id", "job_id", "scope_kind", "scope_id", "created_ms", "paused", "deleted_ms"] },
+    TableSpec { since: 16, name: "scheduled_job_revision", columns: &["owner_id", "job_id", "revision_no", "scope_kind", "scope_id", "created_ms", "schedule_kind", "tzid", "rrule", "missed", "policy_hash", "prompt_namespace", "prompt_ref", "prompt_hash", "snapshot_namespace", "snapshot_ref", "snapshot_hash", "target_kind", "model_ref", "account_ref", "time_budget_ms", "token_budget", "max_attempts"] },
+    TableSpec { since: 16, name: "scheduled_grant_ref", columns: &["owner_id", "job_id", "revision_no", "grant_ref", "recorded_ms", "expires_ms"] },
+    TableSpec { since: 16, name: "scheduled_occurrence", columns: &["owner_id", "job_id", "due_ms", "revision_no", "idempotency_key", "created_ms", "latest_start_ms", "expires_ms", "closed_ms", "close_reason"] },
+    TableSpec { since: 16, name: "scheduled_attempt", columns: &["owner_id", "job_id", "due_ms", "attempt_no", "attempt_id", "worker_id", "state", "created_ms", "updated_ms", "lease_until_ms", "released_ms"] },
+    TableSpec { since: 17, name: "question_request", columns: &["owner_id", "question_id", "run_id", "session_id", "provider_request_id", "workspace_revision_hash", "scope_kind", "namespace", "spec_ref", "spec_hash", "created_ms", "expires_ms", "updated_ms", "state"] },
+    TableSpec { since: 17, name: "question_blocker", columns: &["owner_id", "question_id", "task_id"] },
+    TableSpec { since: 17, name: "question_answer", columns: &["owner_id", "question_id", "session_id", "version", "idempotency_key", "scope_kind", "namespace", "answer_ref", "answer_hash", "answered_ms", "complete"] },
+    TableSpec { since: 18, name: "tool_policy_revision", columns: &["owner_id", "scope_kind", "scope_id", "revision_no", "policy_hash", "created_ms"] },
+    TableSpec { since: 18, name: "tool_policy_rule", columns: &["owner_id", "scope_kind", "scope_id", "revision_no", "rule_id", "action", "decision", "target_hash"] },
+    TableSpec { since: 18, name: "tool_policy_seal", columns: &["owner_id", "scope_kind", "scope_id", "revision_no", "sealed_ms"] },
+    TableSpec { since: 18, name: "tool_call_intent", columns: &["owner_id", "call_id", "run_id", "session_id", "idempotency_key", "tool_id", "action", "schema_hash", "args_hash", "target_hash", "effective_policy_hash", "workspace_revision_hash", "account_epoch", "created_ms", "deadline_ms"] },
+    TableSpec { since: 18, name: "tool_approval", columns: &["owner_id", "approval_id", "call_id", "actor_ref", "decision", "issued_ms", "expires_ms"] },
+    TableSpec { since: 18, name: "tool_call_event", columns: &["owner_id", "call_id", "seq", "state", "recorded_ms", "approval_id", "evidence_hash"] },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -238,6 +255,88 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (14, "trigger", "cas_lease_birth"),
     (14, "trigger", "cas_lease_release"),
     (14, "trigger", "cas_lease_no_delete"),
+    (15, "table", "model_revision"),
+    (15, "table", "model_tag_revision"),
+    (15, "table", "workspace_revision"),
+    (15, "trigger", "model_revision_birth"),
+    (15, "trigger", "model_revision_no_update"),
+    (15, "trigger", "model_revision_no_delete"),
+    (15, "trigger", "model_tag_birth"),
+    (15, "trigger", "model_tag_no_update"),
+    (15, "trigger", "model_tag_no_delete"),
+    (15, "trigger", "workspace_revision_birth"),
+    (15, "trigger", "workspace_revision_no_update"),
+    (15, "trigger", "workspace_revision_no_delete"),
+    (16, "table", "scheduled_job"),
+    (16, "table", "scheduled_job_revision"),
+    (16, "table", "scheduled_grant_ref"),
+    (16, "table", "scheduled_occurrence"),
+    (16, "index", "scheduled_due"),
+    (16, "table", "scheduled_attempt"),
+    (16, "index", "scheduled_active_job"),
+    (16, "index", "scheduled_active_worker"),
+    (16, "view", "scheduled_occurrence_status"),
+    (16, "trigger", "scheduled_job_birth"),
+    (16, "trigger", "scheduled_job_transition"),
+    (16, "trigger", "scheduled_job_no_delete"),
+    (16, "trigger", "scheduled_revision_birth"),
+    (16, "trigger", "scheduled_revision_no_update"),
+    (16, "trigger", "scheduled_revision_no_delete"),
+    (16, "trigger", "scheduled_grant_birth"),
+    (16, "trigger", "scheduled_grant_no_update"),
+    (16, "trigger", "scheduled_grant_no_delete"),
+    (16, "trigger", "scheduled_occurrence_birth"),
+    (16, "trigger", "scheduled_occurrence_close"),
+    (16, "trigger", "scheduled_occurrence_no_delete"),
+    (16, "trigger", "scheduled_attempt_birth"),
+    (16, "trigger", "scheduled_attempt_transition"),
+    (16, "trigger", "scheduled_attempt_no_delete"),
+    (17, "table", "question_request"),
+    (17, "index", "question_pending_expiry"),
+    (17, "table", "question_blocker"),
+    (17, "table", "question_answer"),
+    (17, "index", "question_one_complete"),
+    (17, "trigger", "question_request_birth"),
+    (17, "trigger", "question_request_transition"),
+    (17, "trigger", "question_request_no_delete"),
+    (17, "trigger", "question_blocker_birth"),
+    (17, "trigger", "question_blocker_no_update"),
+    (17, "trigger", "question_blocker_no_delete"),
+    (17, "trigger", "question_answer_birth"),
+    (17, "trigger", "question_complete"),
+    (17, "trigger", "question_answer_no_update"),
+    (17, "trigger", "question_answer_no_delete"),
+    (18, "table", "tool_policy_revision"),
+    (18, "table", "tool_policy_rule"),
+    (18, "table", "tool_policy_seal"),
+    (18, "table", "tool_call_intent"),
+    (18, "table", "tool_approval"),
+    (18, "table", "tool_call_event"),
+    (18, "view", "tool_call_status"),
+    (18, "trigger", "tool_policy_revision_birth"),
+    (18, "trigger", "tool_policy_rule_birth"),
+    (18, "trigger", "tool_policy_seal_birth"),
+    (18, "trigger", "tool_call_intent_birth"),
+    (18, "trigger", "tool_approval_birth"),
+    (18, "trigger", "tool_call_event_birth"),
+    (18, "trigger", "tool_policy_revision_duplicate"),
+    (18, "trigger", "tool_policy_revision_no_update"),
+    (18, "trigger", "tool_policy_revision_no_delete"),
+    (18, "trigger", "tool_policy_rule_duplicate"),
+    (18, "trigger", "tool_policy_rule_no_update"),
+    (18, "trigger", "tool_policy_rule_no_delete"),
+    (18, "trigger", "tool_policy_seal_duplicate"),
+    (18, "trigger", "tool_policy_seal_no_update"),
+    (18, "trigger", "tool_policy_seal_no_delete"),
+    (18, "trigger", "tool_call_intent_duplicate"),
+    (18, "trigger", "tool_call_intent_no_update"),
+    (18, "trigger", "tool_call_intent_no_delete"),
+    (18, "trigger", "tool_approval_duplicate"),
+    (18, "trigger", "tool_approval_no_update"),
+    (18, "trigger", "tool_approval_no_delete"),
+    (18, "trigger", "tool_call_event_duplicate"),
+    (18, "trigger", "tool_call_event_no_update"),
+    (18, "trigger", "tool_call_event_no_delete"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +357,36 @@ impl BackupPreflight {
     pub fn backup_authorized(&self) -> bool {
         false
     }
+}
+
+// Verify new canonical objects on ordinary open without treating unrelated
+// extensions as trusted backup data.
+pub(crate) async fn verify_canonical_metadata(conn: &mut SqliteConnection, version: i64) -> Result<()> {
+    for &(since, kind, name) in OBJECTS {
+        if since < 15 || since > version { continue; }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type=? AND name=? AND sql IS NOT NULL")
+            .bind(kind).bind(name).fetch_one(&mut *conn).await?;
+        if count != 1 { return Err(StoreError::Integrity); }
+    }
+    for table in TABLES.iter().filter(|t| t.since >= 15 && t.since <= version) {
+        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
+            .bind(table.name).bind((table.columns.len()+1) as i64).fetch_all(&mut *conn).await?;
+        if !cols.iter().map(String::as_str).eq(table.columns.iter().copied()) {
+            return Err(StoreError::Integrity);
+        }
+    }
+    Ok(())
+}
+
+// All retained canonical metadata is excluded from unencrypted fixtures and
+// from incomplete restore reconciliation, even when only a tombstone remains.
+pub(crate) async fn canonical_metadata_present(conn: &mut SqliteConnection, version: i64) -> Result<bool> {
+    for table in TABLES.iter().filter(|t| t.since >= 14 && t.since <= version) {
+        let query = format!("SELECT EXISTS(SELECT 1 FROM {})", table.name);
+        let present: i64 = sqlx::query_scalar(&query).fetch_one(&mut *conn).await?;
+        if present != 0 { return Ok(true); }
+    }
+    Ok(false)
 }
 
 pub(crate) async fn verify_inventory(conn: &mut SqliteConnection, version: i64) -> Result<()> {
@@ -333,12 +462,12 @@ pub(crate) async fn inventory(
     }
     // Same guards as the actual unencrypted fixture snapshot. A retained
     // tombstone is a row even when all message payloads have been removed.
-    let fixture_blocked = tables.iter().any(|t| {
+    let fixture_blocked = canonical_metadata_present(conn, version).await? || tables.iter().any(|t| {
         t.rows != 0
             && matches!(
                 t.table,
                 "conversation" | "owner_workspace" | "owner_preference" | "maintenance_window"
-                    | "cas_blob" | "cas_ref" | "cas_lease"
+                    
             )
     });
     Ok(BackupPreflight {

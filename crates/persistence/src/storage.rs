@@ -12,8 +12,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) const SCHEMA: i64 = 14;
+pub(crate) const SCHEMA: i64 = 18;
 pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
+const MIGRATION_15: &str = include_str!("../migrations/0015_model_workspace_revisions.sql");
+const MIGRATION_16: &str = include_str!("../migrations/0016_scheduler_metadata.sql");
+const MIGRATION_17: &str = include_str!("../migrations/0017_question_broker_metadata.sql");
+const MIGRATION_18: &str = include_str!("../migrations/0018_tool_authority_journal.sql");
 const MIGRATION_14: &str = include_str!("../migrations/0014_scoped_cas.sql");
 const MIGRATION_13: &str = include_str!("../migrations/0013_maintenance_cancel_reason.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
@@ -449,6 +453,7 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
             .fetch_one(&mut *conn).await?;
         if guards != 9 { return Err(StoreError::Integrity); }
     }
+    crate::backup_inventory::verify_canonical_metadata(conn, version).await?;
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -545,6 +550,17 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
             .fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    for (since, query) in [
+        (15, include_str!("../queries/revision_metadata_integrity.sql")),
+        (16, include_str!("../queries/scheduler_metadata_integrity.sql")),
+        (17, include_str!("../queries/question_metadata_integrity.sql")),
+        (18, include_str!("../queries/tool_authority_integrity.sql")),
+    ] {
+        if version >= since {
+            let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;
+            if bad != 0 { return Err(StoreError::Integrity); }
+        }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -577,7 +593,11 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_14).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=14")
+    sqlx::raw_sql(MIGRATION_15).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_16).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_17).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_18).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=18")
         .execute(&mut *tx)
         .await?;
     integrity_on(&mut tx).await?;
@@ -739,8 +759,12 @@ impl Instance {
             if actual < 13 {
                 sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
             }
-            sqlx::raw_sql(MIGRATION_14).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=14")
+            if actual < 14 { sqlx::raw_sql(MIGRATION_14).execute(&mut *tx).await?; }
+            if actual < 15 { sqlx::raw_sql(MIGRATION_15).execute(&mut *tx).await?; }
+            if actual < 16 { sqlx::raw_sql(MIGRATION_16).execute(&mut *tx).await?; }
+            if actual < 17 { sqlx::raw_sql(MIGRATION_17).execute(&mut *tx).await?; }
+            if actual < 18 { sqlx::raw_sql(MIGRATION_18).execute(&mut *tx).await?; }
+            sqlx::query("PRAGMA user_version=18")
                 .execute(&mut *tx)
                 .await?;
             // Run all semantic checks against the uncommitted schema on the
@@ -841,7 +865,7 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
             include_str!("../queries/owner_preference_snapshot_blocked.sql"),
         ),
         (12, "SELECT EXISTS(SELECT 1 FROM maintenance_window)"),
-        (14, include_str!("../queries/cas_snapshot_blocked.sql")),
+
     ] {
         if version >= since {
             let blocked: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
@@ -849,6 +873,9 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
                 return Err(StoreError::HistorySnapshotBlocked);
             }
         }
+    }
+    if crate::backup_inventory::canonical_metadata_present(&mut tx, version).await? {
+        return Err(StoreError::HistorySnapshotBlocked);
     }
     tx.commit().await?;
     Ok(())
