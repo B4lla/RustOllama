@@ -3223,6 +3223,43 @@ mod trial_supervisor_tests {
     }
 
     #[tokio::test]
+    async fn stored_poll_denied_retains_credits_and_durable_unknown() -> Result<(), String> {
+        use ai_performance::experiments::campaign::trial::evidence;
+        struct Denied { observed: Option<Digest> }
+        impl evidence::Store for Denied {
+            async fn persist(&mut self, object: &evidence::Object) -> bool {
+                assert_eq!(ai_performance::experiments::campaign::codec::hash(object.bytes()), object.digest());
+                self.observed = Some(object.reservation());
+                false
+            }
+        }
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let plan = plan(&run);
+        let j = tr::Journal::new(p.clone(), m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
+        let mut sup = tr::Supervisor::new(j, run, Runtime { unknown: false, stopped: false },
+            d(92), d(141)).map_err(|e| format!("{e:?}"))?;
+        let mut l = ledger()?;
+        let mut a = Authority(true);
+        let ticket = sup.start(&mut l, &c, &s, m, plan, &mut a, 100, 20)
+            .await.map_err(|e| format!("{e:?}"))?;
+        let mut store = Denied { observed: None };
+        assert_eq!(sup.poll_stored(&mut l, &c, &s, m, &mut a, &mut store, 102, 20).await,
+            Err(tr::Error::Unauthorized));
+        assert_eq!(store.observed, Some(ticket.reservation));
+        assert_eq!(l.available(1), Ok(30));
+        assert!(sup.raw().is_empty());
+        let inspect = tr::Journal::new(p, m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
+        let rows = inspect.unresolved().await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, tr::State::Unknown);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trial_supervisor_unknown_start_keeps_reservation() -> Result<(), String> {
         let p = pool().await?;
         let m = manifest(Goal::Speed);

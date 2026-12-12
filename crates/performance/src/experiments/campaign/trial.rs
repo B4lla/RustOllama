@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 
+pub mod evidence;
+
 const MAX_RECORD_BYTES: usize = 32 * 1024;
 const MAX_RECOVERY: usize = 512;
 /// Explicit per-scope history bound. Never automatically delete evidence.
@@ -940,6 +942,41 @@ impl<A: Adapter> Supervisor<A> {
         now: u64,
         max_age: u64,
     ) -> Result<bool, Error> {
+        self.poll_inner(ledger, catalog, settings, current, authority,
+            None::<&mut evidence::Legacy>, now, max_age).await
+    }
+
+    /// Explicit asynchronous CAS path. Authority still authenticates physical
+    /// completion/cleanup; the sink must persist and read back canonical bytes
+    /// before the SQL Finished transition or accounting release.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_stored(
+        &mut self,
+        ledger: &mut planning::Ledger,
+        catalog: &Catalog,
+        settings: &Settings,
+        current: Manifest,
+        authority: &mut impl Authority,
+        store: &mut impl evidence::Store,
+        now: u64,
+        max_age: u64,
+    ) -> Result<bool, Error> {
+        self.poll_inner(ledger, catalog, settings, current, authority,
+            Some(store), now, max_age).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_inner<S: evidence::Store>(
+        &mut self,
+        ledger: &mut planning::Ledger,
+        catalog: &Catalog,
+        settings: &Settings,
+        current: Manifest,
+        authority: &mut impl Authority,
+        store: Option<&mut S>,
+        now: u64,
+        max_age: u64,
+    ) -> Result<bool, Error> {
         if self.uncertain {
             return Err(Error::RecoveryRequired);
         }
@@ -1016,6 +1053,27 @@ impl<A: Adapter> Supervisor<A> {
                     self.stop().await?;
                     return Err(Error::Unauthorized);
                 };
+                if let Some(store) = store {
+                    let object = match evidence::Object::new(&r, t, &raw, digest) {
+                        Ok(object) => object,
+                        Err(e) => {
+                            self.stop().await?;
+                            return Err(e);
+                        }
+                    };
+                    // A cancelled or ambiguous asynchronous storage operation
+                    // leaves this supervisor fenced. No polling/relaunch or
+                    // release of credits until explicit recovery.
+                    self.uncertain = true;
+                    let stored = store.persist(&object).await;
+                    self.uncertain = false;
+                    if !stored || !authority.global_ready(self.journal.boot, self.pool_snapshot)
+                        || !authority.authorize(&r.plan, r.plan.route()?, r.reservation)
+                    {
+                        self.stop().await?;
+                        return Err(Error::Unauthorized);
+                    }
+                }
                 if let Err(e) = self.campaign.finish(raw.receipt, now) {
                     self.stop().await?;
                     return Err(Error::Runner(e));
