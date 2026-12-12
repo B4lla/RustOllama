@@ -225,9 +225,6 @@ pub(crate) struct View{
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
-impl Drop for View{
-    fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}}
-}
 impl View{
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     pub(crate) fn configure_schedule(&mut self,c:crate::schedule_review::Config){self.schedule=Some(c);}
