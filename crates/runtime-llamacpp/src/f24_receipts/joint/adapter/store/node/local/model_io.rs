@@ -51,6 +51,7 @@ impl IoState {
         self.pending.as_ref().is_some_and(|p| p.id.load(Ordering::Acquire))
     }
     pub(super) fn measured(&self) -> bool { self.measured }
+    pub(super) fn ready(&self) -> bool { self.ready.is_some() }
     pub(super) fn verify_ready(&self, launcher: &Launcher, child: &mut Child,
         now: u64, sample: &Sample) -> bool {
         let Some((endpoint, proof)) = &self.ready else { return false; };
@@ -250,6 +251,12 @@ impl<S: Backend, B: Adapter> Recovery<StoreHost<NodePhysical<LocalService<S>>>, 
             let Some(Active::Joint(run)) = active.as_ref() else { return Err(JointError::Drift); };
             let b = run.binding;
             let view = run.view()?;
+            // Ordinary F20 polling owns cleanup, including successful
+            // completion. Do not start HTTP or demand live leases after
+            // the journal enters its stop-only lifecycle.
+            if matches!(view.phase, Phase::Stopping | Phase::Terminal) {
+                return Ok(Progress::Idle);
+            }
             if !host.live(*manifest, b, &view) { return Err(JointError::Unauthorized); }
             match host.physical.service.begin_io(b, &view) {
                 Ok(Some(work)) => work,

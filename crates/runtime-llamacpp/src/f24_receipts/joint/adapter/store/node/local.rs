@@ -54,6 +54,7 @@ struct Attempt {
     child: Option<Child>,
     sample: Option<Sample>,
     model_io: IoState,
+    deferred_ready: Option<crate::rpc_supervisor::Ready>,
     stopping: bool,
     absence: Option<Absence>,
     terminal: bool,
@@ -81,6 +82,7 @@ impl<S: Backend> LocalService<S> {
         }
         a.stopping = true;
         a.model_io.cancel();
+        a.deferred_ready = None;
         if a.absence.is_some() { return Ok(()); }
         let Some(proof) = a.launcher.stop().map_err(|_| DispatchUnconfirmed)? else {
             return Ok(());
@@ -102,6 +104,20 @@ impl<S: Backend> LocalService<S> {
         Ok(())
     }
 }
+fn defer_ready(slot: &mut Option<crate::rpc_supervisor::Ready>, p: Participant,
+    ready: crate::rpc_supervisor::Ready) -> bool {
+    if ready.fence != p.fence || ready.reservation != p.reservation
+        || ready.data.is_some() || ready.data_ready_evidence.is_some()
+        || ready.runtime_revision == [0; 32] || ready.protocol_revision == [0; 32]
+    {
+        return false;
+    }
+    match slot {
+        Some(previous) => *previous == ready,
+        None => { *slot = Some(ready); true }
+    }
+}
+
 impl<S: Backend> Authority for LocalService<S> {
     fn verify(&mut self, m: Manifest, r: &RunReceipt, o: &Observation) -> bool {
         self.backend.verify(m, r, o)
@@ -174,7 +190,7 @@ impl<S: Backend> NodeService for LocalService<S> {
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
         let launcher = Launcher::prepare_reviewed_cpu(target, root, review, pending, allocation, model)
             .map_err(|_| DispatchUnconfirmed)?;
-        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), stopping: false,
+        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), deferred_ready: None, stopping: false,
             absence: None, terminal: false });
         Ok((peer, receipt))
     }
@@ -240,7 +256,36 @@ impl<S: Backend> NodeService for LocalService<S> {
         if !a.stopping && a.model_io.abandoned() {
             return Err(DispatchUnconfirmed);
         }
-        let event = self.backend.next_event_for(b, view)?;
+        let stopping = a.stopping || matches!(view.phase, Phase::Stopping | Phase::Terminal);
+        if stopping {
+            a.model_io.cancel();
+            a.deferred_ready = None;
+            // Do not let stale Ready/Heartbeat/Completion events obstruct
+            // stop-only reconciliation. Only positive absence may progress.
+            return match self.backend.next_event_for(b, view)? {
+                Some(HostEvent::Lifecycle(Event::Absent(x))) if x.fence.node == p.fence.node =>
+                    Err(DispatchUnconfirmed),
+                Some(event @ HostEvent::Lifecycle(Event::Absent(_))) => Ok(Some(event)),
+                _ => Ok(None),
+            };
+        }
+        let event = if a.model_io.ready() && a.deferred_ready.is_some() {
+            a.deferred_ready.take().map(|ready| HostEvent::Lifecycle(Event::Ready(ready)))
+        } else {
+            self.backend.next_event_for(b, view)?
+        };
+        // One exact local Ready may arrive before the asynchronous probe.
+        // Retain it without advancing the journal; keep polling other events.
+        // A conflicting claim is never silently overwritten.
+        if let Some(HostEvent::Lifecycle(Event::Ready(ready))) = &event {
+            if ready.fence.node == p.fence.node && !a.model_io.ready() {
+                if n.state != NodeState::Starting || view.phase != Phase::StartingCoordinator
+                    || !defer_ready(&mut a.deferred_ready, p, *ready) {
+                    return Err(DispatchUnconfirmed);
+                }
+                return Ok(None);
+            }
+        }
         // Completion cannot bypass the explicitly authorized inference path.
         if matches!(&event, Some(HostEvent::Completion { .. })) && !a.model_io.measured() {
             return Err(DispatchUnconfirmed);
@@ -305,5 +350,26 @@ impl<S: Backend> NodeService for LocalService<S> {
     }
     fn observation(&mut self, b: Binding, view: &View) -> Result<Option<Observation>, DispatchUnconfirmed> {
         self.backend.observation(b, view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc_supervisor::{Fence, Ready, RunId};
+    #[test]
+    fn early_ready_is_single_exact_claim_not_admission() {
+        let p = Participant { fence: Fence { run: RunId { incarnation: 1, job: 2 },
+            node: 1, peer_epoch: 2, generation: 3 }, reservation: [1;32],
+            data: None, expires_at: 20 };
+        let r = Ready { fence: p.fence, reservation: p.reservation, data: None,
+            runtime_revision: [2;32], protocol_revision: [3;32],
+            process_evidence: [4;32], data_ready_evidence: None };
+        let mut slot = None;
+        assert!(defer_ready(&mut slot,p,r));
+        assert!(defer_ready(&mut slot,p,r));
+        assert!(!defer_ready(&mut slot,p,Ready { process_evidence: [5;32], ..r }));
+        assert!(!defer_ready(&mut slot,p,Ready { reservation: [6;32], ..r }));
+        assert_eq!(slot, Some(r));
     }
 }
