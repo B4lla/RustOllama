@@ -35,7 +35,7 @@ pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
 pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
-    CHECK_BATCH_LIMIT, CheckAdmission, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent,
+    CHECK_BATCH_LIMIT, CheckAdmission, CheckCancelReason, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent,
     CheckHistorySource, CheckInventory, CheckJob, CheckJobDetail, CheckJobPage, CheckJobRecord,
     CheckJobState, CheckJobSummary, CheckQueueMutation, CheckQueueSnapshot, CheckWindow,
     ScheduledCheckPage, ScheduledCheckRecord,
@@ -47,7 +47,7 @@ pub use restore_audit::{MAX_RESTORE_AUDIT_ROWS, RestoreAudit};
 pub use run_sessions::RunSessionRef;
 pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{Instance, Status, restore_new};
+pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new};
 #[cfg(target_os = "linux")]
 pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]

@@ -220,6 +220,7 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (12, "trigger", "maintenance_window_no_update"),
     (12, "trigger", "maintenance_window_no_delete"),
     (12, "trigger", "maintenance_window_claim_guard"),
+    (13, "trigger", "maintenance_cancel_reason_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,17 +268,19 @@ pub(crate) async fn verify_inventory(conn: &mut SqliteConnection, version: i64) 
         return Err(StoreError::BackupInventoryUnavailable);
     }
     for table in TABLES.iter().filter(|t| t.since <= version) {
+        let mut expected_columns = table.columns.to_vec();
+        if version >= 13 && table.name == "maintenance_job" { expected_columns.push("cancel_reason"); }
         // xinfo also reports generated/hidden columns; unknown columns fail closed.
         let cols: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
                 .bind(table.name)
-                .bind((table.columns.len() + 1) as i64)
+                .bind((expected_columns.len() + 1) as i64)
                 .fetch_all(&mut *conn)
                 .await?;
         if !cols
             .iter()
             .map(String::as_str)
-            .eq(table.columns.iter().copied())
+            .eq(expected_columns.iter().copied())
         {
             return Err(StoreError::BackupInventoryUnavailable);
         }
