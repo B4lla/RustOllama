@@ -486,3 +486,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - Publicación requiere registro de identidad y heartbeat mTLS independiente, sesión exacta y pin del registro; control ordinario no prolonga vigencia. authenticate_live reutilizable en review/issue/redeem. Revocación durable antes del control/broker, recuperación idempotente de intents, sin afirmar ausencia de efectos. Linux opt-in; Windows sin backend de identidad. Pendiente Runtime F01 y orquestación efectiva; sin pruebas/compilación.
 
 - [x] F23 StopAdapter local exacto y acotado, supervisión de hijo directo, tombstones y monitor_step intercalable; tres pruebas escritas. Falta ejecución remota autenticada, ausencia de árbol de procesos, entrypoint, Windows y validación.
+
+- [x] F23 reconciliación periódica de ausencia F20 ya persistida: cancelación y fencing F19 mientras el grant local siga activo; reintento sin retransmisión y liberación sólo tras drop local. Pendiente compilar, validar y conectar al entrypoint autenticado.

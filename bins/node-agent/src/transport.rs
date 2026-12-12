@@ -391,9 +391,55 @@ impl TransportHost {
         {
             return Err(Error::Binding);
         }
-        self.ledger.confirm_absence(absence).map_err(Error::Ledger)?;
+        match self.ledger.confirm_absence(absence) {
+            Ok(()) => {}
+            Err(rpc_route_ledger::Error::Recovery) => {
+                // A durable remote receipt is not evidence that the local
+                // relay has dropped. Fence it immediately and retain quotas.
+                if let Some(entry) = self.tracked.get_mut(&grant) {
+                    entry.stop_requested = true;
+                }
+                let stopped = self.ledger.stop_attempt(tracked.participant);
+                let fenced = control.mark_uncertain(tracked.lease);
+                stopped.map_err(Error::Ledger)?;
+                fenced.map_err(Error::Control)?;
+                return Err(Error::Recovery);
+            }
+            Err(error) => return Err(Error::Ledger(error)),
+        }
         control.confirmed_stopped(tracked.lease).map_err(Error::Control)?;
         self.tracked.remove(&grant);
         Ok(())
+    }
+
+    /// Retry only exact positive receipts already persisted by F20. A grant
+    /// that has not dropped remains fenced; no new remote receipt is needed.
+    /// Other failures are surfaced after attempting all matching receipts.
+    pub fn reconcile_journal(
+        &mut self,
+        control: &mut Coordinator,
+        journal: &Journal,
+    ) -> Result<usize, Error> {
+        let view = journal.view().map_err(Error::Journal)?;
+        let mut count = 0;
+        let mut failure = None;
+        for node in view.nodes {
+            if node.state != NodeState::Absent || !self.tracks(node.participant) {
+                continue;
+            }
+            let Some(absence) = node.absence else {
+                failure = Some(Error::Binding);
+                continue;
+            };
+            match self.reconcile(control, journal, absence) {
+                Ok(()) => count += 1,
+                Err(Error::Recovery) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
     }
 }

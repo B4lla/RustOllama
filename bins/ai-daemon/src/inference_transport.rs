@@ -80,6 +80,25 @@ fn stop_batch(
     Ok(progress)
 }
 
+fn reconcile_journals(
+    host: &mut TransportHost,
+    control: &mut Coordinator,
+    journals: &[Journal],
+) -> Result<usize, Error> {
+    let mut count = 0;
+    let mut failure = None;
+    for journal in journals {
+        match host.reconcile_journal(control, journal) {
+            Ok(released) => count += released,
+            Err(error) => failure = Some(Error::Host(error)),
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(count),
+    }
+}
+
 fn drive_stops(
     journals: &mut [Journal],
     now: u64,
@@ -256,6 +275,12 @@ impl DaemonTransport {
         Ok(())
     }
 
+    /// Retry previously persisted receipts after the local relay drops.
+    /// A deferred receipt is not counted as released. No remote replay.
+    pub fn reconcile_pending(&mut self) -> Result<usize, Error> {
+        reconcile_journals(&mut self.host, &mut self.control, &self.journals)
+    }
+
     /// One cycle for a trusted host event loop. Unlike the foreground loop,
     /// this returns ownership to the orchestrator between observations, so
     /// authenticated receipts and relay reports can be processed.
@@ -270,13 +295,16 @@ impl DaemonTransport {
             if max_age_ms == 0 || max_age_ms > 10_000 {
                 return Err(Error::Config);
             }
+            self.reconcile_pending()?;
             transport_monitor::cycle(&mut self.host, &mut self.control, collector, clock, max_age_ms)
                 .await.map_err(Error::Monitor)?;
             let now = clock.now().map_err(Error::Monitor)?;
             for journal in &mut self.journals {
                 self.host.propagate_stops(journal, now).map_err(Error::Host)?;
             }
-            drive_stops(&mut self.journals, now, adapter)
+            let progress = drive_stops(&mut self.journals, now, adapter)?;
+            self.reconcile_pending()?;
+            Ok(progress)
         }.await;
         if result.is_err() {
             // Always attempt local fencing before returning an error.
@@ -301,7 +329,9 @@ impl DaemonTransport {
         let result = transport_monitor::run(
             &mut self.host, &mut self.control, collector, clock, period, max_age_ms,
             shutdown,
-            |host, _, now| {
+            |host, control, now| {
+                reconcile_journals(host, control, journals)
+                    .map_err(|_| transport_monitor::Error::Dispatch)?;
                 for journal in journals.iter_mut() {
                     host.propagate_stops(journal, now).map_err(transport_monitor::Error::Host)?;
                 }
