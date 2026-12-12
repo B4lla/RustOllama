@@ -8,6 +8,11 @@ use crate::rpc_store::f24::linux_cgroup::{
 };
 use std::{path::PathBuf, process::Child};
 
+pub mod model_io;
+use model_io::{IoState, InferenceRequest, Operation};
+use crate::{inference_probe::Endpoint,
+    rpc_store::f24::linux_cgroup::launcher::endpoint::{ReadyEvidence, InferenceEvidence}};
+
 /// Only the trusted host may implement this interface. The supplied review
 /// fixes the runtime, helper, setpriv, arguments and unprivileged identity.
 /// No launch from a model, IPC command or remote claim.
@@ -25,6 +30,15 @@ pub trait Backend: NodeService {
     /// Receive actual cgroup metrics associated with the exact owned process.
     /// Default deny: no heartbeat from unimplemented telemetry authority.
     fn accept_local_sample(&mut self, _b: Binding, _sample: &Sample) -> bool { false }
+    /// Supply the already reviewed local endpoint and key. No URL or
+    /// request from IPC/model output. Default deny until real authority exists.
+    fn local_endpoint(&mut self, _b: Binding, _p: Participant) -> Option<Arc<Endpoint>> { None }
+    fn authorize_model_io(&mut self, _b: Binding, _view: &View, _op: Operation) -> bool { false }
+    fn accept_model_probe(&mut self, _b: Binding, _proof: &ReadyEvidence) -> bool { false }
+    /// Resolve exact canonical workload, not an arbitrary prompt supplied
+    /// by the caller of the orchestration handle.
+    fn local_inference_request(&mut self, _b: Binding, _view: &View) -> Option<InferenceRequest> { None }
+    fn accept_inference(&mut self, _b: Binding, _proof: &InferenceEvidence, _output: &str) -> bool { false }
     /// Physical local reservation authority (not F21 Ledger release).
     /// Must be idempotent and authenticate the exact kernel-backed proof.
     fn release_local(&mut self, b: Binding, proof: &LocalAbsence) -> Option<Digest>;
@@ -35,6 +49,7 @@ struct Attempt {
     launcher: Launcher,
     child: Option<Child>,
     sample: Option<Sample>,
+    model_io: IoState,
     stopping: bool,
     absence: Option<Absence>,
     terminal: bool,
@@ -61,6 +76,7 @@ impl<S: Backend> LocalService<S> {
             return Err(DispatchUnconfirmed);
         }
         a.stopping = true;
+        a.model_io.cancel();
         if a.absence.is_some() { return Ok(()); }
         let Some(proof) = a.launcher.stop().map_err(|_| DispatchUnconfirmed)? else {
             return Ok(());
@@ -150,7 +166,7 @@ impl<S: Backend> NodeService for LocalService<S> {
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
         let launcher = Launcher::prepare_cpu(target, root, review, pending, allocation)
             .map_err(|_| DispatchUnconfirmed)?;
-        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, stopping: false,
+        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), stopping: false,
             absence: None, terminal: false });
         Ok((peer, receipt))
     }
@@ -213,7 +229,14 @@ impl<S: Backend> NodeService for LocalService<S> {
                 }
             }
         }
+        if !a.stopping && a.model_io.abandoned() {
+            return Err(DispatchUnconfirmed);
+        }
         let event = self.backend.next_event_for(b, view)?;
+        // Completion cannot bypass the explicitly authorized inference path.
+        if matches!(&event, Some(HostEvent::Completion { .. })) && !a.model_io.measured() {
+            return Err(DispatchUnconfirmed);
+        }
         // Backend is not allowed to bypass local kernel proof with a generic
         // absence. Ready, telemetry, placement and quality remain independent.
         if matches!(&event, Some(HostEvent::Lifecycle(Event::Absent(x))) if x.fence.node == p.fence.node) {
@@ -241,7 +264,8 @@ impl<S: Backend> NodeService for LocalService<S> {
             }
             match event {
                 Some(HostEvent::Lifecycle(Event::Ready(mut ready))) => {
-                if ready.fence != p.fence || ready.reservation != p.reservation
+                if !a.model_io.verify_ready(&a.launcher, child, now, &sample)
+                    || ready.fence != p.fence || ready.reservation != p.reservation
                     || ready.data.is_some() || ready.data_ready_evidence.is_some()
                     || !self.backend.verify_local_ready(b, &ready, &sample) {
                     return Err(DispatchUnconfirmed);
