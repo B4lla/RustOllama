@@ -390,9 +390,9 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         f24::leases::inspect_if_bound(&path, id)?;
         #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
         f24::linux_cgroup::inspect_if_bound(&path, id)?;
-        if inspect_release(&path, id)?.is_some() {
+        if let Some(release) = inspect_release(&path, id)? {
             #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
-            f24::linux_cgroup::require_released(&path, id)?;
+            f24::linux_cgroup::require_partial_release(&path, id, &release)?;
             continue;
         }
         let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
@@ -591,7 +591,7 @@ impl RunStore {
             return Err(Error::Invalid);
         }
         #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
-        f24::linux_cgroup::require_released(&path, release.id)?;
+        f24::linux_cgroup::require_partial_release(&path, release.id, release)?;
         if let Some(existing) = inspect_release(&path, release.id)? {
             return if existing == *release {
                 Ok(())
@@ -624,9 +624,9 @@ impl RunStore {
         f24::leases::inspect_if_bound(&path, id)?;
         #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
         f24::linux_cgroup::inspect_if_bound(&path, id)?;
-        if inspect_release(&path, id)?.is_some() {
+        if let Some(release) = inspect_release(&path, id)? {
             #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
-            f24::linux_cgroup::require_released(&path, id)?;
+            f24::linux_cgroup::require_partial_release(&path, id, &release)?;
             return Ok(RecoveryTarget::Released);
         }
         match rpc_journal::inspect(&path) {

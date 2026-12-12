@@ -184,15 +184,25 @@ fn state(dir: &Path, id: RunId) -> Result<State, Error> {
     { return Err(Error::Invalid); }
     Ok(s)
 }
-pub(super) fn inspect_if_bound(dir: &Path, id: RunId) -> Result<(), Error> {
+pub(in crate::rpc_store) fn inspect_if_bound(dir: &Path, id: RunId) -> Result<(), Error> {
     state(dir, id).map(|_| ())
 }
-pub(super) fn require_released(dir: &Path, id: RunId) -> Result<(), Error> {
+pub(in crate::rpc_store) fn require_partial_release(
+    dir: &Path, id: RunId, release: &ReservationRelease,
+) -> Result<(), Error> {
     let s = state(dir, id)?;
-    if s.intent.is_some() && s.absent.is_none() { return Err(Error::Unresolved); }
+    if let Some(i) = &s.intent {
+        let a = s.absent.ok_or(Error::Unresolved)?;
+        let proof = hash(&a)?;
+        if !release.released.iter().any(|r| r.allocation.node == i.participant.fence.node
+            && r.allocation.peer_epoch == i.participant.fence.peer_epoch
+            && r.acquisition_fenced == proof) {
+            return Err(Error::Invalid);
+        }
+    }
     Ok(())
 }
-pub(super) fn require_journal_release(dir: &Path, id: RunId, view: &crate::rpc_supervisor::View)
+pub(in crate::rpc_store) fn require_journal_release(dir: &Path, id: RunId, view: &crate::rpc_supervisor::View)
     -> Result<(), Error> {
     let s = state(dir, id)?;
     if let Some(i) = &s.intent {
@@ -201,6 +211,37 @@ pub(super) fn require_journal_release(dir: &Path, id: RunId, view: &crate::rpc_s
         if !view.nodes.iter().any(|n| n.participant == i.participant
             && n.absence.is_some_and(|v| v.process_absence == proof)) {
             return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Check before writing a journal, not only after terminal recovery.
+pub(crate) fn require_admission(dir: &Path, spec: &crate::rpc_supervisor::Spec)
+    -> Result<(), Error> {
+    let s = state(dir, spec.id)?;
+    if let Some(i) = &s.intent {
+        if s.bound.is_none() || s.fenced.is_some()
+            || i.participant.fence.node != spec.expected.coordinator
+            || !spec.participants.contains(&i.participant)
+        { return Err(Error::Unresolved); }
+    }
+    Ok(())
+}
+
+/// Reject false local absence before it can become a terminal journal event.
+/// Other participants still require the regular supervisor/host checks.
+pub(crate) fn require_absence(dir: &Path, id: RunId, value: &crate::rpc_supervisor::Absence)
+    -> Result<(), Error> {
+    let s = state(dir, id)?;
+    if let Some(i) = &s.intent {
+        let p = i.participant;
+        if value.fence.node == p.fence.node {
+            let a = s.absent.ok_or(Error::Unresolved)?;
+            if value.fence != p.fence || value.reservation != p.reservation
+                || value.data != p.data || value.process_absence != hash(&a)? {
+                return Err(Error::Invalid);
+            }
         }
     }
     Ok(())
@@ -324,6 +365,78 @@ impl RunStore {
     }
 }
 
+/// Opaque evidence is produced only by the local kernel-backed stop path.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalAbsence { participant: Participant, digest: [u8; 32] }
+impl LocalAbsence {
+    pub fn participant(&self) -> Participant { self.participant }
+    pub fn digest(&self) -> [u8; 32] { self.digest }
+}
+
+struct Gate<'a, H>(&'a mut H);
+impl<H: BoundRecoveryHost> LaunchGate for Gate<'_, H> {
+    fn fence_and_verify_containment(&mut self, p: Participant, path: &Path) -> Option<[u8; 32]> {
+        self.0.fence_local_launch(p, path)
+    }
+}
+
+/// Authorize and validate history in recover_bound before entering here.
+/// Local custody is optional for old/non-Linux runs; a recorded intent can
+/// never silently fall back to a generic unverified process proof.
+pub(super) fn recover<H: BoundRecoveryHost>(
+    store: &mut RunStore, key: &RecoveryKey, c: &Correlation, now: u64, host: &mut H,
+) -> Result<rpc_recovery::Report, rpc_recovery::Error> {
+    let dir = store.runs.join(component(c.id)?);
+    let s = state(&dir, c.id)?;
+    let Some(i) = s.intent else {
+        return rpc_recovery::step(store, c.id, now, host);
+    };
+    let participant = i.participant;
+    let root = host.local_cgroup_root(c, participant).ok_or(rpc_recovery::Error::Binding)?;
+    let stop = store.stop_local_cgroup(key, &root, participant, &mut Gate(host))?;
+    let proof = match stop {
+        Stop::Absent(digest) => {
+            let proof = LocalAbsence { participant, digest };
+            if !host.accept_local_absence(&proof) { return Err(rpc_recovery::Error::Binding); }
+            Some(proof)
+        }
+        Stop::Pending => None,
+    };
+    // While local cleanup is pending, still allow bounded remote stop
+    // requests from the journal, but no partial acquisition release.
+    let mut guarded = Guarded { host, participant, proof };
+    rpc_recovery::step(store, c.id, now, &mut guarded)
+}
+
+struct Guarded<'a, H> {
+    host: &'a mut H,
+    participant: Participant,
+    proof: Option<LocalAbsence>,
+}
+impl<H: BoundRecoveryHost> RecoveryHost for Guarded<'_, H> {
+    fn stop(&mut self, request: rpc_recovery::StopRequest) -> Option<crate::rpc_supervisor::Absence> {
+        if request.fence.node != self.participant.fence.node {
+            return self.host.stop(request);
+        }
+        let proof = self.proof?;
+        if request.fence != self.participant.fence || request.reservation != self.participant.reservation
+            || request.data != self.participant.data {
+            return None;
+        }
+        let value = self.host.stop(request)?;
+        (value.process_absence == proof.digest && value.fence == request.fence
+            && value.reservation == request.reservation && value.data == request.data).then_some(value)
+    }
+    fn reconcile_acquisition(&mut self, intent: &ReservationIntent) -> Option<ReservationRelease> {
+        let proof = self.proof?;
+        let release = self.host.reconcile_acquisition(intent)?;
+        (release.valid(intent) && release.released.iter().any(|r|
+            r.allocation.node == self.participant.fence.node
+            && r.allocation.peer_epoch == self.participant.fence.peer_epoch
+            && r.acquisition_fenced == proof.digest)).then_some(release)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +448,54 @@ mod tests {
             assert!(populated(bad).is_err());
         }
     }
+    #[test]
+    fn durable_local_absence_is_required_before_journal_and_partial_release() -> Result<(), String> {
+        use crate::f24_receipts::tests::fixture;
+        use crate::rpc_supervisor::{Absence, Fence};
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let (manifest, _, observation) = fixture(false);
+        let id = RunId { incarnation: 7, job: 1 };
+        let c = Correlation { version: 1, id, review: [44; 32], manifest,
+            step: observation.step, reservation: observation.reservation,
+            execution: observation.ticket_execution, deadline: 120 };
+        let intent = ReservationIntent { version: 1, id, review: c.review, allocations: vec![
+            NodeAllocation { node: 1, peer_epoch: 1, peer_evidence: [1; 32], pools: vec![(1, 25)] },
+            NodeAllocation { node: 2, peer_epoch: 2, peer_evidence: [2; 32], pools: vec![(2, 35)] },
+        ] };
+        write_intent(dir.path(), &intent).map_err(|e| format!("{e:?}"))?;
+        super::super::persist(dir.path(), c.clone()).map_err(|e| format!("{e:?}"))?;
+        let p = Participant { fence: Fence { run: id, node: 1, peer_epoch: 1, generation: 1 },
+            reservation: [2; 32], data: None, expires_at: 110 };
+        let i = Custody { version: 1, correlation: c, participant: p,
+            root: Identity { dev: 1, ino: 2 },
+            boot: "00000000-0000-0000-0000-000000000001".into(), uid: 1000 };
+        write(dir.path(), INTENT, &i).map_err(|e| format!("{e:?}"))?;
+        let b = Bound { custody: i, group: Identity { dev: 1, ino: 3 } };
+        write(dir.path(), BOUND, &b).map_err(|e| format!("{e:?}"))?;
+        let mut a = Absence { fence: p.fence, reservation: p.reservation, data: None,
+            process_absence: [4; 32], data_closed: None, reservation_release: [5; 32] };
+        let mut release = ReservationRelease { version: 1, id, review: intent.review,
+            released: intent.allocations.iter().cloned().map(|allocation| ReleasedAllocation {
+                allocation, reservation_absence: [6; 32], grant_absence: [7; 32],
+                acquisition_fenced: [8; 32],
+            }).collect() };
+        assert!(require_absence(dir.path(), id, &a).is_err());
+        assert!(require_partial_release(dir.path(), id, &release).is_err());
+        let f = Fenced { bound: b, launch_fence: [9; 32] };
+        write(dir.path(), FENCED, &f).map_err(|e| format!("{e:?}"))?;
+        let proof = Absent { fenced: f, populated: false, removed: true };
+        write(dir.path(), ABSENT, &proof).map_err(|e| format!("{e:?}"))?;
+        assert!(require_absence(dir.path(), id, &a).is_err());
+        assert!(require_partial_release(dir.path(), id, &release).is_err());
+        a.process_absence = hash(&proof).map_err(|e| format!("{e:?}"))?;
+        release.released[0].acquisition_fenced = a.process_absence;
+        assert!(require_absence(dir.path(), id, &a).is_ok());
+        assert!(require_partial_release(dir.path(), id, &release).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn only_real_unified_mount_without_nested_substitutes() {
         let root = Path::new("/sys/fs/cgroup/rust-ai");

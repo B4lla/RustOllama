@@ -135,6 +135,9 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+        crate::rpc_store::f24::linux_cgroup::require_admission(&root, &spec)
+            .map_err(|_| Error::Quarantined)?;
         let supervisor = Supervisor::new(spec, now)?;
         write_record(&root, &supervisor, 1, true)?;
         Ok(Self {
@@ -235,7 +238,13 @@ impl Journal {
             Event::LaunchFailed(value) => next.launch_failed(value, now),
             Event::Disconnected(value) => next.lost(value, now),
             Event::Revoked(value) => next.revoked(value, now),
-            Event::Absent(value) => next.absent(value, now),
+            Event::Absent(value) => {
+                #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                crate::rpc_store::f24::linux_cgroup::require_absence(
+                    &self.root, self.supervisor.view().id, &value,
+                ).map_err(|_| Error::Quarantined)?;
+                next.absent(value, now)
+            },
         };
         // Some rejected events move the supervisor to Stopping. Persist that
         // transition before reporting the original domain error to the host.

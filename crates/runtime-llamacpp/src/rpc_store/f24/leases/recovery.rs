@@ -52,6 +52,20 @@ impl<P: BoundRecoveryHost> BoundRecoveryHost for NodeRecovery<P> {
         self.authorized = Some(correlation.clone());
         true
     }
+    #[cfg(target_os = "linux")]
+    fn local_cgroup_root(&mut self, c: &Correlation, p: crate::rpc_supervisor::Participant)
+        -> Option<crate::rpc_store::f24::linux_cgroup::Root> {
+        self.physical.local_cgroup_root(c, p)
+    }
+    #[cfg(target_os = "linux")]
+    fn fence_local_launch(&mut self, p: crate::rpc_supervisor::Participant, path: &std::path::Path)
+        -> Option<[u8; 32]> {
+        self.physical.fence_local_launch(p, path)
+    }
+    #[cfg(target_os = "linux")]
+    fn accept_local_absence(&mut self, proof: &crate::rpc_store::f24::linux_cgroup::LocalAbsence) -> bool {
+        self.physical.accept_local_absence(proof)
+    }
     fn accept_lease_history(&mut self, history: &History) -> bool {
         if self.authorized.as_ref() != Some(&history.correlation)
             || !self.physical.accept_lease_history(history)

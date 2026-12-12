@@ -162,6 +162,19 @@ impl RecoveryKey {
 pub trait BoundRecoveryHost: RecoveryHost {
     /// Verify owner, physical fencing and authority for this exact old run.
     fn authorize_recovery(&mut self, correlation: &Correlation) -> bool;
+
+    /// Local custody is explicitly opt-in. The host chooses the already
+    /// configured root; a path from the wire or model is never accepted.
+    #[cfg(target_os = "linux")]
+    fn local_cgroup_root(&mut self, _c: &Correlation, _p: crate::rpc_supervisor::Participant)
+        -> Option<linux_cgroup::Root> { None }
+
+    #[cfg(target_os = "linux")]
+    fn fence_local_launch(&mut self, _p: crate::rpc_supervisor::Participant, _path: &Path)
+        -> Option<[u8; 32]> { None }
+
+    #[cfg(target_os = "linux")]
+    fn accept_local_absence(&mut self, _proof: &linux_cgroup::LocalAbsence) -> bool { false }
     /// Read-only acquisition history is not proof of absence. The host must
     /// fence every requested allocation, even if a handle was never recorded.
     #[cfg(feature = "rpc-node-control")]
@@ -187,7 +200,10 @@ pub fn recover_bound(store: &mut RunStore, key: &RecoveryKey, now: u64,
             return Err(rpc_recovery::Error::Binding);
         }
     }
-    rpc_recovery::step(store, record.id, now, host)
+    #[cfg(target_os = "linux")]
+    { linux_cgroup::recover(store, key, &record, now, host) }
+    #[cfg(not(target_os = "linux"))]
+    { rpc_recovery::step(store, record.id, now, host) }
 }
 
 #[cfg(test)]
