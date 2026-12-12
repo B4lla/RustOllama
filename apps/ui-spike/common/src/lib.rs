@@ -640,6 +640,12 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if command==ServiceReviewCommand::DbApplyAppearance{
+                    let Some((theme,locale))=self.service_review.take_db_appearance(panel,revision)else{return false;};
+                    if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
+                    if let Some(locale)=locale{let _=self.dispatch_inner(Action::SetLocale(locale));}
+                    return true;
+                }
                 let (changed,notice)=self.service_review.apply(panel,revision,command);
                 if let Some(n)=notice{self.notify(panel,match n{
                     service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,

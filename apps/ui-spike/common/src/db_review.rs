@@ -97,6 +97,22 @@ pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<Pref
     }
     None
 }
+pub(crate) fn appearance(snapshot:&OfflineSnapshot)->Option<(Option<crate::Theme>,Option<Locale>)>{
+    let OfflineSnapshot::Preferences{theme,language,..}=snapshot else{return None;};
+    let theme=match theme.as_ref().map(|r|&r.value){
+        Some(Setting::Theme(Theme::Light))=>Some(crate::Theme::Light),
+        Some(Setting::Theme(Theme::Dark))=>Some(crate::Theme::Dark),
+        Some(Setting::Theme(Theme::System))|None=>None,
+        _=>return None,
+    };
+    let locale=match language.as_ref().map(|r|&r.value){
+        Some(Setting::Language(Language::English))=>Some(Locale::En),
+        Some(Setting::Language(Language::Spanish))=>Some(Locale::Es),
+        None=>None,
+        _=>return None,
+    };
+    if theme.is_none()&&locale.is_none(){None}else{Some((theme,locale))}
+}
 pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->Vec<String>{
     let mut rows=Vec::new();
     match snapshot{
@@ -145,8 +161,8 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
             rows.push(format!("{}: {}",tr(l,"Language","Idioma"),preference(language,l)));
-            rows.push(tr(l,"Observed preference only; no automatic application or database update.",
-                "Solo preferencia observada; sin aplicación automática ni actualización de base de datos.").into());
+            rows.push(tr(l,"Explicit apply changes this window only; unset and system theme are left unchanged. No database update.",
+                "Aplicar explícitamente cambia solo esta ventana; valores sin establecer y tema del sistema se dejan intactos. Sin actualizar la base de datos.").into());
         }
     }
     if next(snapshot).is_some(){rows.push(tr(l,"Next page available; independent observation.","Página siguiente disponible; observación independiente.").into());}
@@ -165,6 +181,14 @@ mod tests{
         assert!(c.request(Panel::Providers).is_none());
         let mut bad=args;bad[5]="9223372036854775808".into();assert!(split_startup_args(bad).is_err());
         assert!(!dir.path().join("instance.lock").exists());Ok(())
+    }
+    #[test]fn appearance_maps_only_supported_typed_values(){
+        let snapshot=OfflineSnapshot::Preferences{scope:PreferenceScope::Global,
+            theme:Some(ResolvedPreference{value:Setting::Theme(Theme::System),source:PreferenceScope::Global}),
+            language:Some(ResolvedPreference{value:Setting::Language(Language::Spanish),source:PreferenceScope::Global})};
+        assert_eq!(appearance(&snapshot),Some((None,Some(Locale::Es))));
+        let snapshot=OfflineSnapshot::Preferences{scope:PreferenceScope::Global,theme:None,language:None};
+        assert_eq!(appearance(&snapshot),None);
     }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");

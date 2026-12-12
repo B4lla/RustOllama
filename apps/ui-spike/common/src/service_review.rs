@@ -209,7 +209,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -219,7 +219,7 @@ pub(crate) struct View{
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     schedule:Option<crate::schedule_review::Config>,
-    schedule_selected:Option<usize>,db_selected:Option<usize>,
+    schedule_selected:Option<usize>,db_selected:Option<usize>,db_appearance_applied:bool,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -288,11 +288,28 @@ impl View{
             _=>None,
         }
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn db_appearance(&self,p:Panel)->Option<(Option<crate::Theme>,Option<Locale>)>{
+        if self.db_appearance_applied||!matches!(p,Panel::Library|Panel::Settings){return None;}
+        crate::db_review::appearance(self.db_snapshot(p)?)
+    }
+    pub(crate) fn take_db_appearance(&mut self,p:Panel,revision:u64)->Option<(Option<crate::Theme>,Option<Locale>)>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if self.action(p,Command::DbApplyAppearance)!=Some(Action::ServiceReview{panel:p,revision,command:Command::DbApplyAppearance}){return None;}
+            let appearance=self.db_appearance(p)?;
+            if !self.advance(){return None;}
+            self.db_appearance_applied=true;Some(appearance)
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,revision);None}
+    }
     fn db_available(&self,p:Panel,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { match c{
             Command::DbSelectPrevious=>self.db_selected.is_some_and(|i|i>0&&self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,i-1))),
             Command::DbSelectNext=>self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,self.db_selected.map_or(0,|i|i.saturating_add(1)))),
+            Command::DbApplyAppearance=>self.db_appearance(p).is_some(),
             _=>self.db_request(p,c).is_some(),
         } }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
@@ -314,7 +331,7 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;self.schedule_selected=None;self.db_selected=None;let _=self.advance();
+        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;let _=self.advance();
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -326,7 +343,7 @@ impl View{
         match c{
             Command::Read=>self.pending.is_none(),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
-            Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
+            Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
@@ -369,6 +386,9 @@ impl View{
             ("service-db-selected-preferences",Text::DbSelectedPreferences,Command::DbSelectedPreferences,false),
         ]);}
         if p==Panel::Settings&&self.database_panel(p){controls.push(("service-db-global-preferences",Text::DbGlobalPreferences,Command::DbGlobalPreferences,false));}
+        if matches!(p,Panel::Settings|Panel::Library)&&self.database_panel(p){
+            controls.push(("service-db-apply-appearance",Text::DbApplyAppearance,Command::DbApplyAppearance,self.db_appearance_applied));
+        }
         if p==Panel::Studio&&self.path(p).is_some(){
             controls.extend([
                 ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
@@ -391,7 +411,7 @@ impl View{
         let query=if schedule.is_some(){Some(self.schedule_query(command)?)}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db_request(p,command);
-        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;
+        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
@@ -448,15 +468,16 @@ impl View{
         self.previous.remove(id);self.result=None;Ok(())
     }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
-        if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
             Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences=>self.read(p,c),
+            Command::DbApplyAppearance=>return (false,None),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -605,7 +626,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>9,Panel::Settings=>4,_=>3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>10,Panel::Settings=>5,_=>3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));
@@ -671,6 +692,30 @@ mod tests{
         assert!(v.action(Panel::Jobs,Command::ScheduleSelectNext).is_none());
         v.navigate(Panel::Jobs,Panel::Chat);
         assert!(v.schedule_selected.is_none());assert!(v.action(Panel::Jobs,Command::ScheduleOccurrences).is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn library_selection_and_appearance_are_scope_and_revision_bound()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,OfflineRequest,PreferenceScope,ProjectRecord,ResolvedPreference,Setting,Theme};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing config");};
+        let w=WorkspaceId::parse("w").map_err(|_|io::Error::other("invalid workspace"))?;
+        let p=ProjectId::parse("p").map_err(|_|io::Error::other("invalid project"))?;
+        let retired=ProjectId::parse("retired").map_err(|_|io::Error::other("invalid project"))?;
+        let mut v=View::default();v.configure_db(config);
+        v.result=Some((Panel::Library,Ok(Review::Database(OfflineSnapshot::Projects{workspace:w.clone(),after:None,
+            records:vec![ProjectRecord{id:p.clone(),workspace:w.clone(),retired:false},ProjectRecord{id:retired,workspace:w.clone(),retired:true}],next:None}))));
+        assert!(v.apply(Panel::Library,0,Command::DbSelectNext).0);
+        assert!(matches!(v.db_request(Panel::Library,Command::DbSelectedPreferences),Some(OfflineRequest::Preferences{scope:PreferenceScope::Project(id)}) if id==p));
+        assert!(v.action(Panel::Chat,Command::DbNext).is_none());
+        assert!(v.apply(Panel::Library,1,Command::DbSelectNext).0);
+        assert!(v.action(Panel::Library,Command::DbSelectedPreferences).is_none());
+        v.result=Some((Panel::Library,Ok(Review::Database(OfflineSnapshot::Preferences{scope:PreferenceScope::Project(p),
+            theme:Some(ResolvedPreference{value:Setting::Theme(Theme::Dark),source:PreferenceScope::Workspace(w)}),language:None}))));
+        assert!(v.take_db_appearance(Panel::Settings,2).is_none());
+        assert!(v.take_db_appearance(Panel::Library,1).is_none());
+        assert_eq!(v.take_db_appearance(Panel::Library,2),Some((Some(crate::Theme::Dark),None)));
+        assert!(v.take_db_appearance(Panel::Library,3).is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
