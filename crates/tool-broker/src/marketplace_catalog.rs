@@ -127,6 +127,24 @@ pub fn encode(entries:Vec<Entry>)->Result<Vec<u8>,Error>{
     let bytes=serde_json::to_vec(&Wire{version:1,entries}).map_err(|_|Error::Parse)?;
     if bytes.len()>MAX_JSON{return Err(Error::Capacity);}Ok(bytes)
 }
+fn decode_entries(bytes:&[u8],expected_digest:Hash)->Result<BTreeMap<Key,(Entry,Hash)>,Error>{
+    if bytes.len()>MAX_JSON{return Err(Error::Capacity);}
+    if digest(bytes)!=expected_digest{return Err(Error::Stale);}
+    let wire:Wire=serde_json::from_slice(bytes).map_err(|_|Error::Parse)?;
+    if wire.version!=1{return Err(Error::Invalid);}
+    if wire.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+    let mut entries=BTreeMap::new();
+    for e in wire.entries{
+        let d=entry_digest(&e)?;
+        if entries.insert(e.key.clone(),(e,d)).is_some(){return Err(Error::Duplicate);}
+    }
+    Ok(entries)
+}
+/// Validated inert catalog entries, without trust, installation or scope
+/// grants. Reuses the normal loader's strict decoding and digest checks.
+pub fn inspect_cache(bytes:&[u8],expected_digest:Hash)->Result<Vec<Entry>,Error>{
+    Ok(decode_entries(bytes,expected_digest)?.into_values().map(|(e,_)|e).collect())
+}
 impl Catalog{
     pub fn new(scope:Scope,epoch:Hash)->Result<Self,Error>{
         if scope.conversation.is_none()||epoch==[0;32]{return Err(Error::Invalid);}
@@ -159,16 +177,13 @@ impl Catalog{
         if bytes.len()>MAX_JSON||evidence.len()>MAX_ENTRIES{return Err(Error::Capacity);}
         if digest(bytes)!=expected_digest{return Err(Error::Stale);}
         if expires.checked_sub(fetched).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
-        let wire:Wire=serde_json::from_slice(bytes).map_err(|_|Error::Parse)?;
-        if wire.version!=1{return Err(Error::Invalid);}
-        if wire.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        let decoded=decode_entries(bytes,expected_digest)?;
         let mut proofs=BTreeMap::new();
         for p in evidence{
             if matches!(p.trust,Trust::Unverified|Trust::OperatorReviewed)||p.evidence==[0;32]||proofs.insert(p.key.clone(),p).is_some(){return Err(Error::Invalid);}
         }
         let mut entries=BTreeMap::new();
-        for e in wire.entries{
-            let d=entry_digest(&e)?;
+        for (e,d) in decoded.into_values(){
             let trust=match proofs.remove(&e.key){
                 None=>Trust::Unverified,
                 Some(p) if p.entry_digest==d=>p.trust,

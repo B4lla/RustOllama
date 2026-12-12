@@ -5,6 +5,41 @@ use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectR
     Result,SettingKey,StoreError,WorkspaceRecord,SessionSummary,MAX_MESSAGE_BYTES};
 use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
 use std::path::Path;
+
+/// Inspect only an explicitly chosen standalone cache snapshot. The owner
+/// digest identifies the cache namespace; it is not F01 authentication.
+/// No create, refresh, writes, installed state, or credential authority.
+pub async fn review_marketplace_cache(path:&Path,owner:[u8;32],kind:crate::marketplace_cache::Kind)
+    ->Result<Option<crate::marketplace_cache::Snapshot>>{
+    use crate::marketplace_cache::{Cache,Error as CacheError};
+    use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+    use std::{fs,time::Duration};
+    const MAX_FILE:u64=32*1024*1024;
+    fn error(e:CacheError)->StoreError{match e{
+        CacheError::Denied=>StoreError::OwnerBinding,CacheError::Sql(e)=>StoreError::Sql(e),_=>StoreError::Integrity,
+    }}
+    if !path.is_absolute()||owner==[0;32]{return Err(StoreError::UnsafePath);}
+    let parent=path.parent().ok_or(StoreError::UnsafePath)?;
+    super::private_directory(parent)?;
+    super::require_no_companions(path)?;
+    if !super::regular_if_exists(path)?{return Err(StoreError::MissingDatabase);}
+    if fs::metadata(path)?.len()>MAX_FILE{return Err(StoreError::Integrity);}
+    let before=super::source_stamp(&fs::symlink_metadata(path)?)?;
+    let opts=SqliteConnectOptions::new().filename(path).read_only(true).create_if_missing(false)
+        .foreign_keys(true).busy_timeout(Duration::from_secs(2));
+    let mut conn=SqliteConnection::connect_with(&opts).await?;
+    let objects:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 3")
+        .fetch_all(&mut conn).await?;
+    if objects!=vec![("table".into(),"f17_cache".into()),("table".into(),"f17_cache_meta".into())]{
+        conn.close().await?;return Err(StoreError::Integrity);
+    }
+    let mut cache=Cache::open(conn,owner).await.map_err(error)?;
+    let result=cache.load(owner,kind).await.map_err(error);
+    cache.close().await.map_err(error)?;
+    super::require_no_companions(path)?;
+    if super::source_stamp(&fs::symlink_metadata(path)?)?!=before{return Err(StoreError::SourceChanged);}
+    result
+}
 #[derive(Clone)]
 pub enum OfflineRequest {
     Chat{chat:ConversationId,after:u64},

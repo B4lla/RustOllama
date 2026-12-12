@@ -49,7 +49,7 @@ pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new};
 #[cfg(target_os = "linux")]
-pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
+pub use storage::{OfflineRequest, OfflineSnapshot, review_existing, review_marketplace_cache};
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use storage::OfflineProjectReview;
 pub use structured_history::{
