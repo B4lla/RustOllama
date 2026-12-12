@@ -14,6 +14,7 @@ const LOCK: &str = "inference-absence.lock";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 384;
 const MAX_CHALLENGES: usize = 4096;
+const MAX_POOLS: usize = 32;
 
 #[derive(Debug)]
 pub enum Error {
@@ -37,7 +38,33 @@ pub struct Identity {
 struct Entry {
     participant: Participant,
     absence: Option<Absence>,
+    #[serde(default)]
+    allocation: Vec<PoolBytes>,
 }
+/// Explicit, independently reviewed F20 memory-pool capacity, not OS
+/// telemetry. Unified memory must use the same pool on every device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolBytes {
+    pub pool: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReservationPolicy {
+    pub node: u64,
+    pub max_active: usize,
+    pub pools: Vec<PoolBytes>,
+    pub review: Hash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationStatus {
+    pub held: usize,
+    pub pools: Vec<PoolBytes>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
@@ -46,6 +73,8 @@ struct Saved {
     identity: Identity,
     entries: Vec<Entry>,
     challenges: Vec<Hash>,
+    #[serde(default)]
+    policy: Option<ReservationPolicy>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +86,59 @@ fn receipt_matches(participant: Participant, absence: Absence) -> bool {
         data_closed: absence.data_closed,
         reservation_release: absence.reservation_release,
     }).is_ok_and(|expected| expected == absence)
+}
+
+fn valid_pools(pools: &[PoolBytes]) -> bool {
+    !pools.is_empty() && pools.len() <= MAX_POOLS
+        && pools.iter().all(|p| p.pool != 0 && p.bytes != 0)
+        && pools.windows(2).all(|p| p[0].pool < p[1].pool)
+}
+
+fn reservation_status(saved: &Saved) -> Result<ReservationStatus, Error> {
+    let policy = saved.policy.as_ref().ok_or(Error::Binding)?;
+    if policy.node == 0 || policy.max_active == 0 || policy.max_active > MAX_ENTRIES
+        || policy.review == [0; 32] || !valid_pools(&policy.pools)
+    { return Err(Error::Integrity); }
+    let mut pools: Vec<PoolBytes> = policy.pools.iter().map(|p| PoolBytes { pool: p.pool, bytes: 0 }).collect();
+    let mut held = 0usize;
+    for (i, entry) in saved.entries.iter().enumerate() {
+        if entry.participant.fence.node != policy.node || !valid_pools(&entry.allocation)
+            || saved.entries[..i].iter().any(|e| e.participant.reservation == entry.participant.reservation)
+        { return Err(Error::Integrity); }
+        if entry.absence.is_none() { held += 1; }
+        for allocation in &entry.allocation {
+            let at = policy.pools.binary_search_by_key(&allocation.pool, |p| p.pool)
+                .map_err(|_| Error::Binding)?;
+            if allocation.bytes > policy.pools[at].bytes { return Err(Error::Capacity); }
+            if entry.absence.is_none() {
+                pools[at].bytes = pools[at].bytes.checked_add(allocation.bytes).ok_or(Error::Capacity)?;
+                if pools[at].bytes > policy.pools[at].bytes { return Err(Error::Capacity); }
+            }
+        }
+        if let Some(absence) = entry.absence {
+            if absence.reservation_release != release_digest(saved.identity, policy, entry)? {
+                return Err(Error::Integrity);
+            }
+        }
+    }
+    if held > policy.max_active { return Err(Error::Capacity); }
+    Ok(ReservationStatus { held, pools })
+}
+
+fn release_digest(identity: Identity, policy: &ReservationPolicy, entry: &Entry) -> Result<Hash, Error> {
+    let mut h = Sha256::new();
+    h.update(b"rustollama.f23.worker-reservation-release.v1");
+    h.update(identity.installation);
+    h.update(identity.node);
+    h.update(identity.coordinator);
+    h.update(identity.worker);
+    h.update(policy.review);
+    h.update(attempt(stop_intent(entry.participant)).map_err(Error::Wire)?);
+    for p in &entry.allocation {
+        h.update(p.pool.to_be_bytes());
+        h.update(p.bytes.to_be_bytes());
+    }
+    Ok(h.finalize().into())
 }
 
 fn validate(saved: &Saved) -> Result<(), Error> {
@@ -79,6 +161,11 @@ fn validate(saved: &Saved) -> Result<(), Error> {
                     || old.participant.data.zip(p.data).is_some_and(|(a, b)| a.grant == b.grant)
             })
         { return Err(Error::Integrity); }
+    }
+    if saved.policy.is_some() {
+        reservation_status(saved)?;
+    } else if saved.entries.iter().any(|e| !e.allocation.is_empty()) {
+        return Err(Error::Integrity);
     }
     Ok(())
 }
@@ -119,19 +206,32 @@ pub struct Store {
     uid: u32,
     saved: Saved,
     poisoned: bool,
+    recovering: bool,
     _lease: File,
 }
 
 impl Store {
     pub fn provision(root: &Path, identity: Identity, confirmed: bool) -> Result<Self, Error> {
+        Self::provision_inner(root, identity, None, confirmed)
+    }
+
+    /// The caller reviews one fixed capacity budget per independent physical
+    /// pool, after OS/driver headroom. No automatic expansion from telemetry.
+    pub fn provision_managed(root: &Path, identity: Identity, policy: ReservationPolicy,
+        confirmed: bool) -> Result<Self, Error> {
+        Self::provision_inner(root, identity, Some(policy), confirmed)
+    }
+
+    fn provision_inner(root: &Path, identity: Identity, policy: Option<ReservationPolicy>,
+        confirmed: bool) -> Result<Self, Error> {
         if !confirmed { return Err(Error::Binding); }
         let (root, uid) = durable::directory(root).map_err(Error::Directory)?;
-        let saved = Saved { version: 1, revision: 1, identity, entries: Vec::new(), challenges: Vec::new() };
+        let saved = Saved { version: 1, revision: 1, identity, entries: Vec::new(), challenges: Vec::new(), policy };
         validate(&saved)?;
         if fs::symlink_metadata(root.join(NAME)).is_ok() { return Err(Error::Recovery); }
         let lease = durable::lease_named(&root, uid, true, LOCK).map_err(Error::Directory)?;
         write(&root, uid, &saved, true)?;
-        Ok(Self { root, uid, saved, poisoned: false, _lease: lease })
+        Ok(Self { root, uid, saved, poisoned: false, recovering: false, _lease: lease })
     }
 
     pub fn recover(root: &Path, identity: Identity) -> Result<Self, Error> {
@@ -139,7 +239,7 @@ impl Store {
         let lease = durable::lease_named(&root, uid, false, LOCK).map_err(Error::Directory)?;
         let saved = read(&root, uid)?;
         if saved.identity != identity { return Err(Error::Binding); }
-        Ok(Self { root, uid, saved, poisoned: false, _lease: lease })
+        Ok(Self { root, uid, saved, poisoned: false, recovering: true, _lease: lease })
     }
 
     fn healthy(&self) -> Result<(), Error> {
@@ -158,13 +258,45 @@ impl Store {
         Ok(())
     }
 
+    pub fn reservation_status(&self) -> Result<ReservationStatus, Error> {
+        self.healthy()?;
+        reservation_status(&self.saved)
+    }
+
+    /// Recovery never enables launch automatically. The host must fence
+    /// old launch authority and resolve all outstanding attempts first.
+    pub fn enable_managed_after_recovery(&mut self, prior_launch_fenced: bool) -> Result<(), Error> {
+        self.healthy()?;
+        if !prior_launch_fenced || self.saved.policy.is_none()
+            || self.saved.entries.iter().any(|e| e.absence.is_none())
+        { return Err(Error::Recovery); }
+        self.recovering = false;
+        Ok(())
+    }
+
+    /// Reserve exact memory pools BEFORE launch. A failed launch or expired
+    /// lease still holds its budget until a positive receipt is committed.
+    pub fn reserve(&mut self, participant: Participant, allocation: Vec<PoolBytes>,
+        now: u64) -> Result<(), Error> {
+        self.healthy()?;
+        if self.recovering { return Err(Error::Recovery); }
+        if self.saved.policy.is_none() || now >= participant.expires_at || !valid_pools(&allocation) {
+            return Err(Error::Binding);
+        }
+        if self.saved.entries.len() >= MAX_ENTRIES { return Err(Error::Capacity); }
+        let mut next = self.saved.clone();
+        next.entries.push(Entry { participant, absence: None, allocation });
+        self.commit(next)
+    }
+
     /// Register from the authenticated owned launch boundary before effects.
     /// No duplicate fence or grant can be registered after restart.
     pub fn register(&mut self, participant: Participant) -> Result<(), Error> {
         self.healthy()?;
         if self.saved.entries.len() >= MAX_ENTRIES { return Err(Error::Capacity); }
         let mut next = self.saved.clone();
-        next.entries.push(Entry { participant, absence: None });
+        if self.saved.policy.is_some() { return Err(Error::Binding); }
+        next.entries.push(Entry { participant, absence: None, allocation: Vec::new() });
         self.commit(next)
     }
 
@@ -172,6 +304,11 @@ impl Store {
     /// grant closure and reservation return. This only records that evidence.
     pub fn record(&mut self, participant: Participant, absence: Absence) -> Result<(), Error> {
         self.healthy()?;
+        if self.saved.policy.is_some() { return Err(Error::Binding); }
+        self.record_inner(participant, absence)
+    }
+
+    fn record_inner(&mut self, participant: Participant, absence: Absence) -> Result<(), Error> {
         if !receipt_matches(participant, absence) { return Err(Error::Binding); }
         let mut next = self.saved.clone();
         let entry = next.entries.iter_mut().find(|e| e.participant == participant).ok_or(Error::Binding)?;
@@ -192,6 +329,23 @@ impl Store {
         let absence = super::cleanup::compose_absence(participant, process, grant, reservation_release)
             .map_err(|_| Error::Binding)?;
         self.record(participant, absence)?;
+        Ok(absence)
+    }
+
+    /// One atomic durable transition returns the logical pool capacity AND
+    /// stores its exact positive receipt. There is no separate release/write
+    /// crash window. Process and local grant observations are mandatory.
+    pub fn release_reserved(
+        &mut self, participant: Participant, process: &super::cleanup::ProcessClosed,
+        grant: Option<&ai_runtime_llamacpp::rpc_route_ledger::LocalGrantClosed>,
+    ) -> Result<Absence, Error> {
+        self.healthy()?;
+        let policy = self.saved.policy.as_ref().ok_or(Error::Binding)?;
+        let entry = self.saved.entries.iter().find(|e| e.participant == participant).ok_or(Error::Binding)?;
+        let digest = release_digest(self.saved.identity, policy, entry)?;
+        let absence = super::cleanup::compose_absence(participant, process, grant, digest)
+            .map_err(|_| Error::Binding)?;
+        self.record_inner(participant, absence)?;
         Ok(absence)
     }
 
