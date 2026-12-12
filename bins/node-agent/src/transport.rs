@@ -249,6 +249,36 @@ impl TransportHost {
         }
     }
 
+    /// Apply a trusted host's additional authorization gate to existing
+    /// attempts. A denied session is fenced, never released or readmitted.
+    pub fn fence_unverified(
+        &mut self,
+        control: &mut Coordinator,
+        mut verified: impl FnMut(Participant, DataLease) -> bool,
+    ) -> Result<usize, Error> {
+        let mut count = 0;
+        let mut failure = None;
+        for tracked in self.tracked.values_mut() {
+            if verified(tracked.participant, tracked.lease) {
+                continue;
+            }
+            if !tracked.stop_requested {
+                count += 1;
+            }
+            tracked.stop_requested = true;
+            if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
+                failure = Some(Error::Ledger(error));
+            }
+            if let Err(error) = control.mark_uncertain(tracked.lease) {
+                failure = Some(Error::Control(error));
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
+    }
+
     /// Heartbeat/measurement/lease expiration cancels but does not release.
     pub fn tick(&mut self, control: &mut Coordinator, now: u64) -> Result<usize, Error> {
         let clock = control.tick(now);

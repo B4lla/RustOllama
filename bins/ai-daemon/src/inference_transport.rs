@@ -15,6 +15,17 @@ use ai_runtime_llamacpp::{
 use std::{path::{Path, PathBuf}, time::Duration};
 use tokio::sync::oneshot;
 
+#[cfg(feature = "credential-result-host")]
+use ai_node_agent::{control::DataLease, credential_pairing::{self, Registry}};
+#[cfg(feature = "credential-result-host")]
+use ai_runtime_llamacpp::{
+    distributed::Digest,
+    rpc_inventory::Observation,
+    rpc_mtls::{Admission, Request, TrustReview},
+    rpc_relay::RateLimits,
+    rpc_route_policy::{Candidate, Policy},
+};
+
 const MAX_RUNS: usize = 128;
 
 #[derive(Debug)]
@@ -24,6 +35,8 @@ pub enum Error {
     Recovery,
     StartForbidden,
     Dispatch,
+    #[cfg(feature = "credential-result-host")]
+    Pairing(credential_pairing::Error),
     Ledger(rpc_route_ledger::Error),
     Journal(rpc_journal::Error),
     Host(transport::Error),
@@ -53,6 +66,40 @@ fn journal_index(journals: &[Journal], run: RunId) -> Result<usize, Error> {
 
 fn exact_node(view: &View, participant: Participant) -> bool {
     view.nodes.iter().any(|node| node.participant == participant)
+}
+
+// Admission/monitoring never treats Reserved, Stopping or Absent as live.
+fn active_participant(view: &View, participant: Participant) -> bool {
+    !matches!(view.phase, Phase::Preparing | Phase::Stopping | Phase::Terminal)
+        && view.nodes.iter().any(|node| {
+            node.participant == participant
+                && matches!(node.state, NodeState::Starting | NodeState::Ready)
+        })
+}
+
+fn fence_journals(
+    host: &mut TransportHost,
+    control: &mut Coordinator,
+    journals: &mut [Journal],
+    now: u64,
+) -> Result<usize, Error> {
+    let mut views = Vec::with_capacity(journals.len());
+    let mut failure = None;
+    for journal in journals {
+        match journal.tick(now).and_then(|()| journal.view()) {
+            Ok(view) => views.push(view),
+            Err(error) => failure = Some(Error::Journal(error)),
+        }
+    }
+    // A missing or unreadable journal cannot authorize continued transfer.
+    let count = host.fence_unverified(control, |participant, _| {
+        views.iter().any(|view| view.id == participant.fence.run
+            && active_participant(view, participant))
+    }).map_err(Error::Host)?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(count),
+    }
 }
 
 fn stop_batch(
@@ -253,6 +300,94 @@ impl DaemonTransport {
         Ok(())
     }
 
+    /// The caller holds the same principal-local registry used by F18.
+    /// No peer-supplied identity, heartbeat or raw trust flag is accepted.
+    /// The exact F20 participant must already have a persisted Start state.
+    #[cfg(feature = "credential-result-host")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_authenticated(
+        &mut self,
+        registry: &Registry,
+        node: Digest,
+        lease: DataLease,
+        request: Request,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        rate: RateLimits,
+        reviewed: &Observation,
+        latest: &Observation,
+        max_age: u64,
+        trust: TrustReview,
+        now: u64,
+    ) -> Result<Admission, Error> {
+        if request.now_ms != now {
+            return Err(Error::Binding);
+        }
+        self.control.tick(now).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        registry.verified_deadline(node, lease.session, now).map_err(Error::Pairing)?;
+        self.control.credential_session_deadline(lease.session)
+            .map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        let index = journal_index(&self.journals, request.participant.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.tick(now).map_err(Error::Journal)?;
+        if !active_participant(&journal.view().map_err(Error::Journal)?, request.participant) {
+            return Err(Error::Binding);
+        }
+        self.host.admit_scoped(
+            &self.control, lease, request, routes, policy, selected, rate,
+            reviewed, latest, max_age, trust,
+        ).map_err(Error::Host)
+    }
+
+    /// Recheck the durable pairing registry, including independent verified
+    /// heartbeat, before continuing existing F23 transfers. A failed registry
+    /// read denies all tracked sessions. No release without positive absence.
+    #[cfg(feature = "credential-result-host")]
+    pub fn fence_pairing(&mut self, registry: &Registry, now: u64) -> Result<usize, Error> {
+        let identities = registry.active_identities();
+        let result = self.host.fence_unverified(&mut self.control, |_, lease| {
+            identities.as_ref().is_ok_and(|peers| peers.iter().any(|identity| {
+                identity.pin == lease.session.peer && identity.epoch == lease.session.epoch
+                    && registry.verified_deadline(identity.node, lease.session, now).is_ok()
+            }))
+        }).map_err(Error::Host);
+        let count = result?;
+        identities.map_err(Error::Pairing)?;
+        Ok(count)
+    }
+
+    /// The host event loop must use this variant for authenticated inference
+    /// and keep the shared registry stable across the bounded observation.
+    #[cfg(feature = "credential-result-host")]
+    pub async fn monitor_authenticated_step(
+        &mut self,
+        registry: &Registry,
+        collector: &LinuxCollector,
+        clock: &Clock,
+        max_age_ms: u64,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<StopProgress, Error> {
+        let result = async {
+            self.fence_pairing(registry, clock.now().map_err(Error::Monitor)?)?;
+            let mut progress = self.monitor_step(collector, clock, max_age_ms, adapter).await?;
+            let now = clock.now().map_err(Error::Monitor)?;
+            if self.fence_pairing(registry, now)? != 0 {
+                for journal in &mut self.journals {
+                    self.host.propagate_stops(journal, now).map_err(Error::Host)?;
+                }
+                let more = drive_stops(&mut self.journals, now, adapter)?;
+                progress.requested += more.requested;
+                progress.unconfirmed += more.unconfirmed;
+            }
+            Ok(progress)
+        }.await;
+        if result.is_err() {
+            let _ = self.host.request_shutdown(&mut self.control);
+        }
+        result
+    }
+
     pub fn observe_relay(&mut self, report: &Report, now: u64) -> Result<(), Error> {
         let index = journal_index(&self.journals, report.fence.run)?;
         self.host.observe_relay(&mut self.journals[index], report, now).map_err(Error::Host)
@@ -296,9 +431,12 @@ impl DaemonTransport {
                 return Err(Error::Config);
             }
             self.reconcile_pending()?;
+            fence_journals(&mut self.host, &mut self.control, &mut self.journals,
+                clock.now().map_err(Error::Monitor)?)?;
             transport_monitor::cycle(&mut self.host, &mut self.control, collector, clock, max_age_ms)
                 .await.map_err(Error::Monitor)?;
             let now = clock.now().map_err(Error::Monitor)?;
+            fence_journals(&mut self.host, &mut self.control, &mut self.journals, now)?;
             for journal in &mut self.journals {
                 self.host.propagate_stops(journal, now).map_err(Error::Host)?;
             }
@@ -331,6 +469,8 @@ impl DaemonTransport {
             shutdown,
             |host, control, now| {
                 reconcile_journals(host, control, journals)
+                    .map_err(|_| transport_monitor::Error::Dispatch)?;
+                fence_journals(host, control, journals, now)
                     .map_err(|_| transport_monitor::Error::Dispatch)?;
                 for journal in journals.iter_mut() {
                     host.propagate_stops(journal, now).map_err(transport_monitor::Error::Host)?;

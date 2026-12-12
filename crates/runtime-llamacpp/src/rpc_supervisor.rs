@@ -375,7 +375,7 @@ impl Supervisor {
         }
         Ok(n)
     }
-    fn advance(&mut self, now: u64) -> Result<(), Error> {
+    pub(crate) fn advance(&mut self, now: u64) -> Result<(), Error> {
         if now < self.now {
             return Err(Error::Clock);
         }

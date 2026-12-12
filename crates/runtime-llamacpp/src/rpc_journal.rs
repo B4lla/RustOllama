@@ -172,6 +172,15 @@ impl Journal {
         Ok(self.supervisor.view())
     }
 
+    /// Persist deadline and heartbeat transitions without issuing Start/Stop.
+    pub fn tick(&mut self, now: u64) -> Result<(), Error> {
+        self.ensure_live()?;
+        let mut next = self.supervisor.clone();
+        let result = next.advance(now);
+        self.commit(next)?;
+        result.map_err(Error::Supervisor)
+    }
+
     pub fn poll(&mut self, now: u64) -> Result<DispatchBatch, Error> {
         self.ensure_live()?;
         let mut next = self.supervisor.clone();
