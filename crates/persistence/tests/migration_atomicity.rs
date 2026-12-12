@@ -5,7 +5,7 @@ use sqlx::{
 };
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 32] = [
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"),
@@ -28,6 +28,16 @@ const MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/0020_attachment_retrieval_metadata.sql"),
     include_str!("../migrations/0021_extension_catalog.sql"),
     include_str!("../migrations/0022_provider_account_metadata.sql"),
+    include_str!("../migrations/0023_node_resource_registry.sql"),
+    include_str!("../migrations/0024_delegation_memory.sql"),
+    include_str!("../migrations/0025_workspace_sync_metadata.sql"),
+    include_str!("../migrations/0026_test_job_metadata.sql"),
+    include_str!("../migrations/0027_model_weight_binding.sql"),
+    include_str!("../migrations/0028_retrieval_workspace_binding.sql"),
+    include_str!("../migrations/0029_context_attachment_binding.sql"),
+    include_str!("../migrations/0030_context_compaction_policy.sql"),
+    include_str!("../migrations/0031_connector_schema_binding.sql"),
+    include_str!("../migrations/0032_connector_call_binding.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -67,7 +77,7 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..22 {
+    for version in 1..32 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(
@@ -76,7 +86,7 @@ async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 22);
+        assert_eq!(db.status().await?.schema_version, 32);
         assert_eq!(
             db.resolve_setting(&Scope::Global, SettingKey::Language)
                 .await?,
@@ -225,5 +235,79 @@ async fn missing_v22_revocation_trigger_rejects_integrity_check() -> TestResult 
     pool.close().await;
     assert!(Instance::check(dir.path()).await.is_err());
     assert!(Instance::open(dir.path()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v26_collision_rolls_back_nodes_delegation_and_workspace_metadata() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 22).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE test_profile_revision(sentinel TEXT)").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('node_identity_epoch','delegation_budget','project_root_revision')").fetch_one(&pool).await?;
+    assert_eq!((version, partial), (22, 0));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_node_revocation_guard_rejects_integrity_check() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("DROP TRIGGER node_identity_revoke").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::check(dir.path()).await.is_err());
+    assert!(Instance::open(dir.path()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v32_collision_rolls_back_all_new_bindings() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 26).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE connector_call_binding(sentinel TEXT)").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('model_weight_binding','retrieval_workspace_binding','context_attachment_binding','context_compaction_policy','connector_schema_binding')").fetch_one(&pool).await?;
+    assert_eq!((version, partial), (26, 0));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v32_missing_current_connector_view_is_rejected() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("DROP VIEW connector_call_current").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::check(dir.path()).await.is_err());
+    assert!(Instance::open(dir.path()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v32_upgrade_does_not_invent_binding_rows() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 26).await?;
+    Instance::upgrade(dir.path()).await?;
+    let pool = connect(dir.path(), false).await?;
+    for table in [
+        "model_weight_binding", "retrieval_workspace_binding", "context_attachment_binding",
+        "context_compaction_policy", "context_compaction_attempt",
+        "connector_schema_binding", "connector_call_binding",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}")).fetch_one(&pool).await?;
+        assert_eq!(count, 0, "{table}");
+    }
+    pool.close().await;
     Ok(())
 }

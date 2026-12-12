@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) const SCHEMA: i64 = 22;
+pub(crate) const SCHEMA: i64 = 32;
 pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
 const MIGRATION_15: &str = include_str!("../migrations/0015_model_workspace_revisions.sql");
 const MIGRATION_16: &str = include_str!("../migrations/0016_scheduler_metadata.sql");
@@ -20,6 +20,16 @@ const MIGRATION_17: &str = include_str!("../migrations/0017_question_broker_meta
 const MIGRATION_19: &str = include_str!("../migrations/0019_context_ledger.sql");
 const MIGRATION_20: &str = include_str!("../migrations/0020_attachment_retrieval_metadata.sql");
 const MIGRATION_21: &str = include_str!("../migrations/0021_extension_catalog.sql");
+const MIGRATION_23: &str = include_str!("../migrations/0023_node_resource_registry.sql");
+const MIGRATION_24: &str = include_str!("../migrations/0024_delegation_memory.sql");
+const MIGRATION_25: &str = include_str!("../migrations/0025_workspace_sync_metadata.sql");
+const MIGRATION_27: &str = include_str!("../migrations/0027_model_weight_binding.sql");
+const MIGRATION_28: &str = include_str!("../migrations/0028_retrieval_workspace_binding.sql");
+const MIGRATION_29: &str = include_str!("../migrations/0029_context_attachment_binding.sql");
+const MIGRATION_30: &str = include_str!("../migrations/0030_context_compaction_policy.sql");
+const MIGRATION_31: &str = include_str!("../migrations/0031_connector_schema_binding.sql");
+const MIGRATION_32: &str = include_str!("../migrations/0032_connector_call_binding.sql");
+const MIGRATION_26: &str = include_str!("../migrations/0026_test_job_metadata.sql");
 const MIGRATION_22: &str = include_str!("../migrations/0022_provider_account_metadata.sql");
 const MIGRATION_18: &str = include_str!("../migrations/0018_tool_authority_journal.sql");
 const MIGRATION_14: &str = include_str!("../migrations/0014_scoped_cas.sql");
@@ -563,6 +573,16 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         (20, include_str!("../queries/retrieval_metadata_integrity.sql")),
         (21, include_str!("../queries/extension_catalog_integrity.sql")),
         (22, include_str!("../queries/provider_metadata_integrity.sql")),
+        (23, include_str!("../queries/node_resource_integrity.sql")),
+        (24, include_str!("../queries/delegation_memory_integrity.sql")),
+        (25, include_str!("../queries/workspace_sync_integrity.sql")),
+        (26, include_str!("../queries/test_job_integrity.sql")),
+        (27, include_str!("../queries/model_weight_binding_integrity.sql")),
+        (28, include_str!("../queries/retrieval_workspace_binding_integrity.sql")),
+        (29, include_str!("../queries/context_attachment_binding_integrity.sql")),
+        (30, include_str!("../queries/context_compaction_policy_integrity.sql")),
+        (31, include_str!("../queries/connector_schema_binding_integrity.sql")),
+        (32, include_str!("../queries/connector_call_binding_integrity.sql")),
     ] {
         if version >= since {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;
@@ -609,7 +629,17 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_20).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_21).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_22).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=22")
+    sqlx::raw_sql(MIGRATION_23).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_24).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_25).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_26).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_27).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_28).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_29).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_30).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_31).execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_32).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=32")
         .execute(&mut *tx)
         .await?;
     integrity_on(&mut tx).await?;
@@ -780,7 +810,17 @@ impl Instance {
             if actual < 20 { sqlx::raw_sql(MIGRATION_20).execute(&mut *tx).await?; }
             if actual < 21 { sqlx::raw_sql(MIGRATION_21).execute(&mut *tx).await?; }
             if actual < 22 { sqlx::raw_sql(MIGRATION_22).execute(&mut *tx).await?; }
-            sqlx::query("PRAGMA user_version=22")
+            if actual < 23 { sqlx::raw_sql(MIGRATION_23).execute(&mut *tx).await?; }
+            if actual < 24 { sqlx::raw_sql(MIGRATION_24).execute(&mut *tx).await?; }
+            if actual < 25 { sqlx::raw_sql(MIGRATION_25).execute(&mut *tx).await?; }
+            if actual < 26 { sqlx::raw_sql(MIGRATION_26).execute(&mut *tx).await?; }
+            if actual < 27 { sqlx::raw_sql(MIGRATION_27).execute(&mut *tx).await?; }
+            if actual < 28 { sqlx::raw_sql(MIGRATION_28).execute(&mut *tx).await?; }
+            if actual < 29 { sqlx::raw_sql(MIGRATION_29).execute(&mut *tx).await?; }
+            if actual < 30 { sqlx::raw_sql(MIGRATION_30).execute(&mut *tx).await?; }
+            if actual < 31 { sqlx::raw_sql(MIGRATION_31).execute(&mut *tx).await?; }
+            if actual < 32 { sqlx::raw_sql(MIGRATION_32).execute(&mut *tx).await?; }
+            sqlx::query("PRAGMA user_version=32")
                 .execute(&mut *tx)
                 .await?;
             // Run all semantic checks against the uncommitted schema on the
