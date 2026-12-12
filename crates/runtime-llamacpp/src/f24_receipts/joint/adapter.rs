@@ -243,7 +243,7 @@ impl<H: Host, B: Adapter> Core<H, B> {
         if view.phase != Phase::Terminal {
             return Poll::Pending;
         }
-        if view.end != Some(End::Completed) {
+        if view.end != Some(End::Completed) || now >= binding.deadline {
             return Poll::Unknown;
         }
         match host.observation(binding, &view) {

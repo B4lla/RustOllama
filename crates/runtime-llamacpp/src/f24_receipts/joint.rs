@@ -401,6 +401,203 @@ mod tests {
         Ok(())
     }
 
+    use ai_performance::{
+        experiments::campaign::{
+            adapter::{Adapter, Poll, StartError},
+            runner::Step,
+        },
+        transport::Digest,
+    };
+    use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
+
+    struct Scripted {
+        root: PathBuf,
+        now: u64,
+        spec: Spec,
+        observation: Observation,
+        events: VecDeque<adapter::HostEvent>,
+        dispatched: Rc<RefCell<Vec<Intent>>>,
+    }
+    impl Authority for Scripted {
+        fn verify(&mut self, _: Manifest, _: &RunReceipt, _: &Observation) -> bool {
+            true
+        }
+    }
+    impl HostAuthority for Scripted {
+        fn authorize(&mut self, _: Manifest, _: Binding, _: &Spec) -> bool {
+            true
+        }
+        fn live(&mut self, _: Manifest, _: Binding, _: &View) -> bool {
+            true
+        }
+        fn verify_terminal(
+            &mut self,
+            _: Manifest,
+            _: Binding,
+            _: &View,
+            _: &RunReceipt,
+            _: Quality,
+            _: &Observation,
+        ) -> bool {
+            true
+        }
+    }
+    impl adapter::Host for Scripted {
+        fn clock(&mut self) -> u64 {
+            self.now += 1;
+            self.now
+        }
+        fn prepare(
+            &mut self,
+            _: Manifest,
+            step: Step,
+            reservation: Digest,
+        ) -> Result<adapter::Prepared, StartError> {
+            if step != self.observation.step || reservation != self.observation.reservation {
+                return Err(StartError::NoEffect);
+            }
+            Ok(adapter::Prepared {
+                root: self.root.clone(),
+                binding: binding(&self.observation, &self.spec),
+                spec: self.spec.clone(),
+            })
+        }
+        fn dispatch(&mut self, _: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed> {
+            self.dispatched.borrow_mut().push(intent);
+            Ok(())
+        }
+        fn next_event(&mut self, _: Binding) -> Result<Option<adapter::HostEvent>, DispatchUnconfirmed> {
+            Ok(self.events.pop_front())
+        }
+        fn observation(
+            &mut self,
+            _: Binding,
+            _: &View,
+        ) -> Result<Option<Observation>, DispatchUnconfirmed> {
+            let mut o = self.observation.clone();
+            o.observed_at = self.now;
+            Ok(Some(o))
+        }
+    }
+
+    struct Baseline {
+        starts: Rc<RefCell<u32>>,
+        ticket: Option<Ticket>,
+    }
+    impl Adapter for Baseline {
+        fn start(&mut self, step: Step, reservation: Digest) -> Result<Ticket, StartError> {
+            *self.starts.borrow_mut() += 1;
+            let ticket = Ticket {
+                step,
+                reservation,
+                execution: d(41),
+            };
+            self.ticket = Some(ticket);
+            Ok(ticket)
+        }
+        fn poll(&mut self, ticket: Ticket) -> Poll {
+            if self.ticket != Some(ticket) {
+                return Poll::Unknown;
+            }
+            let (m, r, mut o) = fixture(true);
+            o.step = ticket.step;
+            o.ticket_execution = ticket.execution;
+            o.reservation = ticket.reservation;
+            match collect_layer(m, &r, o, crate::f24_receipts::tests::limits(), &mut Host(true)) {
+                Ok(raw) => Poll::Finished(Box::new(raw)),
+                Err(_) => Poll::Unknown,
+            }
+        }
+        fn request_stop(&mut self, _: Ticket) {}
+    }
+
+    #[test]
+    fn layer_adapter_routes_baseline_and_candidate_without_fallback() -> Result<(), String> {
+        let dir = root()?;
+        let (m, mut r, mut o) = fixture(false);
+        o.step.sequence = 2;
+        r.cleanup = Cleanup::Unconfirmed;
+        let s = spec(&r);
+        let q = Quality {
+            policy: s.policy.quality_policy,
+            evidence: o.quality_evidence,
+            accepted: true,
+        };
+        let events = VecDeque::from([
+            adapter::HostEvent::Lifecycle(Event::Ready(ready(s.participants[1]))),
+            adapter::HostEvent::Lifecycle(Event::Ready(ready(s.participants[0]))),
+            adapter::HostEvent::Lifecycle(Event::Placement(r.placement.clone())),
+            adapter::HostEvent::Completion { receipt: Box::new(r), quality: q },
+            adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[0]))),
+            adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[1]))),
+        ]);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let starts = Rc::new(RefCell::new(0));
+        let host = Scripted {
+            root: dir.path().to_path_buf(),
+            now: 69,
+            spec: s,
+            observation: o.clone(),
+            events,
+            dispatched: Rc::clone(&dispatched),
+        };
+        let (mut driver, recovery) = adapter::LayerAdapter::new(
+            m, host, Baseline { starts: Rc::clone(&starts), ticket: None },
+        ).map_err(|e| format!("{e:?}"))?;
+        let (_, _, baseline) = fixture(true);
+        let bt = driver.start(baseline.step, d(42)).map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(driver.poll(bt), Poll::Finished(raw) if raw.strategy.is_none()));
+        assert_eq!(*starts.borrow(), 1);
+        assert!(dispatched.borrow().is_empty());
+        let ticket = driver.start(o.step, o.reservation).map_err(|e| format!("{e:?}"))?;
+        assert!(dispatched.borrow().is_empty());
+        assert!(recovery.drain(ticket).is_err());
+        let wrong = Ticket { reservation: d(99), ..ticket };
+        assert_eq!(driver.poll(wrong), Poll::Unknown);
+        assert!(dispatched.borrow().is_empty());
+        for _ in 0..5 {
+            assert_eq!(driver.poll(ticket), Poll::Pending);
+        }
+        assert!(matches!(driver.poll(ticket), Poll::Finished(raw)
+            if raw.committed_tokens == 5 && raw.receipt.cleanup_confirmed));
+        assert_eq!(*starts.borrow(), 1);
+        assert_eq!(dispatched.borrow().iter().filter(|i| matches!(i, Intent::Start { .. })).count(), 2);
+        assert_eq!(driver.poll(ticket), Poll::Unknown);
+        assert_eq!(driver.start(o.step, o.reservation), Err(StartError::NoEffect));
+        Ok(())
+    }
+
+    #[test]
+    fn layer_adapter_recovery_remains_stop_only_after_outer_fence() -> Result<(), String> {
+        let dir = root()?;
+        let (m, r, o) = fixture(false);
+        let s = spec(&r);
+        let dispatched = Rc::new(RefCell::new(Vec::new()));
+        let events = VecDeque::from([
+            adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[0]))),
+            adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[1]))),
+        ]);
+        let host = Scripted {
+            root: dir.path().to_path_buf(),
+            now: 69,
+            spec: s,
+            observation: o.clone(),
+            events,
+            dispatched: Rc::clone(&dispatched),
+        };
+        let (mut driver, recovery) = adapter::LayerAdapter::new(
+            m, host, Baseline { starts: Rc::new(RefCell::new(0)), ticket: None },
+        ).map_err(|e| format!("{e:?}"))?;
+        let ticket = driver.start(o.step, o.reservation).map_err(|e| format!("{e:?}"))?;
+        driver.request_stop(ticket);
+        assert_eq!(driver.poll(ticket), Poll::Unknown);
+        assert!(recovery.drain(ticket).map_err(|e| format!("{e:?}"))?);
+        assert!(recovery.drain(ticket).map_err(|e| format!("{e:?}"))?);
+        assert!(dispatched.borrow().iter().all(|i| matches!(i, Intent::Stop { .. })));
+        assert_eq!(driver.start(o.step, d(99)), Err(StartError::Unknown));
+        Ok(())
+    }
+
     #[test]
     fn revoked_authority_dispatches_only_stop_intents() -> Result<(), String> {
         let dir = root()?;
