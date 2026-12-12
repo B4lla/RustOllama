@@ -44,7 +44,7 @@ enum Outcome{Accepted,Rejected,Failed,Blocked,Cancelled}
 #[derive(Deserialize)]
 #[serde(rename_all="snake_case")]
 enum Process{SupervisorPresent,WorkerPresent,ExitedWithoutResult,OperatorAttestedExit,Unverified}
-#[derive(Deserialize,PartialEq,Eq)]
+#[derive(Clone,Copy,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
 enum Source{DispatchIntent,TaskReceipt,Archive}
 #[derive(Deserialize)]
@@ -57,7 +57,7 @@ impl Task{
     fn valid(&self,archived:bool)->bool{
         ai_ipc::delegation::valid_task_id(&self.task)&&ai_ipc::delegation::valid_task_id(&self.agent)
         &&(archived==(self.source==Source::Archive))
-        &&if self.source==Source::DispatchIntent{self.outcome.is_none()&&self.reported_tokens.is_none()&&self.resources.is_none()}else{self.outcome.is_some()&&self.process.is_none()}
+        &&(if self.source==Source::DispatchIntent{self.outcome.is_none()&&self.reported_tokens.is_none()&&self.resources.is_none()}else{self.outcome.is_some()&&self.process.is_none()})
         &&self.resources.as_ref().is_none_or(|r|r.user_cpu_us.checked_add(r.system_cpu_us).is_some()&&r.peak_rss_bytes>0&&r.peak_rss_bytes%1024==0)
     }
 }
@@ -159,6 +159,20 @@ mod tests{
         let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--agent-status".into(),dir.path().join("data").into_os_string(),dir.path().join("catalog").into_os_string(),"chat".into()])?else{panic!("missing config")};
         assert!(matches!(run(c,Query::Index(None),&AtomicBool::new(true)),Err(Failure::Cancelled)));
         assert!(args(&Query::Run("0".repeat(64))).is_err());Ok(())
+    }
+    #[test]fn task_projection_rejects_mismatched_terminal_and_scope_key()->io::Result<()>{
+        let chat=ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?;
+        let key="a".repeat(64);
+        let mut raw=serde_json::json!({"view":"run","version":1,"run":{
+            "run_key":key,"run":"r","fully_archived":false,"recorded_tasks":1,"terminal_tasks":0,
+            "tasks":[{"task":"t","agent":"a","node":null,"token_budget":10,"reported_tokens":null,
+                "outcome":null,"process":"unverified","source":"dispatch_intent"}]}});
+        let query=Query::Run("a".repeat(64));
+        let snap=parse(chat.clone(),&query,&raw.to_string()).map_err(|_|io::Error::other("detail"))?;
+        assert!(snap.lines(Locale::En,None,0).join(" ").contains("No terminal receipt"));
+        assert!(parse(chat.clone(),&Query::Run("b".repeat(64)),&raw.to_string()).is_err());
+        raw["run"]["tasks"][0]["outcome"]=serde_json::json!("accepted");
+        assert!(parse(chat,&query,&raw.to_string()).is_err());Ok(())
     }
     #[test]fn strict_index_and_no_terminal_inference()->io::Result<()>{
         let chat=ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?;
