@@ -137,3 +137,15 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features download-rev
 ```
 
 - Synchronized #30 schema-18 head `5a5e01cb7cd7a463fb9c398e6399047be8c901ba` via `66a6d91` (23 base paths, one divergent storage file reconciled). F01 migrations 15–18 add model/workspace revisions, scheduler metadata, question broker metadata and tool authority journal. Canonical migration code retained with both offline review exports. This is schema integration, not proof that the IPC handlers or GUI writes exist. No migration executed.
+
+## F01 question and tool-intent history
+- Existing Linux `offline-db` now reads schema-17/18 metadata through the same existing-only read lease. Owner UID, exact nondeleted conversation, logical session and matching run-session binding checked. Canonical question/tool integrity queries reused. 15 rows plus lookahead, ordered keyset cursors; independent observations, no full snapshot guarantee across pages.
+- Chat: saved questions, recorded pending questions, saved tool intents, recorded pending tool intents. Select a row to read answer-version or call-event history; includes recorded deadlines, blocker count, approval decision/expiry and evidence presence only. No raw spec/answer, actor, args, targets, evidence hashes, idempotency keys, effective policy calculation or credentials. Pending is stored state, not actionable or live. A recorded approval is not current authority. No answer form or approve/deny/resume controls until canonical authenticated product operations exist.
+- Requests use the selected displayed chat, not a silent fallback to the startup chat when a different conversation is displayed; returning to history preserves that conversation. Tests written for 17+1 scoped rows, pending filtering, answer completion, unknown dispatch outcome and cross-chat denial; UI scope/selection and revision tests. No execution/compilation/CI.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::authority_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```

@@ -233,6 +233,61 @@ mod tests{
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
     #[tokio::test]
+    async fn authority_history_is_conversation_bound_and_paginated()->Result<()>{
+        use ai_domain::{CorrelationId,Origin,RunEvent,RunEventInput,RunId,RunState,Version};
+        use authority::{Query,View,QuestionState,CallState};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        let other=ConversationId::parse("other").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;
+        for (chat,s,r) in [(&c,"s","r"),(&other,"s2","r2")]{
+            let session=SessionId::parse(s).map_err(|_|StoreError::Integrity)?;
+            db.create_conversation(uid,chat,1).await?;db.create_session(uid,&session,2).await?;
+            let event=RunEvent::new(RunEventInput{owner:owner.clone(),run:RunId::parse(r).map_err(|_|StoreError::Integrity)?,
+                correlation:CorrelationId::parse("corr").map_err(|_|StoreError::Integrity)?,created_ms:3,timestamp_ms:4,
+                sequence:1,version:Version::V1,origin:Origin::Local,state:RunState::Queued}).map_err(|_|StoreError::Integrity)?;
+            db.append_session_start(uid,&session,&event).await?;
+        }
+        sqlx::query("INSERT INTO cas_blob(hash,bytes,committed_ms) VALUES(?,10,5)").bind(vec![1u8;32]).execute(&db.pool).await?;
+        for (session,run) in [("s","r"),("s2","r2")]{
+            sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms) VALUES('owner',3,?,'artifact','spec',?,5)")
+                .bind(session).bind(vec![1u8;32]).execute(&db.pool).await?;
+            for i in 0..if session=="s"{17}else{1}{
+                let q=format!("{session}-q-{i:02}");let call=format!("{session}-call-{i:02}");
+                sqlx::query("INSERT INTO question_request(owner_id,question_id,run_id,session_id,spec_ref,spec_hash,created_ms,expires_ms,updated_ms) VALUES('owner',?,?,?,'spec',?,6,100,6)")
+                    .bind(&q).bind(run).bind(session).bind(vec![1u8;32]).execute(&db.pool).await?;
+                sqlx::query("INSERT INTO tool_call_intent(owner_id,call_id,run_id,session_id,idempotency_key,tool_id,action,schema_hash,args_hash,target_hash,effective_policy_hash,created_ms,deadline_ms) VALUES('owner',?,?,?,?, 'tool','read',?,?,?, ?,6,100)")
+                    .bind(&call).bind(run).bind(session).bind(&call).bind(vec![2u8;32]).bind(vec![3u8;32]).bind(vec![4u8;32]).bind(vec![5u8;32]).execute(&db.pool).await?;
+            }
+        }
+        sqlx::query("INSERT INTO question_blocker VALUES('owner','s-q-00','task')").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO question_answer(owner_id,question_id,session_id,version,idempotency_key,answer_ref,answer_hash,answered_ms,complete) VALUES('owner','s-q-00','s',1,'answer-1','spec',?,7,1)")
+            .bind(vec![1u8;32]).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO tool_approval VALUES('owner','approval','s-call-00','operator','approved',7,90)").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO tool_call_event(owner_id,call_id,seq,state,recorded_ms,approval_id) VALUES('owner','s-call-00',1,'dispatch_intent',8,'approval')").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO tool_call_event(owner_id,call_id,seq,state,recorded_ms) VALUES('owner','s-call-00',2,'unknown',9)").execute(&db.pool).await?;
+        db.close().await;
+        let OfflineSnapshot::Authority{view:View::Questions{rows,next:Some(next),..},..}=review_existing(dir.path(),OfflineRequest::Authority{chat:c.clone(),query:Query::Questions{pending_only:false,after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),15);assert_eq!(next,"s-q-14");assert_eq!(rows[0].state,QuestionState::Answered);assert_eq!(rows[0].blockers,1);
+        let OfflineSnapshot::Authority{view:View::Questions{rows,next,..},..}=review_existing(dir.path(),OfflineRequest::Authority{chat:c.clone(),query:Query::Questions{pending_only:false,after:Some(next)}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::Authority{view:View::Questions{rows,..},..}=review_existing(dir.path(),OfflineRequest::Authority{chat:c.clone(),query:Query::Questions{pending_only:true,after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows[0].id,"s-q-01");
+        let OfflineSnapshot::Authority{view:View::Answers{question,rows,..},..}=review_existing(dir.path(),OfflineRequest::Authority{chat:c.clone(),query:Query::Answers{question:"s-q-00".into(),after:0}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(question.complete);assert_eq!(rows.len(),1);assert!(rows[0].complete);
+        let OfflineSnapshot::Authority{view:View::Events{call,rows,..},..}=review_existing(dir.path(),OfflineRequest::Authority{chat:c.clone(),query:Query::Events{call:"s-call-00".into(),after:0}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(call.state,CallState::Unknown);assert_eq!(rows.len(),2);assert!(rows[0].approval_recorded);assert!(!rows[1].evidence_recorded);
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Authority{chat:other.clone(),query:Query::Answers{question:"s-q-00".into(),after:0}}).await,Err(StoreError::HistoryUnavailable)));
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Authority{chat:other,query:Query::Events{call:"s-call-00".into(),after:0}}).await,Err(StoreError::HistoryUnavailable)));
+        Instance::open(dir.path()).await?.close().await;Ok(())
+    }
+    #[tokio::test]
     async fn standalone_cache_reader_preserves_bytes_and_checks_owner()->Result<()>{
         use crate::marketplace_cache::{Cache,Kind,payload_digest};
         use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode}};

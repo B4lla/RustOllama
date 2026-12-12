@@ -115,14 +115,14 @@ pub(super) async fn read(db:&Instance,uid:u32,chat:&ConversationId,query:Query)-
     match query{
         Query::Questions{pending_only,after}=>{
             let sql=format!("{Q} AND q.question_id>?3 AND (?4=0 OR q.state='pending') ORDER BY q.question_id LIMIT 16");
-            let raw:Vec<QRow>=sqlx::query_as(&sql).bind(uid).bind(chat).bind(cursor(after.as_deref())?).bind(i64::from(pending_only)).fetch_all(&db.pool).await?;
+            let raw:Vec<QRow>=sqlx::query_as(&sql).bind(uid).bind(chat).bind(cursor(after.as_deref())?).bind(if pending_only{1_i64}else{0_i64}).fetch_all(&db.pool).await?;
             let rows=raw.into_iter().map(question).collect::<Result<Vec<_>>>()?;
             let(rows,next)=page(rows,|r|r.id.clone(),after)?;
             Ok(View::Questions{pending_only,rows,next})
         }
         Query::Calls{pending_only,after}=>{
             let sql=format!("{C} AND i.call_id>?3 AND (?4=0 OR t.state='pending') ORDER BY i.call_id LIMIT 16");
-            let raw:Vec<CRow>=sqlx::query_as(&sql).bind(uid).bind(chat).bind(cursor(after.as_deref())?).bind(i64::from(pending_only)).fetch_all(&db.pool).await?;
+            let raw:Vec<CRow>=sqlx::query_as(&sql).bind(uid).bind(chat).bind(cursor(after.as_deref())?).bind(if pending_only{1_i64}else{0_i64}).fetch_all(&db.pool).await?;
             let rows=raw.into_iter().map(call).collect::<Result<Vec<_>>>()?;
             let(rows,next)=page(rows,|r|r.id.clone(),after)?;
             Ok(View::Calls{pending_only,rows,next})

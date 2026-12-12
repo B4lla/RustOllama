@@ -305,6 +305,16 @@ impl View{
         use ai_persistence::{OfflineRequest,offline_authority::Query};
         let config=self.db.as_ref()?;
         match c{
+            Command::Read if p==Panel::Chat=>{
+                // Return from an authority view to its own conversation,
+                // rather than silently reopening the startup conversation.
+                if let Some(s)=self.db_snapshot(p){
+                    if let Some(chat)=crate::db_review::authority_chat(s){
+                        return Some(OfflineRequest::Chat{chat:chat.clone(),after:0});
+                    }
+                }
+                config.request(p)
+            }
             Command::Read=>config.request(p),
             Command::DbCatalog if p==Panel::Chat=>Some(OfflineRequest::Conversations{after:None}),
             Command::DbNext if matches!(p,Panel::Chat|Panel::Library|Panel::Providers)=>crate::db_review::next(self.db_snapshot(p)?),
@@ -1156,6 +1166,28 @@ mod tests{
         }
         assert!(v.action(Panel::Providers,Command::MarketRead).is_none());
         assert!(!v.apply(Panel::Studio,1,Command::MarketRead).0);Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn authority_selection_does_not_change_conversation_or_enable_consent()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,OfflineRequest,offline_authority::{View as AuthorityView,Query,Question,QuestionState}};
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::db_review::split_startup_args(vec!["fixtures".into(),"--offline-db".into(),
+            dir.path().as_os_str().to_owned(),"w".into(),"startup".into(),"0".into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_db(config);
+        let chat=ConversationId::parse("selected").map_err(|_|io::Error::other("chat"))?;
+        let q=Question{id:"q".into(),run:ai_domain::RunId::parse("r").map_err(|_|io::Error::other("run"))?,
+            session:ai_domain::SessionId::parse("s").map_err(|_|io::Error::other("session"))?,created_ms:1,updated_ms:1,
+            expires_ms:Some(2),state:QuestionState::Pending,answer_versions:0,complete:false,blockers:1};
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Authority{chat:chat.clone(),
+            view:AuthorityView::Questions{pending_only:true,rows:vec![q],next:Some("q".into())}}))));
+        assert!(v.action(Panel::Chat,Command::DbAuthorityDetail).is_none());
+        assert!(v.apply(Panel::Chat,0,Command::DbSelectNext).0);
+        assert!(matches!(v.db_request(Panel::Chat,Command::DbAuthorityDetail),Some(OfflineRequest::Authority{chat:c,query:Query::Answers{question,after:0}}) if c==chat&&question=="q"));
+        assert!(matches!(v.db_request(Panel::Chat,Command::DbToolCalls),Some(OfflineRequest::Authority{chat:c,query:Query::Calls{pending_only:false,..}}) if c==chat));
+        assert!(matches!(v.db_request(Panel::Chat,Command::Read),Some(OfflineRequest::Chat{chat:c,after:0}) if c==chat));
+        assert!(v.action(Panel::Chat,Command::Apply).is_none());
+        assert!(v.action(Panel::Library,Command::DbAuthorityDetail).is_none());
+        v.navigate(Panel::Chat,Panel::Library);assert!(v.result.is_none());assert!(v.db_selected.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
