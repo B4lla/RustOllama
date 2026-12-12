@@ -8,6 +8,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+pub mod telemetry;
+
 const PLAN: &str = "f24-launch-plan.json";
 const ISSUED: &str = "f24-launch-issued.json";
 const ENTERED: &str = "f24-launch-entered.json";
@@ -208,7 +210,7 @@ fn can_enter(issued: bool, entered: bool, stopped: bool) -> bool { issued && !en
 
 /// Only an instance owner holding the F20 admission lease may construct this
 /// object; keep it in that host for the lifetime of the attempt.
-pub struct Launcher { root: Root, dir: PathBuf, bound: Bound, fresh: bool }
+pub struct Launcher { root: Root, dir: PathBuf, bound: Bound, fresh: bool, child_pid: Option<u32> }
 impl Launcher {
     /// Prepare a single immutable launch review after the exclusive cgroup
     /// is bound. Does not launch anything. No runtime can execute until the
@@ -226,14 +228,14 @@ impl Launcher {
         let _lock = lock(&target.dir, true)?;
         let plan = Plan { version: 1, bound: bound.clone(), review };
         write(&target.dir, PLAN, &plan)?;
-        Ok(Self { root, dir: target.dir, bound, fresh: true })
+        Ok(Self { root, dir: target.dir, bound, fresh: true, child_pid: None })
     }
     /// Reopen solely for fencing; an old issued marker is never retried.
     fn reopen(root: Root, dir: PathBuf, bound: Bound) -> Result<Self, Error> {
         let _lock = lock(&dir, false)?;
         load(&dir, &bound)?;
         root.group(&bound.custody)?;
-        Ok(Self { root, dir, bound, fresh: false })
+        Ok(Self { root, dir, bound, fresh: false, child_pid: None })
     }
     pub fn participant(&self) -> Participant { self.bound.custody.participant }
 
@@ -266,6 +268,7 @@ impl Launcher {
             .env_clear().current_dir("/")
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn()?;
+        self.child_pid = Some(child.id());
         Ok(child)
     }
 

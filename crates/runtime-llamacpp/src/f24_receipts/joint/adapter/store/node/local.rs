@@ -4,7 +4,7 @@
 //! remain the trusted backend. No duplicated accounting or fake telemetry.
 use super::*;
 use crate::rpc_store::f24::linux_cgroup::{
-    Root, LocalAbsence, launcher::{Launcher, Review},
+    Root, LocalAbsence, launcher::{Launcher, Review, telemetry::Sample},
 };
 use std::{path::PathBuf, process::Child};
 
@@ -17,6 +17,14 @@ pub trait Backend: NodeService {
     /// Register the actual child for monitoring. PID is NOT readiness or
     /// absence evidence. Backend must not spawn another process here.
     fn local_spawned(&mut self, b: Binding, p: Participant, pid: u32) -> bool;
+    /// Authenticate model/runtime readiness independently of kernel process
+    /// identity. Sample is local evidence, not proof of serving requests.
+    /// Implementations must not substitute a remote self-assertion.
+    fn verify_local_ready(&mut self, _b: Binding, _ready: &crate::rpc_supervisor::Ready,
+        _sample: &Sample) -> bool { false }
+    /// Receive actual cgroup metrics associated with the exact owned process.
+    /// Default deny: no heartbeat from unimplemented telemetry authority.
+    fn accept_local_sample(&mut self, _b: Binding, _sample: &Sample) -> bool { false }
     /// Physical local reservation authority (not F21 Ledger release).
     /// Must be idempotent and authenticate the exact kernel-backed proof.
     fn release_local(&mut self, b: Binding, proof: &LocalAbsence) -> Option<Digest>;
@@ -26,6 +34,7 @@ struct Attempt {
     binding: Binding,
     launcher: Launcher,
     child: Option<Child>,
+    sample: Option<Sample>,
     stopping: bool,
     absence: Option<Absence>,
     terminal: bool,
@@ -134,7 +143,7 @@ impl<S: Backend> NodeService for LocalService<S> {
         }
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
         let launcher = Launcher::prepare(target, root, review).map_err(|_| DispatchUnconfirmed)?;
-        self.active = Some(Attempt { binding: b, launcher, child: None, stopping: false,
+        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, stopping: false,
             absence: None, terminal: false });
         Ok((peer, receipt))
     }
@@ -201,6 +210,47 @@ impl<S: Backend> NodeService for LocalService<S> {
         // absence. Ready, telemetry, placement and quality remain independent.
         if matches!(&event, Some(HostEvent::Lifecycle(Event::Absent(x))) if x.fence.node == p.fence.node) {
             return Err(DispatchUnconfirmed);
+        }
+        // Never translate PID existence into readiness or heartbeats. Require
+        // a fresh kernel sample in the owned child, then independent backend
+        // acceptance. Replace only process identity in Ready; preserve the
+        // authenticated workload/protocol evidence and supervisor checks.
+        let local_ready = matches!(&event, Some(HostEvent::Lifecycle(Event::Ready(r)))
+            if r.fence.node == p.fence.node);
+        let local_pulse = matches!(&event, Some(HostEvent::Lifecycle(Event::Heartbeat(r)))
+            if r.fence.node == p.fence.node);
+        if local_ready || local_pulse {
+            if a.stopping || !matches!(n.state, NodeState::Starting | NodeState::Ready) {
+                return Err(DispatchUnconfirmed);
+            }
+            let child = a.child.as_mut().ok_or(DispatchUnconfirmed)?;
+            let now = self.backend.clock();
+            let sample = a.launcher.sample(child, now).map_err(|_| DispatchUnconfirmed)?
+                .ok_or(DispatchUnconfirmed)?;
+            if a.sample.as_ref().is_some_and(|previous| !sample.follows(previous))
+                || !self.backend.accept_local_sample(b, &sample) {
+                return Err(DispatchUnconfirmed);
+            }
+            match event {
+                Some(HostEvent::Lifecycle(Event::Ready(mut ready))) => {
+                if ready.fence != p.fence || ready.reservation != p.reservation
+                    || ready.data.is_some() || ready.data_ready_evidence.is_some()
+                    || !self.backend.verify_local_ready(b, &ready, &sample) {
+                    return Err(DispatchUnconfirmed);
+                }
+                ready.process_evidence = sample.process_evidence();
+                a.sample = Some(sample);
+                return Ok(Some(HostEvent::Lifecycle(Event::Ready(ready))));
+                }
+                Some(HostEvent::Lifecycle(Event::Heartbeat(pulse))) => {
+                if pulse.fence != p.fence || pulse.sequence <= n.sequence {
+                    return Err(DispatchUnconfirmed);
+                }
+                a.sample = Some(sample);
+                return Ok(Some(HostEvent::Lifecycle(Event::Heartbeat(pulse))));
+                }
+                _ => return Err(DispatchUnconfirmed),
+            }
         }
         Ok(event)
     }
