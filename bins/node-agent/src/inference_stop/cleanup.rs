@@ -176,6 +176,11 @@ pub fn compose_absence(
 }
 
 #[cfg(test)]
+pub(super) fn fixture_process_closed(participant: Participant) -> ProcessClosed {
+    ProcessClosed { participant, evidence: [9; 32] }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

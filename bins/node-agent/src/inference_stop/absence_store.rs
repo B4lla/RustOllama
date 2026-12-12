@@ -59,6 +59,39 @@ pub struct ReservationPolicy {
     pub review: Hash,
 }
 
+impl ReservationPolicy {
+    /// Convert only explicitly reviewed, fresh F20 budgets for one node.
+    /// Pool IDs must denote distinct physical allocation domains.
+    pub fn from_reviewed_budgets(
+        node: u64, max_active: usize,
+        budgets: &[ai_runtime_llamacpp::placement_search::Budget],
+        now: u64, max_age: u64,
+    ) -> Result<Self, Error> {
+        if node == 0 || max_active == 0 || max_active > MAX_ENTRIES || max_age == 0
+            || budgets.is_empty() || budgets.len() > MAX_POOLS
+        { return Err(Error::Binding); }
+        let mut ordered = budgets.to_vec();
+        ordered.sort_by_key(|b| b.pool);
+        let mut pools = Vec::with_capacity(ordered.len());
+        let mut h = Sha256::new();
+        h.update(b"rustollama.f23.reservation-budget-review.v1");
+        h.update(node.to_be_bytes());
+        h.update((max_active as u64).to_be_bytes());
+        for b in ordered {
+            if b.node != node || b.pool == 0 || b.available_bytes == 0 || b.evidence == [0; 32]
+                || b.observed_at == 0 || !now.checked_sub(b.observed_at).is_some_and(|age| age <= max_age)
+            { return Err(Error::Binding); }
+            pools.push(PoolBytes { pool: b.pool, bytes: b.available_bytes });
+            h.update(b.pool.to_be_bytes());
+            h.update(b.available_bytes.to_be_bytes());
+            h.update(b.observed_at.to_be_bytes());
+            h.update(b.evidence);
+        }
+        if !valid_pools(&pools) { return Err(Error::Binding); }
+        Ok(Self { node, max_active, pools, review: h.finalize().into() })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservationStatus {
     pub held: usize,
@@ -242,6 +275,14 @@ impl Store {
         Ok(Self { root, uid, saved, poisoned: false, recovering: true, _lease: lease })
     }
 
+    /// Product callers must not silently recover a legacy/unmanaged store
+    /// or accept a different reviewed capacity configuration.
+    pub fn recover_managed(root: &Path, identity: Identity, expected: &ReservationPolicy) -> Result<Self, Error> {
+        let store = Self::recover(root, identity)?;
+        if store.saved.policy.as_ref() != Some(expected) { return Err(Error::Binding); }
+        Ok(store)
+    }
+
     fn healthy(&self) -> Result<(), Error> {
         if self.poisoned { Err(Error::Recovery) } else { Ok(()) }
     }
@@ -392,6 +433,58 @@ mod tests {
     use super::*;
     use ai_runtime_llamacpp::rpc_supervisor::{Fence, RunId};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reviewed_budgets_reject_stale_duplicate_and_foreign_node() {
+        use ai_runtime_llamacpp::placement_search::Budget;
+        let b = Budget { pool: 1, node: 2, available_bytes: 100, evidence: [1; 32], observed_at: 10 };
+        assert!(ReservationPolicy::from_reviewed_budgets(2, 1, &[b], 20, 10).is_ok());
+        assert!(ReservationPolicy::from_reviewed_budgets(2, 1, &[b], 21, 10).is_err());
+        assert!(ReservationPolicy::from_reviewed_budgets(3, 1, &[b], 20, 10).is_err());
+        assert!(ReservationPolicy::from_reviewed_budgets(2, 1, &[b, b], 20, 10).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn managed_capacity_is_held_until_exact_durable_release() {
+        let root = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture"));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|_| panic!("permissions"));
+        let identity = Identity { installation: [1; 32], node: [2; 32], coordinator: [3; 32], worker: [4; 32] };
+        let policy = ReservationPolicy { node: 2, max_active: 2, pools: vec![PoolBytes { pool: 1, bytes: 100 }], review: [8; 32] };
+        let p = Participant {
+            fence: Fence { run: RunId { incarnation: 1, job: 1 }, node: 2, peer_epoch: 3, generation: 4 },
+            reservation: [5; 32], expires_at: 100, data: None,
+        };
+        let q = Participant { fence: Fence { generation: 5, ..p.fence }, reservation: [6; 32], expires_at: 300, ..p };
+        let allocation = vec![PoolBytes { pool: 1, bytes: 70 }];
+        let mut store = Store::provision_managed(root.path(), identity, policy.clone(), true)
+            .unwrap_or_else(|_| panic!("provision"));
+        assert!(store.register(p).is_err());
+        assert!(store.reserve(p, allocation.clone(), 10).is_ok());
+        assert!(store.reserve(q, allocation.clone(), 110).is_err());
+        assert_eq!(store.reservation_status().ok(), Some(ReservationStatus { held: 1, pools: allocation.clone() }));
+        let a = Absence { fence: p.fence, reservation: p.reservation, data: None,
+            process_absence: [9; 32], data_closed: None, reservation_release: [10; 32] };
+        assert!(store.record(p, a).is_err());
+        drop(store);
+        let mut store = Store::recover_managed(root.path(), identity, &policy)
+            .unwrap_or_else(|_| panic!("recover"));
+        assert!(store.enable_managed_after_recovery(true).is_err());
+        assert!(store.reserve(q, allocation.clone(), 110).is_err());
+        let wrong = super::super::cleanup::fixture_process_closed(q);
+        assert!(store.release_reserved(p, &wrong, None).is_err());
+        let closed = super::super::cleanup::fixture_process_closed(p);
+        let receipt = store.release_reserved(p, &closed, None).unwrap_or_else(|_| panic!("release"));
+        assert_eq!(store.release_reserved(p, &closed, None).ok(), Some(receipt));
+        assert_eq!(store.reservation_status().ok(), Some(ReservationStatus { held: 0, pools: vec![PoolBytes { pool: 1, bytes: 0 }] }));
+        drop(store);
+        let mut store = Store::recover_managed(root.path(), identity, &policy).unwrap_or_else(|_| panic!("recover"));
+        assert_eq!(store.receipt(p).ok(), Some(Some(receipt)));
+        assert!(store.enable_managed_after_recovery(false).is_err());
+        assert!(store.enable_managed_after_recovery(true).is_ok());
+        assert!(store.reserve(Participant { expires_at: 300, ..p }, allocation.clone(), 110).is_err());
+        assert!(store.reserve(q, allocation, 110).is_ok());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn immutable_receipt_and_consumed_challenge_survive_restart() {
