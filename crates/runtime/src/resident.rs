@@ -73,6 +73,7 @@ impl Memory {
             && match key.backend {
                 BackendRequest::Cpu => self.vram == 0,
                 BackendRequest::Cuda => self.vram > 0,
+                BackendRequest::Vulkan => false,
             }
     }
     fn covers(self, measured: Self) -> bool {
