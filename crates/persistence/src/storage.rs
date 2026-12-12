@@ -1126,5 +1126,7 @@ mod offline_review;
 pub use offline_review::{OfflineRequest, OfflineSnapshot, review_existing, review_marketplace_cache};
 #[cfg(target_os = "linux")]
 pub use offline_review::authority as offline_authority;
+#[cfg(target_os = "linux")]
+pub use offline_review::providers as offline_providers;
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use offline_review::OfflineProjectReview;

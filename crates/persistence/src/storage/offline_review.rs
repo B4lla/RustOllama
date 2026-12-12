@@ -6,6 +6,7 @@ use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectR
 use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
 use std::path::Path;
 pub mod authority;
+pub mod providers;
 
 /// Inspect only an explicitly chosen standalone cache snapshot. The owner
 /// digest identifies the cache namespace; it is not F01 authentication.
@@ -50,6 +51,7 @@ pub enum OfflineRequest {
     Projects{workspace:WorkspaceId,after:Option<ProjectId>},
     Sessions{after:Option<SessionId>},
     Authority{chat:ConversationId,query:authority::Query},
+    Providers{query:providers::Query},
     Preferences{scope:PreferenceScope},
 }
 // No Debug: messages may contain private content.
@@ -61,6 +63,7 @@ pub enum OfflineSnapshot {
     Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,next:Option<ProjectId>},
     Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
     Authority{chat:ConversationId,view:authority::View},
+    Providers{view:providers::View},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
@@ -142,6 +145,7 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
                 Ok(OfflineSnapshot::Sessions{after,records,next})
             }
+            OfflineRequest::Providers{query}=>Ok(OfflineSnapshot::Providers{view:providers::read(&db,uid,query).await?}),
             OfflineRequest::Authority{chat,query}=>{
                 let view=authority::read(&db,uid,&chat,query).await?;
                 Ok(OfflineSnapshot::Authority{chat,view})
