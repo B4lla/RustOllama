@@ -104,3 +104,34 @@ async fn explicit_v6_upgrade_preserves_conversation() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn browser_scope_is_authoritative_live_and_project_bound() -> TestResult {
+    use ai_domain::{ProjectId, WorkspaceId};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let chat = ConversationId::parse("chat")?;
+    let unbound = ConversationId::parse("unbound")?;
+    let workspace = WorkspaceId::parse("workspace")?;
+    let project = ProjectId::parse("project")?;
+    let session = SessionId::parse("session")?;
+    let unbound_session = SessionId::parse("unbound-session")?;
+    db.bind_local_owner(42, &owner).await?;
+    db.create_workspace(42, &workspace).await?;
+    db.create_project(42, &project, &workspace).await?;
+    db.create_conversation(42, &chat, 100).await?;
+    db.create_conversation(42, &unbound, 100).await?;
+    db.bind_conversation_project(42, &chat, &project).await?;
+    db.create_session(42, &session, &chat, 101).await?;
+    db.create_session(42, &unbound_session, &unbound, 101).await?;
+    let row = db.browser_session_scope(42, &session).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!((row.owner,row.conversation,row.workspace,row.project,row.session),
+        (owner,chat,workspace,project,session.clone()));
+    assert!(db.browser_session_scope(43, &session).await?.is_none());
+    assert!(db.browser_session_scope(42, &unbound_session).await?.is_none());
+    db.close_session(42, &session, 102).await?;
+    assert!(db.browser_session_scope(42, &session).await?.is_none());
+    db.close().await;
+    Ok(())
+}

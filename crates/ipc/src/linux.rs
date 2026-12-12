@@ -14,6 +14,7 @@ use tokio::{
 };
 
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
+pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -130,8 +131,17 @@ impl Listener {
     /// Call while holding the existing database directory lease. Never unlink
     /// an occupied path, including stale sockets after a hard crash.
     pub fn bind(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, SOCKET_NAME)
+    }
+
+    /// Separate endpoint; never negotiate browser mutations on diagnostic IPC.
+    pub fn bind_browser(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, BROWSER_SOCKET_NAME)
+    }
+
+    fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
-        let path = checked_directory(dir)?.join(SOCKET_NAME);
+        let path = checked_directory(dir)?.join(name);
         let socket = UnixListener::bind(&path)?;
         let meta = fs::symlink_metadata(&path)?;
         let listener = Self {
@@ -232,4 +242,36 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
     })
     .await
     .map_err(|_| ControlError::Timeout)?
+}
+
+/// One authenticated browser request, with a separate bounded protocol.
+/// No approval, runtime controls, or external network operation in this API.
+pub async fn browser_session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
+where
+    F: FnOnce(u32, crate::browser::Request) -> Fut,
+    Fut: Future<Output = crate::browser::Reply>,
+{
+    let uid = peer.uid();
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let request = crate::browser::receive_request(&mut stream).await?;
+        let expected = request.sequence;
+        let reply = dispatch(uid, request).await;
+        crate::browser::validate_reply(expected, &reply)?;
+        crate::browser::send_reply(&mut stream, &reply).await
+    }).await.map_err(|_| ControlError::Timeout)?
+}
+
+pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Result<crate::browser::Reply, ControlError> {
+    timeout(SESSION_DEADLINE, async {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(BROWSER_SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        crate::browser::send_request(&mut stream, &request).await?;
+        let reply = crate::browser::receive_reply(&mut stream).await?;
+        crate::browser::validate_reply(request.sequence, &reply)?;
+        Ok(reply)
+    }).await.map_err(|_| ControlError::Timeout)?
 }
