@@ -266,7 +266,7 @@ async fn terminal_job_absence_and_stale_quarantine_are_not_clear() -> TestResult
 }
 
 #[tokio::test]
-async fn exact_pending_quarantine_is_expected_but_unrelated_terminal_is_not() -> TestResult {
+async fn operator_cancellation_cannot_impersonate_restore_quarantine() -> TestResult {
     let a = private_dir()?;
     let b = private_dir()?;
     let mut current = Instance::initialize(a.path()).await?;
@@ -279,8 +279,9 @@ async fn exact_pending_quarantine_is_expected_but_unrelated_terminal_is_not() ->
     candidate.queue_check_job(&job, 100).await?;
     candidate.cancel_check_job(&job, 100).await?;
     let report = current.audit_restore_candidate(&mut candidate).await?;
-    assert_eq!(report.job_terminal_mismatches, 0);
-    assert!(report.metadata_clear());
+    assert_eq!(report.job_terminal_mismatches, 1);
+    assert_eq!(report.job_history_mismatches, 1);
+    assert!(!report.metadata_clear());
     assert!(!report.restore_authorized());
     let unrelated = JobId::parse("unrelated")?;
     candidate.queue_check_job(&unrelated, 100).await?;
@@ -290,7 +291,7 @@ async fn exact_pending_quarantine_is_expected_but_unrelated_terminal_is_not() ->
             .audit_restore_candidate(&mut candidate)
             .await?
             .job_terminal_mismatches,
-        1
+        2
     );
     current.close().await;
     candidate.close().await;

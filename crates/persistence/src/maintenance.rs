@@ -902,6 +902,11 @@ fn decode_snapshot(row: SnapshotRow, at_ms: u64) -> Result<CheckQueueSnapshot> {
 /// Proven cancellation causes. Historical cancellations remain None.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckCancelReason { Operator, WindowExpired, RestoreQuarantine }
+impl CheckCancelReason {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Operator => "operator", Self::WindowExpired => "window_expired", Self::RestoreQuarantine => "restore_quarantine" }
+    }
+}
 impl Instance {
     pub async fn check_cancel_reason(&self, id: &JobId) -> Result<Option<CheckCancelReason>> {
         let row: Option<(String, Option<String>)> = sqlx::query_as(

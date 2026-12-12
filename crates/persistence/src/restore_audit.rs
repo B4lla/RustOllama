@@ -83,6 +83,7 @@ struct Inventory {
     preferences: BTreeSet<Preference>,
     pending: (i64, i64, i64, i64),
     jobs: BTreeMap<String, CheckJob>,
+    job_causes: BTreeMap<String, Option<String>>,
     runs: BTreeMap<String, RunProjection>,
     active_grant_ids: BTreeSet<Terminal>,
     run_history: BTreeMap<String, Vec<RunJournalEvent>>,
@@ -165,7 +166,7 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     {
         return Err(StoreError::Integrity);
     }
-    let job_rows: Vec<(String, String, i64, i64, Option<i64>)> =
+    let job_rows: Vec<(String, String, i64, i64, Option<i64>, Option<String>)> =
         sqlx::query_as(include_str!("../queries/restore_job_inventory.sql"))
             .bind(limit)
             .fetch_all(&mut *tx)
@@ -174,7 +175,9 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
         return Err(StoreError::RestoreAuditUnavailable);
     }
     let mut jobs = BTreeMap::new();
-    for (id, state, created, updated, started) in job_rows {
+    let mut job_causes = BTreeMap::new();
+    for (id, state, created, updated, started, cause) in job_rows {
+        if job_causes.insert(id.clone(), cause).is_some() { return Err(StoreError::Integrity); }
         if ai_domain::JobId::parse(&id).is_err() {
             return Err(StoreError::Integrity);
         }
@@ -313,6 +316,7 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
         preferences,
         pending,
         jobs,
+        job_causes,
         runs,
         active_grant_ids,
         run_history,
@@ -331,20 +335,18 @@ fn terminal(job: &CheckJob) -> bool {
 /// Compare terminal projections only. A matching quarantine transition is
 /// expected when the authority still records that exact pending projection.
 /// This is conservative metadata agreement, never proof of common lineage.
-fn job_terminal_mismatches(
-    current: &BTreeMap<String, CheckJob>,
-    candidate: &BTreeMap<String, CheckJob>,
-) -> usize {
-    let ids: BTreeSet<_> = current.keys().chain(candidate.keys()).collect();
+fn quarantine_cause(old: &CheckJob, new: &CheckJob, cause: Option<&str>) -> bool {
+    matches!((old.state, new.state, cause),
+        (CheckJobState::Queued, CheckJobState::Cancelled, Some("restore_quarantine")) |
+        (CheckJobState::Running, CheckJobState::Unknown, None))
+}
+fn job_terminal_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
+    let ids: BTreeSet<_> = current.jobs.keys().chain(candidate.jobs.keys()).collect();
     ids.into_iter()
-        .filter(|id| match (current.get(*id), candidate.get(*id)) {
-            (Some(a), Some(b)) if terminal(a) => a != b,
+        .filter(|id| match (current.jobs.get(*id), candidate.jobs.get(*id)) {
+            (Some(a), Some(b)) if terminal(a) => a != b || current.job_causes.get(*id) != candidate.job_causes.get(*id),
             (Some(a), Some(b)) if terminal(b) => {
-                let expected = matches!(
-                    (a.state, b.state),
-                    (CheckJobState::Queued, CheckJobState::Cancelled)
-                        | (CheckJobState::Running, CheckJobState::Unknown)
-                );
+                let expected = quarantine_cause(a, b, candidate.job_causes.get(*id).and_then(|v| v.as_deref()));
                 !expected
                     || a.created_ms != b.created_ms
                     || a.updated_ms != b.updated_ms
@@ -427,13 +429,9 @@ fn job_history_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
                 return true;
             };
             if a == b {
-                return old != new;
+                return old != new || current.job_causes.get(*id) != candidate.job_causes.get(*id);
             }
-            if !matches!(
-                (old.state, new.state),
-                (CheckJobState::Queued, CheckJobState::Cancelled)
-                    | (CheckJobState::Running, CheckJobState::Unknown)
-            ) || old.created_ms != new.created_ms
+            if !quarantine_cause(old, new, candidate.job_causes.get(*id).and_then(|v| v.as_deref())) || old.created_ms != new.created_ms
                 || old.updated_ms != new.updated_ms
                 || old.started_ms != new.started_ms
                 || b.len() != a.len() + 1
@@ -493,7 +491,7 @@ impl Instance {
                 .count(),
             active_grants: u64::try_from(grants).map_err(|_| StoreError::Integrity)?,
             pending_jobs: u64::try_from(jobs).map_err(|_| StoreError::Integrity)?,
-            job_terminal_mismatches: job_terminal_mismatches(&authority.jobs, &candidate.jobs),
+            job_terminal_mismatches: job_terminal_mismatches(&authority, &candidate),
             run_terminal_mismatches: run_terminal_mismatches(&authority.runs, &candidate.runs),
             run_history_mismatches: run_history_mismatches(&authority, &candidate),
             job_history_mismatches: job_history_mismatches(&authority, &candidate),

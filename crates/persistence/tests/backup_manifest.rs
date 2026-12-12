@@ -67,7 +67,7 @@ fn invalid_sizes_and_schema() {
         BackupManifest::new(13, huge, CasInventory::Included(db)),
         Err(ManifestError::SizeOverflow)
     );
-    for schema in [-1, 0, 11, 13] {
+    for schema in [-1, 0, 12, 14] {
         assert_eq!(
             BackupManifest::new(schema, db, CasInventory::VerifiedEmpty),
             Err(ManifestError::UnsupportedSchema)
@@ -153,7 +153,7 @@ fn parser_revalidates_semantics() -> TestResult {
     let base: Value = serde_json::from_slice(&fixture()?.to_lab_json()?)?;
     for (field, replacement, expected) in [
         ("version", json!(2), ManifestError::UnsupportedVersion),
-        ("sqlite_schema", json!(13), ManifestError::UnsupportedSchema),
+        ("sqlite_schema", json!(14), ManifestError::UnsupportedSchema),
         ("cas", json!("unknown"), ManifestError::UnknownCas),
     ] {
         let mut value = base.clone();
