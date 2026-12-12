@@ -25,7 +25,8 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 - [ ] #16: live authenticated browser lifecycle, actual WebView, navigation, model-context consent and policy-bound transport.
 - [x] F03: versioned model catalog, tagged/pinned filters, bounded pagination and selected complete SHA-256 verification with cancellation, separate from runtime admission.
 - [ ] #25 / #30: runtime/performance experiments and model execution status with physical receipts; no synthetic success.
-- [ ] Context/subagents: authenticated ledger, compact/resume and actual supervisor dispatch; no duplicate ledger.
+- [x] Context/subagents: F15 existing-only saved run/task status and F07 historical checkpoint item/event review under canonical F01 conversation scope.
+- [ ] Context/subagents: authenticated live ledger, compact/resume and actual supervisor dispatch; context storage schema remains a proposal, no duplicate ledger.
 - [ ] Terminal / editor / Git: authorized write and command paths with review and receipts; no automatic commit/push.
 - [ ] Notifications: event subscription, deduplication, persistence, reconnect, scoped errors.
 - [ ] ADR-001: compare toolkits, choose after acceptance rather than selecting implicitly.
@@ -102,3 +103,17 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /absolute/fixtures -
 ```
 
 - Synchronized #30 migration-13 head `a3bdccad84fa5f66a637c55b423618d07565ae06` with merge `47e086d`: 23 changed base paths, 2 shared persistence files reconciled by preserving canonical schema-13 storage and adding the existing offline review exports. Exact nonoverlapping tree changes checked; no migration actually run. Further F01 migration/authority work remains pending.
+
+## Saved delegation status and historical context checkpoint
+- Synced #30 restore-audit head `b633715` via `7efe697` (8 disjoint paths). F01 existing-only project lease now also resolves a conversation and active project, then rechecks scope before closing. F15 StatusQuery reads only an existing catalog and lock. No new journal/authority.
+- Opt-in Linux `agent-status` reuses ai-daemon's library StatusQuery under the F01 conversation lease. Explicit read, poll and cancel; 32 runs per index page, selection, 8 tasks per detail page. Typed projection checks query correlation, bounded rows, source/terminal status, duplicate tasks and resource accounting. CPU/RSS and reported tokens only when observed; no live progress, result bodies or launch. Planning review stays a separate source. This feature deliberately pulls in the existing daemon library; the default UI does not acquire that dependency.
+- Opt-in Linux `context-checkpoint` accepts an already saved F07 Record byte file with independently supplied revision and SHA-256, canonical F01 chat scope, existing private directory. The decoder uses historical declared binding/budget to validate structural consistency; does not treat them as current policy or a trusted live head. Returns only sanitized metadata, category counts, 8 items/events per UI page, historical before/after token counts, no recovered session or content/grants. Live tokenizer occupancy is unknown. No restore, undo, compaction, or context schema creation. No automatic file export or current checkpoint discovery; this is a historical review adapter, not the live context panel.
+- Controls are shared by GPUI and Floem and use revision-bound actions; changing panel clears snapshots and cancels pending operations. Existing plans remain separate and do not imply authority. Tests written; no compilation, tests or CI executed.
+
+```sh
+cargo test -p ai-persistence --features tool-scope offline_review
+cargo test -p ai-context-engine --test selection checkpoint_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features agent-status,context-checkpoint service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
+```

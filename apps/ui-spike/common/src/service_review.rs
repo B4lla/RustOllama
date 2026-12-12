@@ -979,6 +979,31 @@ mod tests{
         assert!(!v.apply(Panel::Models,0,Command::ModelVerify).0);
         assert!(!dir.path().join("model-store.lock").exists());Ok(())
     }
+    #[cfg(all(target_os="linux",feature="agent-status"))]
+    #[test]fn saved_agent_controls_do_not_grant_dispatch()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::agent_status::split_startup_args(vec!["fixtures".into(),"--agent-status".into(),dir.path().join("data").into_os_string(),dir.path().join("catalog").into_os_string(),"chat".into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_agent_status(config);
+        assert!(v.action(Panel::Agents,Command::AgentRead).is_some());
+        assert!(v.action(Panel::Agents,Command::Read).is_none());
+        assert!(v.action(Panel::Agents,Command::AgentDetail).is_none());
+        assert!(v.action(Panel::Agents,Command::Apply).is_none());
+        assert!(v.action(Panel::Chat,Command::AgentRead).is_none());
+        assert!(!v.apply(Panel::Agents,1,Command::AgentRead).0);Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    #[test]fn checkpoint_controls_do_not_grant_restore_or_compaction()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::context_checkpoint::split_startup_args(vec!["fixtures".into(),"--context-checkpoint".into(),
+            dir.path().join("data").into_os_string(),"chat".into(),dir.path().join("record").into_os_string(),"1".into(),"a".repeat(64).into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_context_checkpoint(config);
+        assert!(v.action(Panel::Context,Command::CheckpointRead).is_some());
+        assert!(v.action(Panel::Context,Command::CheckpointEvents).is_none());
+        assert!(v.action(Panel::Context,Command::Apply).is_none());
+        assert!(v.action(Panel::Context,Command::Read).is_none());
+        assert!(v.action(Panel::Agents,Command::CheckpointRead).is_none());
+        assert!(!v.apply(Panel::Context,1,Command::CheckpointRead).0);Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];

@@ -619,3 +619,24 @@ fn assembly_review_pins_rendered_prompt_and_count_evidence() {
         Err(c::Error::Stale)
     );
 }
+
+#[test]
+fn checkpoint_review_is_historical_scoped_and_digest_bound(){
+    use s::checkpoint::{review_checkpoint,Record};
+    let mut session=fixture();
+    count(&mut session,400);
+    let proposal=preview(&session,vec![exclude("old")],"review");
+    commit(&mut session,proposal,300);
+    let record=session.checkpoint(c::Activity::Idle).unwrap();
+    let view=review_checkpoint(&record,&scope("chat")).unwrap();
+    assert_eq!(view.items.len(),8);
+    assert!(view.items.iter().any(|r|r.id=="old"&&!r.active));
+    assert_eq!(view.events.len(),1);
+    assert_eq!(view.events[0].before_tokens,Some(400));
+    assert_eq!(view.events[0].after_tokens,300);
+    assert_eq!(view.panel.view.prompt,Observation::Unknown);
+    assert!(matches!(review_checkpoint(&record,&scope("another")),Err(c::Error::Protected)));
+    let mut bytes=record.as_bytes().to_vec();bytes.push(b' ');
+    let altered=Record::from_parts(record.head,bytes);
+    assert!(matches!(review_checkpoint(&altered,&scope("chat")),Err(c::Error::Stale)));
+}
