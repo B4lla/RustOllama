@@ -338,6 +338,18 @@ pub fn inspect(root: &Path) -> Result<LedgerSummary, Error> {
     })
 }
 
+/// Positive local registry observation, not remote absence. Only the ledger
+/// can construct this token; a consumed admission cannot be issued again.
+#[derive(Debug)]
+pub struct LocalGrantClosed {
+    participant: Participant,
+    evidence: Digest,
+}
+impl LocalGrantClosed {
+    pub fn participant(&self) -> Participant { self.participant }
+    pub fn evidence(&self) -> Digest { self.evidence }
+}
+
 /// Dedicated private directory (not the F20 supervisor journal directory).
 /// Route rotations append a fresh ID/review after old attempts are reconciled.
 /// Never delete or recreate this directory to reset replay tombstones.
@@ -491,6 +503,26 @@ impl Ledger {
             .find(|a| a.participant == participant).ok_or(Error::Denied)?;
         let grant = attempt.participant.data.ok_or(Error::Invalid)?.grant;
         self.registry.revoke_grant(grant).map_err(Error::Session)
+    }
+
+    /// Revoke the exact one-shot admission and observe its local session
+    /// registry after revocation. A recovered empty registry is NOT proof
+    /// of old OS effects having stopped. No release or receipt is recorded.
+    pub fn observe_local_grant_closed(&self, participant: Participant) -> Result<Option<LocalGrantClosed>, Error> {
+        self.live()?;
+        if self.recovering { return Err(Error::Recovery); }
+        let entry = self.saved.attempts.iter().find(|a| a.participant == participant && a.absence.is_none())
+            .ok_or(Error::Denied)?;
+        let grant = entry.participant.data.ok_or(Error::Invalid)?.grant;
+        self.registry.revoke_grant(grant).map_err(Error::Session)?;
+        if self.registry.is_active(grant).map_err(Error::Session)? {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&participant).map_err(|_| Error::Corrupt)?;
+        let mut h = Sha256::new();
+        h.update(b"rustollama.f23.local-grant-registry-closed.v1");
+        h.update(bytes);
+        Ok(Some(LocalGrantClosed { participant, evidence: h.finalize().into() }))
     }
 
     pub fn local_usage(&self) -> Result<rpc_sessions::Usage, Error> {

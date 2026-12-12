@@ -10,6 +10,8 @@ use tokio::net::TcpStream;
 pub mod mappings;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod absence_store;
+#[cfg(target_os = "linux")]
+pub mod cleanup;
 
 const MAX_EXPECTATIONS: usize = 384;
 const MAX_TTL_MS: u64 = 10_000;

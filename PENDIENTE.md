@@ -502,3 +502,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 recibos de ausencia mTLS separados de Stop, evidencia tipada y correlación exacta; ingestión daemon live/recovery en F20/F23. Pendiente fuente física de evidencia, delivery de challenges y persistencia worker/anti-replay, entrypoint productivo y validación.
 
 - [x] F23 journal Linux worker de recibos de ausencia inmutables, intentos registrados antes de efectos, consultas de unresolved y consumo durable de challenges de publicación. Pendiente integración con fuente real de evidencia y control F01, Windows y validación.
+
+- [x] F23 observación positiva Linux de cgroup2 dedicado vacío y eliminado, token de cierre local de grant consumido en registro vivo, composición exacta de recibo. Pendiente launch aislado obligatorio, propietario real de reserva, reconciliación OS tras crash y validación física.

@@ -106,6 +106,21 @@ impl TransportHost {
         self.tracked.values().any(|entry| entry.participant == participant)
     }
 
+    /// Fence the exact tracked attempt, retain its F19 reservation as
+    /// uncertain, and observe the local registry after all leases drop.
+    /// No remote absence or capacity release is inferred here.
+    pub fn observe_local_grant_closed(
+        &mut self, control: &mut Coordinator, participant: Participant,
+    ) -> Result<Option<rpc_route_ledger::LocalGrantClosed>, Error> {
+        let grant = participant.data.ok_or(Error::Binding)?.grant;
+        let entry = self.tracked.get_mut(&grant).filter(|e| e.participant == participant)
+            .ok_or(Error::Binding)?;
+        entry.stop_requested = true;
+        let observation = self.ledger.observe_local_grant_closed(participant);
+        control.mark_uncertain(entry.lease).map_err(Error::Control)?;
+        observation.map_err(Error::Ledger)
+    }
+
     pub fn pending_cleanup_count(&self) -> Result<usize, Error> {
         self.ledger.pending_cleanup().map(|pending| pending.len()).map_err(Error::Ledger)
     }
