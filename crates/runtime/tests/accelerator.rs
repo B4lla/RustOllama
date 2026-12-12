@@ -466,3 +466,69 @@ fn quality_policy_and_result_must_match() {
         Err(Error::Incomparable)
     );
 }
+
+#[test]
+fn full_key_digest_changes_for_every_review_dimension() {
+    let original = key();
+    let digest = original.digest().unwrap();
+    for changed in [
+        Key { node: 2, ..original },
+        Key { device_id: [42; 32], ..original },
+        Key { model: [42; 32], ..original },
+        Key { driver: [42; 32], ..original },
+        Key { runtime: [42; 32], ..original },
+        Key { configuration: [42; 32], ..original },
+        Key { task: Task::Classification, ..original },
+        Key { device: Device::Cpu, ..original },
+        Key {
+            format: Format::Gguf,
+            backend: Backend::OpenVinoGguf,
+            ..original
+        },
+    ] {
+        assert_ne!(changed.digest().unwrap(), digest);
+    }
+    assert_eq!(
+        Key { node: 0, ..original }.digest(),
+        Err(Error::InvalidKey)
+    );
+}
+
+#[test]
+fn common_task_review_binds_result_timestamp_and_exact_key() {
+    let detected = Observation {
+        support: Support::Unknown,
+        ..observation(key())
+    };
+    let review = TaskReview {
+        key: key(),
+        inventory_evidence: detected.evidence,
+        task_evidence: [20; 32],
+        observed_at: 95,
+        support: Support::Verified,
+    };
+    let accepted = reviewed_task(detected, review, 100, 10).unwrap();
+    assert_eq!(eligible(key(), accepted, 100, 10), Ok(()));
+    assert_eq!(accepted.observed_at, 90);
+    let rejected = reviewed_task(
+        detected,
+        TaskReview { support: Support::Rejected, ..review },
+        100,
+        10,
+    )
+    .unwrap();
+    assert_ne!(accepted.evidence, rejected.evidence);
+    let later = reviewed_task(
+        detected,
+        TaskReview { observed_at: 96, ..review },
+        100,
+        10,
+    )
+    .unwrap();
+    assert_ne!(accepted.evidence, later.evidence);
+    assert_eq!(
+        reviewed_task(detected, TaskReview { key: cpu(), ..review }, 100, 10),
+        Err(Error::KeyMismatch)
+    );
+    assert_eq!(reviewed_task(detected, review, 101, 10), Err(Error::Stale));
+}

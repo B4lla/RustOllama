@@ -24,7 +24,7 @@ tempfile = { workspace = true, optional = true }
 ai-provider-gateway = { path = "../provider-gateway", optional = true }
 ai-runtime = { path = "../runtime", optional = true }
 ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
-ai-node-agent = { path = "../../bins/node-agent", optional = true }
+ai-node-agent = { package = "ai-node-contracts", path = "../node-contracts", optional = true }
 reqwest = { workspace = true, optional = true }
 
 chrono = { workspace = true, optional = true }

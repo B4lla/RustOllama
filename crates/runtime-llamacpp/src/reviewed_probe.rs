@@ -33,6 +33,13 @@ pub struct TextSummary {
     pub completion_tokens: Option<u64>,
 }
 
+#[cfg(feature = "arc-lab")]
+impl TextSummary {
+    pub fn is_empty(&self) -> bool {
+        self.hash == <[u8; 32]>::from(Sha256::digest([]))
+    }
+}
+
 pub fn summarize(bytes: &[u8]) -> io::Result<TextSummary> {
     let mut hash = Sha256::new();
     let mut prompt_tokens = None;

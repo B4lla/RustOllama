@@ -9,6 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub mod sync;
 mod binding;
 mod patch;
 mod revision;
