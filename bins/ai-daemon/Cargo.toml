@@ -8,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+linux-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize"]
+windows-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize", "dep:getrandom"]
 linux-scheduler-notice-lab = ["ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:sqlx"]
 scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-operator"]
 f24-experiments = ["ai-persistence/f24-experiments"]
@@ -20,6 +22,8 @@ tokio.workspace = true
 ai-agent-core = { path = "../../crates/agent-core", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
+zeroize = { workspace = true, optional = true }
 ai-agent-core = { path = "../../crates/agent-core" }
 sqlx = { workspace = true, optional = true }
 ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", features = ["rpc-journal"] }
@@ -35,6 +39,10 @@ ai-tool-broker = { path = "../../crates/tool-broker" }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+ai-model-store = { path = "../../crates/model-store", optional = true }
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+zeroize = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 # Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.
 suspend-time = "=0.1.2"
 
