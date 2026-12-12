@@ -164,7 +164,7 @@ async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 14);
+    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
     assert!(db.product_preferences().await?.autostart_requested);
     assert!(db.check_job_status(&JobId::parse("a")?).await?.is_none());
     db.close().await;

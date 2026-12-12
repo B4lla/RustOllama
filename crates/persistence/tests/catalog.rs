@@ -112,7 +112,7 @@ async fn explicit_v7_upgrade_preserves_unscoped_session() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 14);
+    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
     assert_eq!(db.list_sessions(42, None, 16).await?.len(), 1);
     assert!(
         db.session_project(42, &SessionId::parse("session")?)
