@@ -204,10 +204,12 @@ fn manager()->Result<ConnectorManager,Failure>{
 enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),
     #[cfg(all(target_os="linux",feature="offline-db"))]
     Database(ai_persistence::OfflineSnapshot),
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    Schedule(crate::schedule_review::Snapshot),
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -215,13 +217,31 @@ pub(crate) struct View{
     config:Option<Config>,planning:Option<PlanningConfig>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    schedule:Option<crate::schedule_review::Config>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
+impl Drop for View{
+    fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}}
+}
 impl View{
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    pub(crate) fn configure_schedule(&mut self,c:crate::schedule_review::Config){self.schedule=Some(c);}
+    fn schedule_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="project-scheduler"))]
+        {p==Panel::Jobs && self.schedule.is_some()}
+        #[cfg(not(all(target_os="linux",feature="project-scheduler")))]
+        {let _=p;false}
+    }
+    fn schedule_next(&self)->Option<&str>{
+        #[cfg(all(target_os="linux",feature="project-scheduler"))]
+        {if let Some((Panel::Jobs,Ok(Review::Schedule(page))))=&self.result{return page.next();}}
+        None
+    }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
     fn database_panel(&self,p:Panel)->bool{
@@ -235,9 +255,11 @@ impl View{
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
+        #[cfg(all(target_os="linux",feature="project-scheduler"))]
+        Panel::Jobs=>Some(self.schedule.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
-    pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()}
+    pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
@@ -248,8 +270,14 @@ impl View{
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
+        if self.path(p).is_none(){return match c{
+            Command::Poll=>self.pending.is_some(),
+            Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire)),
+            _=>false,
+        };}
         match c{
             Command::Read=>self.pending.is_none(),
+            Command::ScheduleNext=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_next().is_some(),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
@@ -264,11 +292,13 @@ impl View{
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
         if !self.visible(p){return Vec::new();}
         let mut controls=vec![
-            ("service-review-read",if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
+            ("service-review-read",if self.schedule_panel(p){Text::ScheduleRead}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
-        if p==Panel::Studio{
+        if self.path(p).is_none(){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.schedule_panel(p){controls.push(("service-schedule-next",Text::Next,Command::ScheduleNext,false));}
+        if p==Panel::Studio&&self.path(p).is_some(){
             controls.extend([
                 ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
                 ("service-select-stripe",Text::SettingsStripe,Command::Select(1),self.selected==Some(1)),
@@ -282,14 +312,21 @@ impl View{
         }
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
-    fn read(&mut self,p:Panel)->Option<Notice>{
-        let path=self.path(p)?.clone();self.result=None;
+    fn read(&mut self,p:Panel,next:bool)->Option<Notice>{
+        let path=self.path(p)?.clone();
+        #[cfg(all(target_os="linux",feature="project-scheduler"))]
+        let schedule=self.schedule.as_ref().filter(|_|p==Panel::Jobs).cloned();
+        #[cfg(all(target_os="linux",feature="project-scheduler"))]
+        let after=if next{Some(self.schedule_next()?.to_owned())}else{None};
+        let _=next;self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db.as_ref().and_then(|c|c.request(p));
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
+                #[cfg(all(target_os="linux",feature="project-scheduler"))]
+                if let Some(config)=schedule{return crate::schedule_review::run(config,after,&flag).map(Review::Schedule);}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if let Some(request)=db_request{return crate::db_review::run(&path,request,&flag).map(Review::Database);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
@@ -342,7 +379,8 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read=>self.read(p),Command::Poll=>self.poll(p),
+            Command::Read=>self.read(p,false),
+            Command::ScheduleNext=>self.read(p,true),Command::Poll=>self.poll(p),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
@@ -354,14 +392,18 @@ impl View{
     }
     pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
         if !self.visible(p){return Vec::new();}
-        let mut rows=vec![if self.database_panel(p){
+        let mut rows=vec![if self.path(p).is_none(){
+            tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.schedule_panel(p){
+            tr(l,"Project schedules · offline owner-bound read","Automatizaciones del proyecto · lectura offline vinculada al propietario")
+        }else if self.database_panel(p){
             tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
         }else if p==Panel::Studio{
             tr(l,"Connector metadata laboratory · no packages, accounts or tools installed","Laboratorio de metadatos de conectores · sin paquetes, cuentas ni herramientas instalados")
         }else if p==Panel::Context{tr(l,"Context ledger review · declared metadata only","Revisión del ledger de contexto · solo metadatos declarados")}
         else if p==Panel::Agents{tr(l,"Delegation plan review · no runtime queue","Revisión del plan de delegación · sin cola de ejecución")}
         else{tr(l,"Provider contract review · declared input, not authenticated","Revisión de contrato de proveedor · entrada declarada, sin autenticar")}.into()];
-        if p==Panel::Studio{
+        if p==Panel::Studio&&self.path(p).is_some(){
             for id in connectors::INITIAL_CATALOG{
                 let status=if let Some(m)=self.installed(id){
                     format!("{} {} · SHA-256 {}",tr(l,"metadata version","versión de metadatos"),m.version,hex(&m.manifest_sha256))
@@ -374,7 +416,7 @@ impl View{
         }
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
-                else if self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
+                else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
         if let Some((origin,result))=&self.result{if *origin==p{match result{
@@ -388,6 +430,8 @@ impl View{
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
             Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l)),
+            #[cfg(all(target_os="linux",feature="project-scheduler"))]
+            Ok(Review::Schedule(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{
@@ -496,6 +540,24 @@ mod tests{
         assert!(cancel.load(Ordering::Acquire));
         assert!(tx.send(Err(Failure::Io)).is_ok());
         assert!(v.apply(Panel::Library,v.revision,Command::Poll).0);assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    #[test]fn schedule_controls_and_drain_from_unconfigured_panel()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--project-scheduler".into(),dir.path().join("data").into_os_string(),dir.path().join("scheduler").into_os_string(),"p".into()];
+        let (_,Some(config))=crate::schedule_review::split_startup_args(args)?else{panic!("missing config");};
+        let mut v=View::default();v.configure_schedule(config);
+        assert!(v.action(Panel::Jobs,Command::Read).is_some());
+        assert!(v.action(Panel::Jobs,Command::ScheduleNext).is_none());
+        assert!(v.action(Panel::Jobs,Command::Apply).is_none());
+        let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Jobs,cancel:Arc::clone(&cancel),rx});
+        v.navigate(Panel::Jobs,Panel::Overview);
+        assert!(cancel.load(Ordering::Acquire));assert!(v.visible(Panel::Overview));
+        assert!(v.action(Panel::Overview,Command::Read).is_none());
+        assert!(tx.send(Err(Failure::Io)).is_ok());
+        assert!(v.apply(Panel::Overview,v.revision,Command::Poll).0);
+        assert!(!v.visible(Panel::Overview));assert!(v.result.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;

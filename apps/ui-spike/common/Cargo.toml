@@ -13,6 +13,7 @@ default = []
 diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
 manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
 offline-db = ["dep:ai-persistence", "dep:tokio"]
+project-scheduler = ["offline-db", "dep:ai-ipc", "ai-persistence/tool-scope", "ai-agent-core/scheduler-lab-operator"]
 
 [dependencies]
 ai-performance = { path = "../../../crates/performance" }
