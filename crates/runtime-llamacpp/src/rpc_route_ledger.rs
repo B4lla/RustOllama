@@ -892,6 +892,61 @@ mod tests {
     }
 
     #[test]
+    fn exact_absence_waits_for_revoked_local_grant_to_drop() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        let p = participant();
+        let mut next = ledger.saved.clone();
+        next.attempts.push(Attempt { participant: p, absence: None, trust: None });
+        ledger.commit(next).unwrap();
+        let reviewed = route();
+        let candidate = Candidate {
+            id: reviewed.id,
+            interface: reviewed.interface,
+            peer: reviewed.peer,
+            source: reviewed.source,
+            destination: reviewed.destination,
+            profile: crate::rpc_route_policy::Profile::Lan,
+            review: reviewed.review,
+            measurement: [9; 32],
+            observed_at: 1,
+            expires_at: 100,
+            outbound_bps: 1000,
+            inbound_bps: 1000,
+            rtt_micros: 10,
+            link_up: true,
+            revoked: false,
+        };
+        let (lease, mut cancelled) = ledger.registry.reserve(
+            candidate,
+            p.data.unwrap().grant,
+            crate::rpc_relay::Limits {
+                local_to_tunnel: 100,
+                tunnel_to_local: 100,
+                buffer_bytes: 1,
+                idle_ms: 1000,
+                duration_ms: 2000,
+            },
+            RateLimits { local_to_tunnel_bps: 100, tunnel_to_local_bps: 100 },
+        ).unwrap();
+        let receipt = absence(p);
+        assert!(matches!(ledger.confirm_absence(receipt), Err(Error::Recovery)));
+        assert!(ledger.stop_attempt(p).unwrap());
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert_eq!(ledger.pending_cleanup().unwrap(), vec![p]);
+        assert_eq!(ledger.local_usage().unwrap().sessions, 1);
+        assert!(matches!(ledger.confirm_absence(receipt), Err(Error::Recovery)));
+        drop(lease);
+        ledger.confirm_absence(receipt).unwrap();
+        ledger.confirm_absence(receipt).unwrap();
+        assert!(ledger.pending_cleanup().unwrap().is_empty());
+        assert_eq!(ledger.local_usage().unwrap().sessions, 0);
+        let mut conflicting = receipt;
+        conflicting.process_absence = [10; 32];
+        assert!(matches!(ledger.confirm_absence(conflicting), Err(Error::Invalid)));
+    }
+
+    #[test]
     fn corrupt_state_cannot_reopen() {
         let root = private_dir();
         drop(Ledger::begin(root.path(), budget(), vec![route()]).unwrap());
