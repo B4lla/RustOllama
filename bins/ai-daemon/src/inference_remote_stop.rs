@@ -2,7 +2,7 @@
 //! automatic connection, launch, remote absence proof or resource release.
 use crate::inference_transport::StopAdapter;
 use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route, Server};
-use ai_node_agent::credential_pairing::{self, Registry, State};
+use ai_node_agent::{control::Session, credential_pairing::{self, Registry, State}};
 use ai_runtime_llamacpp::{
     rpc_journal::DispatchUnconfirmed,
     rpc_supervisor::{Intent, Participant},
@@ -72,22 +72,32 @@ impl RemoteStops {
         Ok(Self { entries: Vec::new(), max })
     }
 
-    pub fn register(&mut self, registry: &Registry, node: Hash, participant: Participant) -> Result<(), Error> {
+    pub fn register(
+        &mut self, registry: &Registry, node: Hash, participant: Participant, now: u64,
+    ) -> Result<(), Error> {
         let identity = registry.identity(node).map_err(Error::Pairing)?;
         let intent = stop_intent(participant);
         attempt(intent)?;
         if identity.state != State::Active || identity.epoch != participant.fence.peer_epoch {
             return Err(Error::Binding);
         }
-        if self.entries.iter().any(|e| {
+        registry.verified_deadline(node, Session { peer: identity.pin, epoch: identity.epoch }, now)
+            .map_err(Error::Pairing)?;
+        if now >= participant.expires_at || self.entries.iter().any(|e| {
             matches!(e.intent, Intent::Stop { fence, data, .. }
-                if fence == participant.fence || (data.is_some() && data == participant.data))
+                if fence == participant.fence
+                    || data.zip(participant.data).is_some_and(|(a, b)| a.grant == b.grant))
         }) {
             return Err(Error::Binding);
         }
         if self.entries.len() >= self.max { return Err(Error::Capacity); }
         self.entries.push(Entry { intent, node, pin: identity.pin, pending: false, acknowledged: false });
         Ok(())
+    }
+
+    fn owns_fence(&self, intent: Intent) -> bool {
+        let Intent::Stop { fence, .. } = intent else { return false; };
+        self.entries.iter().any(|e| matches!(e.intent, Intent::Stop { fence: expected, .. } if expected == fence))
     }
 
     pub fn pending(&self) -> impl Iterator<Item = Intent> + '_ {
@@ -137,6 +147,26 @@ impl StopAdapter for RemoteStops {
     }
 }
 
+/// Route stops through the existing daemon journal dispatcher. A malformed
+/// remote stop never falls back to local execution, and Start is forbidden.
+pub struct CombinedStops<'a, L> {
+    pub local: &'a mut L,
+    pub remote: &'a mut RemoteStops,
+}
+
+impl<L: StopAdapter> StopAdapter for CombinedStops<'_, L> {
+    fn dispatch_stop(&mut self, intent: Intent) -> Result<(), DispatchUnconfirmed> {
+        if !matches!(intent, Intent::Stop { .. }) {
+            return Err(DispatchUnconfirmed);
+        }
+        if self.remote.owns_fence(intent) {
+            self.remote.dispatch_stop(intent)
+        } else {
+            self.local.dispatch_stop(intent)
+        }
+    }
+}
+
 /// Worker-side adapter. The expected participant and both identity pins are
 /// supplied by the local trusted host, not decoded from the network.
 /// The existing stop adapter performs the actual local cancellation signal.
@@ -151,4 +181,54 @@ pub async fn receive(
     client.receive_inference_stop(socket, route, expected, timeout_ms, || {
         adapter.dispatch_stop(intent).map_err(|_| WireError::Scope)
     }).await.map_err(Error::Wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_runtime_llamacpp::rpc_supervisor::{DataGrant, Fence, Role, RunId};
+
+    fn participant() -> Participant {
+        Participant {
+            fence: Fence { run: RunId { incarnation: 1, job: 2 }, node: 3, peer_epoch: 4, generation: 5 },
+            reservation: [1; 32],
+            expires_at: 100,
+            data: Some(DataGrant { link: 6, route_evidence: [2; 32], grant: [3; 32], isolation_review: [4; 32] }),
+        }
+    }
+
+    #[test]
+    fn exact_attempt_includes_grant_and_reservation() {
+        let p = participant();
+        let digest = attempt(stop_intent(p)).ok();
+        assert!(digest.is_some());
+        assert_ne!(digest, attempt(stop_intent(Participant { reservation: [9; 32], ..p })).ok());
+        assert_ne!(digest, attempt(stop_intent(Participant { data: None, ..p })).ok());
+        assert_ne!(digest, attempt(stop_intent(Participant { fence: Fence { generation: 6, ..p.fence }, ..p })).ok());
+        assert!(attempt(Intent::Start { participant: p, role: Role::Worker }).is_err());
+    }
+
+    #[test]
+    fn remote_pending_is_not_ack_and_mismatch_never_falls_back() {
+        struct NoLocal;
+        impl StopAdapter for NoLocal {
+            fn dispatch_stop(&mut self, _: Intent) -> Result<(), DispatchUnconfirmed> {
+                panic!("unexpected local dispatch")
+            }
+        }
+        let p = participant();
+        let intent = stop_intent(p);
+        let mut remote = RemoteStops::new(1).unwrap_or_else(|_| panic!("fixture"));
+        remote.entries.push(Entry { intent, node: [5; 32], pin: [6; 32], pending: false, acknowledged: false });
+        let mut local = NoLocal;
+        let mut combined = CombinedStops { local: &mut local, remote: &mut remote };
+        assert!(combined.dispatch_stop(Intent::Start { participant: p, role: Role::Worker }).is_err());
+        assert!(combined.dispatch_stop(stop_intent(Participant { reservation: [9; 32], ..p })).is_err());
+        assert!(combined.remote.pending().next().is_none());
+        assert!(combined.dispatch_stop(intent).is_err());
+        assert_eq!(combined.remote.pending().collect::<Vec<_>>(), vec![intent]);
+        combined.remote.entries[0].acknowledged = true;
+        assert!(combined.dispatch_stop(intent).is_ok());
+        assert!(combined.remote.pending().next().is_none());
+    }
 }
