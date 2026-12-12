@@ -621,6 +621,44 @@ mod tests{
         assert!(v.apply(Panel::Overview,v.revision,Command::Poll).0);
         assert!(!v.visible(Panel::Overview));assert!(v.result.is_none());Ok(())
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn real_catalog_selection_is_revision_bound_and_next_is_typed()->io::Result<()>{
+        use ai_persistence::{ConversationSummary,OfflineSnapshot,OfflineRequest};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let id=ConversationId::parse("actual-chat").map_err(|_|io::Error::other("invalid ID"))?;
+        let mut v=View::default();v.configure_db(config);
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Conversations{
+            after:None,records:vec![ConversationSummary{id:id.clone(),created_ms:1}],next:Some(id.clone()),
+        }))));
+        assert!(v.action(Panel::Chat,Command::DbOpenChat).is_none());
+        assert!(matches!(v.db_request(Panel::Chat,Command::DbNext),Some(OfflineRequest::Conversations{after:Some(i)}) if i==id));
+        assert!(v.apply(Panel::Chat,0,Command::DbSelectNext).0);
+        assert!(matches!(v.db_request(Panel::Chat,Command::DbOpenChat),Some(OfflineRequest::Chat{chat,after:0}) if chat==id));
+        assert!(!v.apply(Panel::Chat,0,Command::DbOpenChat).0);
+        assert!(v.action(Panel::Chat,Command::DbSelectNext).is_none());
+        v.navigate(Panel::Chat,Panel::Library);
+        assert!(v.db_selected.is_none());assert!(v.result.is_none());assert!(v.action(Panel::Chat,Command::DbOpenChat).is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    #[test]fn schedule_selection_is_revision_bound()->io::Result<()>{
+        use crate::schedule_review::{Query,test_jobs};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--project-scheduler".into(),dir.path().join("data").into_os_string(),dir.path().join("scheduler").into_os_string(),"p".into()];
+        let (_,Some(config))=crate::schedule_review::split_startup_args(args)?else{panic!("missing config");};
+        let mut v=View::default();v.configure_schedule(config);
+        v.result=Some((Panel::Jobs,Ok(Review::Schedule(test_jobs()?))));
+        assert!(v.action(Panel::Jobs,Command::ScheduleOccurrences).is_none());
+        assert!(v.apply(Panel::Jobs,0,Command::ScheduleSelectNext).0);
+        assert_eq!(v.schedule_query(Command::ScheduleOccurrences),Some(Query::Occurrences{job:"job-a".into(),after:None}));
+        assert!(!v.apply(Panel::Jobs,0,Command::ScheduleOccurrences).0);
+        assert!(v.apply(Panel::Jobs,1,Command::ScheduleSelectNext).0);
+        assert_eq!(v.schedule_query(Command::ScheduleOccurrences),Some(Query::Occurrences{job:"job-b".into(),after:None}));
+        assert!(v.action(Panel::Jobs,Command::ScheduleSelectNext).is_none());
+        v.navigate(Panel::Jobs,Panel::Chat);
+        assert!(v.schedule_selected.is_none());assert!(v.action(Panel::Jobs,Command::ScheduleOccurrences).is_none());Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];

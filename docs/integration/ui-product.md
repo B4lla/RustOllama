@@ -10,9 +10,11 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 
 ## Product backlog (development)
 - [ ] #1 / #13 / #18: canonical F01 migrations, authenticated owner/workspace/project/conversation authority and revocation; no alternative authority inside GUI.
-- [ ] Chat / Library / Settings: live IPC for catalog CRUD, history pagination and streaming, preferences read/write; no fixture send.
+- [x] Chat: offline real conversation catalog, explicit selection and history pagination with lookahead and existing owner lease.
+- [ ] Chat / Library / Settings: live IPC for catalog CRUD, history streaming and preferences read/write; no fixture send. Library dynamic workspace/project navigation still pending.
 - [x] #5 / #30: owner-bound F16 jobs metadata, first/next page, explicitly enabled in GPUI/Floem on Linux; both CLI and UI reuse the existing-only F01 read guard.
-- [ ] #5 / #30: occurrences/history in UI, live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
+- [x] #5 / #30: selected job occurrences and project generation history in UI, bounded typed cursors and revision-bound selection.
+- [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
 - [ ] #11 / #24 / #18: account lifecycle and official provider authentication, selection, sessions, streaming/cancellation with credential broker; no direct secrets in UI.
 - [ ] #23 / #13: marketplace install/approval and OAuth/MCP sidecar, typed tool dispatch, download queue and F03 CAS.
 - [ ] #14 / #29 / #27: node registration, transports, workspace sync, resource telemetry, scheduling and Intel diagnostics.
@@ -45,3 +47,15 @@ cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features project-sched
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features project-scheduler -- /absolute/fixtures --project-scheduler /absolute/data /absolute/scheduler project-id
 ```
 Use existing private, disjoint directories with the daemon and scheduler writers stopped. Open Jobs, read explicitly, poll, and use Next only when offered. No builds/tests run; resolve lockfiles before using --locked.
+
+## Further UI integration (scheduler and chat)
+- Jobs: choose a job from the current observed page and explicitly read occurrences, or request project generation history. Next is available only for the corresponding typed cursor; Read project schedules returns to jobs. Every read reacquires and rechecks the F01/F16 leases; selection is revision-bound and cleared when leaving or reading. Rejection reasons are not exposed; labels escaped and bounded.
+- Chat: independent owner conversation catalog (15 rows + one lookahead within F01 max 16), explicit conversation selection, then up to 4 message previews plus one lookahead for a next cursor. Read conversation catalog returns to the first catalog page. Reading the selected chat starts at sequence zero. The startup chat remains a separate explicit read. No sending, full message rendering, or app authorization. Existing first-page library/preferences behavior preserved.
+- Tests added for typed cursors, scope, selection revision and navigation reset. Written only; no compilation or CI.
+
+```sh
+cargo test -p ai-persistence offline_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features project-scheduler
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```

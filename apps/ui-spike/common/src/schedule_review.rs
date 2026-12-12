@@ -156,6 +156,15 @@ impl Snapshot{
     }
 }
 #[cfg(test)]
+pub(crate) fn test_jobs()->io::Result<Snapshot>{
+    use ai_agent_core::scheduler::durable::sqlite::JobSummary;
+    let project=ProjectId::parse("p").map_err(|_|io::Error::other("invalid project"))?;
+    let records=["job-a","job-b"].into_iter().map(|id|JobSummary{
+        job_id:id.into(),revision:[0;32],paused:false,first_generation:1,occurrences:1,active:0,
+    }).collect();
+    Ok(Snapshot{project,query:Query::Jobs(None),page:ProjectSchedulePage::Jobs(JobPage{records,next:None})})
+}
+#[cfg(test)]
 mod tests{
     use super::*;
     use ai_agent_core::scheduler::durable::sqlite::JobSummary;
