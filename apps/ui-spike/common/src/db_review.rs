@@ -65,6 +65,8 @@ fn preview(body:&str)->(String,bool){
 pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snapshot{
     OfflineSnapshot::Chat{chat,next:Some(after),..}=>Some(OfflineRequest::Chat{chat:chat.clone(),after:*after}),
     OfflineSnapshot::Conversations{next:Some(after),..}=>Some(OfflineRequest::Conversations{after:Some(after.clone())}),
+    OfflineSnapshot::Workspaces{next:Some(after),..}=>Some(OfflineRequest::Workspaces{after:Some(after.clone())}),
+    OfflineSnapshot::Projects{workspace,next:Some(after),..}=>Some(OfflineRequest::Projects{workspace:workspace.clone(),after:Some(after.clone())}),
     _=>None,
 }}
 pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
@@ -73,6 +75,27 @@ pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&Co
         OfflineSnapshot::Conversations{records,..}=>records.get(index).map(|c|&c.id),
         _=>None,
     }
+}
+pub(crate) fn workspace_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ai_persistence::WorkspaceRecord>{
+    match snapshot{
+        OfflineSnapshot::Workspaces{records,..}=>records.get(index),
+        OfflineSnapshot::Library{workspaces,..}=>workspaces.get(index),
+        _=>None,
+    }
+}
+pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
+    conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
+        ||matches!(snapshot,OfflineSnapshot::Projects{records,..} if records.get(index).is_some())
+}
+pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<PreferenceScope>{
+    if let Some(w)=workspace_at(snapshot,index){
+        return (!w.retired).then(||PreferenceScope::Workspace(w.id.clone()));
+    }
+    if let OfflineSnapshot::Projects{records,..}=snapshot{
+        let p=records.get(index)?;
+        return (!p.retired).then(||PreferenceScope::Project(p.id.clone()));
+    }
+    None
 }
 pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->Vec<String>{
     let mut rows=Vec::new();
@@ -101,10 +124,22 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
         }
         OfflineSnapshot::Library{workspace,workspaces,projects}=>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));
-            for w in workspaces{rows.push(format!("{} · {}",w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            for (i,w) in workspaces.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(format!("{}: {} ({})",tr(l,"Projects in selected workspace","Proyectos del espacio seleccionado"),workspace.as_str(),projects.len()));
             for p in projects{rows.push(format!("{} · {}",p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(tr(l,"Up to 16 per list; no creation, binding or retirement.","Hasta 16 por lista; sin creación, vinculación ni retiro.").into());
+        }
+        OfflineSnapshot::Workspaces{after,records,..}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Owner workspaces","Espacios del propietario"),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",WorkspaceId::as_str)));
+            for (i,w) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            if records.is_empty(){rows.push(tr(l,"No workspaces on this page","No hay espacios en esta página").into());}
+        }
+        OfflineSnapshot::Projects{workspace,after,records,..}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Projects in workspace","Proyectos del espacio"),workspace.as_str(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",|p|p.as_str())));
+            for (i,p) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            if records.is_empty(){rows.push(tr(l,"No projects on this page","No hay proyectos en esta página").into());}
         }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));

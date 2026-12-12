@@ -209,7 +209,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -269,8 +269,8 @@ impl View{
         { let _=p;false }
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    fn db_snapshot(&self)->Option<&ai_persistence::OfflineSnapshot>{
-        if let Some((Panel::Chat,Ok(Review::Database(snapshot))))=&self.result{Some(snapshot)}else{None}
+    fn db_snapshot(&self,p:Panel)->Option<&ai_persistence::OfflineSnapshot>{
+        if let Some((origin,Ok(Review::Database(snapshot))))=&self.result{if *origin==p{return Some(snapshot);}}None
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn db_request(&self,p:Panel,c:Command)->Option<ai_persistence::OfflineRequest>{
@@ -279,20 +279,24 @@ impl View{
         match c{
             Command::Read=>config.request(p),
             Command::DbCatalog if p==Panel::Chat=>Some(OfflineRequest::Conversations{after:None}),
-            Command::DbNext if p==Panel::Chat=>crate::db_review::next(self.db_snapshot()?),
-            Command::DbOpenChat if p==Panel::Chat=>Some(OfflineRequest::Chat{chat:crate::db_review::conversation_at(self.db_snapshot()?,self.db_selected?)?.clone(),after:0}),
+            Command::DbNext if matches!(p,Panel::Chat|Panel::Library)=>crate::db_review::next(self.db_snapshot(p)?),
+            Command::DbOpenChat if p==Panel::Chat=>Some(OfflineRequest::Chat{chat:crate::db_review::conversation_at(self.db_snapshot(p)?,self.db_selected?)?.clone(),after:0}),
+            Command::DbWorkspaces if p==Panel::Library=>Some(OfflineRequest::Workspaces{after:None}),
+            Command::DbOpenWorkspace if p==Panel::Library=>Some(OfflineRequest::Projects{workspace:crate::db_review::workspace_at(self.db_snapshot(p)?,self.db_selected?)?.id.clone(),after:None}),
+            Command::DbSelectedPreferences if p==Panel::Library=>Some(OfflineRequest::Preferences{scope:crate::db_review::selected_scope(self.db_snapshot(p)?,self.db_selected?)?}),
+            Command::DbGlobalPreferences if p==Panel::Settings=>Some(OfflineRequest::Preferences{scope:ai_persistence::PreferenceScope::Global}),
             _=>None,
         }
     }
-    fn db_available(&self,c:Command)->bool{
+    fn db_available(&self,p:Panel,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { match c{
-            Command::DbSelectPrevious=>self.db_selected.is_some_and(|i|i>0&&self.db_snapshot().and_then(|s|crate::db_review::conversation_at(s,i)).is_some()),
-            Command::DbSelectNext=>self.db_snapshot().and_then(|s|crate::db_review::conversation_at(s,self.db_selected.map_or(0,|i|i.saturating_add(1)))).is_some(),
-            _=>self.db_request(Panel::Chat,c).is_some(),
+            Command::DbSelectPrevious=>self.db_selected.is_some_and(|i|i>0&&self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,i-1))),
+            Command::DbSelectNext=>self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,self.db_selected.map_or(0,|i|i.saturating_add(1)))),
+            _=>self.db_request(p,c).is_some(),
         } }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
-        {let _=c;false}
+        {let _=(p,c);false}
     }
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
@@ -322,7 +326,7 @@ impl View{
         match c{
             Command::Read=>self.pending.is_none(),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
-            Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat=>p==Panel::Chat&&self.database_panel(p)&&self.pending.is_none()&&self.db_available(c),
+            Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
@@ -356,6 +360,15 @@ impl View{
             ("service-db-select-next",Text::DbSelectNext,Command::DbSelectNext,false),
             ("service-db-open-chat",Text::DbOpenChat,Command::DbOpenChat,false),
         ]);}
+        if p==Panel::Library&&self.database_panel(p){controls.extend([
+            ("service-db-workspaces",Text::DbWorkspaces,Command::DbWorkspaces,false),
+            ("service-db-next",Text::DbNext,Command::DbNext,false),
+            ("service-db-select-previous",Text::DbSelectPreviousItem,Command::DbSelectPrevious,false),
+            ("service-db-select-next",Text::DbSelectNextItem,Command::DbSelectNext,false),
+            ("service-db-open-workspace",Text::DbOpenWorkspace,Command::DbOpenWorkspace,false),
+            ("service-db-selected-preferences",Text::DbSelectedPreferences,Command::DbSelectedPreferences,false),
+        ]);}
+        if p==Panel::Settings&&self.database_panel(p){controls.push(("service-db-global-preferences",Text::DbGlobalPreferences,Command::DbGlobalPreferences,false));}
         if p==Panel::Studio&&self.path(p).is_some(){
             controls.extend([
                 ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
@@ -437,7 +450,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences=>self.read(p,c),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
@@ -592,7 +605,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{8}else{3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>9,Panel::Settings=>4,_=>3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));

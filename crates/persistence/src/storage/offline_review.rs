@@ -3,13 +3,15 @@
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
     Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
-use ai_domain::{ConversationId,WorkspaceId};
+use ai_domain::{ConversationId,WorkspaceId,ProjectId};
 use std::path::Path;
 #[derive(Clone)]
 pub enum OfflineRequest {
     Chat{chat:ConversationId,after:u64},
     Conversations{after:Option<ConversationId>},
     Library{workspace:WorkspaceId},
+    Workspaces{after:Option<WorkspaceId>},
+    Projects{workspace:WorkspaceId,after:Option<ProjectId>},
     Preferences{scope:PreferenceScope},
 }
 // No Debug: messages may contain private content.
@@ -17,6 +19,8 @@ pub enum OfflineSnapshot {
     Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>,next:Option<u64>},
     Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,next:Option<ConversationId>},
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
+    Workspaces{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>,next:Option<WorkspaceId>},
+    Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,next:Option<ProjectId>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
@@ -65,6 +69,28 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let projects=db.list_projects(uid,&workspace,None,16).await?;
                 if projects.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
                 Ok(OfflineSnapshot::Library{workspace,workspaces,projects})
+            }
+            OfflineRequest::Workspaces{after}=>{
+                let mut records=db.list_workspaces(uid,after.as_ref(),16).await?;
+                if records.len()>16||records.windows(2).any(|p|p[0].id.as_str()>=p[1].id.as_str())
+                    ||records.first().is_some_and(|r|after.as_ref().is_some_and(|a|r.id.as_str()<=a.as_str())){
+                    return Err(StoreError::Integrity);
+                }
+                let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
+                Ok(OfflineSnapshot::Workspaces{after,records,next})
+            }
+            OfflineRequest::Projects{workspace,after}=>{
+                let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN owner_workspace w ON w.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=?1 AND w.workspace_id=?2)")
+                    .bind(i64::from(uid)).bind(workspace.as_str()).fetch_one(&db.pool).await?;
+                if exists!=1{return Err(StoreError::CatalogUnavailable);}
+                let mut records=db.list_projects(uid,&workspace,after.as_ref(),16).await?;
+                if records.len()>16||records.iter().any(|r|r.workspace!=workspace)
+                    ||records.windows(2).any(|p|p[0].id.as_str()>=p[1].id.as_str())
+                    ||records.first().is_some_and(|r|after.as_ref().is_some_and(|a|r.id.as_str()<=a.as_str())){
+                    return Err(StoreError::Integrity);
+                }
+                let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
+                Ok(OfflineSnapshot::Projects{workspace,after,records,next})
             }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
@@ -196,6 +222,40 @@ mod tests{
         let OfflineSnapshot::Chat{messages,next,..}=review_existing(dir.path(),OfflineRequest::Chat{chat,after:cursor}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(messages.len(),1);assert!(next.is_none());Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_pages_and_project_preferences_use_owner_scope()->Result<()>{
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;
+        let w=workspace()?;db.create_workspace(uid,&w).await?;
+        for i in 0..16{
+            let other=WorkspaceId::parse(&format!("w-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_workspace(uid,&other).await?;
+            let project=ProjectId::parse(&format!("p-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_project(uid,&project,&w).await?;
+        }
+        let p=ProjectId::parse("p-00").map_err(|_|StoreError::Integrity)?;
+        db.set_owner_preference(uid,&PreferenceScope::Workspace(w.clone()),Setting::Theme(Theme::Dark)).await?;
+        db.close().await;
+        let OfflineSnapshot::Workspaces{records,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::Workspaces{after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),15);
+        let OfflineSnapshot::Workspaces{records,next,..}=review_existing(dir.path(),OfflineRequest::Workspaces{after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::Projects{records,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::Projects{workspace:w.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),15);
+        let OfflineSnapshot::Projects{records,next,..}=review_existing(dir.path(),OfflineRequest::Projects{workspace:w.clone(),after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),1);assert!(next.is_none());
+        let OfflineSnapshot::Preferences{theme,..}=review_existing(dir.path(),OfflineRequest::Preferences{scope:PreferenceScope::Project(p)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(theme.map(|r|r.source),Some(PreferenceScope::Workspace(w)));
+        let missing=WorkspaceId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Projects{workspace:missing,after:None}).await,Err(StoreError::CatalogUnavailable)));
+        Ok(())
     }
     #[tokio::test]
     async fn real_history_catalog_and_preferences()->Result<()>{
