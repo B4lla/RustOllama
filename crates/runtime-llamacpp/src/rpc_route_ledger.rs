@@ -886,6 +886,23 @@ mod tests {
     }
 
     #[test]
+    fn offline_inspection_is_read_only_and_refuses_live_owner() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        ledger.revoke_route(1).unwrap();
+        assert!(inspect(root.path()).is_err());
+        drop(ledger);
+        let before = fs::read(root.path().join(STATE)).unwrap();
+        let summary = inspect(root.path()).unwrap();
+        assert_eq!(summary.routes, 1);
+        assert_eq!(summary.revoked_routes, 1);
+        assert_eq!(summary.pending_cleanup, 0);
+        assert_eq!(summary.interface, 2);
+        assert_eq!(fs::read(root.path().join(STATE)).unwrap(), before);
+        assert_eq!(inspect(root.path()).unwrap(), summary);
+    }
+
+    #[test]
     fn exclusive_lease_and_revocations_survive_restart() {
         let root = private_dir();
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();

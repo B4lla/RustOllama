@@ -61,6 +61,7 @@ pub struct ServiceStatus {
     pub runs: usize,
     pub stopping_runs: usize,
     pub terminal_runs: usize,
+    pub pending_cleanup: usize,
     pub transport: transport::Status,
 }
 
@@ -351,6 +352,7 @@ impl DaemonTransport {
             runs: self.journals.len(),
             stopping_runs,
             terminal_runs,
+            pending_cleanup: self.host.pending_cleanup_count().map_err(Error::Host)?,
             transport: self.host.status().map_err(Error::Host)?,
         })
     }
@@ -365,10 +367,11 @@ impl DaemonTransport {
     ) -> Result<StopProgress, Error> {
         let index = journal_index(&self.journals, run)?;
         let journal = &mut self.journals[index];
-        journal.event(Event::Cancel, now).map_err(Error::Journal)?;
+        let cancelled = journal.event(Event::Cancel, now).map_err(Error::Journal);
         let fenced = self.host.fence_unverified(&mut self.control, |participant, _| {
             participant.fence.run != run
         }).map_err(Error::Host);
+        cancelled?;
         let stopped = stop_batch(journal, now, adapter);
         fenced?;
         stopped
@@ -398,6 +401,7 @@ impl DaemonTransport {
         let status = self.status()?;
         Ok(status.sealed
             && status.runs == status.terminal_runs
+            && status.pending_cleanup == 0
             && status.transport.tracked == 0
             && status.transport.local.sessions == 0)
     }
@@ -665,6 +669,45 @@ mod tests {
         assert!(active_participant(&view, participant));
         view.phase = Phase::Stopping;
         assert!(!active_participant(&view, participant));
+    }
+
+    #[test]
+    fn shutdown_seals_empty_service_and_is_idempotent() {
+        use ai_node_agent::control::Limits;
+        use ai_runtime_llamacpp::{rpc_route_ledger::RouteReview, rpc_sessions::InterfaceBudget};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture directory"));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|_| panic!("fixture permissions"));
+        let ledger = Ledger::begin(dir.path(), InterfaceBudget {
+            interface: 2, max_sessions: 2,
+            outbound_bytes_per_sec: 1000, inbound_bytes_per_sec: 1000,
+        }, vec![RouteReview {
+            id: 1, interface: 2, peer: [1; 32],
+            source: std::net::Ipv4Addr::new(192, 168, 10, 1).into(),
+            destination: std::net::Ipv4Addr::new(192, 168, 10, 2).into(),
+            review: [2; 32],
+        }]).unwrap_or_else(|_| panic!("fixture ledger"));
+        let buffers = Budget::new(2, 1024).unwrap_or_else(|_| panic!("fixture budget"));
+        let host = TransportHost::new(ledger, buffers).unwrap_or_else(|_| panic!("fixture host"));
+        let control = Coordinator::new(Limits {
+            peers: 2, pending: 2, routes_per_peer: 2,
+            pairing_ttl: 10, heartbeat_ttl: 10, measurement_ttl: 10,
+        }).unwrap_or_else(|_| panic!("fixture control"));
+        let mut service = DaemonTransport::new(host, control);
+        struct NoDispatch;
+        impl StopAdapter for NoDispatch {
+            fn dispatch_stop(&mut self, _: Intent) -> Result<(), DispatchUnconfirmed> {
+                panic!("unexpected dispatch")
+            }
+        }
+        let mut adapter = NoDispatch;
+        assert!(matches!(service.drained(), Ok(false)));
+        assert_eq!(service.shutdown_step(1, &mut adapter).ok(), Some(StopProgress::default()));
+        assert!(matches!(service.drained(), Ok(true)));
+        assert_eq!(service.shutdown_step(2, &mut adapter).ok(), Some(StopProgress::default()));
+        assert!(matches!(service.drained(), Ok(true)));
     }
 
     #[test]

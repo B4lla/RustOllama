@@ -106,6 +106,10 @@ impl TransportHost {
         self.tracked.values().any(|entry| entry.participant == participant)
     }
 
+    pub fn pending_cleanup_count(&self) -> Result<usize, Error> {
+        self.ledger.pending_cleanup().map(|pending| pending.len()).map_err(Error::Ledger)
+    }
+
     pub fn is_sealed(&self) -> bool {
         self.sealed
     }
