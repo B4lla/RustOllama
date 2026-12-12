@@ -135,3 +135,5 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features download-r
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas project project-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas chat chat-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
 ```
+
+- Synchronized #30 schema-18 head `5a5e01cb7cd7a463fb9c398e6399047be8c901ba` via `66a6d91` (23 base paths, one divergent storage file reconciled). F01 migrations 15–18 add model/workspace revisions, scheduler metadata, question broker metadata and tool authority journal. Canonical migration code retained with both offline review exports. This is schema integration, not proof that the IPC handlers or GUI writes exist. No migration executed.
