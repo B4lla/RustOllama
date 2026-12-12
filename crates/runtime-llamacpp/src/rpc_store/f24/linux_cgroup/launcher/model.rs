@@ -24,6 +24,7 @@ pub(super) struct Record {
     gid: u32,
 }
 impl Record {
+    pub(super) fn digest(&self) -> [u8;32] { self.sha256 }
     fn same(&self, m: &fs::Metadata) -> bool {
         m.is_file() && m.uid() == 0 && m.gid() == self.gid
             && matches!(m.mode() & 0o7777, 0o440 | 0o640)

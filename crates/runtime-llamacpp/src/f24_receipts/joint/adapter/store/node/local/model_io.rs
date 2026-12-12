@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     f24_receipts::joint::{Error as JointError, adapter::{Active, Core, Recovery, store::StoreHost}},
-    inference_probe::{Measurement, Readiness},
+    inference_probe::{Measurement, Readiness, ReviewedWorkload},
 };
 use ai_performance::experiments::campaign::adapter::{Adapter, Ticket};
 use std::{
@@ -25,8 +25,7 @@ pub enum Progress { Idle, Pending, Ready, Measured }
 /// actual prompt is never logged. Token limits and duration are rechecked
 /// by the HTTP client. A stopped/cancelled request is never replayed.
 pub struct InferenceRequest {
-    pub prompt: String,
-    pub max_output: u32,
+    pub workload: ReviewedWorkload,
     pub budget: Duration,
 }
 
@@ -101,7 +100,7 @@ impl Work {
                     }
                     Request::Generate(r) => {
                         let mut output = String::new();
-                        let value = endpoint.generate(&r.prompt, r.max_output, r.budget, |event| {
+                        let value = endpoint.generate_reviewed(&r.workload, r.budget, |event| {
                             if let ai_runtime::StreamEvent::Text { content } = event {
                                 if content.len() > MAX_OUTPUT_BYTES.saturating_sub(output.len()) {
                                     return Err(io::Error::other("model output limit"));
@@ -162,8 +161,8 @@ impl<S: Backend> LocalService<S> {
             Operation::Probe => Request::Probe,
             Operation::Generate => {
                 let r = self.backend.local_inference_request(b, view).ok_or(JointError::Unauthorized)?;
-                if ai_runtime::validate_prompt(&r.prompt).is_err() || !(1..=8192).contains(&r.max_output)
-                    || r.budget.is_zero() || r.budget > Duration::from_secs(1800) {
+                if r.budget.is_zero() || r.budget > Duration::from_secs(1800)
+                    || a.launcher.verify_workload(&r.workload).is_err() {
                     return Err(JointError::Drift);
                 }
                 // Consume before await. Failure/cancellation cannot retry.
@@ -211,6 +210,11 @@ impl<S: Backend> LocalService<S> {
                 Progress::Ready
             }
             (Operation::Generate, Reply::Generate(measurement, output)) => {
+                let Request::Generate(request) = &work.request else { return Err(JointError::Drift); };
+                if a.launcher.verify_workload(&request.workload).is_err()
+                    || !request.workload.accepts_usage(&measurement) {
+                    return Err(JointError::Drift);
+                }
                 let proof = InferenceEvidence::from_snapshots(work.before, after, measurement)
                     .map_err(|_| JointError::Incomplete)?;
                 if !self.backend.accept_inference(b, &proof, &output) {

@@ -224,6 +224,32 @@ pub(super) fn check_admission(dir: &Path, bound: Option<&Bound>) -> Result<(), E
     Ok(())
 }
 
+fn context_matches(args: &[String], context: u32) -> bool {
+    let mut ctx = None;
+    let mut parallel = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ctx-size" => {
+                if ctx.is_some() { return false; }
+                ctx = it.next().and_then(|v| v.parse::<u32>().ok());
+                if ctx.is_none() { return false; }
+            }
+            "--parallel" => {
+                if parallel.is_some() { return false; }
+                parallel = it.next().and_then(|v| v.parse::<u32>().ok());
+                if parallel.is_none() { return false; }
+            }
+            "-c" | "-np" | "--chat-template" | "--chat-template-file" | "--jinja" |
+            "--override-kv" => return false,
+            a if a.starts_with("--ctx-size=") || a.starts_with("--parallel=")
+                || a.starts_with("--chat-template") || a.starts_with("--override-kv=") => return false,
+            _ => {}
+        }
+    }
+    ctx == Some(context) && parallel == Some(1)
+}
+
 fn can_enter(issued: bool, entered: bool, stopped: bool) -> bool { issued && !entered && !stopped }
 
 /// Only an instance owner holding the F20 admission lease may construct this
@@ -292,6 +318,20 @@ impl Launcher {
         Ok(Self { root, dir, bound, fresh: false, child_pid: None })
     }
     pub fn participant(&self) -> Participant { self.bound.custody.participant }
+
+    /// Check the exact durable logical workload and reviewed runtime context
+    /// before the one-shot HTTP generation. No caller-supplied digest.
+    pub(crate) fn verify_workload(&self, workload: &crate::inference_probe::ReviewedWorkload)
+        -> Result<(), Error> {
+        let s = load(&self.dir, &self.bound)?;
+        let model = s.plan.model.as_ref().ok_or(Error::Unresolved)?;
+        if workload.model() != model.digest()
+            || workload.digest()? != self.bound.custody.correlation.step.work
+            || !context_matches(&s.plan.review.args, workload.context()) {
+            return Err(Error::Invalid);
+        }
+        model.check_file()
+    }
 
     /// The caller is the trusted F20 dispatcher, not a wire API. Once issued
     /// is durable, even a failed spawn consumes this generation.
@@ -427,6 +467,17 @@ pub fn helper_main(root_path: &Path, dir: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workload_context_rejects_ambiguous_or_overridden_launch_flags() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut a = args(&["--ctx-size","2048","--parallel","1"]);
+        assert!(context_matches(&a,2048));
+        assert!(!context_matches(&a,4096));
+        a.extend(args(&["--ctx-size","4096"]));
+        assert!(!context_matches(&a,2048));
+        assert!(!context_matches(&args(&["--ctx-size","2048","--parallel","2"]),2048));
+        assert!(!context_matches(&args(&["--ctx-size","2048","--parallel","1","--chat-template","x"]),2048));
+    }
     #[test]
     fn one_shot_launch_gate_rejects_late_or_replayed_entry() {
         for issued in [false, true] {

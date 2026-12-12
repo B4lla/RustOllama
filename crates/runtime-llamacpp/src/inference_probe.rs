@@ -84,8 +84,23 @@ impl Endpoint {
     /// First text is a client-observed latency proxy, not exact token timing.
     /// Server usage is reported separately and never synthesized from bytes.
     pub async fn generate(&self, prompt: &str, max_output: u32, deadline: Duration,
-        mut emit: impl FnMut(StreamEvent) -> io::Result<()>) -> io::Result<Measurement> {
+        emit: impl FnMut(StreamEvent) -> io::Result<()>) -> io::Result<Measurement> {
         validate_prompt(prompt).map_err(io::Error::other)?;
+        let body = json!({"model":self.alias,"messages":[{"role":"user","content":prompt}],
+            "stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output});
+        self.generate_body(body, max_output, deadline, emit).await
+    }
+
+    /// The F24 lab uses a narrow versioned greedy-chat workload, not
+    /// arbitrary JSON or server-default sampling parameters.
+    #[cfg(all(feature = "f24-experiments", feature = "rpc-journal"))]
+    pub async fn generate_reviewed(&self, workload: &ReviewedWorkload, deadline: Duration,
+        emit: impl FnMut(StreamEvent) -> io::Result<()>) -> io::Result<Measurement> {
+        self.generate_body(workload.body(&self.alias), workload.max_output, deadline, emit).await
+    }
+
+    async fn generate_body(&self, body: Value, max_output: u32, deadline: Duration,
+        mut emit: impl FnMut(StreamEvent) -> io::Result<()>) -> io::Result<Measurement> {
         if !(1..=8192).contains(&max_output) || deadline.is_zero() || deadline > MAX_GENERATION {
             return Err(failure("invalid generation bounds"));
         }
@@ -93,8 +108,7 @@ impl Endpoint {
             let start = Instant::now();
             let mut response = self.client.post(format!("{}/v1/chat/completions", self.base))
                 .bearer_auth(&self.key)
-                .json(&json!({"model":self.alias,"messages":[{"role":"user","content":prompt}],
-                    "stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output}))
+                .json(&body)
                 .send().await.map_err(|_| failure("chat transport failed"))?;
             if !response.status().is_success() {
                 return Err(failure("runtime rejected chat request"));
@@ -114,6 +128,54 @@ impl Endpoint {
             decoder.finish()?;
             measured.finish(start.elapsed())
         }).await.map_err(|_| failure("generation deadline exceeded"))?
+    }
+}
+
+/// Canonical v1 lab workload. The approved step.work must equal digest().
+/// No temperature float, arbitrary extra JSON, tool calls, remote URLs,
+/// template overrides or token-count inference. The actual chat template,
+/// tokenizer, cache state and runtime configuration remain separately
+/// reviewed host prerequisites. The prompt is never included in Debug.
+#[cfg(all(feature = "f24-experiments", feature = "rpc-journal"))]
+pub struct ReviewedWorkload {
+    model: [u8; 32],
+    prompt: String,
+    context: u32,
+    max_output: u32,
+    seed: u32,
+}
+#[cfg(all(feature = "f24-experiments", feature = "rpc-journal"))]
+impl ReviewedWorkload {
+    pub fn new(model: [u8; 32], prompt: String, context: u32, max_output: u32, seed: u32)
+        -> io::Result<Self> {
+        validate_prompt(&prompt).map_err(io::Error::other)?;
+        if model == [0; 32] || !(128..=131_072).contains(&context)
+            || !(1..=8192).contains(&max_output) || max_output >= context {
+            return Err(failure("invalid reviewed workload"));
+        }
+        Ok(Self { model, prompt, context, max_output, seed })
+    }
+    pub fn model(&self) -> [u8; 32] { self.model }
+    pub fn context(&self) -> u32 { self.context }
+    pub fn max_output(&self) -> u32 { self.max_output }
+    pub fn digest(&self) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        // Explicit typed tuple, domain-separated and versioned. Alias,
+        // timeout and hardware are not logical workload inputs.
+        let bytes = serde_json::to_vec(&("f24-greedy-chat-workload-v1",
+            self.model, &self.prompt, self.context, self.max_output, self.seed, 0u32))
+            .map_err(|_| failure("workload encoding failed"))?;
+        Ok(Sha256::digest(bytes).into())
+    }
+    fn body(&self, alias: &str) -> Value {
+        json!({"model":alias,"messages":[{"role":"user","content":self.prompt}],
+            "stream":true,"stream_options":{"include_usage":true},
+            "max_tokens":self.max_output,"temperature":0,"seed":self.seed})
+    }
+    pub fn accepts_usage(&self, measurement: &Measurement) -> bool {
+        measurement.complete_usage().is_some_and(|(prompt, output)|
+            output <= u64::from(self.max_output)
+            && prompt.checked_add(output).is_some_and(|n| n <= u64::from(self.context)))
     }
 }
 
@@ -219,6 +281,25 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "f24-experiments", feature = "rpc-journal"))]
+    #[test]
+    fn reviewed_workload_digest_binds_actual_prompt_seed_and_limits() -> io::Result<()> {
+        let work = |p: &str, ctx, max, seed| ReviewedWorkload::new([1;32], p.into(), ctx, max, seed);
+        let a = work("same", 2048, 64, 42)?;
+        assert_eq!(a.digest()?, work("same", 2048, 64, 42)?.digest()?);
+        for b in [work("different",2048,64,42)?, work("same",4096,64,42)?,
+            work("same",2048,65,42)?, work("same",2048,64,43)?] {
+            assert_ne!(a.digest()?, b.digest()?);
+        }
+        assert_eq!(a.body("local")["seed"].as_u64(), Some(42));
+        assert_eq!(a.body("local")["temperature"].as_u64(), Some(0));
+        assert!(work("same",128,128,42).is_err());
+        let measurement = Measurement { elapsed_micros: 10, first_text_micros: Some(1),
+            usage_reported: Some(ReportedUsage { prompt_tokens: Some(2048),
+                completion_tokens: Some(1), total_tokens: Some(2049) }) };
+        assert!(!a.accepts_usage(&measurement));
+        Ok(())
+    }
     #[test]
     fn exact_alias_and_bounded_unique_models() {
         assert!(check_models(br#"{"data":[{"id":"lab-local"}]}"#, "lab-local").is_ok());
