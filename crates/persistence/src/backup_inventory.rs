@@ -152,6 +152,9 @@ const TABLES: &[TableSpec] = &[
         name: "maintenance_window",
         columns: &["job_id", "not_before_ms", "expires_ms"],
     },
+    TableSpec { since: 14, name: "cas_blob", columns: &["hash", "bytes", "committed_ms"] },
+    TableSpec { since: 14, name: "cas_ref", columns: &["owner_id", "scope_kind", "scope_id", "namespace", "object_id", "blob_hash", "created_ms", "deleted_ms", "pinned"] },
+    TableSpec { since: 14, name: "cas_lease", columns: &["owner_id", "scope_kind", "scope_id", "namespace", "object_id", "lease_id", "acquired_ms", "expires_ms", "released_ms"] },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -221,6 +224,20 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (12, "trigger", "maintenance_window_no_delete"),
     (12, "trigger", "maintenance_window_claim_guard"),
     (13, "trigger", "maintenance_cancel_reason_guard"),
+    (14, "table", "cas_blob"),
+    (14, "table", "cas_ref"),
+    (14, "index", "cas_ref_blob"),
+    (14, "table", "cas_lease"),
+    (14, "index", "cas_lease_active"),
+    (14, "trigger", "cas_blob_birth"),
+    (14, "trigger", "cas_blob_no_update"),
+    (14, "trigger", "cas_blob_no_delete"),
+    (14, "trigger", "cas_ref_birth"),
+    (14, "trigger", "cas_ref_transition"),
+    (14, "trigger", "cas_ref_no_delete"),
+    (14, "trigger", "cas_lease_birth"),
+    (14, "trigger", "cas_lease_release"),
+    (14, "trigger", "cas_lease_no_delete"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +338,7 @@ pub(crate) async fn inventory(
             && matches!(
                 t.table,
                 "conversation" | "owner_workspace" | "owner_preference" | "maintenance_window"
+                    | "cas_blob" | "cas_ref" | "cas_lease"
             )
     });
     Ok(BackupPreflight {

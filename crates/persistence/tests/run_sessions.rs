@@ -166,7 +166,7 @@ async fn explicit_v8_upgrade_does_not_assign_old_runs() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 13);
+    assert_eq!(db.status().await?.schema_version, 14);
     assert_eq!(db.status().await?.run_count, 1);
     assert!(db.run_session(42, &RunId::parse("old")?).await?.is_none());
     db.close().await;

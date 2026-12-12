@@ -12,8 +12,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) const SCHEMA: i64 = 13;
+pub(crate) const SCHEMA: i64 = 14;
 pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
+const MIGRATION_14: &str = include_str!("../migrations/0014_scoped_cas.sql");
 const MIGRATION_13: &str = include_str!("../migrations/0013_maintenance_cancel_reason.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
@@ -436,6 +437,18 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         let guard: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='maintenance_cancel_reason_guard'").fetch_one(&mut *conn).await?;
         if guard != 1 { return Err(StoreError::Integrity); }
     }
+    if version >= 14 {
+        for query in [
+            "SELECT hash,bytes,committed_ms FROM cas_blob LIMIT 0",
+            "SELECT owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms,deleted_ms,pinned FROM cas_ref LIMIT 0",
+            "SELECT owner_id,scope_kind,scope_id,namespace,object_id,lease_id,acquired_ms,expires_ms,released_ms FROM cas_lease LIMIT 0",
+        ] {
+            sqlx::query(query).execute(&mut *conn).await?;
+        }
+        let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('cas_blob_birth','cas_blob_no_update','cas_blob_no_delete','cas_ref_birth','cas_ref_transition','cas_ref_no_delete','cas_lease_birth','cas_lease_release','cas_lease_no_delete')")
+            .fetch_one(&mut *conn).await?;
+        if guards != 9 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -527,6 +540,11 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
             .fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    if version >= 14 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/cas_metadata_integrity.sql"))
+            .fetch_one(&mut *conn).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -558,7 +576,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=13")
+    sqlx::raw_sql(MIGRATION_14).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=14")
         .execute(&mut *tx)
         .await?;
     integrity_on(&mut tx).await?;
@@ -717,8 +736,11 @@ impl Instance {
                 sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
             }
             if actual < 12 { sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?; }
-            sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=13")
+            if actual < 13 {
+                sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
+            }
+            sqlx::raw_sql(MIGRATION_14).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=14")
                 .execute(&mut *tx)
                 .await?;
             // Run all semantic checks against the uncommitted schema on the
@@ -819,6 +841,7 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
             include_str!("../queries/owner_preference_snapshot_blocked.sql"),
         ),
         (12, "SELECT EXISTS(SELECT 1 FROM maintenance_window)"),
+        (14, include_str!("../queries/cas_snapshot_blocked.sql")),
     ] {
         if version >= since {
             let blocked: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;

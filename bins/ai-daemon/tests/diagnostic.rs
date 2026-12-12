@@ -81,7 +81,7 @@ fn live_daemon_status_uses_socket_not_offline_lock() -> io::Result<()> {
         .output()?;
     assert!(status.status.success());
     assert!(
-        String::from_utf8_lossy(&status.stdout).contains("schema=13 wal=true diagnostic_only=true")
+        String::from_utf8_lossy(&status.stdout).contains("schema=14 wal=true diagnostic_only=true")
     );
     let summary = Command::new(exe)
         .arg("ipc-owner-summary")
