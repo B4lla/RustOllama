@@ -1,7 +1,6 @@
 //! Explicit one-shot F00c probe, not the product daemon or a service API.
-use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, ReportedUsage, StreamEvent, validate_prompt};
-use ai_runtime_llamacpp::{gguf, sse::Decoder};
-use reqwest::{Client, StatusCode};
+use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
+use ai_runtime_llamacpp::{gguf, inference_probe::{Endpoint, Readiness}};
 use serde_json::json;
 use std::{
     env,
@@ -116,73 +115,30 @@ fn create_key(dir: &Path) -> io::Result<(tempfile::NamedTempFile, String)> {
     Ok((file, token))
 }
 
-async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io::Result<()> {
+async fn ready(child: &mut Child, endpoint: &Endpoint) -> io::Result<()> {
     loop {
         if child.try_wait()?.is_some() {
             return Err(failure("runtime exited before readiness; inspect upstream separately"));
         }
-        let response = client.get(format!("{base}/health")).timeout(Duration::from_secs(2)).send().await;
-        match response {
-            Ok(response) if response.status() == StatusCode::OK => {
-                // Health and model listings may be public in some versions. Challenge
-                // the generation route with a harmless synthetic request, never the prompt.
-                let denied = client.post(format!("{base}/v1/chat/completions"))
-                    .timeout(Duration::from_secs(2))
-                    .json(&json!({"model":ALIAS,"messages":[{"role":"user","content":"auth probe"}],"max_tokens":1,"stream":false}))
-                    .send().await.map_err(|_| failure("auth probe failed"))?;
-                if !matches!(denied.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Err(failure("runtime does not enforce expected generation authentication"));
-                }
-                let allowed = client.get(format!("{base}/v1/models")).timeout(Duration::from_secs(2)).bearer_auth(key).send().await.map_err(|_| failure("model discovery failed"))?;
-                if allowed.status() != StatusCode::OK || child.try_wait()?.is_some() {
-                    return Err(failure("authenticated model endpoint not ready"));
-                }
-                return Ok(());
-            }
-            Ok(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE => {}
-            Ok(_) => return Err(failure("unexpected runtime health status")),
-            Err(error) if error.is_connect() || error.is_timeout() => {}
-            Err(_) => return Err(failure("health transport failed")),
+        if endpoint.ready_once().await? == Readiness::Ready {
+            if child.try_wait()?.is_some() { return Err(failure("runtime exited during readiness")); }
+            return Ok(());
         }
         sleep(Duration::from_millis(200)).await;
     }
 }
 
-async fn generate(client: &Client, base: &str, key: &str, config: &Config, prompt: &str, load_ms: u128) -> io::Result<()> {
-    let started = Instant::now();
-    let mut response = client.post(format!("{base}/v1/chat/completions"))
-        .bearer_auth(key)
-        .json(&json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output}))
-        .send().await.map_err(|_| failure("chat transport failed"))?;
-    if !response.status().is_success() {
-        return Err(failure("runtime rejected chat request"));
-    }
-    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-    if !content_type.is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))) {
-        return Err(failure("runtime did not return SSE"));
-    }
-    let mut decoder = Decoder::default();
-    let mut first_text_ms = None;
-    let mut usage: Option<ReportedUsage> = None;
+async fn generate(endpoint: &Endpoint, config: &Config, prompt: &str, load_ms: u128) -> io::Result<()> {
     let mut output = io::stdout();
-    while let Some(chunk) = response.chunk().await.map_err(|_| failure("stream transport interrupted"))? {
-        decoder.push(&chunk, |event| {
-            match &event {
-                StreamEvent::Text { .. } if first_text_ms.is_none() => first_text_ms = Some(started.elapsed().as_millis()),
-                StreamEvent::Usage { usage: reported } => usage = Some(*reported),
-                _ => {}
-            }
-            // JSONL escapes terminal control characters; no untrusted raw ANSI output.
-            serde_json::to_writer(&mut output, &event).map_err(io::Error::other)?;
-            writeln!(output)?;
-            output.flush()
-        })?;
-    }
-    decoder.finish()?;
+    let result = endpoint.generate(prompt, config.profile.max_output, config.profile.generation_deadline, |event| {
+        serde_json::to_writer(&mut output, &event).map_err(io::Error::other)?;
+        writeln!(output)?;
+        output.flush()
+    }).await?;
     eprintln!("{}", json!({"backend_requested": config.profile.backend,"backend_effective":null,
-        "load_and_auth_ms":load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
-        "usage_reported":usage,"status":"stream_complete"}));
+        "load_and_auth_ms":load_ms,"first_text_ms":result.first_text_micros.map(|n| n / 1000),
+        "generation_ms":result.elapsed_micros / 1000,"usage_reported":result.usage_reported,
+        "status":"stream_complete"}));
     Ok(())
 }
 
@@ -196,12 +152,10 @@ async fn stop(child: &mut Child) -> io::Result<()> {
 }
 
 async fn run(config: Config, prompt: String) -> io::Result<()> {
-    let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2)).build().map_err(|_| failure("HTTP client init failed"))?;
     // Fail on occupied port; a bind race remains until child takes ownership (lab gate).
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     let (key_file, key) = create_key(&config.private_dir)?;
-    let base = format!("http://127.0.0.1:{}", config.port);
+    let endpoint = Endpoint::new(config.port, ALIAS, key)?;
     let start = Instant::now();
     drop(probe);
     let mut child = config.command(key_file.path()).spawn()?;
@@ -212,11 +166,10 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
             Err(_) => Err(failure("cannot listen for cancellation")),
         },
         result = async {
-            timeout(config.profile.startup_deadline, ready(&mut child, &client, &base, &key)).await
+            timeout(config.profile.startup_deadline, ready(&mut child, &endpoint)).await
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
-            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt, load_ms)).await
-                .map_err(|_| failure("generation deadline exceeded"))?
+            generate(&endpoint, &config, &prompt, load_ms).await
         } => result,
     };
     // Explicit kill + reap on every path after successful spawn. Kill-on-drop is fallback.

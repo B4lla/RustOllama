@@ -13,6 +13,7 @@ pub mod rpc_node_control;
 pub mod rpc_journal;
 pub mod rpc_supervisor;
 pub mod sse;
+pub mod inference_probe;
 
 /// Authenticated F20 layer receipt to F24 collector bridge.
 #[cfg(feature = "f24-experiments")]
