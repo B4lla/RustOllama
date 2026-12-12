@@ -41,6 +41,12 @@ impl Endpoint {
     pub fn port(&self) -> u16 { self.port }
     pub fn alias(&self) -> &str { &self.alias }
 
+    #[cfg(all(target_os = "linux", feature = "f24-experiments", feature = "rpc-journal"))]
+    pub(crate) fn matches_key(&self, candidate: &[u8]) -> bool {
+        candidate.len() == self.key.len()
+            && candidate.iter().zip(self.key.as_bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    }
+
     /// One bounded health/authentication/model-list probe. 503 and initial
     /// connection failure are pending, not proof of failure or absence.
     /// The caller must independently verify socket/process/model ownership.

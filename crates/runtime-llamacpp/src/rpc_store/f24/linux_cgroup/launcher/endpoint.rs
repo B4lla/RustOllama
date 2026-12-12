@@ -74,7 +74,7 @@ fn owned_listener(pid: u32, port: u16) -> Result<Option<u64>, Error> {
 /// Endpoint arguments must come from the already reviewed launch plan.
 /// Only this explicit, unambiguous llama-server spelling is supported.
 /// Broader runtime CLI syntax and config/env overrides remain unsupported.
-fn endpoint_args(args: &[String], endpoint: &Endpoint) -> Result<(), Error> {
+fn endpoint_args<'a>(args: &'a [String], endpoint: &Endpoint) -> Result<&'a Path, Error> {
     let mut values = std::collections::BTreeMap::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -97,6 +97,34 @@ fn endpoint_args(args: &[String], endpoint: &Endpoint) -> Result<(), Error> {
         || values.get("--alias") != Some(&endpoint.alias())
         || !values.get("--api-key-file").is_some_and(|p| Path::new(p).is_absolute())
     { return Err(Error::Invalid); }
+    values.get("--api-key-file").map(|v| Path::new(*v)).ok_or(Error::Invalid)
+}
+
+/// The dedicated runtime group may read exactly this root-owned key; no
+/// write permission, symlink, hard link or world-readable key is accepted.
+/// Trusted root is assumed. The operator provisions the key before launch;
+/// this probe never changes permissions or writes secrets.
+fn verify_key_file(path: &Path, gid: u32, endpoint: &Endpoint) -> Result<(), Error> {
+    if path.canonicalize()? != path { return Err(Error::Invalid); }
+    let parent = path.parent().ok_or(Error::Invalid)?;
+    trusted_tree(parent, true)?;
+    let named = fs::symlink_metadata(path)?;
+    if !named.is_file() || named.uid() != 0 || named.gid() != gid
+        || named.mode() & 0o7777 != 0o640 || named.nlink() != 1
+        || !matches!(named.len(), 64 | 65) {
+        return Err(Error::Invalid);
+    }
+    let mut file = File::open(path)?;
+    let opened = file.metadata()?;
+    if opened.dev() != named.dev() || opened.ino() != named.ino()
+        || opened.len() != named.len() || opened.mode() != named.mode() {
+        return Err(Error::Invalid);
+    }
+    let mut key = Vec::new();
+    (&mut file).take(66).read_to_end(&mut key)?;
+    let matched = endpoint.matches_key(key.strip_suffix(b"\n").unwrap_or(&key));
+    key.fill(0);
+    if !matched { return Err(Error::Invalid); }
     Ok(())
 }
 
@@ -109,6 +137,10 @@ pub struct ReadyEvidence {
 impl ReadyEvidence {
     pub fn sample(&self) -> Sample { self.sample }
     pub fn endpoint_evidence(&self) -> [u8; 32] { self.endpoint }
+    pub(crate) fn follows(&self, prior: &Self) -> bool {
+        self.endpoint == prior.endpoint && self.listener == prior.listener
+            && self.sample.follows(&prior.sample)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InferenceEvidence {
@@ -122,15 +154,26 @@ impl InferenceEvidence {
     pub fn after(&self) -> Sample { self.after }
     pub fn endpoint_evidence(&self) -> [u8; 32] { self.endpoint }
     pub fn measurement(&self) -> Measurement { self.measurement }
+    pub(crate) fn from_snapshots(before: ReadyEvidence, after: ReadyEvidence, measurement: Measurement)
+        -> Result<Self, Error>
+    {
+        if !after.follows(&before) || measurement.complete_usage().is_none()
+            || measurement.first_text_micros.is_none() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { before: before.sample, after: after.sample,
+            endpoint: after.endpoint, measurement })
+    }
 }
 
 impl Launcher {
-    fn endpoint_snapshot(&self, child: &mut Child, endpoint: &Endpoint, now: u64)
+    pub(crate) fn endpoint_snapshot(&self, child: &mut Child, endpoint: &Endpoint, now: u64)
         -> Result<Option<ReadyEvidence>, Error>
     {
         let Some(sample) = self.sample(child, now)? else { return Ok(None); };
         let launch = load(&self.dir, &self.bound)?;
-        endpoint_args(&launch.plan.review.args, endpoint)?;
+        let key = endpoint_args(&launch.plan.review.args, endpoint)?;
+        verify_key_file(key, launch.plan.review.gid, endpoint)?;
         let Some(listener) = owned_listener(child.id(), endpoint.port())? else { return Ok(None); };
         let Some(after) = self.sample(child, now)? else { return Err(Error::Unresolved); };
         if !after.follows(&sample) { return Err(Error::Invalid); }
@@ -152,7 +195,7 @@ impl Launcher {
         let readiness = tokio::time::timeout(budget, endpoint.ready_once()).await
             .map_err(|_| Error::Unresolved)??;
         let after = self.endpoint_snapshot(child, endpoint, clock())?.ok_or(Error::Unresolved)?;
-        if before.endpoint != after.endpoint || !after.sample.follows(&before.sample) {
+        if !after.follows(&before) {
             return Err(Error::Invalid);
         }
         Ok((readiness == Readiness::Ready).then_some(after))
@@ -174,11 +217,7 @@ impl Launcher {
         }
         let measurement = endpoint.generate(prompt, max_output, budget, emit).await?;
         let after = self.endpoint_snapshot(child, endpoint, clock())?.ok_or(Error::Unresolved)?;
-        if after.endpoint != before.endpoint || !after.sample.follows(&before.sample)
-            || measurement.complete_usage().is_none() || measurement.first_text_micros.is_none()
-        { return Err(Error::Invalid); }
-        Ok(InferenceEvidence { before: before.sample, after: after.sample,
-            endpoint: after.endpoint, measurement })
+        InferenceEvidence::from_snapshots(before, after, measurement)
     }
 }
 
@@ -207,7 +246,10 @@ mod tests {
         let e = Endpoint::new(8080,"lab-local","ab".repeat(32)).map_err(|e|e.to_string())?;
         let args = ["--host","127.0.0.1","--port","8080","--alias","lab-local","--api-key-file","/reviewed/key"];
         let mut a: Vec<_> = args.iter().map(|s|s.to_string()).collect();
-        assert!(endpoint_args(&a,&e).is_ok());
+        assert!(matches!(endpoint_args(&a,&e), Ok(path) if path == Path::new("/reviewed/key")));
+        assert!(e.matches_key("ab".repeat(32).as_bytes()));
+        assert!(!e.matches_key("ac".repeat(32).as_bytes()));
+        assert!(!e.matches_key(b""));
         a.push("--port".into()); a.push("8081".into());
         assert!(endpoint_args(&a,&e).is_err());
         a.truncate(args.len());
