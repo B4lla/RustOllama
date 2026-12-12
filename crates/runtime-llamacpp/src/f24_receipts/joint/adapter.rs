@@ -13,6 +13,7 @@ use ai_performance::{
         adapter::{Adapter, Poll, StartError, Ticket},
         runner::{Phase as StepPhase, Step},
     },
+    planning::ActiveAllocation,
     transport::Digest,
 };
 use std::{
@@ -20,6 +21,9 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+
+#[cfg(unix)]
+pub mod store;
 
 /// The plan is resolved from the already durable F24 intent and reservation.
 /// Preparing must be read-only: no processes, grants or additional leases.
@@ -49,6 +53,23 @@ pub trait Host: HostAuthority {
         step: Step,
         reservation: Digest,
     ) -> Result<Prepared, StartError>;
+    /// Consume the borrowed reservation before any physical effect. A host
+    /// with a durable admission store overrides this method.
+    fn begin_reserved(
+        &mut self,
+        manifest: Manifest,
+        step: Step,
+        reservation: Digest,
+        _allocation: &ActiveAllocation<'_>,
+        accept: impl FnOnce(Ticket) -> bool,
+    ) -> Result<JointLayer, StartError>
+    where Self: Sized {
+        let p = self.prepare(manifest, step, reservation)?;
+        if !accept(p.binding.ticket) { return Err(StartError::NoEffect); }
+        let now = self.clock();
+        JointLayer::begin(&p.root, manifest, p.binding, p.spec, now, self)
+            .map_err(|_| StartError::Unknown)
+    }
     fn dispatch(
         &mut self,
         binding: Binding,
@@ -112,7 +133,10 @@ impl<H: Host, B: Adapter> LayerAdapter<H, B> {
 }
 
 impl<H: Host, B: Adapter> Core<H, B> {
-    fn start(&mut self, step: Step, reservation: Digest) -> Result<Ticket, StartError> {
+    fn start(
+        &mut self, step: Step, reservation: Digest,
+        allocation: Option<&ActiveAllocation<'_>>,
+    ) -> Result<Ticket, StartError> {
         if self.blocked || self.active.is_some() {
             return Err(StartError::Unknown);
         }
@@ -140,13 +164,31 @@ impl<H: Host, B: Adapter> Core<H, B> {
 
         // Baseline uses its independent stable adapter, never the joint path.
         let active = if baseline {
-            match self.baseline.start(step, reservation) {
+            let started = match allocation {
+                Some(a) => self.baseline.start_reserved(step, reservation, a),
+                None => self.baseline.start(step, reservation),
+            };
+            match started {
                 Ok(t) if self.ticket_valid(t, step, reservation) => Active::Baseline(t),
                 Ok(_) | Err(StartError::Unknown) => {
                     self.blocked = true;
                     return Err(StartError::Unknown);
                 }
                 Err(StartError::NoEffect) => return Err(StartError::NoEffect),
+            }
+        } else if let Some(allocation) = allocation {
+            let executions = &self.executions;
+            let accept = |t: Ticket| {
+                t.step == step && t.reservation == reservation
+                    && present(t.execution) && t.execution != reservation
+                    && !executions.contains(&t.execution)
+            };
+            match self.host.begin_reserved(self.manifest, step, reservation, allocation, accept) {
+                Ok(run) => Active::Joint(Box::new(run)),
+                Err(e) => {
+                    self.blocked = e == StartError::Unknown;
+                    return Err(e);
+                }
             }
         } else {
             let p = match self.host.prepare(self.manifest, step, reservation) {
@@ -288,7 +330,13 @@ impl<H: Host, B: Adapter> Core<H, B> {
 
 impl<H: Host, B: Adapter> Adapter for LayerAdapter<H, B> {
     fn start(&mut self, step: Step, reservation: Digest) -> Result<Ticket, StartError> {
-        self.core.lock().map_err(|_| StartError::Unknown)?.start(step, reservation)
+        self.core.lock().map_err(|_| StartError::Unknown)?.start(step, reservation, None)
+    }
+    fn start_reserved(
+        &mut self, step: Step, reservation: Digest, allocation: &ActiveAllocation<'_>,
+    ) -> Result<Ticket, StartError> {
+        self.core.lock().map_err(|_| StartError::Unknown)?
+            .start(step, reservation, Some(allocation))
     }
     fn poll(&mut self, ticket: Ticket) -> Poll {
         match self.core.lock() {

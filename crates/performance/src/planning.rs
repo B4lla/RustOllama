@@ -47,7 +47,31 @@ struct Allocation { by_pool: BTreeMap<PoolId, u64>, active: bool }
 /// Released job IDs remain fenced for the lifetime of the ledger.
 #[derive(Debug)]
 pub struct Ledger { pools: BTreeMap<PoolId, Pool>, jobs: BTreeMap<u64, Allocation>, limits: Limits }
+/// Borrowed proof of an exact active accounting allocation. It cannot
+/// outlive the ledger borrow or be constructed from untrusted pool IDs.
+pub struct ActiveAllocation<'a> {
+    job: u64,
+    totals: &'a BTreeMap<PoolId, u64>,
+    pools: &'a BTreeMap<PoolId, Pool>,
+}
+impl ActiveAllocation<'_> {
+    pub fn job(&self) -> u64 { self.job }
+    /// Physical node, pool and reserved byte count.
+    pub fn pools(&self) -> impl Iterator<Item = (u64, PoolId, u64)> + '_ {
+        self.totals.iter().filter_map(|(&id, &bytes)| {
+            self.pools.get(&id).map(|p| (p.node, id, bytes))
+        })
+    }
+}
 impl Ledger {
+    /// Verify the actual F21 reservation rather than creating a second ledger.
+    pub fn active_allocation(&self, job: u64, demands: &[Demand]) -> Result<ActiveAllocation<'_>, Error> {
+        let expected = self.aggregate(demands)?;
+        let allocation = self.jobs.get(&job).ok_or(Error::UnknownJob)?;
+        if !allocation.active { return Err(Error::UnknownJob); }
+        if allocation.by_pool != expected { return Err(Error::Invalid); }
+        Ok(ActiveAllocation { job, totals: &allocation.by_pool, pools: &self.pools })
+    }
     pub fn new(pools: &[Pool], limits: Limits) -> Result<Self, Error> {
         if pools.is_empty() || pools.len() > limits.pools || limits.demands == 0 || limits.jobs == 0 || limits.candidates == 0 { return Err(Error::Limit); }
         let mut map = BTreeMap::new();

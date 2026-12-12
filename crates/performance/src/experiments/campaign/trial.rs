@@ -857,7 +857,11 @@ impl<A: Adapter> Supervisor<A> {
             self.active = Some(next);
             return Err(Error::Unauthorized);
         }
-        match self.adapter.start(r.plan.step, reservation) {
+        let start = match ledger.active_allocation(r.plan.job, &r.plan.ledger_demands()) {
+            Ok(allocation) => self.adapter.start_reserved(r.plan.step, reservation, &allocation),
+            Err(_) => Err(adapter::StartError::Unknown),
+        };
+        match start {
             Ok(t)
                 if t.step == r.plan.step
                     && t.reservation == reservation

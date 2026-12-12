@@ -74,6 +74,18 @@ impl JointLayer {
         now: u64,
         authority: &mut impl HostAuthority,
     ) -> Result<Self, Error> {
+        Self::validate(manifest, binding, &spec, now)?;
+        if !authority.authorize(manifest, binding, &spec) {
+            return Err(Error::Unauthorized);
+        }
+        let limits = spec.policy.placement_limits;
+        let journal = Journal::begin(root, spec, now)?;
+        Ok(Self {
+            journal, manifest, binding, limits, completion: None, published: false,
+        })
+    }
+
+    fn validate(manifest: Manifest, binding: Binding, spec: &Spec, now: u64) -> Result<(), Error> {
         let t = binding.ticket;
         if manifest.key.kind != Kind::Layer
             || manifest.custom_stage
@@ -97,18 +109,30 @@ impl JointLayer {
             return Err(Error::Drift);
         }
         spec.validate(now)
-            .map_err(|e| Error::Journal(rpc_journal::Error::Supervisor(e)))?;
-        if !authority.authorize(manifest, binding, &spec) {
-            return Err(Error::Unauthorized);
+            .map_err(|e| Error::Journal(rpc_journal::Error::Supervisor(e)))
+    }
+
+    /// The F20 RunStore has already persisted the exact admission and opened
+    /// the journal. Do not start a parallel journal or reissue the reservation.
+    #[cfg(unix)]
+    fn from_admitted(
+        manifest: Manifest,
+        binding: Binding,
+        spec: &Spec,
+        journal: Journal,
+        now: u64,
+    ) -> Result<Self, Error> {
+        Self::validate(manifest, binding, spec, now)?;
+        let view = journal.view()?;
+        if view.id != binding.run || view.phase != Phase::Preparing
+            || view.nodes.len() != spec.participants.len()
+            || view.nodes.iter().any(|n| !spec.participants.contains(&n.participant))
+        {
+            return Err(Error::Drift);
         }
-        let limits = spec.policy.placement_limits;
         Ok(Self {
-            journal: Journal::begin(root, spec, now)?,
-            manifest,
-            binding,
-            limits,
-            completion: None,
-            published: false,
+            journal, manifest, binding, limits: spec.policy.placement_limits,
+            completion: None, published: false,
         })
     }
 

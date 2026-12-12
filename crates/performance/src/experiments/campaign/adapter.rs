@@ -32,6 +32,16 @@ pub enum StartError {
 /// NoEffect means no process or allocation was started, not simply a timeout.
 pub trait Adapter {
     fn start(&mut self, step: runner::Step, reservation: Digest) -> Result<Ticket, StartError>;
+    /// Durable callers pass the existing exact F21 accounting reservation.
+    /// Legacy adapters may ignore it; physical adapters should require it.
+    fn start_reserved(
+        &mut self,
+        step: runner::Step,
+        reservation: Digest,
+        _allocation: &crate::planning::ActiveAllocation<'_>,
+    ) -> Result<Ticket, StartError> {
+        self.start(step, reservation)
+    }
     fn poll(&mut self, ticket: Ticket) -> Poll;
     fn request_stop(&mut self, ticket: Ticket);
 }
