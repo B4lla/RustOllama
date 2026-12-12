@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker", "dep:serde_json"]
 rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-transport-host", "ai-runtime-llamacpp/rpc-mtls"]
 credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
 claude-profile-lab = ["dep:ai-provider-gateway"]
@@ -21,6 +22,9 @@ scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab
 f24-experiments = ["ai-persistence/f24-experiments"]
 
 [dependencies]
+ai-context-engine = { path = "../../crates/context-engine", optional = true, features = ["browser-context-lab"] }
+ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
+serde_json = { workspace = true, optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
