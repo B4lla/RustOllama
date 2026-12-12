@@ -62,12 +62,24 @@ fn preview(body:&str)->(String,bool){
     }
     (out,false)
 }
-pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
+pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snapshot{
+    OfflineSnapshot::Chat{chat,next:Some(after),..}=>Some(OfflineRequest::Chat{chat:chat.clone(),after:*after}),
+    OfflineSnapshot::Conversations{next:Some(after),..}=>Some(OfflineRequest::Conversations{after:Some(after.clone())}),
+    _=>None,
+}}
+pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
+    match snapshot{
+        OfflineSnapshot::Chat{conversations,..}=>conversations.get(index).map(|c|&c.id),
+        OfflineSnapshot::Conversations{records,..}=>records.get(index).map(|c|&c.id),
+        _=>None,
+    }
+}
+pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->Vec<String>{
     let mut rows=Vec::new();
     match snapshot{
-        OfflineSnapshot::Chat{chat,after,conversations,messages}=>{
+        OfflineSnapshot::Chat{chat,after,conversations,messages,..}=>{
             rows.push(format!("{}: {}",tr(l,"Conversation list, first page","Lista de conversaciones, primera página"),conversations.len()));
-            for c in conversations{rows.push(format!("{} · {} ms",c.id.as_str(),c.created_ms));}
+            for (i,c) in conversations.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},c.id.as_str(),c.created_ms));}
             rows.push(format!("{}: {} · {}: {}",tr(l,"Selected conversation","Conversación seleccionada"),chat.as_str(),
                 tr(l,"After sequence","Después de secuencia"),after));
             for m in messages{
@@ -79,6 +91,13 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             if let Some(last)=messages.last(){rows.push(format!("{}: {}",tr(l,"Last observed sequence, not completeness","Última secuencia observada, sin afirmar completitud"),last.sequence));}
             rows.push(tr(l,"Up to 16 conversations and 4 messages; escaped preview only, no send or mutation.",
                 "Hasta 16 conversaciones y 4 mensajes; vista previa escapada, sin envío ni modificación.").into());
+        }
+        OfflineSnapshot::Conversations{after,records,..}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Owner conversation catalog","Catálogo de conversaciones del propietario"),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",ConversationId::as_str)));
+            for (i,c) in records.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},c.id.as_str(),c.created_ms));}
+            if records.is_empty(){rows.push(tr(l,"No conversations on this page","No hay conversaciones en esta página").into());}
+            rows.push(tr(l,"Select a conversation explicitly to read its history.","Selecciona una conversación explícitamente para consultar su historial.").into());
         }
         OfflineSnapshot::Library{workspace,workspaces,projects}=>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));
@@ -95,6 +114,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
                 "Solo preferencia observada; sin aplicación automática ni actualización de base de datos.").into());
         }
     }
+    if next(snapshot).is_some(){rows.push(tr(l,"Next page available; independent observation.","Página siguiente disponible; observación independiente.").into());}
     rows.push(tr(l,"Daemon must be stopped. Read-only SQL; SQLite may manage sidecars. No product IPC.",
         "Daemon detenido. SQL de solo lectura; SQLite puede gestionar auxiliares. Sin IPC de producto.").into());
     rows

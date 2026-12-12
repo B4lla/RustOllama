@@ -177,7 +177,7 @@ mod tests{
         let snapshot=Snapshot{project:ProjectId::parse("p").map_err(|_|Failure::Invalid)?,query,page};
         assert_eq!(snapshot.next(),Some(Query::History(16)));
         assert!(!snapshot.lines(Locale::En,None).join(" ").contains("private"));
-        assert!(!Query::Occurrences{job:"../bad".into(),after:None}.valid());
+        assert!(!(Query::Occurrences{job:"../bad".into(),after:None}).valid());
         assert!(!safe_label("a\n\u{202e}").contains('\n'));
         Ok(())
     }

@@ -8,12 +8,14 @@ use std::path::Path;
 #[derive(Clone)]
 pub enum OfflineRequest {
     Chat{chat:ConversationId,after:u64},
+    Conversations{after:Option<ConversationId>},
     Library{workspace:WorkspaceId},
     Preferences{scope:PreferenceScope},
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
-    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>},
+    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>,next:Option<u64>},
+    Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,next:Option<ConversationId>},
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
@@ -39,10 +41,21 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN conversation c ON c.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=?1 AND c.conversation_id=?2 AND c.deleted_ms IS NULL)")
                     .bind(i64::from(uid)).bind(chat.as_str()).fetch_one(&db.pool).await?;
                 if exists!=1{return Err(StoreError::HistoryUnavailable);}
-                let messages=db.read_messages(uid,&chat,after,4).await?;
+                let mut messages=db.read_messages(uid,&chat,after,5).await?;
                 if messages.iter().any(|m|m.body.is_empty()||m.body.len()>MAX_MESSAGE_BYTES||m.sequence<=after)
                     ||messages.windows(2).any(|p|p[0].sequence>=p[1].sequence){return Err(StoreError::Integrity);}
-                Ok(OfflineSnapshot::Chat{chat,after,conversations,messages})
+                let next=if messages.len()>4{messages.truncate(4);messages.last().map(|m|m.sequence)}else{None};
+                Ok(OfflineSnapshot::Chat{chat,after,conversations,messages,next})
+            }
+            OfflineRequest::Conversations{after}=>{
+                let mut records=db.list_conversations(uid,after.as_ref(),16).await?;
+                if records.len()>16||records.windows(2).any(|p|p[0].id.as_str()>=p[1].id.as_str())
+                    ||records.first().is_some_and(|r|after.as_ref().is_some_and(|a|r.id.as_str()<=a.as_str())){
+                    return Err(StoreError::Integrity);
+                }
+                // Read one lookahead within the existing F01 limit of 16.
+                let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
+                Ok(OfflineSnapshot::Conversations{after,records,next})
             }
             OfflineRequest::Library{workspace}=>{
                 let workspaces=db.list_workspaces(uid,None,16).await?;
@@ -155,6 +168,34 @@ mod tests{
         review.finish().await?;
         Instance::open(dir.path()).await?.close().await;
         Ok(())
+    }
+    #[tokio::test]
+    async fn conversation_catalog_and_message_cursor_are_bounded()->Result<()>{
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;
+        for i in 0..17{
+            let chat=ConversationId::parse(&format!("chat-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_conversation(uid,&chat,1).await?;
+        }
+        let chat=ConversationId::parse("chat-00").map_err(|_|StoreError::Integrity)?;
+        for i in 0..5{
+            let id=MessageId::parse(&format!("message-{i}")).map_err(|_|StoreError::Integrity)?;
+            db.append_message(uid,&chat,&id,MessageRole::User,"body",2).await?;
+        }
+        db.close().await;
+        let OfflineSnapshot::Conversations{records,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::Conversations{after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),15);assert_eq!(cursor.as_str(),"chat-14");
+        let OfflineSnapshot::Conversations{records,next,..}=review_existing(dir.path(),OfflineRequest::Conversations{after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::Chat{messages,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::Chat{chat:chat.clone(),after:0}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(messages.len(),4);assert_eq!(cursor,messages[3].sequence);
+        let OfflineSnapshot::Chat{messages,next,..}=review_existing(dir.path(),OfflineRequest::Chat{chat,after:cursor}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(messages.len(),1);assert!(next.is_none());Ok(())
     }
     #[tokio::test]
     async fn real_history_catalog_and_preferences()->Result<()>{
