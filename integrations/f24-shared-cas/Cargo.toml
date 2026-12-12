@@ -1,0 +1,28 @@
+# Integration workspace: F03 shared-cas-lab is on PR #5, not yet in F24.
+# Keep separate until both branches and the central migrations are reconciled.
+[workspace]
+resolver = "3"
+
+[package]
+name = "ai-f24-shared-cas"
+version = "0.0.51"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+ai-model-store = { path = "../../crates/model-store", features = ["shared-cas-lab"] }
+ai-performance = { path = "../../crates/performance", features = ["sqlite-experiments"] }
+ai-persistence = { path = "../../crates/persistence", features = ["f24-experiments"] }
+
+[dev-dependencies]
+tempfile = "=3.19.1"
+tokio = { version = "=1.44.2", features = ["rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

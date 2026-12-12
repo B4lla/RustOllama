@@ -86,7 +86,38 @@ impl Recovery {
 fn present(d: Digest) -> bool {
     d != [0; 32]
 }
+/// Read-only identity of an owned, already-bound project. The digest is
+/// the F24 scope; the typed identifiers select the existing F03 CAS scope.
+/// This is not a bearer grant: the host must still enforce live authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CasScope {
+    owner: OwnerId,
+    workspace: WorkspaceId,
+    project: ProjectId,
+    scope: Digest,
+}
+impl CasScope {
+    pub fn owner(&self) -> &OwnerId { &self.owner }
+    pub fn workspace(&self) -> &WorkspaceId { &self.workspace }
+    pub fn project(&self) -> &ProjectId { &self.project }
+    pub fn digest(&self) -> Digest { self.scope }
+}
+
 impl Instance {
+    /// Resolve CAS identity from the authoritative catalog, never from a
+    /// model/IPC-supplied digest. Retired projects are read/recovery only.
+    pub async fn f24_cas_scope(&self, uid: u32, project: &ProjectId) -> Result<CasScope, Error> {
+        self.f24_schema().await?;
+        let scope = self.f24_scope(uid, project, false).await?;
+        let owner = self.f24_owner(uid).await?;
+        let workspace: String = sqlx::query_scalar(
+            "SELECT workspace_id FROM f24_scope_bindings WHERE scope=? AND owner_id=? AND project_id=?"
+        ).bind(scope.as_slice()).bind(owner.as_str()).bind(project.as_str())
+            .fetch_one(&self.pool).await?;
+        let workspace = WorkspaceId::parse(&workspace).map_err(|_| Error::Corrupt)?;
+        if project_scope(&owner, &workspace, project) != scope { return Err(Error::Corrupt); }
+        Ok(CasScope { owner, workspace, project: project.clone(), scope })
+    }
     async fn f24_schema(&self) -> Result<(), Error> {
         let count:i64=sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('f24_journal_heads','f24_journal_events','f24_settings','f24_trial_steps','f24_scope_bindings')")
@@ -464,7 +495,14 @@ mod tests {
         assert_eq!(handle.scope(), project_scope(&owner, &workspace, &project));
         assert!(handle.settings().await?.is_none());
         drop(handle);
+        let cas = db.f24_cas_scope(42, &project).await?;
+        assert_eq!(cas.owner(), &owner);
+        assert_eq!(cas.workspace(), &workspace);
+        assert_eq!(cas.project(), &project);
+        assert_eq!(cas.digest(), project_scope(&owner, &workspace, &project));
+        assert!(matches!(db.f24_cas_scope(43, &project).await, Err(Error::Owner)));
         db.retire_project(42, &project).await?;
+        assert_eq!(db.f24_cas_scope(42, &project).await?, cas);
         assert!(matches!(
             db.f24_project(42, &project, d(1)).await,
             Err(Error::Scope)
