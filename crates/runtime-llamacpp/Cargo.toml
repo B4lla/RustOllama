@@ -29,5 +29,10 @@ getrandom.workspace = true
 name = "llama-probe"
 path = "src/main.rs"
 
+[[bin]]
+name = "f24-contained-launch"
+path = "src/bin/f24-contained-launch.rs"
+required-features = ["f24-experiments", "rpc-journal"]
+
 [lints]
 workspace = true

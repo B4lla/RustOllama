@@ -6,6 +6,8 @@ use super::*;
 use crate::rpc_supervisor::Participant;
 use std::os::unix::fs::MetadataExt;
 
+pub mod launcher;
+
 const INTENT: &str = "f24-cgroup-intent.json";
 const BOUND: &str = "f24-cgroup-bound.json";
 const FENCED: &str = "f24-cgroup-fenced.json";
@@ -273,7 +275,7 @@ fn checked_group(root: &Root, b: &Bound) -> Result<PathBuf, Error> {
 /// No arbitrary PID migration API. Only the trusted host may consume this
 /// read-only launch target through a pre-exec containment implementation.
 #[derive(Debug)]
-pub struct LaunchTarget { path: PathBuf, participant: Participant }
+pub struct LaunchTarget { path: PathBuf, dir: PathBuf, participant: Participant }
 impl LaunchTarget {
     pub fn path(&self) -> &Path { &self.path }
     pub fn participant(&self) -> Participant { self.participant }
@@ -310,7 +312,7 @@ impl PendingRun<'_> {
             || !fs::symlink_metadata(path.join("cgroup.kill"))?.is_file()
         { return Err(Error::Invalid); }
         write(&self.path, BOUND, &b)?;
-        Ok(LaunchTarget { path, participant })
+        Ok(LaunchTarget { path, dir: self.path.clone(), participant })
     }
 }
 
