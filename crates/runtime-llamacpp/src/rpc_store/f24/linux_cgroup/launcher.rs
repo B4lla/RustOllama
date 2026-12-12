@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod telemetry;
+pub mod endpoint;
 pub(crate) mod ram;
 
 const PLAN: &str = "f24-launch-plan.json";

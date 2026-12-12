@@ -19,6 +19,7 @@ fn failure(message: &'static str) -> io::Error { io::Error::other(message) }
 pub struct Endpoint {
     client: Client,
     base: String,
+    port: u16,
     alias: String,
     key: String,
 }
@@ -34,8 +35,11 @@ impl Endpoint {
         }
         let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .connect_timeout(PROBE_TIMEOUT).build().map_err(|_| failure("HTTP client init failed"))?;
-        Ok(Self { client, base: format!("http://127.0.0.1:{port}"), alias: alias.into(), key })
+        Ok(Self { client, base: format!("http://127.0.0.1:{port}"), port, alias: alias.into(), key })
     }
+
+    pub fn port(&self) -> u16 { self.port }
+    pub fn alias(&self) -> &str { &self.alias }
 
     /// One bounded health/authentication/model-list probe. 503 and initial
     /// connection failure are pending, not proof of failure or absence.
