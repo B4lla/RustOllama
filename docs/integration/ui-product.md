@@ -100,3 +100,5 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
 ```
+
+- Synchronized #30 migration-13 head `a3bdccad84fa5f66a637c55b423618d07565ae06` with merge `47e086d`: 23 changed base paths, 2 shared persistence files reconciled by preserving canonical schema-13 storage and adding the existing offline review exports. Exact nonoverlapping tree changes checked; no migration actually run. Further F01 migration/authority work remains pending.
