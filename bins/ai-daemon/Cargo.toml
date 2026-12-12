@@ -8,6 +8,9 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+claude-profile-lab = ["dep:ai-provider-gateway"]
+claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
+claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]
 linux-scheduler-project-view = ["scheduler-local-service-lab", "ai-persistence/tool-scope"]
 linux-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize"]
 windows-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize", "dep:getrandom"]
@@ -23,6 +26,7 @@ tokio.workspace = true
 ai-agent-core = { path = "../../crates/agent-core", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
 zeroize = { workspace = true, optional = true }
 ai-agent-core = { path = "../../crates/agent-core" }

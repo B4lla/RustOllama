@@ -2,6 +2,8 @@
 //! commands require the same exclusive directory lease as serve.
 #[cfg(target_os = "linux")]
 mod catalog;
+#[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+mod claude_profiles;
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
@@ -98,6 +100,17 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+    if claude_profiles::run(args).await? { return Ok(true); }
+    #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+    if let [cmd, dir, confirm] = args {
+        if cmd == "lab-claude-recover-socket" && confirm == "--confirm" {
+            let removed = ai_daemon::claude_service::remove_stale_socket(Path::new(dir)).await
+                .map_err(|e| std::io::Error::other(format!("Claude socket recovery refused: {e:?}")))?;
+            println!("claude_socket_removed={removed}");
+            return Ok(true);
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "linux-scheduler-project-view"))]
     if scheduler_project_view::run(args).await? {
         return Ok(true);
@@ -150,7 +163,13 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     }
     match args {
         [] => print!("{HELP}"),
-        [cmd] if cmd == "--help" => print!("{HELP}"),
+        [cmd] if cmd == "--help" => {
+            print!("{HELP}");
+            #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+            print!("{}", claude_profiles::HELP);
+            #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+            println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
+        },
         [cmd] if cmd == "--version" => println!("ai-daemon {}", env!("CARGO_PKG_VERSION")),
         [cmd, dir] if cmd == "init" => {
             let db = Instance::initialize(Path::new(dir)).await?;

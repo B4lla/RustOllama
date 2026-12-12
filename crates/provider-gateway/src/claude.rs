@@ -316,3 +316,5 @@ impl Query {
         self.pending = None;
     }
 }
+
+pub mod manual;
