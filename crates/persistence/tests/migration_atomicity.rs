@@ -5,7 +5,7 @@ use sqlx::{
 };
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 18] = [
+const MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"),
@@ -24,6 +24,10 @@ const MIGRATIONS: [&str; 18] = [
     include_str!("../migrations/0016_scheduler_metadata.sql"),
     include_str!("../migrations/0017_question_broker_metadata.sql"),
     include_str!("../migrations/0018_tool_authority_journal.sql"),
+    include_str!("../migrations/0019_context_ledger.sql"),
+    include_str!("../migrations/0020_attachment_retrieval_metadata.sql"),
+    include_str!("../migrations/0021_extension_catalog.sql"),
+    include_str!("../migrations/0022_provider_account_metadata.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -63,7 +67,7 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..18 {
+    for version in 1..22 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(
@@ -72,7 +76,7 @@ async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 18);
+        assert_eq!(db.status().await?.schema_version, 22);
         assert_eq!(
             db.resolve_setting(&Scope::Global, SettingKey::Language)
                 .await?,
@@ -193,5 +197,33 @@ async fn v18_collision_rolls_back_v15_through_v17() -> TestResult {
     let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('model_revision','scheduled_job','question_request')").fetch_one(&pool).await?;
     assert_eq!((version, partial), (14, 0));
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v22_collision_rolls_back_context_retrieval_and_extensions() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 18).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE provider_account_epoch(sentinel TEXT)").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('context_revision','attachment_record','extension_installation')").fetch_one(&pool).await?;
+    assert_eq!((version, partial), (18, 0));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_v22_revocation_trigger_rejects_integrity_check() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("DROP TRIGGER provider_account_revoke").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::check(dir.path()).await.is_err());
+    assert!(Instance::open(dir.path()).await.is_err());
     Ok(())
 }
