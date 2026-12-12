@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 f24-experiments = ["dep:ai-performance"]
+f24-distributed-recovery = ["f24-experiments", "dep:ai-runtime-llamacpp"]
 
 [dependencies]
 ai-performance = { path = "../performance", features = ["sqlite-experiments"], optional = true }
@@ -18,6 +19,9 @@ tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true, features = ["f24-experiments", "rpc-node-control"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["net"] }

@@ -14,6 +14,9 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+#[cfg(all(unix, feature = "f24-distributed-recovery"))]
+pub mod distributed_recovery;
+
 const MAX_SCOPES: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -403,7 +406,7 @@ mod tests {
     fn d(n: u8) -> Digest {
         [n; 32]
     }
-    async fn fixture(
+    pub(super) async fn fixture(
         migrate: bool,
     ) -> Result<
         (tempfile::TempDir, Instance, OwnerId, WorkspaceId, ProjectId),

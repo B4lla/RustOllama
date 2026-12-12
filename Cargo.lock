@@ -120,6 +120,7 @@ version = "0.0.51"
 dependencies = [
  "ai-domain",
  "ai-performance",
+ "ai-runtime-llamacpp",
  "fs2",
  "serde",
  "serde_json",
