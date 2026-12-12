@@ -494,3 +494,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 estado agregado in-process y CLI offline transport-status sin recuperación, cancelación por run y shutdown_step con persistencia y reconciliación, distinción de recibo registrado frente a drop local. Pendiente entrypoint autenticado/IPC live, despacho remoto y pruebas.
 
 - [x] F23 canal mTLS Stop-only separado y adaptador RemoteStops: correlación exacta de intento, peer/epoch, señal local y acuse sin liberar. Pendiente orquestar sockets/challenges y recepción autenticada de ausencia, integrar con supervisor productivo y validar.
+
+- [x] F23 receptor StopBook en node-agent con digest compartido daemon, expectativa exacta de ejecución, challenge one-shot, TTL y callback de parada autenticado. Pendiente persistencia de expectativas y conexión al proceso productivo.

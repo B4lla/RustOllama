@@ -7,7 +7,7 @@ use ai_runtime_llamacpp::{
     rpc_journal::DispatchUnconfirmed,
     rpc_supervisor::{Intent, Participant},
 };
-use sha2::{Digest, Sha256};
+use ai_node_agent::inference_stop::stop_intent;
 use tokio::net::TcpStream;
 
 const MAX_STOPS: usize = 384;
@@ -20,35 +20,8 @@ pub enum Error {
     Wire(WireError),
 }
 
-fn stop_intent(participant: Participant) -> Intent {
-    Intent::Stop { fence: participant.fence, reservation: participant.reservation, data: participant.data }
-}
-
 fn attempt(intent: Intent) -> Result<Hash, Error> {
-    let Intent::Stop { fence, reservation, data } = intent else {
-        return Err(Error::Binding);
-    };
-    let numbers = [fence.run.incarnation, fence.run.job, fence.node, fence.peer_epoch, fence.generation];
-    if numbers.contains(&0) || reservation == [0; 32] {
-        return Err(Error::Binding);
-    }
-    let mut hash = Sha256::new();
-    hash.update(b"rustollama.f20.stop.intent.v1");
-    for n in numbers { hash.update(n.to_be_bytes()); }
-    hash.update(reservation);
-    if let Some(data) = data {
-        if data.link == 0 || [data.route_evidence, data.grant, data.isolation_review].contains(&[0; 32]) {
-            return Err(Error::Binding);
-        }
-        hash.update([1]);
-        hash.update(data.link.to_be_bytes());
-        hash.update(data.route_evidence);
-        hash.update(data.grant);
-        hash.update(data.isolation_review);
-    } else {
-        hash.update([0]);
-    }
-    Ok(hash.finalize().into())
+    ai_node_agent::inference_stop::attempt(intent).map_err(Error::Wire)
 }
 
 struct Entry {

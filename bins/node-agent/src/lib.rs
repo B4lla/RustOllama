@@ -19,3 +19,6 @@ pub mod credential_receipts;
 pub mod transport_credentials;
 #[cfg(all(target_os = "linux", feature = "credential-pairing"))]
 pub mod credential_pairing;
+
+#[cfg(all(feature = "rpc-transport-host", feature = "credential-result-client"))]
+pub mod inference_stop;

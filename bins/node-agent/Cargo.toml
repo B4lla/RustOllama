@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-rpc-transport-host = ["dep:ai-runtime-llamacpp", "dep:tokio"]
+rpc-transport-host = ["dep:ai-runtime-llamacpp", "dep:tokio", "dep:sha2"]
 credential-result-client = ["dep:ai-ipc", "ai-ipc/credential-result-tls", "dep:tokio"]
 credential-receipt-journal = ["credential-result-client", "dep:fs2", "dep:tempfile", "dep:sha2"]
 credential-pairing = ["credential-receipt-journal", "dep:getrandom"]
