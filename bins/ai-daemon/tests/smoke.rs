@@ -398,3 +398,20 @@ fn offline_restore_audit_rejects_stale_and_does_not_authorize()
     );
     Ok(())
 }
+
+#[test]
+fn explicit_cancel_reason_is_readable_without_mutation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?; }
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    for command in ["init", "queue-check-job", "cancel-check-job"] {
+        let mut child = Command::new(exe);
+        child.arg(command).arg(dir.path());
+        if command != "init" { child.arg("cancelled"); }
+        assert!(child.output()?.status.success());
+    }
+    let result = Command::new(exe).arg("lab-check-cancel-reason").arg(dir.path()).arg("cancelled").output()?;
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "job=cancelled cancel_reason=operator");
+    Ok(())
+}
