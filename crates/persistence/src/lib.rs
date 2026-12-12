@@ -142,3 +142,6 @@ pub mod f24;
 
 #[cfg(feature = "tool-scope")]
 mod tool_scope;
+
+// Rebuildable metadata cache, separate from the product state DB.
+pub mod marketplace_cache;

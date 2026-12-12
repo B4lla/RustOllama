@@ -3,6 +3,8 @@
 pub mod acquisition;
 pub mod catalog;
 pub mod compatibility;
+pub mod marketplace;
+pub mod upstream;
 pub mod ollama;
 pub mod remote;
 #[cfg(feature = "shared-cas-lab")]

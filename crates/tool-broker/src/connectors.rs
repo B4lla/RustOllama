@@ -1,6 +1,7 @@
 //! F17 lab: metadata, explicit account bindings and revocable exposure.
 //! Trusted host inputs only. No auth, transport, vault, persistence or execution.
 pub mod invocation;
+pub mod selection;
 
 use crate::toolset::{ToolDescriptor, ToolExposureMode, ToolKey};
 use crate::{Action, Scope};
@@ -157,6 +158,7 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
+    pub fn scope(&self) -> &Scope { &self.scope }
     pub fn installed(&self) -> impl Iterator<Item = &Manifest> {
         self.installed.values()
     }

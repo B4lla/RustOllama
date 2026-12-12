@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
 claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
 claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]

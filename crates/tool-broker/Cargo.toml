@@ -6,13 +6,31 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+signed-package-lab = ["dep:ed25519-dalek"]
+oauth-loopback-lab = []
+mcp-http-lab = ["registry-http-lab"]
+registry-http-lab = ["dep:reqwest"]
+# Standalone laboratory only; never enabled by daemon marketplace.
+connector-vault-lab = ["dep:keyring", "dep:zeroize"]
+
 [dependencies]
+getrandom.workspace = true
+ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false, features = ["std"] }
+reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
+zeroize = { workspace = true, optional = true }
 ai-domain = { path = "../domain" }
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

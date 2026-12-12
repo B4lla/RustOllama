@@ -8,3 +8,6 @@ pub mod inference_worker;
 
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 pub mod claude_service;
+
+#[cfg(all(target_os = "linux", feature = "credential-marketplace"))]
+pub mod credential_marketplace;
