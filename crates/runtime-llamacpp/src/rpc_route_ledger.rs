@@ -304,6 +304,40 @@ fn report_event(view: &View, participant: Participant, report: &Report) -> Resul
     }))
 }
 
+/// Offline persisted metadata, not live interface or session health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerSummary {
+    pub revision: u64,
+    pub interface: u64,
+    pub routes: usize,
+    pub revoked_routes: usize,
+    pub revoked_peers: usize,
+    pub attempts: usize,
+    pub pending_cleanup: usize,
+    pub trust_reviews: usize,
+    pub retired_reviews: usize,
+    pub ready_keys: usize,
+}
+
+/// Inspect an existing closed ledger under its exclusive lock without
+/// recovery, trust retirement, admission, or exposing identity material.
+pub fn inspect(root: &Path) -> Result<LedgerSummary, Error> {
+    let (root, _lease) = rpc_journal::lock(root, false).map_err(Error::Journal)?;
+    let saved = read(&root)?;
+    Ok(LedgerSummary {
+        revision: saved.revision,
+        interface: saved.budget.interface,
+        routes: saved.routes.len(),
+        revoked_routes: saved.revoked_routes.len(),
+        revoked_peers: saved.revoked_peers.len(),
+        attempts: saved.attempts.len(),
+        pending_cleanup: saved.attempts.iter().filter(|a| a.absence.is_none()).count(),
+        trust_reviews: saved.trust.len(),
+        retired_reviews: saved.trust.iter().filter(|t| t.retired).count(),
+        ready_keys: saved.trust.iter().filter(|t| t.custody == Custody::Ready).count(),
+    })
+}
+
 /// Dedicated private directory (not the F20 supervisor journal directory).
 /// Route rotations append a fresh ID/review after old attempts are reconciled.
 /// Never delete or recreate this directory to reset replay tombstones.

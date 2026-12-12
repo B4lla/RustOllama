@@ -106,6 +106,10 @@ impl TransportHost {
         self.tracked.values().any(|entry| entry.participant == participant)
     }
 
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
     pub fn status(&self) -> Result<Status, Error> {
         Ok(Status {
             tracked: self.tracked.len(),

@@ -54,6 +54,23 @@ pub struct StopProgress {
     pub unconfirmed: usize,
 }
 
+/// Principal-local aggregate only. No pins, grants, routes or keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceStatus {
+    pub sealed: bool,
+    pub runs: usize,
+    pub stopping_runs: usize,
+    pub terminal_runs: usize,
+    pub transport: transport::Status,
+}
+
+/// A durable receipt can be recorded before the local relay has dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsenceProgress {
+    Recorded,
+    AwaitingLocalDrop,
+}
+
 fn journal_index(journals: &[Journal], run: RunId) -> Result<usize, Error> {
     let mut found = None;
     for (index, journal) in journals.iter().enumerate() {
@@ -174,6 +191,25 @@ fn drive_stops(
     }
 }
 
+// Cancel every readable run even if an earlier journal is damaged. Stop
+// dispatch only follows a successful persisted transition.
+fn cancel_journals(journals: &mut [Journal], now: u64) -> Result<(), Error> {
+    let mut failure = None;
+    for journal in journals {
+        let result = journal.view().and_then(|view| {
+            if matches!(view.phase, Phase::Stopping | Phase::Terminal) {
+                Ok(())
+            } else {
+                journal.event(Event::Cancel, now)
+            }
+        });
+        if let Err(error) = result {
+            failure = Some(Error::Journal(error));
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// Recovery retains exclusive leases and never exposes admission. Journals
 /// are explicitly supplied by the authenticated host.
 pub struct Recovery {
@@ -287,7 +323,7 @@ impl DaemonTransport {
     }
 
     pub fn add_journal(&mut self, journal: Journal) -> Result<(), Error> {
-        if self.journals.len() >= MAX_RUNS {
+        if self.host.is_sealed() || self.journals.len() >= MAX_RUNS {
             return Err(Error::Config);
         }
         let view = journal.view().map_err(Error::Journal)?;
@@ -298,6 +334,72 @@ impl DaemonTransport {
         }
         self.journals.push(journal);
         Ok(())
+    }
+
+    pub fn status(&self) -> Result<ServiceStatus, Error> {
+        let mut stopping_runs = 0;
+        let mut terminal_runs = 0;
+        for journal in &self.journals {
+            match journal.view().map_err(Error::Journal)?.phase {
+                Phase::Stopping => stopping_runs += 1,
+                Phase::Terminal => terminal_runs += 1,
+                _ => {}
+            }
+        }
+        Ok(ServiceStatus {
+            sealed: self.host.is_sealed(),
+            runs: self.journals.len(),
+            stopping_runs,
+            terminal_runs,
+            transport: self.host.status().map_err(Error::Host)?,
+        })
+    }
+
+    /// Cancel only the selected run. The durable F20 transition precedes
+    /// fencing the exact local grants and the repeatable Stop dispatch.
+    pub fn cancel_run(
+        &mut self,
+        run: RunId,
+        now: u64,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<StopProgress, Error> {
+        let index = journal_index(&self.journals, run)?;
+        let journal = &mut self.journals[index];
+        journal.event(Event::Cancel, now).map_err(Error::Journal)?;
+        let fenced = self.host.fence_unverified(&mut self.control, |participant, _| {
+            participant.fence.run != run
+        }).map_err(Error::Host);
+        let stopped = stop_batch(journal, now, adapter);
+        fenced?;
+        stopped
+    }
+
+    /// Irreversibly close admission, persist cancellation for every run,
+    /// dispatch repeatable stops and reconcile positive receipts. Keep the
+    /// service owner until status proves all journals and grants are drained.
+    /// All stages are attempted even if an earlier one fails.
+    pub fn shutdown_step(
+        &mut self,
+        now: u64,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<StopProgress, Error> {
+        let sealed = self.host.request_shutdown(&mut self.control).map_err(Error::Host);
+        let cancelled = cancel_journals(&mut self.journals, now);
+        let stopped = drive_stops(&mut self.journals, now, adapter);
+        let reconciled = self.reconcile_pending();
+        sealed?;
+        cancelled?;
+        let progress = stopped?;
+        reconciled?;
+        Ok(progress)
+    }
+
+    pub fn drained(&self) -> Result<bool, Error> {
+        let status = self.status()?;
+        Ok(status.sealed
+            && status.runs == status.terminal_runs
+            && status.transport.tracked == 0
+            && status.transport.local.sessions == 0)
     }
 
     /// The caller holds the same principal-local registry used by F18.
@@ -383,7 +485,11 @@ impl DaemonTransport {
             Ok(progress)
         }.await;
         if result.is_err() {
-            let _ = self.host.request_shutdown(&mut self.control);
+            if let Ok(now) = clock.now() {
+                let _ = self.shutdown_step(now, adapter);
+            } else {
+                let _ = self.host.request_shutdown(&mut self.control);
+            }
         }
         result
     }
@@ -397,6 +503,14 @@ impl DaemonTransport {
     /// tracked participant. If the grant is active the receipt may be
     /// presented again after it drops; no release is inferred.
     pub fn absent(&mut self, absence: Absence, now: u64) -> Result<(), Error> {
+        match self.record_absence(absence, now)? {
+            AbsenceProgress::Recorded => Ok(()),
+            AbsenceProgress::AwaitingLocalDrop => Err(Error::Host(transport::Error::Recovery)),
+        }
+    }
+
+    /// Trusted receipt ingestion with an explicit deferred-local-drop result.
+    pub fn record_absence(&mut self, absence: Absence, now: u64) -> Result<AbsenceProgress, Error> {
         let index = journal_index(&self.journals, absence.fence.run)?;
         let journal = &mut self.journals[index];
         journal.event(Event::Absent(absence), now).map_err(Error::Journal)?;
@@ -405,9 +519,13 @@ impl DaemonTransport {
             node.state == NodeState::Absent && node.absence == Some(absence)
         }).ok_or(Error::Binding)?.participant;
         if self.host.tracks(participant) {
-            self.host.reconcile(&mut self.control, journal, absence).map_err(Error::Host)?;
+            match self.host.reconcile(&mut self.control, journal, absence) {
+                Ok(()) => {}
+                Err(transport::Error::Recovery) => return Ok(AbsenceProgress::AwaitingLocalDrop),
+                Err(error) => return Err(Error::Host(error)),
+            }
         }
-        Ok(())
+        Ok(AbsenceProgress::Recorded)
     }
 
     /// Retry previously persisted receipts after the local relay drops.
@@ -445,8 +563,12 @@ impl DaemonTransport {
             Ok(progress)
         }.await;
         if result.is_err() {
-            // Always attempt local fencing before returning an error.
-            let _ = self.host.request_shutdown(&mut self.control);
+            // Persist stop intent as well as fencing local grants.
+            if let Ok(now) = clock.now() {
+                let _ = self.shutdown_step(now, adapter);
+            } else {
+                let _ = self.host.request_shutdown(&mut self.control);
+            }
         }
         result
     }
@@ -480,20 +602,16 @@ impl DaemonTransport {
             },
         ).await;
         // Seal even if configuration was invalid before entering the loop.
-        let sealed = self.host.request_shutdown(&mut self.control);
-        let drained = clock.now().map_err(Error::Monitor).and_then(|now| {
-            for journal in &mut self.journals {
-                let phase = journal.view().map_err(Error::Journal)?.phase;
-                if !matches!(phase, Phase::Stopping | Phase::Terminal) {
-                    journal.event(Event::Cancel, now).map_err(Error::Journal)?;
-                }
+        let drained = match clock.now() {
+            Ok(now) => self.shutdown_step(now, adapter),
+            Err(error) => {
+                let _ = self.host.request_shutdown(&mut self.control);
+                Err(Error::Monitor(error))
             }
-            drive_stops(&mut self.journals, now, adapter)
-        });
+        };
         result.map_err(Error::Monitor)?;
-        sealed.map_err(Error::Host)?;
         let progress = drained?;
-        if progress.unconfirmed != 0 {
+        if progress.unconfirmed != 0 || !self.drained()? {
             return Err(Error::Dispatch);
         }
         Ok(())

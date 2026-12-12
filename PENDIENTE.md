@@ -490,3 +490,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 reconciliación periódica de ausencia F20 ya persistida: cancelación y fencing F19 mientras el grant local siga activo; reintento sin retransmisión y liberación sólo tras drop local. Pendiente compilar, validar y conectar al entrypoint autenticado.
 
 - [x] F23 gate daemon opt-in con identidad/heartbeat del Registry F18/F19 y participante exacto F20 persistido; tick F20 sin dispatch y fencing de sesiones sin autoridad. Pendiente conectar entrypoint autenticado, despacho remoto, renovación coordinada y validación.
+
+- [x] F23 estado agregado in-process y CLI offline transport-status sin recuperación, cancelación por run y shutdown_step con persistencia y reconciliación, distinción de recibo registrado frente a drop local. Pendiente entrypoint autenticado/IPC live, despacho remoto y pruebas.
