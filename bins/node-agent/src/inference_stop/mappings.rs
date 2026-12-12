@@ -175,8 +175,8 @@ mod tests {
     use ai_runtime_llamacpp::rpc_supervisor::{Fence, RunId};
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn exact_mapping_survives_restart_and_rejects_reuse() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn exact_mapping_survives_restart_and_rejects_reuse() {
         let root = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture"));
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|_| panic!("permissions"));

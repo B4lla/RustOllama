@@ -176,6 +176,23 @@ impl<L: StopAdapter> StopAdapter for CombinedStops<'_, L> {
     }
 }
 
+/// Worker-side entry through the one-shot expectation book; callers use
+/// the locally registered challenge, not a scope decoded from the socket.
+pub async fn receive_reviewed(
+    book: &mut ai_node_agent::inference_stop::StopBook,
+    challenge: Hash,
+    now: u64,
+    client: &Client,
+    socket: TcpStream,
+    route: Route,
+    adapter: &mut impl StopAdapter,
+) -> Result<(), ai_node_agent::inference_stop::Error> {
+    book.receive(challenge, now, client, socket, route, |intent| {
+        adapter.dispatch_stop(intent).map_err(|_| WireError::Scope)
+    }).await
+}
+
+/// Legacy trusted laboratory worker-side adapter. Prefer receive_reviewed.
 /// Worker-side adapter. The expected participant and both identity pins are
 /// supplied by the local trusted host, not decoded from the network.
 /// The existing stop adapter performs the actual local cancellation signal.
