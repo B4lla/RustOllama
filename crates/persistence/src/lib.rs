@@ -50,6 +50,8 @@ pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Th
 pub use storage::{Instance, Status, restore_new};
 #[cfg(target_os = "linux")]
 pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
+#[cfg(all(target_os = "linux", feature = "tool-scope"))]
+pub use storage::OfflineProjectReview;
 pub use structured_history::{
     MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,
 };

@@ -569,6 +569,8 @@ pub struct Instance {
 mod offline_review;
 #[cfg(target_os = "linux")]
 pub use offline_review::{OfflineRequest, OfflineSnapshot, review_existing};
+#[cfg(all(target_os = "linux", feature = "tool-scope"))]
+pub use offline_review::OfflineProjectReview;
 
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.

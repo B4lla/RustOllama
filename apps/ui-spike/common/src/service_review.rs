@@ -18,17 +18,8 @@ pub(crate) struct Config{marketplace:Option<PathBuf>,provider:Option<PathBuf>}
 #[derive(Clone)]
 pub(crate) struct PlanningConfig{context:Option<PathBuf>,agents:Option<PathBuf>}
 impl Config{
-    #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
-    fn database_panel(&self,p:Panel)->bool{
-        #[cfg(all(target_os="linux",feature="offline-db"))]
-        { self.db.is_some() && crate::db_review::supports(p) }
-        #[cfg(not(all(target_os="linux",feature="offline-db")))]
-        { let _=p;false }
-    }
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
-        #[cfg(all(target_os="linux",feature="offline-db"))]
-        Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
+        Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
 }
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--service-review").then_some(i)).collect();
@@ -231,9 +222,19 @@ fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
 impl View{
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
+    fn database_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        { self.db.is_some() && crate::db_review::supports(p) }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        { let _=p;false }
+    }
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
     pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()}

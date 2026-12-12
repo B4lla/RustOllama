@@ -63,6 +63,48 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
     db.close().await;
     result
 }
+/// Holds the existing F01 lease while a standalone project is observed.
+/// No writable Instance, caller-provided UID, dispatch grant or root binding
+/// is exposed. The read-only connection can manage SQLite sidecars.
+#[cfg(feature = "tool-scope")]
+pub struct OfflineProjectReview {
+    db: Instance,
+    uid: u32,
+    scope: ai_tool_broker::Scope,
+}
+
+#[cfg(feature = "tool-scope")]
+impl OfflineProjectReview {
+    pub async fn open(dir: &Path, project: &ai_domain::ProjectId) -> Result<Self> {
+        if !dir.is_absolute() { return Err(StoreError::UnsafePath); }
+        let lease = lease_with_create(dir, false)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let uid = local_uid()?;
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let db = Instance { pool, _lease: lease, directory: dir.to_owned() };
+        let checked = async {
+            let version = schema_version(&db.pool).await?;
+            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            verify_schema(&db.pool).await?;
+            db.live_scheduler_scope(uid, project).await?.ok_or(StoreError::CatalogUnavailable)
+        }.await;
+        match checked {
+            Ok(scope) => Ok(Self { db, uid, scope }),
+            Err(error) => { db.close().await; Err(error) }
+        }
+    }
+
+    pub fn scope(&self) -> &ai_tool_broker::Scope { &self.scope }
+
+    /// Recheck the live catalog before releasing the lease; the caller must
+    /// discard any observation when this fails.
+    pub async fn finish(self) -> Result<()> {
+        let checked = self.db.verify_live_scheduler_scope(self.uid, &self.scope).await;
+        self.db.close().await;
+        checked
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -86,6 +128,33 @@ mod tests{
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::Busy)));
         db.close().await;
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::OwnerBinding)));Ok(())
+    }
+    #[cfg(feature = "tool-scope")]
+    #[tokio::test]
+    async fn project_review_holds_existing_lease_and_rejects_unknown_scope()->Result<()>{
+        let dir=private()?;
+        let project=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(OfflineProjectReview::open(dir.path(),&project).await,Err(StoreError::MissingDatabase)));
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;
+        let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;
+        db.bind_local_owner(uid,&owner).await?;
+        db.create_workspace(uid,&w).await?;
+        db.create_project(uid,&project,&w).await?;
+        db.close().await;
+        let unknown=ProjectId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(OfflineProjectReview::open(dir.path(),&unknown).await,Err(StoreError::CatalogUnavailable)));
+        let review=OfflineProjectReview::open(dir.path(),&project).await?;
+        assert_eq!(review.scope().owner,owner);
+        assert_eq!(review.scope().workspace,w);
+        assert_eq!(review.scope().project.as_ref(),Some(&project));
+        assert!(review.scope().conversation.is_none());
+        assert!(matches!(Instance::open(dir.path()).await,Err(StoreError::Busy)));
+        review.finish().await?;
+        Instance::open(dir.path()).await?.close().await;
+        Ok(())
     }
     #[tokio::test]
     async fn real_history_catalog_and_preferences()->Result<()>{
