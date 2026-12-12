@@ -1,7 +1,7 @@
 //! Read the existing F03 versioned reference catalog and verify one selected blob.
 //! No import, deletion, reference mutation, model loading or execution authority.
 use crate::{Locale,catalog_capture::{self,Failure}};
-use ai_model_store::{Store,Error,catalog::{self,ReferenceHead,CatalogPage,CatalogFilter,BlobObservation}};
+use ai_model_store::{Store,Error,catalog::{ReferenceHead,CatalogPage,CatalogFilter,BlobObservation}};
 use std::{path::Path,sync::atomic::{AtomicBool,Ordering}};
 const PAGE:usize=8;
 const TAGS:usize=4;
@@ -48,8 +48,10 @@ pub(crate) fn run(root:&Path,query:Query,cancel:&AtomicBool)->Result<Snapshot,Fa
         Query::Page{filter,head,after}=>{
             if after.as_deref().is_some_and(|s|!hash_ok(s))||head.is_none()!=after.is_none(){return Err(Failure::Invalid);}
             if head.as_ref().is_some_and(|h|h!=&current){return Err(Failure::Changed);}
-            let page=store.catalog_page(&current,&filter.wire(),after.as_deref(),PAGE).map_err(error)?;
+            let mut page=store.catalog_page(&current,&filter.wire(),after.as_deref(),PAGE).map_err(error)?;
             check_page(&page,&current,after.as_deref())?;
+            // Do not retain potentially private source labels in UI snapshots.
+            for row in &mut page.rows{row.manifest.source=None;}
             Snapshot::Page{filter,page}
         }
         Query::Verify{head,id,bytes}=>{
@@ -125,6 +127,30 @@ mod tests{
         assert!(matches!(run(Path::new("relative"),Query::first(Filter::All),&AtomicBool::new(true)),Err(Failure::Cancelled)));
         assert!(matches!(run(Path::new("relative"),Query::first(Filter::All),&AtomicBool::new(false)),Err(Failure::UnsafeFile)));
         assert!(!label("a\n\u{202e}").contains('\n'));
+    }
+    #[test]fn tagged_model_verifies_exact_blob_and_rejects_changed_reference_head()->std::io::Result<()>{
+        use sha2::{Digest,Sha256};
+        let dir=tempfile::tempdir()?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;}
+        let store=Store::open(dir.path()).map_err(std::io::Error::other)?;
+        let body=b"synthetic model bytes";let blob=format!("{:x}",Sha256::digest(body));
+        let raw=serde_json::to_vec(&serde_json::json!({"schema":1,"blob_sha256":blob,"bytes":body.len(),
+            "metadata":{"version":3,"tensors":1,"entries":0,"name":"test","architecture":null,"license":null,"file_type":null,"context_length":null},
+            "source":"private-source","matched_expected_checksum":false}))?;
+        let id=format!("{:x}",Sha256::digest(&raw));
+        std::fs::write(dir.path().join("blobs").join(&blob),body)?;
+        std::fs::write(dir.path().join("manifests").join(&id),raw)?;
+        store.tag("test",&id).map_err(std::io::Error::other)?;drop(store);
+        let cancel=AtomicBool::new(false);
+        let snapshot=run(dir.path(),Query::first(Filter::Tagged),&cancel).map_err(|_|std::io::Error::other("tagged page"))?;
+        assert_eq!(snapshot.count(),1);
+        assert!(snapshot.lines(Locale::En,Some(0)).join(" ").contains("test"));
+        assert!(!snapshot.lines(Locale::En,Some(0)).join(" ").contains("private-source"));
+        let query=snapshot.verify(0).ok_or_else(||std::io::Error::other("verify query"))?;
+        assert!(matches!(run(dir.path(),query.clone(),&cancel),Ok(Snapshot::Verified{blob:b,..}) if b==blob));
+        let store=Store::open_existing(dir.path()).map_err(std::io::Error::other)?;
+        store.tag("second",&id).map_err(std::io::Error::other)?;drop(store);
+        assert!(matches!(run(dir.path(),query,&cancel),Err(Failure::Changed)));Ok(())
     }
     #[test]fn empty_existing_catalog_is_not_a_verified_model()->std::io::Result<()>{
         let dir=tempfile::tempdir()?;

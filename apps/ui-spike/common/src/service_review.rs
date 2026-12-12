@@ -823,6 +823,37 @@ mod tests{
         assert!(v.apply(Panel::Performance,1,Command::Poll).0);
         assert!(v.result.is_none());assert!(v.action(Panel::Performance,Command::Read).is_some());
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn logical_sessions_do_not_enable_provider_account_actions()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,OfflineRequest,SessionSummary};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing config");};
+        let mut v=View::default();v.configure_db(config);
+        assert!(v.action(Panel::Providers,Command::Read).is_none());
+        assert!(v.action(Panel::Providers,Command::DbSessions).is_some());
+        assert!(v.action(Panel::Providers,Command::Apply).is_none());
+        let id=ai_domain::SessionId::parse("s").map_err(|_|io::Error::other("session ID"))?;
+        let chat=ConversationId::parse("c").map_err(|_|io::Error::other("chat ID"))?;
+        v.result=Some((Panel::Providers,Ok(Review::Database(OfflineSnapshot::Sessions{after:None,
+            records:vec![SessionSummary{id:id.clone(),conversation:chat,created_ms:1,closed_ms:None}],next:Some(id.clone())}))));
+        assert!(matches!(v.db_request(Panel::Providers,Command::DbNext),Some(OfflineRequest::Sessions{after:Some(i)}) if i==id));
+        assert!(v.action(Panel::Library,Command::DbNext).is_none());
+        v.navigate(Panel::Providers,Panel::Library);assert!(v.result.is_none());Ok(())
+    }
+    #[test]fn model_catalog_controls_are_source_and_selection_bound()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let mut v=View::default();
+        assert!(v.action(Panel::Models,Command::Read).is_none());
+        v.configure_model_catalog(dir.path().to_path_buf());
+        assert!(v.action(Panel::Models,Command::Read).is_some());
+        assert!(v.action(Panel::Models,Command::ModelTagged).is_some());
+        assert!(v.action(Panel::Models,Command::ModelPinned).is_some());
+        assert!(v.action(Panel::Models,Command::ModelNext).is_none());
+        assert!(v.action(Panel::Models,Command::ModelVerify).is_none());
+        assert!(v.action(Panel::Providers,Command::ModelTagged).is_none());
+        assert!(!v.apply(Panel::Models,0,Command::ModelVerify).0);
+        assert!(!dir.path().join("model-store.lock").exists());Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];

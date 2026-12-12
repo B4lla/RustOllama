@@ -613,3 +613,9 @@ Both candidates support `--browser-review ABSOLUTE_RECEIPT SHA256` after plannin
 ### Local host resources (PR #31)
 
 Enable `local-resources` in either native candidate. On Cluster or Performance, choose Measure this computer and Poll. The existing node contracts collect two observations approximately 250 ms apart. CPU busy and interface rates are aggregate host counters; memory limits are only visible cgroup limits. Unknown values remain unknown; Windows OS/architecture/logical parallelism and x86 CPU features are available through the existing inventory, while memory/network counters lack a Windows adapter. No active network probe, automatic refresh, remote registration, reservation, placement or execution. Results are separate from synthetic cluster examples. No compilation or tests performed.
+
+### Logical sessions and model reference catalog (PR #31)
+
+With the existing Linux `offline-db` option, Library and Providers can explicitly read the owner logical session catalog, paginated in sets of 15. Open/closed labels refer to persisted logical records, not provider authentication or a running process. Library allows explicit session preference resolution; Provider contract review remains independent.
+
+With `--model-store-view <absolute-existing-store-root>`, Models also exposes the F03 reference catalog, tagged/pinned filters, eight-record pages and selected blob verification (up to 32 GiB). Poll after each operation; the existing store lock is retained until completion or cooperative cancellation. Verification rechecks the reference head and exact manifest, then hashes the complete blob; it does not load the model, guarantee compatibility or authorize execution. The original size-only inventory remains available, including for stores without a reference journal. Tests written, not executed.

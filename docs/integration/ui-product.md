@@ -16,12 +16,14 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 - [x] #5 / #30: owner-bound F16 jobs metadata, first/next page, explicitly enabled in GPUI/Floem on Linux; both CLI and UI reuse the existing-only F01 read guard.
 - [x] #5 / #30: selected job occurrences and project generation history in UI, bounded typed cursors and revision-bound selection.
 - [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
-- [ ] #11 / #24 / #18: account lifecycle and official provider authentication, selection, sessions, streaming/cancellation with credential broker; no direct secrets in UI.
+- [x] Library/Providers: owner-bound logical conversation session catalog, pagination, open/closed metadata; Library can explicitly resolve active logical session preferences. Not provider login evidence.
+- [ ] #11 / #24 / #18: account lifecycle and official provider authentication, account selection, native sessions, streaming/cancellation with credential broker; no direct secrets in UI.
 - [ ] #23 / #13: marketplace install/approval and OAuth/MCP sidecar, typed tool dispatch, download queue and F03 CAS.
 - [x] #14 / #29 / #27: explicit local host inventory and CPU/network rate observations in Cluster/Performance; shared node contracts, no synthetic resource claims.
 - [ ] #14 / #29 / #27: authenticated remote node registration, live telemetry, placement, workspace sync and Intel accelerator/runtime adapters in UI.
 - [x] #16: F11 reviewed source receipt parser and bounded previous/next page navigation in Browser (digest checked on every read).
 - [ ] #16: live authenticated browser lifecycle, actual WebView, navigation, model-context consent and policy-bound transport.
+- [x] F03: versioned model catalog, tagged/pinned filters, bounded pagination and selected complete SHA-256 verification with cancellation, separate from runtime admission.
 - [ ] #25 / #30: runtime/performance experiments and model execution status with physical receipts; no synthetic success.
 - [ ] Context/subagents: authenticated ledger, compact/resume and actual supervisor dispatch; no duplicate ledger.
 - [ ] Terminal / editor / Git: authorized write and command paths with review and receipts; no automatic commit/push.
@@ -82,4 +84,19 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features local-reso
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml browser_review
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features local-resources -- /absolute/fixtures
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features local-resources -- /absolute/fixtures
+```
+
+## Logical sessions and model catalog
+- With existing `--offline-db`, Library and Providers expose the persisted logical session catalog (15 rows + one lookahead), ID, conversation and creation/close metadata. Library can resolve session preferences for a selected logically open row, rechecked by F01; Providers keeps the declared contract review as a separate source. No provider account identity, OAuth/login, quota or process status can be inferred.
+- F18 host `Service::account_inventory` requires the existing verified broker/vault and owner. Codex `Journal::list_accounts` requires a published anchor and trusted protection; do not open a competing journal or expose raw credentials from GUI. Live account list, login/logout, selection and native session lifecycle remain blocked by the canonical host/IPC boundary.
+- Existing `--model-store-view` now additionally configures a reference catalog in Models: all/tagged/pinned filters, eight rows per page, reference-head checked between pages, bounded escaped names and tags, pin/hold/history flags. Source label discarded before UI publication. Model verification is explicit for selected size-matching blobs up to 32 GiB; same existing-only CAS lease and streaming SHA-256, cooperatively cancellable every read chunk. No initialization, mutation, activation or inferred runtime fit. A verification receipt is a point-in-time hash/size check, not publisher authentication or load authorization.
+- Tests written for session pages, source separation, model catalog filters/selection, changed head, corruption and cancellation. No compilation or CI performed. Existing legacy stores without a reference journal can still use the basic inventory; reference catalog may reject them.
+
+```sh
+cargo test -p ai-persistence offline_review
+cargo test -p ai-model-store inventory
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml model_catalog_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
 ```
