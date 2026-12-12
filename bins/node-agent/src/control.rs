@@ -28,7 +28,8 @@ pub struct Limits {
     pub measurement_ttl: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     pub peer: PeerId,
     pub epoch: u64,
@@ -89,7 +90,8 @@ pub struct LinkMetrics {
     pub inbound_bps: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Objective {
     Control,
     Model,
@@ -109,7 +111,8 @@ pub struct RouteChoice {
     pub measured_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DataLease {
     pub session: Session,
     pub route: RouteId,
@@ -120,7 +123,8 @@ pub struct DataLease {
 
 /// Exact request for one host-approved incremental RAM allocation.
 /// Pool identifies the host-reviewed physical RAM pool, not a GPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryRequest {
     pub incarnation: u64,
     pub job: u64,
@@ -130,7 +134,8 @@ pub struct MemoryRequest {
     pub expires_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryLease {
     pub session: Session,
     pub request: MemoryRequest,

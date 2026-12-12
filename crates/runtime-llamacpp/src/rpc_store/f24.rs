@@ -8,6 +8,9 @@ use crate::{
 use ai_performance::experiments::campaign::{Kind, Manifest, MAX_REPEATS, runner::{Phase as StepPhase, Step}};
 use sha2::{Digest as _, Sha256};
 
+#[cfg(feature = "rpc-node-control")]
+pub mod leases;
+
 const FILE: &str = "f24-binding.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,12 @@ impl RecoveryKey {
 pub trait BoundRecoveryHost: RecoveryHost {
     /// Verify owner, physical fencing and authority for this exact old run.
     fn authorize_recovery(&mut self, correlation: &Correlation) -> bool;
+    /// Read-only acquisition history is not proof of absence. The host must
+    /// fence every requested allocation, even if a handle was never recorded.
+    #[cfg(feature = "rpc-node-control")]
+    fn accept_lease_history(&mut self, _history: &leases::History) -> bool {
+        false
+    }
 }
 
 /// Only stop/reconcile using the existing F20 recovery path. No new run,
@@ -165,6 +174,13 @@ pub fn recover_bound(store: &mut RunStore, key: &RecoveryKey, now: u64,
         .ok_or(rpc_recovery::Error::Binding)?;
     if !key.matches(&record) || !host.authorize_recovery(&record) {
         return Err(rpc_recovery::Error::Binding);
+    }
+    #[cfg(feature = "rpc-node-control")]
+    {
+        let history = store.f24_lease_history(record.id)?;
+        if !host.accept_lease_history(&history) {
+            return Err(rpc_recovery::Error::Binding);
+        }
     }
     rpc_recovery::step(store, record.id, now, host)
 }

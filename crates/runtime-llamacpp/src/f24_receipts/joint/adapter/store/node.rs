@@ -147,8 +147,10 @@ impl<S: NodeService> Physical for NodePhysical<S> {
         // Resolve all remote bindings before effects. Only reviewed CPU/RAM
         // placements and exact activation routes are eligible.
         let mut bindings = Vec::new();
+        let mut sessions = std::collections::BTreeSet::new();
         for a in plan.allocations().iter().filter(|a| a.node != plan.expected().coordinator) {
-            if a.pools.len() != 1 || !plan.expected().devices.iter()
+            if !sessions.insert(a.peer_evidence) || a.pools.len() != 1
+                || !plan.expected().devices.iter()
                 .filter(|d| d.node == a.node).all(|d| d.backend == Backend::Cpu) {
                 return Err(DispatchUnconfirmed);
             }
@@ -179,6 +181,8 @@ impl<S: NodeService> Physical for NodePhysical<S> {
                     pending, &mut control, binding, policy.run_deadline)
                     .map_err(|_| DispatchUnconfirmed)?
             };
+            pending.record_f24_memory(binding.node, memory)
+                .map_err(|_| DispatchUnconfirmed)?;
             self.service.remember_lease(b, memory, None)?;
             let data = {
                 let mut control = self.control.lock().map_err(|_| DispatchUnconfirmed)?;
@@ -187,6 +191,8 @@ impl<S: NodeService> Physical for NodePhysical<S> {
                 control.grant_data(binding.session, route, Objective::Activations,
                     policy.run_deadline).map_err(|_| DispatchUnconfirmed)?
             };
+            pending.record_f24_data(binding.node, memory, data)
+                .map_err(|_| DispatchUnconfirmed)?;
             self.service.remember_lease(b, memory, Some(data))?;
             let effects = self.service.acquire_remote(b, pending, memory, data)?;
             let remote = RemoteReceipt {
@@ -198,6 +204,8 @@ impl<S: NodeService> Physical for NodePhysical<S> {
                 control.tick(self.service.clock()).map_err(|_| DispatchUnconfirmed)?;
                 rpc_node_control::receipt(plan, &control, remote).map_err(|_| DispatchUnconfirmed)?
             };
+            pending.record_f24_remote(binding.node, memory, data, receipt.participant)
+                .map_err(|_| DispatchUnconfirmed)?;
             attempt.remotes.push(Remote { receipt: remote, participant: receipt.participant, released: None });
             peers.push(peer);
             receipts.push(receipt);

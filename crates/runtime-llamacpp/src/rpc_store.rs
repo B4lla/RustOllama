@@ -386,6 +386,8 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         inspect_schedule(&path, id)?;
         #[cfg(feature = "f24-experiments")]
         f24::inspect(&path, id)?;
+        #[cfg(all(feature = "f24-experiments", feature = "rpc-node-control"))]
+        f24::leases::inspect_if_bound(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
             continue;
         }
@@ -610,6 +612,8 @@ impl RunStore {
         inspect_schedule(&path, id)?;
         #[cfg(feature = "f24-experiments")]
         f24::inspect(&path, id)?;
+        #[cfg(all(feature = "f24-experiments", feature = "rpc-node-control"))]
+        f24::leases::inspect_if_bound(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
             return Ok(RecoveryTarget::Released);
         }
