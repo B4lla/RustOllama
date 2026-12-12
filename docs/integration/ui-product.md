@@ -117,3 +117,5 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features agent-stat
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
 ```
+
+- Synchronized #30 schema-14 scoped CAS head `e6c7ff8f0d16332b886b086480ddb080da26b103` via `6b51d17` (18 base paths, one divergent storage file reconciled with the existing offline review export). Schema 14 does not integrate the F07 checkpoint schema. No migration executed.
