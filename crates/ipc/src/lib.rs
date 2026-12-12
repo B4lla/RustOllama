@@ -1,4 +1,5 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
+pub mod browser;
 pub mod control;
 pub mod delegation;
 pub mod frame;

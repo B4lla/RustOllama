@@ -201,7 +201,7 @@ fn manager()->Result<ConnectorManager,Failure>{
         project:None,conversation:Some(ConversationId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?)};
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
-enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),
+enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),
     #[cfg(all(target_os="linux",feature="offline-db"))]
     Database(ai_persistence::OfflineSnapshot),
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -214,7 +214,7 @@ pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
-    config:Option<Config>,planning:Option<PlanningConfig>,
+    config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -317,11 +317,13 @@ impl View{
     }
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
+    pub(crate) fn configure_browser(&mut self,c:crate::browser_review::Config){self.browser=Some(c);}
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         Panel::Jobs=>Some(self.schedule.as_ref()?.path()),
+        Panel::Browser=>Some(self.browser.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
     pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()||self.pending.is_some()}
@@ -405,6 +407,7 @@ impl View{
     }
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
         let path=self.path(p)?.clone();
+        let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         let schedule=self.schedule.as_ref().filter(|_|p==Panel::Jobs).cloned();
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -416,6 +419,7 @@ impl View{
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
+                if let Some(config)=browser_review{return config.run(&flag).map(Review::Browser);}
                 #[cfg(all(target_os="linux",feature="project-scheduler"))]
                 if let (Some(config),Some(query))=(schedule,query){return crate::schedule_review::run(config,query,&flag).map(Review::Schedule);}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -492,6 +496,8 @@ impl View{
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
         }else if self.schedule_panel(p){
             tr(l,"Project schedules · offline owner-bound read","Automatizaciones del proyecto · lectura offline vinculada al propietario")
+        }else if p==Panel::Browser{
+            tr(l,"Reviewed browser capture · inert source, no network or model grant","Captura web revisada · fuente inerte, sin red ni permiso para el modelo")
         }else if self.database_panel(p){
             tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
         }else if p==Panel::Studio{
@@ -528,6 +534,7 @@ impl View{
             Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l,self.db_selected)),
             #[cfg(all(target_os="linux",feature="project-scheduler"))]
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
+            Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{

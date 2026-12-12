@@ -605,3 +605,7 @@ In Chat, Read conversation catalog opens the actual owner catalog independently 
 ### Offline workspace and project navigation (PR #31)
 
 In Library, Read workspace catalog, poll, select next/previous item, then Read selected workspace projects. Next database page follows the typed workspace/project cursor (15 entries with one lookahead); project pages cannot change workspace implicitly. Read selected preferences resolves the current active workspace or project using F01. In Settings, Read global preferences or use the startup workspace read. Apply observed appearance to this window is explicit and one-shot; light/dark and English/Spanish are applied through shared native appearance actions, while unset and system theme remain unchanged. No durable write, project activation, CRUD, live IPC or Windows product integration. Tests written, not executed.
+
+## Reviewed browser source (integrated F11)
+
+Both candidates support `--browser-review ABSOLUTE_RECEIPT SHA256` after planning/service review and before offline DB, project scheduler and diagnostic arguments. In Browser, explicitly Read and Poll. The existing F11 parser validates the digest, and the worker projects at most 16 inert source lines. No network request, model grant or authenticated origin is implied. The UI-specific F01/F16 integration remains in place.
