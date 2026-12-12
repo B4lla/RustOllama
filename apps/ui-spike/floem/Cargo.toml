@@ -16,6 +16,7 @@ project-scheduler = ["ai-ui-spike-common/project-scheduler"]
 
 local-resources = ["ai-ui-spike-common/local-resources"]
 agent-status = ["ai-ui-spike-common/agent-status"]
+context-checkpoint = ["ai-ui-spike-common/context-checkpoint"]
 
 [dependencies]
 ai-ui-spike-common = { path = "../common" }

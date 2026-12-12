@@ -202,6 +202,8 @@ fn manager()->Result<ConnectorManager,Failure>{
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
 enum Review{
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    ContextCheckpoint(crate::context_checkpoint::Snapshot),
     #[cfg(all(target_os="linux",feature="agent-status"))]
     AgentStatus(crate::agent_status::Snapshot),
     Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),ModelCatalog(crate::model_catalog_review::Snapshot),
@@ -214,7 +216,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -227,6 +229,9 @@ pub(crate) struct View{
     #[cfg(all(target_os="linux",feature="agent-status"))]
     agent_status:Option<crate::agent_status::Config>,
     agent_selected:Option<usize>,agent_offset:usize,
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    context_checkpoint:Option<crate::context_checkpoint::Config>,
+    checkpoint_events:bool,checkpoint_offset:usize,
     schedule_selected:Option<usize>,db_selected:Option<usize>,db_appearance_applied:bool,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
@@ -336,6 +341,31 @@ impl View{
     pub(crate) fn configure_model_catalog(&mut self,root:PathBuf){self.model_catalog=Some(root);}
     #[cfg(all(target_os="linux",feature="agent-status"))]
     pub(crate) fn configure_agent_status(&mut self,c:crate::agent_status::Config){self.agent_status=Some(c);}
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    pub(crate) fn configure_context_checkpoint(&mut self,c:crate::context_checkpoint::Config){self.context_checkpoint=Some(c);}
+    fn checkpoint_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+        {p==Panel::Context&&self.context_checkpoint.is_some()}
+        #[cfg(not(all(target_os="linux",feature="context-checkpoint")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    fn checkpoint_snapshot(&self)->Option<&crate::context_checkpoint::Snapshot>{
+        if let Some((Panel::Context,Ok(Review::ContextCheckpoint(s))))=&self.result{Some(s)}else{None}
+    }
+    fn checkpoint_available(&self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+        {match c{
+            Command::CheckpointRead=>true,
+            Command::CheckpointItems=>self.checkpoint_snapshot().is_some()&&self.checkpoint_events,
+            Command::CheckpointEvents=>self.checkpoint_snapshot().is_some()&&!self.checkpoint_events,
+            Command::CheckpointPrevious=>self.checkpoint_snapshot().is_some_and(|s|s.previous(self.checkpoint_events,self.checkpoint_offset).is_some()),
+            Command::CheckpointNext=>self.checkpoint_snapshot().is_some_and(|s|s.next(self.checkpoint_events,self.checkpoint_offset).is_some()),
+            _=>false,
+        }}
+        #[cfg(not(all(target_os="linux",feature="context-checkpoint")))]
+        {let _=c;false}
+    }
     fn agent_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="agent-status"))]
         {p==Panel::Agents&&self.agent_status.is_some()}
@@ -404,7 +434,7 @@ impl View{
         match c{Command::BrowserPrevious=>page.previous(),Command::BrowserNext=>page.next(),_=>None}
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
-    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.sessions_panel(p)||self.agent_panel(p)}
+    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -412,7 +442,7 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;let _=self.advance();
+        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;let _=self.advance();
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -423,6 +453,7 @@ impl View{
         };}
         match c{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
+            Command::CheckpointRead|Command::CheckpointItems|Command::CheckpointEvents|Command::CheckpointPrevious|Command::CheckpointNext=>self.checkpoint_panel(p)&&self.pending.is_none()&&self.checkpoint_available(c),
             Command::AgentRead|Command::AgentNext|Command::AgentSelectPrevious|Command::AgentSelectNext|Command::AgentDetail|Command::AgentTaskPrevious|Command::AgentTaskNext=>self.agent_panel(p)&&self.pending.is_none()&&self.agent_available(c),
             Command::DbSessions=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::BrowserPrevious|Command::BrowserNext=>p==Panel::Browser&&self.pending.is_none()&&self.browser_start(c).is_some(),
@@ -449,6 +480,16 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.checkpoint_panel(p){
+            if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+            controls.extend([
+                ("service-checkpoint-read",Text::ContextCheckpointRead,Command::CheckpointRead,false),
+                ("service-checkpoint-items",Text::ContextCheckpointItems,Command::CheckpointItems,!self.checkpoint_events),
+                ("service-checkpoint-events",Text::ContextCheckpointEvents,Command::CheckpointEvents,self.checkpoint_events),
+                ("service-checkpoint-previous",Text::ContextCheckpointPrevious,Command::CheckpointPrevious,false),
+                ("service-checkpoint-next",Text::ContextCheckpointNext,Command::CheckpointNext,false),
+            ]);
+        }
         if self.agent_panel(p){
             if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
             controls.extend([
@@ -523,6 +564,8 @@ impl View{
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
+        #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+        let checkpoint=if self.checkpoint_panel(p)&&command==Command::CheckpointRead{self.context_checkpoint.clone()}else{None};
         #[cfg(all(target_os="linux",feature="agent-status"))]
         let agent_query=if self.agent_panel(p)&&command!=Command::Read{Some((self.agent_status.clone()?,self.agent_query(command)?))}else{None};
         let model_query=if self.model_panel(p){Some(self.model_query(command)?)}else{None};
@@ -533,7 +576,7 @@ impl View{
         let query=if schedule.is_some(){Some(self.schedule_query(command)?)}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db_request(p,command).and_then(|r|Some((self.db.as_ref()?.path().clone(),r)));
-        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;
+        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
@@ -547,6 +590,8 @@ impl View{
                 if let Some((directory,request))=db_request{return crate::db_review::run(&directory,request,&flag).map(Review::Database);}
                 #[cfg(all(target_os="linux",feature="agent-status"))]
                 if let Some((config,query))=agent_query{return crate::agent_status::run(config,query,&flag).map(Review::AgentStatus);}
+                #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+                if let Some(config)=checkpoint{return crate::context_checkpoint::run(config,&flag).map(Review::ContextCheckpoint);}
                 let path=path.ok_or(Failure::Invalid)?;
                 if let Some(query)=model_query{return crate::model_catalog_review::run(&path,query,&flag).map(Review::ModelCatalog);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
@@ -599,7 +644,13 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead=>self.read(p,c),
+            Command::CheckpointItems|Command::CheckpointEvents=>{self.checkpoint_events=c==Command::CheckpointEvents;self.checkpoint_offset=0;None},
+            Command::CheckpointPrevious|Command::CheckpointNext=>{
+                #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+                if let Some(offset)=self.checkpoint_snapshot().and_then(|s|if c==Command::CheckpointPrevious{s.previous(self.checkpoint_events,self.checkpoint_offset)}else{s.next(self.checkpoint_events,self.checkpoint_offset)}){self.checkpoint_offset=offset;}
+                None
+            },
             Command::AgentSelectPrevious=>{self.agent_selected=self.agent_selected.and_then(|i|i.checked_sub(1));None},
             Command::AgentSelectNext=>{self.agent_selected=Some(self.agent_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::AgentTaskPrevious|Command::AgentTaskNext=>{
@@ -615,7 +666,7 @@ impl View{
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -628,6 +679,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.checkpoint_panel(p){
+            tr(l,"Saved context checkpoint · historical metadata, not current model context","Checkpoint de contexto guardado · metadatos históricos, no contexto actual del modelo")
         }else if self.agent_panel(p){
             tr(l,"Saved delegation status · separate from declared plans and live execution","Estado guardado de delegación · separado de planes declarados y ejecución en vivo")
         }else if self.model_panel(p){
@@ -661,6 +714,7 @@ impl View{
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
                 else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
+                else if self.checkpoint_panel(p){tr(l,"Reading selected plan or checkpoint; poll for result.","Consultando plan seleccionado o checkpoint; consulta el resultado.")}
                 else if self.agent_panel(p){tr(l,"Reading selected plan or saved delegation journal; poll for result.","Consultando plan seleccionado o journal de delegación guardado; consulta el resultado.")}
                 else if self.model_panel(p){tr(l,"Reading or verifying model store; poll for result.","Consultando o verificando almacén de modelos; consulta el resultado.")}
                 else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
@@ -685,6 +739,8 @@ impl View{
             #[cfg(feature="local-resources")]
             Ok(Review::Resources(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
+            #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+            Ok(Review::ContextCheckpoint(r))=>rows.extend(r.lines(l,self.checkpoint_events,self.checkpoint_offset)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             #[cfg(all(target_os="linux",feature="agent-status"))]
             Ok(Review::AgentStatus(r))=>rows.extend(r.lines(l,self.agent_selected,self.agent_offset)),

@@ -17,6 +17,7 @@ project-scheduler = ["offline-db", "dep:ai-ipc", "ai-persistence/tool-scope", "a
 
 local-resources = ["dep:ai-node-contracts"]
 agent-status = ["offline-db", "dep:ai-ipc", "dep:ai-daemon", "ai-persistence/tool-scope"]
+context-checkpoint = ["offline-db", "dep:ai-ipc", "ai-persistence/tool-scope"]
 
 [dependencies]
 ai-performance = { path = "../../../crates/performance" }
