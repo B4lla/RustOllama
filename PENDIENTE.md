@@ -496,3 +496,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 canal mTLS Stop-only separado y adaptador RemoteStops: correlación exacta de intento, peer/epoch, señal local y acuse sin liberar. Pendiente orquestar sockets/challenges y recepción autenticada de ausencia, integrar con supervisor productivo y validar.
 
 - [x] F23 receptor StopBook en node-agent con digest compartido daemon, expectativa exacta de ejecución, challenge one-shot, TTL y callback de parada autenticado. Pendiente persistencia de expectativas y conexión al proceso productivo.
+
+- [x] F23 mapa durable opt-in de paradas remotas ligado a instalación/pin, registro previo, recuperación sin replay y tombstones. Falta activar este constructor desde F01 y autenticar recibos de ausencia; Windows y validación pendientes.

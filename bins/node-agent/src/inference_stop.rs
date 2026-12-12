@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio::net::TcpStream;
 
+#[cfg(all(target_os = "linux", feature = "credential-pairing"))]
+pub mod mappings;
+
 const MAX_EXPECTATIONS: usize = 384;
 const MAX_TTL_MS: u64 = 10_000;
 

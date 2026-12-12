@@ -7,7 +7,8 @@ use ai_runtime_llamacpp::{
     rpc_journal::DispatchUnconfirmed,
     rpc_supervisor::{Intent, Participant},
 };
-use ai_node_agent::inference_stop::stop_intent;
+use ai_node_agent::inference_stop::{stop_intent, mappings::{self, Mapping, Store}};
+use std::path::Path;
 use tokio::net::TcpStream;
 
 const MAX_STOPS: usize = 384;
@@ -16,6 +17,7 @@ const MAX_STOPS: usize = 384;
 pub enum Error {
     Binding,
     Capacity,
+    Storage(mappings::Error),
     Pairing(credential_pairing::Error),
     Wire(WireError),
 }
@@ -37,12 +39,37 @@ struct Entry {
 pub struct RemoteStops {
     entries: Vec<Entry>,
     max: usize,
+    store: Option<Store>,
 }
 
 impl RemoteStops {
     pub fn new(max: usize) -> Result<Self, Error> {
         if max == 0 || max > MAX_STOPS { return Err(Error::Capacity); }
-        Ok(Self { entries: Vec::new(), max })
+        Ok(Self { entries: Vec::new(), max, store: None })
+    }
+
+    /// Explicit new durable mapping store; no fallback if recovery fails.
+    pub fn provision(root: &Path, registry: &Registry, max: usize, confirmed: bool) -> Result<Self, Error> {
+        let store = Store::provision(root, registry.installation(), registry.coordinator_pin(), max, confirmed)
+            .map_err(Error::Storage)?;
+        Ok(Self { entries: Vec::new(), max, store: Some(store) })
+    }
+
+    /// Restore routing tombstones only. All entries remain non-pending
+    /// until the recovered F20 journal explicitly emits a Stop again.
+    pub fn recover(root: &Path, registry: &Registry) -> Result<Self, Error> {
+        let store = Store::recover(root, registry.installation(), registry.coordinator_pin())
+            .map_err(Error::Storage)?;
+        let mut entries = Vec::new();
+        for mapping in store.entries().map_err(Error::Storage)? {
+            let identity = registry.identity(mapping.node).map_err(Error::Pairing)?;
+            if identity.pin != mapping.pin || identity.epoch < mapping.participant.fence.peer_epoch {
+                return Err(Error::Binding);
+            }
+            entries.push(Entry { intent: stop_intent(mapping.participant), node: mapping.node,
+                pin: mapping.pin, pending: false, acknowledged: false });
+        }
+        Ok(Self { entries, max: store.max(), store: Some(store) })
     }
 
     pub fn register(
@@ -64,6 +91,12 @@ impl RemoteStops {
             return Err(Error::Binding);
         }
         if self.entries.len() >= self.max { return Err(Error::Capacity); }
+        if let Some(store) = &mut self.store {
+            if !store.matches(registry.installation(), registry.coordinator_pin()) {
+                return Err(Error::Binding);
+            }
+            store.append(Mapping { node, pin: identity.pin, participant }).map_err(Error::Storage)?;
+        }
         self.entries.push(Entry { intent, node, pin: identity.pin, pending: false, acknowledged: false });
         Ok(())
     }
@@ -80,6 +113,9 @@ impl RemoteStops {
     /// An independent control channel supplies this fresh reviewed challenge
     /// to the worker before a socket is accepted. No arbitrary peer input.
     pub fn scope(&self, registry: &Registry, intent: Intent, challenge: Hash) -> Result<Scope, Error> {
+        if self.store.as_ref().is_some_and(|store| !store.matches(registry.installation(), registry.coordinator_pin())) {
+            return Err(Error::Binding);
+        }
         let entry = self.entries.iter().find(|e| e.intent == intent && e.pending && !e.acknowledged)
             .ok_or(Error::Binding)?;
         let identity = registry.identity(entry.node).map_err(Error::Pairing)?;
