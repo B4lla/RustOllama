@@ -113,9 +113,7 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     }
     // Until logical CAS history is reconciled with physical CAS and tombstones,
     // a nonempty ledger cannot be declared equivalent by this fixture audit.
-    let cas: i64 = sqlx::query_scalar(include_str!("../queries/cas_snapshot_blocked.sql"))
-        .fetch_one(&mut *tx).await?;
-    if cas != 0 {
+    if crate::backup_inventory::canonical_metadata_present(&mut tx, schema).await? {
         return Err(StoreError::RestoreAuditUnavailable);
     }
     let binding: (i64, String) =
