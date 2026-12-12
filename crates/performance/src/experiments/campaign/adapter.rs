@@ -142,11 +142,14 @@ impl<A: Adapter> Driver<A> {
             return Err(Error::Unknown);
         }
         let t = self.active.ok_or(Error::Invalid)?;
+        if let Err(e) = self.campaign.observe_poll(now) {
+            self.stop()?;
+            return Err(Error::Runner(e));
+        }
         match self.adapter.poll(t) {
             Poll::Pending => Ok(false),
             Poll::Unknown => {
-                self.uncertain = true;
-                self.campaign.cancel().map_err(Error::Runner)?;
+                self.stop()?;
                 Err(Error::Unknown)
             }
             Poll::Finished(raw) => {
@@ -157,11 +160,11 @@ impl<A: Adapter> Driver<A> {
                     || raw.peaks.len() > super::collector::MAX_DOMAINS
                     || samples.is_none_or(|n| n > super::collector::MAX_TTFT_TOTAL)
                 {
-                    self.uncertain = true;
-                    self.campaign.cancel().map_err(Error::Runner)?;
+                    self.stop()?;
                     return Err(Error::Drift);
                 }
                 if let Err(e) = self.campaign.finish(raw.receipt, now) {
+                    self.adapter.request_stop(t);
                     self.uncertain = true;
                     if self.campaign.state() == runner::State::Running {
                         self.campaign.cancel().map_err(Error::Runner)?;

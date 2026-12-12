@@ -223,6 +223,19 @@ impl Campaign {
         self.last_clock = now;
         Ok(step)
     }
+    /// Observe every host poll, including Pending. A backwards clock or
+    /// expired campaign must fence the active execution before another poll.
+    pub(super) fn observe_poll(&mut self, now: u64) -> Result<(), Error> {
+        if self.state != State::Running {
+            return Err(Error::WrongState);
+        }
+        if now < self.last_clock || now >= self.spec.deadline {
+            return Err(Error::Expired);
+        }
+        self.last_clock = now;
+        Ok(())
+    }
+
     /// Failure with confirmed cleanup terminates the campaign; ambiguous
     /// cleanup or timeout cannot advance it or release a physical lease.
     pub fn finish(&mut self, r: Receipt, now: u64) -> Result<(), Error> {

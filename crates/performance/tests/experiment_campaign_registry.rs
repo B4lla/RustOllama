@@ -1124,6 +1124,60 @@ fn driver_collects_one_step_at_a_time() -> Result<(), String> {
     Ok(())
 }
 #[test]
+fn driver_pending_clock_regression_and_expiry_fence_before_poll() -> Result<(), String> {
+    use std::cell::Cell;
+    struct Pending<'a> {
+        polls: &'a Cell<u32>,
+        stops: &'a Cell<u32>,
+    }
+    impl ad::Adapter for Pending<'_> {
+        fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
+            Ok(ad::Ticket {
+                step,
+                reservation,
+                execution: d(70),
+            })
+        }
+        fn poll(&mut self, _: ad::Ticket) -> ad::Poll {
+            self.polls.set(self.polls.get() + 1);
+            ad::Poll::Pending
+        }
+        fn request_stop(&mut self, _: ad::Ticket) {
+            self.stops.set(self.stops.get() + 1);
+        }
+    }
+    for rejected_at in [100, 115] {
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let polls = Cell::new(0);
+        let stops = Cell::new(0);
+        let mut driver = ad::Driver::new(
+            Pending {
+                polls: &polls,
+                stops: &stops,
+            },
+            campaign(m, &c, &s)?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        driver
+            .start(&c, &s, m, d(71), 100, 20)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(driver.poll(101), Ok(false));
+        assert_eq!(
+            driver.poll(rejected_at),
+            Err(ad::Error::Runner(w::Error::Expired))
+        );
+        assert_eq!(polls.get(), 1);
+        assert_eq!(stops.get(), 1);
+        assert_eq!(driver.campaign().state(), w::State::Unknown);
+        assert!(driver.raw().is_empty());
+        assert_eq!(driver.poll(102), Err(ad::Error::Unknown));
+    }
+    Ok(())
+}
+
+#[test]
 fn driver_unknown_start_does_not_retry() -> Result<(), String> {
     let m = manifest(Goal::Speed);
     let c = catalog(m)?;
@@ -3201,6 +3255,50 @@ mod trial_supervisor_tests {
         assert_eq!(l.available(1), Ok(30));
         Ok(())
     }
+    #[tokio::test]
+    async fn trial_supervisor_clock_or_deadline_fences_durable_reservation() -> Result<(), String> {
+        for rejected_at in [99, 114] {
+            let p = pool().await?;
+            let m = manifest(Goal::Speed);
+            let c = catalog(m)?;
+            let s = settings(m, &c, i::Mode::TrialOnly)?;
+            let run = campaign(m, &c, &s)?;
+            let plan = plan(&run);
+            let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
+                .map_err(|e| format!("{e:?}"))?;
+            let mut sup = tr::Supervisor::new(
+                j,
+                run,
+                Runtime {
+                    unknown: false,
+                    stopped: false,
+                },
+                d(92),
+                d(141),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let mut l = ledger()?;
+            let mut a = Authority(true);
+            sup.start(&mut l, &c, &s, m, plan, &mut a, 100, 20)
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(
+                sup.poll(&mut l, &c, &s, m, &mut a, rejected_at, 20).await,
+                Err(tr::Error::Uncertain)
+            );
+            assert_eq!(l.available(1), Ok(30));
+            assert!(sup.raw().is_empty());
+            assert_eq!(sup.campaign().state(), w::State::Unknown);
+            let inspect = tr::Journal::new(p, m.key.scope, d(140))
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(
+                inspect.unresolved().await.map_err(|e| format!("{e:?}"))?[0].state,
+                tr::State::Unknown
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn trial_supervisor_revoked_flag_stops_and_fences() -> Result<(), String> {
         let p = pool().await?;

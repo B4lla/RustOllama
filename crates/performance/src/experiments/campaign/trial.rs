@@ -846,6 +846,17 @@ impl<A: Adapter> Supervisor<A> {
         self.active = Some(r.clone());
         self.uncertain = true;
         self.journal.insert(&r).await?;
+        // Recheck the live host authority after the durable intent await.
+        // Revocation here must not dispatch even if preflight was authorized.
+        if !authority.global_ready(self.journal.boot, self.pool_snapshot)
+            || !authority.authorize(&r.plan, route, reservation)
+        {
+            self.campaign.cancel().map_err(Error::Runner)?;
+            let next = r.transition(State::Unknown, None, None, None)?;
+            self.journal.replace(&r, &next).await?;
+            self.active = Some(next);
+            return Err(Error::Unauthorized);
+        }
         match self.adapter.start(r.plan.step, reservation) {
             Ok(t)
                 if t.step == r.plan.step
@@ -913,6 +924,7 @@ impl<A: Adapter> Supervisor<A> {
         if self.live(catalog, settings, current, now, max_age).is_err()
             || now >= r.plan.deadline
             || !authority.global_ready(self.journal.boot, self.pool_snapshot)
+            || self.campaign.observe_poll(now).is_err()
         {
             self.stop().await?;
             return Err(Error::Uncertain);
@@ -928,6 +940,7 @@ impl<A: Adapter> Supervisor<A> {
                 if raw.receipt.step != t.step
                     || raw.actual_variant != t.step.variant
                     || !raw.receipt.cleanup_confirmed
+                    || raw.receipt.observed_at >= r.plan.deadline
                 {
                     self.stop().await?;
                     return Err(Error::Drift);
