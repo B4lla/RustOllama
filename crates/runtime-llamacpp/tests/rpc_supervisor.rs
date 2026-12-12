@@ -517,6 +517,26 @@ mod durable_host {
     }
 
     #[test]
+    fn journal_tick_persists_expiry_without_dispatching_start() {
+        let dir = private();
+        let mut j = Journal::begin(dir.path(), spec(), 10).unwrap();
+        j.tick(11).unwrap();
+        assert_eq!(j.view().unwrap().phase, Phase::Preparing);
+        assert!(j.view().unwrap().nodes.iter().all(|n| n.state == NodeState::Reserved));
+        assert_eq!(j.poll(12).unwrap().intents.len(), 2);
+        j.tick(62).unwrap();
+        let view = j.view().unwrap();
+        assert_eq!(view.phase, Phase::Stopping);
+        assert_eq!(view.end, Some(End::HeartbeatLost));
+        drop(j);
+        let (_, saved) = ai_runtime_llamacpp::rpc_journal::inspect(dir.path()).unwrap();
+        assert_eq!(saved.phase, Phase::Stopping);
+        assert_eq!(saved.end, Some(End::HeartbeatLost));
+        let mut j = Journal::recover(dir.path(), 62).unwrap();
+        assert!(j.poll(63).unwrap().intents.iter().all(|i| matches!(i, Intent::Stop { .. })));
+    }
+
+    #[test]
     fn launch_uncertainty_stops_every_node_and_skips_unsent_workers() {
         let dir = private();
         let mut j = Journal::begin(dir.path(), spec(), 10).unwrap();

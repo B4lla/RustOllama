@@ -511,6 +511,45 @@ mod tests {
         ));
     }
     #[test]
+    fn admission_requires_exact_started_participant_and_live_run() {
+        use ai_runtime_llamacpp::rpc_supervisor::{DataGrant, Fence, NodeView};
+        let run = RunId { incarnation: 1, job: 1 };
+        let participant = Participant {
+            fence: Fence { run, node: 2, peer_epoch: 3, generation: 4 },
+            reservation: [1; 32],
+            expires_at: 100,
+            data: Some(DataGrant { link: 1, route_evidence: [2; 32], grant: [3; 32], isolation_review: [4; 32] }),
+        };
+        let mut view = View {
+            id: run,
+            phase: Phase::Preparing,
+            end: None,
+            now: 1,
+            nodes: vec![NodeView {
+                participant,
+                state: NodeState::Reserved,
+                last_pulse: 1,
+                sequence: 0,
+                ready_evidence: None,
+                absence: None,
+            }],
+            placement_evidence: None,
+            completion_evidence: None,
+        };
+        assert!(!active_participant(&view, participant));
+        view.phase = Phase::StartingWorkers;
+        assert!(!active_participant(&view, participant));
+        view.nodes[0].state = NodeState::Starting;
+        assert!(active_participant(&view, participant));
+        assert!(!active_participant(&view, Participant { reservation: [9; 32], ..participant }));
+        assert!(!active_participant(&view, Participant { expires_at: 101, ..participant }));
+        view.nodes[0].state = NodeState::Ready;
+        assert!(active_participant(&view, participant));
+        view.phase = Phase::Stopping;
+        assert!(!active_participant(&view, participant));
+    }
+
+    #[test]
     fn empty_stop_set_has_no_dispatch_or_release() {
         struct NoDispatch;
         impl StopAdapter for NoDispatch {
