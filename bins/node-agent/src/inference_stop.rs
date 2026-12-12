@@ -1,7 +1,7 @@
 //! Worker-local, one-shot reviewed stop acceptance. No arbitrary commands,
 //! process lookup, auto retry, or assertion of physical absence.
-use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route};
-use ai_runtime_llamacpp::rpc_supervisor::{Intent, Participant};
+use ai_ipc::credential_result::{inference_stop::{Evidence, Scope}, Client, Error as WireError, Hash, Route};
+use ai_runtime_llamacpp::rpc_supervisor::{Absence, Intent, Participant};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio::net::TcpStream;
@@ -43,6 +43,40 @@ pub fn attempt(intent: Intent) -> Result<Hash, WireError> {
     Ok(hash.finalize().into())
 }
 
+
+/// Build the typed receipt from the worker's exact owned participant and
+/// independently verified observations; no evidence is synthesized here.
+pub fn absence_from_evidence(intent: Intent, evidence: Evidence) -> Result<Absence, WireError> {
+    attempt(intent)?;
+    let Intent::Stop { fence, reservation, data } = intent else {
+        return Err(WireError::Scope);
+    };
+    if evidence.process_absence == [0; 32] || evidence.reservation_release == [0; 32]
+        || evidence.data_closed == Some([0; 32])
+        || evidence.data_closed.is_some() != data.is_some()
+    {
+        return Err(WireError::Scope);
+    }
+    Ok(Absence { fence, reservation, data, process_absence: evidence.process_absence,
+        data_closed: evidence.data_closed, reservation_release: evidence.reservation_release })
+}
+
+/// A worker host supplies positive evidence from its execution owner,
+/// not from an ack or an unverified peer. No automatic retry.
+pub async fn publish_absence(
+    client: &Client, socket: TcpStream, route: Route, scope: Scope,
+    participant: Participant, absence: Absence, timeout_ms: u64,
+) -> Result<(), WireError> {
+    let intent = stop_intent(participant);
+    let evidence = Evidence { process_absence: absence.process_absence,
+        data_closed: absence.data_closed, reservation_release: absence.reservation_release };
+    if scope.epoch != participant.fence.peer_epoch || scope.attempt != attempt(intent)?
+        || absence_from_evidence(intent, evidence)? != absence
+    {
+        return Err(WireError::Scope);
+    }
+    client.send_inference_absence(socket, route, scope, evidence, timeout_ms).await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {

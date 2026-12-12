@@ -498,3 +498,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 receptor StopBook en node-agent con digest compartido daemon, expectativa exacta de ejecución, challenge one-shot, TTL y callback de parada autenticado. Pendiente persistencia de expectativas y conexión al proceso productivo.
 
 - [x] F23 mapa durable opt-in de paradas remotas ligado a instalación/pin, registro previo, recuperación sin replay y tombstones. Falta activar este constructor desde F01 y autenticar recibos de ausencia; Windows y validación pendientes.
+
+- [x] F23 recibos de ausencia mTLS separados de Stop, evidencia tipada y correlación exacta; ingestión daemon live/recovery en F20/F23. Pendiente fuente física de evidencia, delivery de challenges y persistencia worker/anti-replay, entrypoint productivo y validación.

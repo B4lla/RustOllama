@@ -1,22 +1,25 @@
 //! Explicit remote stop delivery over a separate mTLS ALPN. No discovery,
 //! automatic connection, launch, remote absence proof or resource release.
-use crate::inference_transport::StopAdapter;
+use crate::inference_transport::{self, AbsenceProgress, DaemonTransport, Recovery, StopAdapter};
+use ai_node_agent::transport_monitor::Clock;
 use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route, Server};
 use ai_node_agent::{control::Session, credential_pairing::{self, Registry, State}};
 use ai_runtime_llamacpp::{
     rpc_journal::DispatchUnconfirmed,
-    rpc_supervisor::{Intent, Participant},
+    rpc_supervisor::{Absence, Intent, Participant},
 };
 use ai_node_agent::inference_stop::{stop_intent, mappings::{self, Mapping, Store}};
 use std::path::Path;
 use tokio::net::TcpStream;
 
 const MAX_STOPS: usize = 384;
+const MAX_RECEIPT_CHALLENGES: usize = 4096;
 
 #[derive(Debug)]
 pub enum Error {
     Binding,
     Capacity,
+    Lifecycle(inference_transport::Error),
     Storage(mappings::Error),
     Pairing(credential_pairing::Error),
     Wire(WireError),
@@ -40,19 +43,20 @@ pub struct RemoteStops {
     entries: Vec<Entry>,
     max: usize,
     store: Option<Store>,
+    receipt_challenges: std::collections::BTreeSet<Hash>,
 }
 
 impl RemoteStops {
     pub fn new(max: usize) -> Result<Self, Error> {
         if max == 0 || max > MAX_STOPS { return Err(Error::Capacity); }
-        Ok(Self { entries: Vec::new(), max, store: None })
+        Ok(Self { entries: Vec::new(), max, store: None, receipt_challenges: Default::default() })
     }
 
     /// Explicit new durable mapping store; no fallback if recovery fails.
     pub fn provision(root: &Path, registry: &Registry, max: usize, confirmed: bool) -> Result<Self, Error> {
         let store = Store::provision(root, registry.installation(), registry.coordinator_pin(), max, confirmed)
             .map_err(Error::Storage)?;
-        Ok(Self { entries: Vec::new(), max, store: Some(store) })
+        Ok(Self { entries: Vec::new(), max, store: Some(store), receipt_challenges: Default::default() })
     }
 
     /// Restore routing tombstones only. All entries remain non-pending
@@ -69,7 +73,7 @@ impl RemoteStops {
             entries.push(Entry { intent: stop_intent(mapping.participant), node: mapping.node,
                 pin: mapping.pin, pending: false, acknowledged: false });
         }
-        Ok(Self { entries, max: store.max(), store: Some(store) })
+        Ok(Self { entries, max: store.max(), store: Some(store), receipt_challenges: Default::default() })
     }
 
     pub fn register(
@@ -132,6 +136,64 @@ impl RemoteStops {
             coordinator_pin: registry.coordinator_pin(), worker_pin: entry.pin,
             node: entry.node, epoch: fence.peer_epoch, attempt: attempt(intent)?, challenge,
         })
+    }
+
+    /// A receipt may arrive before the Stop acknowledgement or after it.
+    /// Both require an exact pending journal intent; neither is a Start.
+    pub fn absence_scope(&self, registry: &Registry, intent: Intent, challenge: Hash) -> Result<Scope, Error> {
+        if self.store.as_ref().is_some_and(|store| !store.matches(registry.installation(), registry.coordinator_pin())) {
+            return Err(Error::Binding);
+        }
+        let entry = self.entries.iter().find(|e| e.intent == intent && e.pending).ok_or(Error::Binding)?;
+        let identity = registry.identity(entry.node).map_err(Error::Pairing)?;
+        let Intent::Stop { fence, .. } = intent else { return Err(Error::Binding); };
+        if identity.pin != entry.pin || identity.epoch != fence.peer_epoch
+            || !matches!(identity.state, State::Active | State::Suspended | State::Revoking)
+            || challenge == [0; 32] || self.receipt_challenges.contains(&challenge)
+        {
+            return Err(Error::Binding);
+        }
+        Ok(Scope { coordinator_pin: registry.coordinator_pin(), worker_pin: entry.pin,
+            node: entry.node, epoch: fence.peer_epoch, attempt: attempt(intent)?, challenge })
+    }
+
+    async fn receive_absence(
+        &mut self, registry: &Registry, intent: Intent, challenge: Hash,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+    ) -> Result<Absence, Error> {
+        let scope = self.absence_scope(registry, intent, challenge)?;
+        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
+        // Consume before await; never reuse an ambiguous network attempt.
+        self.receipt_challenges.insert(challenge);
+        let evidence = server.receive_inference_absence(socket, route, scope, timeout_ms)
+            .await.map_err(Error::Wire)?;
+        ai_node_agent::inference_stop::absence_from_evidence(intent, evidence).map_err(Error::Wire)
+    }
+
+    /// The caller independently delivers the fresh challenge and holds the
+    /// registry stable. Persist the authenticated receipt in F20 before
+    /// attempting local reconciliation; an active relay may defer release.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn receive_live_absence(
+        &mut self, registry: &Registry, intent: Intent, challenge: Hash,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<AbsenceProgress, Error> {
+        let absence = self.receive_absence(registry, intent, challenge, server, socket, route, timeout_ms).await?;
+        let now = clock.now().map_err(|error| Error::Lifecycle(inference_transport::Error::Monitor(error)))?;
+        transport.record_absence(absence, now).map_err(Error::Lifecycle)
+    }
+
+    /// Same authenticated ingestion during stop-only crash recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn receive_recovered_absence(
+        &mut self, registry: &Registry, intent: Intent, challenge: Hash,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+        clock: &Clock, recovery: &mut Recovery,
+    ) -> Result<(), Error> {
+        let absence = self.receive_absence(registry, intent, challenge, server, socket, route, timeout_ms).await?;
+        let now = clock.now().map_err(|error| Error::Lifecycle(inference_transport::Error::Monitor(error)))?;
+        recovery.absent(absence, now).map_err(Error::Lifecycle)
     }
 
     /// Explicit attempt; failure keeps the stop pending, with no auto retry.

@@ -14,6 +14,48 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const ALPN: &[u8] = b"rustollama-inference-stop/1";
 const MAGIC: &[u8; 8] = b"ROSTOP01";
 const FRAME: usize = 41;
+const ABSENCE_ALPN: &[u8] = b"rustollama-inference-absence/1";
+const EVIDENCE_SIZE: usize = 96;
+
+/// Positive observations supplied by the worker's trusted host. TLS
+/// authenticates the source, not the physical truth of these observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evidence {
+    pub process_absence: Hash,
+    pub data_closed: Option<Hash>,
+    pub reservation_release: Hash,
+}
+
+impl Evidence {
+    fn encode(self) -> Result<[u8; EVIDENCE_SIZE], Error> {
+        if self.process_absence == [0; 32] || self.reservation_release == [0; 32]
+            || self.data_closed == Some([0; 32])
+        {
+            return Err(Error::Scope);
+        }
+        let mut bytes = [0; EVIDENCE_SIZE];
+        bytes[..32].copy_from_slice(&self.process_absence);
+        bytes[32..64].copy_from_slice(&self.data_closed.unwrap_or([0; 32]));
+        bytes[64..].copy_from_slice(&self.reservation_release);
+        Ok(bytes)
+    }
+
+    fn decode(bytes: [u8; EVIDENCE_SIZE]) -> Result<Self, Error> {
+        let mut process_absence = [0; 32];
+        let mut data = [0; 32];
+        let mut reservation_release = [0; 32];
+        process_absence.copy_from_slice(&bytes[..32]);
+        data.copy_from_slice(&bytes[32..64]);
+        reservation_release.copy_from_slice(&bytes[64..]);
+        let evidence = Self {
+            process_absence,
+            data_closed: (data != [0; 32]).then_some(data),
+            reservation_release,
+        };
+        evidence.encode()?;
+        Ok(evidence)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
@@ -131,9 +173,104 @@ impl Client {
     }
 }
 
+impl Server {
+    /// Receive authenticated positive evidence, not a Stop acknowledgement.
+    /// No persistence or physical absence is implied by a successful exchange.
+    pub async fn receive_inference_absence(
+        &self, socket: TcpStream, route: Route, scope: Scope, timeout_ms: u64,
+    ) -> Result<Evidence, Error> {
+        let request = scope.frame(3)?;
+        let reply = scope.frame(4)?;
+        route.check(&socket)?;
+        if self.pin != scope.coordinator_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![ABSENCE_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_absence(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.worker_pin)?;
+            stream.write_all(&request).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != reply { return Err(Error::Scope); }
+            let mut bytes = [0; EVIDENCE_SIZE];
+            stream.read_exact(&mut bytes).await.map_err(|_| Error::Io)?;
+            let mut extra = [0; 1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 {
+                return Err(Error::Protocol);
+            }
+            Evidence::decode(bytes)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
+fn check_absence(
+    version: Option<ProtocolVersion>, alpn: Option<&[u8]>,
+    chain: Option<&[rustls::pki_types::CertificateDer<'static>]>, pin: Hash,
+) -> Result<(), Error> {
+    if version != Some(ProtocolVersion::TLSv1_3) || alpn != Some(ABSENCE_ALPN) {
+        return Err(Error::Protocol);
+    }
+    if checked_chain(chain.ok_or(Error::Certificate)?)? != pin { return Err(Error::Pin); }
+    Ok(())
+}
+
+impl Client {
+    /// The host must independently verify all three absence conditions.
+    /// A successful send is not a durable coordinator receipt.
+    pub async fn send_inference_absence(
+        &self, socket: TcpStream, route: Route, scope: Scope,
+        evidence: Evidence, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let request = scope.frame(3)?;
+        let reply = scope.frame(4)?;
+        let bytes = evidence.encode()?;
+        route.check(&socket)?;
+        if self.pin != scope.worker_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![ABSENCE_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsConnector::from(Arc::new(config)).connect(self.name.clone(), socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_absence(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.coordinator_pin)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != request { return Err(Error::Scope); }
+            let mut extra = [0; 1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 {
+                return Err(Error::Protocol);
+            }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            stream.write_all(&reply).await.map_err(|_| Error::Io)?;
+            stream.write_all(&bytes).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absence_evidence_has_exact_finite_encoding() {
+        let evidence = Evidence {
+            process_absence: [1; 32], data_closed: Some([2; 32]), reservation_release: [3; 32],
+        };
+        let encoded = evidence.encode().unwrap_or_else(|_| panic!("fixture"));
+        assert_eq!(Evidence::decode(encoded), Ok(evidence));
+        assert_eq!(Evidence::decode([0; EVIDENCE_SIZE]), Err(Error::Scope));
+        assert_eq!(Evidence { data_closed: Some([0; 32]), ..evidence }.encode(), Err(Error::Scope));
+        let local = Evidence { data_closed: None, ..evidence };
+        assert_eq!(local.encode().and_then(Evidence::decode), Ok(local));
+    }
+
     #[test]
     fn exact_scope_and_direction() {
         let scope = Scope {
