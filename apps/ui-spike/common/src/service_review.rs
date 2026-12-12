@@ -201,7 +201,7 @@ fn manager()->Result<ConnectorManager,Failure>{
         project:None,conversation:Some(ConversationId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?)};
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
-enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),
+enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),ModelCatalog(crate::model_catalog_review::Snapshot),
     #[cfg(feature="local-resources")]
     Resources(crate::local_resources::Snapshot),
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -211,12 +211,12 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
-    config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,
+    config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,model_catalog:Option<PathBuf>,model_selected:Option<usize>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -327,7 +327,29 @@ impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     pub(crate) fn configure_browser(&mut self,c:crate::browser_review::Config){self.browser=Some(c);}
+    pub(crate) fn configure_model_catalog(&mut self,root:PathBuf){self.model_catalog=Some(root);}
+    fn model_panel(&self,p:Panel)->bool{p==Panel::Models&&self.model_catalog.is_some()}
+    fn model_snapshot(&self)->Option<&crate::model_catalog_review::Snapshot>{
+        if let Some((Panel::Models,Ok(Review::ModelCatalog(s))))=&self.result{Some(s)}else{None}
+    }
+    fn model_query(&self,c:Command)->Option<crate::model_catalog_review::Query>{
+        use crate::model_catalog_review::{Filter,Query};
+        match c{
+            Command::Read=>Some(Query::first(Filter::All)),
+            Command::ModelTagged=>Some(Query::first(Filter::Tagged)),
+            Command::ModelPinned=>Some(Query::first(Filter::Pinned)),
+            Command::ModelNext=>self.model_snapshot()?.next(),
+            Command::ModelVerify=>self.model_snapshot()?.verify(self.model_selected?),
+            _=>None,
+        }
+    }
+    fn model_available(&self,c:Command)->bool{match c{
+        Command::ModelSelectPrevious=>self.model_selected.is_some_and(|i|i>0&&self.model_snapshot().is_some_and(|s|i<s.count())),
+        Command::ModelSelectNext=>self.model_snapshot().is_some_and(|s|self.model_selected.map_or(0,|i|i.saturating_add(1))<s.count()),
+        _=>self.model_query(c).is_some(),
+    }}
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        Panel::Models=>self.model_catalog.as_ref(),
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -350,7 +372,7 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;let _=self.advance();
+        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;let _=self.advance();
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -363,6 +385,7 @@ impl View{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
             Command::DbSessions=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::BrowserPrevious|Command::BrowserNext=>p==Panel::Browser&&self.pending.is_none()&&self.browser_start(c).is_some(),
+            Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelSelectPrevious|Command::ModelSelectNext|Command::ModelVerify=>self.model_panel(p)&&self.pending.is_none()&&self.model_available(c),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
             Command::DbNext if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
@@ -380,11 +403,19 @@ impl View{
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
         if !self.visible(p){return Vec::new();}
         let mut controls=vec![
-            ("service-review-read",if Self::local_panel(p){Text::LocalResourcesRead}else if self.schedule_panel(p){Text::ScheduleRead}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
+            ("service-review-read",if Self::local_panel(p){Text::LocalResourcesRead}else if self.model_panel(p){Text::ModelCatalogRead}else if self.schedule_panel(p){Text::ScheduleRead}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.model_panel(p){controls.extend([
+            ("service-model-tagged",Text::ModelCatalogTagged,Command::ModelTagged,false),
+            ("service-model-pinned",Text::ModelCatalogPinned,Command::ModelPinned,false),
+            ("service-model-next",Text::ModelCatalogNext,Command::ModelNext,false),
+            ("service-model-select-previous",Text::ModelCatalogSelectPrevious,Command::ModelSelectPrevious,false),
+            ("service-model-select-next",Text::ModelCatalogSelectNext,Command::ModelSelectNext,false),
+            ("service-model-verify",Text::ModelCatalogVerify,Command::ModelVerify,false),
+        ]);}
         if p==Panel::Browser&&self.browser.is_some(){controls.extend([
             ("service-browser-previous",Text::BrowserSourcePrevious,Command::BrowserPrevious,false),
             ("service-browser-next",Text::BrowserSourceNext,Command::BrowserNext,false),
@@ -439,6 +470,7 @@ impl View{
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
+        let model_query=if self.model_panel(p){Some(self.model_query(command)?)}else{None};
         let browser_review=if p==Panel::Browser{Some((self.browser.clone()?,self.browser_start(command)?))}else{None};
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         let schedule=self.schedule.as_ref().filter(|_|p==Panel::Jobs).cloned();
@@ -446,7 +478,7 @@ impl View{
         let query=if schedule.is_some(){Some(self.schedule_query(command)?)}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db_request(p,command).and_then(|r|Some((self.db.as_ref()?.path().clone(),r)));
-        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;
+        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
@@ -459,6 +491,7 @@ impl View{
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if let Some((directory,request))=db_request{return crate::db_review::run(&directory,request,&flag).map(Review::Database);}
                 let path=path.ok_or(Failure::Invalid)?;
+                if let Some(query)=model_query{return crate::model_catalog_review::run(&path,query,&flag).map(Review::ModelCatalog);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
                     Panel::Context|Panel::Agents=>crate::planning_review::MAX_BYTES,_=>return Err(Failure::Invalid)};
                 let bytes=catalog_capture::read_bytes(&path,limit,&flag)?;
@@ -509,14 +542,16 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify=>self.read(p,c),
+            Command::ModelSelectPrevious=>{self.model_selected=self.model_selected.and_then(|i|i.checked_sub(1));None},
+            Command::ModelSelectNext=>{self.model_selected=Some(self.model_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::DbApplyAppearance=>return (false,None),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -529,6 +564,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.model_panel(p){
+            tr(l,"Model reference catalog · existing local CAS, no runtime load","Catálogo de referencias de modelos · CAS local existente, sin cargar runtime")
         }else if Self::local_panel(p){
             tr(l,"Actual local host observation · separate from example cluster nodes","Observación real del equipo local · separada de los nodos de ejemplo")
         }else if self.schedule_panel(p){
@@ -558,7 +595,9 @@ impl View{
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
                 else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
-                else if self.schedule_panel(p)||self.database_panel(p)||self.sessions_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
+                else if self.model_panel(p){tr(l,"Reading or verifying model store; poll for result.","Consultando o verificando almacén de modelos; consulta el resultado.")}
+                else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
+                else if self.sessions_panel(p){tr(l,"Reading selected provider/session source; poll for result.","Consultando fuente de proveedor/sesión seleccionada; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
         if let Some((origin,result))=&self.result{if *origin==p{match result{
@@ -575,6 +614,7 @@ impl View{
             #[cfg(all(target_os="linux",feature="project-scheduler"))]
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
+            Ok(Review::ModelCatalog(r))=>rows.extend(r.lines(l,self.model_selected)),
             #[cfg(feature="local-resources")]
             Ok(Review::Resources(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),

@@ -23,6 +23,7 @@ fn error(e:Error)->Failure{
         Error::UnsafePath=>Failure::UnsafeFile,Error::Io(_)=>Failure::Io,_=>Failure::Invalid}
 }
 impl Request{
+    pub(crate) fn root(&self)->&std::path::Path{&self.root}
     pub(crate) fn run(self,cancel:&AtomicBool)->Result<Snapshot,Failure>{
         let inventory=inventory::inspect(&self.root,||!cancel.load(Ordering::Acquire)).map_err(error)?;
         crate::catalog_capture::check(cancel)?;

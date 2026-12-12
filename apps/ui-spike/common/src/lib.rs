@@ -15,6 +15,7 @@ mod history_capture;
 mod preferences_capture;
 mod operations_capture;
 mod model_inventory;
+mod model_catalog_review;
 mod service_review;
 mod planning_review;
 mod browser_review;
@@ -1348,7 +1349,10 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(capture) = history { model.diagnostic.configure_history(capture); }
     if let Some(capture) = preferences_capture { model.diagnostic.configure_preferences(capture); }
     if let Some(capture) = operations { model.diagnostic.configure_operations(capture); }
-    if let Some(request) = inventory { model.diagnostic.configure_inventory(request); }
+    if let Some(request) = inventory {
+        model.service_review.configure_model_catalog(request.root().to_path_buf());
+        model.diagnostic.configure_inventory(request);
+    }
     if let Some(config)=service_review{model.service_review.configure(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
