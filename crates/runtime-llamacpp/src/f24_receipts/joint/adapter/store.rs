@@ -70,6 +70,29 @@ impl<P: Physical> StoreHost<P> {
     }
 }
 
+impl<P: Physical, B: ai_performance::experiments::campaign::adapter::Adapter>
+    super::Recovery<StoreHost<P>, B>
+{
+    /// Recover a candidate that failed after its durable reservation marker,
+    /// before the outer trial received a ticket. The existing RunStore lock
+    /// stays held. A live JointLayer must use drain instead.
+    pub fn recover_unacknowledged(
+        &self,
+        key: &crate::rpc_store::f24::RecoveryKey,
+        now: u64,
+        host: &mut impl crate::rpc_store::f24::BoundRecoveryHost,
+    ) -> Result<crate::rpc_recovery::Report, crate::rpc_recovery::Error> {
+        let mut core = self.core.lock().map_err(|_| crate::rpc_recovery::Error::Binding)?;
+        if !core.blocked || core.active.is_some() || core.manifest != key.manifest
+            || core.unacknowledged != Some((key.step, key.reservation))
+        {
+            return Err(crate::rpc_recovery::Error::Binding);
+        }
+        // Do not clear the fence, even after positive recovery.
+        crate::rpc_store::f24::recover_bound(&mut core.host.store, key, now, host)
+    }
+}
+
 fn exact_allocation(allocation: &ActiveAllocation<'_>, nodes: &[NodeAllocation]) -> bool {
     let mut expected = BTreeMap::new();
     for n in nodes {

@@ -5,6 +5,8 @@ use crate::rpc_supervisor::Participant;
 use ai_node_agent::control::{DataLease, MemoryLease, Objective};
 use std::collections::BTreeMap;
 
+pub mod recovery;
+
 const PREFIX: &str = "f24-lease-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +147,12 @@ fn append(path: &Path, entry: Entry) -> Result<(), Error> {
     if !entry.valid(&h.correlation, &h.intent) { return Err(Error::Invalid); }
     match h.entries.iter().find(|e| e.node == entry.node) {
         None if entry.stage() == 1 => {}
-        Some(previous) if *previous == entry => return Ok(()),
+        Some(previous) if *previous == entry => {
+            // A previous attempt could have failed after rename, before sync.
+            File::open(path.join(filename(entry.node, entry.stage())))?.sync_all()?;
+            File::open(path)?.sync_all()?;
+            return Ok(());
+        }
         Some(previous) if entry.follows(previous) => {}
         _ => return Err(Error::Invalid),
     }

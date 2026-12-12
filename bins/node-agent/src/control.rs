@@ -387,6 +387,14 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Read exact cooperative handles for stop-only reconciliation.
+    /// No entry is not evidence that physical resources are absent.
+    pub fn recovery_leases(&self, peer: PeerId) -> (Option<MemoryLease>, Option<DataLease>) {
+        self.peers.get(&peer).map_or((None, None), |p| {
+            (p.memory.or(p.uncertain_memory), p.data.or(p.uncertain))
+        })
+    }
+
     /// Observe uncertainty without interpreting it as released resources.
     pub fn uncertain_transfer(&self, peer: PeerId) -> Option<DataLease> {
         self.peers.get(&peer).and_then(|p| p.uncertain)

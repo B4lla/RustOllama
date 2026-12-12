@@ -110,6 +110,8 @@ struct Core<H, B> {
     baseline: B,
     active: Option<Active>,
     blocked: bool,
+    #[cfg(unix)]
+    unacknowledged: Option<(Step, Digest)>,
     executions: BTreeSet<Digest>,
     reservations: BTreeSet<Digest>,
 }
@@ -133,6 +135,8 @@ impl<H: Host, B: Adapter> LayerAdapter<H, B> {
             baseline,
             active: None,
             blocked: false,
+            #[cfg(unix)]
+            unacknowledged: None,
             executions: BTreeSet::new(),
             reservations: BTreeSet::new(),
         }));
@@ -195,6 +199,10 @@ impl<H: Host, B: Adapter> Core<H, B> {
                 Ok(run) => Active::Joint(Box::new(run)),
                 Err(e) => {
                     self.blocked = e == StartError::Unknown;
+                    #[cfg(unix)]
+                    if self.blocked {
+                        self.unacknowledged = Some((step, reservation));
+                    }
                     return Err(e);
                 }
             }
