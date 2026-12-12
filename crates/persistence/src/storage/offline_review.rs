@@ -30,7 +30,7 @@ pub async fn review_marketplace_cache(path:&Path,owner:[u8;32],kind:crate::marke
     let mut conn=SqliteConnection::connect_with(&opts).await?;
     let objects:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 3")
         .fetch_all(&mut conn).await?;
-    if objects!=vec![("table".into(),"f17_cache".into()),("table".into(),"f17_cache_meta".into())]{
+    if objects!=vec![("table".to_owned(),"f17_cache".to_owned()),("table".to_owned(),"f17_cache_meta".to_owned())]{
         conn.close().await?;return Err(StoreError::Integrity);
     }
     let mut cache=Cache::open(conn,owner).await.map_err(error)?;

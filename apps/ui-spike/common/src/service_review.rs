@@ -202,6 +202,8 @@ fn manager()->Result<ConnectorManager,Failure>{
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
 enum Review{
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    Marketplace(crate::marketplace_review::Snapshot),
     #[cfg(all(target_os="linux",feature="download-review"))]
     Downloads(crate::download_review::Snapshot),
     #[cfg(all(target_os="linux",feature="context-checkpoint"))]
@@ -218,7 +220,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -236,6 +238,9 @@ pub(crate) struct View{
     checkpoint_events:bool,checkpoint_offset:usize,
     #[cfg(all(target_os="linux",feature="download-review"))]
     downloads:Option<crate::download_review::Config>,
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    marketplace:Option<crate::marketplace_review::Config>,
+    market_filter:u8,market_offset:usize,
     schedule_selected:Option<usize>,db_selected:Option<usize>,db_appearance_applied:bool,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
@@ -349,6 +354,32 @@ impl View{
     pub(crate) fn configure_context_checkpoint(&mut self,c:crate::context_checkpoint::Config){self.context_checkpoint=Some(c);}
     #[cfg(all(target_os="linux",feature="download-review"))]
     pub(crate) fn configure_download(&mut self,c:crate::download_review::Config){self.downloads=Some(c);}
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    pub(crate) fn configure_marketplace(&mut self,c:crate::marketplace_review::Config){self.marketplace=Some(c);}
+    fn marketplace_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+        {self.marketplace.is_some()&&matches!(p,Panel::Studio|Panel::Models)}
+        #[cfg(not(all(target_os="linux",feature="marketplace-cache")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    fn market_snapshot(&self,p:Panel)->Option<&crate::marketplace_review::Snapshot>{
+        if let Some((origin,Ok(Review::Marketplace(s))))=&self.result{if *origin==p{return Some(s);}}None
+    }
+    fn market_available(&self,p:Panel,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+        {match c{
+            Command::MarketRead=>true,
+            Command::MarketAll=>self.market_snapshot(p).is_some()&&self.market_filter!=0,
+            Command::MarketFilterA=>self.market_snapshot(p).is_some()&&self.market_filter!=1,
+            Command::MarketFilterB=>self.market_snapshot(p).is_some()&&self.market_filter!=2,
+            Command::MarketPrevious=>self.market_snapshot(p).is_some_and(|s|s.previous(self.market_filter,self.market_offset).is_some()),
+            Command::MarketNext=>self.market_snapshot(p).is_some_and(|s|s.next(self.market_filter,self.market_offset).is_some()),
+            _=>false,
+        }}
+        #[cfg(not(all(target_os="linux",feature="marketplace-cache")))]
+        {let _=(p,c);false}
+    }
     fn download_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="download-review"))]
         {p==Panel::Models&&self.downloads.is_some()}
@@ -462,7 +493,7 @@ impl View{
         match c{Command::BrowserPrevious=>page.previous(),Command::BrowserNext=>page.next(),_=>None}
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
-    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)}
+    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -470,7 +501,7 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;let _=self.advance();
+        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;let _=self.advance();
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -481,6 +512,7 @@ impl View{
         };}
         match c{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
+            Command::MarketRead|Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB|Command::MarketPrevious|Command::MarketNext=>self.marketplace_panel(p)&&self.pending.is_none()&&self.market_available(p,c),
             Command::DownloadRead|Command::DownloadNext=>self.download_panel(p)&&self.pending.is_none()&&self.download_available(c),
             Command::CheckpointRead|Command::CheckpointItems|Command::CheckpointEvents|Command::CheckpointPrevious|Command::CheckpointNext=>self.checkpoint_panel(p)&&self.pending.is_none()&&self.checkpoint_available(c),
             Command::AgentRead|Command::AgentNext|Command::AgentSelectPrevious|Command::AgentSelectNext|Command::AgentDetail|Command::AgentTaskPrevious|Command::AgentTaskNext=>self.agent_panel(p)&&self.pending.is_none()&&self.agent_available(c),
@@ -509,6 +541,17 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.marketplace_panel(p){
+            if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+            controls.extend([
+                ("service-market-read",Text::MarketCacheRead,Command::MarketRead,false),
+                ("service-market-all",Text::MarketAll,Command::MarketAll,self.market_filter==0),
+                ("service-market-filter-a",if p==Panel::Studio{Text::MarketRemote}else{Text::MarketVision},Command::MarketFilterA,self.market_filter==1),
+                ("service-market-filter-b",if p==Panel::Studio{Text::MarketReadOnly}else{Text::MarketTools},Command::MarketFilterB,self.market_filter==2),
+                ("service-market-previous",Text::MarketPrevious,Command::MarketPrevious,false),
+                ("service-market-next",Text::MarketNext,Command::MarketNext,false),
+            ]);
+        }
         if self.download_panel(p){
             if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
             controls.extend([
@@ -604,6 +647,8 @@ impl View{
         let checkpoint=if self.checkpoint_panel(p)&&command==Command::CheckpointRead{self.context_checkpoint.clone()}else{None};
         #[cfg(all(target_os="linux",feature="agent-status"))]
         let agent_query=if self.agent_panel(p)&&command!=Command::Read{Some((self.agent_status.clone()?,self.agent_query(command)?))}else{None};
+        #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+        let market=if self.marketplace_panel(p)&&command==Command::MarketRead{self.marketplace.clone()}else{None};
         #[cfg(all(target_os="linux",feature="download-review"))]
         let download_query=if self.download_panel(p)&&matches!(command,Command::DownloadRead|Command::DownloadNext){Some((self.downloads.clone()?,self.download_query(command)?))}else{None};
         let model_query=if self.model_panel(p)&&matches!(command,Command::Read|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify){Some(self.model_query(command)?)}else{None};
@@ -614,7 +659,7 @@ impl View{
         let query=if schedule.is_some(){Some(self.schedule_query(command)?)}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db_request(p,command).and_then(|r|Some((self.db.as_ref()?.path().clone(),r)));
-        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;
+        let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
@@ -632,6 +677,8 @@ impl View{
                 if let Some(config)=checkpoint{return crate::context_checkpoint::run(config,&flag).map(Review::ContextCheckpoint);}
                 #[cfg(all(target_os="linux",feature="download-review"))]
                 if let Some((config,query))=download_query{return crate::download_review::run(config,query,&flag).map(Review::Downloads);}
+                #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+                if let Some(config)=market{return crate::marketplace_review::run(config,p,&flag).map(Review::Marketplace);}
                 let path=path.ok_or(Failure::Invalid)?;
                 if let Some(query)=model_query{return crate::model_catalog_review::run(&path,query,&flag).map(Review::ModelCatalog);}
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
@@ -684,7 +731,13 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
+            Command::MarketPrevious|Command::MarketNext=>{
+                #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+                if let Some(offset)=self.market_snapshot(p).and_then(|s|if c==Command::MarketPrevious{s.previous(self.market_filter,self.market_offset)}else{s.next(self.market_filter,self.market_offset)}){self.market_offset=offset;}
+                None
+            },
             Command::CheckpointItems|Command::CheckpointEvents=>{self.checkpoint_events=c==Command::CheckpointEvents;self.checkpoint_offset=0;None},
             Command::CheckpointPrevious|Command::CheckpointNext=>{
                 #[cfg(all(target_os="linux",feature="context-checkpoint"))]
@@ -706,7 +759,7 @@ impl View{
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -723,6 +776,8 @@ impl View{
             tr(l,"Saved context checkpoint · historical metadata, not current model context","Checkpoint de contexto guardado · metadatos históricos, no contexto actual del modelo")
         }else if self.agent_panel(p){
             tr(l,"Saved delegation status · separate from declared plans and live execution","Estado guardado de delegación · separado de planes declarados y ejecución en vivo")
+        }else if self.marketplace_panel(p){
+            tr(l,"Saved marketplace metadata · independent of installation, local models and download sources","Metadatos guardados del marketplace · independientes de instalación, modelos locales y descargas")
         }else if self.download_panel(p){
             tr(l,"Scoped saved download queue and optional local model catalog · separate sources","Cola de descargas guardada por ámbito y catálogo local opcional · fuentes separadas")
         }else if self.model_panel(p){
@@ -758,6 +813,7 @@ impl View{
                 else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
                 else if self.checkpoint_panel(p){tr(l,"Reading selected plan or checkpoint; poll for result.","Consultando plan seleccionado o checkpoint; consulta el resultado.")}
                 else if self.agent_panel(p){tr(l,"Reading selected plan or saved delegation journal; poll for result.","Consultando plan seleccionado o journal de delegación guardado; consulta el resultado.")}
+                else if self.marketplace_panel(p){tr(l,"Reading selected marketplace or other local source; poll for result.","Consultando marketplace u otra fuente local seleccionada; consulta el resultado.")}
                 else if self.download_panel(p){tr(l,"Reading selected model or download source; poll for result.","Consultando fuente de modelos o descargas seleccionada; consulta el resultado.")}
                 else if self.model_panel(p){tr(l,"Reading or verifying model store; poll for result.","Consultando o verificando almacén de modelos; consulta el resultado.")}
                 else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
@@ -779,6 +835,8 @@ impl View{
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::ModelCatalog(r))=>rows.extend(r.lines(l,self.model_selected)),
+            #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+            Ok(Review::Marketplace(r))=>rows.extend(r.lines(l,self.market_filter,self.market_offset)),
             #[cfg(all(target_os="linux",feature="download-review"))]
             Ok(Review::Downloads(r))=>rows.extend(r.lines(l)),
             #[cfg(feature="local-resources")]
