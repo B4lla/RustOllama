@@ -1,0 +1,7 @@
+# F01 canonical metadata 39–44
+
+Source #1 74bd382474c37303518c1d31ddd7de8143c68023. Integrates reviewed node pairing and workspace grants/claims, credential broker receipts, explicit CAS quota/retirement/orphan review, project display names, conversation titles and credential checkpoints. No actual TLS pairing, vault access, credential dispatch, physical GC or automatic grants are activated. Name/title tables are additive, not ALTERs; historical names remain absent until explicitly written. Existing F18/F19/F03 and product service journals remain separate until reconciled.
+
+New DBs use v44; explicit upgrade from 1–43 is transactional. Added 20 tables and 104 schema objects, checked against canonical DDL names/types. Three canonical relationship queries plus deleted-title and credential-checkpoint owner/registry checks are wired into integrity. Existing nonempty metadata guard covers all added tables including credential checkpoints. Regression sources include late v44 rollback, absence of invented metadata, missing credential birth guard and prevention of checkpoint replacement/plaintext backup/restore audit. Daemon display regression expectations are now v44.
+
+All 44 canonical migrations are included in the initialization/explicit upgrade path, not validated or applied to actual data. No builds, tests or manual CI. APIs, physical authority, secure backup/restore reconciliation, Cargo.lock and checksums remain pending.

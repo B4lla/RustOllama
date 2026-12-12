@@ -5,7 +5,7 @@ use sqlx::{
 };
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 38] = [
+const MIGRATIONS: [&str; 44] = [
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"),
@@ -44,6 +44,12 @@ const MIGRATIONS: [&str; 38] = [
     include_str!("../migrations/0036_workspace_manifest.sql"),
     include_str!("../migrations/0037_test_managed_lifecycle.sql"),
     include_str!("../migrations/0038_workspace_receive.sql"),
+    include_str!("../migrations/0039_node_workspace_authority.sql"),
+    include_str!("../migrations/0040_credential_broker.sql"),
+    include_str!("../migrations/0041_cas_quota_retention.sql"),
+    include_str!("../migrations/0042_project_display_name.sql"),
+    include_str!("../migrations/0043_conversation_title.sql"),
+    include_str!("../migrations/0044_credential_journal.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -83,7 +89,7 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..38 {
+    for version in 1..44 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(
@@ -92,7 +98,7 @@ async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 38);
+        assert_eq!(db.status().await?.schema_version, 44);
         assert_eq!(
             db.resolve_setting(&Scope::Global, SettingKey::Language)
                 .await?,
@@ -351,5 +357,51 @@ async fn v38_upgrade_does_not_invent_managed_execution_or_receive_receipts() -> 
         assert_eq!(count, 0, "{table}");
     }
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v44_collision_rolls_back_authority_retention_and_names() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 38).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE credential_registry(sentinel TEXT)").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('node_pairing_challenge','credential_broker_grant','cas_quota_revision','owner_project_name','conversation_title')").fetch_one(&pool).await?;
+    assert_eq!((version, partial), (38, 0));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v44_upgrade_does_not_create_authority_or_synthetic_names() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 38).await?;
+    Instance::upgrade(dir.path()).await?;
+    let pool = connect(dir.path(), false).await?;
+    for table in [
+        "node_pairing_challenge", "remote_workspace_grant", "credential_broker_grant",
+        "cas_quota_revision", "cas_orphan_mark", "owner_project_name", "conversation_title",
+        "credential_registry", "credential_authority",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}")).fetch_one(&pool).await?;
+        assert_eq!(count, 0, "{table}");
+    }
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v44_missing_credential_birth_guard_is_rejected() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("DROP TRIGGER credential_authority_birth").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::check(dir.path()).await.is_err());
+    assert!(Instance::open(dir.path()).await.is_err());
     Ok(())
 }
