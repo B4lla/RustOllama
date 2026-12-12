@@ -145,11 +145,14 @@ fn regular_if_exists(path: &Path) -> Result<bool> {
     }
 }
 fn lease(dir: &Path) -> Result<Lease> {
+    lease_with_create(dir, true)
+}
+fn lease_with_create(dir: &Path, create: bool) -> Result<Lease> {
     private_directory(dir)?;
     let path = dir.join("instance.lock");
-    regular_if_exists(&path)?;
+    if !regular_if_exists(&path)? && !create { return Err(StoreError::MissingDatabase); }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -562,6 +565,11 @@ pub struct Instance {
     _lease: Lease,
     directory: PathBuf,
 }
+#[cfg(target_os = "linux")]
+mod offline_review;
+#[cfg(target_os = "linux")]
+pub use offline_review::{OfflineRequest, OfflineSnapshot, review_existing};
+
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {

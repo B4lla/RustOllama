@@ -48,6 +48,8 @@ pub use run_sessions::RunSessionRef;
 pub use sessions::SessionSummary;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
+#[cfg(target_os = "linux")]
+pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
 pub use structured_history::{
     MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,
 };

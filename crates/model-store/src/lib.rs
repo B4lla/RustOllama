@@ -2,6 +2,7 @@
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod acquisition;
 pub mod catalog;
+pub mod inventory;
 pub mod compatibility;
 pub mod marketplace;
 pub mod upstream;
