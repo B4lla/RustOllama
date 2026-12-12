@@ -20,3 +20,7 @@ pub mod rpc_recovery;
 pub mod rpc_store;
 pub mod rpc_supervisor;
 pub mod sse;
+
+/// Authenticated F20 layer receipt to F24 collector bridge.
+#[cfg(feature = "f24-experiments")]
+pub mod f24_receipts;

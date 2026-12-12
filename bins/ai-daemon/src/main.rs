@@ -31,6 +31,8 @@ mod storage_diagnostic;
 #[cfg(target_os = "linux")]
 mod subagents;
 mod supervisor;
+#[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+mod f24_startup;
 use ai_domain::{ClientId, JobId, OwnerId, RunId, product};
 use ai_persistence::{
     CHECK_BATCH_LIMIT, CheckAdmission, CheckInventory, CheckJobState, CheckQueueSnapshot,
@@ -623,6 +625,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 let report = startup.recover(&mut db).await?;
+                #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                f24_startup::recover(&mut db).await;
                 if signals.stop_pending().await {
                     return Ok(());
                 }

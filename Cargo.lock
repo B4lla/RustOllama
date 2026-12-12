@@ -167,12 +167,20 @@ dependencies = [
 [[package]]
 name = "ai-performance"
 version = "0.0.52"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
 
 [[package]]
 name = "ai-persistence"
 version = "0.0.52"
 dependencies = [
  "ai-domain",
+ "ai-performance",
  "fs2",
  "serde",
  "serde_json",
@@ -214,6 +222,7 @@ version = "0.0.52"
 dependencies = [
  "ai-gguf-format",
  "ai-node-agent",
+ "ai-performance",
  "ai-runtime",
  "fs2",
  "getrandom 0.3.2",
