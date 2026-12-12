@@ -17,6 +17,9 @@ use ai_performance::{
 };
 use std::collections::BTreeMap;
 
+#[cfg(feature = "rpc-node-control")]
+pub mod node;
+
 pub struct Reviewed {
     pub binding: Binding,
     pub plan: ReviewedPlan,
