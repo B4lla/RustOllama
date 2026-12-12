@@ -149,3 +149,5 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 ```
+
+- Synchronized #30 schema-22 head `432b4096e330dec8479ef15d45d57415a7305e92` via `4eef92f` (15 changed base paths, one divergent storage file reconciled). F01 migrations 19–22 integrate context ledger, attachment/retrieval metadata, extension catalog and provider-account epochs/sessions/turn/usage metadata. These are canonical schema declarations, not yet authenticated product adapters. Existing offline review, marketplace cache and authority exports retained; no migration actually run.
