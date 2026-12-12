@@ -11,7 +11,8 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 ## Product backlog (development)
 - [ ] #1 / #13 / #18: canonical F01 migrations, authenticated owner/workspace/project/conversation authority and revocation; no alternative authority inside GUI.
 - [x] Chat: offline real conversation catalog, explicit selection and history pagination with lookahead and existing owner lease.
-- [ ] Chat / Library / Settings: live IPC for catalog CRUD, history streaming and preferences read/write; no fixture send. Library dynamic workspace/project navigation still pending.
+- [x] Library: offline workspace and project catalogs, explicit selection and typed pagination; owner-scoped global/workspace/project preferences and explicit window-local application of supported values.
+- [ ] Chat / Library / Settings: live IPC for catalog CRUD, history streaming and durable preferences read/write; no fixture send.
 - [x] #5 / #30: owner-bound F16 jobs metadata, first/next page, explicitly enabled in GPUI/Floem on Linux; both CLI and UI reuse the existing-only F01 read guard.
 - [x] #5 / #30: selected job occurrences and project generation history in UI, bounded typed cursors and revision-bound selection.
 - [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
@@ -59,3 +60,10 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features project-sc
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 ```
+
+## Workspace catalog, appearance and refreshed product base
+- Read workspace catalog independently of startup selection. Select a row and read its projects; project pages retain the exact workspace and cursor. Both catalog pages show up to 15 entries with one lookahead within the F01 limit of 16. Retired entries remain visible but their preferences cannot be applied through selection; backend scope resolution remains authoritative.
+- Library can read selected workspace/project preferences; Settings can read global or startup workspace preferences. Explicit Apply observed appearance to this window uses the existing shared SetTheme/SetLocale actions, with revision and origin check and one-shot consumption. Unset values and system theme do not change the current window; no SQL write or automatic application. Existing session behavior remains unchanged.
+- Regression code covers catalog page boundaries, unknown workspace, inherited project preference, stale selection and one-shot appearance; not executed.
+- Merged #30 head `84e70848fadd57eb6898882b69912b8c93fed2f1` into the UI branch via two-parent merge `9d8fac224854c5df096b1548c3697b6f92f363af`: exact tree delta 103 base paths, no overlap with 86 UI paths, union verified. Node contracts, transport, workspace sync and Intel runtime code now available to future UI wiring, not yet exposed in UI. Source branch unchanged.
+- Live IPC blocker verified at this base: crates/ipc/src/control.rs exposes only Ping, Status, OwnerSummary and ReplayNext diagnostic operations. Product catalog/history/preferences, scheduler and runtime requests require a separate authenticated contract and daemon dispatch; no pretending diagnostic capabilities are product APIs. Reconcile with #1/#13/#18 and avoid a second write authority. Windows integration remains open.
