@@ -11,6 +11,8 @@ use ai_performance::experiments::campaign::{
 };
 use std::path::Path;
 
+pub mod adapter;
+
 #[derive(Debug)]
 pub enum Error {
     Drift,
@@ -122,6 +124,11 @@ impl JointLayer {
         authority: &mut impl HostAuthority,
         dispatch: impl FnMut(Intent) -> Result<(), DispatchUnconfirmed>,
     ) -> Result<rpc_journal::DriveReport, Error> {
+        self.gate(now, authority)?;
+        Ok(self.journal.drive(now, dispatch)?)
+    }
+
+    fn gate(&mut self, now: u64, authority: &mut impl HostAuthority) -> Result<(), Error> {
         let view = self.journal.view()?;
         if !matches!(view.phase, Phase::Stopping | Phase::Terminal)
             && (now >= self.binding.deadline
@@ -129,7 +136,7 @@ impl JointLayer {
         {
             self.journal.event(Event::Cancel, now)?;
         }
-        Ok(self.journal.drive(now, dispatch)?)
+        Ok(())
     }
 
     /// Host-authenticated lifecycle events. Completion has its own entry point
