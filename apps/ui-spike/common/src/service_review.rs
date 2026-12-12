@@ -211,7 +211,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,BrowserPrevious,BrowserNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -328,6 +328,12 @@ impl View{
         Panel::Browser=>Some(self.browser.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
+    fn browser_start(&self,c:Command)->Option<usize>{
+        if self.browser.is_none(){return None;}
+        if c==Command::Read{return Some(1);}
+        let Some((Panel::Browser,Ok(Review::Browser(page))))=&self.result else{return None;};
+        match c{Command::BrowserPrevious=>page.previous(),Command::BrowserNext=>page.next(),_=>None}
+    }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
     fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
@@ -348,6 +354,7 @@ impl View{
         };}
         match c{
             Command::Read=>self.pending.is_none(),
+            Command::BrowserPrevious|Command::BrowserNext=>p==Panel::Browser&&self.pending.is_none()&&self.browser_start(c).is_some(),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
@@ -369,6 +376,10 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if p==Panel::Browser&&self.browser.is_some(){controls.extend([
+            ("service-browser-previous",Text::BrowserSourcePrevious,Command::BrowserPrevious,false),
+            ("service-browser-next",Text::BrowserSourceNext,Command::BrowserNext,false),
+        ]);}
         if self.schedule_panel(p){controls.extend([
             ("service-schedule-next",Text::Next,Command::ScheduleNext,false),
             ("service-schedule-select-previous",Text::ScheduleSelectPrevious,Command::ScheduleSelectPrevious,false),
@@ -412,7 +423,7 @@ impl View{
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
-        let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
+        let browser_review=if p==Panel::Browser{Some((self.browser.clone()?,self.browser_start(command)?))}else{None};
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         let schedule=self.schedule.as_ref().filter(|_|p==Panel::Jobs).cloned();
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -427,7 +438,7 @@ impl View{
                 #[cfg(feature="local-resources")]
                 if Self::local_panel(p){return crate::local_resources::run(&flag).map(Review::Resources);}
                 let path=path.ok_or(Failure::Invalid)?;
-                if let Some(config)=browser_review{return config.run(&flag).map(Review::Browser);}
+                if let Some((config,start))=browser_review{return config.run(start,&flag).map(Review::Browser);}
                 #[cfg(all(target_os="linux",feature="project-scheduler"))]
                 if let (Some(config),Some(query))=(schedule,query){return crate::schedule_review::run(config,query,&flag).map(Review::Schedule);}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -482,7 +493,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::BrowserPrevious|Command::BrowserNext=>self.read(p,c),
             Command::DbApplyAppearance=>return (false,None),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
