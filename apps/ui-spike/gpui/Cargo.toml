@@ -18,6 +18,7 @@ manual-pty = ["ai-ui-spike-common/manual-pty"]
 local-resources = ["ai-ui-spike-common/local-resources"]
 agent-status = ["ai-ui-spike-common/agent-status"]
 context-checkpoint = ["ai-ui-spike-common/context-checkpoint"]
+download-review = ["ai-ui-spike-common/download-review"]
 
 [dependencies]
 ai-ui-spike-common = { path = "../common" }
