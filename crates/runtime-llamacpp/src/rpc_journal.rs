@@ -233,7 +233,13 @@ impl Journal {
             Event::Heartbeat(value) => next.heartbeat(value, now),
             Event::Renew(value) => next.renew(value, now),
             Event::Placement(value) => next.observe_placement(value, now),
-            Event::Finished { receipt, quality } => next.completed(receipt, quality, now),
+            Event::Finished { receipt, quality } => {
+                #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                crate::rpc_store::f24::linux_cgroup::require_completion(
+                    &self.root, self.supervisor.view().id, receipt, quality,
+                ).map_err(|_| Error::Quarantined)?;
+                next.completed(receipt, quality, now)
+            },
             Event::Cancel => next.cancel(now),
             Event::LaunchFailed(value) => next.launch_failed(value, now),
             Event::Disconnected(value) => next.lost(value, now),

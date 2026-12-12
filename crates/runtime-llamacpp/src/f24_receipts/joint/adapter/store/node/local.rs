@@ -207,7 +207,7 @@ impl<S: Backend> NodeService for LocalService<S> {
             return Err(DispatchUnconfirmed);
         }
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
-        let launcher = Launcher::prepare_reviewed_cpu(target, root, review, pending, allocation, model)
+        let launcher = Launcher::prepare_reviewed_cpu(target, root, review, pending, allocation, model, quality_review.clone())
             .map_err(|_| DispatchUnconfirmed)?;
         self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), quality_review, quality: None, deferred_ready: None, stopping: false,
             absence: None, terminal: false });

@@ -121,6 +121,8 @@ struct Plan {
     ram_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<model::Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<quality::Review>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,7 +202,7 @@ pub(super) fn check_records(dir: &Path, bound: Option<&Bound>, fence: Option<[u8
         }
     };
     if !exists(PLAN)? {
-        for name in [ISSUED, ENTERED, STOPPED, LOCK, ram::APPLIED, quality::RECORD] {
+        for name in [ISSUED, ENTERED, STOPPED, LOCK, ram::APPLIED, quality::RECORD, quality::COMPLETION] {
             if exists(name)? { return Err(Error::Unresolved); }
         }
         return Ok(());
@@ -262,7 +264,7 @@ impl Launcher {
     /// is bound. Does not launch anything. No runtime can execute until the
     /// journal emits its durable Start intent and the host calls start.
     pub fn prepare(target: LaunchTarget, root: Root, review: Review) -> Result<Self, Error> {
-        Self::prepare_inner(target, root, review, None, None)
+        Self::prepare_inner(target, root, review, None, None, None)
     }
 
     /// Enforce the existing CPU host-RAM allocation as a conservative total
@@ -274,7 +276,7 @@ impl Launcher {
             return Err(Error::Invalid);
         }
         let limit = ram::approved_budget(&pending.plan, allocation)?;
-        Self::prepare_inner(target, root, review, Some(limit), None)
+        Self::prepare_inner(target, root, review, Some(limit), None, None)
     }
 
     /// New F24 local path: the expensive full GGUF hash is performed by
@@ -282,16 +284,16 @@ impl Launcher {
     /// checked against the exact durable run and reviewed launch arguments.
     pub fn prepare_reviewed_cpu(target: LaunchTarget, root: Root, review: Review,
         pending: &PendingRun<'_>, allocation: &ai_performance::planning::ActiveAllocation<'_>,
-        model: model::VerifiedModel) -> Result<Self, Error> {
+        model: model::VerifiedModel, quality: quality::Review) -> Result<Self, Error> {
         if target.dir != pending.path || target.participant.fence.run != pending.plan.id() {
             return Err(Error::Invalid);
         }
         let limit = ram::approved_budget(&pending.plan, allocation)?;
-        Self::prepare_inner(target, root, review, Some(limit), Some(model.into_record()))
+        Self::prepare_inner(target, root, review, Some(limit), Some(model.into_record()), Some(quality))
     }
 
     fn prepare_inner(target: LaunchTarget, root: Root, review: Review, ram_limit: Option<u64>,
-        model: Option<model::Record>) -> Result<Self, Error> {
+        model: Option<model::Record>, quality: Option<quality::Review>) -> Result<Self, Error> {
         review.check()?;
         trusted_tree(&target.dir, true)?;
         let s = state(&target.dir, target.participant.fence.run)?;
@@ -306,7 +308,13 @@ impl Launcher {
             if !model.matches(&bound.custody.correlation, &review) { return Err(Error::Invalid); }
             model.check_file()?;
         }
-        let plan = Plan { version: 1, bound: bound.clone(), review, ram_limit, model };
+        if let Some(q) = &quality {
+            let c = &bound.custody.correlation;
+            if model.is_none() || !q.matches(c.manifest, c.step, c.manifest.quality_corpus) {
+                return Err(Error::Invalid);
+            }
+        }
+        let plan = Plan { version: 1, bound: bound.clone(), review, ram_limit, model, quality };
         // Plan is durable before modifying the group's resource controls.
         write(&target.dir, PLAN, &plan)?;
         ram::apply(&target.dir, &target.path, &plan)?;

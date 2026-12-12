@@ -215,8 +215,46 @@ pub(in crate::rpc_store) fn require_journal_release(dir: &Path, id: RunId, view:
             && n.absence.is_some_and(|v| v.process_absence == proof)) {
             return Err(Error::Invalid);
         }
+        if view.end == Some(crate::rpc_supervisor::End::Completed) {
+            let bound = s.bound.as_ref().ok_or(Error::Unresolved)?;
+            launcher::quality::terminal_artifact(dir, bound, view)?;
+        }
     }
     Ok(())
+}
+
+/// Bind the local quality receipt before F20 persists completion. Historical
+/// attempts without a reviewed local quality plan retain their old path.
+pub(crate) fn require_completion(dir: &Path, id: RunId,
+    receipt: &crate::distributed::RunReceipt, quality: crate::rpc_supervisor::Quality,
+) -> Result<(), Error> {
+    let s = state(dir, id)?;
+    if s.intent.is_some() {
+        let bound = s.bound.as_ref().ok_or(Error::Unresolved)?;
+        launcher::quality::bind_completion(dir, bound, receipt, quality)?;
+    }
+    Ok(())
+}
+
+impl RunStore {
+    /// Resolve quality evidence for an exact terminal F24 reservation.
+    /// Caller must separately authenticate owner/project and authorize export.
+    /// Never reopens a runtime or authorizes cleanup.
+    pub fn f24_local_quality(&self, key: &RecoveryKey, expected: [u8; 32])
+        -> Result<launcher::quality::Artifact, Error> {
+        let c = self.f24_correlation(key.reservation)?.ok_or(Error::Invalid)?;
+        if !key.matches(&c) || self.recovery_target(c.id)? != RecoveryTarget::Released {
+            return Err(Error::Unresolved);
+        }
+        let path = self.runs.join(component(c.id)?);
+        let s = state(&path, c.id)?;
+        let bound = s.bound.as_ref().ok_or(Error::Unresolved)?;
+        let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
+        let artifact = launcher::quality::terminal_artifact(&path, bound, &view)?
+            .ok_or(Error::Unresolved)?;
+        if artifact.digest() != expected { return Err(Error::Invalid); }
+        Ok(artifact)
+    }
 }
 
 /// Check before writing a journal, not only after terminal recovery.

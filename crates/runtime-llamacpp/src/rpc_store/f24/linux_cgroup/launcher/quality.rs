@@ -6,6 +6,7 @@ use super::endpoint::InferenceEvidence;
 use crate::{distributed::{RunReceipt, Phase}, rpc_supervisor::Quality};
 
 pub(super) const RECORD: &str = "f24-local-quality.json";
+pub(super) const COMPLETION: &str = "f24-local-quality-completion.json";
 const MAX_ANSWERS: usize = 32;
 const MAX_OUTPUT: usize = 1024 * 1024;
 
@@ -80,8 +81,22 @@ impl Record {
     }
 }
 pub(super) fn check_records(dir: &Path, plan: &Plan, entered: bool) -> Result<(), Error> {
-    if let Some(record) = read::<Record>(dir, RECORD)? {
-        if !entered || !record.valid(plan)? { return Err(Error::Invalid); }
+    if let Some(q) = &plan.quality {
+        let c = &plan.bound.custody.correlation;
+        if plan.model.is_none() || !q.matches(c.manifest, c.step, c.manifest.quality_corpus) {
+            return Err(Error::Invalid);
+        }
+    }
+    let record = read::<Record>(dir, RECORD)?;
+    if let Some(r) = &record {
+        if !entered || !r.valid(plan)? || plan.quality.as_ref() != Some(&r.review) {
+            return Err(Error::Invalid);
+        }
+    }
+    if let Some(completion) = read::<Completion>(dir, COMPLETION)? {
+        if !completion.valid(plan, record.as_ref().ok_or(Error::Invalid)?)? {
+            return Err(Error::Invalid);
+        }
     }
     Ok(())
 }
@@ -121,6 +136,7 @@ impl Launcher {
         let launch = load(&self.dir, &self.bound)?;
         let c = &launch.plan.bound.custody.correlation;
         if !launch.entered || launch.stopped || read::<Record>(&self.dir, RECORD)?.is_some()
+            || launch.plan.quality.as_ref() != Some(review)
             || !review.matches(c.manifest, c.step, c.manifest.quality_corpus)
             || proof.before().participant() != self.participant()
             || proof.after().participant() != self.participant()
@@ -140,6 +156,85 @@ impl Launcher {
         Ok(Accepted { policy: review.digest()?, evidence: hash(&record)?,
             execution: c.execution, reservation: c.reservation, work: c.step.work, generated_tokens })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    version: u16,
+    plan: [u8; 32],
+    quality: [u8; 32],
+    trace: [u8; 32],
+    placement: [u8; 32],
+}
+impl Completion {
+    fn valid(&self, plan: &Plan, record: &Record) -> Result<bool, Error> {
+        Ok(self.version == 1 && self.plan == hash(plan)? && self.quality == hash(record)?
+            && self.trace != [0; 32] && self.placement != [0; 32])
+    }
+}
+
+/// Journal calls this before committing a Completed transition. Keep the
+/// exact mapping to the durable quality artifact even after a crash. A
+/// sidecar alone is never evidence of journal completion or cleanup.
+pub(in crate::rpc_store::f24::linux_cgroup) fn bind_completion(
+    dir: &Path, bound: &Bound, receipt: &RunReceipt, quality: Quality,
+) -> Result<(), Error> {
+    let s = load(dir, bound)?;
+    if s.plan.quality.is_none() { return Ok(()); } // legacy lab attempt
+    let r = read::<Record>(dir, RECORD)?.ok_or(Error::Unresolved)?;
+    let c = &bound.custody.correlation;
+    if s.stopped || receipt.id != c.id.job || receipt.workload.model != c.manifest.key.model
+        || receipt.workload.configuration != c.step.work
+        || quality.policy != r.review.digest()? || !quality.accepted
+        || quality.evidence != hash(&r)?
+        || receipt.phases.iter().filter(|p| p.phase == Phase::Decode).count() != 1
+        || !receipt.phases.iter().any(|p| p.phase == Phase::Decode && p.tokens == r.generated_tokens)
+    { return Err(Error::Invalid); }
+    let completion = Completion { version: 1, plan: hash(&s.plan)?, quality: quality.evidence,
+        trace: receipt.evidence, placement: receipt.placement.evidence };
+    if !completion.valid(&s.plan, &r)? { return Err(Error::Invalid); }
+    match read::<Completion>(dir, COMPLETION)? {
+        Some(old) if old == completion => {
+            File::open(dir.join(COMPLETION))?.sync_all()?;
+            File::open(dir)?.sync_all()?;
+            Ok(())
+        }
+        Some(_) => Err(Error::Invalid),
+        None => write(dir, COMPLETION, &completion),
+    }
+}
+
+/// Immutable quality artifact for explicit export by an authorized host.
+/// No output/prompt/key bytes. Digest is the SHA-256 of canonical JSON bytes.
+pub struct Artifact {
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+}
+impl Artifact {
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn digest(&self) -> [u8; 32] { self.digest }
+}
+
+pub(in crate::rpc_store::f24::linux_cgroup) fn terminal_artifact(
+    dir: &Path, bound: &Bound, view: &crate::rpc_supervisor::View,
+) -> Result<Option<Artifact>, Error> {
+    let s = load(dir, bound)?;
+    if s.plan.quality.is_none() { return Ok(None); }
+    if view.id != bound.custody.correlation.id || view.phase != crate::rpc_supervisor::Phase::Terminal
+        || view.end != Some(crate::rpc_supervisor::End::Completed) {
+        return Err(Error::Unresolved);
+    }
+    let record = read::<Record>(dir, RECORD)?.ok_or(Error::Unresolved)?;
+    let completion = read::<Completion>(dir, COMPLETION)?.ok_or(Error::Unresolved)?;
+    if !completion.valid(&s.plan, &record)?
+        || view.completion_evidence != Some(completion.trace)
+        || view.placement_evidence != Some(completion.placement) {
+        return Err(Error::Invalid);
+    }
+    let bytes = serde_json::to_vec(&record).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX_MARKER_BYTES { return Err(Error::Limit); }
+    Ok(Some(Artifact { bytes, digest: completion.quality }))
 }
 
 #[cfg(test)]
