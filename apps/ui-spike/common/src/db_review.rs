@@ -1,12 +1,13 @@
 //! Explicit Linux offline database observation. No writes or IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
 use ai_domain::{ConversationId,WorkspaceId,SessionId};
-use ai_persistence::{OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
+use ai_persistence::{offline_authority as authority,OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 #[derive(Clone)]
 pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64}
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
+    pub(crate) fn chat(&self)->&ConversationId{&self.chat}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
@@ -68,8 +69,32 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Workspaces{next:Some(after),..}=>Some(OfflineRequest::Workspaces{after:Some(after.clone())}),
     OfflineSnapshot::Projects{workspace,next:Some(after),..}=>Some(OfflineRequest::Projects{workspace:workspace.clone(),after:Some(after.clone())}),
     OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
+    OfflineSnapshot::Authority{chat,view}=>Some(OfflineRequest::Authority{chat:chat.clone(),query:authority_next(view)?}),
     _=>None,
 }}
+pub(crate) fn authority_chat(snapshot:&OfflineSnapshot)->Option<&ConversationId>{match snapshot{
+    OfflineSnapshot::Chat{chat,..}|OfflineSnapshot::Authority{chat,..}=>Some(chat),_=>None,
+}}
+fn authority_next(v:&authority::View)->Option<authority::Query>{
+    use authority::{View,Query};
+    match v{
+        View::Questions{pending_only,next:Some(after),..}=>Some(Query::Questions{pending_only:*pending_only,after:Some(after.clone())}),
+        View::Calls{pending_only,next:Some(after),..}=>Some(Query::Calls{pending_only:*pending_only,after:Some(after.clone())}),
+        View::Answers{question,next:Some(after),..}=>Some(Query::Answers{question:question.id.clone(),after:*after}),
+        View::Events{call,next:Some(after),..}=>Some(Query::Events{call:call.id.clone(),after:*after}),
+        _=>None,
+    }
+}
+pub(crate) fn authority_detail(snapshot:&OfflineSnapshot,index:usize)->Option<OfflineRequest>{
+    use authority::{View,Query};
+    let OfflineSnapshot::Authority{chat,view}=snapshot else{return None;};
+    let query=match view{
+        View::Questions{rows,..}=>Query::Answers{question:rows.get(index)?.id.clone(),after:0},
+        View::Calls{rows,..}=>Query::Events{call:rows.get(index)?.id.clone(),after:0},
+        _=>return None,
+    };
+    Some(OfflineRequest::Authority{chat:chat.clone(),query})
+}
 pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
     match snapshot{
         OfflineSnapshot::Chat{conversations,..}=>conversations.get(index).map(|c|&c.id),
@@ -88,6 +113,7 @@ pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
     conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
         ||matches!(snapshot,OfflineSnapshot::Projects{records,..} if records.get(index).is_some())
         ||matches!(snapshot,OfflineSnapshot::Sessions{records,..} if records.get(index).is_some())
+        ||authority_detail(snapshot,index).is_some()
 }
 pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<PreferenceScope>{
     if let Some(w)=workspace_at(snapshot,index){
@@ -175,6 +201,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             rows.push(tr(l,"Logical session references only; no provider account, login, quota, process or live connection inferred.",
                 "Solo referencias de sesión lógica; no se infiere cuenta de proveedor, inicio de sesión, cuota, proceso ni conexión activa.").into());
         }
+        OfflineSnapshot::Authority{chat,view}=>rows.extend(authority_lines(chat,view,l,selected)),
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
@@ -186,6 +213,59 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
     if next(snapshot).is_some(){rows.push(tr(l,"Next page available; independent observation.","Página siguiente disponible; observación independiente.").into());}
     rows.push(tr(l,"Daemon must be stopped. Read-only SQL; SQLite may manage sidecars. No product IPC.",
         "Daemon detenido. SQL de solo lectura; SQLite puede gestionar auxiliares. Sin IPC de producto.").into());
+    rows
+}
+fn yes(l:Locale,b:bool)->&'static str{if b{tr(l,"yes","sí")}else{tr(l,"no","no")}}
+fn question_state(l:Locale,s:authority::QuestionState)->&'static str{
+    use authority::QuestionState::*;
+    match s{Pending=>tr(l,"Pending","Pendiente"),Answered=>tr(l,"Answered","Respondida"),Cancelled=>tr(l,"Cancelled","Cancelada"),Expired=>tr(l,"Expired","Caducada"),Resumed=>tr(l,"Resumed","Reanudada"),Failed=>tr(l,"Failed","Fallida")}
+}
+fn call_state(l:Locale,s:authority::CallState)->&'static str{
+    use authority::CallState::*;
+    match s{Pending=>tr(l,"Pending (no event)","Pendiente (sin evento)"),Denied=>tr(l,"Denied","Denegada"),DispatchIntent=>tr(l,"Dispatch intent recorded","Intención de despacho registrada"),Unknown=>tr(l,"Unknown outcome","Resultado desconocido"),Succeeded=>tr(l,"Success recorded","Éxito registrado"),Failed=>tr(l,"Failure recorded","Fallo registrado"),Cancelled=>tr(l,"Cancellation recorded","Cancelación registrada")}
+}
+fn question_lines(q:&authority::Question,l:Locale,selected:bool)->Vec<String>{
+    vec![format!("{}{} · {}",if selected{"▸ "}else{""},q.id,question_state(l,q.state)),
+        format!("{}: {} · {}: {} · {}: {}",tr(l,"Run","Ejecución"),q.run.as_str(),tr(l,"Session","Sesión"),q.session.as_str(),tr(l,"Blockers","Bloqueos"),q.blockers),
+        format!("{}: {} · {}: {} · {}: {} ms",tr(l,"Answer versions","Versiones de respuesta"),q.answer_versions,tr(l,"Complete recorded","Completa registrada"),yes(l,q.complete),tr(l,"Updated","Actualizada"),q.updated_ms),
+        format!("{}: {}",tr(l,"Recorded expiry (epoch ms)","Caducidad registrada (ms epoch)"),q.expires_ms.map_or_else(||"—".into(),|n|n.to_string()))]
+}
+fn call_lines(c:&authority::Call,l:Locale,selected:bool)->Vec<String>{
+    let mut rows=vec![format!("{}{} · {} / {} · {}",if selected{"▸ "}else{""},c.id,c.tool,c.action.as_str(),call_state(l,c.state)),
+        format!("{}: {} · {}: {} · {}: {}",tr(l,"Run","Ejecución"),c.run.as_str(),tr(l,"Session","Sesión"),c.session.as_str(),tr(l,"Events","Eventos"),c.events),
+        format!("{}: {} ms",tr(l,"Recorded deadline","Plazo registrado"),c.deadline_ms)];
+    rows.push(match &c.approval{
+        Some(a)=>format!("{}: {} · {}: {} ms",tr(l,"Recorded approval decision","Decisión de aprobación registrada"),match a.decision{authority::ApprovalDecision::Approved=>tr(l,"approved","aprobada"),authority::ApprovalDecision::Denied=>tr(l,"denied","denegada")},tr(l,"Recorded expiry","Caducidad registrada"),a.expires_ms),
+        None=>tr(l,"No recorded approval","Sin aprobación registrada").into(),
+    });rows
+}
+fn authority_lines(chat:&ConversationId,v:&authority::View,l:Locale,selected:Option<usize>)->Vec<String>{
+    use authority::View;
+    let mut rows=vec![format!("{}: {}",tr(l,"Exact conversation","Conversación exacta"),chat.as_str())];
+    match v{
+        View::Questions{pending_only,rows:qs,..}=>{
+            rows.push(if *pending_only{tr(l,"Questions recorded pending (not live)","Preguntas registradas pendientes (no en vivo)")}else{tr(l,"Saved question history","Historial de preguntas guardado")}.into());
+            for (i,q) in qs.iter().enumerate(){rows.extend(question_lines(q,l,selected==Some(i)));}
+            if qs.is_empty(){rows.push(tr(l,"No matching questions","Sin preguntas coincidentes").into());}
+        }
+        View::Calls{pending_only,rows:cs,..}=>{
+            rows.push(if *pending_only{tr(l,"Calls recorded pending (not actionable)","Llamadas registradas pendientes (no accionables)")}else{tr(l,"Saved tool intent history","Historial de intenciones de herramientas")}.into());
+            for (i,c) in cs.iter().enumerate(){rows.extend(call_lines(c,l,selected==Some(i)));}
+            if cs.is_empty(){rows.push(tr(l,"No matching tool intents","Sin intenciones coincidentes").into());}
+        }
+        View::Answers{question,rows:answers,..}=>{
+            rows.extend(question_lines(question,l,false));
+            for a in answers{rows.push(format!("#{} · {} ms · {}: {}",a.version,a.answered_ms,tr(l,"Complete","Completa"),yes(l,a.complete)));}
+            if answers.is_empty(){rows.push(tr(l,"No answer versions on this page","Sin versiones de respuesta en esta página").into());}
+        }
+        View::Events{call,rows:events,..}=>{
+            rows.extend(call_lines(call,l,false));
+            for e in events{rows.push(format!("#{} · {} · {} ms · {}: {} · {}: {}",e.sequence,call_state(l,e.state),e.recorded_ms,tr(l,"Approval ref recorded","Ref. de aprobación registrada"),yes(l,e.approval_recorded),tr(l,"Evidence ref recorded","Ref. de evidencia registrada"),yes(l,e.evidence_recorded)));}
+            if events.is_empty(){rows.push(tr(l,"No events on this page","Sin eventos en esta página").into());}
+        }
+    }
+    rows.push(tr(l,"Recorded metadata only. No question/answer contents, live expiry decision, policy evaluation, consent, tool call or resume.",
+        "Solo metadatos registrados. Sin contenidos de pregunta/respuesta, decisión de caducidad en vivo, evaluación de política, consentimiento, llamada ni reanudación.").into());
     rows
 }
 #[cfg(test)]

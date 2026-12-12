@@ -220,7 +220,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -302,13 +302,28 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn db_request(&self,p:Panel,c:Command)->Option<ai_persistence::OfflineRequest>{
-        use ai_persistence::OfflineRequest;
+        use ai_persistence::{OfflineRequest,offline_authority::Query};
         let config=self.db.as_ref()?;
         match c{
             Command::Read=>config.request(p),
             Command::DbCatalog if p==Panel::Chat=>Some(OfflineRequest::Conversations{after:None}),
             Command::DbNext if matches!(p,Panel::Chat|Panel::Library|Panel::Providers)=>crate::db_review::next(self.db_snapshot(p)?),
             Command::DbSessions if self.sessions_panel(p)=>Some(OfflineRequest::Sessions{after:None}),
+            Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls if p==Panel::Chat=>{
+                // Never fall back to the startup chat when another catalog
+                // result is visible. Open that conversation explicitly first.
+                let chat=match self.db_snapshot(p){
+                    Some(s)=>crate::db_review::authority_chat(s)?.clone(),
+                    None if self.result.is_none()=>config.chat().clone(),
+                    None=>return None,
+                };
+                let query=match c{
+                    Command::DbQuestions|Command::DbPendingQuestions=>Query::Questions{pending_only:c==Command::DbPendingQuestions,after:None},
+                    _=>Query::Calls{pending_only:c==Command::DbPendingToolCalls,after:None},
+                };
+                Some(OfflineRequest::Authority{chat,query})
+            }
+            Command::DbAuthorityDetail if p==Panel::Chat=>crate::db_review::authority_detail(self.db_snapshot(p)?,self.db_selected?),
             Command::DbOpenChat if p==Panel::Chat=>Some(OfflineRequest::Chat{chat:crate::db_review::conversation_at(self.db_snapshot(p)?,self.db_selected?)?.clone(),after:0}),
             Command::DbWorkspaces if p==Panel::Library=>Some(OfflineRequest::Workspaces{after:None}),
             Command::DbOpenWorkspace if p==Panel::Library=>Some(OfflineRequest::Projects{workspace:crate::db_review::workspace_at(self.db_snapshot(p)?,self.db_selected?)?.id.clone(),after:None}),
@@ -521,6 +536,7 @@ impl View{
             Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelSelectPrevious|Command::ModelSelectNext|Command::ModelVerify=>self.model_panel(p)&&self.pending.is_none()&&self.model_available(c),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
             Command::DbNext if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
+            Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail=>p==Panel::Chat&&self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
@@ -606,6 +622,11 @@ impl View{
             ("service-db-select-previous",Text::DbSelectPrevious,Command::DbSelectPrevious,false),
             ("service-db-select-next",Text::DbSelectNext,Command::DbSelectNext,false),
             ("service-db-open-chat",Text::DbOpenChat,Command::DbOpenChat,false),
+            ("service-db-questions",Text::DbQuestions,Command::DbQuestions,false),
+            ("service-db-pending-questions",Text::DbPendingQuestions,Command::DbPendingQuestions,false),
+            ("service-db-tool-calls",Text::DbToolCalls,Command::DbToolCalls,false),
+            ("service-db-pending-tool-calls",Text::DbPendingToolCalls,Command::DbPendingToolCalls,false),
+            ("service-db-authority-detail",Text::DbAuthorityDetail,Command::DbAuthorityDetail,false),
         ]);}
         if p==Panel::Library&&self.database_panel(p){controls.extend([
             ("service-db-workspaces",Text::DbWorkspaces,Command::DbWorkspaces,false),
@@ -731,7 +752,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
             Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
             Command::MarketPrevious|Command::MarketNext=>{
                 #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -943,7 +964,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>11,Panel::Settings=>5,_=>3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>13,Panel::Library=>11,Panel::Settings=>5,_=>3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));
