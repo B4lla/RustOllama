@@ -10,6 +10,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::{self, Inst
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub mod control;
+pub mod inference_stop;
 
 pub type Hash = [u8; 32];
 const ALPN: &[u8] = b"rustollama-credential-result/1";

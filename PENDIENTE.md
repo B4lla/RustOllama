@@ -492,3 +492,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 gate daemon opt-in con identidad/heartbeat del Registry F18/F19 y participante exacto F20 persistido; tick F20 sin dispatch y fencing de sesiones sin autoridad. Pendiente conectar entrypoint autenticado, despacho remoto, renovación coordinada y validación.
 
 - [x] F23 estado agregado in-process y CLI offline transport-status sin recuperación, cancelación por run y shutdown_step con persistencia y reconciliación, distinción de recibo registrado frente a drop local. Pendiente entrypoint autenticado/IPC live, despacho remoto y pruebas.
+
+- [x] F23 canal mTLS Stop-only separado y adaptador RemoteStops: correlación exacta de intento, peer/epoch, señal local y acuse sin liberar. Pendiente orquestar sockets/challenges y recepción autenticada de ausencia, integrar con supervisor productivo y validar.
