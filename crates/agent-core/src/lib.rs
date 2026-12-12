@@ -22,6 +22,8 @@ pub mod resident;
 pub mod resilience;
 pub mod response_blocks;
 pub mod scheduler;
+#[cfg(feature = "scheduler-lab-operator")]
+pub mod scheduler_host;
 pub mod session;
 pub mod skills;
 mod tool_lifecycle;

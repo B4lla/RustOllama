@@ -1,5 +1,6 @@
 [package]
 name = "ai-daemon"
+default-run = "ai-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+linux-scheduler-notice-lab = ["ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:sqlx"]
+scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-operator"]
 f24-experiments = ["ai-persistence/f24-experiments"]
 
 [dependencies]
@@ -14,8 +17,11 @@ ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
+ai-agent-core = { path = "../../crates/agent-core", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ai-agent-core = { path = "../../crates/agent-core" }
+sqlx = { workspace = true, optional = true }
 ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", features = ["rpc-journal"] }
 fs2.workspace = true
 tempfile.workspace = true
@@ -25,7 +31,6 @@ sha2.workspace = true
 getrandom.workspace = true
 ai-gguf-format = { path = "../../crates/gguf-format" }
 ai-model-store = { path = "../../crates/model-store" }
-ai-agent-core = { path = "../../crates/agent-core" }
 ai-tool-broker = { path = "../../crates/tool-broker" }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
 
@@ -38,3 +43,8 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "ai-daemon-notice-lab"
+path = "src/bin/notice_lab.rs"
+required-features = ["linux-scheduler-notice-lab"]

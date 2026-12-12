@@ -27,7 +27,21 @@ ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
 ai-node-agent = { path = "../../bins/node-agent", optional = true }
 reqwest = { workspace = true, optional = true }
 
+chrono = { workspace = true, optional = true }
+chrono-tz = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
 [features]
+scheduler-lab-operator = ["scheduler-lab-notice-host", "scheduler-lab-calendar", "dep:tokio", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:win32job"]
+scheduler-lab-os-keyring = ["scheduler-lab-operator", "dep:keyring"]
+scheduler-lab-notice-host = ["scheduler-lab-sqlite", "dep:fs2", "dep:tempfile"]
+# Isolated F16 checkpoint experiment; never enabled by the product daemon.
+scheduler-lab-sqlite = ["dep:sqlx"]
+# Optional IANA calendar, not linked by the product daemon.
+scheduler-lab-calendar = ["dep:chrono", "dep:chrono-tz"]
 agent-history-lab = ["dep:ai-persistence"]
 agent-manual-tools-lab = ["dep:ai-workspace", "dep:ai-git-inspect"]
 agent-distributed-lab = ["dep:ai-runtime-llamacpp", "ai-runtime-llamacpp/rpc-node-control", "dep:ai-node-agent"]
@@ -37,9 +51,21 @@ skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tok
 skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]
 skill-studio-local = ["skill-studio-provider", "dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
 
+[target.'cfg(windows)'.dependencies]
+win32job = { version = "=2.0.3", optional = true }
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "scheduler-probe"
+path = "src/bin/scheduler_probe.rs"
+required-features = ["scheduler-lab-operator"]
