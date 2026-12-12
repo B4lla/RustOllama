@@ -303,13 +303,13 @@ fn collect_single(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ai_performance::experiments::campaign::{Goal, Key};
     pub(super) fn d(n: u8) -> Digest {
         [n; 32]
     }
-    pub(super) fn fixture(baseline: bool) -> (Manifest, rpc::RunReceipt, Observation) {
+    pub(crate) fn fixture(baseline: bool) -> (Manifest, rpc::RunReceipt, Observation) {
         let m = Manifest {
             key: Key {
                 scope: d(1),

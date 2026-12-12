@@ -16,6 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "f24-experiments")]
+pub mod f24;
+
 pub const MAX_RUNS: usize = 256;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
 const MARKER: &str = "reservation-intent.json";
@@ -381,6 +384,8 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         let path = entry.path();
         private_dir(&path)?;
         inspect_schedule(&path, id)?;
+        #[cfg(feature = "f24-experiments")]
+        f24::inspect(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
             continue;
         }
@@ -603,6 +608,8 @@ impl RunStore {
         let path = self.runs.join(component(id)?);
         private_dir(&path)?;
         inspect_schedule(&path, id)?;
+        #[cfg(feature = "f24-experiments")]
+        f24::inspect(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
             return Ok(RecoveryTarget::Released);
         }

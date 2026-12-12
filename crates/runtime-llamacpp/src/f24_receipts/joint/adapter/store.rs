@@ -140,7 +140,10 @@ impl<P: Physical> Host for StoreHost<P> {
         }
         // The global F20 barrier is checked and the marker persisted before
         // physical acquisition. Any subsequent error is uncertain, not NoEffect.
-        let pending = self.store.prepare(&plan).map_err(|_| StartError::Unknown)?;
+        // Reject replay of an already recorded F24 reservation, even when
+        // the earlier F20 run was fully released.
+        let pending = self.store.prepare_f24(&plan, manifest, b)
+            .map_err(|_| StartError::Unknown)?;
         if self.physical.clock() >= b.deadline
             || !self.physical.authorize_acquisition(manifest, b, pending.reviewed_plan(), allocation)
         {
