@@ -6,6 +6,9 @@ use ai_performance::{experiments::campaign::{provenance, trial::evidence::{Objec
 use ai_persistence::f24::CasScope;
 use std::io::Read;
 
+#[cfg(target_os = "linux")]
+pub mod quality;
+
 #[derive(Debug)]
 pub enum Error { Scope, Integrity, Limit, Cas(CasError) }
 impl From<CasError> for Error {

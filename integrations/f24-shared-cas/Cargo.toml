@@ -16,6 +16,9 @@ ai-model-store = { path = "../../crates/model-store", features = ["shared-cas-la
 ai-performance = { path = "../../crates/performance", features = ["sqlite-experiments"] }
 ai-persistence = { path = "../../crates/persistence", features = ["f24-experiments"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ai-persistence = { path = "../../crates/persistence", features = ["f24-distributed-recovery"] }
+
 [dev-dependencies]
 tempfile = "=3.19.1"
 tokio = { version = "=1.44.2", features = ["rt", "macros"] }

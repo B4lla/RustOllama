@@ -6,6 +6,8 @@ The daemon must open its existing `SharedCas`, resolve the real owner/workspace/
 
 References use the existing F03 Artifact namespace and an exact project scope. Retry accepts only a matching live reference with verified bytes. Retired/corrupt/missing references do not authorize a result. The bridge does not create, retire or garbage-collect other references.
 
+For Linux terminal local-quality artifacts, first obtain `Instance::f24_quality_export` (historical read only) or `Instance::f24_quality_for_publication` (live project only). Both resolve the completed SQL trial, verify the scoped Raw object, and compare the F20 terminal quality artifact with trace, placement, token count and digest. Drop the temporary Raw `Evidence` reader before borrowing the same SharedCas for `quality::publish` or `quality::read_verified`. The sealed export retains the exclusive Instance borrow throughout publication. A separate `f24-quality-<digest>` Artifact reference is checked and read back; retired projects may read but not publish, and retired references never revive. No production CAS activation or retention policy is introduced.
+
 After the F03 dependency is available, check with:
 
 ```sh
