@@ -506,3 +506,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 observación positiva Linux de cgroup2 dedicado vacío y eliminado, token de cierre local de grant consumido en registro vivo, composición exacta de recibo. Pendiente launch aislado obligatorio, propietario real de reserva, reconciliación OS tras crash y validación física.
 
 - [x] F23 propietario durable de reservas lógicas por pool F20 y concurrencia, retención tras expiración/restart, devolución atómica con recibo positivo y bloqueo de rutas legacy en modo gestionado. Pendiente aplicar límites físicos/launch obligatorio, calibración e integración F01.
+
+- [x] F23 persistencia de identidad de cgroup junto a reserva, recuperación exacta mismo boot tras fencing, memory.max host con readback, cgroup.kill acotado al grupo sellado. Pendiente propietario de launch aislado y control productivo/Windows.

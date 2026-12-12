@@ -40,6 +40,8 @@ struct Entry {
     absence: Option<Absence>,
     #[serde(default)]
     allocation: Vec<PoolBytes>,
+    #[serde(default)]
+    group: Option<super::cleanup::GroupIdentity>,
 }
 /// Explicit, independently reviewed F20 memory-pool capacity, not OS
 /// telemetry. Unified memory must use the same pool on every device.
@@ -188,6 +190,8 @@ fn validate(saved: &Saved) -> Result<(), Error> {
     for (i, entry) in saved.entries.iter().enumerate() {
         let p = entry.participant;
         if p.expires_at == 0 || attempt(stop_intent(p)).is_err()
+            || entry.group.as_ref().is_some_and(|g| !g.valid() || g.participant() != p
+                || saved.entries[..i].iter().any(|old| old.group.as_ref().is_some_and(|x| x.path() == g.path())))
             || entry.absence.is_some_and(|a| !receipt_matches(p, a))
             || saved.entries[..i].iter().any(|old| {
                 old.participant.fence == p.fence
@@ -197,7 +201,7 @@ fn validate(saved: &Saved) -> Result<(), Error> {
     }
     if saved.policy.is_some() {
         reservation_status(saved)?;
-    } else if saved.entries.iter().any(|e| !e.allocation.is_empty()) {
+    } else if saved.entries.iter().any(|e| !e.allocation.is_empty() || e.group.is_some()) {
         return Err(Error::Integrity);
     }
     Ok(())
@@ -319,6 +323,20 @@ impl Store {
     /// lease still holds its budget until a positive receipt is committed.
     pub fn reserve(&mut self, participant: Participant, allocation: Vec<PoolBytes>,
         now: u64) -> Result<(), Error> {
+        self.reserve_inner(participant, allocation, None, now)
+    }
+
+    /// Persist the exact reviewed group with the reservation before any
+    /// launch effects. No path reuse, even after positive release.
+    pub fn reserve_group(&mut self, participant: Participant, allocation: Vec<PoolBytes>,
+        group: &super::cleanup::OwnedGroup, now: u64) -> Result<(), Error> {
+        let identity = group.identity();
+        if identity.participant() != participant { return Err(Error::Binding); }
+        self.reserve_inner(participant, allocation, Some(identity), now)
+    }
+
+    fn reserve_inner(&mut self, participant: Participant, allocation: Vec<PoolBytes>,
+        group: Option<super::cleanup::GroupIdentity>, now: u64) -> Result<(), Error> {
         self.healthy()?;
         if self.recovering { return Err(Error::Recovery); }
         if self.saved.policy.is_none() || now >= participant.expires_at || !valid_pools(&allocation) {
@@ -326,7 +344,7 @@ impl Store {
         }
         if self.saved.entries.len() >= MAX_ENTRIES { return Err(Error::Capacity); }
         let mut next = self.saved.clone();
-        next.entries.push(Entry { participant, absence: None, allocation });
+        next.entries.push(Entry { participant, absence: None, allocation, group });
         self.commit(next)
     }
 
@@ -337,7 +355,7 @@ impl Store {
         if self.saved.entries.len() >= MAX_ENTRIES { return Err(Error::Capacity); }
         let mut next = self.saved.clone();
         if self.saved.policy.is_some() { return Err(Error::Binding); }
-        next.entries.push(Entry { participant, absence: None, allocation: Vec::new() });
+        next.entries.push(Entry { participant, absence: None, allocation: Vec::new(), group: None });
         self.commit(next)
     }
 
@@ -388,6 +406,13 @@ impl Store {
             .map_err(|_| Error::Binding)?;
         self.record_inner(participant, absence)?;
         Ok(absence)
+    }
+
+    pub fn unresolved_group(&self, participant: Participant) -> Result<Option<&super::cleanup::GroupIdentity>, Error> {
+        self.healthy()?;
+        let entry = self.saved.entries.iter().find(|e| e.participant == participant && e.absence.is_none())
+            .ok_or(Error::Binding)?;
+        Ok(entry.group.as_ref())
     }
 
     pub fn unresolved(&self) -> Result<Vec<Participant>, Error> {
