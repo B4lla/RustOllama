@@ -7,9 +7,11 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+tool-scope = ["dep:ai-tool-broker"]
 f24-experiments = ["dep:ai-performance"]
 
 [dependencies]
+ai-tool-broker = { path = "../tool-broker", optional = true }
 ai-performance = { path = "../performance", features = ["sqlite-experiments"], optional = true }
 ai-domain = { path = "../domain" }
 sqlx.workspace = true

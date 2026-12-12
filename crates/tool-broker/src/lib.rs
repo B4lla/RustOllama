@@ -1,5 +1,6 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
 pub mod connectors;
+pub mod schema;
 pub mod toolset;
 pub mod web_policy;
 
@@ -30,6 +31,16 @@ pub enum Decision {
     Deny,
     Ask,
     Allow,
+}
+
+/// Combine independently authoritative restrictions. Deny dominates Ask,
+/// which dominates Allow. A missing grant must be represented as Deny.
+pub fn restrict(left: Decision, right: Decision) -> Decision {
+    match (left, right) {
+        (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
+        (Decision::Ask, _) | (_, Decision::Ask) => Decision::Ask,
+        _ => Decision::Allow,
+    }
 }
 
 /// The trusted tool adapter must hash canonical arguments, target, preconditions,
@@ -100,11 +111,7 @@ impl Policy {
             {
                 continue;
             }
-            result = Some(match (result, rule.decision) {
-                (_, Decision::Deny) | (Some(Decision::Deny), _) => Decision::Deny,
-                (_, Decision::Ask) | (Some(Decision::Ask), _) => Decision::Ask,
-                _ => Decision::Allow,
-            });
+            result = Some(result.map_or(rule.decision, |previous| restrict(previous, rule.decision)));
         }
         result.unwrap_or(Decision::Deny)
     }

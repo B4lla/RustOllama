@@ -131,3 +131,37 @@ async fn explicit_v7_upgrade_preserves_unscoped_session() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[cfg(feature = "tool-scope")]
+#[tokio::test]
+async fn tool_scope_rejects_wrong_owner_project_and_deleted_chat() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let workspace = WorkspaceId::parse("workspace")?;
+    let project = ProjectId::parse("project")?;
+    let chat = ConversationId::parse("chat")?;
+    db.bind_local_owner(42, &owner).await?;
+    db.create_workspace(42, &workspace).await?;
+    db.create_project(42, &project, &workspace).await?;
+    db.create_conversation(42, &chat, 100).await?;
+    assert!(db.live_tool_scope(42, &chat).await?.is_none());
+    db.bind_conversation_project(42, &chat, &project).await?;
+    let scope = db.live_tool_scope(42, &chat).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(scope.owner, owner);
+    assert_eq!(scope.workspace, workspace);
+    assert_eq!(scope.project.as_ref(), Some(&project));
+    assert_eq!(scope.conversation.as_ref(), Some(&chat));
+    db.verify_live_tool_scope(42, &scope).await?;
+    assert!(db.verify_live_tool_scope(43, &scope).await.is_err());
+    let mut forged = scope.clone();
+    forged.project = Some(ProjectId::parse("other")?);
+    assert!(db.verify_live_tool_scope(42, &forged).await.is_err());
+    forged = scope.clone();
+    forged.owner = OwnerId::parse("other")?;
+    assert!(db.verify_live_tool_scope(42, &forged).await.is_err());
+    db.delete_conversation(42, &chat, 101).await?;
+    assert!(db.verify_live_tool_scope(42, &scope).await.is_err());
+    db.close().await;
+    Ok(())
+}

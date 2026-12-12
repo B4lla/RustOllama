@@ -181,6 +181,7 @@ version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-performance",
+ "ai-tool-broker",
  "fs2",
  "serde",
  "serde_json",
@@ -254,7 +255,12 @@ name = "ai-tool-broker"
 version = "0.0.52"
 dependencies = [
  "ai-domain",
+ "serde",
+ "serde_json",
  "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
