@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 default = []
+rpc-mtls = ["rpc-transport", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 f24-experiments = ["dep:ai-performance"]
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 rpc-node-control = ["rpc-journal", "dep:ai-node-agent"]
@@ -16,10 +17,12 @@ rpc-transport = ["tokio/net", "dep:serde"]
 rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
 
 [dependencies]
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 ai-performance = { path = "../performance", optional = true }
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
-ai-node-agent = { path = "../../bins/node-agent", optional = true }
+ai-node-agent = { package = "ai-node-contracts", path = "../node-contracts", optional = true }
 serde_json.workspace = true
 serde = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }
@@ -37,6 +40,14 @@ path = "src/main.rs"
 name = "rpc-journal-inspect"
 path = "src/bin/rpc-journal-inspect.rs"
 required-features = ["rpc-journal"]
+
+[dev-dependencies]
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
+
+[[bin]]
+name = "rpc-network-inspect"
+path = "src/bin/rpc-network-inspect.rs"
+required-features = ["rpc-transport"]
 
 [lints]
 workspace = true

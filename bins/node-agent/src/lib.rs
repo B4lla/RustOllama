@@ -4,3 +4,10 @@ pub mod inventory;
 pub mod supervisor;
 
 pub mod resources;
+
+#[cfg(feature = "rpc-transport-host")]
+pub mod transport;
+#[cfg(all(target_os = "linux", feature = "rpc-transport-host"))]
+pub mod transport_monitor;
+#[cfg(feature = "remote-workspace-lab")]
+pub mod remote_runner;

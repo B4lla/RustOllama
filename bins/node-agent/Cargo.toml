@@ -9,6 +9,18 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+rpc-transport-host = ["dep:ai-runtime-llamacpp", "dep:tokio"]
+remote-workspace-lab = ["dep:ai-agent-core", "dep:ai-domain", "dep:ai-tool-broker", "dep:ai-workspace"]
+
 [dependencies]
+ai-node-contracts = { path = "../../crates/node-contracts" }
+ai-agent-core = { path = "../../crates/agent-core", optional = true }
+ai-domain = { path = "../../crates/domain", optional = true }
+ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
+ai-workspace = { path = "../../crates/workspace", optional = true }
+ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", optional = true, features = ["rpc-mtls", "rpc-journal"] }
+tokio = { workspace = true, optional = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
