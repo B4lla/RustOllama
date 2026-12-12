@@ -3167,6 +3167,62 @@ mod trial_supervisor_tests {
         Ok(())
     }
     #[tokio::test]
+    async fn rejected_correlated_start_ack_stops_and_persists_ticket() -> Result<(), String> {
+        use std::{cell::Cell, rc::Rc};
+
+        struct RuntimeWithStop(Rc<Cell<Option<ad::Ticket>>>);
+        impl ad::Adapter for RuntimeWithStop {
+            fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
+                Ok(ad::Ticket { step, reservation, execution: d(151) })
+            }
+            fn poll(&mut self, _: ad::Ticket) -> ad::Poll { ad::Poll::Unknown }
+            fn request_stop(&mut self, ticket: ad::Ticket) { self.0.set(Some(ticket)); }
+        }
+        struct RejectAck;
+        impl tr::Authority for RejectAck {
+            fn global_ready(&mut self, _: Digest, _: Digest) -> bool { true }
+            fn authorize(&mut self, _: &tr::Plan, _: tr::Route, _: Digest) -> bool { true }
+            fn started(&mut self, _: &tr::Record, _: ad::Ticket) -> bool { false }
+            fn no_effect(&mut self, _: &tr::Record) -> Option<Digest> { None }
+            fn finished(&mut self, _: &tr::Record, _: ad::Ticket, _: &col::Raw, _: Digest)
+                -> Option<Digest> { None }
+            fn cleanup(&mut self, _: &tr::Record, _: Digest, _: Digest) -> bool { false }
+        }
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let plan = plan(&run);
+        let expected = ad::Ticket {
+            step: plan.step,
+            reservation: plan.digest().map_err(|e| format!("{e:?}"))?,
+            execution: d(151),
+        };
+        let j = tr::Journal::new(p.clone(), m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
+        let stopped = Rc::new(Cell::new(None));
+        let mut sup = tr::Supervisor::new(
+            j, run, RuntimeWithStop(Rc::clone(&stopped)), d(92), d(141),
+        ).map_err(|e| format!("{e:?}"))?;
+        let mut l = ledger()?;
+        assert_eq!(
+            sup.start(&mut l, &c, &s, m, plan, &mut RejectAck, 100, 20).await,
+            Err(tr::Error::Uncertain)
+        );
+        assert_eq!(stopped.get(), Some(expected));
+        assert_eq!(l.available(1), Ok(30));
+        assert_eq!(sup.campaign().state(), w::State::Unknown);
+        let inspect = tr::Journal::new(p, m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
+        let rows = inspect.unresolved().await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, tr::State::Unknown);
+        assert_eq!(rows[0].execution, Some(expected.execution));
+        assert_eq!(rows[0].reservation, expected.reservation);
+        assert!(sup.raw().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trial_supervisor_unknown_start_keeps_reservation() -> Result<(), String> {
         let p = pool().await?;
         let m = manifest(Goal::Speed);

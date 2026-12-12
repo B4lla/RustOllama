@@ -39,6 +39,7 @@ pub trait Adapter {
         step: runner::Step,
         reservation: Digest,
         _allocation: &crate::planning::ActiveAllocation<'_>,
+        _deadline: u64,
     ) -> Result<Ticket, StartError> {
         self.start(step, reservation)
     }

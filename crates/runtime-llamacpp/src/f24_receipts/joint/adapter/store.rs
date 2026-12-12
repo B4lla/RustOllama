@@ -37,6 +37,12 @@ pub trait Physical: HostAuthority {
     fn plan(
         &mut self, manifest: Manifest, step: Step, reservation: Digest,
     ) -> Result<Reviewed, StartError>;
+    /// Authenticate the exact review and live global F24/F21 grant before
+    /// acquisition, both before and after the durable marker is written.
+    fn authorize_acquisition(
+        &mut self, manifest: Manifest, binding: Binding, plan: &ReviewedPlan,
+        allocation: &ActiveAllocation<'_>,
+    ) -> bool;
     fn acquire(
         &mut self, pending: &PendingRun<'_>, allocation: &ActiveAllocation<'_>,
     ) -> Result<Acquired, DispatchUnconfirmed>;
@@ -104,6 +110,7 @@ impl<P: Physical> Host for StoreHost<P> {
         step: Step,
         reservation: Digest,
         allocation: &ActiveAllocation<'_>,
+        deadline: u64,
         accept: impl FnOnce(Ticket) -> bool,
     ) -> Result<JointLayer, StartError> {
         let reviewed = self.physical.plan(manifest, step, reservation)?;
@@ -117,14 +124,20 @@ impl<P: Physical> Host for StoreHost<P> {
             || plan.is_local() || workload.model != manifest.key.model
             || workload.runtime_revision != manifest.key.runtime
             || workload.configuration != step.work
-            || policy.run_deadline > b.deadline || now >= b.deadline
+            || policy.run_deadline > b.deadline || b.deadline > deadline || now >= b.deadline
             || !exact_allocation(allocation, plan.allocations())
+            || !self.physical.authorize_acquisition(manifest, b, &plan, allocation)
         {
             return Err(StartError::NoEffect);
         }
         // The global F20 barrier is checked and the marker persisted before
         // physical acquisition. Any subsequent error is uncertain, not NoEffect.
         let pending = self.store.prepare(&plan).map_err(|_| StartError::Unknown)?;
+        if self.physical.clock() >= b.deadline
+            || !self.physical.authorize_acquisition(manifest, b, pending.reviewed_plan(), allocation)
+        {
+            return Err(StartError::Unknown);
+        }
         let acquired = self.physical.acquire(&pending, allocation)
             .map_err(|_| StartError::Unknown)?;
         let now = self.physical.clock();
@@ -171,6 +184,9 @@ mod tests {
             .map_err(|e| format!("{e:?}"))?;
         assert!(ledger.active_allocation(7, &demands).is_err());
         ledger.reserve(7, &demands).map_err(|e| format!("{e:?}"))?;
+        let mut wrong = demands;
+        wrong[0].kv += 1;
+        assert!(ledger.active_allocation(7, &wrong).is_err());
         let mut nodes = vec![
             NodeAllocation { node: 1, peer_epoch: 1, peer_evidence: [1; 32], pools: vec![(1, 25)] },
             NodeAllocation { node: 2, peer_epoch: 1, peer_evidence: [2; 32], pools: vec![(2, 35)] },

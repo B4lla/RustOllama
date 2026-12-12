@@ -858,7 +858,9 @@ impl<A: Adapter> Supervisor<A> {
             return Err(Error::Unauthorized);
         }
         let start = match ledger.active_allocation(r.plan.job, &r.plan.ledger_demands()) {
-            Ok(allocation) => self.adapter.start_reserved(r.plan.step, reservation, &allocation),
+            Ok(allocation) => self.adapter.start_reserved(
+                r.plan.step, reservation, &allocation, r.plan.deadline,
+            ),
             Err(_) => Err(adapter::StartError::Unknown),
         };
         match start {
@@ -872,10 +874,28 @@ impl<A: Adapter> Supervisor<A> {
                 let next = r.transition(State::Running, Some(t.execution), None, None)?;
                 // Retain the actual ticket even if the durable acknowledgement fails.
                 self.active = Some(next.clone());
-                self.journal.replace(&r, &next).await?;
+                if let Err(e) = self.journal.replace(&r, &next).await {
+                    self.adapter.request_stop(t);
+                    self.campaign.cancel().map_err(Error::Runner)?;
+                    return Err(e);
+                }
                 self.seen.insert(t.execution);
                 self.uncertain = false;
                 Ok(t)
+            }
+            Ok(t)
+                if t.step == r.plan.step && t.reservation == reservation
+                    && super::present(t.execution) && !self.seen.contains(&t.execution) =>
+            {
+                // A correlated but unauthorized ACK may already have caused
+                // physical effects. Keep the actual ticket for reconciliation
+                // and stop it; never release the accounting reservation here.
+                self.adapter.request_stop(t);
+                self.campaign.cancel().map_err(Error::Runner)?;
+                let next = r.transition(State::Unknown, Some(t.execution), None, None)?;
+                self.active = Some(next.clone());
+                self.journal.replace(&r, &next).await?;
+                Err(Error::Uncertain)
             }
             Err(adapter::StartError::NoEffect) => {
                 self.campaign.cancel().map_err(Error::Runner)?;

@@ -61,11 +61,14 @@ pub trait Host: HostAuthority {
         step: Step,
         reservation: Digest,
         _allocation: &ActiveAllocation<'_>,
+        deadline: u64,
         accept: impl FnOnce(Ticket) -> bool,
     ) -> Result<JointLayer, StartError>
     where Self: Sized {
         let p = self.prepare(manifest, step, reservation)?;
-        if !accept(p.binding.ticket) { return Err(StartError::NoEffect); }
+        if !accept(p.binding.ticket) || p.binding.deadline > deadline {
+            return Err(StartError::NoEffect);
+        }
         let now = self.clock();
         JointLayer::begin(&p.root, manifest, p.binding, p.spec, now, self)
             .map_err(|_| StartError::Unknown)
@@ -135,7 +138,7 @@ impl<H: Host, B: Adapter> LayerAdapter<H, B> {
 impl<H: Host, B: Adapter> Core<H, B> {
     fn start(
         &mut self, step: Step, reservation: Digest,
-        allocation: Option<&ActiveAllocation<'_>>,
+        allocation: Option<(&ActiveAllocation<'_>, u64)>,
     ) -> Result<Ticket, StartError> {
         if self.blocked || self.active.is_some() {
             return Err(StartError::Unknown);
@@ -165,7 +168,7 @@ impl<H: Host, B: Adapter> Core<H, B> {
         // Baseline uses its independent stable adapter, never the joint path.
         let active = if baseline {
             let started = match allocation {
-                Some(a) => self.baseline.start_reserved(step, reservation, a),
+                Some((a, deadline)) => self.baseline.start_reserved(step, reservation, a, deadline),
                 None => self.baseline.start(step, reservation),
             };
             match started {
@@ -176,14 +179,14 @@ impl<H: Host, B: Adapter> Core<H, B> {
                 }
                 Err(StartError::NoEffect) => return Err(StartError::NoEffect),
             }
-        } else if let Some(allocation) = allocation {
+        } else if let Some((allocation, deadline)) = allocation {
             let executions = &self.executions;
             let accept = |t: Ticket| {
                 t.step == step && t.reservation == reservation
                     && present(t.execution) && t.execution != reservation
                     && !executions.contains(&t.execution)
             };
-            match self.host.begin_reserved(self.manifest, step, reservation, allocation, accept) {
+            match self.host.begin_reserved(self.manifest, step, reservation, allocation, deadline, accept) {
                 Ok(run) => Active::Joint(Box::new(run)),
                 Err(e) => {
                     self.blocked = e == StartError::Unknown;
@@ -334,9 +337,10 @@ impl<H: Host, B: Adapter> Adapter for LayerAdapter<H, B> {
     }
     fn start_reserved(
         &mut self, step: Step, reservation: Digest, allocation: &ActiveAllocation<'_>,
+        deadline: u64,
     ) -> Result<Ticket, StartError> {
         self.core.lock().map_err(|_| StartError::Unknown)?
-            .start(step, reservation, Some(allocation))
+            .start(step, reservation, Some((allocation, deadline)))
     }
     fn poll(&mut self, ticket: Ticket) -> Poll {
         match self.core.lock() {
