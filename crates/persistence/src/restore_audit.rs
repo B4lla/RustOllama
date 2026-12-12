@@ -111,6 +111,13 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     if schedules != 0 {
         return Err(StoreError::RestoreAuditUnavailable);
     }
+    // Until logical CAS history is reconciled with physical CAS and tombstones,
+    // a nonempty ledger cannot be declared equivalent by this fixture audit.
+    let cas: i64 = sqlx::query_scalar(include_str!("../queries/cas_snapshot_blocked.sql"))
+        .fetch_one(&mut *tx).await?;
+    if cas != 0 {
+        return Err(StoreError::RestoreAuditUnavailable);
+    }
     let binding: (i64, String) =
         sqlx::query_as("SELECT linux_uid,owner_id FROM local_owner WHERE singleton=1")
             .fetch_optional(&mut *tx)

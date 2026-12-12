@@ -5,7 +5,7 @@ use sqlx::{
 };
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 13] = [
+const MIGRATIONS: [&str; 14] = [
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"),
@@ -19,6 +19,7 @@ const MIGRATIONS: [&str; 13] = [
     include_str!("../migrations/0011_maintenance_history.sql"),
     include_str!("../migrations/0012_maintenance_windows.sql"),
     include_str!("../migrations/0013_maintenance_cancel_reason.sql"),
+    include_str!("../migrations/0014_scoped_cas.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -58,7 +59,7 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..13 {
+    for version in 1..14 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(
@@ -67,7 +68,7 @@ async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 13);
+        assert_eq!(db.status().await?.schema_version, 14);
         assert_eq!(
             db.resolve_setting(&Scope::Global, SettingKey::Language)
                 .await?,
@@ -156,5 +157,21 @@ async fn v12_cancellation_is_not_relabelled_on_upgrade() -> TestResult {
     assert_eq!(db.check_cancel_reason(&id).await?, Some(CheckCancelReason::Operator));
     db.close().await;
     Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v14_collision_rolls_back_without_changing_v13() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 13).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE cas_ref(sentinel TEXT)").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let partial: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name='cas_blob'").fetch_one(&pool).await?;
+    assert_eq!((version, partial), (13, 0));
+    pool.close().await;
     Ok(())
 }
