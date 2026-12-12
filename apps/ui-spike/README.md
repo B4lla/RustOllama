@@ -608,4 +608,8 @@ In Library, Read workspace catalog, poll, select next/previous item, then Read s
 
 ## Reviewed browser source (integrated F11)
 
-Both candidates support `--browser-review ABSOLUTE_RECEIPT SHA256` after planning/service review and before offline DB, project scheduler and diagnostic arguments. In Browser, explicitly Read and Poll. The existing F11 parser validates the digest, and the worker projects at most 16 inert source lines. No network request, model grant or authenticated origin is implied. The UI-specific F01/F16 integration remains in place.
+Both candidates support `--browser-review ABSOLUTE_RECEIPT SHA256` after planning/service review and before offline DB, project scheduler and diagnostic arguments. In Browser, explicitly Read and Poll. The existing F11 parser validates the digest, and the worker projects at most 16 inert source lines per page. Previous/next reread and verify the same receipt digest. No network request, model grant or authenticated origin is implied. The UI-specific F01/F16 integration remains in place.
+
+### Local host resources (PR #31)
+
+Enable `local-resources` in either native candidate. On Cluster or Performance, choose Measure this computer and Poll. The existing node contracts collect two observations approximately 250 ms apart. CPU busy and interface rates are aggregate host counters; memory limits are only visible cgroup limits. Unknown values remain unknown; Windows OS/architecture/logical parallelism and x86 CPU features are available through the existing inventory, while memory/network counters lack a Windows adapter. No active network probe, automatic refresh, remote registration, reservation, placement or execution. Results are separate from synthetic cluster examples. No compilation or tests performed.

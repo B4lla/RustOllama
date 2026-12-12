@@ -18,8 +18,10 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 - [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
 - [ ] #11 / #24 / #18: account lifecycle and official provider authentication, selection, sessions, streaming/cancellation with credential broker; no direct secrets in UI.
 - [ ] #23 / #13: marketplace install/approval and OAuth/MCP sidecar, typed tool dispatch, download queue and F03 CAS.
-- [ ] #14 / #29 / #27: node registration, transports, workspace sync, resource telemetry, scheduling and Intel diagnostics.
-- [ ] #16: browser lifecycle / policy / actual WebView, not offline examples.
+- [x] #14 / #29 / #27: explicit local host inventory and CPU/network rate observations in Cluster/Performance; shared node contracts, no synthetic resource claims.
+- [ ] #14 / #29 / #27: authenticated remote node registration, live telemetry, placement, workspace sync and Intel accelerator/runtime adapters in UI.
+- [x] #16: F11 reviewed source receipt parser and bounded previous/next page navigation in Browser (digest checked on every read).
+- [ ] #16: live authenticated browser lifecycle, actual WebView, navigation, model-context consent and policy-bound transport.
 - [ ] #25 / #30: runtime/performance experiments and model execution status with physical receipts; no synthetic success.
 - [ ] Context/subagents: authenticated ledger, compact/resume and actual supervisor dispatch; no duplicate ledger.
 - [ ] Terminal / editor / Git: authorized write and command paths with review and receipts; no automatic commit/push.
@@ -67,3 +69,17 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -
 - Regression code covers catalog page boundaries, unknown workspace, inherited project preference, stale selection and one-shot appearance; not executed.
 - Merged #30 head `84e70848fadd57eb6898882b69912b8c93fed2f1` into the UI branch via two-parent merge `9d8fac224854c5df096b1548c3697b6f92f363af`: exact tree delta 103 base paths, no overlap with 86 UI paths, union verified. Node contracts, transport, workspace sync and Intel runtime code now available to future UI wiring, not yet exposed in UI. Source branch unchanged.
 - Live IPC blocker verified at this base: crates/ipc/src/control.rs exposes only Ping, Status, OwnerSummary and ReplayNext diagnostic operations. Product catalog/history/preferences, scheduler and runtime requests require a separate authenticated contract and daemon dispatch; no pretending diagnostic capabilities are product APIs. Reconcile with #1/#13/#18 and avoid a second write authority. Windows integration remains open.
+
+## F11 reconciliation and local resource observation
+- Merged #30 head `4bec9fd03a8c6002ecf6244c2ade25d66bb1d3dc` through `e799505`: 154 changed base paths, 69 identical overlapping paths, 12 divergent overlaps reconciled and 73 nonoverlapping paths imported. Preserved scheduler/catalog/preference changes, added BrowserSessionScope export and browser review module/startup wiring, retained the newer upstream browser backend. Tree delta checked statically, not compiled.
+- Both native candidates forward opt-in `local-resources`. Cluster/Performance exposes Measure this computer / Poll / Cancel. Reuses `ai-node-contracts::inventory::local_inventory`, `resources::observe` and `resources::delta`; two local observations separated by about 250 ms, cancellation between sleep steps, bounded display of 16 interface rates. No background polling, remote network requests, hardware reservation, placement, or process start. Linux memory/cgroup/aggregate CPU/network supported by existing contract; Windows reports unsupported observations as unknown (OS/arch/logical parallelism and x86 feature detection remain available). No GPU/NPU adapter or hidden-limit guarantee.
+- Browser receipt review uses the existing F11 parser and exact configured SHA-256 for each independent page. Previous/next are revision-bound, page size 16; mutated receipt rejected. No URL fetch, executable HTML, authenticated origin or model-context grant. `--browser-review <absolute-receipt> <sha256>` comes after planning/service review, before offline DB, scheduler and diagnostic suffixes.
+- Written regressions for explicit local read, cancellation, stale completion and receipt paging/digest changes; not executed. Product IPC for remote nodes and live browser remains pending.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features local-resources local_resources
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features local-resources service_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml browser_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features local-resources -- /absolute/fixtures
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features local-resources -- /absolute/fixtures
+```
