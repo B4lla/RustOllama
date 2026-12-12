@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 f24-experiments = ["ai-persistence/f24-experiments", "dep:getrandom"]
+f24-distributed-recovery = ["f24-experiments", "ai-persistence/f24-distributed-recovery"]
 
 [dependencies]
 getrandom = { workspace = true, optional = true }

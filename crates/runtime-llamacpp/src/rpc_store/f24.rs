@@ -12,6 +12,7 @@ use sha2::{Digest as _, Sha256};
 pub mod leases;
 
 pub mod evidence;
+pub mod inventory;
 
 const FILE: &str = "f24-binding.json";
 
@@ -148,7 +149,7 @@ pub struct RecoveryKey {
     pub deadline: u64,
 }
 impl RecoveryKey {
-    fn matches(&self, record: &Correlation) -> bool {
+    pub fn matches(&self, record: &Correlation) -> bool {
         self.manifest == record.manifest && self.step == record.step
             && self.reservation == record.reservation && self.job == record.id.job
             && self.execution.is_none_or(|e| e == record.execution)

@@ -1,6 +1,8 @@
 //! Owner-scoped F24 SQL recovery over the existing F20 admission lock.
 //! Explicit trusted in-process operation. No automatic startup, IPC, or launch.
 use super::{Error as MetadataError, Instance, present, trial};
+pub mod audit;
+
 use ai_domain::ProjectId;
 use ai_performance::{experiments::campaign::Kind, transport::Digest};
 use ai_runtime_llamacpp::{

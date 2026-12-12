@@ -11,6 +11,20 @@ pub async fn recover(db: &mut Instance) {
         eprintln!("F24 disabled: boot identity unavailable");
         return;
     }
+    #[cfg(feature = "f24-distributed-recovery")]
+    {
+        match db.audit_f24_distributed_startup(uid, boot).await {
+            Ok(audit) => eprintln!(
+                "F24 disabled: records_clear={} unresolved_admissions={} unresolved_trials={} physical_attempts={} bound_pending={} bound_released={} missing_binding={} orphan_pending={} unknown_scope={} other_pending={} other_trials={}",
+                audit.records_clear(), audit.metadata.unresolved_admissions,
+                audit.metadata.unresolved_trials, audit.physical_attempts, audit.bound_pending,
+                audit.bound_released, audit.missing_binding, audit.orphan_pending,
+                audit.unknown_scope, audit.other_pending, audit.other_trials,
+            ),
+            Err(_) => eprintln!("F24 disabled: joint SQL/F20 recovery audit unavailable or inconsistent"),
+        }
+    }
+    #[cfg(not(feature = "f24-distributed-recovery"))]
     match db.recover_f24_metadata(uid, boot).await {
         Ok(report) => {
             // Metadata recovery is necessary but never sufficient for launch.
