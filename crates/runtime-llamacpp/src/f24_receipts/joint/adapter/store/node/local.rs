@@ -4,7 +4,7 @@
 //! remain the trusted backend. No duplicated accounting or fake telemetry.
 use super::*;
 use crate::rpc_store::f24::linux_cgroup::{
-    Root, LocalAbsence, launcher::{Launcher, Review, ram, telemetry::Sample},
+    Root, LocalAbsence, launcher::{Launcher, Review, ram, quality, telemetry::Sample},
 };
 use std::{path::PathBuf, process::Child};
 
@@ -43,6 +43,10 @@ pub trait Backend: NodeService {
     /// by the caller of the orchestration handle.
     fn local_inference_request(&mut self, _b: Binding, _view: &View) -> Option<InferenceRequest> { None }
     fn accept_inference(&mut self, _b: Binding, _proof: &InferenceEvidence, _output: &str) -> bool { false }
+    /// Explicit exact-output lab corpus, independently approved before any
+    /// physical acquisition. Default deny. No candidate-derived answer hash.
+    fn reviewed_quality(&mut self, _m: Manifest, _step: Step) -> Option<quality::Review> { None }
+    fn accept_quality(&mut self, _b: Binding, _quality: Quality) -> bool { false }
     /// Physical local reservation authority (not F21 Ledger release).
     /// Must be idempotent and authenticate the exact kernel-backed proof.
     fn release_local(&mut self, b: Binding, proof: &LocalAbsence) -> Option<Digest>;
@@ -54,6 +58,8 @@ struct Attempt {
     child: Option<Child>,
     sample: Option<Sample>,
     model_io: IoState,
+    quality_review: quality::Review,
+    quality: Option<quality::Accepted>,
     deferred_ready: Option<crate::rpc_supervisor::Ready>,
     stopping: bool,
     absence: Option<Absence>,
@@ -63,13 +69,14 @@ struct Attempt {
 pub struct LocalService<S> {
     root: PathBuf,
     backend: S,
+    reviewed_quality: Option<(Binding, quality::Review)>,
     active: Option<Attempt>,
 }
 impl<S: Backend> LocalService<S> {
     /// Explicit operator configuration; root must be a dedicated subtree.
     /// No default path, directory creation, elevation or background service.
     pub fn new(root: PathBuf, backend: S) -> Self {
-        Self { root, backend, active: None }
+        Self { root, backend, reviewed_quality: None, active: None }
     }
 
     fn local_stop(&mut self, b: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed> {
@@ -142,7 +149,9 @@ impl<S: Backend> HostAuthority for LocalService<S> {
                 view.nodes.iter().any(|n| n.participant == a.launcher.participant()
                     && n.state == NodeState::Absent && n.absence == Some(absence)))
         { return false; }
-        if !self.backend.verify_terminal(m, b, view, r, q, o) { return false; }
+        if !a.quality.is_some_and(|proof| proof.matches_completion(b, r, q)
+            && o.quality_evidence == proof.quality().evidence && o.quality_passed)
+            || !self.backend.verify_terminal(m, b, view, r, q, o) { return false; }
         a.terminal = true;
         true
     }
@@ -153,18 +162,26 @@ impl<S: Backend> NodeService for LocalService<S> {
         if self.active.as_ref().is_some_and(|a| !a.terminal) {
             return Err(StartError::Unknown);
         }
+        self.reviewed_quality = None;
         let reviewed = self.backend.plan(m, step, reservation)?;
+        let quality = self.backend.reviewed_quality(m, step).ok_or(StartError::NoEffect)?;
+        if !quality.matches(m, step, reviewed.policy.quality_policy) {
+            return Err(StartError::NoEffect);
+        }
         // This lab service only enforces host RAM for CPU placements. GPU
         // and shared accelerator pools need a separate physical authority.
         if !ram::cpu_only(&reviewed.plan) { return Err(StartError::NoEffect); }
         // Read-only preflight; root privileges are never acquired here.
         Root::open(&self.root).map_err(|_| StartError::NoEffect)?;
         self.active = None;
+        self.reviewed_quality = Some((reviewed.binding, quality));
         Ok(reviewed)
     }
     fn authorize_acquisition(&mut self, m: Manifest, b: Binding, plan: &ReviewedPlan,
         allocation: &ActiveAllocation<'_>) -> bool {
-        self.active.is_none() && ram::approved_budget(plan, allocation).is_ok()
+        self.active.is_none() && self.reviewed_quality.as_ref().is_some_and(|(binding, q)|
+            *binding == b && q.matches(m, b.ticket.step, m.quality_corpus))
+            && ram::approved_budget(plan, allocation).is_ok()
             && self.backend.authorize_acquisition(m, b, plan, allocation)
     }
     fn acquire_local(&mut self, b: Binding, pending: &PendingRun<'_>,
@@ -174,6 +191,8 @@ impl<S: Backend> NodeService for LocalService<S> {
         }
         ram::approved_budget(pending.reviewed_plan(), allocation)
             .map_err(|_| DispatchUnconfirmed)?;
+        let (binding, quality_review) = self.reviewed_quality.take().ok_or(DispatchUnconfirmed)?;
+        if binding != b { return Err(DispatchUnconfirmed); }
         let review = self.backend.reviewed_local_launch(b, pending).ok_or(DispatchUnconfirmed)?;
         review.check().map_err(|_| DispatchUnconfirmed)?;
         let model = self.backend.reviewed_local_model(b, pending).ok_or(DispatchUnconfirmed)?;
@@ -190,7 +209,7 @@ impl<S: Backend> NodeService for LocalService<S> {
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
         let launcher = Launcher::prepare_reviewed_cpu(target, root, review, pending, allocation, model)
             .map_err(|_| DispatchUnconfirmed)?;
-        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), deferred_ready: None, stopping: false,
+        self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), quality_review, quality: None, deferred_ready: None, stopping: false,
             absence: None, terminal: false });
         Ok((peer, receipt))
     }
@@ -287,8 +306,11 @@ impl<S: Backend> NodeService for LocalService<S> {
             }
         }
         // Completion cannot bypass the explicitly authorized inference path.
-        if matches!(&event, Some(HostEvent::Completion { .. })) && !a.model_io.measured() {
-            return Err(DispatchUnconfirmed);
+        if let Some(HostEvent::Completion { receipt, quality }) = &event {
+            if !a.model_io.measured() || !a.quality.is_some_and(|q|
+                q.matches_completion(b, receipt, *quality)) {
+                return Err(DispatchUnconfirmed);
+            }
         }
         // Backend is not allowed to bypass local kernel proof with a generic
         // absence. Ready, telemetry, placement and quality remain independent.

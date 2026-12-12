@@ -221,6 +221,14 @@ impl<S: Backend> LocalService<S> {
                 if !self.backend.accept_inference(b, &proof, &output) {
                     return Err(JointError::Unauthorized);
                 }
+                let quality = a.launcher.accept_quality(&a.quality_review, &proof, &output)
+                    .map_err(|_| JointError::Unauthorized)?;
+                // Backend receives the actual proof digest before it may
+                // submit the F20 Completion event.
+                if !self.backend.accept_quality(b, quality.quality()) {
+                    return Err(JointError::Unauthorized);
+                }
+                a.quality = Some(quality);
                 a.model_io.measured = true;
                 Progress::Measured
             }

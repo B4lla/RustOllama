@@ -10,6 +10,7 @@ use std::{
 
 pub mod telemetry;
 pub mod endpoint;
+pub mod quality;
 pub mod model;
 pub(crate) mod ram;
 
@@ -182,6 +183,7 @@ fn load(dir: &Path, bound: &Bound) -> Result<LaunchState, Error> {
             return Err(Error::Invalid);
         }
     }
+    quality::check_records(dir, &plan, entered)?;
     Ok(LaunchState { plan, issued, entered, stopped })
 }
 /// Validate launch records whenever the F20 store inspects this custody.
@@ -198,7 +200,7 @@ pub(super) fn check_records(dir: &Path, bound: Option<&Bound>, fence: Option<[u8
         }
     };
     if !exists(PLAN)? {
-        for name in [ISSUED, ENTERED, STOPPED, LOCK, ram::APPLIED] {
+        for name in [ISSUED, ENTERED, STOPPED, LOCK, ram::APPLIED, quality::RECORD] {
             if exists(name)? { return Err(Error::Unresolved); }
         }
         return Ok(());
