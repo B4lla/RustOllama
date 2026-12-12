@@ -58,7 +58,7 @@ impl StatusQuery {
         if !super::exists_private(&dir.join(super::DATA), uid)? {
             return Err(Error::Invalid);
         }
-        let _lease = super::lock(dir, uid)?;
+        let _lease = super::lock_with_create(dir, uid, false)?;
         super::load(dir, uid, scope)?;
         self.render(dir, uid, scope)
     }
