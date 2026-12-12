@@ -79,6 +79,11 @@ pub trait Host: HostAuthority {
         intent: Intent,
     ) -> Result<(), DispatchUnconfirmed>;
     fn next_event(&mut self, binding: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed>;
+    /// The physical host may require the durable view to authorize release.
+    fn next_event_for(&mut self, binding: Binding, _view: &View)
+        -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        self.next_event(binding)
+    }
     fn observation(
         &mut self,
         binding: Binding,
@@ -269,7 +274,7 @@ impl<H: Host, B: Adapter> Core<H, B> {
         }
         let Ok(view) = run.view() else { return Poll::Unknown };
         if view.phase != Phase::Terminal {
-            match host.next_event(binding) {
+            match host.next_event_for(binding, &view) {
                 Ok(Some(HostEvent::Lifecycle(event))) => {
                     if run.event(event, now).is_err() {
                         return Poll::Unknown;
@@ -320,7 +325,8 @@ impl<H: Host, B: Adapter> Core<H, B> {
             }
             host.dispatch(binding, intent)
         })?;
-        match host.next_event(binding) {
+        let view = run.view()?;
+        match host.next_event_for(binding, &view) {
             Ok(Some(HostEvent::Lifecycle(Event::Absent(absence)))) => {
                 run.event(Event::Absent(absence), now)?;
             }

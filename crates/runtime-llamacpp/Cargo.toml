@@ -9,9 +9,11 @@ license.workspace = true
 [features]
 f24-experiments = ["dep:ai-performance"]
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
+rpc-node-control = ["rpc-journal", "dep:ai-node-agent"]
 
 [dependencies]
 ai-performance = { path = "../performance", optional = true }
+ai-node-agent = { path = "../../bins/node-agent", optional = true }
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
 serde_json.workspace = true

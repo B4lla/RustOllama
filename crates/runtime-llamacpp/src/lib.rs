@@ -5,6 +5,8 @@ pub mod placement_search;
 pub mod rpc_admission;
 #[cfg(all(unix, feature = "rpc-journal"))]
 pub mod rpc_store;
+#[cfg(all(unix, feature = "rpc-node-control"))]
+pub mod rpc_node_control;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
 pub mod rpc_supervisor;

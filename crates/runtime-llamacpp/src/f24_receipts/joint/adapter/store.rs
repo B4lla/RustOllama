@@ -44,10 +44,15 @@ pub trait Physical: HostAuthority {
         allocation: &ActiveAllocation<'_>,
     ) -> bool;
     fn acquire(
-        &mut self, pending: &PendingRun<'_>, allocation: &ActiveAllocation<'_>,
+        &mut self, binding: Binding, pending: &PendingRun<'_>, allocation: &ActiveAllocation<'_>,
+        policy: Policy,
     ) -> Result<Acquired, DispatchUnconfirmed>;
     fn dispatch(&mut self, binding: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed>;
     fn next_event(&mut self, binding: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed>;
+    fn next_event_for(&mut self, binding: Binding, _view: &View)
+        -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        self.next_event(binding)
+    }
     fn observation(&mut self, binding: Binding, view: &View)
         -> Result<Option<Observation>, DispatchUnconfirmed>;
 }
@@ -138,7 +143,7 @@ impl<P: Physical> Host for StoreHost<P> {
         {
             return Err(StartError::Unknown);
         }
-        let acquired = self.physical.acquire(&pending, allocation)
+        let acquired = self.physical.acquire(b, &pending, allocation, policy)
             .map_err(|_| StartError::Unknown)?;
         let now = self.physical.clock();
         let active = || ActiveSnapshot { peers: &acquired.peers, links: &acquired.links };
@@ -158,6 +163,10 @@ impl<P: Physical> Host for StoreHost<P> {
     }
     fn next_event(&mut self, b: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed> {
         self.physical.next_event(b)
+    }
+    fn next_event_for(&mut self, b: Binding, view: &View)
+        -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        self.physical.next_event_for(b, view)
     }
     fn observation(&mut self, b: Binding, view: &View)
         -> Result<Option<Observation>, DispatchUnconfirmed> {
