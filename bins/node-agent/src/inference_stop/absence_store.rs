@@ -182,6 +182,19 @@ impl Store {
         self.commit(next)
     }
 
+    /// Persist only observations bound to this exact registered participant.
+    /// The caller still supplies a positive reservation-owner receipt.
+    pub fn record_observed(
+        &mut self, participant: Participant, process: &super::cleanup::ProcessClosed,
+        grant: Option<&ai_runtime_llamacpp::rpc_route_ledger::LocalGrantClosed>,
+        reservation_release: Hash,
+    ) -> Result<Absence, Error> {
+        let absence = super::cleanup::compose_absence(participant, process, grant, reservation_release)
+            .map_err(|_| Error::Binding)?;
+        self.record(participant, absence)?;
+        Ok(absence)
+    }
+
     pub fn unresolved(&self) -> Result<Vec<Participant>, Error> {
         self.healthy()?;
         Ok(self.saved.entries.iter().filter(|e| e.absence.is_none()).map(|e| e.participant).collect())

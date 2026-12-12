@@ -187,6 +187,25 @@ mod tests {
         }
     }
     #[test]
+    fn composed_receipt_requires_same_process_and_positive_reservation() {
+        use ai_runtime_llamacpp::rpc_supervisor::{Fence, RunId, DataGrant};
+        let p = Participant {
+            fence: Fence { run: RunId { incarnation: 1, job: 1 }, node: 1, peer_epoch: 2, generation: 3 },
+            reservation: [1; 32], expires_at: 100, data: None,
+        };
+        let observed = ProcessClosed { participant: p, evidence: [2; 32] };
+        let valid = compose_absence(p, &observed, None, [3; 32]).unwrap_or_else(|_| panic!("fixture"));
+        assert_eq!(valid.process_absence, [2; 32]);
+        assert_eq!(valid.reservation_release, [3; 32]);
+        assert!(compose_absence(p, &observed, None, [0; 32]).is_err());
+        assert!(compose_absence(Participant { reservation: [4; 32], ..p }, &observed, None, [3; 32]).is_err());
+        let remote = Participant { data: Some(DataGrant { link: 1, route_evidence: [4; 32],
+            grant: [5; 32], isolation_review: [6; 32] }), ..p };
+        let remote_process = ProcessClosed { participant: remote, evidence: [2; 32] };
+        assert!(compose_absence(remote, &remote_process, None, [3; 32]).is_err());
+    }
+
+    #[test]
     fn mount_requires_full_unique_unified_root() {
         let valid = "1 0 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
         assert!(unified_mount(valid));

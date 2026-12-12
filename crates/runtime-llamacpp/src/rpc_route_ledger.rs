@@ -961,6 +961,7 @@ mod tests {
         drop(ledger);
         let mut ledger = Ledger::recover(root.path()).unwrap();
         assert_eq!(ledger.pending_cleanup().unwrap(), vec![p]);
+        assert!(matches!(ledger.observe_local_grant_closed(p), Err(Error::Recovery)));
         assert!(matches!(ledger.enable_after_recovery(), Err(Error::Recovery)));
         let mut wrong = absence(p);
         wrong.data_closed = None;
@@ -1014,12 +1015,19 @@ mod tests {
         ).unwrap();
         let receipt = absence(p);
         assert!(matches!(ledger.confirm_absence(receipt), Err(Error::Recovery)));
-        assert!(ledger.stop_attempt(p).unwrap());
+        assert!(matches!(ledger.observe_local_grant_closed(p), Ok(None)));
         assert_eq!(cancelled.try_recv(), Ok(()));
         assert_eq!(ledger.pending_cleanup().unwrap(), vec![p]);
         assert_eq!(ledger.local_usage().unwrap().sessions, 1);
         assert!(matches!(ledger.confirm_absence(receipt), Err(Error::Recovery)));
         drop(lease);
+        let observed = ledger.observe_local_grant_closed(p).unwrap().unwrap();
+        assert_eq!(observed.participant(), p);
+        assert_ne!(observed.evidence(), [0; 32]);
+        assert_eq!(ledger.pending_cleanup().unwrap(), vec![p]);
+        assert!(matches!(ledger.observe_local_grant_closed(Participant {
+            reservation: [99; 32], ..p
+        }), Err(Error::Denied)));
         ledger.confirm_absence(receipt).unwrap();
         ledger.confirm_absence(receipt).unwrap();
         assert!(ledger.pending_cleanup().unwrap().is_empty());
