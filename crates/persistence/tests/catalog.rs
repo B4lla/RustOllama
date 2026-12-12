@@ -165,3 +165,33 @@ async fn tool_scope_rejects_wrong_owner_project_and_deleted_chat() -> TestResult
     db.close().await;
     Ok(())
 }
+
+#[cfg(feature = "tool-scope")]
+#[tokio::test]
+async fn scheduler_scope_is_project_only_and_fails_after_retirement() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let workspace = WorkspaceId::parse("workspace")?;
+    let project = ProjectId::parse("project")?;
+    db.bind_local_owner(42, &owner).await?;
+    db.create_workspace(42, &workspace).await?;
+    db.create_project(42, &project, &workspace).await?;
+    let scope = db.live_scheduler_scope(42, &project).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(scope.owner, owner);
+    assert_eq!(scope.workspace, workspace);
+    assert_eq!(scope.project.as_ref(), Some(&project));
+    assert!(scope.conversation.is_none());
+    db.verify_live_scheduler_scope(42, &scope).await?;
+    assert!(db.verify_live_scheduler_scope(43, &scope).await.is_err());
+    let mut forged = scope.clone();
+    forged.conversation = Some(ConversationId::parse("chat")?);
+    assert!(db.verify_live_scheduler_scope(42, &forged).await.is_err());
+    forged = scope.clone();
+    forged.workspace = WorkspaceId::parse("other")?;
+    assert!(db.verify_live_scheduler_scope(42, &forged).await.is_err());
+    db.retire_project(42, &project).await?;
+    assert!(db.verify_live_scheduler_scope(42, &scope).await.is_err());
+    db.close().await;
+    Ok(())
+}

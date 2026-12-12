@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+linux-scheduler-project-view = ["scheduler-local-service-lab", "ai-persistence/tool-scope"]
 linux-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize"]
 windows-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize", "dep:getrandom"]
 linux-scheduler-notice-lab = ["ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:sqlx"]

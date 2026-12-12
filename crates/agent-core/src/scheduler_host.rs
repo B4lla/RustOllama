@@ -218,6 +218,16 @@ fn sealed_message_store(root:&Root,path:&Path,scope:&Scope,spec:&sealed_result::
 }
 struct Root{path:PathBuf,_lease:File}
 impl Root{
+    /// Read-side consumers must never initialize an unrecognized scheduler root.
+    fn lock_existing(path: &Path) -> Result<Self> {
+        let path = directory(path)?;
+        let p = path.join("scheduler-editor.lock");
+        private_file(&p)?;
+        let f = OpenOptions::new().read(true).write(true).open(&p)?;
+        fs2::FileExt::try_lock_exclusive(&f)?;
+        Ok(Self { path, _lease: f })
+    }
+
     fn lock(path:&Path)->Result<Self>{
         let path=directory(path)?;
         let p=path.join("scheduler-editor.lock");optional_file(&p)?;
@@ -743,4 +753,62 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         _=>return Err(HELP.into()),
     }
     Ok(())
+}
+
+ 
+/// Bounded metadata projection for a trusted host which has independently
+/// resolved the F01 scope. Does not accept prompts, grants, or edit requests.
+pub enum ProjectScheduleQuery<'a> {
+    Jobs { after: Option<&'a str>, limit: u32 },
+    Occurrences { job: &'a str, after: Option<u64>, limit: u32 },
+    History { after: u64, limit: u32 },
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", content = "page", rename_all = "snake_case")]
+pub enum ProjectSchedulePage {
+    Jobs(crate::scheduler::durable::sqlite::JobPage),
+    Occurrences(crate::scheduler::durable::sqlite::HistoryPage<
+        crate::scheduler::durable::sqlite::OccurrenceSummary,
+    >),
+    History(crate::scheduler::durable::sqlite::HistoryPage<
+        crate::scheduler::durable::sqlite::GenerationEvent,
+    >),
+}
+
+/// Reuse the editor's exact lease, read-only SQLite connection and verified
+/// checkpoint projection. This is observation only: the caller holds the
+/// F01 catalog lease and must not interpret a page as an execution grant.
+pub async fn project_schedule_page(
+    path: &Path,
+    scope: &Scope,
+    query: ProjectScheduleQuery<'_>,
+) -> std::result::Result<ProjectSchedulePage, Box<dyn std::error::Error>> {
+    if scope.project.is_none() || scope.conversation.is_some() {
+        return Err("standalone project scope required".into());
+    }
+    let limit = match &query {
+        ProjectScheduleQuery::Jobs { limit, .. }
+        | ProjectScheduleQuery::Occurrences { limit, .. }
+        | ProjectScheduleQuery::History { limit, .. } => *limit,
+    };
+    if !(1..=64).contains(&limit) {
+        return Err("invalid schedule page size".into());
+    }
+    let root = Root::lock_existing(path)?;
+    let mut conn = root.connect(false, true).await?;
+    let result = async {
+        let mut store = SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+        let page = match query {
+            ProjectScheduleQuery::Jobs { after, limit } =>
+                ProjectSchedulePage::Jobs(store.jobs(scope, after, limit).await.map_err(error)?),
+            ProjectScheduleQuery::Occurrences { job, after, limit } =>
+                ProjectSchedulePage::Occurrences(store.occurrences(scope, job, after, limit).await.map_err(error)?),
+            ProjectScheduleQuery::History { after, limit } =>
+                ProjectSchedulePage::History(store.history(scope, after, limit).await.map_err(error)?),
+        };
+        Ok::<_, Box<dyn std::error::Error>>(page)
+    }.await;
+    conn.close().await?;
+    result
 }
