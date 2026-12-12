@@ -18,6 +18,9 @@ use ai_performance::{
 };
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+pub mod local;
+
 pub struct RemoteEffects {
     pub reservation: Digest,
     pub transport_grant: Digest,
@@ -44,6 +47,9 @@ pub trait NodeService: HostAuthority {
     fn active_links(&mut self, b: Binding) -> Result<Vec<LinkReceipt>, DispatchUnconfirmed>;
     fn dispatch(&mut self, b: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed>;
     fn next_event(&mut self, b: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed>;
+    fn next_event_for(&mut self, b: Binding, _view: &View) -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        self.next_event(b)
+    }
     fn verify_absence(&mut self, b: Binding, participant: Participant, absence: Absence) -> bool;
     fn observation(&mut self, b: Binding, view: &View)
         -> Result<Option<Observation>, DispatchUnconfirmed>;
@@ -250,7 +256,7 @@ impl<S: NodeService> Physical for NodePhysical<S> {
         -> Result<Option<HostEvent>, DispatchUnconfirmed> {
         let a = self.attempt.as_mut().ok_or(DispatchUnconfirmed)?;
         if a.binding != b || view.id != b.run { return Err(DispatchUnconfirmed); }
-        let event = self.service.next_event(b)?;
+        let event = self.service.next_event_for(b, view)?;
         if matches!(&event, Some(HostEvent::Lifecycle(Event::Renew(_)))) {
             return Err(DispatchUnconfirmed);
         }

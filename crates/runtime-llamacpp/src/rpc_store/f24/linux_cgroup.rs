@@ -184,6 +184,7 @@ fn state(dir: &Path, id: RunId) -> Result<State, Error> {
         || s.absent.as_ref().is_some_and(|a| s.fenced.as_ref() != Some(&a.fenced)
             || a.populated || !a.removed)
     { return Err(Error::Invalid); }
+    launcher::check_records(dir, s.bound.as_ref(), s.fenced.as_ref().map(|f| f.launch_fence))?;
     Ok(s)
 }
 pub(in crate::rpc_store) fn inspect_if_bound(dir: &Path, id: RunId) -> Result<(), Error> {
@@ -228,6 +229,7 @@ pub(crate) fn require_admission(dir: &Path, spec: &crate::rpc_supervisor::Spec)
             || !spec.participants.contains(&i.participant)
         { return Err(Error::Unresolved); }
     }
+    launcher::check_admission(dir, s.bound.as_ref())?;
     Ok(())
 }
 
@@ -336,12 +338,26 @@ impl RunStore {
         let path = root.group(&b.custody)?;
         let fence = gate.fence_and_verify_containment(participant, &path)
             .filter(|d| *d != [0; 32]).ok_or(Error::Unresolved)?;
+        stop_after_fence(&dir, root, participant, fence)
+    }
+}
+
+/// Common stop path for normal dispatch and restart recovery. Caller must
+/// hold the existing F20 admission lease and have durably fenced launch.
+fn stop_after_fence(dir: &Path, root: &Root, participant: Participant, fence: [u8; 32])
+    -> Result<Stop, Error>
+{
+    let s = state(dir, participant.fence.run)?;
+    let b = s.bound.ok_or(Error::Unresolved)?;
+    if b.custody.participant != participant || fence == [0; 32] { return Err(Error::Invalid); }
+    launcher::check_records(dir, Some(&b), Some(fence))?;
+    let path = root.group(&b.custody)?;
         let f = match s.fenced {
             Some(f) if f.launch_fence == fence => f,
             Some(_) => return Err(Error::Invalid),
             None => {
                 let f = Fenced { bound: b.clone(), launch_fence: fence };
-                write(&dir, FENCED, &f)?;
+                write(dir, FENCED, &f)?;
                 f
             }
         };
@@ -362,9 +378,9 @@ impl RunStore {
         // Removal fences late joins to this unique name; never recreate it.
         fs::remove_dir(&path)?;
         let a = Absent { fenced: f, populated: false, removed: true };
-        write(&dir, ABSENT, &a)?;
+        write(dir, ABSENT, &a)?;
         Ok(Stop::Absent(hash(&a)?))
-    }
+
 }
 
 /// Opaque evidence is produced only by the local kernel-backed stop path.

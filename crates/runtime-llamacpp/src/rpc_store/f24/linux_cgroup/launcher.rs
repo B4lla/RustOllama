@@ -48,7 +48,7 @@ impl Review {
             && self.runtime.path != self.setpriv.path
             && self.cwd.is_absolute()
     }
-    fn check(&self) -> Result<(), Error> {
+    pub fn check(&self) -> Result<(), Error> {
         if !self.shape() || euid()? != 0 { return Err(Error::Invalid); }
         trusted_tree(&self.cwd, true)?;
         for executable in [&self.helper, &self.setpriv, &self.runtime] {
@@ -165,11 +165,50 @@ fn load(dir: &Path, bound: &Bound) -> Result<LaunchState, Error> {
     if entered && !issued { return Err(Error::Invalid); }
     Ok(LaunchState { plan, issued, entered, stopped })
 }
+/// Validate launch records whenever the F20 store inspects this custody.
+pub(super) fn check_records(dir: &Path, bound: Option<&Bound>, fence: Option<[u8; 32]>)
+    -> Result<(), Error>
+{
+    let exists = |name| -> Result<bool, Error> {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(m) if m.is_file() && m.uid() == 0 && m.nlink() == 1
+                && m.mode() & 0o077 == 0 => Ok(true),
+            Ok(_) => Err(Error::Invalid),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    if !exists(PLAN)? {
+        for name in [ISSUED, ENTERED, STOPPED, LOCK] {
+            if exists(name)? { return Err(Error::Unresolved); }
+        }
+        return Ok(());
+    }
+    if !exists(LOCK)? { return Err(Error::Invalid); }
+    let s = load(dir, bound.ok_or(Error::Invalid)?)?;
+    if let Some(f) = fence {
+        if !s.stopped || hash(&("f24-local-launch-fence-v1", Marker::for_plan(&s.plan)?))? != f {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_admission(dir: &Path, bound: Option<&Bound>) -> Result<(), Error> {
+    if let Some(b) = bound {
+        if read::<Plan>(dir, PLAN)?.is_some() {
+            let s = load(dir, b)?;
+            if s.issued || s.entered || s.stopped { return Err(Error::Unresolved); }
+        }
+    }
+    Ok(())
+}
+
 fn can_enter(issued: bool, entered: bool, stopped: bool) -> bool { issued && !entered && !stopped }
 
 /// Only an instance owner holding the F20 admission lease may construct this
 /// object; keep it in that host for the lifetime of the attempt.
-pub struct Launcher { root: Root, dir: PathBuf, bound: Bound }
+pub struct Launcher { root: Root, dir: PathBuf, bound: Bound, fresh: bool }
 impl Launcher {
     /// Prepare a single immutable launch review after the exclusive cgroup
     /// is bound. Does not launch anything. No runtime can execute until the
@@ -187,14 +226,14 @@ impl Launcher {
         let _lock = lock(&target.dir, true)?;
         let plan = Plan { version: 1, bound: bound.clone(), review };
         write(&target.dir, PLAN, &plan)?;
-        Ok(Self { root, dir: target.dir, bound })
+        Ok(Self { root, dir: target.dir, bound, fresh: true })
     }
     /// Reopen solely for fencing; an old issued marker is never retried.
     fn reopen(root: Root, dir: PathBuf, bound: Bound) -> Result<Self, Error> {
         let _lock = lock(&dir, false)?;
         load(&dir, &bound)?;
         root.group(&bound.custody)?;
-        Ok(Self { root, dir, bound })
+        Ok(Self { root, dir, bound, fresh: false })
     }
     pub fn participant(&self) -> Participant { self.bound.custody.participant }
 
@@ -202,7 +241,7 @@ impl Launcher {
     /// is durable, even a failed spawn consumes this generation.
     pub fn start(&mut self, intent: crate::rpc_supervisor::Intent) -> Result<Child, Error> {
         use crate::rpc_supervisor::{Intent, Role};
-        if !matches!(intent, Intent::Start { participant, role: Role::Coordinator }
+        if !self.fresh || !matches!(intent, Intent::Start { participant, role: Role::Coordinator }
             if participant == self.participant()) { return Err(Error::Invalid); }
         let _lock = lock(&self.dir, false)?;
         let c = state(&self.dir, self.participant().fence.run)?;
@@ -216,6 +255,10 @@ impl Launcher {
             return Err(Error::Unresolved);
         }
         write(&self.dir, ISSUED, &Marker::for_plan(&s.plan)?)?;
+        self.fresh = false;
+        // The child uses a nonblocking lock. Release before spawn; a Stop
+        // racing this handoff is safe because the child rereads STOPPED.
+        drop(_lock);
         // The helper obtains this same lock before joining; it cannot race
         // a committed STOPPED marker, even if the parent dies before spawn.
         let child = Command::new(&s.plan.review.helper.path)
@@ -224,6 +267,22 @@ impl Launcher {
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn()?;
         Ok(child)
+    }
+
+    /// Same-boot bounded stop during normal F20 lifecycle. A pending
+    /// helper lock or populated group is not completion.
+    pub fn stop(&mut self) -> Result<Option<LocalAbsence>, Error> {
+        let p = self.participant();
+        let path = self.root.group(&self.bound.custody)?;
+        let fence = match self.fence(p, &path) {
+            Ok(fence) => fence,
+            Err(Error::Busy) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match stop_after_fence(&self.dir, &self.root, p, fence)? {
+            Stop::Pending => Ok(None),
+            Stop::Absent(digest) => Ok(Some(LocalAbsence { participant: p, digest })),
+        }
     }
 
     /// Persist the exact stop fence while serializing with pre-exec entry.

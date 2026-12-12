@@ -1,0 +1,219 @@
+//! Local Linux lifecycle wrapper for the existing F19/F20 NodePhysical.
+//! Launch and stop are real kernel-backed local operations; the remote
+//! transport, authorization, readiness/placement and reservation authority
+//! remain the trusted backend. No duplicated accounting or fake telemetry.
+use super::*;
+use crate::rpc_store::f24::linux_cgroup::{
+    Root, LocalAbsence, launcher::{Launcher, Review},
+};
+use std::{path::PathBuf, process::Child};
+
+/// Only the trusted host may implement this interface. The supplied review
+/// fixes the runtime, helper, setpriv, arguments and unprivileged identity.
+/// No launch from a model, IPC command or remote claim.
+pub trait Backend: NodeService {
+    fn reviewed_local_launch(&mut self, b: Binding, pending: &PendingRun<'_>) -> Option<Review>;
+    fn permit_local_start(&mut self, b: Binding, p: Participant) -> bool;
+    /// Register the actual child for monitoring. PID is NOT readiness or
+    /// absence evidence. Backend must not spawn another process here.
+    fn local_spawned(&mut self, b: Binding, p: Participant, pid: u32) -> bool;
+    /// Physical local reservation authority (not F21 Ledger release).
+    /// Must be idempotent and authenticate the exact kernel-backed proof.
+    fn release_local(&mut self, b: Binding, proof: &LocalAbsence) -> Option<Digest>;
+}
+
+struct Attempt {
+    binding: Binding,
+    launcher: Launcher,
+    child: Option<Child>,
+    stopping: bool,
+    absence: Option<Absence>,
+    terminal: bool,
+}
+
+pub struct LocalService<S> {
+    root: PathBuf,
+    backend: S,
+    active: Option<Attempt>,
+}
+impl<S: Backend> LocalService<S> {
+    /// Explicit operator configuration; root must be a dedicated subtree.
+    /// No default path, directory creation, elevation or background service.
+    pub fn new(root: PathBuf, backend: S) -> Self {
+        Self { root, backend, active: None }
+    }
+
+    fn local_stop(&mut self, b: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed> {
+        let a = self.active.as_mut().ok_or(DispatchUnconfirmed)?;
+        if a.binding != b { return Err(DispatchUnconfirmed); }
+        let p = a.launcher.participant();
+        if !matches!(intent, Intent::Stop { fence, reservation, data }
+            if fence == p.fence && reservation == p.reservation && data == p.data) {
+            return Err(DispatchUnconfirmed);
+        }
+        a.stopping = true;
+        if a.absence.is_some() { return Ok(()); }
+        let Some(proof) = a.launcher.stop().map_err(|_| DispatchUnconfirmed)? else {
+            return Ok(());
+        };
+        // Reap the directly owned helper as well. A delayed pre-entry child
+        // is fenced and cannot exec, but its process handle remains owned.
+        if let Some(child) = &mut a.child {
+            if child.try_wait().map_err(|_| DispatchUnconfirmed)?.is_none() {
+                return Ok(());
+            }
+        }
+        a.child = None;
+        let release = self.backend.release_local(b, &proof)
+            .filter(|d| *d != [0; 32]).ok_or(DispatchUnconfirmed)?;
+        a.absence = Some(Absence {
+            fence: p.fence, reservation: p.reservation, data: None,
+            process_absence: proof.digest(), data_closed: None, reservation_release: release,
+        });
+        Ok(())
+    }
+}
+impl<S: Backend> Authority for LocalService<S> {
+    fn verify(&mut self, m: Manifest, r: &RunReceipt, o: &Observation) -> bool {
+        self.backend.verify(m, r, o)
+    }
+}
+impl<S: Backend> HostAuthority for LocalService<S> {
+    fn authorize(&mut self, m: Manifest, b: Binding, spec: &Spec) -> bool {
+        self.active.as_ref().is_some_and(|a| a.binding == b && !a.stopping
+            && spec.expected.coordinator == a.launcher.participant().fence.node
+            && spec.participants.contains(&a.launcher.participant()))
+            && self.backend.authorize(m, b, spec)
+    }
+    fn live(&mut self, m: Manifest, b: Binding, view: &View) -> bool {
+        self.active.as_ref().is_some_and(|a| a.binding == b && view.id == b.run)
+            && self.backend.live(m, b, view)
+    }
+    fn verify_terminal(&mut self, m: Manifest, b: Binding, view: &View,
+        r: &RunReceipt, q: Quality, o: &Observation) -> bool {
+        let Some(a) = self.active.as_mut() else { return false; };
+        if a.binding != b || view.id != b.run || view.phase != Phase::Terminal
+            || a.child.is_some() || !a.absence.is_some_and(|absence|
+                view.nodes.iter().any(|n| n.participant == a.launcher.participant()
+                    && n.state == NodeState::Absent && n.absence == Some(absence)))
+        { return false; }
+        if !self.backend.verify_terminal(m, b, view, r, q, o) { return false; }
+        a.terminal = true;
+        true
+    }
+}
+impl<S: Backend> NodeService for LocalService<S> {
+    fn clock(&mut self) -> u64 { self.backend.clock() }
+    fn plan(&mut self, m: Manifest, step: Step, reservation: Digest) -> Result<Reviewed, StartError> {
+        if self.active.as_ref().is_some_and(|a| !a.terminal) {
+            return Err(StartError::Unknown);
+        }
+        let reviewed = self.backend.plan(m, step, reservation)?;
+        // Read-only preflight; root privileges are never acquired here.
+        Root::open(&self.root).map_err(|_| StartError::NoEffect)?;
+        self.active = None;
+        Ok(reviewed)
+    }
+    fn authorize_acquisition(&mut self, m: Manifest, b: Binding, plan: &ReviewedPlan,
+        allocation: &ActiveAllocation<'_>) -> bool {
+        self.active.is_none() && self.backend.authorize_acquisition(m, b, plan, allocation)
+    }
+    fn acquire_local(&mut self, b: Binding, pending: &PendingRun<'_>,
+        allocation: &ActiveAllocation<'_>) -> Result<(Peer, ReservationReceipt), DispatchUnconfirmed> {
+        if self.active.is_some() || pending.reviewed_plan().id() != b.run {
+            return Err(DispatchUnconfirmed);
+        }
+        let review = self.backend.reviewed_local_launch(b, pending).ok_or(DispatchUnconfirmed)?;
+        review.check().map_err(|_| DispatchUnconfirmed)?;
+        let root = Root::open(&self.root).map_err(|_| DispatchUnconfirmed)?;
+        let (peer, receipt) = self.backend.acquire_local(b, pending, allocation)?;
+        let p = receipt.participant;
+        if p.fence.run != b.run || p.fence.node != pending.reviewed_plan().expected().coordinator
+            || p.fence.node != peer.node || p.data.is_some() {
+            return Err(DispatchUnconfirmed);
+        }
+        let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
+        let launcher = Launcher::prepare(target, root, review).map_err(|_| DispatchUnconfirmed)?;
+        self.active = Some(Attempt { binding: b, launcher, child: None, stopping: false,
+            absence: None, terminal: false });
+        Ok((peer, receipt))
+    }
+    fn remember_lease(&mut self, b: Binding, m: MemoryLease, d: Option<DataLease>)
+        -> Result<(), DispatchUnconfirmed> {
+        self.backend.remember_lease(b, m, d)
+    }
+    fn acquire_remote(&mut self, b: Binding, pending: &PendingRun<'_>, m: MemoryLease, d: DataLease)
+        -> Result<RemoteEffects, DispatchUnconfirmed> {
+        self.backend.acquire_remote(b, pending, m, d)
+    }
+    fn active_links(&mut self, b: Binding) -> Result<Vec<LinkReceipt>, DispatchUnconfirmed> {
+        self.backend.active_links(b)
+    }
+    fn dispatch(&mut self, b: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed> {
+        let a = self.active.as_mut().ok_or(DispatchUnconfirmed)?;
+        if a.binding != b { return Err(DispatchUnconfirmed); }
+        let p = a.launcher.participant();
+        match intent {
+            Intent::Start { participant, .. } if participant.fence.node == p.fence.node => {
+                if participant != p || a.stopping || a.child.is_some()
+                    || self.backend.clock() >= b.deadline
+                    || !self.backend.permit_local_start(b, p) {
+                    return Err(DispatchUnconfirmed);
+                }
+                let child = a.launcher.start(intent).map_err(|_| DispatchUnconfirmed)?;
+                let pid = child.id();
+                // Own handle before any callback that can reject launch.
+                a.child = Some(child);
+                if !self.backend.local_spawned(b, p, pid) { return Err(DispatchUnconfirmed); }
+                Ok(())
+            }
+            Intent::Stop { fence, .. } if fence.node == p.fence.node => self.local_stop(b, intent),
+            _ => self.backend.dispatch(b, intent),
+        }
+    }
+    fn next_event(&mut self, _: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        // A View is required to suppress already journaled local proof.
+        Err(DispatchUnconfirmed)
+    }
+    fn next_event_for(&mut self, b: Binding, view: &View)
+        -> Result<Option<HostEvent>, DispatchUnconfirmed> {
+        let a = self.active.as_mut().ok_or(DispatchUnconfirmed)?;
+        if a.binding != b || view.id != b.run { return Err(DispatchUnconfirmed); }
+        let p = a.launcher.participant();
+        let n = view.nodes.iter().find(|n| n.participant == p).ok_or(DispatchUnconfirmed)?;
+        if let Some(absence) = a.absence {
+            if n.state != NodeState::Absent {
+                return Ok(Some(HostEvent::Lifecycle(Event::Absent(absence))));
+            }
+            if n.absence != Some(absence) { return Err(DispatchUnconfirmed); }
+        }
+        if !a.stopping {
+            if let Some(child) = &mut a.child {
+                if child.try_wait().map_err(|_| DispatchUnconfirmed)?.is_some() {
+                    // Unexpected exit triggers cleanup; never infer tree absence.
+                    a.child = None;
+                    return Ok(Some(HostEvent::Lifecycle(Event::LaunchFailed(p.fence))));
+                }
+            }
+        }
+        let event = self.backend.next_event_for(b, view)?;
+        // Backend is not allowed to bypass local kernel proof with a generic
+        // absence. Ready, telemetry, placement and quality remain independent.
+        if matches!(&event, Some(HostEvent::Lifecycle(Event::Absent(x))) if x.fence.node == p.fence.node) {
+            return Err(DispatchUnconfirmed);
+        }
+        Ok(event)
+    }
+    fn verify_absence(&mut self, b: Binding, p: Participant, absence: Absence) -> bool {
+        let Some(a) = self.active.as_ref() else { return false; };
+        if a.binding != b { return false; }
+        if p.fence.node == a.launcher.participant().fence.node
+            && (p != a.launcher.participant() || a.absence != Some(absence)) {
+            return false;
+        }
+        self.backend.verify_absence(b, p, absence)
+    }
+    fn observation(&mut self, b: Binding, view: &View) -> Result<Option<Observation>, DispatchUnconfirmed> {
+        self.backend.observation(b, view)
+    }
+}
