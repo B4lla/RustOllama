@@ -42,7 +42,18 @@ impl RunStore {
     pub fn open_existing_for_audit(root: &Path) -> Result<Option<Self>, Error> {
         private_dir(root)?;
         match fs::symlink_metadata(root.join("rpc-runs")) {
-            Ok(_) => Self::open(root).map(Some),
+            Ok(_) => {
+                // Both components must already exist. An audit must not
+                // reconstruct an admission lock lost from a partial store.
+                private_dir(&root.join("rpc-runs"))?;
+                match fs::symlink_metadata(root.join("rpc-admission.lock")) {
+                    Ok(m) if m.is_file() && m.permissions().mode() & 0o077 == 0 =>
+                        Self::open(root).map(Some),
+                    Ok(_) => Err(Error::Invalid),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Error::Unresolved),
+                    Err(e) => Err(e.into()),
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match fs::symlink_metadata(root.join("rpc-admission.lock")) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -70,6 +81,10 @@ mod tests {
             .open(dir.path().join("rpc-admission.lock")).map_err(|e| e.to_string())?;
         assert!(matches!(RunStore::open_existing_for_audit(dir.path()), Err(Error::Unresolved)));
         assert!(!dir.path().join("rpc-runs").exists());
+        fs::remove_file(dir.path().join("rpc-admission.lock")).map_err(|e| e.to_string())?;
+        DirBuilder::new().mode(0o700).create(dir.path().join("rpc-runs")).map_err(|e| e.to_string())?;
+        assert!(matches!(RunStore::open_existing_for_audit(dir.path()), Err(Error::Unresolved)));
+        assert!(!dir.path().join("rpc-admission.lock").exists());
         Ok(())
     }
 }

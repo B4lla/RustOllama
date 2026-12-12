@@ -210,10 +210,18 @@ pub(in crate::rpc_store::f24::linux_cgroup) fn bind_completion(
 pub struct Artifact {
     bytes: Vec<u8>,
     digest: [u8; 32],
+    trace: [u8; 32],
+    placement: [u8; 32],
+    committed_tokens: u64,
+    observed_at: u64,
 }
 impl Artifact {
     pub fn bytes(&self) -> &[u8] { &self.bytes }
     pub fn digest(&self) -> [u8; 32] { self.digest }
+    pub fn trace(&self) -> [u8; 32] { self.trace }
+    pub fn placement(&self) -> [u8; 32] { self.placement }
+    pub fn committed_tokens(&self) -> u64 { self.committed_tokens }
+    pub fn observed_at(&self) -> u64 { self.observed_at }
 }
 
 pub(in crate::rpc_store::f24::linux_cgroup) fn terminal_artifact(
@@ -234,7 +242,9 @@ pub(in crate::rpc_store::f24::linux_cgroup) fn terminal_artifact(
     }
     let bytes = serde_json::to_vec(&record).map_err(|_| Error::Invalid)?;
     if bytes.len() > MAX_MARKER_BYTES { return Err(Error::Limit); }
-    Ok(Some(Artifact { bytes, digest: completion.quality }))
+    Ok(Some(Artifact { bytes, digest: completion.quality, trace: completion.trace,
+        placement: completion.placement, committed_tokens: record.generated_tokens,
+        observed_at: record.observed_at }))
 }
 
 #[cfg(test)]

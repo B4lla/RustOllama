@@ -18,6 +18,8 @@ use std::{
 pub mod distributed_recovery;
 #[cfg(all(target_os = "linux", feature = "f24-distributed-recovery"))]
 pub mod layer_loop;
+#[cfg(all(target_os = "linux", feature = "f24-distributed-recovery"))]
+pub mod quality_export;
 
 const MAX_SCOPES: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
