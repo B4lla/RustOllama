@@ -11,6 +11,8 @@ use sha2::{Digest as _, Sha256};
 #[cfg(feature = "rpc-node-control")]
 pub mod leases;
 
+pub mod evidence;
+
 const FILE: &str = "f24-binding.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

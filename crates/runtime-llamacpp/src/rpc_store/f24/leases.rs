@@ -105,7 +105,7 @@ pub struct History {
     pub entries: Vec<Entry>,
 }
 
-fn history(path: &Path, id: RunId) -> Result<Option<History>, Error> {
+pub(super) fn history(path: &Path, id: RunId) -> Result<Option<History>, Error> {
     let correlation = inspect(path, id)?;
     let mut records = BTreeMap::new();
     let mut count = 0;
