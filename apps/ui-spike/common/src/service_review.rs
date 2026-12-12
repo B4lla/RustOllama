@@ -1107,6 +1107,35 @@ mod tests{
         assert!(v.action(Panel::Agents,Command::CheckpointRead).is_none());
         assert!(!v.apply(Panel::Context,1,Command::CheckpointRead).0);Ok(())
     }
+    #[cfg(all(target_os="linux",feature="download-review"))]
+    #[test]fn downloads_and_model_inventory_are_independent_sources()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::download_review::split_startup_args(vec!["fixtures".into(),"--download-review".into(),
+            dir.path().join("data").into_os_string(),dir.path().join("cas").into_os_string(),"project".into(),"p".into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_download(config);
+        assert!(v.action(Panel::Models,Command::DownloadRead).is_some());
+        assert!(v.action(Panel::Models,Command::Read).is_none());
+        assert!(v.action(Panel::Models,Command::DownloadNext).is_none());
+        assert!(v.action(Panel::Jobs,Command::DownloadRead).is_none());
+        v.configure_model_catalog(dir.path().join("models"));
+        assert!(v.action(Panel::Models,Command::Read).is_some());
+        assert!(v.action(Panel::Models,Command::DownloadRead).is_some());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    #[test]fn cache_cannot_install_or_grant_tools()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::marketplace_review::split_startup_args(vec!["fixtures".into(),"--marketplace-cache".into(),
+            dir.path().join("cache").into_os_string(),"a".repeat(64).into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_marketplace(config);
+        for p in [Panel::Studio,Panel::Models]{
+            assert!(v.action(p,Command::MarketRead).is_some());
+            assert!(v.action(p,Command::MarketFilterA).is_none());
+            assert!(v.action(p,Command::Apply).is_none());
+            assert!(v.action(p,Command::Read).is_none());
+        }
+        assert!(v.action(Panel::Providers,Command::MarketRead).is_none());
+        assert!(!v.apply(Panel::Studio,1,Command::MarketRead).0);Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];

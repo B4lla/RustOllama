@@ -226,6 +226,27 @@ mod tests{
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
     #[tokio::test]
+    async fn standalone_cache_reader_preserves_bytes_and_checks_owner()->Result<()>{
+        use crate::marketplace_cache::{Cache,Kind,payload_digest};
+        use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode}};
+        let dir=private()?;let path=dir.path().join("marketplace.sqlite");
+        assert!(matches!(review_marketplace_cache(&path,[1;32],Kind::Models).await,Err(StoreError::MissingDatabase)));
+        let opts=SqliteConnectOptions::new().filename(&path).create_if_missing(true).journal_mode(SqliteJournalMode::Delete);
+        let mut cache=Cache::create(SqliteConnection::connect_with(&opts).await?,[1;32]).await.map_err(|_|StoreError::Integrity)?;
+        let bytes=b"fixture";let hash=payload_digest(bytes);
+        cache.put([1;32],Kind::Models,0,bytes,hash,1,100).await.map_err(|_|StoreError::Integrity)?;
+        cache.close().await.map_err(|_|StoreError::Integrity)?;
+        let before=fs::read(&path)?;
+        let got=review_marketplace_cache(&path,[1;32],Kind::Models).await?.ok_or(StoreError::Integrity)?;
+        assert_eq!(got.bytes,bytes);assert_eq!(got.generation,1);
+        assert!(matches!(review_marketplace_cache(&path,[2;32],Kind::Models).await,Err(StoreError::OwnerBinding)));
+        assert!(review_marketplace_cache(&path,[1;32],Kind::Connectors).await?.is_none());
+        assert_eq!(fs::read(&path)?,before);
+        fs::write(dir.path().join("marketplace.sqlite-journal"),b"")?;
+        assert!(matches!(review_marketplace_cache(&path,[1;32],Kind::Models).await,Err(StoreError::UnsafePath)));
+        Ok(())
+    }
+    #[tokio::test]
     async fn missing_does_not_create_lock_or_database()->Result<()>{
         let dir=private()?;
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::MissingDatabase)));

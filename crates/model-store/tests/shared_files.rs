@@ -80,21 +80,21 @@ async fn links_are_rejected()->Test{
 }
 
 #[tokio::test]
-async fn download_review_is_existing_only_and_keeps_scope() {
-    use ai_model_store::{Error,shared::{SharedCas,DownloadReview,Scope}};
-    let dir=tempfile::tempdir().unwrap();
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap(); }
+async fn download_review_is_existing_only_and_keeps_scope()->Test{
+    use ai_model_store::shared::DownloadReview;
+    let dir=tempfile::tempdir()?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?; }
     assert!(matches!(DownloadReview::open(dir.path()).await,Err(Error::Missing)));
-    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
-    let store=SharedCas::initialize(dir.path()).await.unwrap();
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    let store=SharedCas::initialize(dir.path()).await?;
     assert!(matches!(DownloadReview::open(dir.path()).await,Err(Error::Busy)));
-    store.close().await.unwrap();
-    let mut review=DownloadReview::open(dir.path()).await.unwrap();
+    store.close().await?;
+    let mut review=DownloadReview::open(dir.path()).await?;
     let scope=Scope{owner:"owner".into(),workspace:"w".into(),project:Some("p".into()),conversation:None};
     assert!(matches!(review.page(&scope,None,16,||true).await,Err(Error::Cancelled)));
-    let page=review.page(&scope,None,16,||false).await.unwrap();
+    let page=review.page(&scope,None,16,||false).await?;
     assert!(page.jobs.is_empty()&&page.next.is_none());
     assert!(matches!(SharedCas::open(dir.path()).await,Err(Error::Busy)));
-    review.close().await.unwrap();
-    let store=SharedCas::open(dir.path()).await.unwrap();store.close().await.unwrap();
+    review.close().await?;
+    let store=SharedCas::open(dir.path()).await?;store.close().await?;Ok(())
 }

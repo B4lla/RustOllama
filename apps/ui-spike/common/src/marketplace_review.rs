@@ -126,6 +126,19 @@ impl Snapshot{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn exact_seed_filter_and_expired_metadata()->io::Result<()>{
+        use sha2::{Digest,Sha256};
+        let e=connectors::initial::draft("vercel").map_err(|_|io::Error::other("seed"))?;
+        let bytes=connectors::encode(vec![e]).map_err(|_|io::Error::other("encode"))?;
+        let hash=Sha256::digest(&bytes).into();
+        let raw=CacheSnapshot{generation:1,fetched_ms:1,expires_ms:2,hash,bytes};
+        let snap=decode(Kind::Connectors,Some(raw),2,&AtomicBool::new(false)).map_err(|_|io::Error::other("decode"))?;
+        assert_eq!(snap.count(0),1);assert_eq!(snap.count(1),1);assert_eq!(snap.count(2),0);
+        assert!(snap.next(0,0).is_none());
+        let lines=snap.lines(Locale::En,0,0).join(" ");
+        assert!(lines.contains("Expired at read time"));assert!(lines.contains("Setup blocker"));
+        Ok(())
+    }
     #[test]fn no_cache_or_wrong_panel_does_not_infer_installation()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--marketplace-cache".into(),dir.path().join("cache").into_os_string(),"a".repeat(64).into()])?else{panic!("missing config")};

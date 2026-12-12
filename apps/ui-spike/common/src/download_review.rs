@@ -111,7 +111,7 @@ mod tests{
     #[test]fn scope_is_explicit_and_cancellation_does_not_open()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--download-review".into(),dir.path().join("data").into_os_string(),dir.path().join("cas").into_os_string(),"chat".into(),"c".into()])?else{panic!("missing config")};
-        assert!(matches!(config.target,Target::Chat(_)));
+        assert!(matches!(&config.target,Target::Chat(_)));
         assert!(matches!(run(config,Query::first(),&AtomicBool::new(true)),Err(Failure::Cancelled)));
         assert!(std::fs::read_dir(dir.path())?.next().is_none());Ok(())
     }

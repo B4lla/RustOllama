@@ -18,7 +18,8 @@ Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected nati
 - [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
 - [x] Library/Providers: owner-bound logical conversation session catalog, pagination, open/closed metadata; Library can explicitly resolve active logical session preferences. Not provider login evidence.
 - [ ] #11 / #24 / #18: account lifecycle and official provider authentication, account selection, native sessions, streaming/cancellation with credential broker; no direct secrets in UI.
-- [ ] #23 / #13: marketplace install/approval and OAuth/MCP sidecar, typed tool dispatch, download queue and F03 CAS.
+- [x] #23 / #30: existing-only download queue with exact F01 project/conversation scope and F17 connector/model metadata cache review; UI filters, pagination, expiry and no inferred grants.
+- [ ] #23 / #13: marketplace install/approval, OAuth/MCP sidecar, canonical cache owner lifecycle, typed tool dispatch and authorized download controls.
 - [x] #14 / #29 / #27: explicit local host inventory and CPU/network rate observations in Cluster/Performance; shared node contracts, no synthetic resource claims.
 - [ ] #14 / #29 / #27: authenticated remote node registration, live telemetry, placement, workspace sync and Intel accelerator/runtime adapters in UI.
 - [x] #16: F11 reviewed source receipt parser and bounded previous/next page navigation in Browser (digest checked on every read).
@@ -119,3 +120,18 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features agent-status
 ```
 
 - Synchronized #30 schema-14 scoped CAS head `e6c7ff8f0d16332b886b086480ddb080da26b103` via `6b51d17` (18 base paths, one divergent storage file reconciled with the existing offline review export). Schema 14 does not integrate the F07 checkpoint schema. No migration executed.
+
+## Download queue and marketplace metadata
+- Linux opt-in `download-review`: Models shows durable F03 download jobs and separately observed transfer ledger/partial length, 16 rows per page, exact project or chat scope resolved through F01. A private read-only CAS connection under the existing exclusive lock checks schema 10 and integrity. Does not create a lock, initialize or migrate; rejects rollback journal. No URLs, requests, auth headers, global usage or raw plan. Recorded running claim is not proof of a live worker; partial size is not a hash receipt, recorded publication is not a new verification. Reconciliation gaps displayed, never silently repaired. No ETA, speed, physical reservation, enqueue, pause/resume, cancel-job or network; Cancel only cancels observation.
+- Linux opt-in `marketplace-cache`: existing standalone F17 cache file with explicit cache-owner digest (not a canonical F01 identity mapping). Private directory/file, exact two-table cache shape, no SQLite companions, read-only connection, bounded file, owner and payload digest checks, source stamp rechecked after read. Existing strict F17/F03 decoders reused for inert connector/model rows. Studio: remote HTTP or declared read-only filters, exact seed setup blockers. Models: declared vision/tools filters, architecture/quantization/context/size. Eight rows per page, TTL preserved and expiry at read time; no implicit install, live provider, local availability, marks, trust or credentials. Raw endpoints and acquisition data not projected. Canonical owner mapping and live cache publication remain backend tasks.
+- Existing inventory/metadata lab and new sources use distinct controls; shared revision/cancellation clears stale observations. No tests run. Source ordering: context checkpoint, download review, marketplace cache, diagnostic suffix.
+
+```sh
+cargo test -p ai-model-store --features shared-cas-lab --test shared_files download_review
+cargo test -p ai-model-store --test marketplace inspect_cache
+cargo test -p ai-tool-broker --test marketplace_catalog inspect_cache
+cargo test -p ai-persistence offline_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features download-review,marketplace-cache service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas project project-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas chat chat-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
+```
