@@ -16,6 +16,7 @@ project-scheduler = ["ai-ui-spike-common/project-scheduler"]
 manual-pty = ["ai-ui-spike-common/manual-pty"]
 
 local-resources = ["ai-ui-spike-common/local-resources"]
+agent-status = ["ai-ui-spike-common/agent-status"]
 
 [dependencies]
 ai-ui-spike-common = { path = "../common" }

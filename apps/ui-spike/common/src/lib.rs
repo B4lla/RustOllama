@@ -25,6 +25,8 @@ mod local_resources;
 mod db_review;
 #[cfg(all(target_os="linux",feature="project-scheduler"))]
 mod schedule_review;
+#[cfg(all(target_os="linux",feature="agent-status"))]
+mod agent_status;
 pub use service_review::Command as ServiceReviewCommand;
 #[cfg(feature="manual-pty")]
 mod manual_pty;
@@ -1297,7 +1299,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--browser-review <absolute-receipt> <sha256>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--project-scheduler <absolute-data> <absolute-scheduler> <project-id> (Linux project-scheduler feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--browser-review <absolute-receipt> <sha256>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--project-scheduler <absolute-data> <absolute-scheduler> <project-id> (Linux project-scheduler feature)] [--agent-status <absolute-data> <absolute-catalog> <chat-id> (Linux agent-status feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1323,6 +1325,8 @@ pub fn model_from_args() -> io::Result<Model> {
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="agent-status"))]
+    let (args, agent_status) = agent_status::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     let (args, schedule) = schedule_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1360,6 +1364,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=offline_db{model.service_review.configure_db(config);}
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     if let Some(config)=schedule{model.service_review.configure_schedule(config);}
+    #[cfg(all(target_os="linux",feature="agent-status"))]
+    if let Some(config)=agent_status{model.service_review.configure_agent_status(config);}
     #[cfg(feature="manual-pty")]
     if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {
