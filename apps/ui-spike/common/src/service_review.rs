@@ -211,7 +211,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,BrowserPrevious,BrowserNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,BrowserPrevious,BrowserNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -270,6 +270,12 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         { let _=p;false }
     }
+    fn sessions_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.db.is_some()&&matches!(p,Panel::Library|Panel::Providers)}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=p;false}
+    }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     fn db_snapshot(&self,p:Panel)->Option<&ai_persistence::OfflineSnapshot>{
         if let Some((origin,Ok(Review::Database(snapshot))))=&self.result{if *origin==p{return Some(snapshot);}}None
@@ -281,7 +287,8 @@ impl View{
         match c{
             Command::Read=>config.request(p),
             Command::DbCatalog if p==Panel::Chat=>Some(OfflineRequest::Conversations{after:None}),
-            Command::DbNext if matches!(p,Panel::Chat|Panel::Library)=>crate::db_review::next(self.db_snapshot(p)?),
+            Command::DbNext if matches!(p,Panel::Chat|Panel::Library|Panel::Providers)=>crate::db_review::next(self.db_snapshot(p)?),
+            Command::DbSessions if self.sessions_panel(p)=>Some(OfflineRequest::Sessions{after:None}),
             Command::DbOpenChat if p==Panel::Chat=>Some(OfflineRequest::Chat{chat:crate::db_review::conversation_at(self.db_snapshot(p)?,self.db_selected?)?.clone(),after:0}),
             Command::DbWorkspaces if p==Panel::Library=>Some(OfflineRequest::Workspaces{after:None}),
             Command::DbOpenWorkspace if p==Panel::Library=>Some(OfflineRequest::Projects{workspace:crate::db_review::workspace_at(self.db_snapshot(p)?,self.db_selected?)?.id.clone(),after:None}),
@@ -335,7 +342,7 @@ impl View{
         match c{Command::BrowserPrevious=>page.previous(),Command::BrowserNext=>page.next(),_=>None}
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
-    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()}
+    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.sessions_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -353,9 +360,11 @@ impl View{
             _=>false,
         };}
         match c{
-            Command::Read=>self.pending.is_none(),
+            Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
+            Command::DbSessions=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::BrowserPrevious|Command::BrowserNext=>p==Panel::Browser&&self.pending.is_none()&&self.browser_start(c).is_some(),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
+            Command::DbNext if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
@@ -402,6 +411,13 @@ impl View{
             ("service-db-open-workspace",Text::DbOpenWorkspace,Command::DbOpenWorkspace,false),
             ("service-db-selected-preferences",Text::DbSelectedPreferences,Command::DbSelectedPreferences,false),
         ]);}
+        if self.sessions_panel(p){
+            controls.push(("service-db-sessions",Text::DbSessions,Command::DbSessions,false));
+            if p==Panel::Providers{
+                controls.push(("service-db-next",Text::DbNext,Command::DbNext,false));
+                if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+            }
+        }
         if p==Panel::Settings&&self.database_panel(p){controls.push(("service-db-global-preferences",Text::DbGlobalPreferences,Command::DbGlobalPreferences,false));}
         if matches!(p,Panel::Settings|Panel::Library)&&self.database_panel(p){
             controls.push(("service-db-apply-appearance",Text::DbApplyAppearance,Command::DbApplyAppearance,self.db_appearance_applied));
@@ -429,7 +445,7 @@ impl View{
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         let query=if schedule.is_some(){Some(self.schedule_query(command)?)}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        let db_request=self.db_request(p,command);
+        let db_request=self.db_request(p,command).and_then(|r|Some((self.db.as_ref()?.path().clone(),r)));
         let _=command;self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
@@ -437,12 +453,12 @@ impl View{
             let result=(||{
                 #[cfg(feature="local-resources")]
                 if Self::local_panel(p){return crate::local_resources::run(&flag).map(Review::Resources);}
-                let path=path.ok_or(Failure::Invalid)?;
                 if let Some((config,start))=browser_review{return config.run(start,&flag).map(Review::Browser);}
                 #[cfg(all(target_os="linux",feature="project-scheduler"))]
                 if let (Some(config),Some(query))=(schedule,query){return crate::schedule_review::run(config,query,&flag).map(Review::Schedule);}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
-                if let Some(request)=db_request{return crate::db_review::run(&path,request,&flag).map(Review::Database);}
+                if let Some((directory,request))=db_request{return crate::db_review::run(&directory,request,&flag).map(Review::Database);}
+                let path=path.ok_or(Failure::Invalid)?;
                 let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
                     Panel::Context|Panel::Agents=>crate::planning_review::MAX_BYTES,_=>return Err(Failure::Invalid)};
                 let bytes=catalog_capture::read_bytes(&path,limit,&flag)?;
@@ -493,7 +509,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::BrowserPrevious|Command::BrowserNext=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::BrowserPrevious|Command::BrowserNext=>self.read(p,c),
             Command::DbApplyAppearance=>return (false,None),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
@@ -519,6 +535,8 @@ impl View{
             tr(l,"Project schedules · offline owner-bound read","Automatizaciones del proyecto · lectura offline vinculada al propietario")
         }else if p==Panel::Browser{
             tr(l,"Reviewed browser capture · inert source, no network or model grant","Captura web revisada · fuente inerte, sin red ni permiso para el modelo")
+        }else if p==Panel::Providers&&self.sessions_panel(p){
+            tr(l,"Saved logical sessions and optional provider contract review · separate sources","Sesiones lógicas guardadas y revisión opcional de contrato de proveedor · fuentes separadas")
         }else if self.database_panel(p){
             tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
         }else if p==Panel::Studio{
@@ -540,7 +558,7 @@ impl View{
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
                 else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
-                else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
+                else if self.schedule_panel(p)||self.database_panel(p)||self.sessions_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
         if let Some((origin,result))=&self.result{if *origin==p{match result{
@@ -657,7 +675,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>10,Panel::Settings=>5,_=>3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>8,Panel::Library=>11,Panel::Settings=>5,_=>3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));

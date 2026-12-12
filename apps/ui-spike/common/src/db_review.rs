@@ -1,6 +1,6 @@
 //! Explicit Linux offline database observation. No writes or IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
-use ai_domain::{ConversationId,WorkspaceId};
+use ai_domain::{ConversationId,WorkspaceId,SessionId};
 use ai_persistence::{OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 #[derive(Clone)]
@@ -67,6 +67,7 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Conversations{next:Some(after),..}=>Some(OfflineRequest::Conversations{after:Some(after.clone())}),
     OfflineSnapshot::Workspaces{next:Some(after),..}=>Some(OfflineRequest::Workspaces{after:Some(after.clone())}),
     OfflineSnapshot::Projects{workspace,next:Some(after),..}=>Some(OfflineRequest::Projects{workspace:workspace.clone(),after:Some(after.clone())}),
+    OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
     _=>None,
 }}
 pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
@@ -86,6 +87,7 @@ pub(crate) fn workspace_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ai_pe
 pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
     conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
         ||matches!(snapshot,OfflineSnapshot::Projects{records,..} if records.get(index).is_some())
+        ||matches!(snapshot,OfflineSnapshot::Sessions{records,..} if records.get(index).is_some())
 }
 pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<PreferenceScope>{
     if let Some(w)=workspace_at(snapshot,index){
@@ -94,6 +96,10 @@ pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<Pref
     if let OfflineSnapshot::Projects{records,..}=snapshot{
         let p=records.get(index)?;
         return (!p.retired).then(||PreferenceScope::Project(p.id.clone()));
+    }
+    if let OfflineSnapshot::Sessions{records,..}=snapshot{
+        let session=records.get(index)?;
+        return session.closed_ms.is_none().then(||PreferenceScope::Session(session.id.clone()));
     }
     None
 }
@@ -156,6 +162,18 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
                 tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",|p|p.as_str())));
             for (i,p) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             if records.is_empty(){rows.push(tr(l,"No projects on this page","No hay proyectos en esta página").into());}
+        }
+        OfflineSnapshot::Sessions{after,records,..}=>{
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Owner logical sessions","Sesiones lógicas del propietario"),records.len(),
+                tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",SessionId::as_str)));
+            for (i,s) in records.iter().enumerate(){
+                let status=s.closed_ms.map_or_else(||tr(l,"Logically open","Abierta lógicamente").into(),|t|format!("{} {t} ms",tr(l,"Closed at","Cerrada en")));
+                rows.push(format!("{}{} · {}: {} · {}: {} ms · {status}",if selected==Some(i){"▸ "}else{""},s.id.as_str(),
+                    tr(l,"Conversation","Conversación"),s.conversation.as_str(),tr(l,"Created","Creada"),s.created_ms));
+            }
+            if records.is_empty(){rows.push(tr(l,"No sessions on this page","No hay sesiones en esta página").into());}
+            rows.push(tr(l,"Logical session references only; no provider account, login, quota, process or live connection inferred.",
+                "Solo referencias de sesión lógica; no se infiere cuenta de proveedor, inicio de sesión, cuota, proceso ni conexión activa.").into());
         }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));

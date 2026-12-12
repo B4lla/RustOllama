@@ -2,8 +2,8 @@
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
-    Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
-use ai_domain::{ConversationId,WorkspaceId,ProjectId};
+    Result,SettingKey,StoreError,WorkspaceRecord,SessionSummary,MAX_MESSAGE_BYTES};
+use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
 use std::path::Path;
 #[derive(Clone)]
 pub enum OfflineRequest {
@@ -12,6 +12,7 @@ pub enum OfflineRequest {
     Library{workspace:WorkspaceId},
     Workspaces{after:Option<WorkspaceId>},
     Projects{workspace:WorkspaceId,after:Option<ProjectId>},
+    Sessions{after:Option<SessionId>},
     Preferences{scope:PreferenceScope},
 }
 // No Debug: messages may contain private content.
@@ -21,6 +22,7 @@ pub enum OfflineSnapshot {
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
     Workspaces{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>,next:Option<WorkspaceId>},
     Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,next:Option<ProjectId>},
+    Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
@@ -91,6 +93,16 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 }
                 let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
                 Ok(OfflineSnapshot::Projects{workspace,after,records,next})
+            }
+            OfflineRequest::Sessions{after}=>{
+                let mut records=db.list_sessions(uid,after.as_ref(),16).await?;
+                if records.len()>16||records.iter().any(|r|r.closed_ms.is_some_and(|t|t<r.created_ms))
+                    ||records.windows(2).any(|p|p[0].id.as_str()>=p[1].id.as_str())
+                    ||records.first().is_some_and(|r|after.as_ref().is_some_and(|a|r.id.as_str()<=a.as_str())){
+                    return Err(StoreError::Integrity);
+                }
+                let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
+                Ok(OfflineSnapshot::Sessions{after,records,next})
             }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
@@ -256,6 +268,27 @@ mod tests{
         let missing=WorkspaceId::parse("missing").map_err(|_|StoreError::Integrity)?;
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Projects{workspace:missing,after:None}).await,Err(StoreError::CatalogUnavailable)));
         Ok(())
+    }
+    #[tokio::test]
+    async fn session_catalog_reports_closed_and_open_without_runtime_claim()->Result<()>{
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.create_conversation(uid,&c,1).await?;
+        for i in 0..17{
+            let session=SessionId::parse(&format!("session-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_session(uid,&session,&c,2).await?;
+            if i==0{db.close_session(uid,&session,3).await?;}
+        }
+        db.close().await;
+        let OfflineSnapshot::Sessions{records,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::Sessions{after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),15);assert_eq!(cursor.as_str(),"session-14");
+        assert_eq!(records[0].closed_ms,Some(3));assert_eq!(records[1].closed_ms,None);
+        assert!(records.iter().all(|r|r.conversation==c));
+        let OfflineSnapshot::Sessions{records,next,..}=review_existing(dir.path(),OfflineRequest::Sessions{after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),2);assert!(next.is_none());Ok(())
     }
     #[tokio::test]
     async fn real_history_catalog_and_preferences()->Result<()>{
