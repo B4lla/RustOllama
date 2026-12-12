@@ -18,6 +18,8 @@ mod model_inventory;
 mod service_review;
 mod planning_review;
 mod browser_review;
+#[cfg(feature="local-resources")]
+mod local_resources;
 #[cfg(all(target_os="linux",feature="offline-db"))]
 mod db_review;
 #[cfg(all(target_os="linux",feature="project-scheduler"))]

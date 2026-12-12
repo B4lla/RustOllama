@@ -15,8 +15,11 @@ manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
 offline-db = ["dep:ai-persistence", "dep:tokio"]
 project-scheduler = ["offline-db", "dep:ai-ipc", "ai-persistence/tool-scope", "ai-agent-core/scheduler-lab-operator"]
 
+local-resources = ["dep:ai-node-contracts"]
+
 [dependencies]
 ai-performance = { path = "../../../crates/performance" }
+ai-node-contracts = { path = "../../../crates/node-contracts", optional = true }
 ai-git-inspect = { path = "../../../crates/git-inspect" }
 ai-workspace = { path = "../../../crates/workspace" }
 ai-model-store = { path = "../../../crates/model-store" }

@@ -202,6 +202,8 @@ fn manager()->Result<ConnectorManager,Failure>{
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
 enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),
+    #[cfg(feature="local-resources")]
+    Resources(crate::local_resources::Snapshot),
     #[cfg(all(target_os="linux",feature="offline-db"))]
     Database(ai_persistence::OfflineSnapshot),
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
@@ -326,7 +328,9 @@ impl View{
         Panel::Browser=>Some(self.browser.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
-    pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()||self.pending.is_some()}
+    fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
+    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()}
+    pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
@@ -337,7 +341,7 @@ impl View{
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
-        if self.path(p).is_none(){return match c{
+        if !self.has_source(p){return match c{
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire)),
             _=>false,
@@ -360,11 +364,11 @@ impl View{
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
         if !self.visible(p){return Vec::new();}
         let mut controls=vec![
-            ("service-review-read",if self.schedule_panel(p){Text::ScheduleRead}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
+            ("service-review-read",if Self::local_panel(p){Text::LocalResourcesRead}else if self.schedule_panel(p){Text::ScheduleRead}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
-        if self.path(p).is_none(){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
         if self.schedule_panel(p){controls.extend([
             ("service-schedule-next",Text::Next,Command::ScheduleNext,false),
             ("service-schedule-select-previous",Text::ScheduleSelectPrevious,Command::ScheduleSelectPrevious,false),
@@ -406,7 +410,8 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
-        let path=self.path(p)?.clone();
+        let path=self.path(p).cloned();
+        if !self.has_source(p){return None;}
         let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         let schedule=self.schedule.as_ref().filter(|_|p==Panel::Jobs).cloned();
@@ -419,6 +424,9 @@ impl View{
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
+                #[cfg(feature="local-resources")]
+                if Self::local_panel(p){return crate::local_resources::run(&flag).map(Review::Resources);}
+                let path=path.ok_or(Failure::Invalid)?;
                 if let Some(config)=browser_review{return config.run(&flag).map(Review::Browser);}
                 #[cfg(all(target_os="linux",feature="project-scheduler"))]
                 if let (Some(config),Some(query))=(schedule,query){return crate::schedule_review::run(config,query,&flag).map(Review::Schedule);}
@@ -492,8 +500,10 @@ impl View{
     }
     pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
         if !self.visible(p){return Vec::new();}
-        let mut rows=vec![if self.path(p).is_none(){
+        let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if Self::local_panel(p){
+            tr(l,"Actual local host observation · separate from example cluster nodes","Observación real del equipo local · separada de los nodos de ejemplo")
         }else if self.schedule_panel(p){
             tr(l,"Project schedules · offline owner-bound read","Automatizaciones del proyecto · lectura offline vinculada al propietario")
         }else if p==Panel::Browser{
@@ -518,6 +528,7 @@ impl View{
         }
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
+                else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
                 else if self.schedule_panel(p)||self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
                 else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
         }
@@ -535,6 +546,8 @@ impl View{
             #[cfg(all(target_os="linux",feature="project-scheduler"))]
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
+            #[cfg(feature="local-resources")]
+            Ok(Review::Resources(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{
@@ -723,6 +736,23 @@ mod tests{
         assert!(v.take_db_appearance(Panel::Library,1).is_none());
         assert_eq!(v.take_db_appearance(Panel::Library,2),Some((Some(crate::Theme::Dark),None)));
         assert!(v.take_db_appearance(Panel::Library,3).is_none());Ok(())
+    }
+    #[cfg(feature="local-resources")]
+    #[test]fn local_resources_are_explicit_and_never_grant_cluster_controls(){
+        let mut v=View::default();
+        for p in [Panel::Cluster,Panel::Performance]{
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),3);
+            assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
+            assert!(v.action(p,Command::Poll).is_none());
+        }
+        let (tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Cluster,cancel:Arc::clone(&cancel),rx});
+        assert!(v.action(Panel::Performance,Command::Read).is_none());
+        v.navigate(Panel::Cluster,Panel::Performance);
+        assert!(cancel.load(Ordering::Acquire));
+        let _=tx.send(Err(Failure::Cancelled));
+        assert!(v.apply(Panel::Performance,1,Command::Poll).0);
+        assert!(v.result.is_none());assert!(v.action(Panel::Performance,Command::Read).is_some());
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
