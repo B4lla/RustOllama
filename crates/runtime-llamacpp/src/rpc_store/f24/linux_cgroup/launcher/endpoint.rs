@@ -172,13 +172,18 @@ impl Launcher {
     {
         let Some(sample) = self.sample(child, now)? else { return Ok(None); };
         let launch = load(&self.dir, &self.bound)?;
+        let model = launch.plan.model.as_ref().ok_or(Error::Unresolved)?;
+        model.check_file()?;
+        if !model.mapped_by(child.id())? { return Ok(None); }
         let key = endpoint_args(&launch.plan.review.args, endpoint)?;
         verify_key_file(key, launch.plan.review.gid, endpoint)?;
         let Some(listener) = owned_listener(child.id(), endpoint.port())? else { return Ok(None); };
         let Some(after) = self.sample(child, now)? else { return Err(Error::Unresolved); };
         if !after.follows(&sample) { return Err(Error::Invalid); }
-        let evidence = hash(&("f24-loopback-listener-v1", sample.process_evidence(),
-            listener, endpoint.port(), endpoint.alias()))?;
+        model.check_file()?;
+        if !model.mapped_by(child.id())? { return Err(Error::Unresolved); }
+        let evidence = hash(&("f24-loopback-listener-v2", sample.process_evidence(),
+            model, listener, endpoint.port(), endpoint.alias()))?;
         Ok(Some(ReadyEvidence { sample: after, listener, endpoint: evidence }))
     }
 

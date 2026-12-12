@@ -10,6 +10,7 @@ use std::{
 
 pub mod telemetry;
 pub mod endpoint;
+pub mod model;
 pub(crate) mod ram;
 
 const PLAN: &str = "f24-launch-plan.json";
@@ -117,6 +118,8 @@ struct Plan {
     review: Review,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ram_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<model::Record>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +177,11 @@ fn load(dir: &Path, bound: &Bound) -> Result<LaunchState, Error> {
     let stopped = marker(STOPPED)?;
     if entered && !issued { return Err(Error::Invalid); }
     ram::check_records(dir, &plan, issued || entered)?;
+    if let Some(model) = &plan.model {
+        if !model.matches(&plan.bound.custody.correlation, &plan.review) {
+            return Err(Error::Invalid);
+        }
+    }
     Ok(LaunchState { plan, issued, entered, stopped })
 }
 /// Validate launch records whenever the F20 store inspects this custody.
@@ -226,7 +234,7 @@ impl Launcher {
     /// is bound. Does not launch anything. No runtime can execute until the
     /// journal emits its durable Start intent and the host calls start.
     pub fn prepare(target: LaunchTarget, root: Root, review: Review) -> Result<Self, Error> {
-        Self::prepare_inner(target, root, review, None)
+        Self::prepare_inner(target, root, review, None, None)
     }
 
     /// Enforce the existing CPU host-RAM allocation as a conservative total
@@ -238,11 +246,24 @@ impl Launcher {
             return Err(Error::Invalid);
         }
         let limit = ram::approved_budget(&pending.plan, allocation)?;
-        Self::prepare_inner(target, root, review, Some(limit))
+        Self::prepare_inner(target, root, review, Some(limit), None)
     }
 
-    fn prepare_inner(target: LaunchTarget, root: Root, review: Review, ram_limit: Option<u64>)
-        -> Result<Self, Error> {
+    /// New F24 local path: the expensive full GGUF hash is performed by
+    /// the host before acquiring the scheduler mutex. The sealed pin is
+    /// checked against the exact durable run and reviewed launch arguments.
+    pub fn prepare_reviewed_cpu(target: LaunchTarget, root: Root, review: Review,
+        pending: &PendingRun<'_>, allocation: &ai_performance::planning::ActiveAllocation<'_>,
+        model: model::VerifiedModel) -> Result<Self, Error> {
+        if target.dir != pending.path || target.participant.fence.run != pending.plan.id() {
+            return Err(Error::Invalid);
+        }
+        let limit = ram::approved_budget(&pending.plan, allocation)?;
+        Self::prepare_inner(target, root, review, Some(limit), Some(model.into_record()))
+    }
+
+    fn prepare_inner(target: LaunchTarget, root: Root, review: Review, ram_limit: Option<u64>,
+        model: Option<model::Record>) -> Result<Self, Error> {
         review.check()?;
         trusted_tree(&target.dir, true)?;
         let s = state(&target.dir, target.participant.fence.run)?;
@@ -253,7 +274,11 @@ impl Launcher {
         check_group_permissions(&target.path)?;
         no_journal(&target.dir)?;
         let _lock = lock(&target.dir, true)?;
-        let plan = Plan { version: 1, bound: bound.clone(), review, ram_limit };
+        if let Some(model) = &model {
+            if !model.matches(&bound.custody.correlation, &review) { return Err(Error::Invalid); }
+            model.check_file()?;
+        }
+        let plan = Plan { version: 1, bound: bound.clone(), review, ram_limit, model };
         // Plan is durable before modifying the group's resource controls.
         write(&target.dir, PLAN, &plan)?;
         ram::apply(&target.dir, &target.path, &plan)?;
@@ -283,6 +308,7 @@ impl Launcher {
         let path = checked_group(&self.root, &self.bound)?;
         check_group_permissions(&path)?;
         ram::verify_live(&self.dir, &path, &s.plan)?;
+        if let Some(model) = &s.plan.model { model.check_file()?; }
         if populated(&small_text(&path.join("cgroup.events"), 4096)?)? {
             return Err(Error::Unresolved);
         }
@@ -373,6 +399,7 @@ pub fn helper_main(root_path: &Path, dir: &Path) -> Result<(), Error> {
     let path = checked_group(&root, &b)?;
     check_group_permissions(&path)?;
     ram::verify_live(dir, &path, &s.plan)?;
+    if let Some(model) = &s.plan.model { model.check_file()?; }
     write(dir, ENTERED, &Marker::for_plan(&s.plan)?)?;
     // Move this trusted helper itself BEFORE executing any runtime code.
     // 0 is the calling process, not an arbitrary PID chosen by a client.

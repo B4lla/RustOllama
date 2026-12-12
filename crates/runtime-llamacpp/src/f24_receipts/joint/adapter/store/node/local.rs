@@ -18,6 +18,10 @@ use crate::{inference_probe::Endpoint,
 /// No launch from a model, IPC command or remote claim.
 pub trait Backend: NodeService {
     fn reviewed_local_launch(&mut self, b: Binding, pending: &PendingRun<'_>) -> Option<Review>;
+    /// Return the sealed model pin preverified outside scheduler locks.
+    /// No hashing multi-GB files inside acquisition or telemetry.
+    fn reviewed_local_model(&mut self, _b: Binding, _pending: &PendingRun<'_>)
+        -> Option<crate::rpc_store::f24::linux_cgroup::launcher::model::VerifiedModel> { None }
     fn permit_local_start(&mut self, b: Binding, p: Participant) -> bool;
     /// Register the actual child for monitoring. PID is NOT readiness or
     /// absence evidence. Backend must not spawn another process here.
@@ -156,6 +160,10 @@ impl<S: Backend> NodeService for LocalService<S> {
             .map_err(|_| DispatchUnconfirmed)?;
         let review = self.backend.reviewed_local_launch(b, pending).ok_or(DispatchUnconfirmed)?;
         review.check().map_err(|_| DispatchUnconfirmed)?;
+        let model = self.backend.reviewed_local_model(b, pending).ok_or(DispatchUnconfirmed)?;
+        if model.digest() != pending.reviewed_plan().workload().model {
+            return Err(DispatchUnconfirmed);
+        }
         let root = Root::open(&self.root).map_err(|_| DispatchUnconfirmed)?;
         let (peer, receipt) = self.backend.acquire_local(b, pending, allocation)?;
         let p = receipt.participant;
@@ -164,7 +172,7 @@ impl<S: Backend> NodeService for LocalService<S> {
             return Err(DispatchUnconfirmed);
         }
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
-        let launcher = Launcher::prepare_cpu(target, root, review, pending, allocation)
+        let launcher = Launcher::prepare_reviewed_cpu(target, root, review, pending, allocation, model)
             .map_err(|_| DispatchUnconfirmed)?;
         self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, model_io: IoState::default(), stopping: false,
             absence: None, terminal: false });
