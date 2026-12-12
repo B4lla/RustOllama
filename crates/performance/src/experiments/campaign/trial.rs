@@ -257,6 +257,13 @@ pub trait Authority {
         raw: &Raw,
         raw_digest: Digest,
     ) -> Option<Digest>;
+    /// Explicit async-store path: authenticate completion and actual cleanup
+    /// without writing raw bytes. Must independently validate the exact ticket
+    /// and digest. Called again after storage; evidence must remain identical.
+    /// Legacy authorities cannot silently authorize this path.
+    fn verify_finished_for_storage(
+        &mut self, _record: &Record, _ticket: adapter::Ticket, _raw: &Raw, _digest: Digest,
+    ) -> Option<Digest> { None }
     fn cleanup(&mut self, record: &Record, recovery_boot: Digest, receipt: Digest) -> bool;
 }
 /// Historical, read-only data. Deliberately cannot yield a runnable Campaign
@@ -442,7 +449,15 @@ impl Journal {
     pub async fn archive(
         &self,
         review: runner::Review,
-        mut read: impl FnMut(Digest, Digest, usize) -> Option<Vec<u8>>,
+        read: impl FnMut(Digest, Digest, usize) -> Option<Vec<u8>>,
+    ) -> Result<Archive, Error> {
+        self.archive_stored(review, &mut evidence::SyncReader(read)).await
+    }
+
+    /// Reopen history through the asynchronous shared store without blocking
+    /// an executor or accepting a caller-provided digest/record list.
+    pub async fn archive_stored(
+        &self, review: runner::Review, read: &mut impl evidence::Reader,
     ) -> Result<Archive, Error> {
         let records = self.history(review).await?;
         if records.len() != runner::worklist(review).map_err(Error::Runner)?.len()
@@ -465,7 +480,7 @@ impl Journal {
             if limit == 0 {
                 return Err(Error::Corrupt);
             }
-            let bytes = read(self.scope, digest, limit).ok_or(Error::Storage)?;
+            let bytes = read.read(self.scope, digest, limit).await.ok_or(Error::Storage)?;
             if bytes.len() > limit {
                 return Err(Error::Corrupt);
             }
@@ -943,7 +958,7 @@ impl<A: Adapter> Supervisor<A> {
         max_age: u64,
     ) -> Result<bool, Error> {
         self.poll_inner(ledger, catalog, settings, current, authority,
-            None::<&mut evidence::Legacy>, now, max_age).await
+            None::<&mut evidence::Legacy>, &mut || now, max_age).await
     }
 
     /// Explicit asynchronous CAS path. Authority still authenticates physical
@@ -958,11 +973,11 @@ impl<A: Adapter> Supervisor<A> {
         current: Manifest,
         authority: &mut impl Authority,
         store: &mut impl evidence::Store,
-        now: u64,
+        clock: &mut impl FnMut() -> u64,
         max_age: u64,
     ) -> Result<bool, Error> {
         self.poll_inner(ledger, catalog, settings, current, authority,
-            Some(store), now, max_age).await
+            Some(store), clock, max_age).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -974,9 +989,10 @@ impl<A: Adapter> Supervisor<A> {
         current: Manifest,
         authority: &mut impl Authority,
         store: Option<&mut S>,
-        now: u64,
+        clock: &mut impl FnMut() -> u64,
         max_age: u64,
     ) -> Result<bool, Error> {
+        let mut now = clock();
         if self.uncertain {
             return Err(Error::RecoveryRequired);
         }
@@ -1044,7 +1060,12 @@ impl<A: Adapter> Supervisor<A> {
                         return Err(Error::Invalid);
                     }
                 };
-                let Some(cleanup) = authority.finished(&r, t, &raw, digest).filter(|d| {
+                let verified = if store.is_some() {
+                    authority.verify_finished_for_storage(&r, t, &raw, digest)
+                } else {
+                    authority.finished(&r, t, &raw, digest)
+                };
+                let Some(cleanup) = verified.filter(|d| {
                     super::present(*d)
                         && !self.seen.contains(d)
                         && *d != digest
@@ -1067,12 +1088,17 @@ impl<A: Adapter> Supervisor<A> {
                     self.uncertain = true;
                     let stored = store.persist(&object).await;
                     self.uncertain = false;
-                    if !stored || !authority.global_ready(self.journal.boot, self.pool_snapshot)
+                    let after = clock();
+                    if !stored || after < now || after >= r.plan.deadline
+                        || self.live(catalog, settings, current, after, max_age).is_err()
+                        || !authority.global_ready(self.journal.boot, self.pool_snapshot)
                         || !authority.authorize(&r.plan, r.plan.route()?, r.reservation)
+                        || authority.verify_finished_for_storage(&r, t, &raw, digest) != Some(cleanup)
                     {
                         self.stop().await?;
                         return Err(Error::Unauthorized);
                     }
+                    now = after;
                 }
                 if let Err(e) = self.campaign.finish(raw.receipt, now) {
                     self.stop().await?;

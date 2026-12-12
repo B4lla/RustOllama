@@ -2,7 +2,7 @@
 
 This is a separate integration workspace until PR #5's `shared-cas-lab` and PR #25 are integrated. It deliberately does not introduce a second content store, initialize a CAS, or add a new central SQL migration.
 
-The daemon must open its existing `SharedCas`, resolve the real owner/workspace/project via `Instance::f24_cas_scope`, then construct `Evidence` with its approved quota and CAS wall-clock timestamp. Use it with `trial::Supervisor::poll_stored` (not the legacy synchronous poll). The physical authority must still authenticate the result and resource absence, including cleanup evidence. The supervisor persists raw bytes and readback before Finished SQL and F21 release.
+The daemon must open its existing `SharedCas`, resolve the real owner/workspace/project via `Instance::f24_cas_scope`, then construct `Evidence` with its approved quota and CAS wall-clock timestamp. Use it with `trial::Supervisor::poll_stored` (not the legacy synchronous poll), passing the real host monotonic clock callback. The physical authority implements `verify_finished_for_storage` to authenticate the result and resource absence, including cleanup evidence; the supervisor rechecks authority and deadline after CAS returns. Raw bytes and readback precede Finished SQL and F21 release. For historical read use `Instance::f24_trial_archive` with the same scoped Evidence reader. No live campaign is created from archive data.
 
 References use the existing F03 Artifact namespace and an exact project scope. Retry accepts only a matching live reference with verified bytes. Retired/corrupt/missing references do not authorize a result. The bridge does not create, retire or garbage-collect other references.
 
@@ -12,4 +12,4 @@ After the F03 dependency is available, check with:
 cargo test --manifest-path integrations/f24-shared-cas/Cargo.toml
 ```
 
-Not compiled or executed here. The concrete daemon authority, global gate, F03 retention/backup of raw and provenance objects, and complete asynchronous archive read orchestration are still pending. Raw storage alone is not proof of authenticity.
+Not compiled or executed here. The concrete daemon authority, global gate, F03 retention/backup of raw and provenance objects, and daemon wiring are still pending. Raw storage alone is not proof of authenticity.

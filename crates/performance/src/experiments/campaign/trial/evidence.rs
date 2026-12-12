@@ -53,3 +53,16 @@ pub(super) struct Legacy;
 impl Store for Legacy {
     async fn persist(&mut self, _: &Object) -> bool { false }
 }
+
+/// Bounded historical read through an owner-scoped live reference.
+pub trait Reader {
+    fn read(&mut self, scope: Digest, digest: Digest, max: usize)
+        -> impl Future<Output = Option<Vec<u8>>> + '_;
+}
+
+pub(super) struct SyncReader<F>(pub F);
+impl<F: FnMut(Digest, Digest, usize) -> Option<Vec<u8>>> Reader for SyncReader<F> {
+    async fn read(&mut self, scope: Digest, digest: Digest, max: usize) -> Option<Vec<u8>> {
+        (self.0)(scope, digest, max)
+    }
+}

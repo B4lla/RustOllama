@@ -108,6 +108,15 @@ impl Store for Evidence<'_> {
     }
 }
 
+impl ai_performance::experiments::campaign::trial::evidence::Reader for Evidence<'_> {
+    async fn read(&mut self, scope: Digest, digest: Digest, max: usize) -> Option<Vec<u8>> {
+        match self.read_raw(scope, digest, max).await {
+            Ok(bytes) => { self.last_error = None; Some(bytes) }
+            Err(error) => { self.last_error = Some(error); None }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -325,6 +325,18 @@ impl Instance {
         let journal = trial::Journal::new(self.pool.clone(), scope, boot)?;
         Ok(journal.history(review).await?)
     }
+    /// Read a complete historical archive using an authenticated scoped
+    /// asynchronous store. Never opens a new execution or changes SQL state.
+    pub async fn f24_trial_archive(
+        &self, uid: u32, project: &ProjectId, boot: Digest, review: runner::Review,
+        read: &mut impl trial::evidence::Reader,
+    ) -> Result<trial::Archive, Error> {
+        self.f24_schema().await?;
+        let scope = self.f24_scope(uid, project, false).await?;
+        if review.spec.manifest.key.scope != scope { return Err(Error::Scope); }
+        let journal = trial::Journal::new(self.pool.clone(), scope, boot)?;
+        Ok(journal.archive_stored(review, read).await?)
+    }
     /// Explicit cleanup of old trial records, also for retired projects.
     /// Scope is derived from the owner/project catalog, never from the receipt.
     pub async fn reconcile_f24_trial(

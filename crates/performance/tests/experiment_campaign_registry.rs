@@ -2590,6 +2590,11 @@ mod trial_supervisor_tests {
         ) -> Option<Digest> {
             self.0.then_some(d(170 + r.plan.step.sequence as u8))
         }
+        fn verify_finished_for_storage(
+            &mut self, r: &tr::Record, _: ad::Ticket, _: &col::Raw, _: Digest,
+        ) -> Option<Digest> {
+            self.0.then_some(d(170 + r.plan.step.sequence as u8))
+        }
         fn cleanup(&mut self, _: &tr::Record, _: Digest, _: Digest) -> bool {
             self.0
         }
@@ -2980,6 +2985,22 @@ mod trial_supervisor_tests {
         assert_eq!(archive.boot, d(140));
         assert_eq!(archive.records.len(), 7);
         assert_eq!(archive.raw.len(), 7);
+        struct AsyncRead<'a> {
+            scope: Digest,
+            blobs: &'a std::collections::BTreeMap<Digest, Vec<u8>>,
+        }
+        impl tr::evidence::Reader for AsyncRead<'_> {
+            async fn read(&mut self, scope: Digest, digest: Digest, max: usize) -> Option<Vec<u8>> {
+                if scope != self.scope { return None; }
+                self.blobs.get(&digest).filter(|v| v.len() <= max).cloned()
+            }
+        }
+        let restored = new.archive_stored(review, &mut AsyncRead { scope: m.key.scope, blobs: &blobs })
+            .await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(restored.records, archive.records);
+        assert_eq!(restored.raw.len(), archive.raw.len());
+        assert!(matches!(new.archive_stored(review,
+            &mut AsyncRead { scope: d(99), blobs: &blobs }).await, Err(tr::Error::Storage)));
         assert!(matches!(
             new.archive(review, |_, _, _| Some(vec![0])).await,
             Err(tr::Error::Corrupt)
@@ -3247,7 +3268,7 @@ mod trial_supervisor_tests {
         let ticket = sup.start(&mut l, &c, &s, m, plan, &mut a, 100, 20)
             .await.map_err(|e| format!("{e:?}"))?;
         let mut store = Denied { observed: None };
-        assert_eq!(sup.poll_stored(&mut l, &c, &s, m, &mut a, &mut store, 102, 20).await,
+        assert_eq!(sup.poll_stored(&mut l, &c, &s, m, &mut a, &mut store, &mut || 102, 20).await,
             Err(tr::Error::Unauthorized));
         assert_eq!(store.observed, Some(ticket.reservation));
         assert_eq!(l.available(1), Ok(30));
