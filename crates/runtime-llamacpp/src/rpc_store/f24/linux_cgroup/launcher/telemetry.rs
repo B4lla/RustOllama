@@ -136,6 +136,7 @@ impl Launcher {
         if !l.entered { return Ok(None); }
         let group = checked_group(&self.root, &self.bound)?;
         check_group_permissions(&group)?;
+        ram::verify_live(&self.dir, &group, &l.plan)?;
         let pid = child.id();
         let proc = Path::new("/proc").join(pid.to_string());
         if !same_executable(&proc, &l.plan.review.runtime)? { return Ok(None); }
@@ -148,6 +149,9 @@ impl Launcher {
             || !populated(&small_text(&group.join("cgroup.events"), 4096)?)?
         { return Err(Error::Invalid); }
         let measured = counters(&group)?;
+        if l.plan.ram_limit.is_some_and(|limit| measured.memory_current_bytes > limit) {
+            return Err(Error::Unresolved);
+        }
         if child.try_wait()?.is_some()
             || process_birth(&small_text(&proc.join("stat"), PROC_LIMIT)?, pid)? != born
             || !same_executable(&proc, &l.plan.review.runtime)?

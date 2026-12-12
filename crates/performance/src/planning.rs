@@ -56,6 +56,11 @@ pub struct ActiveAllocation<'a> {
 }
 impl ActiveAllocation<'_> {
     pub fn job(&self) -> u64 { self.job }
+    /// Kind of a pool actually reserved by this job (not a free pool).
+    pub fn pool_kind(&self, id: PoolId) -> Option<PoolKind> {
+        self.totals.get(&id)?;
+        self.pools.get(&id).map(|p| p.kind)
+    }
     /// Physical node, pool and reserved byte count.
     pub fn pools(&self) -> impl Iterator<Item = (u64, PoolId, u64)> + '_ {
         self.totals.iter().filter_map(|(&id, &bytes)| {

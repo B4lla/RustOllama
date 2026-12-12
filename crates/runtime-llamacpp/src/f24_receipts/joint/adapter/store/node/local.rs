@@ -4,7 +4,7 @@
 //! remain the trusted backend. No duplicated accounting or fake telemetry.
 use super::*;
 use crate::rpc_store::f24::linux_cgroup::{
-    Root, LocalAbsence, launcher::{Launcher, Review, telemetry::Sample},
+    Root, LocalAbsence, launcher::{Launcher, Review, ram, telemetry::Sample},
 };
 use std::{path::PathBuf, process::Child};
 
@@ -118,6 +118,9 @@ impl<S: Backend> NodeService for LocalService<S> {
             return Err(StartError::Unknown);
         }
         let reviewed = self.backend.plan(m, step, reservation)?;
+        // This lab service only enforces host RAM for CPU placements. GPU
+        // and shared accelerator pools need a separate physical authority.
+        if !ram::cpu_only(&reviewed.plan) { return Err(StartError::NoEffect); }
         // Read-only preflight; root privileges are never acquired here.
         Root::open(&self.root).map_err(|_| StartError::NoEffect)?;
         self.active = None;
@@ -125,13 +128,16 @@ impl<S: Backend> NodeService for LocalService<S> {
     }
     fn authorize_acquisition(&mut self, m: Manifest, b: Binding, plan: &ReviewedPlan,
         allocation: &ActiveAllocation<'_>) -> bool {
-        self.active.is_none() && self.backend.authorize_acquisition(m, b, plan, allocation)
+        self.active.is_none() && ram::approved_budget(plan, allocation).is_ok()
+            && self.backend.authorize_acquisition(m, b, plan, allocation)
     }
     fn acquire_local(&mut self, b: Binding, pending: &PendingRun<'_>,
         allocation: &ActiveAllocation<'_>) -> Result<(Peer, ReservationReceipt), DispatchUnconfirmed> {
         if self.active.is_some() || pending.reviewed_plan().id() != b.run {
             return Err(DispatchUnconfirmed);
         }
+        ram::approved_budget(pending.reviewed_plan(), allocation)
+            .map_err(|_| DispatchUnconfirmed)?;
         let review = self.backend.reviewed_local_launch(b, pending).ok_or(DispatchUnconfirmed)?;
         review.check().map_err(|_| DispatchUnconfirmed)?;
         let root = Root::open(&self.root).map_err(|_| DispatchUnconfirmed)?;
@@ -142,7 +148,8 @@ impl<S: Backend> NodeService for LocalService<S> {
             return Err(DispatchUnconfirmed);
         }
         let target = pending.prepare_local_cgroup(&root, p).map_err(|_| DispatchUnconfirmed)?;
-        let launcher = Launcher::prepare(target, root, review).map_err(|_| DispatchUnconfirmed)?;
+        let launcher = Launcher::prepare_cpu(target, root, review, pending, allocation)
+            .map_err(|_| DispatchUnconfirmed)?;
         self.active = Some(Attempt { binding: b, launcher, child: None, sample: None, stopping: false,
             absence: None, terminal: false });
         Ok((peer, receipt))
@@ -196,7 +203,8 @@ impl<S: Backend> NodeService for LocalService<S> {
             }
             if n.absence != Some(absence) { return Err(DispatchUnconfirmed); }
         }
-        if !a.stopping {
+        if !a.stopping && matches!(n.state, NodeState::Starting | NodeState::Ready)
+            && !matches!(view.phase, Phase::Stopping | Phase::Terminal) {
             if let Some(child) = &mut a.child {
                 if child.try_wait().map_err(|_| DispatchUnconfirmed)?.is_some() {
                     // Unexpected exit triggers cleanup; never infer tree absence.

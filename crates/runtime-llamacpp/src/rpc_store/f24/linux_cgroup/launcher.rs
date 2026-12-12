@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod telemetry;
+pub(crate) mod ram;
 
 const PLAN: &str = "f24-launch-plan.json";
 const ISSUED: &str = "f24-launch-issued.json";
@@ -109,7 +110,13 @@ fn check_group_permissions(path: &Path) -> Result<(), Error> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan { version: u16, bound: Bound, review: Review }
+struct Plan {
+    version: u16,
+    bound: Bound,
+    review: Review,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ram_limit: Option<u64>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker { version: u16, plan: [u8; 32] }
@@ -165,6 +172,7 @@ fn load(dir: &Path, bound: &Bound) -> Result<LaunchState, Error> {
     let entered = marker(ENTERED)?;
     let stopped = marker(STOPPED)?;
     if entered && !issued { return Err(Error::Invalid); }
+    ram::check_records(dir, &plan, issued || entered)?;
     Ok(LaunchState { plan, issued, entered, stopped })
 }
 /// Validate launch records whenever the F20 store inspects this custody.
@@ -181,7 +189,7 @@ pub(super) fn check_records(dir: &Path, bound: Option<&Bound>, fence: Option<[u8
         }
     };
     if !exists(PLAN)? {
-        for name in [ISSUED, ENTERED, STOPPED, LOCK] {
+        for name in [ISSUED, ENTERED, STOPPED, LOCK, ram::APPLIED] {
             if exists(name)? { return Err(Error::Unresolved); }
         }
         return Ok(());
@@ -201,6 +209,7 @@ pub(super) fn check_admission(dir: &Path, bound: Option<&Bound>) -> Result<(), E
         if read::<Plan>(dir, PLAN)?.is_some() {
             let s = load(dir, b)?;
             if s.issued || s.entered || s.stopped { return Err(Error::Unresolved); }
+            ram::check_records(dir, &s.plan, true)?;
         }
     }
     Ok(())
@@ -216,6 +225,23 @@ impl Launcher {
     /// is bound. Does not launch anything. No runtime can execute until the
     /// journal emits its durable Start intent and the host calls start.
     pub fn prepare(target: LaunchTarget, root: Root, review: Review) -> Result<Self, Error> {
+        Self::prepare_inner(target, root, review, None)
+    }
+
+    /// Enforce the existing CPU host-RAM allocation as a conservative total
+    /// cgroup charge ceiling. Never translate VRAM into RAM or reserve again.
+    pub fn prepare_cpu(target: LaunchTarget, root: Root, review: Review,
+        pending: &PendingRun<'_>, allocation: &ai_performance::planning::ActiveAllocation<'_>)
+        -> Result<Self, Error> {
+        if target.dir != pending.path || target.participant.fence.run != pending.plan.id() {
+            return Err(Error::Invalid);
+        }
+        let limit = ram::approved_budget(&pending.plan, allocation)?;
+        Self::prepare_inner(target, root, review, Some(limit))
+    }
+
+    fn prepare_inner(target: LaunchTarget, root: Root, review: Review, ram_limit: Option<u64>)
+        -> Result<Self, Error> {
         review.check()?;
         trusted_tree(&target.dir, true)?;
         let s = state(&target.dir, target.participant.fence.run)?;
@@ -226,8 +252,10 @@ impl Launcher {
         check_group_permissions(&target.path)?;
         no_journal(&target.dir)?;
         let _lock = lock(&target.dir, true)?;
-        let plan = Plan { version: 1, bound: bound.clone(), review };
+        let plan = Plan { version: 1, bound: bound.clone(), review, ram_limit };
+        // Plan is durable before modifying the group's resource controls.
         write(&target.dir, PLAN, &plan)?;
+        ram::apply(&target.dir, &target.path, &plan)?;
         Ok(Self { root, dir: target.dir, bound, fresh: true, child_pid: None })
     }
     /// Reopen solely for fencing; an old issued marker is never retried.
@@ -253,6 +281,7 @@ impl Launcher {
         s.plan.review.check()?;
         let path = checked_group(&self.root, &self.bound)?;
         check_group_permissions(&path)?;
+        ram::verify_live(&self.dir, &path, &s.plan)?;
         if populated(&small_text(&path.join("cgroup.events"), 4096)?)? {
             return Err(Error::Unresolved);
         }
@@ -342,6 +371,7 @@ pub fn helper_main(root_path: &Path, dir: &Path) -> Result<(), Error> {
     }
     let path = checked_group(&root, &b)?;
     check_group_permissions(&path)?;
+    ram::verify_live(dir, &path, &s.plan)?;
     write(dir, ENTERED, &Marker::for_plan(&s.plan)?)?;
     // Move this trusted helper itself BEFORE executing any runtime code.
     // 0 is the calling process, not an arbitrary PID chosen by a client.
