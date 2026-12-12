@@ -220,7 +220,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -319,6 +319,10 @@ impl View{
             Command::DbCatalog if p==Panel::Chat=>Some(OfflineRequest::Conversations{after:None}),
             Command::DbNext if matches!(p,Panel::Chat|Panel::Library|Panel::Providers)=>crate::db_review::next(self.db_snapshot(p)?),
             Command::DbSessions if self.sessions_panel(p)=>Some(OfflineRequest::Sessions{after:None}),
+            Command::DbProviderAccounts|Command::DbProviderUnrevoked if p==Panel::Providers=>Some(OfflineRequest::Providers{
+                query:ai_persistence::offline_providers::Query::Accounts{unrevoked_only:c==Command::DbProviderUnrevoked,after:None}}),
+            Command::DbProviderDetail if p==Panel::Providers=>crate::db_review::provider_detail(self.db_snapshot(p)?,self.db_selected?),
+            Command::DbProviderParent if p==Panel::Providers=>crate::db_review::provider_parent(self.db_snapshot(p)?),
             Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls if p==Panel::Chat=>{
                 // Never fall back to the startup chat when another catalog
                 // result is visible. Open that conversation explicitly first.
@@ -545,7 +549,7 @@ impl View{
             Command::BrowserPrevious|Command::BrowserNext=>p==Panel::Browser&&self.pending.is_none()&&self.browser_start(c).is_some(),
             Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelSelectPrevious|Command::ModelSelectNext|Command::ModelVerify=>self.model_panel(p)&&self.pending.is_none()&&self.model_available(c),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
-            Command::DbNext if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
+            Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail=>p==Panel::Chat&&self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
@@ -649,7 +653,15 @@ impl View{
         if self.sessions_panel(p){
             controls.push(("service-db-sessions",Text::DbSessions,Command::DbSessions,false));
             if p==Panel::Providers{
-                controls.push(("service-db-next",Text::DbNext,Command::DbNext,false));
+                controls.extend([
+                    ("service-db-next",Text::DbNext,Command::DbNext,false),
+                    ("service-db-select-previous",Text::DbSelectPreviousItem,Command::DbSelectPrevious,false),
+                    ("service-db-select-next",Text::DbSelectNextItem,Command::DbSelectNext,false),
+                    ("service-db-provider-accounts",Text::DbProviderAccounts,Command::DbProviderAccounts,false),
+                    ("service-db-provider-unrevoked",Text::DbProviderUnrevoked,Command::DbProviderUnrevoked,false),
+                    ("service-db-provider-detail",Text::DbProviderDetail,Command::DbProviderDetail,false),
+                    ("service-db-provider-parent",Text::DbProviderParent,Command::DbProviderParent,false),
+                ]);
                 if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
             }
         }
@@ -762,7 +774,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
             Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
             Command::MarketPrevious|Command::MarketNext=>{
                 #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -820,7 +832,7 @@ impl View{
         }else if p==Panel::Browser{
             tr(l,"Reviewed browser capture · inert source, no network or model grant","Captura web revisada · fuente inerte, sin red ni permiso para el modelo")
         }else if p==Panel::Providers&&self.sessions_panel(p){
-            tr(l,"Saved logical sessions and optional provider contract review · separate sources","Sesiones lógicas guardadas y revisión opcional de contrato de proveedor · fuentes separadas")
+            tr(l,"Saved provider accounts, usage, logical sessions and optional contract review · separate sources","Cuentas de proveedor, consumo, sesiones lógicas guardadas y revisión opcional de contrato · fuentes separadas")
         }else if self.database_panel(p){
             tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
         }else if p==Panel::Studio{

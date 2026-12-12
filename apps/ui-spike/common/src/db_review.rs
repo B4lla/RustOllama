@@ -1,7 +1,7 @@
 //! Explicit Linux offline database observation. No writes or IPC.
 use crate::{Locale,Panel,catalog_capture::{self,Failure}};
 use ai_domain::{ConversationId,WorkspaceId,SessionId};
-use ai_persistence::{offline_authority as authority,OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
+use ai_persistence::{offline_authority as authority,offline_providers as providers,OfflineRequest,OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language,StoreError};
 use std::{ffi::OsString,io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 #[derive(Clone)]
 pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:ConversationId,after:u64}
@@ -70,8 +70,40 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Projects{workspace,next:Some(after),..}=>Some(OfflineRequest::Projects{workspace:workspace.clone(),after:Some(after.clone())}),
     OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
     OfflineSnapshot::Authority{chat,view}=>Some(OfflineRequest::Authority{chat:chat.clone(),query:authority_next(view)?}),
+    OfflineSnapshot::Providers{view}=>Some(OfflineRequest::Providers{query:provider_next(view)?}),
     _=>None,
 }}
+fn provider_next(v:&providers::View)->Option<providers::Query>{
+    use providers::{View,Query};
+    match v{
+        View::Accounts{unrevoked_only,next:Some(after),..}=>Some(Query::Accounts{unrevoked_only:*unrevoked_only,after:Some(after.clone())}),
+        View::Sessions{account,next:Some(after),..}=>Some(Query::Sessions{account:account.key.clone(),after:Some(after.clone())}),
+        View::Runs{account,session,next:Some(after),..}=>Some(Query::Runs{account:account.key.clone(),session:session.id.clone(),after:Some(after.clone())}),
+        View::Usage{account,session,run,next:Some(after),..}=>Some(Query::Usage{account:account.key.clone(),session:session.id.clone(),run:run.id.clone(),after:*after}),
+        _=>None,
+    }
+}
+pub(crate) fn provider_detail(snapshot:&OfflineSnapshot,index:usize)->Option<OfflineRequest>{
+    use providers::{View,Query};
+    let OfflineSnapshot::Providers{view}=snapshot else{return None;};
+    let query=match view{
+        View::Accounts{rows,..}=>Query::Sessions{account:rows.get(index)?.key.clone(),after:None},
+        View::Sessions{account,rows,..}=>Query::Runs{account:account.key.clone(),session:rows.get(index)?.id.clone(),after:None},
+        View::Runs{account,session,rows,..}=>Query::Usage{account:account.key.clone(),session:session.id.clone(),run:rows.get(index)?.id.clone(),after:0},
+        _=>return None,
+    };
+    Some(OfflineRequest::Providers{query})
+}
+pub(crate) fn provider_parent(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{
+    use providers::{View,Query};
+    let OfflineSnapshot::Providers{view}=snapshot else{return None;};
+    let query=match view{
+        View::Sessions{..}=>Query::Accounts{unrevoked_only:false,after:None},
+        View::Runs{account,..}=>Query::Sessions{account:account.key.clone(),after:None},
+        View::Usage{account,session,..}=>Query::Runs{account:account.key.clone(),session:session.id.clone(),after:None},
+        _=>return None,
+    };Some(OfflineRequest::Providers{query})
+}
 pub(crate) fn authority_chat(snapshot:&OfflineSnapshot)->Option<&ConversationId>{match snapshot{
     OfflineSnapshot::Chat{chat,..}|OfflineSnapshot::Authority{chat,..}=>Some(chat),_=>None,
 }}
@@ -113,7 +145,7 @@ pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
     conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
         ||matches!(snapshot,OfflineSnapshot::Projects{records,..} if records.get(index).is_some())
         ||matches!(snapshot,OfflineSnapshot::Sessions{records,..} if records.get(index).is_some())
-        ||authority_detail(snapshot,index).is_some()
+        ||authority_detail(snapshot,index).is_some()||provider_detail(snapshot,index).is_some()
 }
 pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<PreferenceScope>{
     if let Some(w)=workspace_at(snapshot,index){
@@ -202,6 +234,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
                 "Solo referencias de sesión lógica; no se infiere cuenta de proveedor, inicio de sesión, cuota, proceso ni conexión activa.").into());
         }
         OfflineSnapshot::Authority{chat,view}=>rows.extend(authority_lines(chat,view,l,selected)),
+        OfflineSnapshot::Providers{view}=>rows.extend(provider_lines(view,l,selected)),
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
@@ -213,6 +246,52 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
     if next(snapshot).is_some(){rows.push(tr(l,"Next page available; independent observation.","Página siguiente disponible; observación independiente.").into());}
     rows.push(tr(l,"Daemon must be stopped. Read-only SQL; SQLite may manage sidecars. No product IPC.",
         "Daemon detenido. SQL de solo lectura; SQLite puede gestionar auxiliares. Sin IPC de producto.").into());
+    rows
+}
+fn account_lines(a:&providers::Account,l:Locale,selected:bool)->Vec<String>{
+    let mut rows=vec![format!("{}{} / {} · {} · {}",if selected{"▸ "}else{""},a.key.id,a.key.epoch,a.provider.as_str(),a.billing.as_str()),
+        format!("{}: {} ms · {}",tr(l,"Recorded binding","Vinculación registrada"),a.bound_ms,
+            a.revoked_ms.map_or_else(||tr(l,"No recorded revocation","Sin revocación registrada").into(),|t|format!("{}: {t} ms",tr(l,"Revoked","Revocada"))))];
+    if let Some(c)=&a.latest{rows.push(format!("{}: {} · {} · {}: {} ms · {}: {}",
+        tr(l,"Latest recorded capability revision","Última revisión de capacidades registrada"),c.revision,c.adapter,
+        tr(l,"Observed","Observada"),c.observed_ms,tr(l,"Recorded expiry (epoch ms)","Caducidad registrada (ms epoch)"),c.expires_ms.map_or_else(||"—".into(),|n|n.to_string())));}
+    else{rows.push(tr(l,"No capability revision recorded","Sin revisión de capacidades registrada").into());}
+    rows
+}
+fn provider_session_lines(s:&providers::Session,l:Locale,selected:bool)->Vec<String>{
+    vec![format!("{}{} · {}: {}",if selected{"▸ "}else{""},s.id.as_str(),tr(l,"Conversation","Conversación"),s.chat.as_str()),
+        format!("{}: {} ms · {}: {} · {}",tr(l,"Bound","Vinculada"),s.bound_ms,tr(l,"Capability revision","Revisión de capacidades"),s.capability_revision,
+            s.closed_ms.map_or_else(||tr(l,"Logically open","Abierta lógicamente").into(),|t|format!("{}: {t} ms",tr(l,"Closed","Cerrada"))))]
+}
+fn provider_lines(v:&providers::View,l:Locale,selected:Option<usize>)->Vec<String>{
+    use providers::View;
+    let mut rows=Vec::new();
+    match v{
+        View::Accounts{unrevoked_only,rows:accounts,..}=>{
+            rows.push(if *unrevoked_only{tr(l,"Account epochs without recorded revocation","Épocas de cuenta sin revocación registrada")}else{tr(l,"Saved provider account epochs","Épocas de cuenta de proveedor guardadas")}.into());
+            for (i,a) in accounts.iter().enumerate(){rows.extend(account_lines(a,l,selected==Some(i)));}
+            if accounts.is_empty(){rows.push(tr(l,"No matching account epochs","Sin épocas de cuenta coincidentes").into());}
+        }
+        View::Sessions{account,rows:sessions,..}=>{
+            rows.extend(account_lines(account,l,false));
+            for(i,s)in sessions.iter().enumerate(){rows.extend(provider_session_lines(s,l,selected==Some(i)));}
+            if sessions.is_empty(){rows.push(tr(l,"No visible bound sessions","Sin sesiones vinculadas visibles").into());}
+        }
+        View::Runs{account,session,rows:runs,..}=>{
+            rows.extend(account_lines(account,l,false));rows.extend(provider_session_lines(session,l,false));
+            for(i,r)in runs.iter().enumerate(){rows.push(format!("{}{} · {}: {} ms · {}: {}",if selected==Some(i){"▸ "}else{""},r.id.as_str(),tr(l,"Turn binding recorded","Vinculación de turno registrada"),r.bound_ms,tr(l,"Usage receipts","Recibos de consumo"),r.receipts));}
+            if runs.is_empty(){rows.push(tr(l,"No bound turns","Sin turnos vinculados").into());}
+        }
+        View::Usage{account,session,run,rows:usage,..}=>{
+            rows.extend(account_lines(account,l,false));rows.extend(provider_session_lines(session,l,false));
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Run","Ejecución"),run.id.as_str(),tr(l,"Recorded receipts","Recibos registrados"),run.receipts));
+            for r in usage{rows.push(format!("#{} · {} · {} · {} · {} ms",r.seq,r.metric.as_str(),r.value.map_or_else(||tr(l,"unknown","desconocido").into(),|n|n.to_string()),
+                match r.observation{providers::Observation::Measured=>tr(l,"measured","medido"),providers::Observation::Estimated=>tr(l,"estimated","estimado"),providers::Observation::Unknown=>tr(l,"unknown","desconocido")},r.recorded_ms));}
+            if usage.is_empty(){rows.push(tr(l,"No receipts on this page","Sin recibos en esta página").into());}
+        }
+    }
+    rows.push(tr(l,"Historical metadata only. Unrevoked does not mean logged in. Usage receipts may overlap; no totals, quota, price, spend, account switching or current capability inferred.",
+        "Solo metadatos históricos. Sin revocación no implica sesión iniciada. Los recibos pueden solaparse; sin totales, cuota, precio, gasto, cambio de cuenta ni capacidades actuales inferidas.").into());
     rows
 }
 fn yes(l:Locale,b:bool)->&'static str{if b{tr(l,"yes","sí")}else{tr(l,"no","no")}}
