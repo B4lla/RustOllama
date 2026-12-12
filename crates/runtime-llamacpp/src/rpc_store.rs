@@ -388,7 +388,11 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         f24::inspect(&path, id)?;
         #[cfg(all(feature = "f24-experiments", feature = "rpc-node-control"))]
         f24::leases::inspect_if_bound(&path, id)?;
+        #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+        f24::linux_cgroup::inspect_if_bound(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
+            #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+            f24::linux_cgroup::require_released(&path, id)?;
             continue;
         }
         let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
@@ -403,6 +407,8 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         {
             return Err(Error::Unresolved);
         }
+        #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+        f24::linux_cgroup::require_journal_release(&path, id, &view)?;
     }
     Ok(count)
 }
@@ -584,6 +590,8 @@ impl RunStore {
         if !release.valid(&intent) {
             return Err(Error::Invalid);
         }
+        #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+        f24::linux_cgroup::require_released(&path, release.id)?;
         if let Some(existing) = inspect_release(&path, release.id)? {
             return if existing == *release {
                 Ok(())
@@ -614,7 +622,11 @@ impl RunStore {
         f24::inspect(&path, id)?;
         #[cfg(all(feature = "f24-experiments", feature = "rpc-node-control"))]
         f24::leases::inspect_if_bound(&path, id)?;
+        #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+        f24::linux_cgroup::inspect_if_bound(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
+            #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+            f24::linux_cgroup::require_released(&path, id)?;
             return Ok(RecoveryTarget::Released);
         }
         match rpc_journal::inspect(&path) {
@@ -625,6 +637,8 @@ impl RunStore {
                         .iter()
                         .all(|node| node.state == NodeState::Absent && node.absence.is_some())
                 {
+                    #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                    f24::linux_cgroup::require_journal_release(&path, id, &view)?;
                     Ok(RecoveryTarget::Released)
                 } else {
                     Ok(RecoveryTarget::Journal)

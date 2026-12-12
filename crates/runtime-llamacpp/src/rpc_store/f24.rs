@@ -13,6 +13,8 @@ pub mod leases;
 
 pub mod evidence;
 pub mod inventory;
+#[cfg(target_os = "linux")]
+pub mod linux_cgroup;
 
 const FILE: &str = "f24-binding.json";
 
