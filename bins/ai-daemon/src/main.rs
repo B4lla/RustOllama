@@ -196,7 +196,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to 12");
+            println!("schema upgraded to {}", ai_persistence::CURRENT_SCHEMA_VERSION);
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;

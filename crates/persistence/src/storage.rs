@@ -12,7 +12,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) const SCHEMA: i64 = 12;
+pub(crate) const SCHEMA: i64 = 13;
+pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
+const MIGRATION_13: &str = include_str!("../migrations/0013_maintenance_cancel_reason.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
 const MIGRATION_10: &str = include_str!("../migrations/0010_owner_preferences.sql");
@@ -327,7 +329,7 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         .await?;
     if !matches!(
         version,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | SCHEMA
+        1..=SCHEMA
     ) {
         return Err(StoreError::UnsupportedSchema(version));
     }
@@ -429,6 +431,11 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
             return Err(StoreError::Integrity);
         }
     }
+    if version >= 13 {
+        sqlx::query("SELECT cancel_reason FROM maintenance_job LIMIT 0").execute(&mut *conn).await?;
+        let guard: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='maintenance_cancel_reason_guard'").fetch_one(&mut *conn).await?;
+        if guard != 1 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -515,6 +522,11 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
             return Err(StoreError::Integrity);
         }
     }
+    if version >= 13 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_cancel_reason_integrity.sql"))
+            .fetch_one(&mut *conn).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -545,7 +557,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=12")
+    sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=13")
         .execute(&mut *tx)
         .await?;
     integrity_on(&mut tx).await?;
@@ -661,7 +674,7 @@ impl Instance {
         .await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1..=11) {
+        if !(1..SCHEMA).contains(&version) {
             return Err(StoreError::UnsupportedSchema(version));
         }
         let pool = connect(&path, false).await?;
@@ -703,8 +716,9 @@ impl Instance {
             if actual < 11 {
                 sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
             }
-            sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=12")
+            if actual < 12 { sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?; }
+            sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=13")
                 .execute(&mut *tx)
                 .await?;
             // Run all semantic checks against the uncommitted schema on the
@@ -892,7 +906,12 @@ async fn prepare_snapshot(
                 sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
             }
             if version >= 5 {
-                sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
+                let restore_sql = if version >= 13 {
+                    include_str!("../queries/restore_check_jobs_v13.sql")
+                } else {
+                    include_str!("../queries/restore_check_jobs.sql")
+                };
+                sqlx::query(restore_sql).execute(&mut *tx).await?;
             }
             let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
             if pending != 0 { return Err(StoreError::Integrity); }
