@@ -578,7 +578,7 @@ impl View{
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
-    pub(crate) fn configure_history_ipc(&mut self,c:crate::history_ipc::Config){self.history_ipc=Some(c);}
+    pub(crate) fn configure_history_ipc(&mut self,c:crate::history_ipc::Config)->io::Result<()>{self.history_outbox=crate::history_ipc::Outbox::recover(&c)?;self.history_ipc=Some(c);Ok(())}
     fn history_ipc_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {p==Panel::Chat&&self.history_ipc.is_some()}
@@ -622,7 +622,7 @@ impl View{
                 Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave=>self.history_ipc.as_ref().is_some_and(|config|self.history_outbox.start(config,c==Command::HistoryIpcRetrySave)),
                 Command::HistoryIpcPollSave=>self.history_outbox.poll(),
                 Command::HistoryIpcCancelReview=>self.history_outbox.discard_review(),
-                Command::HistoryIpcAckSave=>self.history_outbox.acknowledge(),
+                Command::HistoryIpcAckSave=>self.history_ipc.as_ref().is_some_and(|c|self.history_outbox.acknowledge(c)),
                 _=>false,
             }
         }
@@ -1569,7 +1569,7 @@ mod tests{
         let dir=tempfile::tempdir()?;let mut v=View::default();
         assert!(v.action(Panel::Chat,Command::HistoryIpcRead).is_none());
         let (_,Some(config))=crate::history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
-        v.configure_history_ipc(config);
+        v.configure_history_ipc(config)?;
         assert!(v.action(Panel::Chat,Command::HistoryIpcRead).is_some());
         assert!(v.action(Panel::Chat,Command::HistoryIpcNext).is_none());
         assert!(v.action(Panel::Library,Command::HistoryIpcRead).is_none());

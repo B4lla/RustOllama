@@ -285,3 +285,14 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ip
 ```sh
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc frozen_outbox_preserves_identity_and_refuses_uncertain_discard
 ```
+
+
+### Opt-in durable composer journal
+- Reconciled #30 at `b9e5222` via `8a1e3a8`, ten upstream paths. Preserved richer redacted paginated provider API instead of duplicate first-page types; default Providers Read now uses canonical accounts when DB configured. Canonical CAS CLI and available lock edges included.
+- Append `--history-ipc /absolute/private/data chat --durable-outbox /absolute/private/client-journal` to normal UI startup. Both directories must exist, be owner-private and disjoint. Explicit opt-in; pending confirmed text is **unencrypted** in a 0600 file; default remains memory-only. One cooperating client locks the journal with fs2, verifies directory identities and bounded checksum envelope, syncs file and directory before dispatch. No automatic replay. On restart pending record becomes uncertain with exact same chat/ID/body; manual retry gets canonical idempotent receipt, explicit acknowledgement removes record and syncs directory. Acknowledgement failure blocks new staging. Staging left by a crash fails closed; inspect offline, no silent removal. No hostile same-UID isolation or restore-generation binding claimed; do not reuse across restored DB generations.
+- Written journal regressions; new optional fs2 edge in native manifests requires lockfile resolution later. No builds/tests/migrations/CI executed.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_reopens_exact_request_and_blocks_wrong_chat_or_concurrent_client
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_rejects_staging_and_corrupt_record
+```

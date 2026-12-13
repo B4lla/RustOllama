@@ -1405,7 +1405,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if let Some(config)=offline_db{model.service_review.configure_db(config);}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
-    if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config);}
+    if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config)?;}
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     if let Some(config)=schedule{model.service_review.configure_schedule(config);}
     #[cfg(all(target_os="linux",feature="agent-status"))]

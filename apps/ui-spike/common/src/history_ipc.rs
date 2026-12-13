@@ -1,11 +1,13 @@
-//! Read-only native consumer of the dedicated history RPC. Never opens SQLite.
+//! Native consumer of the dedicated history RPC. Never opens SQLite.
+mod journal;
+use std::sync::Arc;
 //! No fallback to a fixture, offline database, provider or different conversation.
 use crate::{Locale,catalog_capture::{self,Failure}};
 use ai_domain::ConversationId;
 use ai_ipc::{control::ControlError,history::{self,Code,Operation,Request,Reply},linux};
 use std::{ffi::OsString,io,path::PathBuf,sync::atomic::AtomicBool};
 #[derive(Clone)]
-pub(crate) struct Config{directory:PathBuf,chat:ConversationId}
+pub(crate) struct Config{directory:PathBuf,chat:ConversationId,journal:Option<Arc<journal::Journal>>}
 impl Config{
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
     pub(crate) fn append_request(&self,id:&str,body:&str)->Result<Request,Failure>{
@@ -38,12 +40,17 @@ impl Config{
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires an absolute daemon directory and chat ID");
-    let i=positions[0];if positions.len()!=1||i==0||i.checked_add(3)!=Some(args.len()){return Err(invalid());}
-    let tail=args.split_off(i);let [_,dir,chat]=tail.as_slice()else{return Err(invalid());};
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, chat ID and optionally --durable-outbox <private absolute directory>");
+    let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
+    let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
     let chat=ConversationId::parse(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
-    Ok((args,Some(Config{directory,chat})))
+    let journal=match extra{
+        []=>None,
+        [flag,root] if flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
+        _=>return Err(invalid()),
+    };
+    Ok((args,Some(Config{directory,chat,journal})))
 }
 pub(crate) struct Snapshot{reply:Reply}
 impl Snapshot{
@@ -78,38 +85,44 @@ mod tests{
         let snapshot=Snapshot{reply};assert_eq!(snapshot.next(&config),Some(8));
         assert!(snapshot.lines(Locale::En).iter().all(|l|!l.contains('\u{202e}')));
         assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
-        let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?};
+        let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,journal:None};
         assert_eq!(snapshot.next(&other),None);Ok(())
     }
 }
 
-// This outbox deliberately has no Debug/Serialize. The frozen draft remains in
-// memory across navigation and lost replies, but not across process restart.
+// Frozen draft remains in memory across navigation; explicitly opted-in confirmed
+// requests also have an owner-private plaintext journal.
 use crate::ComposerToken;
 use std::sync::mpsc::{self,Receiver,TryRecvError};
-struct Frozen{token:ComposerToken,request:Request}
+struct Frozen{token:Option<ComposerToken>,request:Request}
 enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Uncertain(Frozen),Saved(Frozen,u64)}
-pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>}
-impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None}}}
+pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool}
+impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false}}}
 impl Outbox{
+    pub(crate) fn recover(config:&Config)->io::Result<Self>{
+        let mut out=Self::default();out.durable=config.journal.is_some();
+        if let Some(j)=&config.journal{if let Some(f)=j.recover(config)?{out.phase=Phase::Uncertain(f);}}
+        Ok(out)
+    }
     pub(crate) fn can_stage(&self,token:ComposerToken)->bool{matches!(self.phase,Phase::Idle)&&self.last_saved!=Some(token)}
     pub(crate) fn stage(&mut self,config:&Config,token:ComposerToken,body:&str)->bool{
         if !self.can_stage(token)||body.trim().is_empty()||body.len()>crate::MAX_DRAFT_BYTES{return false;}
         let mut random=[0u8;16];if getrandom::fill(&mut random).is_err(){return false;}
         let id=format!("ui-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
         let Ok(request)=config.append_request(&id,body)else{return false;};
-        self.phase=Phase::Review(Frozen{token,request});true
+        self.phase=Phase::Review(Frozen{token:Some(token),request});true
     }
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
     pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
     pub(crate) fn discard_review(&mut self)->bool{
-        if !self.reviewing(){return false;}self.phase=Phase::Idle;true
+        if !self.reviewing(){return false;}self.phase=Phase::Idle;self.journal_error=false;true
     }
-    pub(crate) fn acknowledge(&mut self)->bool{
+    pub(crate) fn acknowledge(&mut self,config:&Config)->bool{
         let Phase::Saved(f,_) = &self.phase else{return false;};
-        self.last_saved=Some(f.token);self.phase=Phase::Idle;true
+        if let Some(j)=&config.journal{if j.acknowledge(&f.request).is_err(){self.journal_error=true;return false;}}
+        self.last_saved=f.token;self.phase=Phase::Idle;self.journal_error=false;true
     }
     pub(crate) fn start(&mut self,config:&Config,retry:bool)->bool{
         if if retry{!self.uncertain()}else{!self.reviewing()}{return false;}
@@ -118,10 +131,18 @@ impl Outbox{
         if frozen.request.chat!=config.chat().as_str(){
             self.phase=if retry{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};return false;
         }
+        if let Some(j)=&config.journal{
+            if j.persist(&frozen.request).is_err(){
+                // It may already be durable (e.g. directory fsync failed).
+                // Never discard or change the request after attempting persistence.
+                self.phase=Phase::Uncertain(frozen);self.journal_error=true;return true;
+            }
+        }
+        self.journal_error=false;
         let request=frozen.request.clone();let config=config.clone();let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-history-save".into()).spawn(move||{let _=tx.send(config.append(request));});
-        self.phase=if worker.is_ok(){Phase::Running(frozen,rx)}else if retry{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};
-        worker.is_ok()
+        self.phase=if worker.is_ok(){Phase::Running(frozen,rx)}else if retry||self.durable{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};
+        worker.is_ok()||self.durable
     }
     pub(crate) fn poll(&mut self)->bool{
         let Phase::Running(_,rx)=&self.phase else{return false;};
@@ -132,7 +153,7 @@ impl Outbox{
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let (f,status)=match &self.phase{
-            Phase::Idle=>return vec![],
+            Phase::Idle=>return if self.durable{vec![tr("Durable local outbox enabled; confirmed text stored unencrypted in the selected private directory.","Buzón local durable activo; texto confirmado guardado sin cifrar en la carpeta privada seleccionada.").into()]}else{vec![]},
             Phase::Review(f)=>(f,tr("Review frozen text before saving (not sending to model)","Revisa el texto fijado antes de guardar (sin enviar al modelo)")),
             Phase::Running(f,..)=>(f,tr("Saving; navigation does not cancel the write","Guardando; navegar no cancela la escritura")),
             Phase::Uncertain(f)=>(f,tr("Outcome unknown; retry uses the exact same ID and body. Do not create a new message.","Resultado incierto; reintentar usa el mismo ID y texto. No crear otro mensaje.")),
@@ -142,7 +163,9 @@ impl Outbox{
         if let Phase::Saved(_,seq)=&self.phase{rows.push(format!("{}: {seq}",tr("Saved sequence","Secuencia guardada")));}
         // Exact escaped text, bounded by the composer. Never interpreted as Markdown.
         rows.push(f.request.body.chars().flat_map(char::escape_default).collect());
-        if self.uncertain(){rows.push(tr("Pending request is held only in this process; closing loses retry state.","La solicitud pendiente se conserva solo en este proceso; cerrar pierde el estado de reintento.").into());}
+        if self.durable{rows.push(tr("Confirmed requests are journaled locally without encryption; retry is manual after restart.","Las solicitudes confirmadas se guardan localmente sin cifrar; reintento manual tras reiniciar.").into());}
+        else if self.uncertain(){rows.push(tr("Pending request is held only in this process; closing loses retry state.","La solicitud pendiente se conserva solo en este proceso; cerrar pierde el estado de reintento.").into());}
+        if self.journal_error{rows.push(tr("Journal operation failed; no new message can be staged until resolved.","Falló la operación del journal; no se puede preparar otro mensaje hasta resolverlo.").into());}
         rows
     }
 }
@@ -151,7 +174,7 @@ mod outbox_tests{
     use super::*;
     #[test]fn frozen_outbox_preserves_identity_and_refuses_uncertain_discard()->io::Result<()>{
         let dir=tempfile::tempdir()?;
-        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?};
+        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?,journal:None};
         let token=ComposerToken{chat_generation:1,revision:2};let mut o=Outbox::default();
         assert!(o.stage(&config,token,"original"));
         let Phase::Review(f)=&o.phase else{panic!("review")};
@@ -163,7 +186,7 @@ mod outbox_tests{
         let Phase::Uncertain(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("uncertain")};
         assert_eq!(f.request,req);
         let (tx,rx)=mpsc::sync_channel(1);tx.send(Ok(7)).map_err(|_|io::Error::other("channel"))?;
-        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge());
+        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge(&config));
         assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));Ok(())
     }
 }
