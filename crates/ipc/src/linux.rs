@@ -18,6 +18,7 @@ pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
 pub const PROVIDER_RUNTIME_SOCKET_NAME: &str = "provider-runtime-v1.sock";
 pub const CLAUDE_RUNTIME_SOCKET_NAME: &str = "claude-runtime-v1.sock";
+pub const CLAUDE_CATALOG_SOCKET_NAME: &str = "claude-catalog-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -152,6 +153,9 @@ impl Listener {
     }
     pub fn bind_claude_runtime(dir:&Path)->Result<Self,ControlError>{
         Self::bind_named(dir,CLAUDE_RUNTIME_SOCKET_NAME)
+    }
+    pub fn bind_claude_catalog(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,CLAUDE_CATALOG_SOCKET_NAME)
     }
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
@@ -453,4 +457,29 @@ impl ClaudeRuntimeClient{
     pub async fn withdraw_stop(&mut self,mut clock:impl FnMut()->u64)->Result<(),ControlError>{
         self.exchange(crate::claude_runtime::Operation::WithdrawStop,&mut clock).await
     }
+}
+
+pub async fn claude_catalog_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
+where F:FnOnce(u32,crate::claude_runtime::CatalogRequest)->Fut,
+      Fut:Future<Output=crate::claude_runtime::CatalogReply>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::claude_runtime::CatalogRequest=control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_catalog_request(&request)?;
+        let reply=dispatch(uid,request.clone()).await;
+        crate::claude_runtime::validate_catalog_exchange(&request,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn claude_catalog_request(dir:&Path,request:crate::claude_runtime::CatalogRequest)
+    ->Result<crate::claude_runtime::CatalogReply,ControlError>{
+    crate::claude_runtime::validate_catalog_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(CLAUDE_CATALOG_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_catalog_exchange(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
 }

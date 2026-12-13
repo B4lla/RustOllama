@@ -36,9 +36,9 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,failed:bool,wake:Option<u64>}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,failed:bool,wake:Option<u64>}
 pub struct Request{generation:u64,selection:Selection}
-pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>}
+pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>}
 /// A one-shot UI wake, fenced by the same generation as its observation.
 #[derive(Clone,Copy)]
 pub struct Wake{generation:u64,delay:Duration}
@@ -51,10 +51,25 @@ impl Request{
     /// at request start rather than assuming both processes share an epoch.
     pub fn run_local(self)->Completion{
         let generation=self.generation;
-        let result=match tokio::runtime::Builder::new_current_thread().enable_all().build(){
-            Ok(rt)=>rt.block_on(self.read_local()),Err(_)=>Err(ControlError::Invalid),
+        let (result,catalog)=match tokio::runtime::Builder::new_current_thread().enable_all().build(){
+            Ok(rt)=>rt.block_on(async{
+                let catalog=self.read_catalog().await.ok();
+                (self.read_local().await,catalog)
+            }),Err(_)=>(Err(ControlError::Invalid),None),
         };
-        Completion{generation,result}
+        Completion{generation,result,catalog}
+    }
+    async fn read_catalog(&self)->Result<(wire::CatalogReply,Instant),ControlError>{
+        let q=wire::CatalogRequest{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
+            account:self.selection.account.clone(),epoch:1,after:None,limit:wire::CATALOG_LIMIT};
+        let anchor=Instant::now();
+        let reply=ai_ipc::linux::claude_catalog_request(&self.selection.dir,q.clone()).await?;
+        wire::validate_catalog_exchange(&q,&reply)?;
+        if reply.code!=Code::Ok as i32{return Err(ControlError::Invalid);}
+        let ttl=reply.expires_ms.checked_sub(reply.observed_ms).ok_or(ControlError::Invalid)?;
+        let deadline=anchor.checked_add(Duration::from_millis(ttl)).ok_or(ControlError::Invalid)?;
+        if Instant::now()>=deadline{return Err(ControlError::Invalid);}
+        Ok((reply,deadline))
     }
     async fn read_local(self)->Result<(Presentation,Instant),ControlError>{
         let q=wire::Request{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
@@ -96,14 +111,14 @@ impl Request{
             let expires=anchor.checked_add(Duration::from_millis(ttl)).ok_or(ControlError::Invalid)?;
             Ok((value,expires))
         }.await;
-        Completion{generation:self.generation,result}
+        Completion{generation:self.generation,result,catalog:None}
     }
 }
 impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
     /// Retire in-flight results and timer callbacks without changing selection.
     pub fn suspend(&mut self){
-        self.snapshot=None;self.busy=false;self.failed=false;self.wake=None;
+        self.snapshot=None;self.catalog=None;self.busy=false;self.failed=false;self.wake=None;
         self.generation=self.generation.saturating_add(1);
     }
     pub fn disconnect(&mut self){self.suspend();self.selection=None;self.targets.clear();self.active=0;self.selection_revision=self.selection_revision.saturating_add(1);}
@@ -147,16 +162,19 @@ impl View{
         if self.busy{return None;}
         let selection=self.selection.clone()?;
         self.generation=self.generation.checked_add(1)?;
-        self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;
+        self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;self.catalog=None;
         Some(Request{generation:self.generation,selection})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
         self.busy=false;
+        self.catalog=None;
         match c.result{
             Ok((v,deadline)) if Instant::now()<deadline
                 &&self.selection.as_ref().is_some_and(|s|s.session==v.session&&s.account==v.account)
                 &&self.snapshot.as_ref().is_none_or(|(old,_)|old.revision<=v.revision)=>{
+                self.catalog=c.catalog.filter(|(page,end)|Instant::now()<*end
+                    &&page.session==v.session&&page.account==v.account&&!v.stopping);
                 self.snapshot=Some((v,deadline));self.failed=false;
             }
             _=>{self.snapshot=None;self.failed=true;}
@@ -178,7 +196,7 @@ impl View{
     /// worker cannot leave an expired value visible on a static screen.
     pub fn wake(&mut self,wake:Wake)->bool{
         if self.wake!=Some(wake.generation)||self.generation!=wake.generation||!self.ready(){return false;}
-        self.wake=None;self.snapshot=None;true
+        self.wake=None;self.snapshot=None;self.catalog=None;true
     }
     pub fn presentation(&self)->Option<&Presentation>{
         self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
@@ -200,6 +218,17 @@ impl View{
         lines.push(format!("{}: {:?} · {}",tr("State","Estado"),v.stage,v.revision));
         if v.recovery_required{lines.push(tr("Recovery required","Requiere recuperación"));}
         if v.stop_pending{lines.push(tr("Stop requested; independent confirmation required","Parada solicitada; requiere confirmación independiente"));}
+        lines.push(tr("Registered accounts (metadata only)","Cuentas registradas (solo metadatos)"));
+        if let Some((page,_))=self.catalog.as_ref().filter(|(_,end)|Instant::now()<*end){
+            for row in &page.accounts{
+                let state=if row.revoked{tr("Revoked","Revocada")}else if !row.subscription||row.epoch!=1{
+                    tr("Unsupported registration","Registro no compatible")
+                }else{tr("Login unverified","Login no verificado")};
+                lines.push(format!("{} · epoch {} · {state}",row.account,row.epoch));
+            }
+            if page.accounts.is_empty(){lines.push(tr("No registered accounts","Sin cuentas registradas"));}
+            if page.next.is_some(){lines.push(tr("First page only; more accounts exist","Solo primera página; hay más cuentas"));}
+        }else{lines.push(tr("Catalog unavailable","Catálogo no disponible"));}
         let Some(o)=v.observation.as_ref()else{lines.push(tr("Usage and context unknown","Consumo y contexto desconocidos"));return lines;};
         lines.push(format!("{}: {}",tr("Native release","Versión nativa"),o.release));
         for w in &o.windows{
@@ -232,7 +261,7 @@ mod tests{
         let revision=v.selection_revision;
         assert!(v.switch(revision,true));
         assert!(!v.switch(revision,false));
-        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid)}));
+        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid),catalog:None}));
         assert!(v.lines(Locale::En)[0].contains("Claude · b"));
         assert!(!v.switch(v.selection_revision,true));
         assert!(v.switch(v.selection_revision,false));
@@ -250,7 +279,7 @@ mod tests{
         v.suspend();
         assert!(!v.wake(w));assert!(v.configured());assert!(v.presentation().is_none());
         let Some(r)=v.begin()else{panic!("request");};
-        assert!(v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid)}));
+        assert!(v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid),catalog:None}));
         assert_eq!(v.arm().map(Wake::delay),Some(FAILURE_BACKOFF));
     }
     #[test]fn selection_change_retires_pending_completion(){
@@ -259,7 +288,7 @@ mod tests{
         let Some(r)=v.begin()else{panic!("request");};
         assert!(v.begin().is_none());
         assert!(v.select(Path::new("/fixture"),"s".into(),"b".into()).is_ok());
-        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid)}));
+        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid),catalog:None}));
         assert!(v.presentation().is_none());
         assert!(v.lines(Locale::En).join(" ").contains("Claude · b"));
         v.disconnect();assert!(v.lines(Locale::En).is_empty());

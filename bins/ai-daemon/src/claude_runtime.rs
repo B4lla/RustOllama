@@ -93,7 +93,7 @@ impl Queue{
 /// mutable Service escape hatch. Host drives tick explicitly and performs
 /// native local-terminal actions through the guarded owner.
 pub struct HostedClaude<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore>{
-    listener:Listener,owner:RegisteredService<P,A,B,C,V>,queue:Queue,
+    listener:Listener,catalog_listener:Listener,owner:RegisteredService<P,A,B,C,V>,queue:Queue,
 }
 impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore> HostedClaude<P,A,B,C,V>{
     pub fn new(mut owner:RegisteredService<P,A,B,C,V>,revision:u64)->Result<Self,(RegisteredService<P,A,B,C,V>,Error)>{
@@ -102,9 +102,11 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let now=match owner.runtime_now(){Ok(v)=>v,Err(e)=>return Err((owner,e.into()))};
         let listener=match Listener::bind_claude_runtime(owner.instance_directory()){
             Ok(v)=>v,Err(e)=>return Err((owner,e.into()))};
+        let catalog_listener=match Listener::bind_claude_catalog(owner.instance_directory()){
+            Ok(v)=>v,Err(e)=>{drop(listener);return Err((owner,e.into()));}};
         let queue=Queue{uid,session:owner.logical_session().as_str().into(),account:owner.account_id().into(),
             revision,last_now:now,sample:None,expires:0,pending:None};
-        Ok(Self{listener,owner,queue})
+        Ok(Self{listener,catalog_listener,owner,queue})
     }
     /// Refresh only from the same authorized owner. Unknown observations
     /// are omitted, never synthesized. Cleanup does not require credentials.
@@ -161,8 +163,15 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     /// execute terminal input or a provider action within the socket stack.
     pub async fn serve_one(&mut self,wait_ms:u64)->Result<bool,Error>{
         if wait_ms==0||wait_ms>20{return Err(Error::Denied);}
-        let peer=match tokio::time::timeout(Duration::from_millis(wait_ms),self.listener.accept()).await{
+        let accepted=tokio::time::timeout(Duration::from_millis(wait_ms),async{
+            tokio::select!{
+                p=self.listener.accept()=>p.map(|peer|(false,peer)),
+                p=self.catalog_listener.accept()=>p.map(|peer|(true,peer)),
+            }
+        }).await;
+        let (catalog,peer)=match accepted{
             Err(_)=>return Ok(false),Ok(Ok(p))=>p,Ok(Err(e))=>return Err(e.into())};
+        if catalog{return self.serve_catalog(peer).await;}
         let owner=&mut self.owner;let queue=&mut self.queue;
         match tokio::time::timeout(Duration::from_millis(20),linux::claude_runtime_session(peer,|uid,q|{
             let seq=q.sequence;
@@ -171,6 +180,29 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
                     code:protocol::Code::Unavailable as i32,..Default::default()},
             }
         })).await{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
+    }
+    async fn serve_catalog(&mut self,peer:linux::AuthenticatedPeer)->Result<bool,Error>{
+        // Bound both the transport and authority work; no native effect in
+        // this handler. A failed or cancelled review publishes no page.
+        let result=tokio::time::timeout(Duration::from_millis(1000),
+            linux::claude_catalog_session(peer,move|uid,q|async move{
+                let denied=||protocol::CatalogReply{version:protocol::VERSION,sequence:q.sequence,
+                    code:protocol::Code::Unavailable as i32,..Default::default()};
+                if uid!=self.queue.uid||q.session!=self.queue.session||q.account!=self.queue.account
+                    ||self.owner.stopping(){return denied();}
+                let Ok(before)=self.owner.runtime_now()else{return denied();};
+                let Ok(page)=self.registered_accounts(q.after.as_deref(),q.limit).await else{return denied();};
+                let Ok(now)=self.owner.runtime_now()else{return denied();};
+                if now<before||now-before>1000||self.owner.stopping(){return denied();}
+                let Some(expires_ms)=now.checked_add(15_000)else{return denied();};
+                protocol::CatalogReply{version:protocol::VERSION,sequence:q.sequence,
+                    code:protocol::Code::Ok as i32,session:q.session.clone(),account:q.account.clone(),
+                    epoch:q.epoch,after:q.after.clone(),accounts:page.accounts.into_iter().map(|row|
+                        protocol::CatalogAccount{account:row.account,epoch:row.epoch,
+                            subscription:row.subscription,revoked:row.revoked}).collect(),
+                    next:page.next,observed_ms:now,expires_ms}
+            })).await;
+        match result{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
     }
     /// Trusted local host API, not an IPC discovery request. No mutable
     /// access to the owner or other account credentials is exposed.
@@ -226,7 +258,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         self.queue.clear()?;self.owner.stop_admission()?;self.owner.drain().await?;Ok(())
     }
     pub fn into_owner(self)->RegisteredService<P,A,B,C,V>{
-        let Self{listener,owner,..}=self;drop(listener);owner
+        let Self{listener,catalog_listener,owner,..}=self;drop(listener);drop(catalog_listener);owner
     }
 }
 

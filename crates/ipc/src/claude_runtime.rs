@@ -73,6 +73,70 @@ pub struct Observation{
     #[prost(message,repeated,tag="5")]pub windows:Vec<Window>,
     #[prost(message,optional,tag="6")]pub context:Option<Context>,
 }
+/// Separate read-only account catalogue protocol. The request names the
+/// current registered owner, never an arbitrary credential or target account.
+pub const CATALOG_LIMIT:u32=16;
+#[derive(Clone,PartialEq,prost::Message)]
+pub struct CatalogRequest{
+    #[prost(uint32,tag="1")]pub version:u32,
+    #[prost(uint64,tag="2")]pub sequence:u64,
+    #[prost(string,tag="3")]pub session:String,
+    #[prost(string,tag="4")]pub account:String,
+    #[prost(uint64,tag="5")]pub epoch:u64,
+    #[prost(string,optional,tag="6")]pub after:Option<String>,
+    #[prost(uint32,tag="7")]pub limit:u32,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct CatalogAccount{
+    #[prost(string,tag="1")]pub account:String,
+    #[prost(uint64,tag="2")]pub epoch:u64,
+    #[prost(bool,tag="3")]pub subscription:bool,
+    #[prost(bool,tag="4")]pub revoked:bool,
+}
+#[derive(Clone,PartialEq,prost::Message)]
+pub struct CatalogReply{
+    #[prost(uint32,tag="1")]pub version:u32,
+    #[prost(uint64,tag="2")]pub sequence:u64,
+    #[prost(enumeration="Code",tag="3")]pub code:i32,
+    #[prost(string,tag="4")]pub session:String,
+    #[prost(string,tag="5")]pub account:String,
+    #[prost(uint64,tag="6")]pub epoch:u64,
+    #[prost(string,optional,tag="7")]pub after:Option<String>,
+    #[prost(message,repeated,tag="8")]pub accounts:Vec<CatalogAccount>,
+    #[prost(string,optional,tag="9")]pub next:Option<String>,
+    #[prost(uint64,tag="10")]pub observed_ms:u64,
+    #[prost(uint64,tag="11")]pub expires_ms:u64,
+}
+pub fn validate_catalog_request(q:&CatalogRequest)->Result<(),ControlError>{
+    if q.version!=VERSION||q.sequence==0||q.epoch!=1||!(1..=CATALOG_LIMIT).contains(&q.limit){
+        return Err(ControlError::Invalid);
+    }
+    SessionId::parse(&q.session).map_err(|_|ControlError::Invalid)?;
+    JobId::parse(&q.account).map_err(|_|ControlError::Invalid)?;
+    if let Some(after)=&q.after{JobId::parse(after).map_err(|_|ControlError::Invalid)?;}
+    Ok(())
+}
+pub fn validate_catalog_exchange(q:&CatalogRequest,r:&CatalogReply)->Result<(),ControlError>{
+    validate_catalog_request(q)?;
+    if r.version!=VERSION||r.sequence!=q.sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(ControlError::Invalid);}
+    if r.code==Code::Unavailable as i32{
+        return if *r==(CatalogReply{version:VERSION,sequence:q.sequence,code:Code::Unavailable as i32,..Default::default()}){
+            Ok(())}else{Err(ControlError::Invalid)};
+    }
+    if r.code!=Code::Ok as i32||r.session!=q.session||r.account!=q.account||r.epoch!=q.epoch
+        ||r.after!=q.after||r.accounts.len()>q.limit as usize
+        ||r.expires_ms<=r.observed_ms||r.expires_ms-r.observed_ms>15_000{return Err(ControlError::Invalid);}
+    let mut previous=q.after.as_deref().unwrap_or("");
+    for row in &r.accounts{
+        JobId::parse(&row.account).map_err(|_|ControlError::Invalid)?;
+        if row.epoch==0||row.account.as_str()<=previous{return Err(ControlError::Invalid);}
+        previous=&row.account;
+    }
+    if let Some(next)=&r.next{
+        if r.accounts.len()!=q.limit as usize||next.as_str()!=previous{return Err(ControlError::Invalid);}
+    }
+    Ok(())
+}
 const FEATURES:[&str;16]=["interactive_cli","model","effort","mcp","hooks","plugins","skills","subagents",
     "native_permissions","context","compact","usage","subscription_limits","resume","structured_events","cancel"];
 pub fn validate_request(q:&Request)->Result<Operation,ControlError>{
@@ -223,6 +287,18 @@ mod tests{
         let mut r=r;r.sequence=q.sequence;r.account="other".into();r.observed_ms=11;r.expires_ms=20;
         assert!(client.accept(&q,r,12).is_err());
         assert!(client.status(12).is_none());
+    }
+    #[test]fn catalog_rejects_replayed_cursor_and_unsorted_rows(){
+        let q=CatalogRequest{version:VERSION,sequence:1,session:"s".into(),account:"a".into(),
+            epoch:1,after:Some("a".into()),limit:1};
+        let mut r=CatalogReply{version:VERSION,sequence:1,code:Code::Ok as i32,
+            session:"s".into(),account:"a".into(),epoch:1,after:q.after.clone(),
+            accounts:vec![CatalogAccount{account:"b".into(),epoch:1,subscription:true,revoked:false}],
+            next:Some("b".into()),observed_ms:1,expires_ms:10};
+        assert!(validate_catalog_exchange(&q,&r).is_ok());
+        r.accounts[0].account="a".into();assert!(validate_catalog_exchange(&q,&r).is_err());
+        r.accounts[0].account="b".into();r.next=Some("c".into());assert!(validate_catalog_exchange(&q,&r).is_err());
+        r.next=Some("b".into());r.account="other".into();assert!(validate_catalog_exchange(&q,&r).is_err());
     }
     #[test]fn stop_intent_requires_exact_session_and_epoch(){
         let mut q=Request{version:VERSION,sequence:1,session:"s".into(),account:"a".into(),
