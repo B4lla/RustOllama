@@ -22,7 +22,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("schema=32 wal=true runs=0 interrupted=0")
+        String::from_utf8_lossy(&out.stdout).contains("schema=44 wal=true runs=0 interrupted=0")
     );
     assert!(
         Command::new(exe)
