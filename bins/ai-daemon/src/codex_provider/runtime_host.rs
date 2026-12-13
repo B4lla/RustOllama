@@ -47,6 +47,7 @@ fn next_revision(high:u64)->Result<u64,Error>{
 }
 pub struct HostedRuntime<'a>{
     listener:Listener,controller:Controller<'a>,expected:ExpectedBinding,
+    reconcile:bool,published_terminal:bool,
 }
 impl<'a> HostedRuntime<'a>{
     /// Bind under the existing instance lease, not an arbitrary supplied
@@ -57,7 +58,13 @@ impl<'a> HostedRuntime<'a>{
         let seed=(u64::from_le_bytes(bytes)>>1).max(1);
         let controller=Controller::Active(controls::Endpoint::new_seeded(expected.clone(),now,seed)?);
         let listener=Listener::bind_provider_runtime(db.instance_directory())?;
-        Ok(Self{listener,controller,expected})
+        Ok(Self{listener,controller,expected,reconcile:false,published_terminal:false})
+    }
+    pub fn reconciliation_required(&self)->bool{self.reconcile}
+    pub fn terminal_published(&self)->bool{self.published_terminal}
+    fn seal(&mut self){
+        self.reconcile=true;
+        if let Controller::Active(e)=&mut self.controller{let _=e.invalidate();}
     }
     pub fn mode(&self)->Mode{match &self.controller{
         Controller::Active(_)=>Mode::Active,Controller::Maintenance(_)=>Mode::Maintenance,
@@ -70,19 +77,22 @@ impl<'a> HostedRuntime<'a>{
     /// the trusted owner executing existing typed operations; no IPC code
     /// can change the enum or create a new listener through this API.
     pub fn active(&mut self)->Option<&mut controls::Endpoint>{
+        if self.reconcile||self.published_terminal{return None;}
         if let Controller::Active(e)=&mut self.controller{Some(e)}else{None}
     }
     pub fn maintenance(&mut self)->Option<&mut maintenance::Endpoint>{
+        if self.reconcile{return None;}
         if let Controller::Maintenance(e)=&mut self.controller{Some(e)}else{None}
     }
     #[cfg(feature="codex-attachment-service")]
     pub fn attachments(&mut self)->Option<&mut attachments::Endpoint<'a>>{
+        if self.reconcile{return None;}
         if let Controller::Attachments(e)=&mut self.controller{Some(e)}else{None}
     }
     pub async fn enter_maintenance<A:Authority,S:AnchorStore>(&mut self,db:&Instance,
         maintenance_run:RunId,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],
         clock:impl FnMut()->u64)->Result<(),HostError>{
-        if self.mode()!=Mode::Active||self.controller.pending(){return Err(Error::Busy.into());}
+        if self.reconcile||self.mode()!=Mode::Active||self.controller.pending(){return Err(Error::Busy.into());}
         let seed=next_revision(self.controller.high_water())?;
         let next=maintenance::Endpoint::prepare(db,&self.expected,maintenance_run,run,decoder,nonce,seed,clock).await?;
         self.controller=Controller::Maintenance(next);Ok(())
@@ -90,7 +100,7 @@ impl<'a> HostedRuntime<'a>{
     #[cfg(feature="codex-attachment-service")]
     pub fn enter_attachments(&mut self,batch:ai_domain::JobId,plan:attachments::SavedAttachments<'a>,
         now:u64)->Result<(),HostError>{
-        if self.mode()!=Mode::Active||self.controller.pending()||plan.expected()!=&self.expected{
+        if self.reconcile||self.published_terminal||self.mode()!=Mode::Active||self.controller.pending()||plan.expected()!=&self.expected{
             return Err(Error::Binding.into());
         }
         let seed=next_revision(self.controller.high_water())?;
@@ -103,7 +113,8 @@ impl<'a> HostedRuntime<'a>{
     pub async fn enter_active<A:Authority,S:AnchorStore>(&mut self,db:&mut Instance,
         expected:ExpectedBinding,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,discard_confirmed:bool,
         mut clock:impl FnMut()->u64)->Result<(),HostError>{
-        if self.controller.pending()||expected.session!=self.expected.session||expected.account!=self.expected.account{
+        if self.reconcile||self.controller.pending()||expected.session!=self.expected.session||expected.account!=self.expected.account
+            ||self.published_terminal&&expected.run==self.expected.run{
             return Err(Error::Binding.into());
         }
         let has_plan=match &self.controller{
@@ -116,12 +127,83 @@ impl<'a> HostedRuntime<'a>{
         let seed=next_revision(self.controller.high_water())?;
         let mut next=controls::Endpoint::new_seeded(expected.clone(),clock(),seed)?;
         next.sample(db,run,decoder,&mut clock).await?;
-        self.controller=Controller::Active(next);self.expected=expected;Ok(())
+        self.controller=Controller::Active(next);self.expected=expected;self.published_terminal=false;Ok(())
+    }
+    /// One product-facing active tick on the already admitted and bound
+    /// native owner. There is no worker creation or hidden task. A terminal
+    /// receipt is not polled again. The caller retains cleanup authority.
+    pub async fn drive_active<A:Authority,S:AnchorStore>(
+        &mut self,db:&mut Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        confirmation:&mut impl controls::Confirmation,mut clock:impl FnMut()->u64,
+    )->Result<ActiveTick,HostError>{
+        if self.reconcile||self.mode()!=Mode::Active{return Err(Error::Busy.into());}
+        if self.published_terminal{return Ok(ActiveTick::TerminalPublished);}
+        let uid=linux::local_uid()?;
+        let live=resolve(db,uid,&self.expected,run,decoder,&mut clock,true).await;
+        let live=match live{Ok(v)=>v,Err(e)=>{self.seal();return Err(e.into());}};
+        let terminal=live.receipt().is_some_and(|r|r.terminal().is_some());
+        // poll_pinned has its own internal bounded read. Do not externally
+        // cancel it with a select/timeout; interrupted I/O is uncertain.
+        let poll=if terminal{None}else{
+            match poll_recorded(db,uid,&self.expected,run,decoder,20,&mut clock).await{
+                Ok(p)=>Some(p),Err(e)=>{self.seal();return Err(e.into());}
+            }
+        };
+        let sample=match &mut self.controller{
+            Controller::Active(e)=>e.sample(db,run,decoder,&mut clock).await,
+            _=>return Err(Error::Binding.into()),
+        };
+        if let Err(e)=sample{self.seal();return Err(e.into());}
+        let handled=self.serve_one(20,&mut clock).await?;
+        let pending=match &self.controller{
+            Controller::Active(e)=>e.pending().cloned(),_=>None,
+        };
+        if let Some(intent)=pending{
+            let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Binding)?;
+            let result=match &mut self.controller{
+                Controller::Active(e)=>e.execute(&intent,confirmation,db,run,decoder,2_000,nonce,&mut clock).await,
+                _=>return Err(Error::Binding.into()),
+            };
+            match result{
+                Ok(ticket)=>return Ok(ActiveTick::Effect{ticket,poll}),
+                Err(Error::ReconciliationRequired)=>{self.seal();return Err(Error::ReconciliationRequired.into());}
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        Ok(ActiveTick::Observed{poll,handled})
+    }
+    /// The caller reviews the final content separately from display. A
+    /// completed provider receipt alone is not a canonical terminal event.
+    pub async fn review_terminal<A:Authority,S:AnchorStore>(
+        &mut self,db:&mut Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        expected_sequence:u64,store_text:bool,clock:impl FnMut()->u64,
+    )->Result<TerminalPlan,HostError>{
+        if self.reconcile||self.published_terminal||self.mode()!=Mode::Active||self.controller.pending(){
+            return Err(Error::Busy.into());
+        }
+        let uid=linux::local_uid()?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Binding)?;
+        Ok(prepare_terminal(db,uid,&self.expected,run,decoder,expected_sequence,store_text,nonce,clock).await?)
+    }
+    /// Seal control before the terminal transaction. A lost commit reply
+    /// must be reconciled from F01, never retried automatically.
+    pub async fn publish_terminal<A:Authority,S:AnchorStore>(
+        &mut self,db:&mut Instance,plan:TerminalPlan,confirmation:PromptConfirmation,
+        run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,clock:impl FnMut()->u64,
+    )->Result<ImportedHistory,HostError>{
+        if self.reconcile||self.published_terminal||self.mode()!=Mode::Active||self.controller.pending()
+            ||plan.expected!=self.expected{return Err(Error::Binding.into());}
+        let uid=linux::local_uid()?;
+        self.seal();
+        let result=persist_terminal(db,uid,plan,confirmation,run,decoder,clock).await?;
+        self.published_terminal=true;
+        self.reconcile=false;
+        Ok(result)
     }
     /// Bounded exchange. The caller must sample/revalidate the selected
     /// mode and drive physical polling between calls; no effect in IPC.
     pub async fn serve_one(&mut self,wait_ms:u64,mut clock:impl FnMut()->u64)->Result<bool,HostError>{
-        if wait_ms==0||wait_ms>20{return Err(Error::Binding.into());}
+        if self.reconcile||wait_ms==0||wait_ms>20{return Err(Error::Binding.into());}
         let peer=match tokio::time::timeout(Duration::from_millis(wait_ms),self.listener.accept()).await{
             Err(_)=>return Ok(false),Ok(Ok(p))=>p,Ok(Err(e))=>return Err(e.into())};
         let controller=&mut self.controller;
@@ -130,6 +212,12 @@ impl<'a> HostedRuntime<'a>{
             Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false),
         }
     }
+}
+/// Bounded driver result; terminal storage still needs explicit review.
+pub enum ActiveTick{
+    Observed{poll:Option<RecordedPoll>,handled:bool},
+    Effect{ticket:Ticket,poll:Option<RecordedPoll>},
+    TerminalPublished,
 }
 #[cfg(test)]
 mod tests{

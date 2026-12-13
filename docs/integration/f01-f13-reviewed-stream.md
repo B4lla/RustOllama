@@ -34,3 +34,21 @@ This is not a canonical run terminal producer or a live authenticated
 IPC/UI route. The trusted principal must supply redaction and storage
 review. Regression tests cover replacement, withholding, immutable
 completion, exact turn receipt and replay; not executed.
+
+## Atomic terminal publication
+
+ProviderTerminalDraft and append_provider_terminal extend the existing
+history transaction: verify the exact saved session/account/capability
+and native turn receipt, require the current canonical Model state and
+expected sequence, then append only approved completed assistant
+messages and the terminal run event in one transaction. The canonical
+event uses the local guarded clock and stored correlation/owner, not
+an IPC-supplied event. Completed, Failed and native Interrupted (mapped
+to Cancelled) are supported. Unknown stays in reconciliation; the
+canonical Interrupted state remains reserved for recovery. Failed or
+cancelled turns cannot copy partial text. A stale predecessor, mismatched
+turn or expired review rolls back the transaction. No new schema or
+automatic replay after an uncertain commit. Tests written, not run.
+The exact native turn receipt is persisted separately before this
+transaction. An existing terminal or unresolved tool/approval requires
+the owning state machine's reconciliation, not a bypass.

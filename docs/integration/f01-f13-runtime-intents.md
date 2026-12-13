@@ -120,3 +120,20 @@ The imported HostedLogin now retains the exact F18 broker as a mutable
 borrow throughout login, and forwards the async external registry
 review to the unified OAuth stage. The Claude registered owner checks
 the latest account epoch before effects or principal-wide revocation.
+
+## Bounded active product driver and terminal review
+
+HostedRuntime.drive_active composes the already admitted native owner,
+one bounded pinned poll, canonical receipt persistence, fresh runtime
+snapshot, one short IPC exchange and the existing independently reviewed
+intent executor. It skips additional native reads after a terminal
+receipt and seals the host after uncertain effects or failed observation
+publication. The caller retains actual worker and database leases.
+Review_terminal and publish_terminal bind the terminal receipt and
+explicit completed-text retention choice; publication consumes the plan,
+seals IPC first and uses the atomic canonical terminal/history transaction.
+A failed or ambiguous publication keeps the host in reconciliation.
+The owner still has to park/release the physical process, resolve
+approval/tool state if outstanding, publish maintenance results, and
+connect this driver to the actual product entrypoint. No provider request,
+test, compilation or CI was run.

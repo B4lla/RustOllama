@@ -128,7 +128,7 @@ impl Endpoint{
         if now<self.last_now{return Err(Error::Binding);}
         self.last_now=now;Ok(())
     }
-    fn invalidate(&mut self)->Result<(),Error>{
+    pub(super) fn invalidate(&mut self)->Result<(),Error>{
         self.sample=None;self.pending=None;
         self.snapshot=self.snapshot.checked_add(1).ok_or(Error::Binding)?;
         self.advance()
