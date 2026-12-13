@@ -356,6 +356,24 @@ impl Catalog{
 pub struct Selection<A:Authority>{journal:Journal,profiles:Profiles,pin:Pin,authority:A,now:u64}
 impl<A:Authority> Selection<A>{
     pub fn account(&self)->&AccountKey{&self.pin.verified().account.key}
+    pub fn scope(&self)->&Scope{&self.pin.verified().account.scope}
+    pub fn registration_ref(&self)->String{self.pin.registration_ref()}
+    /// Recheck the exact selected generation after external async work.
+    /// Does not renew a lease or expose the authority. Any mismatch denies.
+    pub fn revalidate(&mut self,mut clock:impl FnMut()->Result<u64,Error>)->Result<u64,Error>{
+        let before=clock()?;
+        if before<self.now{return Err(Error::Clock);}
+        let key=self.account().clone();let scope=self.scope().clone();
+        let live=self.authority.current(&key,&scope)?;
+        let now=clock()?;
+        if now<before{return Err(Error::Clock);}
+        self.pin.matches(&live,now)?;
+        self.profiles.select(self.account())?;
+        available(&self.journal)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        self.now=now;
+        Ok(now)
+    }
     pub fn into_dispatcher<P:Platform>(self,platform:P,observer:Box<dyn config_review::Observer>,
         epoch:EpochId)->Result<NativeDispatcher<P,A>,dispatch::Error>{
         let now=platform.now_ms();

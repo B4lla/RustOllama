@@ -2,6 +2,9 @@
 //! native lifecycle and actual Linux IPC are composed in one owner.
 //! No default login, authority, platform, remote/model route or auto-start.
 use ai_persistence::{Instance,StoreError};
+use ai_domain::SessionId;
+use ai_provider_gateway::{credential_broker::host as credentials,credential_vault::OsStore};
+use crate::claude_accounts;
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::{
     EpochId,authorization::{self,AuthorizedHost},config_review,
     dispatch::{self,control::{self,Control,wire::{self,worker::{self,Worker,
@@ -20,7 +23,7 @@ type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 pub enum Error{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
     Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
-    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,
+    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,Canonical(claude_accounts::Error),
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
@@ -65,12 +68,38 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         // pending reservations; never select a new account during recovery.
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
             .map_err(Error::Catalog)?;
+        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission)
+    }
+    /// Product-oriented entry point: require the exact canonical logical
+    /// session and registered native login generation before binding IPC.
+    /// The caller still supplies a real independent authority for all
+    /// subsequent effects; the F18 inventory is a negative admission gate.
+    pub async fn open_registered<V:OsStore>(dir:&Path,request:Request,session:&SessionId,
+        credentials:&mut credentials::Service<V>,platform:P,authority:A,
+        observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
+        let instance=Instance::open(&dir).await.map_err(Error::Store)?;
+        let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
+        if owner!=request.scope.owner{return Err(Error::Owner);}
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
+            account:request.account};
+        let journal=Journal::open(&dir).map_err(Error::Journal)?;
+        let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
+        let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
+            .map_err(Error::Catalog)?;
+        let selection=claude_accounts::select_registered(&instance,uid,session,credentials,selection,
+            ||platform.now_ms()).await.map_err(Error::Canonical)?;
+        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission)
+    }
+    fn finish_open(dir:&Path,instance:Instance,epoch:EpochId,selection:catalog::Selection<A>,
+        platform:P,observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
         let before=platform.now_ms();
-        let dispatcher=selection.into_dispatcher(platform,observer,request.epoch.clone())
+        let dispatcher=selection.into_dispatcher(platform,observer,epoch.clone())
             .map_err(Error::Dispatch)?;
         let now=broker.now_ms().map_err(|_|Error::Clock)?;
         if now<before{return Err(Error::Clock);}
-        let control=Control::new(dispatcher,request.epoch,now).map_err(Error::Control)?;
+        let control=Control::new(dispatcher,epoch,now).map_err(Error::Control)?;
         let worker=Worker::new(control,broker);
         // Bind only after account, storage and control are ready. Failed bind
         // cannot leave an externally reachable half-configured service.
