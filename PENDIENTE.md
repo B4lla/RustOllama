@@ -552,3 +552,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 propietario foreground Service de coordinador con Ready->pump->Report, monitor concurrente de ruta/journal/pairing, lane local acotada y guard de shutdown; Stop/Absence con listeners propios. Pendiente integración serve F01, múltiples relays/proofs y validación física.
 
 - [x] F23 lane local de preparación/consumo de heartbeat y suspensión exacta durante relay coordinador, correlación Report/fence/exporter. Pendiente generación y transporte de Pulse F20 independiente, productor F01 y validación.
+
+- [x] F23 batch foreground acotado de relays del mismo run, prebind de Ready, confirmaciones seriales con deadline común, pumps concurrentes y Report exacto, cierre conjunto fail-closed. Pendiente arranque real F20/F01 y validación multiworker.

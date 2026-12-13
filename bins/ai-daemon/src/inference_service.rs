@@ -1,4 +1,4 @@
-//! Foreground F23 owner for one coordinator relay. Local F01 caller owns
+//! Foreground F23 owner for a bounded set of coordinator relays. Local F01 caller owns
 //! configuration, launch authority and OS credentials; no public IPC or
 //! auto-discovery. No detached tasks, no shared mutex around transport.
 use crate::{
@@ -17,7 +17,7 @@ use ai_runtime_llamacpp::{
     rpc_relay::{Report, End},
     rpc_supervisor::{Participant, RunId, Intent},
 };
-use std::time::Duration;
+use std::{future::{Future, poll_fn}, pin::Pin, task::Poll, time::Duration};
 use tokio::{net::TcpStream, sync::{mpsc, oneshot}, time::{self, MissedTickBehavior}};
 
 #[derive(Debug)]
@@ -43,6 +43,39 @@ pub enum Control {
 }
 pub fn control_lane() -> (mpsc::Sender<Control>, mpsc::Receiver<Control>) {
     mpsc::channel(16)
+}
+
+const MAX_BATCH_RELAYS: usize = 8;
+
+/// Locally reviewed inputs, never constructed from a remote command.
+/// All listeners are prebound before the first Ready exchange.
+pub struct RelayInput {
+    pub node: Hash,
+    pub participant: Participant,
+    pub ready_plan: PairPlan,
+    pub tunnel: Tunnel,
+    pub local_socket: TcpStream,
+}
+type Pump = Pin<Box<dyn Future<Output = Result<Report, rpc_mtls::Error>>>>;
+struct ActivePump {
+    participant: Participant,
+    node: Hash,
+    session: Session,
+    channel: Hash,
+    future: Pump,
+}
+
+/// Poll every retained pump without spawning tasks or taking a global
+/// lock. The caller removes a completed pump before polling it again.
+async fn next_report(pumps: &mut [ActivePump]) -> (usize, Result<Report, rpc_mtls::Error>) {
+    poll_fn(|cx| {
+        for (index, pump) in pumps.iter_mut().enumerate() {
+            if let Poll::Ready(report) = pump.future.as_mut().poll(cx) {
+                return Poll::Ready((index, report));
+            }
+        }
+        Poll::Pending
+    }).await
 }
 
 pub struct Service<L: StopAdapter> {
@@ -141,6 +174,126 @@ impl<L: StopAdapter> Service<L> {
         let listener = plan.bind().map_err(Error::Sockets)?;
         self.remote.accept_live_absence(&self.registry, participant, server, listener,
             timeout_ms, &self.clock, &mut self.transport).await.map_err(Error::Remote)
+    }
+
+    /// Bounded batch for one F20 run, with distinct workers and grants.
+    /// Prebind all listeners before the first Ready. Readiness is committed
+    /// serially under one deadline; payload pumps then run concurrently.
+    /// This deliberately does not start the F20 coordinator or synthesize
+    /// placement. Local sockets must have been supplied by its owner.
+    pub async fn run_relays(&mut self, server: &Server, inputs: Vec<RelayInput>,
+        ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>,
+    ) -> Result<Vec<Report>, Error> {
+        if inputs.is_empty() || inputs.len() > MAX_BATCH_RELAYS { return Err(Error::Config); }
+        let run = inputs[0].participant.fence.run;
+        for (i, input) in inputs.iter().enumerate() {
+            let p = input.participant;
+            if p.fence.run != run || p.data.is_none() || inputs[..i].iter().any(|old| {
+                old.node == input.node || old.participant.fence == p.fence
+                    || old.participant.data.zip(p.data).is_some_and(|(a,b)| a.grant == b.grant)
+            }) { return Err(Error::Config); }
+        }
+        let mut guard = RunGuard { service: self, armed: true };
+        let service = &mut *guard.service;
+        let budget = sockets::Deadline::new(ready_timeout_ms).map_err(Error::Sockets)?;
+        let mut prepared = Vec::with_capacity(inputs.len());
+        // All sockets are bound and validated before the first Ready ACK.
+        for mut input in inputs {
+            let now = service.now()?;
+            let identity = service.registry.identity(input.node).map_err(Error::Pairing)?;
+            let session = Session { peer: identity.pin, epoch: input.participant.fence.peer_epoch };
+            service.registry.verified_deadline(input.node, session, now).map_err(Error::Pairing)?;
+            input.tunnel.reviewed_coordinator_channel(input.participant, identity.pin).map_err(Error::Tunnel)?;
+            service.transport.require_starting(input.participant, now).map_err(Error::Transport)?;
+            let listener = input.ready_plan.bind().map_err(Error::Sockets)?;
+            prepared.push((input, session, listener));
+        }
+        let mut ready = Vec::with_capacity(prepared.len());
+        for (mut input, session, listener) in prepared {
+            service.remote.accept_live_ready(&service.registry, input.participant, server, listener,
+                budget.remaining().map_err(Error::Sockets)?, &service.clock, &mut service.transport,
+                Some(&mut input.tunnel)).await.map_err(Error::Remote)?;
+            service.registry.verified_deadline(input.node, session, service.now()?).map_err(Error::Pairing)?;
+            let channel = input.tunnel.reviewed_coordinator_channel(input.participant, session.peer).map_err(Error::Tunnel)?;
+            ready.push((input, session, channel));
+        }
+        let mut reports = Vec::with_capacity(ready.len());
+        {
+            let mut pumps = Vec::with_capacity(ready.len());
+            for (mut input, session, channel) in ready {
+                service.registry.verified_deadline(input.node, session, service.now()?).map_err(Error::Pairing)?;
+                if input.tunnel.reviewed_coordinator_channel(input.participant, session.peer).map_err(Error::Tunnel)? != channel {
+                    return Err(Error::Config);
+                }
+                pumps.push(ActivePump { participant: input.participant, node: input.node, session, channel,
+                    future: Box::pin(input.tunnel.coordinator(input.local_socket)) });
+            }
+            let mut ticks = time::interval(service.period);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            while !pumps.is_empty() {
+                let completed = tokio::select! {
+                    message = incoming.recv() => {
+                        match message {
+                            Some(Control::PrepareHeartbeat { node, session, reply }) => {
+                                let _ = reply.send(service.prepare_heartbeat(node, session));
+                            }
+                            Some(Control::Heartbeat { pending, proof }) => service.apply_heartbeat(pending, proof)?,
+                            Some(Control::Suspend { node, session }) => {
+                                service.suspend(node, session)?;
+                                if pumps.iter().any(|p| p.node == node && p.session == session) {
+                                    return Err(Error::Cancelled);
+                                }
+                            }
+                            Some(Control::Cancel(id)) => {
+                                service.cancel(id)?;
+                                if id == run { return Err(Error::Cancelled); }
+                            }
+                            Some(Control::Shutdown) | None => return Err(Error::Cancelled),
+                        }
+                        None
+                    }
+                    report = next_report(&mut pumps) => Some(report),
+                    _ = ticks.tick() => {
+                        let outcome = {
+                            let monitor = service.monitor_step();
+                            tokio::pin!(monitor);
+                            tokio::select! {
+                                report = next_report(&mut pumps) => Some(report),
+                                result = &mut monitor => { result?; None }
+                            }
+                        };
+                        if outcome.is_none() {
+                            let now = service.now()?;
+                            for p in &pumps {
+                                service.registry.verified_deadline(p.node, p.session, now).map_err(Error::Pairing)?;
+                            }
+                        }
+                        outcome
+                    }
+                };
+                if let Some((index, result)) = completed {
+                    let pump = pumps.swap_remove(index);
+                    let participant = pump.participant;
+                    let channel = pump.channel;
+                    drop(pump);
+                    let report = result.map_err(Error::Tunnel)?;
+                    if report.fence != participant.fence || report.channel_evidence != channel {
+                        return Err(Error::Config);
+                    }
+                    let now = service.now()?;
+                    service.transport.observe_relay(&report, now).map_err(Error::Transport)?;
+                    reports.push(report);
+                    if report.end != End::Complete {
+                        service.cancel(run)?;
+                        return Err(Error::Cancelled);
+                    }
+                }
+            }
+        }
+        // Each pump's local session is closed; reservations remain held
+        // until independently verified absence. Complete is not run success.
+        guard.armed = false;
+        Ok(reports)
     }
 
     /// One exact managed tunnel, committed Ready, then pump concurrently
