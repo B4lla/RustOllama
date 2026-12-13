@@ -566,6 +566,63 @@ impl Session {
     }
 }
 
+/// Metadata-only checkpoint review. The caller must independently bind the
+/// digest/revision and authorize the exact scope. Configuration inside this
+/// record is historical, not proof of current runtime policy or compatibility.
+/// No Session, prompt, source content, grants or mutation capability escapes.
+pub struct CheckpointReview {
+    pub panel: super::panel::Panel,
+    pub items: Vec<CheckpointItem>,
+    pub events: Vec<CheckpointEvent>,
+}
+pub struct CheckpointItem {
+    pub id: String,
+    pub category: Category,
+    pub bytes: u64,
+    pub active: bool,
+    pub pinned: bool,
+    pub critical: bool,
+}
+pub struct CheckpointEvent {
+    pub before_tokens: Option<u64>,
+    pub after_tokens: u64,
+    pub excluded: usize,
+    pub restored: usize,
+    pub undo: bool,
+    pub summarized: bool,
+}
+pub fn review_checkpoint(record:&Record,scope:&Scope)->Result<CheckpointReview,Error>{
+    if record.as_bytes().len()>MAX_CHECKPOINT_BYTES{return Err(Error::Capacity);}
+    if digest(record.as_bytes())!=record.head.digest{return Err(Error::Stale);}
+    let wire:Wire=serde_json::from_slice(record.as_bytes()).map_err(|_|Error::Invalid)?;
+    if wire.scope!=scope_fields(scope){return Err(Error::Protected);}
+    let expected=Recovery{
+        scope:scope.clone(),
+        binding:Binding{model:wire.binding[0],tokenizer:wire.binding[1],template_and_tools:wire.binding[2]},
+        budget:Budget{window:wire.budget[0],output_reserve:wire.budget[1],margin:wire.budget[2]},
+        workspace_revision:wire.workspace_revision,
+        policy_revision:wire.policy_revision,
+        head:record.head,
+    };
+    drop(wire);
+    // Idle here is only the pure decoder's structural validation input.
+    // The returned projection cannot be used to resume a live session.
+    let session=Session::recover_checkpoint(record,&expected,Activity::Idle)?;
+    let panel=session.panel(scope)?;
+    let active=session.active_set();
+    let mut items=Vec::with_capacity(session.order.len());
+    for id in &session.order{
+        let item=session.ledger.items.get(id).ok_or(Error::Missing)?;
+        items.push(CheckpointItem{id:id.clone(),category:item.category,bytes:item.bytes,
+            active:active.contains(id),pinned:item.pinned,critical:item.critical});
+    }
+    let events=session.history().iter().map(|e|CheckpointEvent{
+        before_tokens:e.before_tokens,after_tokens:e.after_tokens,excluded:e.excluded.len(),
+        restored:e.restored.len(),undo:e.undo,summarized:e.summary.is_some(),
+    }).collect();
+    Ok(CheckpointReview{panel,items,events})
+}
+
 #[cfg(feature = "sqlite-store")]
 pub(super) fn verify_storage_record(record: &Record, scope: &Scope) -> Result<(), Error> {
     if record.as_bytes().len() > MAX_CHECKPOINT_BYTES {

@@ -122,6 +122,20 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn exact_blob_verification_can_cancel_and_does_not_change_store()->Result<()>{
+        let dir=private()?;let store=Store::open(dir.path())?;
+        let body=vec![42u8;131_072];let blob=digest(&body);
+        let path=dir.path().join("blobs").join(&blob);
+        fs::write(&path,&body)?;
+        let id=put(dir.path(),&blob,body.len() as u64)?;
+        assert!(matches!(store.verify_bounded_with_progress(&id,1,|_|true),Err(Error::Limit)));
+        assert!(matches!(store.verify_bounded_with_progress(&id,body.len() as u64,|n|n<65_536),Err(Error::Cancelled)));
+        assert_eq!(store.verify_bounded_with_progress(&id,body.len() as u64,|_|true)?.bytes,body.len() as u64);
+        fs::write(&path,vec![43u8;body.len()])?;
+        assert!(matches!(store.verify_bounded_with_progress(&id,body.len() as u64,|_|true),Err(Error::Integrity)));
+        drop(store);drop(Store::open_existing(dir.path())?);Ok(())
+    }
+    #[test]
     fn exclusive_writer_and_corruption_rejected() -> Result<()> {
         let dir=private()?; let writer=Store::open(dir.path())?;
         assert!(matches!(inspect(dir.path(), || true),Err(Error::Busy)));

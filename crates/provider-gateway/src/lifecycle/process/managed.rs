@@ -5,7 +5,7 @@ use super::{admission::ReadyProcess, DirectExit, Error as ProcessError, Process,
 use crate::{codex::{self, profile_journal::{AnchorStore, Journal, Error as JournalError},
     wire_v2::{self, journal_host::{Authority, JournalHost}}},
     AccountSnapshot, Negotiated};
-use crate::lifecycle::{AccessReview, Lease, Observation, Pool, State, WorkerId,
+use crate::lifecycle::{AccessReview, Digest, Lease, Observation, Pool, State, WorkerId,
     dispatch::{CodexDispatch, NativeLink, Error as DispatchError,
         transport::{Transport, Error as WireError, approval::{Challenge, Decision}}},
     sessions::{Book, Checkpoint, ResumeReview, Segment}};

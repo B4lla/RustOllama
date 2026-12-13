@@ -44,7 +44,7 @@ pub struct Request{
 /// privileged cleanup. A drop is not a release proof.
 pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>{
     endpoint:Endpoint<NativeHost<P,A>,B,C>,
-    instance:Instance,
+    instance:Arc<Instance>,
     stopping:bool,
     local_session:Option<SessionId>,
 }
@@ -58,10 +58,11 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
         let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
         let instance=Instance::open(&dir).await.map_err(Error::Store)?;
-        Self::open_instance(dir.as_path(),uid,instance,request,platform,authority,observer,broker,admission).await
+        Self::open_instance(dir.as_path(),uid,Arc::new(instance),request,platform,authority,observer,broker,admission).await
     }
-    async fn open_instance(dir:&Path,uid:u32,instance:Instance,request:Request,platform:P,authority:A,
+    async fn open_instance(dir:&Path,uid:u32,instance:Arc<Instance>,request:Request,platform:P,authority:A,
         observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        if instance.instance_directory()!=dir{return Err(Error::Directory);}
         let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
         if owner!=request.scope.owner{return Err(Error::Owner);}
         // F01 is the canonical live project/conversation catalog. Never
@@ -93,8 +94,17 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         observer:Box<dyn config_review::Observer>,broker:B,admission:C)
         ->Result<RegisteredService<P,A,B,C,V>,Error>{
         let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
+        let instance=Arc::new(Instance::open(&dir).await.map_err(Error::Store)?);
+        Self::open_registered_shared(instance,request,session,credentials,platform,authority,observer,broker,admission).await
+    }
+    /// Reuse the canonical instance lease held by the product host.
+    pub async fn open_registered_shared<V:OsStore>(instance:Arc<Instance>,request:Request,session:&SessionId,
+        credentials:SharedCredentials<V>,platform:P,authority:A,
+        observer:Box<dyn config_review::Observer>,broker:B,admission:C)
+        ->Result<RegisteredService<P,A,B,C,V>,Error>{
+        let dir=ai_ipc::linux::checked_directory(instance.instance_directory()).map_err(|_|Error::Directory)?;
+        if instance.instance_directory()!=dir{return Err(Error::Directory);}
         let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
-        let instance=Instance::open(&dir).await.map_err(Error::Store)?;
         let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
         if owner!=request.scope.owner{return Err(Error::Owner);}
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
@@ -118,7 +128,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         drop(lease);
         Ok(RegisteredService{inner,credentials,binding})
     }
-    fn finish_open(dir:&Path,instance:Instance,epoch:EpochId,selection:catalog::Selection<A>,
+    fn finish_open(dir:&Path,instance:Arc<Instance>,epoch:EpochId,selection:catalog::Selection<A>,
         platform:P,observer:Box<dyn config_review::Observer>,broker:B,admission:C,
         local_session:Option<SessionId>)->Result<Self,Error>{
         let before=platform.now_ms();
@@ -225,7 +235,9 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         if !self.stopping||!self.quiescent(){return Err(self);}
         let Self{endpoint,instance,..}=self;
         drop(endpoint);
-        instance.close().await;
+        // A shared product lease belongs to the broker/recovery owner too.
+        // Never close its pool or release its lock from this service.
+        if let Ok(instance)=Arc::try_unwrap(instance){instance.close().await;}
         Ok(())
     }
 }
@@ -378,7 +390,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let mut broker=tokio::time::timeout(AUTHORITY_BUDGET,shared.lock()).await
             .map_err(|_|Error::AuthorityTimeout)?;
         let revoked=tokio::time::timeout(AUTHORITY_BUDGET,
-            self.binding.revoke(&mut self.inner.instance,&mut *broker,now)).await
+            self.binding.revoke(&self.inner.instance,&mut *broker,now)).await
             .map_err(|_|Error::Canonical(claude_accounts::Error::ReconciliationRequired))?
             .map_err(Error::Canonical);
         stopped.and(revoked)

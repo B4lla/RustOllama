@@ -166,20 +166,20 @@ impl Model {
     pub fn provider_action(&self,command:ProviderCommand)->Option<Action> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.claude_runtime.configured(){return None;}
-        if self.service_review.auth_panel(Panel::Providers)||self.display.panel!=Panel::Providers || self.display.loading || self.display.error.is_some(){return None;}
+        if self.service_review.live_provider_panel(Panel::Providers)||self.display.panel!=Panel::Providers || self.display.loading || self.display.error.is_some(){return None;}
         self.providers.allowed(command).then_some(Action::Providers{revision:self.providers.revision,command})
     }
     pub fn provider_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.claude_runtime.configured(){return Vec::new();}
-        if self.display.panel!=Panel::Providers||self.service_review.auth_panel(Panel::Providers){return Vec::new();}
+        if self.display.panel!=Panel::Providers||self.service_review.live_provider_panel(Panel::Providers){return Vec::new();}
         self.providers.controls().into_iter().map(|(id,label,command,selected)|(id,label,self.provider_action(command),selected)).collect()
     }
     pub(super) fn rebuild_providers(&mut self) {
         if self.display.panel!=Panel::Providers{return;}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.claude_runtime.configured(){self.display.rows=std::sync::Arc::new(Vec::new());return;}
-        if self.service_review.auth_panel(Panel::Providers){self.display.rows=std::sync::Arc::new(Vec::new());return;}
+        if self.service_review.live_provider_panel(Panel::Providers){self.display.rows=std::sync::Arc::new(Vec::new());return;}
         let rows=self.providers.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row{index,text:line.0,action:line.1.and_then(|command|self.provider_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
         self.display.rows=std::sync::Arc::new(rows);
     }

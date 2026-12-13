@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 ring = "=0.17.14"
-zeroize = "=1.9.2"
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ai-provider-gateway = { path = "../provider-gateway", optional = true }

@@ -14,6 +14,7 @@ credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"
 codex-provider-service = ["dep:ai-provider-gateway"]
 codex-attachment-service = ["codex-provider-service", "dep:ai-context-engine", "ai-context-engine/export-lab", "dep:ai-tool-broker"]
 canonical-provider-host = ["codex-provider-service"]
+linux-product-credentials = ["canonical-provider-host", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
 claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
 claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]

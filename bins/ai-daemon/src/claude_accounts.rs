@@ -65,7 +65,7 @@ impl RegisteredBinding{
     pub(crate) fn session(&self)->&SessionId{&self.session}
     /// Active revocation uses the already pinned account, never an arbitrary
     /// requested ID. Caller has closed admission before this operation.
-    pub(crate) async fn revoke<B:OsStore>(&self,db:&mut Instance,
+    pub(crate) async fn revoke<B:OsStore>(&self,db:&Instance,
         broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
         let k=key(&self.account);
         if !db.is_latest_provider_epoch(self.uid,&k).await?{return Err(Error::Review);}

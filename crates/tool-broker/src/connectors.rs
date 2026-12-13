@@ -223,6 +223,19 @@ impl ConnectorManager {
         );
         Ok(())
     }
+    /// Invalidate selected account observations with one revision fence.
+    pub(crate) fn invalidate_connectors(
+        &mut self,
+        ids: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.bump()?;
+        self.accounts.retain(|key, _| !ids.contains(&key.connector));
+        Ok(())
+    }
+
     pub fn disconnect(&mut self, key: &AccountKey) -> Result<(), Error> {
         self.bump()?;
         self.accounts.remove(key);

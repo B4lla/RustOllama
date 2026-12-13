@@ -38,6 +38,63 @@ pub struct QueueUsage{
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct JobPage{pub jobs:Vec<DownloadJob>,pub next:Option<String>}
+/// Metadata-only joined projection. The caller must independently resolve
+/// Scope and hold its authority across the read. No URL, headers, raw plan,
+/// credentials or execution handle are returned.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DownloadStatus{
+    pub job:DownloadJob,
+    pub transfer_phase:TransferPhase,
+    pub expected_bytes:u64,
+    pub partial_bytes:u64,
+    pub partial_present:bool,
+    pub manifest_id:Option<String>,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DownloadStatusPage{pub jobs:Vec<DownloadStatus>,pub next:Option<String>}
+/// Existing-only read connection under the normal cooperating CAS lock.
+/// The inner store is deliberately private: no mutation methods exposed.
+pub struct DownloadReview{store:SharedCas}
+impl DownloadReview{
+    pub async fn open(root:&std::path::Path)->Result<Self>{
+        use sqlx::{Connection,sqlite::SqliteConnectOptions};
+        if !root.is_absolute(){return Err(Error::UnsafePath);}
+        let (root,lock)=super::lock_with_create(root,false)?;
+        super::check_root(&root,false)?;
+        super::existing(&root.join("index.sqlite"))?;
+        super::private_dir(&root.join("blobs"))?;
+        super::private_dir(&root.join("staging"))?;
+        // Never attempt crash recovery on a read-only observation. A writer
+        // must reconcile a remaining rollback journal independently.
+        if super::regular(&root.join("index.sqlite-journal"))?.is_some(){return Err(Error::State);}
+        let opts=SqliteConnectOptions::new().filename(root.join("index.sqlite"))
+            .read_only(true).create_if_missing(false).foreign_keys(true);
+        let mut conn=SqliteConnection::connect_with(&opts).await.map_err(db)?;
+        super::schema(&mut conn,10).await?;
+        let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut conn).await.map_err(db)?;
+        if integrity!="ok"{return Err(Error::Integrity);}
+        Ok(Self{store:SharedCas{conn,root,_lock:lock}})
+    }
+    pub async fn page(&mut self,scope:&Scope,after:Option<&str>,limit:u32,mut cancelled:impl FnMut()->bool)->Result<DownloadStatusPage>{
+        if cancelled(){return Err(Error::Cancelled);}
+        let page=self.store.download_jobs(scope,after,limit).await?;
+        let mut jobs=Vec::with_capacity(page.jobs.len());
+        for job in page.jobs{
+            if cancelled(){return Err(Error::Cancelled);}
+            let observed=self.store.remote_transfer(scope,&job.transfer_id).await?;
+            let transfer=observed.transfer;
+            let expected_bytes=transfer.plan.spec.bytes;
+            if transfer.id!=job.transfer_id||transfer.scope_sha256!=job.scope_sha256
+                ||observed.partial_bytes>expected_bytes||expected_bytes==0
+                ||observed.hash_verified{return Err(Error::Integrity);}
+            jobs.push(DownloadStatus{job,transfer_phase:transfer.phase,expected_bytes,
+                partial_bytes:observed.partial_bytes,partial_present:observed.partial_present,manifest_id:transfer.manifest_id});
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        Ok(DownloadStatusPage{jobs,next:page.next})
+    }
+    pub async fn close(self)->Result<()>{self.store.close().await}
+}
 type Row=(String,i64,i64,i64,i64,i64,String,i64,Option<i64>,Option<i64>);
 const SELECT:&str="SELECT transfer_id,priority,budget_bytes,created_ms,updated_ms,revision,state,retries,next_ms,claim_offset FROM cas_download_job";
 fn budget(bytes:u64)->Result<u64>{bytes.checked_mul(2).and_then(|n|n.checked_add(RECORD_MAX)).ok_or(Error::Limit)}

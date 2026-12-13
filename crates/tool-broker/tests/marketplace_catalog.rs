@@ -89,3 +89,11 @@ fn restore_expired_catalog_without_extending_ttl_or_trust(){
     assert_eq!(p.cards[0].freshness,m::Freshness::Expired);assert_eq!(p.cards[0].trust,m::Trust::Unverified);
     assert_eq!(reopened.prepare(&s,r,m::Operation::Install,&e.key,[2;32],2001).err(),Some(m::Error::Expired));
 }
+
+#[test]
+fn inspect_cache_validates_inert_entries_without_trust(){
+    let raw=m::encode(vec![entry("b","1"),entry("a","1")]).unwrap();
+    let rows=m::inspect_cache(&raw,hash(&raw)).unwrap();
+    assert_eq!(rows.iter().map(|r|r.key.id.as_str()).collect::<Vec<_>>(),vec!["a","b"]);
+    assert_eq!(m::inspect_cache(&raw,[0;32]).err(),Some(m::Error::Stale));
+}

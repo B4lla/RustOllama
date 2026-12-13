@@ -99,6 +99,25 @@ fn validate_filter(f:&Filter)->Result<(),Error>{
         ||[&f.architecture,&f.quantization,&f.tag].iter().any(|s|s.as_ref().is_some_and(|v|!label(v)))
         ||f.license.as_ref().is_some_and(|s|!text(s,128))||f.min_context==Some(0)||f.max_bytes==Some(0){return Err(Error::Invalid);}Ok(())
 }
+fn decode_entries(raw:&[u8],digest:Hash)->Result<BTreeMap<Key,(Entry,Hash)>,Error>{
+    if raw.len()>MAX_JSON{return Err(Error::Capacity);}
+    if hash(raw)!=digest{return Err(Error::Stale);}
+    let w:Wire=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
+    if w.version!=1{return Err(Error::Invalid);}
+    if w.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+    let mut entries=BTreeMap::new();
+    for e in w.entries{
+        if !valid(&e){return Err(Error::Invalid);}
+        let d=hash(&serde_json::to_vec(&e).map_err(|_|Error::Parse)?);
+        if entries.insert(e.key.clone(),(e,d)).is_some(){return Err(Error::Duplicate);}
+    }
+    Ok(entries)
+}
+/// Inert metadata inspection only. No local verification, acquisition,
+/// favorites or runtime compatibility inferred from the cache.
+pub fn inspect_cache(raw:&[u8],digest:Hash)->Result<Vec<Entry>,Error>{
+    Ok(decode_entries(raw,digest)?.into_values().map(|(e,_)|e).collect())
+}
 impl Catalog{
     /// Owner/epoch are host-issued opaque identity bindings, not secrets or
     /// permission tokens. This catalog must not share stores between owners.
@@ -129,15 +148,7 @@ impl Catalog{
         if raw.len()>MAX_JSON{return Err(Error::Capacity);}
         if hash(raw)!=digest{return Err(Error::Stale);}
         if expires.checked_sub(fetched).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
-        let w:Wire=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
-        if w.version!=1{return Err(Error::Invalid);}
-        if w.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
-        let mut entries=BTreeMap::new();
-        for e in w.entries{
-            if !valid(&e){return Err(Error::Invalid);}
-            let d=hash(&serde_json::to_vec(&e).map_err(|_|Error::Parse)?);
-            if entries.insert(e.key.clone(),(e,d)).is_some(){return Err(Error::Duplicate);}
-        }
+        let entries=decode_entries(raw,digest)?;
         let rev=self.bump(now)?;
         self.marks.retain(|k,m|entries.get(k).is_some_and(|(_,d)|*d==m.digest));
         self.entries=entries;self.expires=expires;Ok(rev)

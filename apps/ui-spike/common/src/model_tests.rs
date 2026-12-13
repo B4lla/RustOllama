@@ -1946,6 +1946,90 @@
         Ok(())
     }
 
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
+    fn history_targets_park_drafts_and_fence_old_composer_tokens()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        m.service_review.configure_history_ipc(config)?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+        assert!(m.history_title_key(title,Key::Insert("First title")));
+        assert!(!m.history_title_key(title,Key::Insert("stale")));
+        let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+        assert!(!m.history_title_key(title,Key::Paste("bad\nline")));
+        assert!(!m.history_title_key(title,Key::Paste(&"x".repeat(257))));
+        assert!(!m.history_title_key(title,Key::Enter));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("first")));
+        let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(||invalid("route"))?;
+        assert!(m.dispatch(route));
+        let old=m.composer_token().ok_or_else(||invalid("composer"))?;
+        let tabs=m.history_tabs();assert_eq!(tabs.len(),2);assert!(tabs[0].active&&tabs[0].draft);assert!(tabs[0].select.is_none());
+        let next=tabs[1].select.ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"");
+        assert_eq!(m.history_title.body_text(),"");
+        assert!(!m.history_title_key(title,Key::Insert("stale")));
+        let tabs=m.history_tabs();assert!(tabs[1].active&&!tabs[1].draft);assert!(tabs[0].draft);
+        assert!(!m.compose_key(old,Key::Insert("stale")));
+        assert!(m.any_composer_draft());assert!(!m.request_window_close());
+        let close=m.close_confirm_action().ok_or_else(||invalid("close"))?;
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("second")));
+        assert_ne!(m.close_confirm_action(),Some(close));
+        let previous=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatPrevious).ok_or_else(||invalid("previous"))?;
+        assert!(m.dispatch(previous));assert_eq!(m.composer.body_text(),"first");assert_eq!(m.composer.route(),Route::Local);
+        assert_eq!(m.history_title.body_text(),"First title");
+        assert!(!m.dispatch(next));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Undo));assert_eq!(m.composer.body_text(),"");
+        let next=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"second");
+        let child=m.fork_window()?;assert!(!child.any_composer_draft());Ok(())
+    }
+
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
+    fn explicit_checkpoint_restores_text_by_chat_and_acknowledged_revision()->io::Result<()>{
+        use std::os::unix::fs::PermissionsExt;
+        let temp=tempfile::tempdir()?;let daemon=tempfile::tempdir()?;let journal=tempfile::tempdir()?;
+        for dir in [daemon.path(),journal.path()]{fs::set_permissions(dir,fs::Permissions::from_mode(0o700))?;}
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let args=||vec![root.as_os_str().to_owned(),"--history-ipc".into(),daemon.path().as_os_str().to_owned(),"a,b".into(),
+            "--durable-outbox".into(),journal.path().as_os_str().to_owned()];
+        {
+            let mut m=model_from_startup_args(args())?;
+            assert!(m.dispatch(Action::Select(Panel::Chat)));
+            let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+            assert!(m.compose_key(token,Key::Insert("first")));
+            m.service_review.restore_history_saved_revision(m.chat_generation,Some(m.composer.revision()));
+            let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+            assert!(m.history_title_key(title,Key::Insert("One")));
+            let next=m.history_tabs()[1].select.ok_or_else(||invalid("next"))?;assert!(m.dispatch(next));
+            let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+            assert!(m.compose_key(token,Key::Insert("second")));
+            let action=m.diagnostic_controls().into_iter().find(|c|c.id=="history-draft-checkpoint").and_then(|c|c.action).ok_or_else(||invalid("checkpoint"))?;
+            assert!(m.dispatch(action));assert_eq!(m.history_checkpoint_status,Some((false,true)));
+        }
+        let mut m=model_from_startup_args(args())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));assert_eq!(m.composer.body_text(),"first");
+        assert_eq!(m.history_title.body_text(),"One");
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcStage(token)).is_none());
+        let next=m.history_tabs()[1].select.ok_or_else(||invalid("next"))?;assert!(m.dispatch(next));
+        assert_eq!(m.composer.body_text(),"second");
+        let action=m.diagnostic_controls().into_iter().find(|c|c.id=="history-draft-remove").and_then(|c|c.action).ok_or_else(||invalid("remove"))?;
+        assert!(m.dispatch(action));assert_eq!(m.history_checkpoint_status,Some((true,true)));
+        assert_eq!(m.composer.body_text(),"second");drop(m);
+        let m=model_from_startup_args(args())?;assert!(!m.any_composer_draft());Ok(())
+    }
+
     #[test]
     fn chat_reuse_edit_and_quote_do_not_change_original_history()->io::Result<()>{
         let temp=tempfile::tempdir()?;

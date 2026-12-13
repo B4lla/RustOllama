@@ -24,7 +24,7 @@ const GUARD: &str = include_str!("../../../../persistence/labs/f16/checkpoint_pr
 const SYNC: &str = include_str!("../../../../persistence/labs/f16/checkpoint_sync.sql");
 const INTEGRITY: &str = include_str!("../../../../persistence/labs/f16/checkpoint_integrity.sql");
 pub const MAX_HISTORY_PAGE: u32 = 64;
-const OBJECTS: &[(&str,&str)] = [
+const OBJECTS: &[(&str,&str)] = &[
     ("index","scheduler_lab_active_job"), ("index","scheduler_lab_active_worker"),
     ("table","scheduler_lab_attempt"), ("table","scheduler_lab_checkpoint"),
     ("table","scheduler_lab_generation"), ("table","scheduler_lab_job"),

@@ -35,7 +35,7 @@ impl PaneList {
     fn clear(&mut self) { self.diff_focus = None; let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
-struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
+struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, history_title_focus:FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
 
 impl Shell {
     fn dispatch_control(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -139,6 +139,21 @@ impl Shell {
                 if changed { cx.notify(); }
             });
         }).detach();
+    }
+    fn history_title_key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
+        if !self.history_title_focus.is_focused(window)||!window.is_window_active(){return;}
+        let Some(token)=self.model.history_title_token()else{return;};
+        let k=&event.keystroke;let m=k.modifiers;
+        let Some(key)=keyboard(&k.key,k.key_char.as_deref(),m.shift,m.control||m.platform,m.alt)else{return;};
+        let handled=match key{
+            Key::Copy|Key::Cut=>if let Some(text)=self.model.history_title_selected_text(token){
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if key==Key::Cut{self.model.history_title_key(token,Key::Cut)}else{true}
+            }else{false},
+            Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.history_title_key(token,Key::Paste(&text))),
+            _=>self.model.history_title_key(token,key),
+        };
+        if handled{cx.stop_propagation();cx.notify();}
     }
     fn composer_key(&mut self,event: &KeyDownEvent,window: &mut Window,cx: &mut Context<Self>) {
         if !self.composer_focus.is_focused(window) || !window.is_window_active() { return; }
@@ -915,6 +930,32 @@ impl Render for Shell {
             }
             for spec in self.model.review_copy_controls(){diff_toolbar=diff_toolbar.child(review_copy_control(spec,locale,palette,cx));}
         }
+        let mut history_title=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if self.model.history_title_visible(){
+            let editable=self.model.history_title_token().is_some();
+            let mut field=div().id("history-title-input").p(px(SPACE_SMALL)).bg(rgb(palette.control))
+                .border_1().border_color(rgb(palette.border)).child(self.model.history_title_excerpt());
+            if editable{
+                field=field.track_focus(&self.history_title_focus).tab_index(0)
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.history_title_focus)))
+                    .on_key_down(cx.listener(Self::history_title_key));
+            }
+            history_title=history_title.child(locale.text(Text::HistoryTitleInput)).child(field).child(self.model.history_title_status());
+        }
+        let mut history_tabs=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (index,tab) in self.model.history_tabs().into_iter().enumerate(){
+            let visual=ControlState::new(tab.select.is_some(),tab.active).visual(palette);
+            let mut item=div().id(("history-tab",index)).p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS))
+                .border_1().border_color(rgb(visual.border)).bg(rgb(visual.background)).text_color(rgb(visual.foreground)).child(tab.caption());
+            if let Some(action)=tab.select{
+                item=item.tab_index(0).cursor_pointer().in_focus(move |s|s.border_color(rgb(visual.focus_border)))
+                    .on_click(cx.listener(move |this,_,_,cx|{let _=this.dispatch(action,cx);}))
+                    .on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){let _=this.dispatch(action,cx);cx.stop_propagation();}
+                    }));
+            }
+            history_tabs=history_tabs.child(item);
+        }
         let mut workspace_tabs=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for (index,tab) in self.model.workspace_tabs().into_iter().enumerate(){
             let title=format!("{}{}{}",if tab.pinned{"[P] "}else{""},tab.name,if tab.attention{" *"}else{""});
@@ -1021,6 +1062,8 @@ impl Render for Shell {
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap(px(SPACE)).p(px(PADDING))
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
+            .child(history_tabs)
+            .child(history_title)
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
@@ -1121,7 +1164,8 @@ fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> She
     let editor_focus = cx.focus_handle().tab_index(0).tab_stop(true);
     cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
     let composer_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-    let mut shell = Shell { model, editor_focus, composer_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
+    let history_title_focus=cx.focus_handle().tab_index(0).tab_stop(true);
+    let mut shell = Shell { model, editor_focus, composer_focus, history_title_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
     shell.pump_read(cx);
     shell
 }

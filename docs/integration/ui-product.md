@@ -1,0 +1,389 @@
+# Native UI / product integration
+
+Draft stacked on #30 (`31b1fd31ad026c7c5ee4da65f4e80538b948a2d8`). Selected native workbench source from #3 (`85a91415935b43850eb33bbaadf4a8c9ea36dd91`), rather than merging old root documentation or replacing product modules. #30's base includes 92 commits beyond #3's base. Context-panel preview from develop remains untouched.
+
+## Included in first commit
+- GPUI and Floem common workbench and native adapters; keep toolkit ADR open.
+- Real read-only CAS inventory and existing-only Linux SQLite review (Chat, Library, Settings); add module exports and noncreating lease without replacing F03 or F01 integration APIs.
+- Fixture generator updates and UI-specific ADR/performance notes. Existing F03 acquisition, references, marketplace, F01 structured history, and F16/F20 code are preserved.
+- Existing explicit local workspace, Git capture, diagnostic IPC, PTY lab, planning and marketplace review flows travel with the workbench. They are not production connections.
+
+## Product backlog (development)
+- [ ] #1 / #13 / #18: canonical F01 migrations, authenticated owner/workspace/project/conversation authority and revocation; no alternative authority inside GUI.
+- [x] Chat: offline real conversation catalog, explicit selection and history pagination with lookahead and existing owner lease.
+- [x] Library: offline workspace and project catalogs, explicit selection and typed pagination; owner-scoped global/workspace/project preferences and explicit window-local application of supported values.
+- [ ] Chat / Library / Settings: live IPC for catalog CRUD, history streaming and durable preferences read/write; no fixture send.
+- [x] #5 / #30: owner-bound F16 jobs metadata, first/next page, explicitly enabled in GPUI/Floem on Linux; both CLI and UI reuse the existing-only F01 read guard.
+- [x] #5 / #30: selected job occurrences and project generation history in UI, bounded typed cursors and revision-bound selection.
+- [ ] #5 / #30: live authenticated IPC, enqueue/edit/cancel and notification producer after durable authority.
+- [x] Library/Providers: owner-bound logical conversation session catalog, pagination, open/closed metadata; Library can explicitly resolve active logical session preferences. Not provider login evidence.
+- [ ] #11 / #24 / #18: account lifecycle and official provider authentication, account selection, native sessions, streaming/cancellation with credential broker; no direct secrets in UI.
+- [x] #23 / #30: existing-only download queue with exact F01 project/conversation scope and F17 connector/model metadata cache review; UI filters, pagination, expiry and no inferred grants.
+- [ ] #23 / #13: marketplace install/approval, OAuth/MCP sidecar, canonical cache owner lifecycle, typed tool dispatch and authorized download controls.
+- [x] #14 / #29 / #27: explicit local host inventory and CPU/network rate observations in Cluster/Performance; shared node contracts, no synthetic resource claims.
+- [ ] #14 / #29 / #27: authenticated remote node registration, live telemetry, placement, workspace sync and Intel accelerator/runtime adapters in UI.
+- [x] #16: F11 reviewed source receipt parser and bounded previous/next page navigation in Browser (digest checked on every read).
+- [ ] #16: live authenticated browser lifecycle, actual WebView, navigation, model-context consent and policy-bound transport.
+- [x] F03: versioned model catalog, tagged/pinned filters, bounded pagination and selected complete SHA-256 verification with cancellation, separate from runtime admission.
+- [ ] #25 / #30: runtime/performance experiments and model execution status with physical receipts; no synthetic success.
+- [x] Context/subagents: F15 existing-only saved run/task status and F07 historical checkpoint item/event review under canonical F01 conversation scope.
+- [ ] Context/subagents: authenticated live ledger, compact/resume and actual supervisor dispatch; context storage schema remains a proposal, no duplicate ledger.
+- [ ] Terminal / editor / Git: authorized write and command paths with review and receipts; no automatic commit/push.
+- [ ] Notifications: event subscription, deduplication, persistence, reconnect, scoped errors.
+- [ ] ADR-001: compare toolkits, choose after acceptance rather than selecting implicitly.
+
+## Validation (separate)
+- [ ] Resolve root and isolated UI Cargo.lock files; regenerate SHA256SUMS rather than copying stale root files.
+- [ ] cargo check/test for root crates and both native manifests, Linux and Windows; features diagnostic-ipc, offline-db and manual-pty as applicable.
+- [ ] Native input/IME, DPI, accessibility, close veto, scrolling, performance and physical product smoke.
+No CI or compilation performed. Draft is a code integration candidate, not an accepted product. Source PRs remain open.
+
+## Follow-up increments
+- Fixed offline database review configuration methods previously attached to the wrong type; Chat, Library and Settings now use the shared View's explicit data path.
+- Added F01 OfflineProjectReview (existing private lease, read-only connection, kernel UID and live scope recheck). The daemon's existing project view and new UI Jobs read use the same guard.
+- Jobs: explicit startup argument, first page and next-page action, 16 records per query, cursor/count validation, cancellable/draining worker, stale result discard and localized metadata. Poll remains reachable after navigation to an unconfigured panel.
+- No scheduler creation, prompt/result content, dispatch or credential read. The operator chooses a disjoint lab root; not a canonical binding or live IPC. Linux only; Windows remains pending.
+- Regressions written for missing/unknown scope, lease ownership, bounded cursor, startup cancellation and navigation draining; not executed.
+
+### Commands for later acceptance
+```sh
+cargo test -p ai-persistence --features tool-scope storage::offline_review
+cargo test -p ai-daemon --features linux-scheduler-project-view --test scheduler_project_view
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features project-scheduler
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features project-scheduler -- /absolute/fixtures --project-scheduler /absolute/data /absolute/scheduler project-id
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features project-scheduler -- /absolute/fixtures --project-scheduler /absolute/data /absolute/scheduler project-id
+```
+Use existing private, disjoint directories with the daemon and scheduler writers stopped. Open Jobs, read explicitly, poll, and use Next only when offered. No builds/tests run; resolve lockfiles before using --locked.
+
+## Further UI integration (scheduler and chat)
+- Jobs: choose a job from the current observed page and explicitly read occurrences, or request project generation history. Next is available only for the corresponding typed cursor; Read project schedules returns to jobs. Every read reacquires and rechecks the F01/F16 leases; selection is revision-bound and cleared when leaving or reading. Rejection reasons are not exposed; labels escaped and bounded.
+- Chat: independent owner conversation catalog (15 rows + one lookahead within F01 max 16), explicit conversation selection, then up to 4 message previews plus one lookahead for a next cursor. Read conversation catalog returns to the first catalog page. Reading the selected chat starts at sequence zero. The startup chat remains a separate explicit read. No sending, full message rendering, or app authorization. Existing first-page library/preferences behavior preserved.
+- Tests added for typed cursors, scope, selection revision and navigation reset. Written only; no compilation or CI.
+
+```sh
+cargo test -p ai-persistence offline_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features project-scheduler
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```
+
+## Workspace catalog, appearance and refreshed product base
+- Read workspace catalog independently of startup selection. Select a row and read its projects; project pages retain the exact workspace and cursor. Both catalog pages show up to 15 entries with one lookahead within the F01 limit of 16. Retired entries remain visible but their preferences cannot be applied through selection; backend scope resolution remains authoritative.
+- Library can read selected workspace/project preferences; Settings can read global or startup workspace preferences. Explicit Apply observed appearance to this window uses the existing shared SetTheme/SetLocale actions, with revision and origin check and one-shot consumption. Unset values and system theme do not change the current window; no SQL write or automatic application. Existing session behavior remains unchanged.
+- Regression code covers catalog page boundaries, unknown workspace, inherited project preference, stale selection and one-shot appearance; not executed.
+- Merged #30 head `84e70848fadd57eb6898882b69912b8c93fed2f1` into the UI branch via two-parent merge `9d8fac224854c5df096b1548c3697b6f92f363af`: exact tree delta 103 base paths, no overlap with 86 UI paths, union verified. Node contracts, transport, workspace sync and Intel runtime code now available to future UI wiring, not yet exposed in UI. Source branch unchanged.
+- Live IPC blocker verified at this base: crates/ipc/src/control.rs exposes only Ping, Status, OwnerSummary and ReplayNext diagnostic operations. Product catalog/history/preferences, scheduler and runtime requests require a separate authenticated contract and daemon dispatch; no pretending diagnostic capabilities are product APIs. Reconcile with #1/#13/#18 and avoid a second write authority. Windows integration remains open.
+
+## F11 reconciliation and local resource observation
+- Merged #30 head `4bec9fd03a8c6002ecf6244c2ade25d66bb1d3dc` through `e799505`: 154 changed base paths, 69 identical overlapping paths, 12 divergent overlaps reconciled and 73 nonoverlapping paths imported. Preserved scheduler/catalog/preference changes, added BrowserSessionScope export and browser review module/startup wiring, retained the newer upstream browser backend. Tree delta checked statically, not compiled.
+- Both native candidates forward opt-in `local-resources`. Cluster/Performance exposes Measure this computer / Poll / Cancel. Reuses `ai-node-contracts::inventory::local_inventory`, `resources::observe` and `resources::delta`; two local observations separated by about 250 ms, cancellation between sleep steps, bounded display of 16 interface rates. No background polling, remote network requests, hardware reservation, placement, or process start. Linux memory/cgroup/aggregate CPU/network supported by existing contract; Windows reports unsupported observations as unknown (OS/arch/logical parallelism and x86 feature detection remain available). No GPU/NPU adapter or hidden-limit guarantee.
+- Browser receipt review uses the existing F11 parser and exact configured SHA-256 for each independent page. Previous/next are revision-bound, page size 16; mutated receipt rejected. No URL fetch, executable HTML, authenticated origin or model-context grant. `--browser-review <absolute-receipt> <sha256>` comes after planning/service review, before offline DB, scheduler and diagnostic suffixes.
+- Written regressions for explicit local read, cancellation, stale completion and receipt paging/digest changes; not executed. Product IPC for remote nodes and live browser remains pending.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features local-resources local_resources
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features local-resources service_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml browser_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features local-resources -- /absolute/fixtures
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features local-resources -- /absolute/fixtures
+```
+
+## Logical sessions and model catalog
+- With existing `--offline-db`, Library and Providers expose the persisted logical session catalog (15 rows + one lookahead), ID, conversation and creation/close metadata. Library can resolve session preferences for a selected logically open row, rechecked by F01; Providers keeps the declared contract review as a separate source. No provider account identity, OAuth/login, quota or process status can be inferred.
+- F18 host `Service::account_inventory` requires the existing verified broker/vault and owner. Codex `Journal::list_accounts` requires a published anchor and trusted protection; do not open a competing journal or expose raw credentials from GUI. Live account list, login/logout, selection and native session lifecycle remain blocked by the canonical host/IPC boundary.
+- Existing `--model-store-view` now additionally configures a reference catalog in Models: all/tagged/pinned filters, eight rows per page, reference-head checked between pages, bounded escaped names and tags, pin/hold/history flags. Source label discarded before UI publication. Model verification is explicit for selected size-matching blobs up to 32 GiB; same existing-only CAS lease and streaming SHA-256, cooperatively cancellable every read chunk. No initialization, mutation, activation or inferred runtime fit. A verification receipt is a point-in-time hash/size check, not publisher authentication or load authorization.
+- Tests written for session pages, source separation, model catalog filters/selection, changed head, corruption and cancellation. No compilation or CI performed. Existing legacy stores without a reference journal can still use the basic inventory; reference catalog may reject them.
+
+```sh
+cargo test -p ai-persistence offline_review
+cargo test -p ai-model-store inventory
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml model_catalog_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /absolute/fixtures --model-store-view /absolute/store
+```
+
+- Synchronized #30 migration-13 head `a3bdccad84fa5f66a637c55b423618d07565ae06` with merge `47e086d`: 23 changed base paths, 2 shared persistence files reconciled by preserving canonical schema-13 storage and adding the existing offline review exports. Exact nonoverlapping tree changes checked; no migration actually run. Further F01 migration/authority work remains pending.
+
+## Saved delegation status and historical context checkpoint
+- Synced #30 restore-audit head `b633715` via `7efe697` (8 disjoint paths). F01 existing-only project lease now also resolves a conversation and active project, then rechecks scope before closing. F15 StatusQuery reads only an existing catalog and lock. No new journal/authority.
+- Opt-in Linux `agent-status` reuses ai-daemon's library StatusQuery under the F01 conversation lease. Explicit read, poll and cancel; 32 runs per index page, selection, 8 tasks per detail page. Typed projection checks query correlation, bounded rows, source/terminal status, duplicate tasks and resource accounting. CPU/RSS and reported tokens only when observed; no live progress, result bodies or launch. Planning review stays a separate source. This feature deliberately pulls in the existing daemon library; the default UI does not acquire that dependency.
+- Opt-in Linux `context-checkpoint` accepts an already saved F07 Record byte file with independently supplied revision and SHA-256, canonical F01 chat scope, existing private directory. The decoder uses historical declared binding/budget to validate structural consistency; does not treat them as current policy or a trusted live head. Returns only sanitized metadata, category counts, 8 items/events per UI page, historical before/after token counts, no recovered session or content/grants. Live tokenizer occupancy is unknown. No restore, undo, compaction, or context schema creation. No automatic file export or current checkpoint discovery; this is a historical review adapter, not the live context panel.
+- Controls are shared by GPUI and Floem and use revision-bound actions; changing panel clears snapshots and cancels pending operations. Existing plans remain separate and do not imply authority. Tests written; no compilation, tests or CI executed.
+
+```sh
+cargo test -p ai-persistence --features tool-scope offline_review
+cargo test -p ai-context-engine --test selection checkpoint_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features agent-status,context-checkpoint service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features agent-status,context-checkpoint -- /absolute/fixtures --agent-status /absolute/data /absolute/catalog chat-id --context-checkpoint /absolute/data chat-id /absolute/checkpoint.json REVISION SHA256
+```
+
+- Synchronized #30 schema-14 scoped CAS head `e6c7ff8f0d16332b886b086480ddb080da26b103` via `6b51d17` (18 base paths, one divergent storage file reconciled with the existing offline review export). Schema 14 does not integrate the F07 checkpoint schema. No migration executed.
+
+## Download queue and marketplace metadata
+- Linux opt-in `download-review`: Models shows durable F03 download jobs and separately observed transfer ledger/partial length, 16 rows per page, exact project or chat scope resolved through F01. A private read-only CAS connection under the existing exclusive lock checks schema 10 and integrity. Does not create a lock, initialize or migrate; rejects rollback journal. No URLs, requests, auth headers, global usage or raw plan. Recorded running claim is not proof of a live worker; partial size is not a hash receipt, recorded publication is not a new verification. Reconciliation gaps displayed, never silently repaired. No ETA, speed, physical reservation, enqueue, pause/resume, cancel-job or network; Cancel only cancels observation.
+- Linux opt-in `marketplace-cache`: existing standalone F17 cache file with explicit cache-owner digest (not a canonical F01 identity mapping). Private directory/file, exact two-table cache shape, no SQLite companions, read-only connection, bounded file, owner and payload digest checks, source stamp rechecked after read. Existing strict F17/F03 decoders reused for inert connector/model rows. Studio: remote HTTP or declared read-only filters, exact seed setup blockers. Models: declared vision/tools filters, architecture/quantization/context/size. Eight rows per page, TTL preserved and expiry at read time; no implicit install, live provider, local availability, marks, trust or credentials. Raw endpoints and acquisition data not projected. Canonical owner mapping and live cache publication remain backend tasks.
+- Existing inventory/metadata lab and new sources use distinct controls; shared revision/cancellation clears stale observations. No tests run. Source ordering: context checkpoint, download review, marketplace cache, diagnostic suffix.
+
+```sh
+cargo test -p ai-model-store --features shared-cas-lab --test shared_files download_review
+cargo test -p ai-model-store --test marketplace inspect_cache
+cargo test -p ai-tool-broker --test marketplace_catalog inspect_cache
+cargo test -p ai-persistence offline_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features download-review,marketplace-cache service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas project project-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features download-review,marketplace-cache -- /absolute/fixtures --download-review /absolute/data /absolute/cas chat chat-id --marketplace-cache /absolute/cache.sqlite OWNER_SHA256
+```
+
+- Synchronized #30 schema-18 head `5a5e01cb7cd7a463fb9c398e6399047be8c901ba` via `66a6d91` (23 base paths, one divergent storage file reconciled). F01 migrations 15–18 add model/workspace revisions, scheduler metadata, question broker metadata and tool authority journal. Canonical migration code retained with both offline review exports. This is schema integration, not proof that the IPC handlers or GUI writes exist. No migration executed.
+
+## F01 question and tool-intent history
+- Existing Linux `offline-db` now reads schema-17/18 metadata through the same existing-only read lease. Owner UID, exact nondeleted conversation, logical session and matching run-session binding checked. Canonical question/tool integrity queries reused. 15 rows plus lookahead, ordered keyset cursors; independent observations, no full snapshot guarantee across pages.
+- Chat: saved questions, recorded pending questions, saved tool intents, recorded pending tool intents. Select a row to read answer-version or call-event history; includes recorded deadlines, blocker count, approval decision/expiry and evidence presence only. No raw spec/answer, actor, args, targets, evidence hashes, idempotency keys, effective policy calculation or credentials. Pending is stored state, not actionable or live. A recorded approval is not current authority. No answer form or approve/deny/resume controls until canonical authenticated product operations exist.
+- Requests use the selected displayed chat, not a silent fallback to the startup chat when a different conversation is displayed; returning to history preserves that conversation. Tests written for 17+1 scoped rows, pending filtering, answer completion, unknown dispatch outcome and cross-chat denial; UI scope/selection and revision tests. No execution/compilation/CI.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::authority_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```
+
+- Synchronized #30 schema-22 head `432b4096e330dec8479ef15d45d57415a7305e92` via `4eef92f` (15 changed base paths, one divergent storage file reconciled). F01 migrations 19–22 integrate context ledger, attachment/retrieval metadata, extension catalog and provider-account epochs/sessions/turn/usage metadata. These are canonical schema declarations, not yet authenticated product adapters. Existing offline review, marketplace cache and authority exports retained; no migration actually run.
+
+## F01 provider account and usage history
+- Synced #30 at `95b3980` via `92bc3d1` (28 base paths; storage export reconciliation). Canonical migrations 23–32 retained: nodes, delegation/memory, workspace sync, test jobs, model weight bindings, retrieval/context attachment bindings, compaction policy and connector schema/call bindings. No migration executed.
+- Existing Linux `offline-db` now exposes F01 v22 provider history in Providers: exact (account ID, epoch) keys, all/unrevoked filters, provider and billing kind, binding/revocation time, latest capability revision/adapter/expiry, bound logical sessions, turns and individual usage receipts. Each query validates canonical provider metadata integrity, owner UID and exact parent chain; sessions from deleted conversations excluded. Fifteen rows plus lookahead; parent navigation and typed cursors; independent observations across pages. No credential/thread/turn/evidence refs, capability hashes or provider calls. No aggregate token/spend totals (receipts may overlap), current quota, login state or current capability inferred. No account switching, revocation or native launch. Existing logical sessions/contract review remain separate sources.
+- Tests written for revoked and subsequent epochs, cross-epoch rejection, receipt pagination, unknown vs measured values, redaction and UI action boundaries. No compilation or tests run.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::provider_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```
+
+- Synced #30 at `931e1c1` via `7fc5586` (29 base paths, one divergent storage file reconciled with native UI reader exports). F01 migrations 33–44 include delegation placement/inputs/workflow, workspace manifest/receive/authority, managed test lifecycle, credential broker, CAS quota/retention, project names, conversation titles and credential journal. Canonical migration code retained; schema presence is not authenticated runtime authority. No migration executed.
+- `7a5ecaf`: existing owner-scoped Chat and Library pages read saved conversation titles and project display names from F01 v42/v43, with bounded label validation/escaping and ID fallback. Canonical IDs, cursors and selections unchanged. Metadata only; no rename operations. Extended regression source, not executed.
+
+## Canonical named catalog and project-to-chat navigation
+- `756b4e7`: reconciled #30 `25cec0b` (16 changed base paths, three divergent UI/persistence paths) with canonical F01 named conversation/project APIs. Existing UI pagination, provider and authority projections preserved. Catalog names/titles now use canonical typed rows instead of per-row SQL; selected chat outside the initial list still has one exact title lookup. Canonical rename/named-create CLI available upstream, but no GUI write path added.
+- `a381c91`: Library can browse workspaces, select an active project, request its exact conversation page (15 plus lookahead), return to workspace projects, select a conversation and explicitly open Chat. The same read worker uses the canonical conversation ID, never a title. Project/owner/workspace membership, nondeleted chat and cursor order checked. Project binding is immutable; deleted conversation is rejected when opened. Retired projects cannot be opened. Initial Chat conversation catalog stays owner-wide, selected chat remains explicit. No filesystem access, permission, mutation or provider execution inferred.
+- Regression sources cover paging, foreign principal, unbound/other-project and deleted conversations, retired project, stale revision, exact selection across panel navigation, title escaping. No execution/compilation/CI.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::project_conversation_page
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db project_navigation
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```
+
+## Canonical F01 APIs and saved provider recovery state
+- Synced #30 at `a1a1cff` via `c9b609e`: 23 changed base paths, one divergent persistence export file reconciled. Includes canonical context/retrieval, CAS, revision, provider session and scheduler APIs. No product mutation or migration executed.
+- Providers uses the canonical saved session inspector for every session on the bounded page and for parent sessions in turn/receipt views. Exact owner, account ID/epoch, provider, session, capability revision and binding timestamp checked. One local wall-clock observation per request. Seven distinct states (saved, closed, revoked, expired, changed, not yet observed, unavailable) rendered in both locales. Opaque thread reference stays inside persistence. Historical state only, not a successful login or permission to resume, reconnect or dispatch.
+- Regression sources extend revoked epoch/parent and redaction checks; all seven bilingual labels distinct. Not compiled or executed.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::provider_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db provider_recovery_tests
+```
+
+
+## Canonical extension inventory in native settings and library
+- Synchronized #30 at `b93be87` via `6116acd`: 14 upstream paths, one divergent persistence export file reconciled; both offline review exports and canonical extension/question/tool authority APIs retained.
+- Existing Linux `offline-db`: Settings explicitly reads global or configured startup workspace installation declarations; Library reads the selected nonretired workspace/project only. Exact-scope F01 list_extensions, 15 records per page, typed scope and cursor retained. No session-scope list or inherited catalog assumed.
+- Shared native workbench shows kind, recorded latest revision, activation version, active revision or retirement timestamp. No manifest contents, origin/review refs, credentials, effective tools, package install, activation mutation or consent. Existing marketplace and contract sources remain separate. Read cancellation and stale selection follow the existing worker/revision handling.
+- Written persistence and UI regression sources for pagination, scope isolation and control gating. No CI, build, migration or test executed.
+
+```sh
+cargo test -p ai-persistence extensions_review_preserves_scope_and_cursor
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db extensions_are_exact_scope_and_do_not_grant_actions
+```
+
+
+## Canonical project test and memory metadata
+- Synchronized #30 at `16a7dff` via `7e3e9b3`: 11 upstream paths, one divergent persistence export file reconciled; both offline review exports and canonical node/delegation/memory/sync/test APIs retained.
+- Linux `offline-db`: Library explicitly selects a nonretired project from its exact workspace catalog, then reads F01 test job declarations (15 per page) or project memory metadata (15 per page). No standalone journal or second authority; existing private DB lease and canonical owner/scope checks reused.
+- Test job rows show profile and workspace revisions, recorded state, deadline, attempt/result presence, not commands, logs or verified success. Memory rows show current recorded consent revision, kind, timestamps, pin and revision only; artifact IDs/hashes and evidence not passed to UI. UTC sampled locally each read, future consent not used, expiry applied by canonical query. Next page carries exact consent revision; changed/disabled revision rejects the stale cursor. No fallback to old epochs. Each page is an independent observation.
+- No mutation, test launch/cancel, memory content, model injection, consent grant, remote node or physical execution. Shared worker uses revision/cancellation controls. Written persistence/UI regressions; no CI/build/migration/test executed.
+
+```sh
+cargo test -p ai-persistence project_metadata_review_keeps_scope_and_memory_epoch
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db project_tests_and_memory_require_exact_selected_project
+```
+
+
+## Canonical node and delegation review
+- Synced #30 at `7e55697` via `9536720`: 14 upstream paths, two divergent persistence export files reconciled with physical CAS and backup guards intact.
+- Cluster reads latest recorded node epochs (15 rows), selects exact epoch, reads eligible sealed inventory with capacity observations and device/domain mapping, and pages all-epoch recorded resource reservations (15 rows). Changed latest epoch rejects stale selection. Expiry is not release; no live pairing, probing, reservation, scheduling or release. Local measurements remain independent. Boot IDs, capability hashes, work refs and evidence are omitted from projections.
+- Chat and Agents read conversation-scoped delegation budget run catalogs and exact session/run task pages; Agents uses the explicitly configured conversation, Chat uses the currently displayed conversation. Shows stored state, budget tokens, deadlines, dependencies and seals only. No live execution, actual usage, attempt launch or authority. The F15 laboratory source remains independent.
+- Existing Linux offline lease and shared worker/revision/cancellation. Written regression sources; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence distributed_review_fences_node_epochs_and_chat_scope
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db,local-resources,agent-status distributed_controls_keep_sources_and_epochs_separate
+```
+
+
+## Canonical sync and saved inventory
+- Reconciled #30 at `e0ae7fb` via `a1bb628`: 14 upstream paths, three overlapping paths reconciled, GGUF import, ranked retrieval and initial inventory retained along with prior UI navigation and names.
+- Library explicitly selects a live project for root revision metadata, or a live workspace for snapshot leases and patch review state. Redacts root identity/policy hashes; shows recorded transfer receipt, expiry versus release, base/result revision and patch status; no physical path, file bytes, patch execution or authorization inferred. Each page keeps exact scope and cursor, 15 rows.
+- Dedicated saved attachment pages use selected exact scope (workspace/project/session), including revocation and media/bytes; saved model binding pages use the full id/revision cursor. No payload or digest displayed; no verification, model activation, retrieval or attachment export. The first-page Library overview remains available.
+- Written persistence and UI regressions; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence sync_review_redacts_roots_and_preserves_exact_workspace
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db sync_and_inventory_controls_preserve_scope_and_cursor
+```
+
+
+## Canonical context ledger and compaction policy
+- Reconciled #30 at `62e0aa6` via `9a35985`: 23 upstream paths, one divergent exports file reconciled; includes managed delegation, physical context, workspace sync/testing and node authority APIs.
+- Context selects an open logical session from the owner catalog, reads canonical sealed revisions, displays stored token observation, input capacity, occupancy, parent/change, and members/pins with 15-entry pages. Exact revision retained across pagination even if a newer revision appears; explicitly load latest or parent. No content or receipt hashes in projection.
+- Reads current compaction policy, provider-bound declaration, threshold/cooldown/attempt limits, and conservative assessment only for latest revision. Always passes idle=false and manual=false; no execution or provider capability inferred. Historical ledger and F07 checkpoint remain separate. Provider action match explicitly rejects other panels.
+- Existing diagnostic IPC remains limited to Ping/Status/OwnerSummary/ReplayNext; no product mutation or credentials through it. Written regression sources; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence context_review_preserves_revision_and_never_assumes_idle
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db context_controls_keep_exact_session_and_revision
+```
+
+
+## First dedicated local-owner history IPC
+- Reconciled #30 at `ef02dcd` via `4ab20df`: 15 paths including physical skills, connector bindings and credential broker; two exports/visibility overlaps reconciled.
+- Separate Linux `history-v1.sock`, private directory and both peers verified by kernel UID, explicit one-live-chat operator grant, existing exclusive Instance lease. No product application authentication or hostile same-UID isolation claimed. One request at a time; bound frames, version, operation, scope, payload and reply. No caller UID, arbitrary assistant write, delete, provider call or tool operation.
+- Read 4 messages plus lookahead; append user text through canonical transactional idempotent API, timestamp from host. A missing reply or unavailable write does not establish outcome; retry explicitly only with the same message ID and exact body. No automatic replay. Admitted dispatch drains before reply deadline or signal stop. Existing diagnostics unchanged. Stale history socket fails closed; no automatic unlink.
+- Foreground opt-in lab, not a multipurpose daemon. CLI client available; native composer integration and Windows/application authorization remain pending. No builds/tests/migrations/CI executed.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-history /absolute/private/data chat --confirm-local-owner
+# Other terminal, existing chat and explicit stable message id:
+printf 'hello' | cargo run -p ai-daemon -- lab-history-append /absolute/private/data chat msg-1 --confirm
+cargo run -p ai-daemon -- lab-history-read /absolute/private/data chat 0
+cargo test -p ai-ipc history::tests
+cargo test -p ai-daemon exact_grant_and_idempotent_append
+```
+
+
+### Native history IPC consumer
+- Both GPUI and Floem forward the opt-in Linux `history-ipc` feature. Append `--history-ipc /absolute/private/data chat` to normal UI startup arguments. Explicit Chat controls fetch first/next pages using the daemon, not a second DB lease. Cursor stays bound to configured chat; cancellation discards stale results; escaped bounded previews. No automatic fallback or composer write yet.
+- Written projection and controls regressions (not executed):
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_client_escapes_payload_and_fences_cursor
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_ipc_controls_require_explicit_source_and_chat_panel
+```
+
+
+### Native composer save-only outbox
+- Merged #30 at `e23cde8` via `031f83b` (18 paths, two exports reconciled), retaining encrypted synthetic fixture backup/isolated restore and prior UI exports. Not production backup.
+- Both native workbenches can stage the actual composer body after a successful explicit daemon history read, check the exact composer generation/revision at stage, freeze destination/body/random 128-bit message ID, review escaped text, then explicitly confirm save-only. No provider route, context reference, attachment or tool is sent.
+- Separate in-memory write outbox survives panel navigation, retains exact request until receipt, and does not cancel admitted writes or discard uncertain outcomes. Explicit retry reuses ID/body; no automatic retry or fallback. Acknowledgement prevents re-staging unchanged composer token; draft is not silently cleared. Closing process loses pending retry state (durable client outbox still pending). Read history again after receipt to inspect persisted message.
+- Written regression source; no compilation, tests, migration or CI execution.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc frozen_outbox_preserves_identity_and_refuses_uncertain_discard
+```
+
+
+### Opt-in durable composer journal
+- Reconciled #30 at `b9e5222` via `8a1e3a8`, ten upstream paths. Preserved richer redacted paginated provider API instead of duplicate first-page types; default Providers Read now uses canonical accounts when DB configured. Canonical CAS CLI and available lock edges included.
+- Append `--history-ipc /absolute/private/data chat --durable-outbox /absolute/private/client-journal` to normal UI startup. Both directories must exist, be owner-private and disjoint. Explicit opt-in; pending confirmed text is **unencrypted** in a 0600 file; default remains memory-only. One cooperating client locks the journal with fs2, verifies directory identities and bounded checksum envelope, syncs file and directory before dispatch. No automatic replay. On restart pending record becomes uncertain with exact same chat/ID/body; manual retry gets canonical idempotent receipt, explicit acknowledgement removes record and syncs directory. Acknowledgement failure blocks new staging. Staging left by a crash fails closed; inspect offline, no silent removal. No hostile same-UID isolation or restore-generation binding claimed; do not reuse across restored DB generations.
+- Written journal regressions; new optional fs2 edge in native manifests requires lockfile resolution later. No builds/tests/migrations/CI executed.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_reopens_exact_request_and_blocks_wrong_chat_or_concurrent_client
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_rejects_staging_and_corrupt_record
+```
+
+
+### Explicit history lifecycle grant
+- Merged #30 `46c8491` through `bd8ca72`: seven disjoint files, canonical provider host, usage batches and session fences. No actual provider transport invoked.
+- New optional one-chat admin grant `--confirm-chat-admin` on history daemon. Existing `--confirm-local-owner` cannot describe/create/rename/delete; no caller UID or cross-chat grant. Describe exposes only exact state (absent/live/deleted), title and last message sequence. Create named only from absent (never resurrect tombstone); rename/delete require explicit confirmation and exact observed title/state/last sequence, checked by serialized daemon under Instance lease. Logical deletion only. On reply loss describe again; no automatic replay. CLI wired, native management controls still pending. Same-UID laboratory, not hostile-process isolation.
+- Written wire/daemon regressions; no builds/tests/migrations/CI executed.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-history /absolute/private/data new-chat --confirm-chat-admin
+cargo run -p ai-daemon -- lab-history-describe /absolute/private/data new-chat
+printf 'First' | cargo run -p ai-daemon -- lab-history-create /absolute/private/data new-chat --confirm
+printf 'Second' | cargo run -p ai-daemon -- lab-history-rename /absolute/private/data new-chat First 0 --confirm
+cargo test -p ai-ipc admin_requires_explicit_review_and_rejects_wrong_receipt
+cargo test -p ai-daemon admin_grant_fences_tombstone_and_stale_review
+```
+
+
+### Native lifecycle review controls
+- Both UI candidates share Chat controls to explicitly describe the daemon-granted chat, stage create/rename using a dedicated single-line title editor, or stage logical deletion. The admin grant is validated by the daemon; local observation is not permission. Freeze exact expected state and title; confirm separately, never auto-retry. Pending saves block lifecycle writes and vice versa; state persists across panel navigation, but not process restart. After an uncertain response, describe again rather than infer success. The title editor is independent from message text; bounded to 256 UTF-8 bytes, rejects control characters and newlines, uses canonical title validation at staging and a distinct generation/revision token. It supports Unicode edits, selection, clipboard, undo/redo and per-destination in-memory parking. The frozen review is unchanged by later edits; editing is disabled during pending writes or lifecycle review. Hidden title drafts also participate in tab indicators, window-close review and checkpoint blocking. The explicit local list remains the grant boundary; no dynamic grant discovery, Windows transport or product authentication.
+- Regression written (not executed): `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc admin_stages_only_observed_state_and_freezes_title`.
+
+
+### Scoped appearance IPC
+- Merged #30 `c3b73ec` via `ea7c7bb`: six disjoint paths, native provider auth reconciliation and persistence fences (not a live login).
+- Linux opt-in `lab-serve-preferences <dir> <global|workspace|project|session> <id> --confirm-scope`, separate private socket and exact grant, same exclusive canonical Instance lease, so cannot serve history concurrently in the same store yet. Only theme/language read/set/clear. Receipt verifies scope/key/value/source. Explicit confirmation and prior resolved value/source comparison under serialized host; clear removes exact override, not inherited parent. No automatic replay, credentials or arbitrary settings. Same-UID laboratory only.
+- Written wire and daemon regressions; no builds/tests/migrations/CI executed.
+
+### Native preference controls
+- Shared GPUI/Floem feature `history-ipc`: append `--preferences-ipc /absolute/private/data workspace w` (or global/global, project, session) as final startup arguments. Explicit Settings controls inspect theme or language, stage typed overrides or clear an own override, confirm/cancel separately and poll receipt. Inherited source and effective value remain visible; clearing inherited parent values is disabled. A failed response requires a fresh read. Navigation does not cancel the separate worker. No automatic application to current window; no other settings, account secrets, multi-service host or Windows transport added.
+- Written regressions, not executed:
+
+```sh
+cargo run -p ai-daemon -- lab-serve-preferences /absolute/private/data workspace w --confirm-scope
+cargo test -p ai-ipc preference_wire_fences_scope_and_confirmation
+cargo test -p ai-daemon preferences_grant_preserves_inheritance_and_rejects_stale_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
+```
+
+
+### Combined history and appearance host
+- Merged #30 `cc0ee56` via `395a5b7` (three disjoint paths; Claude canonical authentication integration, no login executed).
+- New opt-in Linux `lab-serve-workbench <dir> <chat> <scope-kind> <scope-id> --confirm-scopes` (or explicitly `--confirm-scopes-chat-admin` for lifecycle grant). Validates both grants before binding, holds one Instance/lease, retains separate private sockets and serializes database operations across them. Unbiased endpoint admission, shutdown prioritized between requests; admitted writes drain. Partial bind unwinds only its own socket. No implicit grant expansion, new provider dispatch or application authentication. Old standalone commands still supported, not concurrently on the same store. One request at a time; a slow peer can delay the other bounded I/O. No stale socket auto-removal.
+- Socket integration regression written, not executed: `cargo test -p ai-daemon combined_host_serves_both_sockets_under_one_lease`.
+
+### Apply persisted appearance to the current window
+- Settings exposes an explicit Apply action for a successfully observed or receipted light/dark theme or English/Spanish language (including inherited values). Uses existing shared native SetTheme/SetLocale actions; does not write another preference, auto-apply on startup, apply unsent drafts, or invent an OS theme. Unset/system remain intentionally unavailable for application. The same combined host can serve both UI consumers; place `--history-ipc ...` before the final `--preferences-ipc ...` group, with optional durable outbox in the history group.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-workbench /absolute/private/data chat global global --confirm-scopes
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
+```
+
+
+### Bounded multi-chat authority
+- Reconciled #30 `ba0b79a` via `a8b0744`: seven paths, two UI overlaps. Kept existing exact-epoch paginated provider selection and added selected-row guidance instead of the narrower first-page selector; OAuth controller included, no authentication executed.
+- Combined host now accepts an explicit comma-delimited list of 1–16 distinct chat IDs. All grants are validated before binding. No wildcard, automatic discovery or access to other owner chats. Read/append and optional lifecycle writes use the exact requested grant, and preferences remain separately scoped. Single-chat CLI syntax is backward compatible. Tests written for parser and cross-chat isolation, not executed.
+
+### Native multi-chat target selection
+- Supply the same explicit comma-separated list to daemon and UI (the client list is not proof of authority). Previous/Next controls switch the exact target in Chat, invalidate old response/cursor/admin state and composer generation/undo history. Switching parks the exact previous destination's composer in window-local memory (text, selection, undo/redo, requested route/context/toolset) and restores only the newly selected destination's composer. Active composition, prepared/clear review, pending read/save or unresolved admin write still blocks switching. The generation changes and acknowledged save revision is rebound only to its own destination; stale controls are rejected. Window-close review and navigation checkpoint blocking include hidden drafts. No automatic transfer, sending, fallback, disk persistence or new-window cloning of drafts. One selected target at a time using a native tab strip or Previous/Next. Both adapters show escaped exact configured IDs, selected marker and `*` for a draft, with keyboard activation and disabled state. Direct selection uses the bounded configured index plus service revision, not a title or a new grant. Refreshing the same composer cannot re-enable an already acknowledged draft revision. The optional durable journal now works with the explicit multi-chat list. It remains a single outstanding confirmed request shared across the list, not independent per-chat draft tabs. On restart the record's exact chat is selected only if it is still in the configured grants; an absent grant, invalid record, directory mismatch or incomplete staging blocks startup. Changing targets requires an idle outbox and an empty journal, preserves durability and clears the previous composer token. No automatic replay or cross-chat transfer. Use `--history-ipc /absolute/private/data a,b --durable-outbox /absolute/private/client-journal`. The daemon still checks its own grants on each request.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-workbench /absolute/private/data a,b global global --confirm-scopes
+# Append to normal UI startup arguments:
+# --history-ipc /absolute/private/data a,b --preferences-ipc /absolute/private/data global global
+cargo test -p ai-ipc bounded_chat_grants_reject_wildcard_duplicates_and_overflow
+cargo test -p ai-daemon multiple_chat_grants_do_not_expose_unlisted_conversations
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc multi_chat_config_preserves_exact_target_and_blocks_journal_combo
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_switch_invalidates_old_revision_and_preserves_exact_destination
+```
+
+
+### Native Codex authentication intent consumer
+- Merged #30 `9a5b110` via `b3a7a8f`: seven paths, two additive IPC overlaps reconciled. Includes redacted provider-auth-v1 and canonical onboarding dispatch/independent Confirmation contract, not a running launcher.
+- Both native UIs use `--provider-auth-ipc /absolute/private/data attempt-id account-id` as the final startup group (after history/preferences if configured). Providers explicitly reads exact pinned attempt/account, shows phase/revision/allowed steps/pending intent/published epoch, stages and submits proposal or withdrawal using exact observed revision. Reply correlation checks sequence, pinned identity and monotonic revision; unknown outcome requires fresh status, never retries automatically. Nine proposed actions are requests only, not login, logout, browser launch or approval. No secrets, URLs, credentials or selection authority exposed. Separate from saved account catalog and fixtures. Host launcher/independent human authorization and live transport still pending; Linux feature history-ipc.
+- Regression written, not executed: `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc auth_intents_require_exact_pin_review_and_fresh_receipt`.
+
+
+### Hosted Codex intent discovery and reconciliation
+- Merged #30 `4eec7a5` via `04f2d65`: terminal-challenge HostedLogin, canonical revocation/broker fences, conservative Reconcile, Instance directory accessor. Resolved duplicate UI implementation by retaining the stronger reviewed client instead of importing provider_auth_view.rs; hid synthetic provider controls/rows in auth mode. No live auth executed.
+- Both Linux native IPC features (diagnostic-ipc or history-ipc) now accept the upstream-compatible final `--provider-auth-dir /absolute/private/data` to discover the random attempt/account from HostedLogin. Discovery is status-only; explicitly pin the observed pair, then obtain fresh status before any intent. Pinned identity cannot silently change, revision cannot roll back; a different attempt requires restart. Existing explicit `--provider-auth-ipc <dir> <attempt> <account>` remains supported. Local pin/review never replaces terminal challenge or central registry/identity review. No automatic effect or credential input.
+- Regression expanded to verify read-only discovery, explicit pin, fresh read and rejection of replacement attempt. No compilation or tests executed.
+
+- Discovery mode additionally supports explicit release only of observed terminal Published/Aborted attempts without a pending intent, followed by discovery/pin/fresh read of another attempt/account in the same window. Remembers up to 64 retired attempt/account pairs in memory and rejects their rebind; sequence stays monotonic. Explicit startup pin cannot be released. Unknown/active attempts cannot be released; host reconciliation or restart is required. This is successive onboarding, not simultaneous provider sessions, account switching for inference or logout.
+
+
+### Explicit multi-chat draft text checkpoint (Linux)
+- With the existing opt-in `--durable-outbox` private directory, both native adapters expose Save all draft texts locally (unencrypted) and Remove disk draft checkpoint. No automatic save. The snapshot contains only the bounded message/title text and acknowledged marker for each exact configured chat, not route, context, tools, selection, undo, credentials, requests or attachment bytes. Owner-private 0600 file, exclusive cooperating-client lock, bounded checksum envelope, file/directory sync and atomic replacement. Directory identity and exact grant set (order-independent) are checked; corruption, incomplete staging, changed grants or coexistence with a pending append fail closed. No auto-replay; restore selects the configured first conversation and restores other text drafts separately. A restored acknowledged revision cannot be saved as a new message without editing it. Before admitting any new append, the entire previous draft checkpoint is invalidated and synced to prevent stale message resurrection; explicitly save again afterward to retain the remaining drafts. Removing the checkpoint does not erase in-memory drafts. Plaintext, no restore-generation binding, no hostile same-UID isolation and no downgrade compatibility guarantee. The normal navigation checkpoint never contains draft text.
+
+
+### Independent volatile append outboxes (Linux)
+Without `--durable-outbox`, every configured conversation can hold one independent in-memory append review, worker/receiver, uncertain result or receipt. Switching moves the whole outbox by exact ID and invalidates the service revision; it does not cancel, poll, retry, confirm or acknowledge the previous request. A parked running worker may finish; select its tab and explicitly poll. The shared native tab caption includes the pending state, and window-close review includes unresolved operations even with empty composers. Normal close confirmation is blocked while any history worker is still marked running; poll it first. Closing after an explicit review can lose unresolved volatile retry state, including the original request ID. Lifecycle administration and pending read still block switching. The durable v1 mode remains single-pending and blocks switching while busy; it is not migrated to per-chat durable journals by this increment. No assistant/provider send or auto-retry.

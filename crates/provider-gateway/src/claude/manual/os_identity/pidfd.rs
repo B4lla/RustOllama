@@ -1,7 +1,7 @@
 //! Linux-only owned process observation. No signal or wait/reap operation.
 //! The caller supplies an independently trusted expected identity. Opening
 //! a pidfd is not authorization, containment or proof of terminal absence.
-use super::{self as identity,Error,ProcessState};
+use super::{Error,ProcessState};
 use crate::claude::manual::ProcessRef;
 use rustix::{event::{poll,PollFd,PollFlags,Timespec},process::{pidfd_open,Pid,PidfdFlags}};
 use std::{os::fd::OwnedFd,path::Path};
@@ -13,8 +13,8 @@ impl Retained {
     pub fn open(expected:&ProcessRef,exe:Option<&Path>)->Result<Self,Error>{
         fn verify(expected:&ProcessRef,exe:Option<&Path>)->Result<(),Error>{
             let sample=match exe {
-                Some(path)=>identity::sample_executable(expected.pid,path)?,
-                None=>identity::sample(expected.pid)?,
+                Some(path)=>super::sample_executable(expected.pid,path)?,
+                None=>super::sample(expected.pid)?,
             };
             if &sample.process!=expected||sample.state==ProcessState::ZombieOrDead{
                 return Err(Error::Changed);
@@ -48,8 +48,8 @@ impl Retained {
     pub fn require_alive(&self,exe:Option<&Path>)->Result<(),Error>{
         if self.life()?!=Life::Alive{return Err(Error::Changed);}
         let live=match exe{
-            Some(path)=>identity::sample_executable(self.expected.pid,path)?,
-            None=>identity::sample(self.expected.pid)?,
+            Some(path)=>super::sample_executable(self.expected.pid,path)?,
+            None=>super::sample(self.expected.pid)?,
         };
         if live.process!=self.expected||live.state==ProcessState::ZombieOrDead||
             self.life()?!=Life::Alive{return Err(Error::Changed);}

@@ -404,3 +404,33 @@ async fn latest_provider_catalog_filters_after_resolving_epoch_and_pages() -> Te
     assert!(db.list_latest_provider_accounts(UID+1,ProviderKind::Claude,None,10).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn replacement_preserves_historical_usage_but_never_rebinds_old_session()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let session=SessionId::parse("s")?;
+    let other=SessionId::parse("other")?;
+    let run=RunId::parse("run")?;
+    let old=db.record_native_provider_account(UID,"native",ProviderKind::Codex,0,[21;32],105).await?;
+    db.append_provider_capability(UID,&old,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&old,1,"old-thread",107).await?;
+    db.bind_provider_turn(UID,&session,&run,&old,1,"old-turn",108).await?;
+    assert!(db.record_native_provider_account(UID,"native",ProviderKind::Codex,1,[22;32],109).await.is_err());
+    db.revoke_provider_account(UID,&old,110).await?;
+    let new=db.record_native_provider_account(UID,"native",ProviderKind::Codex,1,[22;32],111).await?;
+    db.append_provider_capability(UID,&new,0,&capability(),112).await?;
+    assert!(!db.is_latest_provider_epoch(UID,&old).await?);
+    assert!(db.current_provider_capability(UID,&old,113).await?.is_none());
+    assert!(db.bind_provider_session(UID,&other,&old,1,"stale-thread",113).await.is_err());
+    assert!(db.bind_provider_session(UID,&session,&new,1,"new-thread",113).await.is_err());
+    db.bind_provider_session(UID,&other,&new,1,"new-thread",113).await?;
+    add_run(&mut db,"later-run",114).await?;
+    let later=RunId::parse("later-run")?;
+    assert!(db.bind_provider_turn(UID,&session,&later,&old,1,"later-turn",115).await.is_err());
+    assert!(db.bind_provider_turn(UID,&session,&later,&new,1,"later-turn",115).await.is_err());
+    let d=UsageDraft{metric:UsageMetric::Input,observation:TokenObservation::Measured(5),evidence_ref:"late-evidence".into()};
+    assert_eq!(db.append_provider_usage_batch(UID,&session,&run,0,&[d],116).await?,1);
+    assert_eq!(db.inspect_provider_session(UID,&session,117).await?.ok_or(StoreError::Integrity)?.state,ProviderSessionState::AccountRevoked);
+    assert_eq!(db.read_provider_binding(UID,&session).await?.ok_or(StoreError::Integrity)?.account,old);
+    db.close().await;Ok(())
+}

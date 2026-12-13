@@ -687,6 +687,17 @@ impl<B: OsStore> Service<B> {
             }
         }
     }
+    /// One complete maintenance cycle for a foreground product owner.
+    /// Always attempt delivery of queued stops, even on a failed clock or
+    /// journal check. The caller must not cancel this future mid-write.
+    pub async fn maintain_once(&mut self, clock:&impl Clock, warning_ms:u64)->Result<(),Error>{
+        let result=match clock.now_ms(){
+            Ok(now)=>self.tick(now,warning_ms).await.map(|_|()),
+            Err(error)=>{self.fail_closed();Err(error)}
+        };
+        let delivery=self.deliver_registered_stops();
+        result.and(delivery)
+    }
     fn pending_stops(&mut self) -> Vec<Grant> {
         let mut stops = self.broker.stop_required();
         for grant in &self.emergency {
@@ -779,7 +790,10 @@ pub struct StopRegistry {
     active: Arc<std::sync::Mutex<Option<StopSignal>>>,
 }
 impl StopRegistry {
-    fn same_instance(&self, other: &Self) -> bool {
+    /// Process-local identity of the actual broker-owned supervisor registry.
+    /// A clone matches; an independently created registry never matches.
+    /// This is not a persisted installation or principal identity.
+    pub fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.active, &other.active)
     }
 
@@ -1184,5 +1198,16 @@ pub async fn maintain<B: OsStore>(
             _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
             _ = shutdown.changed() => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::StopRegistry;
+    #[test]
+    fn registry_identity_requires_the_same_live_service() {
+        let registry=StopRegistry::default();
+        assert!(registry.same_instance(&registry.clone()));
+        assert!(!registry.same_instance(&StopRegistry::default()));
     }
 }

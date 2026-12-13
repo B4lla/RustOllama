@@ -143,7 +143,7 @@ pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingRe
 pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
-pub use history::{ConversationSummary, HistoryDraft, HistoryMessage, ProviderMaintenance, ProviderCompactionOutcome, ProviderCompactionReceipt, ProviderTerminalDraft, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole};
+pub use history::{ChatDescription, ConversationSummary, HistoryDraft, HistoryMessage, ProviderMaintenance, ProviderCompactionOutcome, ProviderCompactionReceipt, ProviderTerminalDraft, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
     CHECK_BATCH_LIMIT, CheckAdmission, CheckCancelReason, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent,
@@ -160,7 +160,17 @@ pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{NATIVE_REGISTRY_DIR,CURRENT_SCHEMA_VERSION, Instance, Status, restore_new, FixtureSnapshotReceipt, LabBundleReceipt, review_fixture_snapshot, restore_reviewed_fixture, seal_reviewed_fixture_file, seal_versioned_fixture_file, review_sealed_fixture_file, review_versioned_fixture_file, restore_sealed_fixture_file, restore_versioned_fixture_file, export_versioned_fixture_bundle, review_versioned_fixture_bundle, restore_versioned_fixture_bundle};
 #[cfg(target_os = "linux")]
-pub use storage::{OfflineRequest, OfflineSnapshot, OfflineProviderSession, review_existing};
+pub use storage::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, review_existing, review_marketplace_cache};
+#[cfg(target_os = "linux")]
+pub use storage::offline_authority;
+#[cfg(target_os = "linux")]
+pub use storage::offline_providers;
+#[cfg(target_os = "linux")]
+pub use storage::offline_distributed;
+#[cfg(target_os = "linux")]
+pub use storage::offline_context;
+#[cfg(all(target_os = "linux", feature = "tool-scope"))]
+pub use storage::OfflineProjectReview;
 pub use structured_history::{
     MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,
 };

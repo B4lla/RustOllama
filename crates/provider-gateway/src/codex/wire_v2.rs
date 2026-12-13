@@ -113,6 +113,7 @@ pub trait Host {
 }
 
 #[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct Packet<T> {
     #[serde(default)]
     method: Option<String>,
