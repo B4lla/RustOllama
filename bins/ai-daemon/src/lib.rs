@@ -17,6 +17,8 @@ pub mod codex_selection;
 pub mod claude_service;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 pub mod claude_observations;
+#[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+pub mod claude_runtime;
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 pub mod claude_accounts;
 

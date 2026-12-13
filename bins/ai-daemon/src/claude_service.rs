@@ -243,6 +243,25 @@ pub struct RegisteredService<P:Platform,A:authorization::Authority,B:wire::Autho
 impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore>
     RegisteredService<P,A,B,C,V>{
     pub fn lifecycle_view(&self)->LifecycleView{self.inner.lifecycle_view()}
+    pub(crate) fn logical_session(&self)->&SessionId{self.binding.session()}
+    pub(crate) fn account_id(&self)->&str{self.binding.pin().verified().account.key.account.as_str()}
+    pub(crate) fn instance_directory(&self)->&Path{self.inner.instance.instance_directory()}
+    pub(crate) fn runtime_now(&mut self)->Result<u64,Error>{
+        self.inner.endpoint.owner_now().map_err(Error::Endpoint)
+    }
+    /// Fresh local metadata authority, not a native input or effect grant.
+    pub(crate) async fn review_metadata(&mut self)->Result<(),Error>{
+        if self.stopping(){return Err(Error::Unresolved);}
+        let start=Instant::now();
+        let shared=Arc::clone(&self.credentials);
+        let mut broker=match tokio::time::timeout(AUTHORITY_BUDGET,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
+        Ok(())
+    }
     pub fn quiescent(&self)->bool{self.inner.quiescent()}
     pub fn stopping(&self)->bool{self.inner.stopping()}
     fn denied(&mut self,error:Error)->Error{

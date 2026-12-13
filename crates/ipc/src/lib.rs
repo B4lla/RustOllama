@@ -3,6 +3,7 @@ pub mod browser;
 pub mod control;
 pub mod provider_auth;
 pub mod provider_runtime;
+pub mod claude_runtime;
 pub mod delegation;
 pub mod frame;
 #[cfg(target_os = "linux")]
