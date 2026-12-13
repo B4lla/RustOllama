@@ -263,6 +263,8 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeTarget{revision:u64,next:bool},
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
     DiagnosticRefresh(u64), DiagnosticCancel(u64), HistoryCaptureRead(u64), PreferencesCaptureRead(u64), PreferencesCaptureApply(u64), OperationsRead { revision: u64, panel: Panel }, ModelInventoryRead(u64), CatalogPage { revision: u64, next: bool },
     #[cfg(feature="manual-pty")]
@@ -551,6 +553,8 @@ impl Model {
         lines
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.display.panel==Panel::Providers&&self.claude_runtime.configured(){return self.claude_runtime.controls();}
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));controls
     }
@@ -653,6 +657,10 @@ impl Model {
     /// Returns false for a boundary no-op; errors clear the previous page so
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if let Action::ClaudeTarget{revision,next}=action{
+            return self.display.panel==Panel::Providers&&self.claude_runtime.switch(revision,next);
+        }
         if let Action::Notifications{revision,command}=action{
             // Presentation-only: no navigation, pointer/composition changes or I/O.
             return self.notifications.apply(revision,command);
@@ -1368,8 +1376,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if let Some((dir,session,account))=claude_runtime{
-        model.claude_runtime.select(&dir,session,account).map_err(|_|invalid("invalid Claude runtime selection"))?;
+    if !claude_runtime.is_empty(){
+        model.claude_runtime.configure(claude_runtime).map_err(|_|invalid("invalid Claude runtime selection"))?;
     }
     if let Some(dir)=dir{
         model.enable_background_reads();

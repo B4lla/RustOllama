@@ -4,18 +4,27 @@ use crate::Locale;
 use ai_ipc::{claude_runtime::{ClientSnapshot,Presentation},control::ControlError,linux::ClaudeRuntimeClient};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},ffi::OsString,io};
 use ai_ipc::claude_runtime::{self as wire,Operation,Reply,Code,Stage};
-pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<(PathBuf,String,String)>)>{
-    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime").then_some(i)).collect();
-    if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--claude-runtime DIR SESSION ACCOUNT must be final");
+const MAX_TARGETS:usize=16;
+pub(crate) type Target=(PathBuf,String,String);
+pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<Target>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime"||a=="--claude-runtimes").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,Vec::new()));}
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"final --claude-runtime DIR SESSION ACCOUNT or --claude-runtimes DIR SESSION ACCOUNT [...]");
     let i=positions[0];
-    if positions.len()!=1||i==0||i.checked_add(4)!=Some(args.len()){return Err(invalid());}
+    if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);
-    let dir=PathBuf::from(&tail[1]);
-    let session=tail[2].to_str().ok_or_else(invalid)?.to_owned();
-    let account=tail[3].to_str().ok_or_else(invalid)?.to_owned();
-    if !dir.is_absolute()||ClientSnapshot::new(session.clone(),account.clone()).is_err(){return Err(invalid());}
-    Ok((args,Some((dir,session,account))))
+    let count=tail.len()-1;
+    if count==0||count%3!=0||count/3>MAX_TARGETS||(tail[0]=="--claude-runtime"&&count!=3){return Err(invalid());}
+    let mut targets:Vec<Target>=Vec::new();
+    for row in tail[1..].chunks_exact(3){
+        let dir=PathBuf::from(&row[0]);
+        let session=row[1].to_str().ok_or_else(invalid)?.to_owned();
+        let account=row[2].to_str().ok_or_else(invalid)?.to_owned();
+        if !dir.is_absolute()||ClientSnapshot::new(session.clone(),account.clone()).is_err()
+            ||targets.iter().any(|(d,s,a)|d==&dir||(s==&session&&a==&account)){return Err(invalid());}
+        targets.push((dir,session,account));
+    }
+    Ok((args,targets))
 }
 fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
     let ttl=r.expires_ms.checked_sub(r.observed_ms).filter(|v|*v>0&&*v<=15_000).ok_or(ControlError::Invalid)?;
@@ -26,7 +35,7 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 #[derive(Clone)]
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
-pub struct View{selection:Option<Selection>,generation:u64,busy:bool,
+pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
     snapshot:Option<(Presentation,Instant)>,failed:bool,wake:Option<u64>}
 pub struct Request{generation:u64,selection:Selection}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>}
@@ -97,12 +106,42 @@ impl View{
         self.snapshot=None;self.busy=false;self.failed=false;self.wake=None;
         self.generation=self.generation.saturating_add(1);
     }
-    pub fn disconnect(&mut self){self.suspend();self.selection=None;}
+    pub fn disconnect(&mut self){self.suspend();self.selection=None;self.targets.clear();self.active=0;self.selection_revision=self.selection_revision.saturating_add(1);}
     pub fn select(&mut self,dir:&Path,session:String,account:String)->Result<(),ControlError>{
+        self.configure(vec![(dir.to_path_buf(),session,account)])
+    }
+    /// Explicit allowlist of independently hosted diagnostic targets.
+    /// This is not a discovered provider account catalog or a login grant.
+    pub fn configure(&mut self,targets:Vec<Target>)->Result<(),ControlError>{
         self.disconnect();
-        ClientSnapshot::new(session.clone(),account.clone())?;
-        if !dir.is_absolute()||self.generation==u64::MAX{return Err(ControlError::Invalid);}
-        self.selection=Some(Selection{dir:dir.to_path_buf(),session,account});Ok(())
+        if targets.is_empty()||targets.len()>MAX_TARGETS||self.generation==u64::MAX
+            ||self.selection_revision==u64::MAX{return Err(ControlError::Invalid);}
+        let mut checked:Vec<Selection>=Vec::new();
+        for (dir,session,account) in targets{
+            ClientSnapshot::new(session.clone(),account.clone())?;
+            if !dir.is_absolute()||checked.iter().any(|s|s.dir==dir||(s.session==session&&s.account==account)){
+                return Err(ControlError::Invalid);
+            }
+            checked.push(Selection{dir,session,account});
+        }
+        self.selection=checked.first().cloned();self.targets=checked;Ok(())
+    }
+    pub fn switch(&mut self,revision:u64,next:bool)->bool{
+        if self.selection_revision!=revision||self.selection_revision==u64::MAX||self.generation==u64::MAX{return false;}
+        let Some(index)=self.target_index(next)else{return false;};
+        let Some(selection)=self.targets.get(index).cloned()else{return false;};
+        self.suspend();self.active=index;self.selection=Some(selection);
+        self.selection_revision+=1;true
+    }
+    fn target_index(&self,next:bool)->Option<usize>{
+        if next{self.active.checked_add(1).filter(|i|*i<self.targets.len())}else{self.active.checked_sub(1)}
+    }
+    pub fn controls(&self)->Vec<crate::ControlSpec>{
+        if self.targets.len()<2{return Vec::new();}
+        [("claude-target-prev",crate::Text::ClaudePreviousTarget,false),("claude-target-next",crate::Text::ClaudeNextTarget,true)]
+            .into_iter().map(|(id,label,next)|crate::ControlSpec{id,label,selected:false,
+                action:self.target_index(next).filter(|_|self.selection_revision<u64::MAX&&self.generation<u64::MAX)
+                    .map(|_|crate::Action::ClaudeTarget{revision:self.selection_revision,next})}).collect()
     }
     pub fn begin(&mut self)->Option<Request>{
         if self.busy{return None;}
@@ -148,6 +187,11 @@ impl View{
         let Some(s)=self.selection.as_ref()else{return Vec::new();};
         let tr=|en:&str,es:&str|if locale==Locale::Es{es.to_owned()}else{en.to_owned()};
         let mut lines=vec![format!("Claude · {} · {}",s.account,s.session)];
+        lines.push(format!("{} {}/{}",tr("Configured target","Destino configurado"),self.active+1,self.targets.len()));
+        if self.targets.len()>1{
+            lines.extend(self.targets.iter().enumerate().map(|(i,t)|
+                format!("{} {} · {}",if i==self.active{"●"}else{"○"},t.account,t.session)));
+        }
         if self.busy{lines.push(tr("Refreshing…","Actualizando…"));}
         let Some(v)=self.presentation()else{
             lines.push(if self.failed{tr("Connection unavailable","Conexión no disponible")}else{tr("No current snapshot","Sin datos vigentes")});
@@ -179,6 +223,22 @@ mod tests{
         assert!(split_args(args).is_ok());
         let args=vec!["fixture","--claude-runtime","relative","s","a"].into_iter().map(OsString::from).collect();
         assert!(split_args(args).is_err());
+    }
+    #[test]fn explicit_targets_switch_and_retire_old_controls(){
+        let mut v=View::default();
+        assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),
+            (PathBuf::from("/two"),"s".into(),"b".into())]).is_ok());
+        let Some(r)=v.begin()else{panic!("request");};
+        let revision=v.selection_revision;
+        assert!(v.switch(revision,true));
+        assert!(!v.switch(revision,false));
+        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid)}));
+        assert!(v.lines(Locale::En)[0].contains("Claude · b"));
+        assert!(!v.switch(v.selection_revision,true));
+        assert!(v.switch(v.selection_revision,false));
+        assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),
+            (PathBuf::from("/one"),"s".into(),"b".into())]).is_err());
+        assert!(!v.configured());
     }
     #[test]fn wake_is_one_shot_and_navigation_retires_it(){
         let mut v=View::default();

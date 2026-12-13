@@ -72,7 +72,7 @@ impl Shell {
         }
         let changed = self.model.dispatch(action);
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if changed&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh){self.pump_claude_runtime(cx);}
+        if changed&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}){self.pump_claude_runtime(cx);}
         if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
         changed
     }
