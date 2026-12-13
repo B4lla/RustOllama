@@ -4,23 +4,37 @@ use crate::{Locale,catalog_capture::Failure};
 use ai_domain::JobId;
 use ai_ipc::{linux,provider_auth as wire};
 use std::{ffi::OsString,io,path::PathBuf,sync::mpsc::{self,Receiver,TryRecvError}};
+#[derive(Clone,PartialEq,Eq)]
+struct Pin{attempt:String,account:String}
+impl Pin{fn from_reply(r:&wire::Reply)->Self{Self{attempt:r.attempt.clone(),account:r.account.clone()}}}
 #[derive(Clone)]
-pub(crate) struct Config{directory:PathBuf,attempt:String,account:String}
+pub(crate) struct Config{directory:PathBuf,pin:Option<Pin>}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
-    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--provider-auth-ipc").then_some(i)).collect();
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--provider-auth-ipc"||a=="--provider-auth-dir").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--provider-auth-ipc requires absolute daemon directory, exact attempt and account IDs");
-    let i=positions[0];if positions.len()!=1||i==0||i.checked_add(4)!=Some(args.len()){return Err(invalid());}
-    let tail=args.split_off(i);let [_,dir,attempt,account]=tail.as_slice()else{return Err(invalid());};
-    let directory=PathBuf::from(dir);
-    let attempt=attempt.to_str().ok_or_else(invalid)?;let account=account.to_str().ok_or_else(invalid)?;
-    if !directory.is_absolute()||JobId::parse(attempt).is_err()||JobId::parse(account).is_err(){return Err(invalid());}
-    Ok((args,Some(Config{directory,attempt:attempt.into(),account:account.into()})))
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"use final --provider-auth-dir <absolute directory> or --provider-auth-ipc <absolute directory> <attempt> <account>");
+    let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
+    let tail=args.split_off(i);
+    let (dir,pin)=match tail.as_slice(){
+        [flag,dir] if flag=="--provider-auth-dir"=>(dir,None),
+        [flag,dir,attempt,account] if flag=="--provider-auth-ipc"=>{
+            let attempt=attempt.to_str().ok_or_else(invalid)?;let account=account.to_str().ok_or_else(invalid)?;
+            if JobId::parse(attempt).is_err()||JobId::parse(account).is_err(){return Err(invalid());}
+            (dir,Some(Pin{attempt:attempt.into(),account:account.into()}))
+        }
+        _=>return Err(invalid()),
+    };
+    let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
+    Ok((args,Some(Config{directory,pin})))
 }
-fn correlate(c:&Config,q:&wire::Request,r:&wire::Reply,min_revision:u64)->Result<(),Failure>{
+fn correlate(pin:Option<&Pin>,q:&wire::Request,r:&wire::Reply,min_revision:u64)->Result<(),Failure>{
     wire::validate_reply(q.sequence,r).map_err(|_|Failure::Invalid)?;
-    if r.code!=wire::Code::Ok as i32||r.attempt!=c.attempt||r.account!=c.account||r.revision<min_revision{return Err(Failure::Invalid);}
     let op=wire::validate_request(q).map_err(|_|Failure::Invalid)?;
+    if r.code!=wire::Code::Ok as i32{return Err(Failure::Invalid);}
+    if let Some(pin)=pin{
+        if r.attempt!=pin.attempt||r.account!=pin.account||r.revision<min_revision{return Err(Failure::Invalid);}
+        if op!=wire::Operation::Status&&q.attempt!=pin.attempt{return Err(Failure::Invalid);}
+    }else if op!=wire::Operation::Status{return Err(Failure::Invalid);}
     match op{
         wire::Operation::Status=>Ok(()),
         wire::Operation::Propose if q.revision.checked_add(1)==Some(r.revision)&&r.pending==q.step=>Ok(()),
@@ -28,10 +42,19 @@ fn correlate(c:&Config,q:&wire::Request,r:&wire::Reply,min_revision:u64)->Result
         _=>Err(Failure::Invalid),
     }
 }
-enum Phase{Idle,Observed(wire::Reply),Review(wire::Request),Running(Receiver<Result<wire::Reply,Failure>>),Unknown}
-pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64}
-impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0}}}
+enum Phase{Idle,Candidate(wire::Reply),Observed(wire::Reply),Review(wire::Request),Running(Receiver<Result<wire::Reply,Failure>>),Unknown}
+pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64,pin:Option<Pin>}
+impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0,pin:None}}}
 impl View{
+    pub(crate) fn configure(&mut self,c:&Config){*self=Self::default();self.pin=c.pin.clone();}
+    pub(crate) fn can_bind(&self)->bool{self.pin.is_none()&&matches!(self.phase,Phase::Candidate(_))}
+    pub(crate) fn bind(&mut self)->bool{
+        if !self.can_bind(){return false;}
+        let Phase::Candidate(r)=&self.phase else{return false;};
+        self.pin=Some(Pin::from_reply(r));self.min_revision=r.revision;
+        // Never allow actions from the discovery response itself. Re-read exact pin.
+        self.phase=Phase::Idle;true
+    }
     pub(crate) fn can_status(&self)->bool{!matches!(self.phase,Phase::Review(_)|Phase::Running(_))&&self.sequence<u64::MAX}
     pub(crate) fn can_propose(&self,step:u8)->bool{
         matches!(&self.phase,Phase::Observed(r) if r.pending==0&&r.allowed.contains(&i32::from(step)))&&self.sequence<u64::MAX
@@ -43,10 +66,12 @@ impl View{
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(_))}
     fn stage(&mut self,c:&Config,withdraw:bool,step:u8)->bool{
         let Phase::Observed(r)=&self.phase else{return false;};
+        let Some(pin)=self.pin.as_ref()else{return false;};
+        if r.attempt!=pin.attempt||r.account!=pin.account||c.pin.as_ref().is_some_and(|p|p!=pin){return false;}
         let step=if withdraw{if !self.can_withdraw(){return false;}r.pending}else{if !self.can_propose(step){return false;}i32::from(step)};
         let Some(sequence)=self.sequence.checked_add(1)else{return false;};
         let q=wire::Request{version:wire::VERSION,sequence,operation:if withdraw{wire::Operation::Withdraw}else{wire::Operation::Propose} as i32,
-            attempt:c.attempt.clone(),revision:r.revision,step};
+            attempt:pin.attempt.clone(),revision:r.revision,step};
         if wire::validate_request(&q).is_err(){return false;}
         self.phase=Phase::Review(q);true
     }
@@ -57,12 +82,12 @@ impl View{
     }
     fn launch(&mut self,c:&Config,q:wire::Request)->bool{
         if self.sequence.checked_add(1)!=Some(q.sequence)||wire::validate_request(&q).is_err(){return false;}
-        let sequence=q.sequence;let c=c.clone();let min=self.min_revision;let(tx,rx)=mpsc::sync_channel(1);
+        let sequence=q.sequence;let c=c.clone();let min=self.min_revision;let pin=self.pin.clone();let(tx,rx)=mpsc::sync_channel(1);
         let spawn=std::thread::Builder::new().name("rust-ai-auth-intent".into()).spawn(move||{
             let result=(||{
                 let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
                 let r=rt.block_on(linux::provider_auth_request(&c.directory,q.clone())).map_err(|_|Failure::Io)?;
-                correlate(&c,&q,&r,min)?;Ok(r)
+                correlate(pin.as_ref(),&q,&r,min)?;Ok(r)
             })();let _=tx.send(result);
         });
         if spawn.is_err(){return false;}
@@ -78,15 +103,20 @@ impl View{
     pub(crate) fn poll(&mut self)->bool{
         let Phase::Running(rx)=&self.phase else{return false;};
         let result=match rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return false,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
-        self.phase=match result{Ok(r)=>{self.min_revision=r.revision;Phase::Observed(r)},Err(_)=>Phase::Unknown};true
+        self.phase=match result{Ok(r) if self.pin.is_some()=>{self.min_revision=r.revision;Phase::Observed(r)},Ok(r)=>Phase::Candidate(r),Err(_)=>Phase::Unknown};true
     }
     pub(crate) fn lines(&self,c:&Config,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
-        let mut rows=vec![format!("Codex · {}: {} · {}: {}",tr("Attempt","Intento"),c.attempt,tr("Account ID","ID de cuenta"),c.account),
+        let identity=match self.pin.as_ref().or(c.pin.as_ref()){
+            Some(pin)=>format!("Codex · {}: {} · {}: {}",tr("Pinned attempt","Intento fijado"),pin.attempt,tr("Account ID","ID de cuenta"),pin.account),
+            None=>tr("Codex · discovery only; bind the reviewed identity before proposing","Codex · solo descubrimiento; fija la identidad revisada antes de proponer").into(),
+        };
+        let mut rows=vec![identity,
             tr("Intent only: independent host confirmation is mandatory; no credentials or browser URLs here.",
                "Solo intención: confirmación independiente del host obligatoria; sin credenciales ni URLs del navegador.").into()];
         match &self.phase{
             Phase::Idle=>{},
+            Phase::Candidate(r)=>rows.push(format!("{}: {} · {}: {} · {}",tr("Discovered attempt","Intento descubierto"),r.attempt,tr("Account ID","ID de cuenta"),r.account,tr("Review and pin explicitly","Revisa y fija explícitamente"))),
             Phase::Observed(r)=>{
                 rows.push(format!("{}: {} · r{}",tr("Observed phase","Fase observada"),phase_label(r.phase,l),r.revision));
                 if r.pending!=0{rows.push(format!("{}: {} · {}",tr("Pending intent","Intención pendiente"),step_label(r.pending,l),tr("Awaiting independent host decision; may expire","Pendiente de decisión independiente del host; puede caducar")));}
@@ -126,15 +156,20 @@ mod tests{
     #[test]fn auth_intents_require_exact_pin_review_and_fresh_receipt()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--provider-auth-ipc".into(),dir.path().as_os_str().to_owned(),"attempt".into(),"account".into()])?else{panic!("config")};
-        let mut v=View::default();assert!(!v.propose(&c,3));
-        let r=wire::Reply{version:wire::VERSION,sequence:1,code:wire::Code::Ok as i32,attempt:c.attempt.clone(),account:c.account.clone(),
+        let mut v=View::default();v.configure(&c);assert!(!v.propose(&c,3));
+        let r=wire::Reply{version:wire::VERSION,sequence:1,code:wire::Code::Ok as i32,attempt:"attempt".into(),account:"account".into(),
             revision:2,phase:wire::Phase::Empty as i32,allowed:vec![wire::Step::StartLogin as i32],..Default::default()};
         v.phase=Phase::Observed(r.clone());v.sequence=1;v.min_revision=2;
         assert!(!v.propose(&c,4));assert!(v.propose(&c,3));assert!(!v.can_status());
         let Phase::Review(q)=&v.phase else{panic!("review")};
         let mut ack=wire::Reply{sequence:2,revision:3,pending:3,allowed:vec![],..r.clone()};
-        assert!(correlate(&c,q,&ack,2).is_ok());ack.account="other".into();assert!(correlate(&c,q,&ack,2).is_err());
-        ack.account=c.account.clone();ack.revision=2;assert!(correlate(&c,q,&ack,2).is_err());
-        assert!(v.cancel());assert!(!v.can_propose(3));assert!(v.can_status());Ok(())
+        assert!(correlate(c.pin.as_ref(),q,&ack,2).is_ok());ack.account="other".into();assert!(correlate(c.pin.as_ref(),q,&ack,2).is_err());
+        ack.account="account".into();ack.revision=2;assert!(correlate(c.pin.as_ref(),q,&ack,2).is_err());
+        assert!(v.cancel());assert!(!v.can_propose(3));assert!(v.can_status());
+        let (_,Some(discovery))=split_startup_args(vec!["fixtures".into(),"--provider-auth-dir".into(),dir.path().as_os_str().to_owned()])?else{panic!("discovery")};
+        v.configure(&discovery);v.phase=Phase::Candidate(r.clone());assert!(!v.can_propose(3));assert!(v.can_bind());assert!(v.bind());
+        assert!(!v.can_propose(3));assert!(!v.can_bind());assert_eq!(v.min_revision,2);
+        let status=wire::Request{version:wire::VERSION,sequence:1,operation:wire::Operation::Status as i32,..Default::default()};
+        let mut other=r.clone();other.attempt="replacement".into();assert!(correlate(v.pin.as_ref(),&status,&other,2).is_err());Ok(())
     }
 }

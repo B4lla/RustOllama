@@ -14,7 +14,7 @@ mod diagnostic_queue;
 mod history_ipc;
 #[cfg(all(target_os="linux",feature="history-ipc"))]
 mod preferences_ipc;
-#[cfg(all(target_os="linux",feature="history-ipc"))]
+#[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
 mod provider_auth_ipc;
 mod catalog_capture;
 mod history_capture;
@@ -1403,7 +1403,7 @@ pub fn model_from_args() -> io::Result<Model> {
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
-    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     let (args, preferences_ipc) = preferences_ipc::split_startup_args(args)?;
@@ -1456,7 +1456,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config)?;}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     if let Some(config)=preferences_ipc{model.service_review.configure_preferences_ipc(config);}
-    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     if let Some(config)=provider_auth_ipc{model.service_review.configure_provider_auth_ipc(config);}
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     if let Some(config)=schedule{model.service_review.configure_schedule(config);}
