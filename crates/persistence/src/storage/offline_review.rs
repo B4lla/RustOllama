@@ -54,7 +54,15 @@ pub enum OfflineRequest {
     Authority{chat:ConversationId,query:authority::Query},
     Providers{query:providers::Query},
     Extensions{scope:PreferenceScope,after:Option<String>},
+    TestJobs{project:ProjectId,after:Option<String>},
+    ProjectMemory{project:ProjectId,consent:Option<u64>,after:Option<String>},
     Preferences{scope:PreferenceScope},
+}
+/// Redacted memory row: does not carry the content artifact or evidence.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct OfflineMemoryRow{
+    pub id:String,pub revision:u64,pub kind:crate::MemoryKind,pub pinned:bool,
+    pub recorded_ms:u64,pub expires_ms:Option<u64>,
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
@@ -68,6 +76,8 @@ pub enum OfflineSnapshot {
     Authority{chat:ConversationId,view:authority::View},
     Providers{view:providers::View},
     Extensions{scope:PreferenceScope,page:crate::ExtensionPage},
+    TestJobs{project:ProjectId,page:crate::TestJobPage},
+    ProjectMemory{project:ProjectId,consent:Option<crate::MemoryConsent>,observed_ms:u64,records:Vec<OfflineMemoryRow>,next:Option<String>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 // Only presentation metadata for IDs already resolved under this lease.
@@ -191,6 +201,28 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let page=db.list_extensions(uid,&scope,after.as_deref(),15).await?;
                 Ok(OfflineSnapshot::Extensions{scope,page})
             }
+            OfflineRequest::TestJobs{project,after}=>{
+                let page=db.list_test_jobs(uid,&project,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::TestJobs{project,page})
+            }
+            OfflineRequest::ProjectMemory{project,consent:expected,after}=>{
+                use std::time::{SystemTime,UNIX_EPOCH};
+                if expected.is_some()!=after.is_some(){return Err(StoreError::InvalidCatalogPage);}
+                let observed_ms=u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
+                    .map_err(|_|StoreError::MemoryTransition)?.as_millis()).map_err(|_|StoreError::IntegerRange)?;
+                let consent=db.current_project_memory_consent(uid,&project).await?;
+                if let Some(expected)=expected{
+                    if !consent.as_ref().is_some_and(|c|c.revision==expected&&c.enabled&&c.recorded_ms<=observed_ms){
+                        return Err(StoreError::SourceChanged);
+                    }
+                }
+                let (records,next)=if let Some(c)=consent.as_ref().filter(|c|c.enabled&&c.recorded_ms<=observed_ms){
+                    let page=db.list_project_memory(uid,&project,c.revision,observed_ms,after.as_deref(),15).await?;
+                    (page.records.into_iter().map(|r|OfflineMemoryRow{id:r.id,revision:r.revision,kind:r.kind,pinned:r.pinned,
+                        recorded_ms:r.recorded_ms,expires_ms:r.expires_ms}).collect(),page.next)
+                }else{(Vec::new(),None)};
+                Ok(OfflineSnapshot::ProjectMemory{project,consent,observed_ms,records,next})
+            }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
                 let language=db.resolve_owner_preference(uid,&scope,SettingKey::Language).await?;
@@ -277,6 +309,59 @@ mod tests{
         fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
+    #[tokio::test]
+    async fn project_metadata_review_keeps_scope_and_memory_epoch()->Result<()>{
+        use crate::{BlobMetadata,CasNamespace,CasObject,ScheduleArtifact,TestProfileDraft,TestJobDraft,TestOs,TestArch,TestJobState,ProjectMemoryDraft,MemoryKind};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
+        let other=ProjectId::parse("other").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.create_workspace(uid,&w).await?;
+        db.create_project(uid,&p,&w).await?;db.create_project(uid,&other,&w).await?;
+        let ps=PreferenceScope::Project(p.clone());let ws=PreferenceScope::Workspace(w.clone());let h=[7;32];
+        for (scope,namespace,id) in [(&ws,CasNamespace::Revision,"manifest"),(&ps,CasNamespace::Artifact,"profile"),(&ps,CasNamespace::Artifact,"memory-content")]{
+            db.record_cas_reference(uid,scope,&CasObject{namespace,id:id.into()},BlobMetadata{hash:h,bytes:10,committed_ms:100},100,false).await?;
+        }
+        db.append_workspace_revision(uid,&w,None,"r1",false,&ScheduleArtifact{id:"manifest".into(),hash:h},101).await?;
+        db.append_test_profile(uid,&p,0,&TestProfileDraft{id:"profile".into(),profile:ScheduleArtifact{id:"profile".into(),hash:h},
+            policy_hash:h,review_ref:"review".into(),os:TestOs::Linux,arch:TestArch::X86_64,timeout_ms:100},102).await?;
+        for i in 0..17{
+            db.record_test_job(uid,&p,&TestJobDraft{id:format!("test-{i:02}"),profile_id:"profile".into(),profile_revision:1,
+                workspace:w.clone(),revision_id:"r1".into(),idempotency_key:format!("key-{i:02}"),deadline_ms:170},103).await?;
+        }
+        db.cancel_test_draft(uid,&p,"test-00",104).await?;
+        db.set_project_memory_consent(uid,&p,0,true,"actor",105).await?;
+        for i in 0..17{
+            db.append_project_memory(uid,&p,1,0,&ProjectMemoryDraft{id:format!("mem-{i:02}"),kind:MemoryKind::Reference,
+                content:ScheduleArtifact{id:"memory-content".into(),hash:h},evidence_ref:"evidence".into(),pinned:false,expires_ms:None},106).await?;
+        }
+        db.close().await;
+        let OfflineSnapshot::TestJobs{project,page}=review_existing(dir.path(),OfflineRequest::TestJobs{project:p.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(project,p);assert_eq!(page.records.len(),15);assert_eq!(page.records[0].state,TestJobState::Cancelled);
+        assert!(page.records.iter().all(|r|!r.has_result));let next=page.next.ok_or(StoreError::Integrity)?;
+        let OfflineSnapshot::TestJobs{page,..}=review_existing(dir.path(),OfflineRequest::TestJobs{project:p.clone(),after:Some(next)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(page.records.len(),2);assert!(page.next.is_none());
+        let OfflineSnapshot::TestJobs{page,..}=review_existing(dir.path(),OfflineRequest::TestJobs{project:other.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(page.records.is_empty());
+        let OfflineSnapshot::ProjectMemory{consent:Some(c),records,next:Some(cursor),..}=review_existing(dir.path(),OfflineRequest::ProjectMemory{project:p.clone(),consent:None,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(c.revision,1);assert!(c.enabled);assert_eq!(records.len(),15);assert_eq!(cursor,"mem-14");
+        assert!(!format!("{records:?}").contains("memory-content"));
+        let OfflineSnapshot::ProjectMemory{records,next,..}=review_existing(dir.path(),OfflineRequest::ProjectMemory{project:p.clone(),consent:Some(1),after:Some(cursor.clone())}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::ProjectMemory{consent:None,records,..}=review_existing(dir.path(),OfflineRequest::ProjectMemory{project:other,consent:None,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(records.is_empty());
+        let mut db=Instance::open(dir.path()).await?;db.set_project_memory_consent(uid,&p,1,false,"actor",107).await?;db.close().await;
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::ProjectMemory{project:p.clone(),consent:Some(1),after:Some(cursor)}).await,Err(StoreError::SourceChanged)));
+        let OfflineSnapshot::ProjectMemory{consent:Some(c),records,next,..}=review_existing(dir.path(),OfflineRequest::ProjectMemory{project:p,consent:None,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(!c.enabled);assert!(records.is_empty());assert!(next.is_none());Ok(())
+    }
     #[tokio::test]
     async fn extensions_review_preserves_scope_and_cursor()->Result<()>{
         use crate::{ExtensionDraft,ExtensionKind};

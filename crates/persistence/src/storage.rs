@@ -1180,7 +1180,7 @@ mod seal_tests {
 #[cfg(target_os = "linux")]
 mod offline_review;
 #[cfg(target_os = "linux")]
-pub use offline_review::{OfflineRequest, OfflineSnapshot, review_existing, review_marketplace_cache};
+pub use offline_review::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, review_existing, review_marketplace_cache};
 #[cfg(target_os = "linux")]
 pub use offline_review::authority as offline_authority;
 #[cfg(target_os = "linux")]

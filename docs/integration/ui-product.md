@@ -200,3 +200,15 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo test -p ai-persistence extensions_review_preserves_scope_and_cursor
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db extensions_are_exact_scope_and_do_not_grant_actions
 ```
+
+
+## Canonical project test and memory metadata
+- Synchronized #30 at `16a7dff` via `7e3e9b3`: 11 upstream paths, one divergent persistence export file reconciled; both offline review exports and canonical node/delegation/memory/sync/test APIs retained.
+- Linux `offline-db`: Library explicitly selects a nonretired project from its exact workspace catalog, then reads F01 test job declarations (15 per page) or project memory metadata (15 per page). No standalone journal or second authority; existing private DB lease and canonical owner/scope checks reused.
+- Test job rows show profile and workspace revisions, recorded state, deadline, attempt/result presence, not commands, logs or verified success. Memory rows show current recorded consent revision, kind, timestamps, pin and revision only; artifact IDs/hashes and evidence not passed to UI. UTC sampled locally each read, future consent not used, expiry applied by canonical query. Next page carries exact consent revision; changed/disabled revision rejects the stale cursor. No fallback to old epochs. Each page is an independent observation.
+- No mutation, test launch/cancel, memory content, model injection, consent grant, remote node or physical execution. Shared worker uses revision/cancellation controls. Written persistence/UI regressions; no CI/build/migration/test executed.
+
+```sh
+cargo test -p ai-persistence project_metadata_review_keeps_scope_and_memory_epoch
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db project_tests_and_memory_require_exact_selected_project
+```

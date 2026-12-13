@@ -81,6 +81,8 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Authority{chat,view}=>Some(OfflineRequest::Authority{chat:chat.clone(),query:authority_next(view)?}),
     OfflineSnapshot::Providers{view}=>Some(OfflineRequest::Providers{query:provider_next(view)?}),
     OfflineSnapshot::Extensions{scope,page}=>Some(OfflineRequest::Extensions{scope:scope.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::TestJobs{project,page}=>Some(OfflineRequest::TestJobs{project:project.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::ProjectMemory{project,consent:Some(c),next:Some(after),..} if c.enabled=>Some(OfflineRequest::ProjectMemory{project:project.clone(),consent:Some(c.revision),after:Some(after.clone())}),
     _=>None,
 }}
 fn provider_next(v:&providers::View)->Option<providers::Query>{
@@ -257,6 +259,37 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
         }
         OfflineSnapshot::Authority{chat,view}=>rows.extend(authority_lines(chat,view,l,selected)),
         OfflineSnapshot::Providers{view}=>rows.extend(provider_lines(view,l,selected)),
+        OfflineSnapshot::TestJobs{project,page}=>{
+            use ai_persistence::TestJobState::*;
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Recorded test jobs","Trabajos de testing registrados"),project.as_str(),tr(l,"Records","Registros"),page.records.len()));
+            for r in &page.records{
+                let state=match r.state{Queued=>tr(l,"Queued","En cola"),Reserved=>tr(l,"Reserved","Reservado"),Running=>tr(l,"Recorded running","Ejecución registrada"),
+                    CancelRequested=>tr(l,"Cancellation requested","Cancelación solicitada"),Unknown=>tr(l,"Unknown","Desconocido"),Completed=>tr(l,"Recorded completed","Finalización registrada"),
+                    Failed=>tr(l,"Failed","Fallido"),Cancelled=>tr(l,"Cancelled","Cancelado")};
+                rows.push(format!("{} · {state} · {}: {} v{} · {}: {}",r.id,tr(l,"Profile","Perfil"),r.profile_id,r.profile_revision,tr(l,"Workspace revision","Revisión del espacio"),r.revision_id));
+                rows.push(format!("{}: {} ms · {}: {} ms · {}: {} · {}: {}",tr(l,"Created","Creación"),r.created_ms,tr(l,"Deadline","Límite"),r.deadline_ms,
+                    tr(l,"Attempt recorded","Intento registrado"),if r.has_attempt{tr(l,"Yes","Sí")}else{tr(l,"No","No")},tr(l,"Result recorded","Resultado registrado"),if r.has_result{tr(l,"Yes","Sí")}else{tr(l,"No","No")}));
+            }
+            if page.records.is_empty(){rows.push(tr(l,"No test jobs on this page","Sin trabajos de testing en esta página").into());}
+            rows.push(tr(l,"Stored state only; no live process, test success, execution, or cancellation authority.","Solo estado guardado; no implica proceso vivo, éxito, ejecución ni autoridad de cancelación.").into());
+        }
+        OfflineSnapshot::ProjectMemory{project,consent,observed_ms,records,..}=>{
+            use ai_persistence::MemoryKind::*;
+            rows.push(format!("{}: {} · {}: {} ms",tr(l,"Project memory metadata","Metadatos de memoria del proyecto"),project.as_str(),tr(l,"Observed at","Observado en"),observed_ms));
+            if let Some(c)=consent{
+                let state=if c.recorded_ms>*observed_ms{tr(l,"Future dated; not readable","Fecha futura; no consultable")}
+                    else if c.enabled{tr(l,"Enabled in record","Habilitado en registro")}else{tr(l,"Disabled in record","Deshabilitado en registro")};
+                rows.push(format!("{}: {} · {state} · {} ms",tr(l,"Consent revision","Revisión de consentimiento"),c.revision,c.recorded_ms));
+            }else{rows.push(tr(l,"No recorded consent","Sin consentimiento registrado").into());}
+            for r in records{
+                let kind=match r.kind{Decision=>tr(l,"Decision","Decisión"),Reference=>tr(l,"Reference","Referencia"),Episodic=>tr(l,"Episodic","Episódica"),Semantic=>tr(l,"Semantic","Semántica")};
+                rows.push(format!("{} · {kind} · {}: {} · {}: {} · {}: {} ms · {}: {}",r.id,tr(l,"Revision","Revisión"),r.revision,
+                    tr(l,"Pinned","Fijada"),if r.pinned{tr(l,"Yes","Sí")}else{tr(l,"No","No")},tr(l,"Recorded","Registrada"),r.recorded_ms,
+                    tr(l,"Expires","Caduca"),r.expires_ms.map_or_else(||tr(l,"None","Sin fecha").into(),|v|format!("{v} ms"))));
+            }
+            if records.is_empty(){rows.push(tr(l,"No eligible memory metadata on this page","Sin metadatos de memoria elegibles en esta página").into());}
+            rows.push(tr(l,"Exact current recorded epoch only; no content, model injection, export, or consent mutation.","Solo época registrada actual exacta; sin contenido, inyección al modelo, exportación ni cambios de consentimiento.").into());
+        }
         OfflineSnapshot::Extensions{scope:s,page}=>{
             use ai_persistence::ExtensionKind;
             rows.push(format!("{}: {} · {}: {}",tr(l,"Recorded extensions, exact scope","Extensiones registradas, ámbito exacto"),scope(s),tr(l,"Records","Registros"),page.records.len()));
