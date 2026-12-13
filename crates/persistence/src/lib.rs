@@ -15,6 +15,12 @@ mod attachment_content;
 mod context_attachment;
 mod node_metadata;
 mod delegation_metadata;
+mod delegation_admission;
+mod delegation_lifecycle;
+mod delegation_fan_in;
+mod delegation_workflow;
+mod delegation_context;
+mod context_payload;
 mod project_memory_metadata;
 mod sync_metadata;
 mod test_metadata;
@@ -66,6 +72,11 @@ pub use tool_intent_metadata::{ToolIntent,DeclaredDecision,ToolDecision,ToolJour
 #[cfg(feature = "tool-scope")]
 pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
 pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
+pub use delegation_admission::{DelegationFence,AgentPlacement,PlacementMode,PlacementChoice,DelegationAttemptKey,DelegationReadiness};
+pub use delegation_lifecycle::{AgentStop,DelegatedResultDraft,DelegatedResultContent};
+pub use delegation_fan_in::{FanInLimits,DependencyBundle};
+pub use delegation_workflow::{DelegatedQuestionInput,DelegationCancellation,DelegationPlanEntry};
+pub use context_payload::{ContextPayload,ContextPayloadItem,ContextPayloadLimits,ContextRenderBinding};
 pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
 pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
 pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
