@@ -37,6 +37,7 @@ pub enum Error {
 pub enum Control {
     PrepareHeartbeat { node: Hash, session: Session, reply: oneshot::Sender<Result<Pending, Error>> },
     Heartbeat { pending: Pending, proof: Proof },
+    ExecutionPulse { participant: Participant, plan: sockets::Plan, timeout_ms: u64, reply: oneshot::Sender<Result<Hash, Error>> },
     Suspend { node: Hash, session: Session },
     Cancel(RunId),
     Shutdown,
@@ -159,6 +160,21 @@ impl<L: StopAdapter> Service<L> {
         let mut adapter = CombinedStops { local: &mut self.local, remote: &mut self.remote };
         self.transport.shutdown_step(now, &mut adapter).map_err(Error::Transport)
     }
+    /// A short, reviewed one-shot listener for execution heartbeat.
+    /// The local producer coordinates when the worker dials this plan.
+    pub async fn collect_execution_pulse(&mut self, participant: Participant, server: &Server,
+        plan: sockets::Plan, timeout_ms: u64) -> Result<Hash, Error> {
+        if timeout_ms == 0 || timeout_ms > 1000 { return Err(Error::Config); }
+        let budget = sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let now = self.now()?;
+        self.transport.next_execution_pulse(participant, now).map_err(Error::Transport)?;
+        let socket = sockets::Listener::bind(plan).map_err(Error::Sockets)?
+            .accept(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        self.remote.receive_live_pulse(&self.registry, participant, server, socket.stream, socket.route,
+            budget.remaining().map_err(Error::Sockets)?, &self.clock, &mut self.transport)
+            .await.map_err(Error::Remote)
+    }
+
     pub async fn stop_remote(&mut self, participant: Participant, server: &Server,
         plan: PairPlan, timeout_ms: u64) -> Result<(), Error> {
         let now = self.now()?;
@@ -238,6 +254,22 @@ impl<L: StopAdapter> Service<L> {
                                 let _ = reply.send(service.prepare_heartbeat(node, session));
                             }
                             Some(Control::Heartbeat { pending, proof }) => service.apply_heartbeat(pending, proof)?,
+                            Some(Control::ExecutionPulse { participant, plan, timeout_ms, reply }) => {
+                                if !pumps.iter().any(|p| p.participant == participant) { return Err(Error::Config); }
+                                let result = {
+                                    let pulse = service.collect_execution_pulse(participant, server, plan, timeout_ms);
+                                    tokio::pin!(pulse);
+                                    tokio::select! {
+                                        biased;
+                                        result = &mut pulse => result,
+                                        _ = next_report(&mut pumps) => Err(Error::Cancelled),
+                                    }
+                                };
+                                match result {
+                                    Ok(evidence) => { let _ = reply.send(Ok(evidence)); }
+                                    Err(error) => { let _ = reply.send(Err(error)); return Err(Error::Cancelled); }
+                                }
+                            }
                             Some(Control::Suspend { node, session }) => {
                                 service.suspend(node, session)?;
                                 if pumps.iter().any(|p| p.node == node && p.session == session) {
@@ -335,6 +367,22 @@ impl<L: StopAdapter> Service<L> {
                                 let _ = reply.send(service.prepare_heartbeat(node, session));
                             }
                             Some(Control::Heartbeat { pending, proof }) => service.apply_heartbeat(pending, proof)?,
+                            Some(Control::ExecutionPulse { participant: target, plan, timeout_ms, reply }) => {
+                                if target != participant { return Err(Error::Config); }
+                                let result = {
+                                    let pulse = service.collect_execution_pulse(target, server, plan, timeout_ms);
+                                    tokio::pin!(pulse);
+                                    tokio::select! {
+                                        biased;
+                                        result = &mut pulse => result,
+                                        _ = &mut relay => Err(Error::Cancelled),
+                                    }
+                                };
+                                match result {
+                                    Ok(evidence) => { let _ = reply.send(Ok(evidence)); }
+                                    Err(error) => { let _ = reply.send(Err(error)); return Err(Error::Cancelled); }
+                                }
+                            }
                             Some(Control::Suspend { node: suspended, session: lost }) => {
                                 service.suspend(suspended, lost)?;
                                 if suspended == node && lost == session { break Err(Error::Cancelled); }

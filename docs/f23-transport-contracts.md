@@ -398,3 +398,7 @@ Service::run_relays admite hasta 8 relays del mismo run con nodos/fences/grants 
 ## Pulse de ejecución independiente
 
 ALPN rustollama-inference-pulse/1, challenge aleatorio y secuencia exacta, frame ligado a identidad/intento/evidencia. Coordinador obtiene siguiente secuencia de journal F20 activo y persiste Event::Heartbeat sólo después de TLS y pairing vigente; no renueva lease ni sintetiza Pulse desde heartbeat F18. Worker verifica Child vivo y pertenencia/identidad del proceso y cgroup, consume secuencia antes de responder, pérdida implica incertidumbre y stop. Reinicio stop-only; no añade tombstones por cada pulse (secuencia durable F20 + challenge TLS fresco, contador worker sólo en Active). No acredita progreso de inferencia. API standalone todavía no integrada en loop concurrente de ambos extremos; prueba de correlación escrita, no ejecutada.
+
+## Pulse concurrente con datos y Stop
+
+Worker añade lane PulseExchange capacidad uno y deadline absoluto <=1 s, run_published_relay_with_control pollea Pulse con relay y Stop prioritario. Service acepta Control::ExecutionPulse para participante de pump activo, abre listener revisado, pollea datos mientras espera Pulse y devuelve evidencia al productor local. Si un pump acaba durante intercambio, se abandona Pulse y guard sella servicio: no se reintenta ni se inventa Report de finalización. Captura/otras operaciones control pueden esperar hasta 1 s más trabajo síncrono. Pendiente scheduling de pulsos y sincronización de apertura/dial en F01, validación física. Sin compilación ni ejecución.

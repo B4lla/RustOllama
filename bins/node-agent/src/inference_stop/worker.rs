@@ -135,6 +135,27 @@ impl StopExchange {
     }
 }
 
+/// Periodic liveness checks have a separate, capacity-one local lane
+/// and a short absolute deadline. They cannot queue behind Stop.
+pub struct PulseExchange {
+    participant: Participant,
+    socket: TcpStream,
+    route: Route,
+    deadline: super::sockets::Deadline,
+}
+impl PulseExchange {
+    pub async fn connect(participant: Participant, plan: super::sockets::Plan,
+        timeout_ms: u64) -> Result<Self, Error> {
+        if timeout_ms == 0 || timeout_ms > 1000 { return Err(Error::Binding); }
+        let deadline = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let socket = plan.connect(deadline.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        Ok(Self { participant, socket: socket.stream, route: socket.route, deadline })
+    }
+}
+pub fn pulse_lane() -> (mpsc::Sender<PulseExchange>, mpsc::Receiver<PulseExchange>) {
+    mpsc::channel(1)
+}
+
 /// The producer can queue at most one paired stop exchange. No task is spawned.
 pub fn stop_lane() -> (mpsc::Sender<StopExchange>, mpsc::Receiver<StopExchange>) {
     mpsc::channel(1)
@@ -667,7 +688,7 @@ impl Worker {
         clock: &Clock,
         stop: oneshot::Receiver<()>,
     ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
-        self.run_relay_inner(participant, tunnel, clock, stop, None).await
+        self.run_relay_inner(participant, tunnel, clock, stop, None, None).await
     }
 
     /// Keep a bounded, independently supplied Stop control lane alive
@@ -679,13 +700,24 @@ impl Worker {
         clock: &Clock, stop: oneshot::Receiver<()>, client: &Client,
         incoming: mpsc::Receiver<StopExchange>,
     ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
-        self.run_relay_inner(participant, tunnel, clock, stop, Some((client, incoming))).await
+        self.run_relay_inner(participant, tunnel, clock, stop, Some((client, incoming)), None).await
+    }
+
+    /// One owner polls data, Stop and execution Pulse together. The
+    /// caller still supplies reviewed sockets, never a remote command.
+    pub async fn run_published_relay_with_control(
+        &mut self, participant: Participant, tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
+        clock: &Clock, stop: oneshot::Receiver<()>, client: &Client,
+        stops: mpsc::Receiver<StopExchange>, pulses: mpsc::Receiver<PulseExchange>,
+    ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
+        self.run_relay_inner(participant, tunnel, clock, stop, Some((client, stops)), Some((client, pulses))).await
     }
 
     async fn run_relay_inner(
         &mut self, participant: Participant, mut tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
         clock: &Clock, mut stop: oneshot::Receiver<()>,
         control: Option<(&Client, mpsc::Receiver<StopExchange>)>,
+        mut pulses: Option<(&Client, mpsc::Receiver<PulseExchange>)>,
     ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
         let now = clock.now().map_err(|_| Error::Clock)?;
         self.tick(now)?;
@@ -719,7 +751,7 @@ impl Worker {
         let result = {
             let relay = tunnel.worker();
             tokio::pin!(relay);
-            loop {
+            'pump: loop {
                 tokio::select! {
                     biased;
                     _ = &mut stop => break Err(Error::RelayStopped),
@@ -744,6 +776,41 @@ impl Worker {
                         }
                     }
                     report = &mut relay => break report.map_err(Error::Tunnel),
+                    message = async {
+                        match &mut pulses {
+                            Some((_, incoming)) => incoming.recv().await,
+                            None => std::future::pending::<Option<PulseExchange>>().await,
+                        }
+                    } => {
+                        let exchange = message.ok_or(Error::RelayStopped)?;
+                        if exchange.participant != participant { break Err(Error::Binding); }
+                        let (client, _) = pulses.as_ref().ok_or(Error::Binding)?;
+                        let target = ai_ipc::credential_result::inference_stop::PulseTarget {
+                            coordinator_pin: identity.coordinator, worker_pin: identity.worker, node: identity.node,
+                            epoch: participant.fence.peer_epoch,
+                            attempt: super::attempt(stop_intent(participant)).map_err(|e| Error::Stop(super::Error::Wire(e)))?,
+                        };
+                        let timeout = exchange.deadline.remaining().map_err(Error::Sockets)?;
+                        let pulse = client.answer_execution_pulse(exchange.socket, exchange.route, target, timeout,
+                            |sequence| {
+                                let now = clock.now().map_err(|_| WireError::Expired)?;
+                                observe_pulse(guard.active, participant, sequence, now).map_err(|_| WireError::Scope)
+                            });
+                        tokio::pin!(pulse);
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => break 'pump Err(Error::RelayStopped),
+                            signal = &mut signal_rx, if has_control => {
+                                finish_ack = signal.is_ok();
+                                break 'pump Err(Error::RelayStopped);
+                            }
+                            result = &mut control_future, if has_control => {
+                                break 'pump result.and(Err(Error::RelayStopped));
+                            }
+                            report = &mut relay => break 'pump report.map_err(Error::Tunnel),
+                            result = &mut pulse => result.map_err(|e| Error::Stop(super::Error::Wire(e)))?,
+                        }
+                    }
                 }
             }
         };
