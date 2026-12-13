@@ -160,6 +160,33 @@ impl<'a> Registry<'a>{
         journal.commit_activation(store,final_now,&review).map_err(|_|process::Error::Review)?;
         Ok(())
     }
+    /// Resume either a published pending registration or a Ready slot.
+    /// A crash between the two commits is recoverable on the next explicit
+    /// invocation. Selection is requested AFTER activation, never reused.
+    pub async fn recover_account<B:ai_provider_gateway::credential_vault::OsStore,V:PendingRecoverySource+SelectionSource>(
+        &self,journal:&mut Journal,store:&mut impl AnchorStore,
+        broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+        key:&AccountKey,scope:&Scope,source:&mut V,confirmed:bool,
+        mut clock:impl FnMut()->u64)->Result<ProviderAccountKey>{
+        if !confirmed{return Err(process::Error::Review);}
+        crate::canonical_auth::scope(self._db,key,scope).await.map_err(|_|process::Error::Review)?;
+        journal.require_published(store).map_err(|_|process::Error::Review)?;
+        let view=journal.view(key).map_err(|_|process::Error::Review)?.ok_or(process::Error::Review)?;
+        match view.status{
+            ai_provider_gateway::codex::profile_journal::Status::RegistrationPending=>{
+                self.recover_pending(journal,store,broker,key,source,true,&mut clock).await?;
+            }
+            ai_provider_gateway::codex::profile_journal::Status::Ready if !view.held=>{},
+            _=>return Err(process::Error::Review),
+        }
+        let before=clock();
+        crate::canonical_auth::check_native_broker(broker,key,before).await.map_err(|_|process::Error::Review)?;
+        let review=source.review(key,scope,clock())?;
+        let now=clock();
+        if now<before||review.observed_ms<before||review.observed_ms>now
+            ||&review.snapshot.key!=key||&review.scope!=scope{return Err(process::Error::Review);}
+        self.recover_ready(journal,store,broker,&review,now).await
+    }
     /// Crash after Ready and before F01 publication: no new OAuth launch.
     /// Requires fresh independent review and exact anchored stage readback.
     pub async fn recover_ready<B:ai_provider_gateway::credential_vault::OsStore>(&self,journal:&Journal,

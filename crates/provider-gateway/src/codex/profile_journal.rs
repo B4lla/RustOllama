@@ -1891,6 +1891,16 @@ mod tests {
         let list = j.list_accounts(&mut store, &account.owner, None, 16).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].status, Status::RegistrationPending);
+        let (pending,claim,staged,anchor)=j.pending_registration_review(&mut store,&account).unwrap().unwrap();
+        assert_eq!(pending.status,Status::RegistrationPending);
+        assert_eq!(pending.identity,Some([6;32]));
+        assert_eq!(claim,ev("claim"));
+        assert_eq!(staged,ev("staged"));
+        assert_eq!(anchor,store.0);
+        let mut stale=Store(store.0);
+        stale.0.sequence=0;
+        assert!(j.pending_registration_review(&mut stale,&account).is_err());
+        assert!(j.pending_registration_review(&mut store,&key("missing")).unwrap().is_none());
         assert!(list[0].held);
         assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));
         assert!(j.list_accounts(&mut store, &OwnerId::parse("other").unwrap(), None, 16).unwrap().is_empty());
@@ -1903,6 +1913,7 @@ mod tests {
         j.commit_activation(&mut store, 3, &activation).unwrap();
         assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Ready);
         assert!(j.commit_activation(&mut store, 3, &activation).is_err());
+        assert!(j.pending_registration_review(&mut store,&account).unwrap().is_none());
         drop(j);
         let mut j=Journal::open(&path,[9;32]).unwrap();
         assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));

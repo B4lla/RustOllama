@@ -43,3 +43,7 @@ Ready recovery now also checks the live anchored principal broker, refusing a re
 ## Pending registration recovery
 
 Explicit recovery of an anchored RegistrationPending record now reads the exact held claim, stage receipt and anchor, compares all persisted profile/identity fields, requires a fresh independent physical review and rechecks the live broker before activation. No OAuth relaunch, automatic promotion, or recovery of Uncertain/unpublished anchors. F01 publication remains a separate recover_ready step. The physical recovery source still requires a concrete host implementation.
+
+## Resumable recovery composition
+
+The product host can explicitly recover either RegistrationPending or Ready under the same lease and live scope. Activation and F01 publication remain separate durable commits. A new selection review is obtained after activation, with clock and exact account/scope checks; other statuses are refused. Expanded journal regression covers stale anchors, missing accounts and consumed pending receipts. No concrete physical authority is implied.
