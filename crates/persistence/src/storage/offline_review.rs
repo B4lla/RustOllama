@@ -58,6 +58,11 @@ pub enum OfflineRequest {
     Delegation{chat:ConversationId,query:distributed::DelegationQuery},
     Extensions{scope:PreferenceScope,after:Option<String>},
     TestJobs{project:ProjectId,after:Option<String>},
+    ProjectRoots{project:ProjectId,after:Option<String>},
+    SnapshotLeases{workspace:WorkspaceId,after:Option<String>},
+    PatchBundles{workspace:WorkspaceId,after:Option<String>},
+    SavedAttachments{scope:PreferenceScope,after:Option<String>},
+    InstalledModels{after:Option<crate::InstalledModelCursor>},
     ProjectMemory{project:ProjectId,consent:Option<u64>,after:Option<String>},
     Preferences{scope:PreferenceScope},
 }
@@ -82,6 +87,11 @@ pub enum OfflineSnapshot {
     Delegation{chat:ConversationId,view:distributed::DelegationView},
     Extensions{scope:PreferenceScope,page:crate::ExtensionPage},
     TestJobs{project:ProjectId,page:crate::TestJobPage},
+    ProjectRoots{project:ProjectId,records:Vec<(String,u64,bool,u64)>,next:Option<String>},
+    SnapshotLeases{workspace:WorkspaceId,page:crate::SnapshotPage,observed_ms:u64},
+    PatchBundles{workspace:WorkspaceId,page:crate::PatchPage},
+    SavedAttachments{scope:PreferenceScope,page:SavedAttachmentPage},
+    InstalledModels{page:InstalledModelPage},
     ProjectMemory{project:ProjectId,consent:Option<crate::MemoryConsent>,observed_ms:u64,records:Vec<OfflineMemoryRow>,next:Option<String>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
@@ -210,6 +220,28 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let page=db.list_extensions(uid,&scope,after.as_deref(),15).await?;
                 Ok(OfflineSnapshot::Extensions{scope,page})
             }
+            OfflineRequest::ProjectRoots{project,after}=>{
+                let page=db.list_project_roots(uid,&project,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::ProjectRoots{project,records:page.records.into_iter().map(|r|(r.id,r.revision,r.retired,r.recorded_ms)).collect(),next:page.next})
+            }
+            OfflineRequest::SnapshotLeases{workspace,after}=>{
+                let observed_ms=u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_|StoreError::Integrity)?.as_millis()).map_err(|_|StoreError::IntegerRange)?;
+                let page=db.list_snapshot_leases(uid,&workspace,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::SnapshotLeases{workspace,page,observed_ms})
+            }
+            OfflineRequest::PatchBundles{workspace,after}=>{
+                let page=db.list_patch_bundles(uid,&workspace,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::PatchBundles{workspace,page})
+            }
+            OfflineRequest::SavedAttachments{scope,after}=>{
+                let page=db.list_saved_attachment_references(uid,&scope,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::SavedAttachments{scope,page})
+            }
+            OfflineRequest::InstalledModels{after}=>{
+                let page=db.list_installed_model_references(uid,after.as_ref(),15).await?;
+                Ok(OfflineSnapshot::InstalledModels{page})
+            }
             OfflineRequest::TestJobs{project,after}=>{
                 let page=db.list_test_jobs(uid,&project,after.as_deref(),15).await?;
                 Ok(OfflineSnapshot::TestJobs{project,page})
@@ -318,6 +350,41 @@ mod tests{
         fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
+    #[tokio::test]
+    async fn sync_review_redacts_roots_and_preserves_exact_workspace()->Result<()>{
+        use crate::RootDraft;
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
+        let other=ProjectId::parse("other").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.create_workspace(uid,&w).await?;
+        db.create_project(uid,&p,&w).await?;db.create_project(uid,&other,&w).await?;
+        for i in 0..17{
+            let mut r=RootDraft{id:format!("root-{i:02}"),identity_hash:[7;32],policy_hash:[8;32],review_ref:"private-review".into(),retired:false};
+            db.append_project_root(uid,&p,0,&r,100).await?;
+            if i==0{r.retired=true;db.append_project_root(uid,&p,1,&r,101).await?;}
+        }
+        db.close().await;
+        let OfflineSnapshot::ProjectRoots{project,records,next:Some(cursor)}=review_existing(dir.path(),OfflineRequest::ProjectRoots{project:p.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(project,p);assert_eq!(records.len(),15);assert_eq!(records[0],("root-00".into(),2,true,101));assert_eq!(cursor,"root-14");
+        assert!(!format!("{records:?}").contains("private-review"));
+        let OfflineSnapshot::ProjectRoots{records,next,..}=review_existing(dir.path(),OfflineRequest::ProjectRoots{project:p,after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::ProjectRoots{records,..}=review_existing(dir.path(),OfflineRequest::ProjectRoots{project:other,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(records.is_empty());
+        let OfflineSnapshot::SnapshotLeases{workspace,page,..}=review_existing(dir.path(),OfflineRequest::SnapshotLeases{workspace:w.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(workspace,w);assert!(page.records.is_empty());
+        let OfflineSnapshot::PatchBundles{workspace,page}=review_existing(dir.path(),OfflineRequest::PatchBundles{workspace:w.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(workspace,w);assert!(page.records.is_empty());
+        let missing=WorkspaceId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(review_existing(dir.path(),OfflineRequest::SnapshotLeases{workspace:missing,after:None}).await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn distributed_review_fences_node_epochs_and_chat_scope()->Result<()>{
         use distributed::{NodeQuery,NodeView,DelegationQuery,DelegationView};

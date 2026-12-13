@@ -224,3 +224,15 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo test -p ai-persistence distributed_review_fences_node_epochs_and_chat_scope
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db,local-resources,agent-status distributed_controls_keep_sources_and_epochs_separate
 ```
+
+
+## Canonical sync and saved inventory
+- Reconciled #30 at `e0ae7fb` via `a1bb628`: 14 upstream paths, three overlapping paths reconciled, GGUF import, ranked retrieval and initial inventory retained along with prior UI navigation and names.
+- Library explicitly selects a live project for root revision metadata, or a live workspace for snapshot leases and patch review state. Redacts root identity/policy hashes; shows recorded transfer receipt, expiry versus release, base/result revision and patch status; no physical path, file bytes, patch execution or authorization inferred. Each page keeps exact scope and cursor, 15 rows.
+- Dedicated saved attachment pages use selected exact scope (workspace/project/session), including revocation and media/bytes; saved model binding pages use the full id/revision cursor. No payload or digest displayed; no verification, model activation, retrieval or attachment export. The first-page Library overview remains available.
+- Written persistence and UI regressions; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence sync_review_redacts_roots_and_preserves_exact_workspace
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db sync_and_inventory_controls_preserve_scope_and_cursor
+```

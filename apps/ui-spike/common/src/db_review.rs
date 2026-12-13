@@ -86,6 +86,11 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Delegation{chat,view:ai_persistence::offline_distributed::DelegationView::Tasks{session,run,page}}=>Some(OfflineRequest::Delegation{chat:chat.clone(),query:ai_persistence::offline_distributed::DelegationQuery::Tasks{session:session.clone(),run:run.clone(),after:page.next?}}),
     OfflineSnapshot::Extensions{scope,page}=>Some(OfflineRequest::Extensions{scope:scope.clone(),after:Some(page.next.clone()?)}),
     OfflineSnapshot::TestJobs{project,page}=>Some(OfflineRequest::TestJobs{project:project.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::ProjectRoots{project,next:Some(after),..}=>Some(OfflineRequest::ProjectRoots{project:project.clone(),after:Some(after.clone())}),
+    OfflineSnapshot::SnapshotLeases{workspace,page,..}=>Some(OfflineRequest::SnapshotLeases{workspace:workspace.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::PatchBundles{workspace,page}=>Some(OfflineRequest::PatchBundles{workspace:workspace.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::SavedAttachments{scope,page}=>Some(OfflineRequest::SavedAttachments{scope:scope.clone(),after:Some(page.next.clone()?)}),
+    OfflineSnapshot::InstalledModels{page}=>Some(OfflineRequest::InstalledModels{after:Some(page.next.clone()?)}),
     OfflineSnapshot::ProjectMemory{project,consent:Some(c),next:Some(after),..} if c.enabled=>Some(OfflineRequest::ProjectMemory{project:project.clone(),consent:Some(c.revision),after:Some(after.clone())}),
     _=>None,
 }}
@@ -282,6 +287,53 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
         OfflineSnapshot::Providers{view}=>rows.extend(provider_lines(view,l,selected)),
         OfflineSnapshot::Nodes{view}=>rows.extend(node_lines(view,l,selected)),
         OfflineSnapshot::Delegation{chat,view}=>rows.extend(delegation_lines(chat,view,l,selected)),
+        OfflineSnapshot::ProjectRoots{project,records,..}=>{
+            rows.push(format!("{}: {}",tr(l,"Recorded roots for project","Raíces registradas del proyecto"),project.as_str()));
+            for (id,rev,retired,at) in records{
+                rows.push(format!("{id} · r{rev} · {} · {at} ms",if *retired{tr(l,"Retired","Retirada")}else{tr(l,"Recorded active","Activa en registro")}));
+            }
+            if records.is_empty(){rows.push(tr(l,"No recorded roots","Sin raíces registradas").into());}
+            rows.push(tr(l,"No physical path resolution or filesystem access.","Sin resolución de rutas físicas ni acceso a archivos.").into());
+        }
+        OfflineSnapshot::SnapshotLeases{workspace,page,observed_ms}=>{
+            use ai_persistence::TransferStatus::*;
+            rows.push(format!("{}: {} · {} ms",tr(l,"Recorded snapshot leases","Reservas registradas de snapshots"),workspace.as_str(),observed_ms));
+            for r in &page.records{
+                let lease=if r.released_ms.is_some(){tr(l,"Recorded released","Liberación registrada")}else if r.expires_ms<=*observed_ms{tr(l,"Expired, not released","Caducada, no liberada")}else{tr(l,"Unreleased","Sin liberar")};
+                let transfer=match r.transfer{Some(Verified)=>tr(l,"Receipt verified in record","Recibo verificado en registro"),Some(Failed)=>tr(l,"Failed receipt","Recibo fallido"),Some(Unknown)=>tr(l,"Unknown receipt","Recibo incierto"),None=>tr(l,"No receipt","Sin recibo")};
+                rows.push(format!("{} · {} · {} / {} · {} B · {lease}",r.id,r.revision,r.node.id,r.node.epoch,r.bytes));
+                rows.push(format!("{transfer} · {}: {} ms · {}: {} ms",tr(l,"Acquired","Adquirida"),r.acquired_ms,tr(l,"Expires","Caduca"),r.expires_ms));
+            }
+            if page.records.is_empty(){rows.push(tr(l,"No recorded snapshots","Sin snapshots registrados").into());}
+            rows.push(tr(l,"No live transfer, remote file access or release authority.","Sin transferencia viva, acceso remoto a archivos ni autorización de liberación.").into());
+        }
+        OfflineSnapshot::PatchBundles{workspace,page}=>{
+            use ai_persistence::PatchState::*;
+            rows.push(format!("{}: {}",tr(l,"Recorded patch bundles","Parches registrados"),workspace.as_str()));
+            for r in &page.records{
+                let state=match r.state{Unreviewed=>tr(l,"Unreviewed","Sin revisar"),Rejected=>tr(l,"Rejected","Rechazado"),Accepted=>tr(l,"Accepted in record","Aceptado en registro"),
+                    ApplyPending=>tr(l,"Apply pending","Aplicación pendiente"),ApplyUnknown=>tr(l,"Apply unknown","Aplicación incierta"),Applied=>tr(l,"Applied in record","Aplicado en registro"),
+                    Conflict=>tr(l,"Conflict","Conflicto"),Failed=>tr(l,"Failed","Fallido")};
+                rows.push(format!("{} · {state} · {}: {} · {}: {}",r.id,tr(l,"Base revision","Revisión base"),r.base_revision,tr(l,"Result revision","Revisión resultante"),r.result_revision.as_deref().unwrap_or("—")));
+            }
+            if page.records.is_empty(){rows.push(tr(l,"No recorded patches","Sin parches registrados").into());}
+            rows.push(tr(l,"Recorded review is not approval to apply or verified filesystem state.","La revisión registrada no autoriza aplicar ni verifica el estado del sistema de archivos.").into());
+        }
+        OfflineSnapshot::SavedAttachments{scope:s,page}=>{
+            rows.push(format!("{}: {}",tr(l,"Saved attachment metadata","Metadatos de adjuntos guardados"),scope(s)));
+            for a in &page.records{
+                let state=if a.revoked_ms.is_some(){tr(l,"Revoked","Revocado")}else{tr(l,"Recorded","Registrado")};
+                rows.push(format!("{} · {} · {} B · {state} · {} ms",a.id,a.media.as_str(),a.bytes,a.created_ms));
+            }
+            if page.records.is_empty(){rows.push(tr(l,"No saved attachments in exact scope","Sin adjuntos guardados en el ámbito exacto").into());}
+            rows.push(tr(l,"No payload access, export, retrieval or injection.","Sin acceso a contenido, exportación, recuperación ni inyección.").into());
+        }
+        OfflineSnapshot::InstalledModels{page}=>{
+            rows.push(tr(l,"Saved model revisions (not verified on disk)","Revisiones de modelos guardadas (sin verificar en disco)").into());
+            for m in &page.records{rows.push(format!("{} · r{} · {} B · {} ms",m.key.id,m.key.revision,m.weights_bytes,m.bound_ms));}
+            if page.records.is_empty(){rows.push(tr(l,"No saved model bindings","Sin vinculaciones de modelos guardadas").into());}
+            rows.push(tr(l,"No runtime activation or physical verification.","Sin activación de modelos ni verificación física.").into());
+        }
         OfflineSnapshot::TestJobs{project,page}=>{
             use ai_persistence::TestJobState::*;
             rows.push(format!("{}: {} · {}: {}",tr(l,"Recorded test jobs","Trabajos de testing registrados"),project.as_str(),tr(l,"Records","Registros"),page.records.len()));
