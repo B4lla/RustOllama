@@ -7,8 +7,8 @@ use std::sync::mpsc::{self,Receiver,TryRecvError};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub(crate) enum Edit{Create,Rename,Delete}
 enum Phase{
-    Idle,Observed(ChatInfo),Review(Request),Running{op:Operation,rx:Receiver<Result<Reply,Failure>>},
-    Receipt(ChatInfo),Unknown,
+    Idle,Observed(ChatInfo),Review(Request),Running{op:Operation,reconciling:bool,rx:Receiver<Result<Reply,Failure>>},
+    Receipt(ChatInfo),DescribeUnavailable,Unknown,
 }
 pub(crate) struct Admin{phase:Phase}
 impl Default for Admin{fn default()->Self{Self{phase:Phase::Idle}}}
@@ -49,7 +49,8 @@ impl Admin{
             let _=tx.send(result);
         });
         if spawn.is_err(){return false;}
-        self.phase=Phase::Running{op,rx};true
+        let reconciling=matches!(self.phase,Phase::Unknown);
+        self.phase=Phase::Running{op,reconciling,rx};true
     }
     pub(crate) fn describe(&mut self,c:&Config)->bool{
         if !self.can_describe(){return false;}
@@ -60,11 +61,12 @@ impl Admin{
         self.launch(c,r.clone())
     }
     pub(crate) fn poll(&mut self)->bool{
-        let Phase::Running{op,rx}=&self.phase else{return false;};let op=*op;
+        let Phase::Running{op,reconciling,rx}=&self.phase else{return false;};let op=*op;let reconciling=*reconciling;
         let result=match rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return false,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
         self.phase=match result.ok().and_then(|r|r.chat_info){
             Some(i) if op==Operation::Describe=>Phase::Observed(i),
             Some(i)=>Phase::Receipt(i),
+            None if op==Operation::Describe&&!reconciling=>Phase::DescribeUnavailable,
             None=>Phase::Unknown,
         };true
     }
@@ -87,6 +89,7 @@ impl Admin{
                 r.expected.as_ref()
             }
             Phase::Running{..}=>{rows.push(tr("Request in progress; navigation does not cancel it","Solicitud en curso; navegar no la cancela").into());None}
+            Phase::DescribeUnavailable=>{rows.push(tr("Lifecycle inspection unavailable; ordinary history remains independent.","Consulta de gestión no disponible; el historial normal sigue independiente.").into());None}
             Phase::Unknown=>{rows.push(tr("Unavailable or outcome unknown. Describe again; do not retry a lifecycle write blindly.","No disponible o resultado incierto. Consulta de nuevo; no repitas una escritura a ciegas.").into());None}
         };
         rows.push(format!("{}: {}",tr("Exact conversation","Conversación exacta"),c.chat().as_str()));
@@ -111,6 +114,10 @@ mod tests{
         let Phase::Review(r)=&a.phase else{panic!("review")};
         assert_eq!(r.title.as_deref(),Some("New"));assert_eq!(r.chat,"chat");assert!(r.confirm);
         assert!(a.busy());assert!(!a.can_describe());assert!(a.cancel());
-        a.phase=Phase::Unknown;assert!(a.busy());assert!(a.can_describe());assert!(!a.can_stage(Edit::Create));Ok(())
+        a.phase=Phase::Unknown;assert!(a.busy());assert!(a.can_describe());assert!(!a.can_stage(Edit::Create));
+        let(tx,rx)=mpsc::sync_channel(1);tx.send(Err(Failure::Invalid)).map_err(|_|std::io::Error::other("channel"))?;
+        a.phase=Phase::Running{op:Operation::Describe,reconciling:false,rx};assert!(a.poll());assert!(!a.busy());
+        let(tx,rx)=mpsc::sync_channel(1);tx.send(Err(Failure::Invalid)).map_err(|_|std::io::Error::other("channel"))?;
+        a.phase=Phase::Running{op:Operation::Describe,reconciling:true,rx};assert!(a.poll());assert!(a.busy());Ok(())
     }
 }
