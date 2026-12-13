@@ -1,10 +1,10 @@
 //! Read-only canonical F01 metadata, not physical CAS or scheduler authority.
 use ai_domain::{JobId,RunId,SessionId};
-use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey};
+use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey,NodeKey};
 use serde_json::{json,Value};
 use std::{ffi::OsString,path::Path};
 
-const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>";
+const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>\nlab-canonical-metadata <data> global global node-inventory <node> <epoch> <observed-ms>\nlab-canonical-metadata <data> global global resource-reservations <node> <after|-> <limit>\nlab-canonical-metadata <data> session <id> delegated-tasks <run> <after-ordinal> <limit>\nlab-canonical-metadata <data> project <id> memory-consent\nlab-canonical-metadata <data> project <id> memory-records <consent> <observed-ms> <after|-> <limit>\nlab-canonical-metadata <data> project <id> project-roots <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> snapshot-leases <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> patch-bundles <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-jobs <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-result <job>";
 fn arg(raw:&OsString)->Result<&str,StoreError>{raw.to_str().ok_or(StoreError::InvalidScope)}
 fn limit(raw:&OsString)->Result<u32,StoreError>{
     let n=crate::parse_number::<u32>(raw)?;
@@ -178,6 +178,102 @@ async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])-
                 "revision":r.revision,"policy_hash":hex(r.policy_hash),"created_ms":r.created_ms,"sealed_ms":r.sealed_ms
             })).collect();
             Ok(json!({"kind":"tool-policies","records":records,"next":page.next,"execution_authorized":false}))
+        }
+        [cmd,node,epoch,now] if cmd=="node-inventory" && matches!(scope,PreferenceScope::Global)=>{
+            let key=NodeKey{id:arg(node)?.into(),epoch:crate::parse_number(epoch)?};
+            let now=crate::parse_number::<u64>(now)?;
+            let record=db.current_node_inventory(uid,&key,now).await?.map(|r|json!({
+                "revision":r.revision,"observed_ms":r.observed_ms,
+                "domains":r.inventory.domains.into_iter().map(|d|json!({
+                    "id":d.id,"kind":format!("{:?}",d.kind),"installed":d.installed,"available":d.available,
+                    "reservable":d.reservable,"observation":format!("{:?}",d.observation)
+                })).collect::<Vec<_>>(),
+                "devices":r.inventory.devices.into_iter().map(|d|json!({
+                    "id":d.id,"domain":d.domain,"kind":format!("{:?}",d.kind)
+                })).collect::<Vec<_>>()
+            }));
+            Ok(json!({"kind":"node-inventory","node":key.id,"epoch":key.epoch,"record":record,
+                "requested_observation_ms":now,"live_probe":false,"admission_authorized":false}))
+        }
+        [cmd,node,after,size] if cmd=="resource-reservations" && matches!(scope,PreferenceScope::Global)=>{
+            let page=db.list_resource_reservations(uid,arg(node)?,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.reservation.id,"epoch":r.reservation.node.epoch,"inventory":r.reservation.inventory,
+                "domain":r.reservation.domain,"resource_kind":format!("{:?}",r.reservation.kind),
+                "bytes":r.reservation.bytes,"acquired_ms":r.reservation.acquired_ms,
+                "expires_ms":r.reservation.expires_ms,"released_ms":r.released_ms,
+                "unreleased":r.released_ms.is_none()
+            })).collect();
+            Ok(json!({"kind":"resource-reservations","records":records,"next":page.next,"admission_authorized":false}))
+        }
+        [cmd,run,after,size] if cmd=="delegated-tasks"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let run=RunId::parse(arg(run)?).map_err(|_|StoreError::InvalidScope)?;
+            let page=db.list_delegated_tasks(uid,session,&run,crate::parse_number::<u64>(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"ordinal":r.ordinal,"state":format!("{:?}",r.state),"tokens":r.tokens,
+                "deadline_ms":r.deadline_ms,"sealed":r.sealed,"dependencies":r.dependencies
+            })).collect();
+            Ok(json!({"kind":"delegated-tasks","records":records,"next":page.next,"dispatch_authorized":false}))
+        }
+        [cmd] if cmd=="memory-consent"=>{
+            let PreferenceScope::Project(project)=scope else{return Err(StoreError::InvalidScope);};
+            let record=db.current_project_memory_consent(uid,project).await?.map(|r|json!({
+                "revision":r.revision,"enabled":r.enabled,"recorded_ms":r.recorded_ms
+            }));
+            Ok(json!({"kind":"memory-consent","record":record,"export_authorized":false}))
+        }
+        [cmd,consent,now,after,size] if cmd=="memory-records"=>{
+            let PreferenceScope::Project(project)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_project_memory(uid,project,crate::parse_number(consent)?,crate::parse_number(now)?,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"revision":r.revision,"consent":r.consent,"memory_kind":format!("{:?}",r.kind),
+                "pinned":r.pinned,"recorded_ms":r.recorded_ms,"expires_ms":r.expires_ms
+            })).collect();
+            Ok(json!({"kind":"memory-records","records":records,"next":page.next,"export_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="project-roots"=>{
+            let PreferenceScope::Project(project)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_project_roots(uid,project,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"revision":r.revision,"retired":r.retired,"recorded_ms":r.recorded_ms
+            })).collect();
+            Ok(json!({"kind":"project-roots","records":records,"next":page.next,"filesystem_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="snapshot-leases"=>{
+            let PreferenceScope::Workspace(workspace)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_snapshot_leases(uid,workspace,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"revision":r.revision,"node":r.node.id,"epoch":r.node.epoch,
+                "bytes":r.bytes,"acquired_ms":r.acquired_ms,"expires_ms":r.expires_ms,
+                "released_ms":r.released_ms,"transfer":r.transfer.map(|t|format!("{t:?}"))
+            })).collect();
+            Ok(json!({"kind":"snapshot-leases","records":records,"next":page.next,"transfer_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="patch-bundles"=>{
+            let PreferenceScope::Workspace(workspace)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_patch_bundles(uid,workspace,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"base_revision":r.base_revision,"state":format!("{:?}",r.state),"result_revision":r.result_revision
+            })).collect();
+            Ok(json!({"kind":"patch-bundles","records":records,"next":page.next,"apply_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="test-jobs"=>{
+            let PreferenceScope::Project(project)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_test_jobs(uid,project,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"profile_id":r.profile_id,"profile_revision":r.profile_revision,
+                "revision_id":r.revision_id,"state":format!("{:?}",r.state),"created_ms":r.created_ms,
+                "deadline_ms":r.deadline_ms,"has_attempt":r.has_attempt,"has_result":r.has_result
+            })).collect();
+            Ok(json!({"kind":"test-jobs","records":records,"next":page.next,"execution_authorized":false}))
+        }
+        [cmd,job] if cmd=="test-result"=>{
+            let PreferenceScope::Project(project)=scope else{return Err(StoreError::InvalidScope);};
+            let record=db.read_test_result(uid,project,arg(job)?).await?.map(|r|json!({
+                "exit_code":r.exit_code,"duration_ms":r.duration_ms,"recorded_ms":r.recorded_ms
+            }));
+            Ok(json!({"kind":"test-result","record":record,"execution_authorized":false}))
         }
         _=>Err(StoreError::InvalidScope),
     }

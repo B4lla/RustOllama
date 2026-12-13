@@ -9,3 +9,7 @@ cargo test -p ai-persistence --test nodes_delegation_memory --test sync_test_job
 ```
 
 No builds, tests, real migrations or manual CI executed.
+
+## Daemon projections
+
+Ten queries expose node inventory, resource reservations, delegated DAG tasks, project memory consent/records, project roots, snapshot leases, patch bundles and test jobs/results. Output is bounded and scoped; memory payload and evidence, host credential material and physical paths are excluded. Capacity observations are historical rather than probes, unreleased reservations are explicitly distinguished from free resources, and authorization flags remain false. Regression source covers empty pages, wrong scope, retired project and oversized page rejection. Live runtime integration remains pending.
