@@ -570,6 +570,23 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
             host: self.authority, last_now: self.process.last_now };
         self.process.poll(&mut host, timeout_ms, clock).await
     }
+    /// Redacted internal readback for the owning application after successful
+    /// registration. No receipt, URL, credentials or new grant is returned.
+    pub fn activated_view(&mut self, now: u64) -> Result<crate::codex::profile_journal::View, Error> {
+        if !self.blocked || !self.process.handed_off || now < self.process.last_now {
+            return Err(Error::State);
+        }
+        self.journal.require_published(self.store).map_err(|_| Error::Review)?;
+        let r = &self.process.prepared.review;
+        let v = self.journal.view(&r.account).map_err(|_| Error::Review)?.ok_or(Error::Review)?;
+        if v.status != crate::codex::profile_journal::Status::Ready || v.held
+            || v.generation != 1 || v.profile != r.profile_root || v.release != r.release
+            || v.schema != r.schema || v.policy != r.policy_revision
+            || v.identity.is_none() || r.expected_identity.is_some_and(|id| Some(id) != v.identity) {
+            return Err(Error::Review);
+        }
+        Ok(v)
+    }
     /// The non-clone receipt never leaves the owner until independently
     /// verified exit and both stores have recorded registration. Central
     /// authority must keep the account non-admissible until local publication.

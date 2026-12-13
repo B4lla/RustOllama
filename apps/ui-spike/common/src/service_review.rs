@@ -208,7 +208,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -217,7 +217,7 @@ pub(crate) struct View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
-    manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
+    manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,provider_selected:Option<usize>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
@@ -249,7 +249,14 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;let _=self.advance();
+        self.result=None;self.provider_selected=None;let _=self.advance();
+    }
+    fn provider_count(&self)->usize{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if let Some((Panel::Providers,Ok(Review::Database(ai_persistence::OfflineSnapshot::Providers{accounts,..}))))=&self.result{
+            return accounts.records.len();
+        }
+        0
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -258,6 +265,8 @@ impl View{
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
+            Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
+            Command::ProviderNext=>p==Panel::Providers&&self.pending.is_none()&&self.provider_count()>0&&self.provider_selected.is_none_or(|i|i.checked_add(1).is_some_and(|n|n<self.provider_count())),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
             Command::Rollback=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.previous.contains_key(id)&&self.installed(id).is_some()),
             Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),
@@ -273,6 +282,12 @@ impl View{
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
+        if p==Panel::Providers&&self.provider_count()>0{
+            controls.extend([
+                ("provider-account-previous",Text::Previous,Command::ProviderPrevious,false),
+                ("provider-account-next",Text::Next,Command::ProviderNext,false),
+            ]);
+        }
         if p==Panel::Studio{
             controls.extend([
                 ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
@@ -288,7 +303,7 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
-        let path=self.path(p)?.clone();self.result=None;
+        let path=self.path(p)?.clone();self.result=None;self.provider_selected=None;
         let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db.as_ref().and_then(|c|c.request(p));
@@ -350,7 +365,9 @@ impl View{
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
             Command::Read=>self.read(p),Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;None},
+            Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
+            Command::ProviderNext=>{self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -396,7 +413,10 @@ impl View{
                     "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
-            Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l)),
+            Ok(Review::Database(r))=>{
+                rows.extend(crate::db_review::lines(r,l));
+                if p==Panel::Providers{rows.extend(crate::db_review::selected_provider_lines(r,self.provider_selected,l));}
+            },
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
@@ -506,6 +526,31 @@ mod tests{
         assert!(cancel.load(Ordering::Acquire));
         assert!(tx.send(Err(Failure::Io)).is_ok());
         assert!(v.apply(Panel::Library,v.revision,Command::Poll).0);assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn canonical_account_selection_is_snapshot_scoped_and_never_activates()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,ProviderAccountPage,ProviderAccountSummary,ProviderAccountKey,ProviderKind,BillingKind};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{return Err(io::Error::other("missing configuration"));};
+        let mut v=View::default();v.configure_db(config);
+        assert!(v.action(Panel::Providers,Command::ProviderNext).is_none());
+        let records=vec![
+            ProviderAccountSummary{key:ProviderAccountKey{id:"codex-a".into(),epoch:1},provider:ProviderKind::Codex,billing:BillingKind::Subscription,bound_ms:1,revoked_ms:Some(2)},
+            ProviderAccountSummary{key:ProviderAccountKey{id:"claude-b".into(),epoch:1},provider:ProviderKind::Claude,billing:BillingKind::Subscription,bound_ms:1,revoked_ms:None}];
+        v.result=Some((Panel::Providers,Ok(Review::Database(OfflineSnapshot::Providers{
+            accounts:ProviderAccountPage{records,next:None},sessions:vec![],more_sessions:false,observed_ms:3}))));
+        assert!(v.apply(Panel::Providers,0,Command::ProviderNext).0);
+        assert!(!v.apply(Panel::Providers,0,Command::ProviderNext).0);
+        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account: codex-a")));
+        assert!(v.apply(Panel::Providers,v.revision,Command::ProviderNext).0);
+        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account: claude-b")));
+        assert!(v.action(Panel::Providers,Command::ProviderNext).is_none());
+        assert!(v.action(Panel::Providers,Command::Apply).is_none());
+        assert!(v.action(Panel::Providers,Command::Remove).is_none());
+        v.navigate(Panel::Providers,Panel::Library);
+        assert!(v.provider_selected.is_none());assert!(v.action(Panel::Providers,Command::ProviderNext).is_none());
+        Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
