@@ -13,18 +13,21 @@ use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::
     host::{Platform,PreparedHost},journal::{self,Journal},
     native::catalog::{self,Catalog},observed::ObservedHost,
 }};
-use std::{future::Future,path::Path,time::Duration};
+use std::{future::Future,path::Path,sync::Arc,time::Duration};
+use tokio::sync::Mutex;
 use tokio::time::{Instant,MissedTickBehavior,interval};
 
 const TICK:Duration=Duration::from_millis(20);
 const DRAIN_LIMIT:Duration=Duration::from_secs(10);
+const AUTHORITY_BUDGET:Duration=Duration::from_millis(250);
+pub type SharedCredentials<V> = Arc<Mutex<credentials::Service<V>>>;
 type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 
 #[derive(Debug)]
 pub enum Error{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
     Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
-    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,Canonical(claude_accounts::Error),
+    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,Canonical(claude_accounts::Error),AuthorityTimeout,
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
@@ -75,10 +78,12 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
     /// Product-oriented entry point: require the exact canonical logical
     /// session and registered native login generation before binding IPC.
     /// The caller still supplies a real independent authority for all
-    /// subsequent effects; the F18 inventory is a negative admission gate.
+    /// subsequent effects. Retain the same anchored F18 owner for the
+    /// entire lifetime; the returned wrapper has no unguarded input/tick.
     pub async fn open_registered<V:OsStore>(dir:&Path,request:Request,session:&SessionId,
-        credentials:&mut credentials::Service<V>,platform:P,authority:A,
-        observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        credentials:SharedCredentials<V>,platform:P,authority:A,
+        observer:Box<dyn config_review::Observer>,broker:B,admission:C)
+        ->Result<RegisteredService<P,A,B,C,V>,Error>{
         let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
         let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
         let instance=Instance::open(&dir).await.map_err(Error::Store)?;
@@ -90,10 +95,20 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
             .map_err(Error::Catalog)?;
-        let mut selection=claude_accounts::select_registered(&instance,uid,session,credentials,selection,
-            ||platform.now_ms()).await.map_err(Error::Canonical)?;
+        let mut lease=tokio::time::timeout(AUTHORITY_BUDGET,credentials.lock()).await
+            .map_err(|_|Error::AuthorityTimeout)?;
+        let mut selection=tokio::time::timeout(AUTHORITY_BUDGET,
+            claude_accounts::select_registered(&instance,uid,session,&mut *lease,selection,
+                ||platform.now_ms())).await.map_err(|_|Error::AuthorityTimeout)?
+                .map_err(Error::Canonical)?;
+        let binding=claude_accounts::registered_binding(&instance,uid,session,&selection)
+            .await.map_err(Error::Canonical)?;
+        selection.revalidate(||Ok(platform.now_ms())).map_err(Error::Catalog)?;
         selection.bind_local_session(session.clone(),request.epoch.clone()).map_err(Error::Catalog)?;
-        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission,Some(session.clone()))
+        let inner=Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission,
+            Some(session.clone()))?;
+        drop(lease);
+        Ok(RegisteredService{inner,credentials,binding})
     }
     fn finish_open(dir:&Path,instance:Instance,epoch:EpochId,selection:catalog::Selection<A>,
         platform:P,observer:Box<dyn config_review::Observer>,broker:B,admission:C,
@@ -204,6 +219,104 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         drop(endpoint);
         instance.close().await;
         Ok(())
+    }
+}
+
+/// Product-facing registered owner. Native authority callbacks must not
+/// recursively acquire this F18 mutex. Holding it through each bounded
+/// synchronous effect serializes in-process F18 revocation with that effect;
+/// external OS/official-provider revocation remains independently checked by
+/// AuthorizedHost and the native platform. No task is spawned in background.
+pub struct RegisteredService<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore>{
+    inner:Service<P,A,B,C>,
+    credentials:SharedCredentials<V>,
+    binding:claude_accounts::RegisteredBinding,
+}
+impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore>
+    RegisteredService<P,A,B,C,V>{
+    pub fn lifecycle_view(&self)->LifecycleView{self.inner.lifecycle_view()}
+    pub fn quiescent(&self)->bool{self.inner.quiescent()}
+    pub fn stopping(&self)->bool{self.inner.stopping()}
+    fn denied(&mut self,error:Error)->Error{
+        // Irreversibly close the listener and request native cleanup even
+        // when metadata or the broker are unavailable. Keep both leases.
+        let _=self.inner.stop_admission();
+        error
+    }
+    async fn review(&mut self,broker:&mut credentials::Service<V>,start:Instant)->Result<(),Error>{
+        let before=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        let remaining=AUTHORITY_BUDGET.checked_sub(start.elapsed()).ok_or(Error::AuthorityTimeout)?;
+        tokio::time::timeout(remaining,self.binding.verify(&self.inner.instance,broker,before))
+            .await.map_err(|_|Error::AuthorityTimeout)?.map_err(Error::Canonical)?;
+        let after=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        if after<before||after-before>=AUTHORITY_BUDGET.as_millis() as u64
+            ||start.elapsed()>=AUTHORITY_BUDGET{return Err(Error::AuthorityTimeout);}
+        Ok(())
+    }
+    pub async fn tick(&mut self)->Result<worker::Progress,Error>{
+        // Cleanup is intentionally independent of live credentials.
+        if self.inner.stopping(){return self.inner.tick();}
+        let start=Instant::now();
+        let shared=Arc::clone(&self.credentials);
+        let mut broker=match tokio::time::timeout(AUTHORITY_BUDGET,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
+        let progress=self.inner.tick();
+        drop(broker);
+        progress
+    }
+    /// Physical local gesture only, on the same registered owner.
+    pub async fn local_terminal(&mut self,key:&control::SessionKey,sequence:u64,
+        action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        if self.inner.stopping(){return Err(Error::Unresolved);}
+        let start=Instant::now();
+        let shared=Arc::clone(&self.credentials);
+        let mut broker=match tokio::time::timeout(AUTHORITY_BUDGET,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
+        let result=self.inner.local_terminal(key,sequence,action);
+        drop(broker);
+        if matches!(&result,Err(Error::Endpoint(linux::Error::Worker(worker::Error::Uncertain|worker::Error::Clock)))){
+            let _=self.inner.stop_admission();
+        }
+        result
+    }
+    pub fn stop_admission(&mut self)->Result<(),Error>{self.inner.stop_admission()}
+    pub fn recover(&mut self)->Result<(),Error>{self.inner.recover()}
+    pub async fn drain(&mut self)->Result<(),Error>{self.inner.drain().await}
+    pub async fn serve_until(&mut self,stop:impl Future<Output=()>)->Result<(),Error>{
+        if self.stopping(){return Err(Error::Unresolved);}
+        tokio::pin!(stop);
+        let mut ticks=interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop{
+            tokio::select!{
+                biased;
+                _=&mut stop=>{
+                    let stopped=self.stop_admission();
+                    let drained=self.drain().await;
+                    stopped?;return drained;
+                }
+                _=ticks.tick()=>{
+                    if let Err(e)=self.tick().await{
+                        let _=self.drain().await;return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    pub async fn close(self)->Result<(),Self>{
+        let Self{inner,credentials,binding}=self;
+        match inner.close().await{
+            Ok(())=>Ok(()),Err(inner)=>Err(Self{inner,credentials,binding}),
+        }
     }
 }
 
@@ -331,6 +444,8 @@ pub mod pinned {
     };
     pub type PinnedService<L,V,A,U> = Service<LinuxPlatform<L,SessionClock,V>,A,
         Broker<SessionClock,U>,Admit<SessionClock,U>>;
+    pub type RegisteredPinnedService<L,V,A,U,S> = RegisteredService<LinuxPlatform<L,SessionClock,V>,A,
+        Broker<SessionClock,U>,Admit<SessionClock,U>,S>;
     pub struct NativeRequest {
         pub session:Request,
         pub ui_process:ProcessRef,
@@ -353,16 +468,22 @@ pub mod pinned {
     /// Registered-account counterpart of the laboratory entry point.
     /// The OS-pinned human broker is reused; no unauthenticated input path.
     pub async fn open_registered<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
-        dir:&Path,request:NativeRequest,session:&SessionId,credentials:&mut credentials::Service<S>,
+        dir:&Path,request:NativeRequest,session:&SessionId,credentials:SharedCredentials<S>,
         clock:SessionClock,launcher:L,painter:V,authority:A,
         observer:Box<dyn config_review::Observer>,ui:U)
-        ->Result<(PinnedService<L,V,A,U>,Revocation<SessionClock,U>),Error>{
+        ->Result<(RegisteredPinnedService<L,V,A,U,S>,Revocation<SessionClock,U>),Error>{
         let (admit,broker,revoke)=broker::bind(clock.clone(),ui,request.session.scope.owner.clone(),
             request.ui_process,request.ui_executable).map_err(Error::Broker)?;
         let platform=LinuxPlatform::new(launcher,clock,painter,request.delegated_parent,request.size);
         let service=Service::open_registered(dir,request.session,session,credentials,
             platform,authority,observer,broker,admit).await?;
         Ok((service,revoke))
+    }
+    pub fn revoke_registered_and_stop<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
+        service:&mut RegisteredPinnedService<L,V,A,U,S>,revoke:&Revocation<SessionClock,U>)->Result<(),Error>{
+        let denied=revoke.revoke().map_err(Error::Broker);
+        let stopped=service.stop_admission();
+        stopped.and(denied)
     }
     /// Explicit owner loss/shutdown. Do not rely on the next poll alone.
     /// Both revocation and stop admission run even if one of them fails.

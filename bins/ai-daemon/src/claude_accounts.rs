@@ -31,6 +31,27 @@ async fn broker_check<B:OsStore>(broker:&mut host::Service<B>,account:&AccountKe
     if inventory.revoked||!inventory.available||broker.dispatch_held(){return Err(Error::Review);}
     Ok(())
 }
+/// Pinned canonical metadata for a single registered service. All fields
+/// are private; no client-supplied account/registration substitution.
+pub(crate) struct RegisteredBinding{
+    uid:u32,
+    session:SessionId,
+    account:AccountKey,
+    scope:Scope,
+    draft:ProviderAccountDraft,
+    bound_ms:u64,
+}
+impl RegisteredBinding{
+    pub(crate) async fn verify<B:OsStore>(&self,db:&Instance,
+        broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
+        scoped(db,self.uid,&self.session,&self.scope).await?;
+        if self.bound_ms>now || !db.matches_provider_registration(self.uid,&key(&self.account),
+            &self.draft,self.bound_ms).await?{
+            return Err(Error::Review);
+        }
+        broker_check(broker,&self.account,now).await
+    }
+}
 /// A profile catalogue is not a login catalogue. This projection does not
 /// claim authorization, model access, quota, or ability to launch.
 #[derive(Debug,Serialize)]
@@ -101,6 +122,22 @@ pub async fn select_registered<A:Authority,B:OsStore>(
     broker_check(broker,selection.account(),before).await?;
     selection.revalidate(||Ok(clock()))?;
     Ok(selection)
+}
+
+/// Capture the immutable declaration after the initial selection gate.
+pub(crate) async fn registered_binding<A:Authority>(db:&Instance,uid:u32,session:&SessionId,
+    selection:&Selection<A>)->Result<RegisteredBinding,Error>{
+    scoped(db,uid,session,selection.scope()).await?;
+    let account=selection.account().clone();
+    let saved=db.provider_account(uid,&key(&account)).await?.ok_or(Error::Review)?;
+    let draft=draft(selection);
+    if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
+        ||saved.revoked_ms.is_some()||!db.matches_provider_registration(uid,&key(&account),
+            &draft,saved.bound_ms).await?{
+        return Err(Error::Review);
+    }
+    Ok(RegisteredBinding{uid,session:session.clone(),account,scope:selection.scope().clone(),draft,
+        bound_ms:saved.bound_ms})
 }
 
 /// Explicit reviewed revocation of a registered, idle native profile.

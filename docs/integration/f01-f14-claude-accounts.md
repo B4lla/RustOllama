@@ -68,3 +68,20 @@ privileged cleanup or adopt the old process. This view does not expose
 PIDs, paths, evidence, raw native IDs or credentials. Regression tests
 cover legacy encoding, local correlation after restart, epoch mismatches
 and lifecycle receipt substitution. No tests/build/CI were executed.
+
+## Continuous registered service guard
+
+The registered entry point now returns a distinct owner that retains the
+same shared anchored F18 service for the entire lifetime. Before each
+bounded IPC tick and authenticated local terminal gesture it checks live
+F01 session/scope, immutable account epoch/registration, broker inventory,
+revocation and dispatch hold. A 250 ms budget covers broker lock acquisition
+and the asynchronous review, using the existing wire clock plus elapsed
+monotonic time. The broker mutex remains held for the bounded synchronous
+effect; adapters must not acquire it recursively. A denial closes admission
+and requests cleanup, while drain and recovery remain usable without
+credentials. The legacy lab route is unchanged. The caller must keep
+driving the owner and enforce native deadlines independently; this is
+not an autonomous or hard real-time revocation monitor. The concrete
+native authority remains mandatory. The Codex launch gate is not used as
+a substitute for the atomic Claude launcher.
