@@ -6,6 +6,13 @@ mod backup_rotation;
 mod catalog;
 mod cas_metadata;
 mod context_metadata;
+mod extension_metadata;
+mod connector_metadata;
+mod question_broker;
+mod tool_policy_metadata;
+mod tool_intent_metadata;
+#[cfg(feature = "tool-scope")]
+mod effective_tool_policy;
 mod context_compaction;
 mod retrieval_metadata;
 mod provider_metadata;
@@ -39,6 +46,13 @@ pub use backup_rotation::{
     MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
     RotationError, RotationPreview, preview_lab_rotation,
 };
+pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft,ExtensionSummary,ExtensionPage,SkillMode,SkillSelection};
+pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
+pub use question_broker::{QuestionDraft,QuestionState,QuestionSummary,QuestionPage,AnswerDraft,AnswerReceipt,AnswerPage};
+pub use tool_policy_metadata::{ToolAction,PolicyDecision,ToolPolicyRule,ToolPolicySnapshot,ToolPolicyRevisionSummary,ToolPolicyPage};
+pub use tool_intent_metadata::{ToolIntent,DeclaredDecision,ToolDecision,ToolJournalState,ToolIntentSummary,ToolIntentPage,ToolAuditEvent,ToolRecoveryReport};
+#[cfg(feature = "tool-scope")]
+pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
 pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemDraft, TokenObservation, ContextMember, ContextRevisionDraft, ContextChangeKind, ContextChange, ContextRevisionRecord};
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
@@ -92,6 +106,9 @@ pub enum StoreError {
     InvalidScope,
     CasTransition,
     ContextTransition,
+    ExtensionTransition,
+    QuestionTransition,
+    AuthorityTransition,
     RetrievalTransition,
     ProviderTransition,
     RevisionTransition,
@@ -156,6 +173,9 @@ impl fmt::Display for StoreError {
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
             Self::ContextTransition => f.write_str("context metadata transition unavailable"),
+            Self::ExtensionTransition => f.write_str("extension metadata transition unavailable"),
+            Self::QuestionTransition => f.write_str("question transition unavailable"),
+            Self::AuthorityTransition => f.write_str("tool authority transition unavailable"),
             Self::RetrievalTransition => f.write_str("retrieval metadata transition unavailable"),
             Self::ProviderTransition => f.write_str("provider metadata transition unavailable"),
             Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),

@@ -1,10 +1,10 @@
 //! Read-only canonical F01 metadata, not physical CAS or scheduler authority.
 use ai_domain::{JobId,RunId,SessionId};
-use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric};
+use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey};
 use serde_json::{json,Value};
 use std::{ffi::OsString,path::Path};
 
-const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>";
+const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>";
 fn arg(raw:&OsString)->Result<&str,StoreError>{raw.to_str().ok_or(StoreError::InvalidScope)}
 fn limit(raw:&OsString)->Result<u32,StoreError>{
     let n=crate::parse_number::<u32>(raw)?;
@@ -119,6 +119,65 @@ async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])-
                 "sequence":r.sequence,"metric":metric(r.metric),"observation":observation(r.observation),"recorded_ms":r.recorded_ms
             })).collect();
             Ok(json!({"kind":"provider-usage","records":records,"next":page.next}))
+        }
+        [cmd,after,size] if cmd=="extensions"=>{
+            let page=db.list_extensions(uid,scope,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"extension_kind":format!("{:?}",r.kind),"revision":r.revision,
+                "activation_version":r.activation_version,"active_revision":r.active_revision,"retired_ms":r.retired_ms
+            })).collect();
+            Ok(json!({"kind":"extensions","records":records,"next":page.next,"execution_authorized":false}))
+        }
+        [cmd,installation,account,epoch,now] if cmd=="connector-catalog"=>{
+            let key=ConnectorAccountKey{installation:arg(installation)?.into(),account:arg(account)?.into(),epoch:crate::parse_number(epoch)?};
+            let now=crate::parse_number::<u64>(now)?;
+            let record=db.read_connector_catalog(uid,scope,&key,now).await?.map(|r|json!({
+                "revision":r.key.revision,"installation_revision":r.installation_revision,"hash":hex(r.hash),"expires_ms":r.expires_ms,
+                "tools":r.tools.into_iter().map(|t|json!({"id":t.id,"schema_hash":hex(t.schema_hash),"action":format!("{:?}",t.action)})).collect::<Vec<_>>()
+            }));
+            Ok(json!({"kind":"connector-catalog","record":record,"observed_ms":now,"execution_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="questions"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_questions(uid,session,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"run":r.run.as_str(),"state":format!("{:?}",r.state),"created_ms":r.created_ms,
+                "updated_ms":r.updated_ms,"expires_ms":r.expires_ms,"answer_version":r.answer_version,"blockers":r.blockers
+            })).collect();
+            Ok(json!({"kind":"questions","records":records,"next":page.next,"resume_authorized":false}))
+        }
+        [cmd,question,after,size] if cmd=="question-answers"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_question_answers(uid,session,arg(question)?,crate::parse_number::<u64>(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "version":r.version,"answered_ms":r.answered_ms,"complete":r.complete
+            })).collect();
+            Ok(json!({"kind":"question-answers","records":records,"next":page.next,"resume_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="tool-intents"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let page=db.list_tool_intents(uid,session,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "call_id":r.call_id,"run":r.run.as_str(),"action":format!("{:?}",r.action),"state":format!("{:?}",r.state),
+                "created_ms":r.created_ms,"deadline_ms":r.deadline_ms,"decision":r.decision.map(|d|format!("{d:?}")),
+                "decision_expires_ms":r.decision_expires_ms
+            })).collect();
+            Ok(json!({"kind":"tool-intents","records":records,"next":page.next,"execution_authorized":false}))
+        }
+        [cmd,call] if cmd=="tool-audit"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let records:Vec<_>=db.list_tool_audit(uid,session,arg(call)?).await?.into_iter().map(|r|json!({
+                "sequence":r.sequence,"state":format!("{:?}",r.state),"recorded_ms":r.recorded_ms,
+                "has_approval":r.has_approval,"has_evidence":r.has_evidence
+            })).collect();
+            Ok(json!({"kind":"tool-audit","records":records,"execution_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="tool-policies"=>{
+            let page=db.list_tool_policy_revisions(uid,scope,crate::parse_number::<u64>(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "revision":r.revision,"policy_hash":hex(r.policy_hash),"created_ms":r.created_ms,"sealed_ms":r.sealed_ms
+            })).collect();
+            Ok(json!({"kind":"tool-policies","records":records,"next":page.next,"execution_authorized":false}))
         }
         _=>Err(StoreError::InvalidScope),
     }
