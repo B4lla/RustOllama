@@ -21,6 +21,7 @@ mod delegation_fan_in;
 mod delegation_workflow;
 mod delegation_context;
 mod context_payload;
+mod compaction_policy;
 mod project_memory_metadata;
 mod sync_metadata;
 mod test_metadata;
@@ -76,6 +77,7 @@ pub use delegation_admission::{DelegationFence,AgentPlacement,PlacementMode,Plac
 pub use delegation_lifecycle::{AgentStop,DelegatedResultDraft,DelegatedResultContent};
 pub use delegation_fan_in::{FanInLimits,DependencyBundle};
 pub use delegation_workflow::{DelegatedQuestionInput,DelegationCancellation,DelegationPlanEntry};
+pub use compaction_policy::{CompactionMode,CompactionPolicyDraft,CompactionPolicyRecord,CompactionAttemptState,CompactionAttemptRecord,CompactionReadiness,CompactionAssessment};
 pub use context_payload::{ContextPayload,ContextPayloadItem,ContextPayloadLimits,ContextRenderBinding};
 pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
 pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};

@@ -11,3 +11,12 @@ cargo test -p ai-persistence --test nodes_delegation_memory --test context_paylo
 ```
 
 No builds, tests, real migrations or manual CI executed.
+
+## Compaction policy and anti-loop controls
+
+Canonical policy v30 supports manual, native-requested, absolute and percentage thresholds of available input, exact model/tokenizer/template and provider capability binding, minimum measured reduction, cooldown, maximum attempts and no retry of unresolved reservations. Added delegated-result lineage to readiness checks. Three daemon queries expose policy, assessment and attempt history; offline assessment never attests idleness, never reserves or dispatches. Native/provider modes remain configuration only, local summarization executor remains pending. Three policy regressions and one CLI regression added, not run.
+
+```sh
+cargo test -p ai-persistence --test compaction_policy
+cargo test -p ai-daemon --test canonical_metadata
+```

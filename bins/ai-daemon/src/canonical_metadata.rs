@@ -1,10 +1,10 @@
 //! Read-only canonical F01 metadata, not physical CAS or scheduler authority.
 use ai_domain::{JobId,RunId,SessionId};
-use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey,NodeKey,InstalledModelCursor};
+use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey,NodeKey,InstalledModelCursor,CompactionMode};
 use serde_json::{json,Value};
 use std::{ffi::OsString,path::Path};
 
-const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>\nlab-canonical-metadata <data> global global node-inventory <node> <epoch> <observed-ms>\nlab-canonical-metadata <data> global global resource-reservations <node> <after|-> <limit>\nlab-canonical-metadata <data> session <id> delegated-tasks <run> <after-ordinal> <limit>\nlab-canonical-metadata <data> project <id> memory-consent\nlab-canonical-metadata <data> project <id> memory-records <consent> <observed-ms> <after|-> <limit>\nlab-canonical-metadata <data> project <id> project-roots <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> snapshot-leases <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> patch-bundles <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-jobs <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-result <job>\nlab-canonical-metadata <data> global global installed-models <after-id|-> <after-revision|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> saved-attachments <after|-> <limit>";
+const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>\nlab-canonical-metadata <data> global global node-inventory <node> <epoch> <observed-ms>\nlab-canonical-metadata <data> global global resource-reservations <node> <after|-> <limit>\nlab-canonical-metadata <data> session <id> delegated-tasks <run> <after-ordinal> <limit>\nlab-canonical-metadata <data> project <id> memory-consent\nlab-canonical-metadata <data> project <id> memory-records <consent> <observed-ms> <after|-> <limit>\nlab-canonical-metadata <data> project <id> project-roots <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> snapshot-leases <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> patch-bundles <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-jobs <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-result <job>\nlab-canonical-metadata <data> global global installed-models <after-id|-> <after-revision|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> saved-attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> compaction-policy\nlab-canonical-metadata <data> session <id> compaction-assessment <revision> <observed-ms> <manual|automatic>\nlab-canonical-metadata <data> session <id> compaction-attempt <attempt>";
 fn arg(raw:&OsString)->Result<&str,StoreError>{raw.to_str().ok_or(StoreError::InvalidScope)}
 fn limit(raw:&OsString)->Result<u32,StoreError>{
     let n=crate::parse_number::<u32>(raw)?;
@@ -294,6 +294,39 @@ async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])-
                 "id":r.id,"media":r.media.as_str(),"bytes":r.bytes,"created_ms":r.created_ms,"revoked_ms":r.revoked_ms
             })).collect();
             Ok(json!({"kind":"saved-attachments","records":records,"next":page.next,"payload_access_authorized":false}))
+        }
+        [cmd] if cmd=="compaction-policy"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let record=db.read_compaction_policy(uid,session).await?.map(|r|{
+                let (mode,value)=match r.draft.mode{
+                    CompactionMode::Native=>("native",None),CompactionMode::Manual=>("manual",None),
+                    CompactionMode::Absolute(n)=>("absolute",Some(n)),CompactionMode::Percent(n)=>("percent",Some(u64::from(n)))
+                };
+                json!({"revision":r.revision,"created_ms":r.created_ms,"mode":mode,"threshold":value,
+                    "cooldown_ms":r.draft.cooldown_ms,"min_reduction_percent":r.draft.min_reduction_percent,
+                    "max_attempts":r.draft.max_attempts,"provider_bound":r.draft.account.is_some()})
+            });
+            Ok(json!({"kind":"compaction-policy","record":record,"execution_authorized":false}))
+        }
+        [cmd,revision,now,mode] if cmd=="compaction-assessment"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let manual=match arg(mode)?{"manual"=>true,"automatic"=>false,_=>return Err(StoreError::InvalidScope)};
+            let now=crate::parse_number::<u64>(now)?;
+            // This offline reader cannot attest runtime idleness. Fail closed.
+            let r=db.assess_compaction(uid,session,crate::parse_number(revision)?,now,manual,false).await?;
+            Ok(json!({"kind":"compaction-assessment","readiness":format!("{:?}",r.readiness),
+                "policy_revision":r.policy_revision,"context_revision":r.context_revision,"input_limit":r.input_limit,
+                "count":observation(r.count),"threshold":r.requested_threshold,"provider_native_requested":r.provider_native,
+                "observed_ms":now,"runtime_idle_verified":false,"execution_authorized":false}))
+        }
+        [cmd,attempt] if cmd=="compaction-attempt"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let record=db.read_compaction_attempt(uid,session,arg(attempt)?).await?.map(|r|json!({
+                "id":r.id,"policy_revision":r.policy_revision,"before":r.before,"after":r.after,
+                "manual":r.manual,"state":format!("{:?}",r.state),"created_ms":r.created_ms,
+                "deadline_ms":r.deadline_ms,"updated_ms":r.updated_ms,"has_evidence":r.evidence_ref.is_some()
+            }));
+            Ok(json!({"kind":"compaction-attempt","record":record,"execution_authorized":false}))
         }
         _=>Err(StoreError::InvalidScope),
     }
