@@ -3,6 +3,7 @@
 //! the UI, URLs, tokens, arbitrary command or automatic browser launch.
 use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
 use crate::codex_accounts::{self,RegistryReview};
+use ai_domain::EvidenceId;
 use ai_persistence::{Instance,ProviderAccountKey};
 use ai_provider_gateway::{AccountKey,Scope,codex::{wire_v2::{self,auth::Phase},
     profile_journal::{Journal,AnchorStore,SelectionReview}},
@@ -66,6 +67,9 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
     pub fn state(&self)->State{self.state}
     pub fn account_key(&self)->&AccountKey{&self.account}
     pub fn scope(&self)->&Scope{&self.scope}
+    pub fn activated_receipt(&mut self,now:u64)->Result<EvidenceId>{
+        self.require(Step::PublishAccount)?;Ok(self.native.activated_receipt(now)?)
+    }
     pub fn account_id(&self)->&str{self.account.account.as_str()}
     pub fn epoch(&self)->Option<&ProviderAccountKey>{
         if self.state==State::Published{self.epoch.as_ref()}else{None}
@@ -134,13 +138,26 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
         let now=clock();
         if now<before||now>=review.expires_ms{return Err(Error::State);}
         let view=self.native.activated_view(now)?;
+        let staged=self.native.activated_receipt(now)?;
+        // The direct trusted entry and the terminal driver use the same
+        // concrete durable stage fence. A selection alone cannot publish.
+        let registry=crate::native_registration::Registry::open(self.db).await?;
+        registry.verify_activated_selection(review,&staged,&view)?;
+        drop(registry);
+        let at=clock();
+        if at<now||at>=review.expires_ms{return Err(Error::State);}
+        self.check_broker(broker,at).await?;
+        let current=clock();
+        if current<at||current>=review.expires_ms||self.native.activated_receipt(current)?!=staged{
+            return Err(Error::State);
+        }
         // A cancelled or ambiguous SQL future leaves reconciliation, never
         // a published status. A clean rejection requires independent review.
         self.state=State::Reconcile;
-        let key=canonical_auth::register_codex_view(self.db,&view,review,0,now).await?;
+        let key=canonical_auth::register_codex_view(self.db,&view,review,0,current).await?;
         let after=clock();
         self.epoch=Some(key.clone());
-        if after<now||after>=review.expires_ms||self.check_broker(broker,after).await.is_err(){
+        if after<current||after>=review.expires_ms||self.check_broker(broker,after).await.is_err(){
             self.state=State::Reconcile;return Err(Error::Broker);
         }
         self.state=State::Published;Ok(key)

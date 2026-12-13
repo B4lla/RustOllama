@@ -9,7 +9,6 @@ use pg::lifecycle::process::{self,onboarding::{Host,JournalLogin,Registration}};
 use pg::codex::{profile_journal::{AnchorStore,Journal,Status,Error as JournalError},wire_v2::Decoder};
 use pg::lifecycle::{Pool,process::{cgroup,logout}};
 use serde::Serialize;
-use sha2::{Digest,Sha256};
 
 #[derive(Debug)]
 pub enum Error { Persistence(StoreError), Broker(host::Error), Journal(JournalError), Logout(logout::Error), Review, Busy, ReconciliationRequired }
@@ -36,7 +35,7 @@ pub struct RegistryReview {
     pub identity:[u8;32],
     pub claim:EvidenceId,
     pub receipt_evidence:EvidenceId,
-    pub registry_ref:String,
+    pub staged:EvidenceId,
     pub observed_ms:u64,
     pub expires_ms:u64,
 }
@@ -48,25 +47,8 @@ fn check(registration:&Registration,review:&RegistryReview,owner:&OwnerId,now:u6
         && registration.claim==review.claim && receipt.evidence()==&review.receipt_evidence
         && receipt.verified_ms()<=review.observed_ms && review.observed_ms<=now
         && now<review.expires_ms && review.expires_ms.saturating_sub(review.observed_ms)<=60_000
-        && !review.registry_ref.is_empty() && review.registry_ref.len()<=128
-        && !review.registry_ref.starts_with("native-")
-        && review.registry_ref.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b))
+        && review.staged.as_str().strip_prefix("reg-").is_some_and(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
 }
-fn field(h:&mut Sha256,b:&[u8]) {h.update((b.len() as u64).to_le_bytes());h.update(b);}
-fn evidence(r:&Registration,k:&ProviderAccountKey,registry_ref:&str,at:u64)->Result<EvidenceId,Error> {
-    let mut h=Sha256::new();
-    h.update(b"f01-codex-registration-v1");
-    for s in [r.receipt.account().owner.as_str(),k.id.as_str(),r.claim.as_str(),r.receipt.evidence().as_str(),r.exit_evidence.as_str(),registry_ref] {
-        field(&mut h,s.as_bytes());
-    }
-    h.update(k.epoch.to_le_bytes());h.update(at.to_le_bytes());h.update(r.fingerprint);
-    h.update(r.receipt.profile_root());h.update(r.receipt.identity());
-    let mut id=String::from("f01-codex-");
-    use std::fmt::Write;
-    for byte in h.finalize() {write!(&mut id,"{byte:02x}").map_err(|_|Error::Review)?;}
-    EvidenceId::parse(&id).map_err(|_|Error::Review)
-}
-
 /// Stage the reviewed external registry receipt, not a live F01 account.
 /// Canonical publication is a distinct step after native activation.
 /// The host must independently read back the central record and anchor.
@@ -88,7 +70,7 @@ pub async fn stage<B:OsStore>(
     if db.provider_account(uid,&key).await?.is_some(){return Err(Error::Review);}
     let final_now=clock();
     if final_now<now || !check(registration,review,&owner,final_now) {return Err(Error::ReconciliationRequired);}
-    evidence(registration,&key,&review.registry_ref,now)
+    Ok(review.staged.clone())
 }
 
 /// Compose the official owner with the asynchronous external stage.

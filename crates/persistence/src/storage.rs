@@ -322,7 +322,16 @@ pub(super) fn sync_published_parent(parent: &Path) -> Result<()> {
 }
 
 const BUNDLE_RESTORE_STAGING: &str = ".bundle-restore-";
+/// Reserved non-secret native registration receipts. Presence (including a
+/// malformed entry) blocks synthetic fixture copies and initialization.
+pub const NATIVE_REGISTRY_DIR: &str = "native-provider-registry-v1";
+pub(super) fn native_registry_present(dir:&Path)->Result<bool>{
+    match fs::symlink_metadata(dir.join(NATIVE_REGISTRY_DIR)){
+        Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into()),
+    }
+}
 fn ensure_new_db(dir: &Path) -> Result<()> {
+    if native_registry_present(dir)? {return Err(StoreError::HistorySnapshotBlocked);}
     for entry in fs::read_dir(dir)? {
         if entry?.file_name().to_string_lossy().starts_with(BUNDLE_RESTORE_STAGING) {
             return Err(StoreError::HistorySnapshotBlocked);
@@ -946,7 +955,7 @@ impl Instance {
                 .fetch_one(&mut *tx)
                 .await?;
             let mut report = crate::backup_inventory::inventory(&mut tx, version).await?;
-            report.fixture_blocked |= crate::physical_cas::cas_layout_present(dir)?;
+            report.fixture_blocked |= crate::physical_cas::cas_layout_present(dir)? || native_registry_present(dir)?;
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(report)
@@ -972,7 +981,7 @@ impl Instance {
             let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
             if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
             let mut sqlite = crate::backup_inventory::inventory(&mut tx, version).await?;
-            if crate::physical_cas::cas_layout_present(dir)? { sqlite.fixture_blocked = true; }
+            if crate::physical_cas::cas_layout_present(dir)? || native_registry_present(dir)? { sqlite.fixture_blocked = true; }
             integrity_on(&mut tx).await?;
             let set = crate::backup_content::candidates(&mut tx, uid, limits).await?;
             let (verified_blobs, missing_blobs, corrupt_blobs) =
@@ -997,7 +1006,8 @@ impl Instance {
             return Err(StoreError::UnsafePath);
         }
         let _destination_lease = lease(parent)?;
-        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(parent)? {
+        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(parent)?
+            || native_registry_present(&self.directory)? || native_registry_present(parent)? {
             return Err(StoreError::HistorySnapshotBlocked);
         }
         let prepared = prepare_snapshot(&self.pool, destination, false).await?;
@@ -1058,7 +1068,7 @@ fn receipt_from_seal(schema: i64, seal: &SourceSeal) -> FixtureSnapshotReceipt {
 fn trusted_fixture_source_lease(source: &Path) -> Result<Lease> {
     let parent = source.parent().ok_or(StoreError::UnsafePath)?;
     let source_lease = lease(parent)?;
-    if crate::physical_cas::cas_layout_present(parent)? {
+    if crate::physical_cas::cas_layout_present(parent)? || native_registry_present(parent)? {
         return Err(StoreError::HistorySnapshotBlocked);
     }
     if !regular_if_exists(source)? {
@@ -1135,7 +1145,7 @@ async fn seal_reviewed_fixture_using(
         return Err(StoreError::UnsafePath);
     }
     let _destination_lease = lease(destination_dir)?;
-    if crate::physical_cas::cas_layout_present(destination_dir)? {
+    if crate::physical_cas::cas_layout_present(destination_dir)? || native_registry_present(destination_dir)? {
         return Err(StoreError::HistorySnapshotBlocked);
     }
     if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
@@ -1264,6 +1274,7 @@ pub async fn export_versioned_fixture_bundle(
     directory: &Path, destination: &Path, uid: u32, vault: &dyn crate::LabBackupVault,
 ) -> Result<LabBundleReceipt> {
     let _source_lease = lease(directory)?;
+    if native_registry_present(directory)? {return Err(StoreError::HistorySnapshotBlocked);}
     if !validate_db_files(directory)? { return Err(StoreError::MissingDatabase); }
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     if destination.extension().is_none_or(|ext| ext != "sealed") {
@@ -1273,7 +1284,7 @@ pub async fn export_versioned_fixture_bundle(
     let canonical_parent = fs::canonicalize(parent)?;
     if canonical_parent.starts_with(&canonical_source) { return Err(StoreError::UnsafePath); }
     let _destination_lease = lease(parent)?;
-    if crate::physical_cas::cas_layout_present(parent)? || validate_db_files(parent)? {
+    if crate::physical_cas::cas_layout_present(parent)? || native_registry_present(parent)? || validate_db_files(parent)? {
         return Err(StoreError::UnsafePath);
     }
     if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }

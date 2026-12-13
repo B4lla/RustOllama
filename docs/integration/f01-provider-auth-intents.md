@@ -30,4 +30,32 @@ F18's attach_credential_host retains an Arc<Instance>, so requiring a second mut
 
 Adds a library product launch/drive entrypoint accepting the already attached anchored F18 service and existing native host/registry. Preflight checks exact owner/project and actual broker availability; each requested effect rechecks the broker after independent terminal confirmation. Denial prevents initialization, login, browser, poll, native finish and publication; explicit cancel/abort remain available. Registry selection is freshly acquired only for publication; staging still uses the original linear native receipt. Bounded drive retains the endpoint on pause/error; never retries an effect or enables a suspended broker. Expired intents are discarded before prompting. The central registry implementation and final binary wiring remain separate; no claim that F18 alone proves login or entitlement. One policy regression source added, not executed.
 
-In this integration branch HostedLogin retains the mutable F18 broker for its lifetime and uses the async reviewed external RegistryReview stage. Its product driver obtains selection after the human gesture, and the controller checks the broker before effects. The same shared leased Instance is used throughout; no second database lease is opened.
+## Native registry recovery boundary
+
+Journal replay now retains exact StageRegistration evidence even after activation. Published lookup requires matching independent anchor; legacy Register entries have no staged receipt. Reserved native-provider-registry-v1 directory is excluded from all synthetic fixture snapshot/bundle paths and destination initialization, including malformed entries. Presence blocks fixture backup before any canonical epoch is published. This is not a production backup or automatic journal repair. One regression source added, not executed.
+
+## Concrete non-secret native registration store
+
+Registry explicitly initializes/reopens a private per-instance directory, retains the F01 lease, stages the actual non-clone Codex receipt by exact account, profile/release/schema/policy/identity/fingerprint/claim/exit evidence, and publishes bounded canonical metadata with no-clobber + file/directory sync and readback. Identical receipt retry is idempotent; changed metadata, unsafe files and preexisting slots fail closed. RegistryHost wraps the native Host to check persisted stage before independent activation; RegisteredAuthority obtains fresh SelectionSource review and matches the exact published journal stage before F01 publication. Ready recovery checks anchored receipt, registry and independent selection without relaunching OAuth. No tokens, credentials, URLs, usernames or raw provider payload are stored. This sidecar is not itself a rollback witness; independent anchor and real native host/entitlement observation remain required. Actual final executable wiring and recovery of RegistrationPending (as opposed to Ready) remain pending. One digest regression source added, not run.
+
+Ready recovery now also checks the live anchored principal broker, refusing a revoked/unavailable account without retrying OAuth. Added a private registry reopen/modified bytes/hardlink/symlink regression and extended the journal activation replay regression. Neither executed.
+
+## Pending registration recovery
+
+Explicit recovery of an anchored RegistrationPending record now reads the exact held claim, stage receipt and anchor, compares all persisted profile/identity fields, requires a fresh independent physical review and rechecks the live broker before activation. No OAuth relaunch, automatic promotion, or recovery of Uncertain/unpublished anchors. F01 publication remains a separate recover_ready step. The physical recovery source still requires a concrete host implementation.
+
+## Resumable recovery composition
+
+The product host can explicitly recover either RegistrationPending or Ready under the same lease and live scope. Activation and F01 publication remain separate durable commits. A new selection review is obtained after activation, with clock and exact account/scope checks; other statuses are refused. Expanded journal regression covers stale anchors, missing accounts and consumed pending receipts. No concrete physical authority is implied.
+
+## Stop-only uncertain recovery
+
+Explicit local recovery fences the exact canonical epoch (or requires no first epoch for unpublished onboarding), revokes the principal broker, and refuses reconciliation while stop signals remain. An independent source must verify exit, effects and registry revocation against the exact published anchor and generation. Only Revoked or LoggedOut can result; never Ready. Supervisor stop delivery and physical review remain external prerequisites. No runtime validation performed.
+
+## Immediate registered supervisor stop delivery
+
+Native account revocation and uncertain recovery now deliver pending stop requests through the actual broker-owned StopRegistry, using the existing one-request-per-grant policy and fail-closed behavior. Delivery is not exit evidence; reconciliation still requires independent terminal review and no durable dispatch hold. No new registry or automatic retry is created.
+
+## Combined PR 32 product stage
+
+The async RegistryReview carries the exact typed `reg-…` EvidenceId returned by the concrete Registry, not a second derived digest. The retained broker and F01 scope gates still run before activation; the concrete RegistryHost checks the exact durable bytes and anchored stage before confirmation. HostedLogin selects against the activated receipt after independent human consent. Legacy digest-only stage records are not silently promoted or migrated. The schema-45 compaction receipt and native registry backup exclusion coexist. No provider, compilation or tests were run.

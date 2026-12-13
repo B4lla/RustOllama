@@ -129,6 +129,7 @@ struct SwitchRecord {
 struct State {
     profiles: BTreeMap<Key, Profile>,
     registration_pending: BTreeMap<Key, String>,
+    registration_receipts: BTreeMap<Key, String>,
     switches: BTreeMap<String, SwitchRecord>,
     evidence: BTreeSet<String>,
     runs: BTreeSet<String>,
@@ -186,6 +187,7 @@ impl State {
                 if matches!(&e.change, Change::StageRegistration { .. }) {
                     p.status = Status::RegistrationPending;
                     self.registration_pending.insert(key.clone(), e.evidence.clone());
+                    self.registration_receipts.insert(key.clone(), e.evidence.clone());
                 } else {
                     p.status = Status::Ready; p.hold = None;
                 }
@@ -543,6 +545,32 @@ impl Journal {
     }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?; Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
+    }
+    /// Exact stage receipt retained across activation and journal replay.
+    /// A legacy Register entry deliberately has no central staged receipt.
+    /// Caller must still compare the independent central record and fresh
+    /// native identity; this is not a grant or an activation operation.
+    pub fn published_registration_receipt(&self, store: &mut impl AnchorStore, account: &AccountKey)
+        -> Result<Option<EvidenceId>, Error> {
+        self.require_published(store)?;
+        self.state.registration_receipts.get(&Key::from(account))
+            .map(|s| EvidenceId::parse(s).map_err(|_| Error::Integrity)).transpose()
+    }
+    /// Exact published pending registration, for independent recovery only.
+    /// No state transition or permission is granted by this read.
+    pub fn pending_registration_review(&self, store: &mut impl AnchorStore, account: &AccountKey)
+        -> Result<Option<(View, EvidenceId, EvidenceId, Anchor)>, Error> {
+        let anchor = self.require_published(store)?;
+        let key = Key::from(account);
+        let Some(p) = self.state.profiles.get(&key) else { return Ok(None); };
+        if p.status != Status::RegistrationPending { return Ok(None); }
+        let claim = p.hold.as_ref().ok_or(Error::Integrity)?;
+        let staged = self.state.registration_pending.get(&key).ok_or(Error::Integrity)?;
+        if self.state.registration_receipts.get(&key) != Some(staged) || p.identity.is_none() {
+            return Err(Error::Integrity);
+        }
+        Ok(Some((View::from(p), EvidenceId::parse(claim).map_err(|_| Error::Integrity)?,
+            EvidenceId::parse(staged).map_err(|_| Error::Integrity)?, anchor)))
     }
     /// Owner-scoped, bounded public metadata. Never expose native identity,
     /// profile path/hash, credentials, or another owner's account IDs.
@@ -1877,7 +1905,18 @@ mod tests {
         let list = j.list_accounts(&mut store, &account.owner, None, 16).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].status, Status::RegistrationPending);
+        let (pending,claim,staged,anchor)=j.pending_registration_review(&mut store,&account).unwrap().unwrap();
+        assert_eq!(pending.status,Status::RegistrationPending);
+        assert_eq!(pending.identity,Some([6;32]));
+        assert_eq!(claim,ev("claim"));
+        assert_eq!(staged,ev("staged"));
+        assert_eq!(anchor,store.0);
+        let mut stale=Store(store.0);
+        stale.0.sequence=0;
+        assert!(j.pending_registration_review(&mut stale,&account).is_err());
+        assert!(j.pending_registration_review(&mut store,&key("missing")).unwrap().is_none());
         assert!(list[0].held);
+        assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));
         assert!(j.list_accounts(&mut store, &OwnerId::parse("other").unwrap(), None, 16).unwrap().is_empty());
         assert!(j.append(3, &ev("bad-run"), Change::Acquire { key: k.clone(), generation: 1, run: "run".into() }).is_err());
         let mut activation = ActivationReview { account: account.clone(), generation: 1, claim: ev("claim"),
@@ -1888,6 +1927,10 @@ mod tests {
         j.commit_activation(&mut store, 3, &activation).unwrap();
         assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Ready);
         assert!(j.commit_activation(&mut store, 3, &activation).is_err());
+        assert!(j.pending_registration_review(&mut store,&account).unwrap().is_none());
+        drop(j);
+        let mut j=Journal::open(&path,[9;32]).unwrap();
+        assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));
         let mut removal = RemovalReview { account: account.clone(), generation: 1, anchor: store.0,
             evidence: ev("removed"), observed_ms: 4, expires_ms: 20, confirmed: true, registry_removed: true,
             credentials_removed: true, profile_cleanup_verified: true, no_live_workers: true, effects_resolved: true };

@@ -5,6 +5,7 @@ use std::{fs::{File,OpenOptions},io::{self,Read,Write,IsTerminal},os::unix::fs::
 use tokio::io::unix::AsyncFd;
 use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
 use crate::codex_accounts::RegistryReview;
+use ai_domain::EvidenceId;
 use ai_ipc::{control::ControlError,linux::{self,Listener},provider_auth::Step};
 use ai_persistence::{Instance,ProviderAccountKey};
 use ai_provider_gateway::{AccountKey,Scope,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
@@ -81,7 +82,7 @@ pub enum DriveOutcome{Paused,Published(ProviderAccountKey),Aborted}
 /// Independent native registry. The reviewed result is not a GUI reply.
 pub trait RegistrationAuthority{
     async fn stage(&mut self,registration:&Registration,now:u64)->Result<RegistryReview,process::Error>;
-    fn selection(&mut self,account:&AccountKey,scope:&Scope,now:u64)->Result<SelectionReview,process::Error>;
+    fn selection(&mut self,account:&AccountKey,scope:&Scope,staged:&EvidenceId,now:u64)->Result<SelectionReview,process::Error>;
 }
 pub struct HostedLogin<'a,H:Host,S:AnchorStore,V:OsStore>{
     // Drop listener first so no new requests while native state is released.
@@ -164,7 +165,8 @@ impl<'a,H:Host,S:AnchorStore,V:OsStore> HostedLogin<'a,H,S,V>{
             let at=clock();
             if at<now||at>=intent.expires_ms(){let _=self.endpoint.pending_at(at)?;continue;}
             let selection=if approved&&intent.step()==Step::PublishAccount{
-                match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),at){
+                let staged=self.endpoint.activated_receipt(at)?;
+                match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),&staged,at){
                     Ok(r)=>Some(r),Err(_)=>{approved=false;None}
                 }
             }else{None};

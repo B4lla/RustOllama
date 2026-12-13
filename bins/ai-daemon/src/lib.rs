@@ -53,3 +53,6 @@ pub mod provider_auth_intents;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod provider_auth_launcher;
+
+#[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
+pub mod native_registration;

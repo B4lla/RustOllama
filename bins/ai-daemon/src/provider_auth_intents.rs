@@ -4,7 +4,7 @@
 use ai_ipc::{provider_auth as wire,linux::{self,Listener},control::ControlError};
 use ai_provider_gateway::{codex::{wire_v2::auth::Phase as NativePhase,profile_journal::{AnchorStore,SelectionReview}},
     lifecycle::process::{self,onboarding::{Host,Registration}}};
-use ai_domain::JobId;
+use ai_domain::{JobId,EvidenceId};
 use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
 use crate::codex_accounts::RegistryReview;
 use crate::canonical_onboarding::{Login,State,Step};
@@ -105,6 +105,9 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
     pub fn state(&self)->State{self.login.state()}
     pub fn account_key(&self)->&ai_provider_gateway::AccountKey{self.login.account_key()}
     pub fn scope(&self)->&ai_provider_gateway::Scope{self.login.scope()}
+    pub fn activated_receipt(&mut self,now:u64)->Result<EvidenceId,Error>{
+        self.login.activated_receipt(now).map_err(Error::Controller)
+    }
     pub fn pending_at(&mut self,now:u64)->Result<Option<Intent>,Error>{self.queue.observe(now)?;Ok(self.queue.pending.clone())}
     pub fn epoch(&self)->Option<&ai_persistence::ProviderAccountKey>{self.login.epoch()}
     fn allowed(&self)->Vec<wire::Step>{
