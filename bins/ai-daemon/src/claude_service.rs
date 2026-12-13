@@ -338,7 +338,7 @@ pub mod canonical {
                 provider:ProviderId::parse("claude").map_err(|_|CanonicalError::Service(Error::Owner))?,
                 account:request.account.clone()};
             let now=Self::storage_now()?;
-            let (pin,previous)=canonical_auth::review_claude_at(&instance,&key,&request.scope,&mut authority,&epoch,platform.now_ms(),now)
+            let (pin,previous)=canonical_auth::review_claude_at(&instance,&key,&request.scope,&mut authority,&epoch,||platform.now_ms(),now)
                 .await.map_err(CanonicalError::Auth)?;
             let service=Service::open_instance(dir,uid,instance,request,platform,
                 PinnedAuthority{inner:authority,pin},observer,broker,admission).await.map_err(CanonicalError::Service)?;
