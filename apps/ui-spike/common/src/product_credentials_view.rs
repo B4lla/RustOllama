@@ -19,6 +19,10 @@ pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
         ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
         ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
+    // Recheck the page structure before deriving a cursor, even when
+    // called outside the transport's validated reply path.
+    let origin=Request{sequence:page.sequence,..first()};
+    wire::validate_reply(&origin,page).ok()?;
     let last=page.accounts.last()?;
     let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
     wire::validate_request(&request).ok()?;Some(request)
@@ -64,6 +68,10 @@ mod tests{
         for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
         let Some(q)=next(&page)else{panic!("missing next page");};
         assert_eq!(q.after_id,"codex");assert_eq!(q.after_epoch,u64::from(wire::PAGE_LIMIT));
+        page.accounts.swap(0,1);assert!(next(&page).is_none());
+        page.accounts.swap(0,1);
+        page.accounts[0].billing="unknown".into();assert!(next(&page).is_none());
+        page.accounts[0].billing="subscription".into();
         page.state=State::Unavailable as i32;assert!(next(&page).is_none());
         page.state=State::Recovery as i32;assert!(next(&page).is_some());
         page.version=wire::VERSION+1;assert!(next(&page).is_none());
