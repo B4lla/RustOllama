@@ -50,11 +50,10 @@ impl Queue{
         self.revision=self.revision.checked_add(1).ok_or(Error::Denied)?;Ok(())
     }
     fn clear(&mut self)->Result<(),Error>{self.sample=None;self.pending=None;self.advance()}
-    fn clear_sample(&mut self)->Result<(),Error>{self.sample=None;self.advance()}
     fn update(&mut self,sample:Sample,now:u64,expires:u64)->Result<(),Error>{
         if now<self.last_now||now>=expires{self.clear()?;return Err(Error::Denied);}
         if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear()?;}
-        if sample.stopping||self.pending.as_ref().is_some_and(|p|now>=p.expires_ms){self.pending=None;}
+        if self.pending.as_ref().is_some_and(|p|sample.stopping||now>=p.expires_ms){self.pending=None;self.advance()?;}
         self.last_now=now;self.expires=expires;self.sample=Some(sample);Ok(())
     }
     fn request(&mut self,uid:u32,q:&protocol::Request,now:u64)->Result<protocol::Reply,Error>{
@@ -110,7 +109,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     /// Refresh only from the same authorized owner. Unknown observations
     /// are omitted, never synthesized. Cleanup does not require credentials.
     pub async fn sample(&mut self,source:Option<&mut impl claude_observations::Observer>)->Result<(),Error>{
-        let observation=if self.owner.stopping(){None}else{
+        let mut observation=if self.owner.stopping(){None}else{
             if let Err(e)=self.owner.review_metadata().await{self.queue.clear()?;return Err(e.into());}
             match source{
                 Some(s)=>match self.owner.observe(s).await{
@@ -121,7 +120,15 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let now=self.owner.runtime_now()?;
         let view=self.owner.lifecycle_view();
         let stage=stage(&view);
-        let mut observation=observation;
+        // Status and ReadObservation are separate exchanges. Retain the
+        // reviewed sample between them only under the same live identity.
+        if observation.is_none()&&!view.stopping {
+            observation=self.queue.sample.as_ref().filter(|s|now>=self.queue.last_now
+                &&now<self.queue.expires&&s.stage==stage&&s.recovery==view.recovery_required
+                &&s.quiescent==view.quiescent&&s.reselect==view.can_reselect
+                &&s.attempt.as_ref()==self.owner.runtime_attempt())
+                .and_then(|s|s.observation.clone()).filter(|o|now<o.expires_ms);
+        }
         if stage!=protocol::Stage::Interactive{
             if let Some(o)=observation.as_mut(){o.context=None;}
         }
@@ -134,6 +141,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     /// Drive one bounded host cycle; no provider action is performed by IPC.
     /// Refresh lifecycle metadata even when no native observation is available.
     pub async fn drive_cycle(&mut self,source:Option<&mut impl claude_observations::Observer>,wait_ms:u64)->Result<bool,Error>{
+        if wait_ms==0||wait_ms>20{return Err(Error::Denied);}
         self.tick().await?;
         self.sample(source).await?;
         self.serve_one(wait_ms).await
@@ -156,7 +164,8 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     pub fn pending(&self)->Option<&StopIntent>{self.queue.pending.as_ref()}
     pub fn confirm_stop(&mut self,intent:&StopIntent,authority:&mut impl Confirmation)->Result<(),Error>{
         let now=self.owner.runtime_now()?;
-        if self.owner.stopping()||self.queue.pending.as_ref()!=Some(intent)||now<self.queue.last_now||now>=intent.expires_ms{
+        if self.owner.stopping()||self.queue.pending.as_ref()!=Some(intent)||intent.revision!=self.queue.revision
+            ||now<self.queue.last_now||now>=intent.expires_ms||now>=self.queue.expires{
             return Err(Error::Denied);
         }
         self.queue.clear()?;
@@ -199,5 +208,32 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     }
     pub fn into_owner(self)->RegisteredService<P,A,B,C,V>{
         let Self{listener,owner,..}=self;drop(listener);owner
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn sample()->Sample{Sample{stage:protocol::Stage::Interactive,stopping:false,recovery:false,
+        quiescent:false,reselect:false,observation:Some(protocol::Observation{observed_ms:1,
+            expires_ms:100,release:"fixture".into(),..Default::default()}),attempt:None}}
+    fn request(op:protocol::Operation,revision:u64)->protocol::Request{
+        protocol::Request{version:protocol::VERSION,sequence:1,session:"s".into(),account:"a".into(),
+            epoch:1,operation:op as i32,revision}
+    }
+    #[test]
+    fn stable_sample_preserves_revision_and_changed_sample_retires_stop(){
+        let mut q=Queue{uid:7,session:"s".into(),account:"a".into(),revision:1,last_now:1,
+            sample:None,expires:0,pending:None};
+        assert!(q.update(sample(),2,50).is_ok());
+        let rev=q.revision;
+        assert!(q.update(sample(),3,50).is_ok());
+        assert_eq!(q.revision,rev);
+        assert!(q.request(7,&request(protocol::Operation::ReadObservation,rev),4).is_ok());
+        assert!(q.request(7,&request(protocol::Operation::ProposeStop,rev),5).is_ok());
+        let mut changed=sample();changed.observation=None;
+        assert!(q.update(changed,6,50).is_ok());
+        assert!(q.pending.is_none());
+        assert!(q.request(7,&request(protocol::Operation::ReadObservation,rev),7).is_err());
     }
 }
