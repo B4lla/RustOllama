@@ -352,3 +352,16 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ip
 ### Bounded multi-chat authority
 - Reconciled #30 `ba0b79a` via `a8b0744`: seven paths, two UI overlaps. Kept existing exact-epoch paginated provider selection and added selected-row guidance instead of the narrower first-page selector; OAuth controller included, no authentication executed.
 - Combined host now accepts an explicit comma-delimited list of 1–16 distinct chat IDs. All grants are validated before binding. No wildcard, automatic discovery or access to other owner chats. Read/append and optional lifecycle writes use the exact requested grant, and preferences remain separately scoped. Single-chat CLI syntax is backward compatible. Tests written for parser and cross-chat isolation, not executed.
+
+### Native multi-chat target selection
+- Supply the same explicit comma-separated list to daemon and UI (the client list is not proof of authority). Previous/Next controls switch the exact target in Chat, invalidate old response/cursor/admin state and composer generation/undo history. Switching requires a completely empty composer, no active composition, pending read, save, review, or unresolved admin write. No automatic transfer of drafts, sending, or fallback. One selected target at a time; no simultaneous independent draft tabs. Durable journal remains single-chat only; multi-chat combination is rejected explicitly until per-chat recovery is supported.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-workbench /absolute/private/data a,b global global --confirm-scopes
+# Append to normal UI startup arguments:
+# --history-ipc /absolute/private/data a,b --preferences-ipc /absolute/private/data global global
+cargo test -p ai-ipc bounded_chat_grants_reject_wildcard_duplicates_and_overflow
+cargo test -p ai-daemon multiple_chat_grants_do_not_expose_unlisted_conversations
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc multi_chat_config_preserves_exact_target_and_blocks_journal_combo
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_switch_invalidates_old_revision_and_preserves_exact_destination
+```

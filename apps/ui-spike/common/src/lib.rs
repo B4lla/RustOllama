@@ -538,6 +538,16 @@ impl Model {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat{
+            let clear=!self.composer.has_draft()&&!self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none()&&self.chat_generation<u64::MAX;
+            for (id,label,command) in [("service-history-chat-prev",Text::HistoryChatPrevious,ServiceReviewCommand::HistoryChatPrevious),
+                ("service-history-chat-next",Text::HistoryChatNext,ServiceReviewCommand::HistoryChatNext)]{
+                if let Some(action)=self.service_review.action(Panel::Chat,command){
+                    controls.push(ControlSpec{id,label,action:clear.then_some(action),selected:false});
+                }
+            }
+        }
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&!self.composer.confirming()&&!self.composer.body_text().trim().is_empty(){
             if let Some(token)=self.composer_token(){
                 if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcStage(token)){
@@ -668,6 +678,20 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext){
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {
+                        if self.composer.has_draft()||self.composer.confirming()||self.composer.prepared()||self.composition.is_some(){return false;}
+                        let Some(generation)=self.chat_generation.checked_add(1)else{return false;};
+                        if !self.service_review.switch_history_chat(panel,revision,command){return false;}
+                        // Empty composer may still have undo history from the prior target.
+                        self.composer=Composer::default();self.chat_generation=generation;
+                        self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
+                        return true;
+                    }
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {return false;}
+                }
                 if let ServiceReviewCommand::HistoryAdminCreate(token)|ServiceReviewCommand::HistoryAdminRename(token)=command{
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
                     {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}

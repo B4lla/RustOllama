@@ -1,16 +1,31 @@
 //! Native consumer of the dedicated history RPC. Never opens SQLite.
+//! No fallback to a fixture, offline database, provider or different conversation.
 mod journal;
 pub(crate) mod admin;
 use std::sync::Arc;
-//! No fallback to a fixture, offline database, provider or different conversation.
 use crate::{Locale,catalog_capture::{self,Failure}};
 use ai_domain::ConversationId;
 use ai_ipc::{control::ControlError,history::{self,Code,Operation,Request,Reply},linux};
 use std::{ffi::OsString,io,path::PathBuf,sync::atomic::AtomicBool};
 #[derive(Clone)]
-pub(crate) struct Config{directory:PathBuf,chat:ConversationId,journal:Option<Arc<journal::Journal>>}
+pub(crate) struct Config{directory:PathBuf,chat:ConversationId,chats:Vec<ConversationId>,journal:Option<Arc<journal::Journal>>}
 impl Config{
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    fn index(&self)->Option<usize>{self.chats.iter().position(|c|c==&self.chat)}
+    pub(crate) fn can_switch(&self,forward:bool)->bool{
+        if self.journal.is_some(){return false;}
+        self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
+    }
+    pub(crate) fn switch(&mut self,forward:bool)->bool{
+        if !self.can_switch(forward){return false;}
+        let Some(i)=self.index()else{return false;};
+        let next=if forward{i+1}else{i-1};
+        self.chat=self.chats[next].clone();true
+    }
+    pub(crate) fn scope_line(&self,l:Locale)->String{
+        let label=if l==Locale::Es{"Destino IPC seleccionado (lista local, permiso validado por daemon)"}else{"Selected IPC destination (local list, grant checked by daemon)"};
+        format!("{label}: {} ({}/{})",self.chat.as_str(),self.index().map_or(1,|i|i+1),self.chats.len().max(1))
+    }
     pub(crate) fn append_request(&self,id:&str,body:&str)->Result<Request,Failure>{
         let r=Request{version:history::VERSION,operation:Operation::AppendUser as i32,chat:self.chat.as_str().into(),
             message_id:id.into(),body:body.into(),..Default::default()};
@@ -41,17 +56,18 @@ impl Config{
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, chat ID and optionally --durable-outbox <private absolute directory>");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one chat");
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
-    let chat=ConversationId::parse(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+    let chats=history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+    let chat=chats.first().ok_or_else(invalid)?.clone();
     let journal=match extra{
         []=>None,
-        [flag,root] if flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
+        [flag,root] if chats.len()==1&&flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
         _=>return Err(invalid()),
     };
-    Ok((args,Some(Config{directory,chat,journal})))
+    Ok((args,Some(Config{directory,chat,chats,journal})))
 }
 pub(crate) struct Snapshot{reply:Reply}
 impl Snapshot{
@@ -77,6 +93,15 @@ impl Snapshot{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn multi_chat_config_preserves_exact_target_and_blocks_journal_combo()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()];
+        let (_,Some(mut c))=split_startup_args(args.clone())?else{panic!("config")};
+        let first=c.request(3);assert_eq!(first.chat,"a");assert!(!c.can_switch(false));assert!(c.switch(true));
+        assert_eq!(c.request(0).chat,"b");assert_eq!(first.chat,"a");assert!(!c.switch(true));assert!(c.switch(false));
+        let mut bad=args;bad.extend(["--durable-outbox".into(),dir.path().as_os_str().to_owned()]);
+        assert!(split_startup_args(bad).is_err());Ok(())
+    }
     #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
@@ -86,7 +111,7 @@ mod tests{
         let snapshot=Snapshot{reply};assert_eq!(snapshot.next(&config),Some(8));
         assert!(snapshot.lines(Locale::En).iter().all(|l|!l.contains('\u{202e}')));
         assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
-        let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,journal:None};
+        let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,chats:vec![],journal:None};
         assert_eq!(snapshot.next(&other),None);Ok(())
     }
 }
@@ -176,7 +201,7 @@ mod outbox_tests{
     use super::*;
     #[test]fn frozen_outbox_preserves_identity_and_refuses_uncertain_discard()->io::Result<()>{
         let dir=tempfile::tempdir()?;
-        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?,journal:None};
+        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?,chats:vec![],journal:None};
         let token=ComposerToken{chat_generation:1,revision:2};let mut o=Outbox::default();
         assert!(o.stage(&config,token,"original"));
         let Phase::Review(f)=&o.phase else{panic!("review")};

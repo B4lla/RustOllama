@@ -120,7 +120,7 @@ mod tests{
     fn private()->io::Result<tempfile::TempDir>{let d=tempfile::tempdir()?;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700))?;Ok(d)}
     #[test]fn journal_reopens_exact_request_and_blocks_wrong_chat_or_concurrent_client()->io::Result<()>{
         let root=private()?;let daemon=private()?;
-        let mut c=Config{directory:daemon.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|invalid())?,journal:None};
+        let mut c=Config{directory:daemon.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|invalid())?,chats:vec![],journal:None};
         let r=c.append_request("stable","message").map_err(|_|invalid())?;
         {
             let j=Journal::open(root.path(),daemon.path())?;
@@ -131,7 +131,7 @@ mod tests{
         c.journal=Some(Arc::new(Journal::open(root.path(),daemon.path())?));
         let j=c.journal.as_ref().ok_or_else(invalid)?;
         let f=j.recover(&c)?.ok_or_else(invalid)?;assert_eq!(f.request,r);assert!(f.token.is_none());
-        let other=Config{directory:c.directory.clone(),chat:ai_domain::ConversationId::parse("other").map_err(|_|invalid())?,journal:None};
+        let other=Config{directory:c.directory.clone(),chat:ai_domain::ConversationId::parse("other").map_err(|_|invalid())?,chats:vec![],journal:None};
         assert!(j.recover(&other).is_err());j.acknowledge(&r)?;assert!(j.recover(&c)?.is_none());Ok(())
     }
     #[test]fn journal_rejects_staging_and_corrupt_record()->io::Result<()>{

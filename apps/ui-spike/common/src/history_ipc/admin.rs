@@ -107,7 +107,7 @@ mod tests{
     use super::*;
     #[test]fn admin_stages_only_observed_state_and_freezes_title()->std::io::Result<()>{
         let d=tempfile::tempdir()?;
-        let c=Config{directory:d.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|std::io::Error::other("id"))?,journal:None};
+        let c=Config{directory:d.path().into(),chat:ai_domain::ConversationId::parse("chat").map_err(|_|std::io::Error::other("id"))?,chats:vec![],journal:None};
         let mut a=Admin::default();assert!(!a.stage(&c,Edit::Create,Some("New")));
         a.phase=Phase::Observed(ChatInfo{state:ChatState::Absent as i32,..Default::default()});
         assert!(!a.stage(&c,Edit::Delete,None));assert!(a.stage(&c,Edit::Create,Some("New")));
