@@ -97,3 +97,29 @@ existing group is adopted. This does not prove exclusive delegation or
 supply clone/exec suspension, terminal ownership or a native launcher.
 Regression tests for invalid parent paths and review-time fencing were
 written, not executed.
+
+## Reviewed capability, usage and context metadata
+
+The registered Claude owner can request a read-only observation from an
+independently trusted native observer. It rechecks F01/F18 and uses the
+exact native login pin and canonical session. The capability policy
+exposes native-human-only, unknown, unsupported and policy-blocked
+states; it does not authorize SDK, headless automation or compact
+commands. Observed account windows remain separate from per-run usage.
+Context is accepted only for the current interactive attempt. Missing
+counts remain absent; no context maximum, percentage, billed tokens or
+cost is inferred. The response expiry is bounded by the earliest
+capability expiry and login review. A supplied observer must enforce
+its own synchronous effect/time limits; no provider network request,
+terminal parsing or actual observer implementation is added.
+
+A selected registered account can also inspect the existing typed
+configuration inventory in its exact reviewed workspace. The daemon
+projects six source categories, known model/effort aliases, declared
+permission modes, model counts, findings and managed-source absence
+without paths or arbitrary values. Effective model and effort are
+intentionally unknown. Both the native selection and broker are
+rechecked; this is a read-only settings projection, not an entitlement
+or execution grant. No usage receipt is fabricated in F01: reviewed
+native account windows/context do not represent measured run-level
+tokens in schema v22. Tests are written but not executed.

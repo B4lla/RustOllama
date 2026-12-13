@@ -97,6 +97,7 @@ pub(crate) fn project(request:&Request<'_>,batch:Batch,now:u64)->Result<View,Err
     }
     let mut caps=cap::Catalog::new(verified.clone(),now).map_err(Error::Capability)?;
     let mut seen=Vec::new();
+    let mut expires=batch.expires_ms;
     for observation in batch.capabilities{
         if seen.contains(&observation.feature)||observation.evidence==batch.evidence
             ||!request.pin.distinct_evidence(&observation.evidence)
@@ -105,6 +106,7 @@ pub(crate) fn project(request:&Request<'_>,batch:Batch,now:u64)->Result<View,Err
             return Err(Error::Invalid);
         }
         seen.push(observation.feature);
+        expires=expires.min(observation.valid_until_ms);
         caps.record(observation,now).map_err(Error::Capability)?;
     }
     let capabilities=caps.rows(cap::Route::OfficialInteractiveCli,now).into_iter().map(|r|CapabilityView{
@@ -132,13 +134,72 @@ pub(crate) fn project(request:&Request<'_>,batch:Batch,now:u64)->Result<View,Err
         }
     };
     Ok(View{account:verified.account.key.account.as_str().into(),session:request.session.as_str().into(),
-        release:verified.target.release().into(),observed_ms:batch.observed_ms,expires_ms:batch.expires_ms,
+        release:verified.target.release().into(),observed_ms:batch.observed_ms,expires_ms:expires,
         provenance:"reviewed_native_observation",capabilities,windows,context,
         run_input_tokens:None,run_output_tokens:None,billed_tokens:None})
 }
 #[cfg(test)]
 mod tests{
+    #![allow(clippy::unwrap_used)]
     use super::*;
+    use ai_domain::{ConversationId,OwnerId,ProjectId,Support,WorkspaceId};
+    use ai_provider_gateway::{AccountId,AccountKey,AccountSnapshot,AccountState,Billing,ProviderId,Scope};
+    use ai_provider_gateway::claude::manual::{Target,Verified,authorization::{Charge,NativeLogin}};
+    use std::path::PathBuf;
+    fn ev(s:&str)->EvidenceId{EvidenceId::parse(s).unwrap()}
+    fn login()->AccountObservation{
+        let owner=OwnerId::parse("owner").unwrap();
+        let base=PathBuf::from("/fixture");
+        let v=Verified{target:Target::new(base.join("claude"),base.join("project"),
+            "fixture".into(),[1;32],[2;32]).unwrap(),
+            account:AccountSnapshot{key:AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").unwrap(),
+                account:AccountId::parse("account").unwrap()},scope:Scope{owner,
+                workspace:WorkspaceId::parse("workspace").unwrap(),project:Some(ProjectId::parse("project").unwrap()),
+                conversation:ConversationId::parse("chat").unwrap()},billing:Billing::Subscription,
+                state:AccountState::Active,valid_until_ms:100},
+            official_binary:ev("binary"),permitted_interactive_use:ev("terms"),
+            subscription_no_extra_charge:ev("billing"),effective_config_review:ev("config"),
+            workspace_review:ev("workspace"),observed_at_ms:1,valid_until_ms:80};
+        AccountObservation{verified:v,generation:1,login_binding:ev("login"),isolation_evidence:ev("isolation"),
+            login:NativeLogin::OfficialIsolated,charge:Charge::VerifiedNoExtraCharge,observed_at_ms:1,valid_until_ms:80}
+    }
+    fn batch(login:AccountObservation,session:&SessionId,attempt:&AttemptId)->Batch{
+        let v=&login.verified;
+        let capabilities=vec![NativeObservation{account:v.account.key.clone(),scope:v.account.scope.clone(),
+            release:v.target.release().into(),feature:Feature::Context,support:Support::Supported,
+            evidence:ev("cap"),observed_at_ms:3,valid_until_ms:20}];
+        Batch{session:session.clone(),login,evidence:ev("batch"),observed_ms:4,expires_ms:30,capabilities,
+            windows:vec![Window{kind:WindowKind::Weekly,used_basis_points:Some(0),reset_unix_ms:None}],
+            context:Some(Context{attempt:attempt.clone(),used_tokens:None,max_tokens:Some(1000)})}
+    }
+    #[test]
+    fn native_projection_preserves_unknown_and_earliest_expiry(){
+        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        let view=project(&req,batch(login,&session,&attempt),5).unwrap();
+        assert_eq!(view.expires_ms,20);assert_eq!(view.windows[0].used_basis_points,Some(0));
+        assert_eq!(view.context.unwrap().used_tokens,None);
+        assert!(view.capabilities.iter().all(|c|!c.automation&&!c.measured_telemetry));
+        assert!(view.capabilities.iter().any(|c|c.feature=="context"&&c.availability=="native_human_only"));
+        assert!(view.capabilities.iter().any(|c|c.feature=="structured_events"&&c.availability=="blocked"));
+        assert_eq!(view.billed_tokens,None);
+    }
+    #[test]
+    fn rejects_other_attempt_account_and_invalid_context(){
+        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
+        let other=AttemptId::parse("b").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        assert!(matches!(project(&req,batch(login.clone(),&session,&other),5),Err(Error::Invalid)));
+        let mut b=batch(login.clone(),&session,&attempt);b.login.generation=2;
+        assert!(matches!(project(&req,b,5),Err(Error::Identity)));
+        let mut b=batch(login.clone(),&session,&attempt);b.context.as_mut().unwrap().used_tokens=Some(1001);
+        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
+        let mut b=batch(login,&session,&attempt);b.windows.push(Window{kind:WindowKind::Weekly,
+            used_basis_points:Some(5),reset_unix_ms:None});
+        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
+    }
     #[test]
     fn observations_are_bounded_and_expire(){
         assert!(valid_time(10,20,10,20));

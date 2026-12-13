@@ -143,6 +143,85 @@ pub(crate) async fn registered_binding<A:Authority>(db:&Instance,uid:u32,session
         bound_ms:saved.bound_ms,pin:selection.observation_pin()})
 }
 
+/// Scoped settings view for a registered account. Paths are taken from the
+/// selected trusted target; managed settings are supplied by the local host.
+/// The output never includes a path, raw value, token or settings file body.
+#[derive(Debug,Serialize)]
+pub struct DeclaredSource{
+    pub source:&'static str,pub presence:&'static str,pub prohibited:bool,
+    pub findings:Vec<&'static str>,pub servers:usize,
+    pub model:Option<&'static str>,pub effort:Option<&'static str>,
+    pub max_effort:Option<&'static str>,pub permissions:Option<&'static str>,
+    pub declared_model_count:Option<usize>,pub has_model_overrides:bool,
+    pub has_fallback:bool,pub has_model_picker:bool,
+}
+#[derive(Debug,Serialize)]
+pub struct DeclaredSettings{
+    pub account:String,pub session:String,pub observed_ms:u64,
+    pub effective_model:Option<String>,pub effective_effort:Option<String>,
+    pub provenance:&'static str,pub sources:Vec<DeclaredSource>,
+}
+use ai_provider_gateway::claude::manual::config_review as settings;
+fn source_label(v:settings::Source)->&'static str{
+    use settings::Source::*;
+    match v{User=>"user",Project=>"project",Local=>"local",ProjectMcp=>"project_mcp",
+        Managed=>"managed",ManagedMcp=>"managed_mcp"}
+}
+fn finding_label(v:settings::Finding)->&'static str{
+    use settings::Finding::*;
+    match v{Hooks=>"hooks",Mcp=>"mcp",Stdio=>"stdio",Remote=>"remote",
+        UnknownTransport=>"unknown_transport",Plugins=>"plugins",AgentsSkills=>"agents_skills",
+        Permissions=>"permissions",Sandbox=>"sandbox",Environment=>"environment",
+        BillingRouting=>"billing_routing",ModelContext=>"model_context",Telemetry=>"telemetry",Unknown=>"unknown"}
+}
+fn model_label(v:settings::ModelAlias)->&'static str{
+    use settings::ModelAlias::*;
+    match v{Default=>"default",Sonnet=>"sonnet",Opus=>"opus",Haiku=>"haiku",OpusPlan=>"opusplan",
+        SonnetLong=>"sonnet_long",OpusLong=>"opus_long",Other=>"other"}
+}
+fn effort_label(v:settings::Effort)->&'static str{
+    use settings::Effort::*;
+    match v{Low=>"low",Medium=>"medium",High=>"high",ExtraHigh=>"extra_high",
+        Max=>"max",Auto=>"auto",Other=>"other"}
+}
+fn permission_label(v:settings::PermissionMode)->&'static str{
+    use settings::PermissionMode::*;
+    match v{Default=>"default",AcceptEdits=>"accept_edits",Plan=>"plan",Blocked=>"blocked"}
+}
+fn declared_sources(inventory:&settings::Inventory)->Vec<DeclaredSource>{
+    inventory.items().iter().map(|item|{
+        let options=inventory.declared_options().iter().find(|o|o.source==item.source);
+        DeclaredSource{source:source_label(item.source),presence:match item.presence{
+            settings::Presence::Missing=>"missing",settings::Presence::Present=>"present",
+            settings::Presence::External=>"external"},
+            prohibited:item.prohibited,findings:item.findings.iter().copied().map(finding_label).collect(),
+            servers:item.server_count,model:options.and_then(|o|o.model).map(model_label),
+            effort:options.and_then(|o|o.effort).map(effort_label),
+            max_effort:options.and_then(|o|o.max_effort).map(effort_label),
+            permissions:options.and_then(|o|o.permissions).map(permission_label),
+            declared_model_count:options.and_then(|o|o.declared_model_count),
+            has_model_overrides:options.is_some_and(|o|o.has_model_overrides),
+            has_fallback:options.is_some_and(|o|o.has_fallback),
+            has_model_picker:options.is_some_and(|o|o.has_model_picker)}
+    }).collect()
+}
+pub async fn inspect_declared<A:Authority,B:OsStore>(db:&Instance,uid:u32,session:&SessionId,
+    broker:&mut host::Service<B>,selection:&mut Selection<A>,managed:Option<&std::path::Path>,
+    mut clock:impl FnMut()->u64)->Result<DeclaredSettings,Error>{
+    let binding=registered_binding(db,uid,session,selection).await?;
+    let before=selection.revalidate(||Ok(clock()))?;
+    binding.verify(db,broker,before).await?;
+    let inventory=selection.inspect_declared(managed,||Ok(clock()))?;
+    let at=selection.revalidate(||Ok(clock()))?;
+    binding.verify(db,broker,at).await?;
+    inventory.recheck().map_err(catalog::Error::Config)?;
+    let now=selection.revalidate(||Ok(clock()))?;
+    if now<before||now-before>2_000{return Err(Error::Review);}
+    Ok(DeclaredSettings{account:selection.account().account.as_str().into(),
+        session:session.as_str().into(),observed_ms:now,effective_model:None,effective_effort:None,
+        provenance:"declared_settings_only",sources:declared_sources(&inventory)})
+}
+
 /// Explicit reviewed revocation of a registered, idle native profile.
 /// Holding Catalog excludes an active or unresolved native journal owner.
 /// This is local authorization revocation, not provider-side logout.

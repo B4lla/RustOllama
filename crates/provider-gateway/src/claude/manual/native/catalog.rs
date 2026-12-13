@@ -360,6 +360,27 @@ impl<A:Authority> Selection<A>{
     pub fn registration_ref(&self)->String{self.pin.registration_ref()}
     /// Immutable host observation, not a credential or dispatch grant.
     pub fn observation_pin(&self)->Pin{self.pin.clone()}
+    /// Inspect declared settings from the exact selected workspace/profile.
+    /// No effective setting, entitlement or native process is inferred.
+    pub fn inspect_declared(&mut self,managed:Option<&Path>,
+        mut clock:impl FnMut()->Result<u64,Error>)->Result<config_review::Inventory,Error>{
+        self.revalidate(&mut clock)?;
+        let profile=self.profiles.select(self.account())?;
+        let workspace=canonical(self.pin.verified().target.workspace(),false)?;
+        if overlap(&profile.home,&workspace)||overlap(self.journal.root(),&workspace){
+            return Err(Error::Path);
+        }
+        let managed=managed.map(|path|canonical(path,false)).transpose()?;
+        if managed.as_ref().is_some_and(|path|overlap(path,&profile.home)||
+            overlap(path,self.journal.root())||overlap(path,&workspace)){return Err(Error::Path);}
+        let roots=config_review::Roots::new(&profile.config,&workspace,managed.as_deref())
+            .map_err(Error::Config)?;
+        let inventory=config_review::Inventory::scan(&roots).map_err(Error::Config)?;
+        self.revalidate(&mut clock)?;
+        inventory.recheck().map_err(Error::Config)?;
+        self.revalidate(&mut clock)?;
+        Ok(inventory)
+    }
     /// Configure the durable reservation before constructing the dispatcher.
     /// The host must already have checked the canonical F01 session.
     pub fn bind_local_session(&mut self,session:ai_domain::SessionId,epoch:EpochId)->Result<(),Error>{
