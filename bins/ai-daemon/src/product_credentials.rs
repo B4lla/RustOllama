@@ -3,7 +3,7 @@
 //! independent application-backup witness and native Secret Service store.
 //! Trusted local composition only; never expose parameters as IPC authority.
 use std::{path::Path,sync::Arc};
-use ai_persistence::{Instance,StoreError};
+use ai_persistence::{Instance,StoreError,ProviderAccountKey,ProviderAccountPage};
 use ai_provider_gateway::credential_broker::{
     Hash,host::{self,Clock,SystemClock},recovery,startup::{self,LeasedStore,Started},
 };
@@ -22,6 +22,10 @@ pub struct ProductCredentials{
     state:Started<LinuxStore>,
     instance:Arc<Instance>,
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Summary{
+    pub recovery_required:bool,pub available:bool,pub dispatch_held:Option<bool>,
+}
 impl ProductCredentials{
     /// Reopen existing authority only. Neither a missing witness nor a
     /// missing OS vault is permission to provision a new authority.
@@ -29,6 +33,17 @@ impl ProductCredentials{
     /// collection boundary and stable installation ID outside app backups.
     pub async fn reopen(dir:&Path,installation:Hash,witness_collection:&str,
         vault_collection:&str,boundary_confirmed:bool)->Result<Self,Error>{
+        Self::start(dir,installation,witness_collection,vault_collection,boundary_confirmed,false).await
+    }
+    /// Explicit first provisioning only. The existing startup authority
+    /// rejects nonempty journals or preexisting witness stamps.
+    pub async fn provision(dir:&Path,installation:Hash,witness_collection:&str,
+        vault_collection:&str,boundary_confirmed:bool,provision_confirmed:bool)->Result<Self,Error>{
+        if !provision_confirmed{return Err(Error::Denied);}
+        Self::start(dir,installation,witness_collection,vault_collection,boundary_confirmed,true).await
+    }
+    async fn start(dir:&Path,installation:Hash,witness_collection:&str,
+        vault_collection:&str,boundary_confirmed:bool,provision:bool)->Result<Self,Error>{
         if !configuration_valid(installation,witness_collection,vault_collection,boundary_confirmed){
             return Err(Error::Denied);
         }
@@ -37,11 +52,26 @@ impl ProductCredentials{
         let (instance,configuration)=db.attach_linux_credential_host(
             installation,witness_collection,vault_collection,boundary_confirmed)
             .await.map_err(Error::Store)?;
-        let state=configuration.reopen_linux(&SystemClock,vault_collection,true)
-            .await.map_err(Error::Startup)?;
+        let state=if provision{
+            configuration.provision_linux(&SystemClock,true,vault_collection,true).await
+        }else{
+            configuration.reopen_linux(&SystemClock,vault_collection,true).await
+        }.map_err(Error::Startup)?;
         Ok(Self{state,instance})
     }
     pub fn recovery_required(&self)->bool{matches!(&self.state,Started::Recovery(_))}
+    /// Bounded historical account metadata, never a native login claim.
+    /// The caller can inspect the catalog even during startup recovery.
+    pub async fn accounts(&self,after:Option<&ProviderAccountKey>,limit:u32)->Result<ProviderAccountPage,Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        self.instance.list_provider_accounts(uid,after,limit).await.map_err(Error::Store)
+    }
+    pub fn summary(&self)->Summary{
+        match &self.state{
+            Started::Recovery(_)=>Summary{recovery_required:true,available:false,dispatch_held:None},
+            Started::Suspended(broker)=>Summary{recovery_required:false,available:broker.available(),dispatch_held:Some(broker.dispatch_held())},
+        }
+    }
     pub async fn recovery_plan(&self)->Result<recovery::Plan,Error>{
         match &self.state{
             Started::Recovery(session)=>session.plan().await.map_err(Error::Recovery),
