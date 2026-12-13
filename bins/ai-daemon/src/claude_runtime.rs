@@ -53,7 +53,7 @@ impl Queue{
     fn clear_sample(&mut self)->Result<(),Error>{self.sample=None;self.advance()}
     fn update(&mut self,sample:Sample,now:u64,expires:u64)->Result<(),Error>{
         if now<self.last_now||now>=expires{self.clear()?;return Err(Error::Denied);}
-        if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear_sample()?;}
+        if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear()?;}
         if sample.stopping||self.pending.as_ref().is_some_and(|p|now>=p.expires_ms){self.pending=None;}
         self.last_now=now;self.expires=expires;self.sample=Some(sample);Ok(())
     }
@@ -131,6 +131,13 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
             quiescent:view.quiescent,reselect:view.can_reselect,observation,
             attempt:self.owner.runtime_attempt().cloned()},now,expires)
     }
+    /// Drive one bounded host cycle; no provider action is performed by IPC.
+    /// Refresh lifecycle metadata even when no native observation is available.
+    pub async fn drive_cycle(&mut self,source:Option<&mut impl claude_observations::Observer>,wait_ms:u64)->Result<bool,Error>{
+        self.tick().await?;
+        self.sample(source).await?;
+        self.serve_one(wait_ms).await
+    }
     /// One short bounded exchange; call tick between exchanges. Never
     /// execute terminal input or a provider action within the socket stack.
     pub async fn serve_one(&mut self,wait_ms:u64)->Result<bool,Error>{
@@ -171,7 +178,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
             ||s.stage!=stage(&view)||s.recovery!=view.recovery_required
             ||s.quiescent!=view.quiescent||s.reselect!=view.can_reselect
             ||s.attempt.as_ref()!=self.owner.runtime_attempt()){
-            self.queue.clear_sample()?;
+            self.queue.clear()?;
         }
         if self.queue.pending.as_ref().is_some_and(|p|now>=p.expires_ms){
             self.queue.pending=None;self.queue.advance()?;
@@ -181,7 +188,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     pub async fn local_terminal(&mut self,key:&ai_provider_gateway::claude::manual::dispatch::control::SessionKey,
         sequence:u64,action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
         ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,Error>{
-        self.queue.clear_sample()?;
+        self.queue.clear()?;
         Ok(self.owner.local_terminal(key,sequence,action).await?)
     }
     pub async fn revoke_and_stop(&mut self,confirmed:bool)->Result<(),Error>{

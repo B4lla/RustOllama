@@ -19,17 +19,20 @@ pub trait Observer{
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum WindowKind{Session,Weekly,ModelSpecific,Other}
+#[derive(Clone)]
 pub struct Window{
     pub kind:WindowKind,
     /// Reported percentage in basis points; may exceed 100%.
     pub used_basis_points:Option<u32>,
     pub reset_unix_ms:Option<u64>,
 }
+#[derive(Clone)]
 pub struct Context{
     pub attempt:AttemptId,
     pub used_tokens:Option<u64>,
     pub max_tokens:Option<u64>,
 }
+#[derive(Clone)]
 pub struct Batch{
     pub session:SessionId,
     pub login:AccountObservation,
@@ -40,6 +43,30 @@ pub struct Batch{
     pub windows:Vec<Window>,
     pub context:Option<Context>,
 }
+
+/// Bounded, single-session handoff from the trusted local native reviewer.
+/// No IPC input, terminal scraping or provider commands. A new review replaces
+/// the previous one; account/attempt mismatches discard it rather than replay.
+#[derive(Default)]
+pub struct ReviewedObserver{pending:Option<Batch>}
+impl ReviewedObserver{
+    pub fn replace(&mut self,request:&Request<'_>,batch:Batch,now:u64)->Result<(),Error>{
+        self.pending=None;
+        project(request,batch.clone(),now)?;
+        self.pending=Some(batch);Ok(())
+    }
+    pub fn clear(&mut self){self.pending=None;}
+}
+impl Observer for ReviewedObserver{
+    fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>{
+        let batch=self.pending.take().ok_or(Error::Unavailable)?;
+        if &batch.session!=request.session||batch.context.as_ref().is_some_and(|c|request.attempt!=Some(&c.attempt)){
+            return Err(Error::Identity);
+        }
+        Ok(batch)
+    }
+}
+
 #[derive(Debug,Serialize)]
 pub struct CapabilityView{
     pub feature:&'static str,pub availability:&'static str,
@@ -199,6 +226,19 @@ mod tests{
         let mut b=batch(login,&session,&attempt);b.windows.push(Window{kind:WindowKind::Weekly,
             used_basis_points:Some(5),reset_unix_ms:None});
         assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
+    }
+    #[test]
+    fn reviewed_handoff_is_single_use_and_replacement_fails_closed(){
+        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        let mut source=ReviewedObserver::default();
+        source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
+        assert!(source.current(&req).is_ok());
+        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
+        source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
+        assert!(source.replace(&req,batch(login,&session,&attempt),30).is_err());
+        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
     }
     #[test]
     fn observations_are_bounded_and_expire(){

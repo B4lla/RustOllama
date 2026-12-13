@@ -159,3 +159,7 @@ Drain/recovery remain independent of current credentials. The caller
 must drive polling, review and shutdown, and supply actual trusted
 native observations. The main executable and GUI have not been
 connected; no real launch, socket exchange or test was executed.
+
+## Reviewed observation handoff and bounded host cycle
+
+A trusted local reviewer can stage one typed observation batch, checked against the exact session, pin, attempt and expiry. Replacement clears old data even on rejection; consumption is single-use. The registered service independently rechecks broker and identity before IPC publication. HostedClaude exposes a bounded tick/sample/serve cycle. Changed lifecycle or observation revision invalidates pending stop intents, including local terminal actions. This is a handoff adapter, not an official native measurement source or SDK integration. No tests or builds executed.
