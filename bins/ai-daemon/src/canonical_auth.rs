@@ -288,24 +288,45 @@ pub async fn logout_codex_with_broker<B:ai_provider_gateway::credential_vault::O
 /// Do not infer identity or entitlement from CLI text.
 pub async fn register_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
     expected_epoch:u64,now:u64,confirmed:bool)->Result<ProviderAccountKey>{
+    register_claude_at(db,key,requested_scope,authority,expected_epoch,now,now,confirmed).await
+}
+/// Native leases use the platform's monotonic clock; persisted account
+/// epochs use the canonical host's wall clock. Do not compare the two.
+pub async fn register_claude_at(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+    expected_epoch:u64,native_now:u64,storage_now:u64,confirmed:bool)->Result<ProviderAccountKey>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=scope(db,key,requested_scope).await?;
     let o=authority.current(key,requested_scope)?;
     if &o.verified.account.key!=key||&o.verified.account.scope!=requested_scope{return Err(Error::Mismatch);}
-    let _pin=Pin::new(o.clone(),now)?;
-    Ok(db.record_native_provider_account(uid,key.account.as_str(),ProviderKind::Claude,expected_epoch,claude_proof(&o)?,now).await?)
+    let _pin=Pin::new(o.clone(),native_now)?;
+    Ok(db.record_native_provider_account(uid,key.account.as_str(),ProviderKind::Claude,expected_epoch,claude_proof(&o)?,storage_now).await?)
 }
 /// Fresh native Claude observation and canonical account epoch are both
 /// required before admission/reconnect. This does not start the native UI.
 pub async fn review_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
     epoch:&ProviderAccountKey,now:u64)->Result<(Pin,AccountObservation)>{
-    let uid=scope(db,key,requested_scope).await?;
-    if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
+    review_claude_at(db,key,requested_scope,authority,epoch,now,now).await
+}
+pub async fn review_claude_at(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+    epoch:&ProviderAccountKey,native_now:u64,storage_now:u64)->Result<(Pin,AccountObservation)>{
     let o=authority.current(key,requested_scope)?;
     if &o.verified.account.key!=key||&o.verified.account.scope!=requested_scope{return Err(Error::Mismatch);}
-    let pin=Pin::new(o.clone(),now)?;
-    let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(&o)?).await?.ok_or(Error::Mismatch)?;
-    if a.revoked_ms.is_some()||a.bound_ms>now{return Err(Error::Mismatch);}Ok((pin,o))
+    let pin=Pin::new(o.clone(),native_now)?;
+    check_claude_epoch(db,epoch,&o,storage_now).await?;
+    Ok((pin,o))
+}
+/// Exact current canonical epoch and live scope, without reading secrets
+/// or extending the native lease. This also fences superseded live epochs.
+pub(super) async fn check_claude_epoch(db:&Instance,epoch:&ProviderAccountKey,
+    previous:&AccountObservation,storage_now:u64)->Result<()>{
+    let key=&previous.verified.account.key;
+    let uid=scope(db,key,&previous.verified.account.scope).await?;
+    if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
+    let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(previous)?).await?.ok_or(Error::Mismatch)?;
+    if !db.is_latest_provider_epoch(uid,epoch).await?||a.revoked_ms.is_some()||a.bound_ms>storage_now{
+        return Err(Error::Mismatch);
+    }
+    Ok(())
 }
 /// A previously reviewed native observation identifies the exact epoch even
 /// when login has expired. Local fence only: supervisor stop and native
