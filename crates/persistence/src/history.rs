@@ -65,6 +65,12 @@ fn page(limit: u32) -> Result<i64> {
     Ok(i64::from(limit))
 }
 impl Instance {
+    /// Explicit local owner and live conversation fence, including empty chats.
+    pub async fn history_available(&self,uid:u32,chat:&ConversationId)->Result<bool>{
+        let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN conversation c ON c.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=? AND c.conversation_id=? AND c.deleted_ms IS NULL)")
+            .bind(i64::from(uid)).bind(chat.as_str()).fetch_one(&self.pool).await?;
+        Ok(n==1)
+    }
     pub async fn create_conversation(
         &mut self,
         uid: u32,

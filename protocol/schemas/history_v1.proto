@@ -1,0 +1,8 @@
+syntax = "proto3";
+package rust_ai.history.v1;
+// Local-owner, explicitly one-chat grant. No caller-supplied UID or provider commands.
+enum Operation { OPERATION_UNSPECIFIED = 0; READ_PAGE = 1; APPEND_USER = 2; }
+enum Code { UNKNOWN = 0; OK = 1; UNAVAILABLE = 2; }
+message Request { uint32 version = 1; Operation operation = 2; string chat = 3; uint64 after = 4; string message_id = 5; string body = 6; }
+message Entry { uint64 sequence = 1; string id = 2; string role = 3; string body = 4; uint64 created_ms = 5; }
+message Reply { uint32 version = 1; Operation operation = 2; string chat = 3; Code code = 4; uint64 after = 5; repeated Entry entries = 6; optional uint64 next = 7; string message_id = 8; uint64 committed_sequence = 9; }

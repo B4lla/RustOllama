@@ -15,6 +15,7 @@ use tokio::{
 
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
+pub const HISTORY_SOCKET_NAME: &str = "history-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -138,6 +139,9 @@ impl Listener {
     pub fn bind_browser(dir: &Path) -> Result<Self, ControlError> {
         Self::bind_named(dir, BROWSER_SOCKET_NAME)
     }
+
+    /// Separate explicitly granted chat history endpoint. Host retains the DB lease.
+    pub fn bind_history(dir:&Path)->Result<Self,ControlError>{Self::bind_named(dir,HISTORY_SOCKET_NAME)}
 
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
@@ -274,4 +278,26 @@ pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Re
         crate::browser::validate_reply(request.sequence, &reply)?;
         Ok(reply)
     }).await.map_err(|_| ControlError::Timeout)?
+}
+
+// Bound untrusted I/O separately from the durable operation. After admission,
+// drain dispatch even if the client disconnects; a missing reply is uncertain.
+pub async fn history_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
+where F:FnOnce(u32,crate::history::Request)->Fut,Fut:Future<Output=crate::history::Reply>{
+    let uid=peer.uid();let mut stream=peer.0;
+    let request:crate::history::Request=timeout(SESSION_DEADLINE,crate::history::receive(&mut stream)).await.map_err(|_|ControlError::Timeout)??;
+    crate::history::validate_request(&request)?;
+    let reply=dispatch(uid,request.clone()).await;
+    crate::history::validate_reply(&request,&reply)?;
+    timeout(SESSION_DEADLINE,crate::history::send(&mut stream,&reply)).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn history_request(dir:&Path,request:crate::history::Request)->Result<crate::history::Reply,ControlError>{
+    crate::history::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(HISTORY_SOCKET_NAME);
+        check_socket(&path,uid)?;let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        crate::history::send(&mut stream,&request).await?;
+        let reply=crate::history::receive(&mut stream).await?;
+        crate::history::validate_reply(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
 }

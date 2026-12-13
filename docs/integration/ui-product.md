@@ -248,3 +248,19 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo test -p ai-persistence context_review_preserves_revision_and_never_assumes_idle
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db context_controls_keep_exact_session_and_revision
 ```
+
+
+## First dedicated local-owner history IPC
+- Reconciled #30 at `ef02dcd` via `4ab20df`: 15 paths including physical skills, connector bindings and credential broker; two exports/visibility overlaps reconciled.
+- Separate Linux `history-v1.sock`, private directory and both peers verified by kernel UID, explicit one-live-chat operator grant, existing exclusive Instance lease. No product application authentication or hostile same-UID isolation claimed. One request at a time; bound frames, version, operation, scope, payload and reply. No caller UID, arbitrary assistant write, delete, provider call or tool operation.
+- Read 4 messages plus lookahead; append user text through canonical transactional idempotent API, timestamp from host. A missing reply or unavailable write does not establish outcome; retry explicitly only with the same message ID and exact body. No automatic replay. Admitted dispatch drains before reply deadline or signal stop. Existing diagnostics unchanged. Stale history socket fails closed; no automatic unlink.
+- Foreground opt-in lab, not a multipurpose daemon. CLI client available; native composer integration and Windows/application authorization remain pending. No builds/tests/migrations/CI executed.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-history /absolute/private/data chat --confirm-local-owner
+# Other terminal, existing chat and explicit stable message id:
+printf 'hello' | cargo run -p ai-daemon -- lab-history-append /absolute/private/data chat msg-1 --confirm
+cargo run -p ai-daemon -- lab-history-read /absolute/private/data chat 0
+cargo test -p ai-ipc history::tests
+cargo test -p ai-daemon exact_grant_and_idempotent_append
+```
