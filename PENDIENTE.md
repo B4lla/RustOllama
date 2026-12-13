@@ -548,3 +548,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 dispatcher explícito de sockets por Ready/Stop/Absence en ambos extremos, presupuesto monotónico común y conexión de lane Stop. Pendiente servicio F01 que coordine planes y monitor concurrente.
 
 - [x] F23 deadline absoluto privado en cola StopExchange; no amplía TTL al desencolar. Regresión escrita.
+
+- [x] F23 propietario foreground Service de coordinador con Ready->pump->Report, monitor concurrente de ruta/journal/pairing, lane local acotada y guard de shutdown; Stop/Absence con listeners propios. Pendiente integración serve F01, múltiples relays/proofs y validación física.

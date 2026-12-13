@@ -215,6 +215,10 @@ impl RemoteStops {
         self.entries.iter().any(|e| matches!(e.intent, Intent::Stop { fence: expected, .. } if expected == fence))
     }
 
+    pub(crate) fn durable_for(&self, registry: &Registry) -> bool {
+        self.store.as_ref().is_some_and(|s| s.matches(registry.installation(), registry.coordinator_pin()))
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = Intent> + '_ {
         self.entries.iter().filter(|e| e.pending && !e.acknowledged).map(|e| e.intent)
     }
