@@ -30,6 +30,15 @@ fn attempt(intent: Intent) -> Result<Hash, Error> {
     ai_node_agent::inference_stop::attempt(intent).map_err(Error::Wire)
 }
 
+/// Sockets supplied by the reviewed local F01 control owner. The
+/// coordinator does not discover or dial an address selected by the peer.
+pub struct OperationSockets {
+    pub offer: TcpStream,
+    pub offer_route: Route,
+    pub operation: TcpStream,
+    pub operation_route: Route,
+}
+
 struct Entry {
     intent: Intent,
     node: Hash,
@@ -167,8 +176,14 @@ impl RemoteStops {
                 transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
                 self.ready_scope(registry, participant, challenge, now)?
             }
-            OfferPurpose::Stop => self.scope(registry, intent, challenge)?,
-            OfferPurpose::Absence => self.absence_scope(registry, intent, challenge)?,
+            OfferPurpose::Stop => {
+                transport.require_stopping(participant, now).map_err(Error::Lifecycle)?;
+                self.scope(registry, intent, challenge)?
+            }
+            OfferPurpose::Absence => {
+                transport.require_stopping(participant, now).map_err(Error::Lifecycle)?;
+                self.absence_scope(registry, intent, challenge)?
+            }
         };
         let ttl_ms = if purpose == OfferPurpose::Ready {
             let session = Session { peer: scope.worker_pin, epoch: scope.epoch };
@@ -387,6 +402,51 @@ impl RemoteStops {
         let absence = self.receive_absence(registry, intent, challenge, server, socket, route, timeout_ms).await?;
         let now = clock.now().map_err(|error| Error::Lifecycle(inference_transport::Error::Monitor(error)))?;
         recovery.absent(absence, now).map_err(Error::Lifecycle)
+    }
+
+    /// Deliver the offer and its exact Stop on separate reviewed sockets.
+    /// No retry, and no inferred absence on ACK. The original offer TTL
+    /// remains the upper bound for both exchanges.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deliver_live_stop(
+        &mut self, registry: &Registry, participant: Participant,
+        server: &Server, sockets: OperationSockets, ttl_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<(), Error> {
+        let scope = self.offer_challenge(registry, participant, OfferPurpose::Stop,
+            server, sockets.offer, sockets.offer_route, ttl_ms, clock, transport).await?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        if let Err(error) = transport.require_stopping(participant, now) {
+            self.offered.remove(&scope.challenge);
+            return Err(Error::Lifecycle(error));
+        }
+        let result = self.send(registry, stop_intent(participant), scope.challenge,
+            server, sockets.operation, sockets.operation_route, ttl_ms).await;
+        // A failed check/send must never leave an unused permit active.
+        self.offered.remove(&scope.challenge);
+        result
+    }
+
+    /// Collect the worker's immutable absence after independently
+    /// observed local cleanup. The ACK of a previous Stop is optional;
+    /// neither it nor the offer can release resources.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn collect_live_absence(
+        &mut self, registry: &Registry, participant: Participant,
+        server: &Server, sockets: OperationSockets, ttl_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<AbsenceProgress, Error> {
+        let scope = self.offer_challenge(registry, participant, OfferPurpose::Absence,
+            server, sockets.offer, sockets.offer_route, ttl_ms, clock, transport).await?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        if let Err(error) = transport.require_stopping(participant, now) {
+            self.offered.remove(&scope.challenge);
+            return Err(Error::Lifecycle(error));
+        }
+        let result = self.receive_live_absence(registry, stop_intent(participant), scope.challenge,
+            server, sockets.operation, sockets.operation_route, ttl_ms, clock, transport).await;
+        self.offered.remove(&scope.challenge);
+        result
     }
 
     /// Explicit attempt; failure keeps the stop pending, with no auto retry.

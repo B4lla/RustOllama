@@ -92,6 +92,11 @@ pub struct StopExchange {
     pub timeout_ms: u64,
 }
 
+/// The producer can queue at most one paired stop exchange. No task is spawned.
+pub fn stop_lane() -> (mpsc::Sender<StopExchange>, mpsc::Receiver<StopExchange>) {
+    mpsc::channel(1)
+}
+
 async fn stop_during_relay(
     store: &mut Store, identity: Identity, participant: Participant, client: &Client,
     mut incoming: mpsc::Receiver<StopExchange>, signal: oneshot::Sender<()>,
@@ -658,10 +663,11 @@ impl Worker {
         let mut floor = now;
         let (signal_tx, mut signal_rx) = oneshot::channel();
         let identity = self.identity;
+        let store = &mut self.store;
         let has_control = control.is_some();
-        let control_future = async {
+        let control_future = async move {
             match control {
-                Some((client, incoming)) => stop_during_relay(&mut self.store, identity, participant,
+                Some((client, incoming)) => stop_during_relay(store, identity, participant,
                     client, incoming, signal_tx).await,
                 None => std::future::pending::<Result<(), Error>>().await,
             }

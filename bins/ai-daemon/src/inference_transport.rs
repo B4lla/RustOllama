@@ -514,6 +514,21 @@ impl DaemonTransport {
         }))
     }
 
+    /// Only a live durable Stopping journal can authorize the managed
+    /// two-socket Stop/Absence exchange. A queued adapter intent alone is
+    /// insufficient. Recovery uses its separate stop-only owner.
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn require_stopping(&mut self, participant: Participant, now: u64) -> Result<(), Error> {
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.tick(now).map_err(Error::Journal)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        if view.phase != Phase::Stopping || !view.nodes.iter().any(|n| {
+            n.participant == participant && matches!(n.state, NodeState::Stopping | NodeState::Uncertain)
+        }) { return Err(Error::Binding); }
+        Ok(())
+    }
+
     /// Only authenticated, exact remote receipt ingestion calls these
     /// helpers. No Start is dispatched, and a stale/terminal node cannot
     /// be promoted by a late network response.

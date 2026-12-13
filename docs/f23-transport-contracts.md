@@ -370,3 +370,7 @@ La oferta Stop puede invalidar una oferta Ready aún no consumida en Worker (su 
 ## Stop concurrente al relay del worker
 
 Worker::run_published_relay_with_stop integra una lane control local acotada (mpsc de StopExchange con par de sockets revisados) junto al pump en el mismo propietario. Selecciona participante exacto, autentica oferta y guarda tombstone antes de ACK, autentica Stop con TTL restante y señal one-shot. Cierra pump antes de solicitar kill y drenar ACK acotado; error/cierre de lane es fail-closed, guard Drop conserva parada y reserva hasta ausencia. No espera mutex global ni duplica owner. El ACK acredita aceptación de señal, no kill/reap. No crea listeners ni elige rutas; el owner F01 aún debe entregar ambos sockets y monitorizar pairing/ruta. Vía anterior sigue disponible para cancelación externa. Sin ejecución ni compilación.
+
+## Composición de Stop y ausencia en coordinador
+
+RemoteStops::deliver_live_stop y collect_live_absence reciben dos sockets localmente revisados, ejecutan oferta y operación con el mismo TTL, requieren journal F20 Stopping y participante exacto antes de oferta y antes de operación; invalidan permiso restante al retornar. Un Stop ACK no acredita ausencia. Worker expone stop_lane de capacidad uno; el futuro de control toma sólo store e identidad, no el propietario entero. Falta servicio F01 que abra/acepte y empareje sockets, monitor concurrente del coordinador y recovery automático; no se ejecutan pruebas.
