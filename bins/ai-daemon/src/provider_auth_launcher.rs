@@ -6,17 +6,18 @@ use tokio::io::unix::AsyncFd;
 use ai_domain::EvidenceId;
 use ai_ipc::{control::ControlError,linux::{self,Listener},provider_auth::Step};
 use ai_persistence::{Instance,ProviderAccountKey};
-use ai_provider_gateway::{Scope,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
+use ai_provider_gateway::{AccountKey,Scope,credential_broker::host::{Service,StopRegistry},credential_vault::OsStore,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
     lifecycle::process::{self,cgroup,onboarding::{Host,Prepared,Registration}}};
 use crate::{canonical_onboarding::{Login,State},provider_auth_intents::{Endpoint,Intent,Confirmation}};
 const CONFIRM_MS:u64=20_000;
 const IO_MS:u64=2_000;
 #[derive(Debug)]
-pub enum Error{Io(io::Error),Socket(ControlError),Login(crate::canonical_onboarding::Error),Intent(crate::provider_auth_intents::Error),Denied}
+pub enum Error{Io(io::Error),Socket(ControlError),Login(crate::canonical_onboarding::Error),Intent(crate::provider_auth_intents::Error),Authority(crate::canonical_auth::Error),Registry(process::Error),Denied}
 impl From<io::Error> for Error{fn from(e:io::Error)->Self{Self::Io(e)}}
 impl From<ControlError> for Error{fn from(e:ControlError)->Self{Self::Socket(e)}}
 impl From<crate::canonical_onboarding::Error> for Error{fn from(e:crate::canonical_onboarding::Error)->Self{Self::Login(e)}}
 impl From<crate::provider_auth_intents::Error> for Error{fn from(e:crate::provider_auth_intents::Error)->Self{Self::Intent(e)}}
+impl From<crate::canonical_auth::Error> for Error{fn from(e:crate::canonical_auth::Error)->Self{Self::Authority(e)}}
 fn random_hex()->Result<String,Error>{
     let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|_|Error::Denied)?;
     Ok(bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
@@ -36,7 +37,7 @@ impl Terminal{
         if !file.is_terminal(){return Err(Error::Denied);}
         Ok(Self{fd:AsyncFd::new(file)?})
     }
-    async fn challenge(&mut self,description:&str,deadline:Duration)->Result<bool,Error>{
+    pub(crate) async fn challenge(&mut self,description:&str,deadline:Duration)->Result<bool,Error>{
         if deadline.is_zero(){return Ok(false);}
         let nonce=random_hex()?;
         let prompt=format!("\nRustOllama local authentication review\n{description}\nType {nonce} then Enter to approve; anything else denies.\n");
@@ -75,20 +76,35 @@ impl Confirmation for Approved{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Tick{Idle,RequestHandled,Denied,EffectCompleted}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum DriveOutcome{Paused,Published(ProviderAccountKey),Aborted}
+/// Independent central native registry access. The caller implements this
+/// with its existing authenticated registry. It is not a GUI reply, a plan
+/// label or the F18 deny-list; no default implementation fabricates proof.
+pub trait RegistrationAuthority{
+    fn stage(&mut self,registration:&Registration,now:u64)->Result<EvidenceId,process::Error>;
+    fn selection(&mut self,account:&AccountKey,scope:&Scope,staged:&EvidenceId,now:u64)->Result<SelectionReview,process::Error>;
+}
+fn effect_allowed(step:Step,confirmed:bool,broker_live:bool)->bool{
+    confirmed&&(broker_live||matches!(step,Step::Cancel|Step::Abort))
+}
 pub struct HostedLogin<'a,H:Host,S:AnchorStore>{
     // Drop listener first so no new requests while native state is released.
-    listener:Listener,endpoint:Endpoint<'a,H,S>,
+    listener:Listener,endpoint:Endpoint<'a,H,S>,db:&'a Instance,
+    credential_registry:Option<StopRegistry>,
 }
 impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
     /// Trusted reviewed configuration only; not a CLI that accepts arbitrary
     /// executables, account attestations or authority from the client.
     /// Bind the socket under the existing exclusive instance lease before
     /// launching the native child. Failure drops only our own listener.
-    pub async fn launch(db:&'a mut Instance,prepared:Prepared,scope:Scope,
+    pub async fn launch(db:&'a Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
         group:cgroup::Group,terminal:&mut Terminal,mut clock:impl FnMut()->u64)->Result<Self,Error>{
-        let dir=linux::checked_directory(db.instance_directory())?;
-        let attempt=random_hex()?;
+        Self::confirm_launch(&prepared,&scope,terminal,&mut clock).await?;
+        Self::launch_confirmed(db,prepared,scope,journal,store,decoder,authority,group,None,&mut clock).await
+    }
+    async fn confirm_launch(prepared:&Prepared,scope:&Scope,terminal:&mut Terminal,mut clock:impl FnMut()->u64)->Result<(),Error>{
         let now=clock();
         let review=prepared.review();
         let remaining=review.expires_ms.checked_sub(now).ok_or(Error::Denied)?;
@@ -97,10 +113,39 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
             review.account.account.as_str(),review.account.owner.as_str(),scope.workspace.as_str(),scope.conversation.as_str());
         if !terminal.challenge(&text,Duration::from_millis(remaining.min(CONFIRM_MS))).await?{return Err(Error::Denied);}
         let after=clock();if after<now||after>=review.expires_ms{return Err(Error::Denied);}
+        Ok(())
+    }
+    async fn launch_confirmed(db:&'a Instance,prepared:Prepared,scope:Scope,
+        journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
+        group:cgroup::Group,credential_registry:Option<StopRegistry>,mut clock:impl FnMut()->u64)->Result<Self,Error>{
+        let dir=linux::checked_directory(db.instance_directory())?;
+        let attempt=random_hex()?;
+        if clock()>=prepared.review().expires_ms{return Err(Error::Denied);}
         let listener=Listener::bind_provider_auth(&dir)?;
         let login=Login::launch(db,prepared,scope,journal,store,decoder,authority,group,true,&mut clock).await?;
         let endpoint=Endpoint::new(login,attempt,clock())?;
-        Ok(Self{listener,endpoint})
+        Ok(Self{listener,endpoint,db,credential_registry})
+    }
+    /// Product entrypoint: require the actual anchored F18 account gate
+    /// before launching, never enable a suspended or revoked broker here.
+    /// Caller supplies the broker retained by this exact leased instance.
+    pub async fn launch_product<B:OsStore>(db:&'a Instance,prepared:Prepared,scope:Scope,
+        journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
+        broker:&mut Service<B>,group:cgroup::Group,terminal:&mut Terminal,mut clock:impl FnMut()->u64)->Result<Self,Error>{
+        let before=clock();
+        crate::canonical_auth::scope(db,&prepared.review().account,&scope).await?;
+        crate::canonical_auth::check_native_broker(broker,&prepared.review().account,before).await?;
+        Self::confirm_launch(&prepared,&scope,terminal,&mut clock).await?;
+        let after=clock();
+        if after<before||after>=prepared.review().expires_ms{return Err(Error::Denied);}
+        // Consent may take up to 20 seconds. A pre-consent authority check
+        // does not authorize the native spawn after that wait.
+        crate::canonical_auth::scope(db,&prepared.review().account,&scope).await?;
+        crate::canonical_auth::check_native_broker(broker,&prepared.review().account,after).await?;
+        let current=clock();
+        if current<after||current>=prepared.review().expires_ms{return Err(Error::Denied);}
+        Self::launch_confirmed(db,prepared,scope,journal,store,decoder,authority,group,
+            Some(broker.stop_registry()),&mut clock).await
     }
     pub fn state(&self)->State{self.endpoint.state()}
     pub fn epoch(&self)->Option<&ProviderAccountKey>{self.endpoint.epoch()}
@@ -117,8 +162,10 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
     pub async fn review_pending(&mut self,terminal:&mut Terminal,mut clock:impl FnMut()->u64,
         register:impl FnOnce(&Registration,u64)->Result<EvidenceId,process::Error>,
         review:Option<&SelectionReview>)->Result<Tick,Error>{
-        let Some(intent)=self.endpoint.pending().cloned()else{return Ok(Tick::Idle);};
+        // Laboratory entry cannot execute an intent from a product host.
+        if self.credential_registry.is_some(){return Err(Error::Denied);}
         let now=clock();
+        let Some(intent)=self.endpoint.pending_at(now)?else{return Ok(Tick::Idle);};
         let remaining=intent.expires_ms().saturating_sub(now);
         if remaining==0{return Ok(Tick::Denied);}
         let description=format!("Account: {}\nAttempt: {}\nRevision: {}\nRequested step: {:?}",
@@ -134,10 +181,94 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
             Err(crate::provider_auth_intents::Error::Rejected) if !approved=>Ok(Tick::Denied),
             Err(e)=>Err(e.into())}
     }
+    /// Review one product intent. Re-read the broker after the human gesture
+    /// and obtain a fresh selection observation only for publication.
+    /// A failed gate consumes/denies the intent; cancellation/abort remain
+    /// available for cleanup. Registry and native host evidence are separate.
+    pub async fn review_product<B:OsStore>(&mut self,terminal:&mut Terminal,broker:&mut Service<B>,
+        registry:&mut impl RegistrationAuthority,mut clock:impl FnMut()->u64)->Result<Tick,Error>{
+        if !self.matches_broker(broker){return Err(Error::Denied);}
+        let now=clock();
+        let Some(intent)=self.endpoint.pending_at(now)?else{return Ok(Tick::Idle);};
+        let remaining=intent.expires_ms().saturating_sub(now);
+        let description=format!("Account: {}\nAttempt: {}\nRevision: {}\nRequested step: {:?}",
+            intent.account(),intent.attempt(),intent.revision(),intent.step());
+        let human=terminal.challenge(&description,Duration::from_millis(remaining.min(CONFIRM_MS))).await?;
+        let after=clock();
+        if after<now||after>=intent.expires_ms(){let _=self.endpoint.pending_at(after)?;return Ok(Tick::Denied);}
+        let live=if human&&!matches!(intent.step(),Step::Cancel|Step::Abort){
+            crate::canonical_auth::scope(self.db,self.endpoint.account_key(),self.endpoint.scope()).await.is_ok()
+                &&crate::canonical_auth::check_native_broker(broker,self.endpoint.account_key(),after).await.is_ok()
+        }else{false};
+        let mut approved=effect_allowed(intent.step(),human,live);
+        let mut selection=None;
+        if approved&&intent.step()==Step::PublishAccount{
+            let observed=clock();
+            let staged=self.endpoint.activated_receipt(observed)?;
+            match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),&staged,observed){
+                Ok(r)=>selection=Some(r),Err(_)=>approved=false,
+            }
+        }
+        // A registry selection is a separate observation and may take
+        // time. Revalidate both live scope and broker after it as well.
+        let observed=clock();
+        if observed<after||observed>=intent.expires_ms(){let _=self.endpoint.pending_at(observed)?;return Ok(Tick::Denied);}
+        if approved&&intent.step()==Step::PublishAccount{
+            approved=crate::canonical_auth::scope(self.db,self.endpoint.account_key(),self.endpoint.scope()).await.is_ok()
+                &&crate::canonical_auth::check_native_broker(broker,self.endpoint.account_key(),observed).await.is_ok();
+        }
+        let current=clock();
+        if current<observed||current>=intent.expires_ms(){let _=self.endpoint.pending_at(current)?;return Ok(Tick::Denied);}
+        let mut confirmation=Approved(approved.then_some(intent.clone()));
+        let result=self.endpoint.execute(&intent,&mut confirmation,IO_MS,&mut clock,
+            |r,now|registry.stage(r,now),selection.as_ref()).await;
+        match result{Ok(())=>Ok(Tick::EffectCompleted),
+            Err(crate::provider_auth_intents::Error::Rejected) if !approved=>Ok(Tick::Denied),
+            Err(e)=>Err(e.into())}
+    }
+    fn matches_broker<B:OsStore>(&self,broker:&Service<B>)->bool{
+        self.credential_registry.as_ref().is_some_and(|registry|registry.same_instance(&broker.stop_registry()))
+    }
+    /// Drive an explicitly launched endpoint with a bounded operator-owned
+    /// number of exchanges. No automatic intent or process retry. On error
+    /// or pause the caller retains this host and its native reconciliation
+    /// state; a Published/Aborted outcome is not physical sign-out.
+    pub async fn drive_product<B:OsStore>(&mut self,terminal:&mut Terminal,broker:&mut Service<B>,
+        registry:&mut impl RegistrationAuthority,max_ticks:u32,mut clock:impl FnMut()->u64)->Result<DriveOutcome,Error>{
+        if !self.matches_broker(broker)||!(1..=64).contains(&max_ticks){return Err(Error::Denied);}
+        for _ in 0..max_ticks{
+            match self.state(){
+                State::Published=>return Ok(DriveOutcome::Published(self.epoch().ok_or(Error::Denied)?.clone())),
+                State::Aborted=>return Ok(DriveOutcome::Aborted),
+                _=>{}
+            }
+            if self.endpoint.pending_at(clock())?.is_some(){
+                let _=self.review_product(terminal,broker,registry,&mut clock).await?;
+            }else{
+                let _=self.serve(1_000,&mut clock).await?;
+            }
+        }
+        match self.state(){
+            State::Published=>Ok(DriveOutcome::Published(self.epoch().ok_or(Error::Denied)?.clone())),
+            State::Aborted=>Ok(DriveOutcome::Aborted),
+            _=>Ok(DriveOutcome::Paused)
+        }
+    }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn unavailable_broker_denies_effects_but_preserves_cleanup(){
+        for step in [Step::Initialize,Step::CheckAccount,Step::StartLogin,Step::OpenBrowser,Step::Poll,Step::FinishNative,Step::PublishAccount]{
+            assert!(!effect_allowed(step,true,false));
+            assert!(!effect_allowed(step,false,true));
+            assert!(effect_allowed(step,true,true));
+        }
+        for step in [Step::Cancel,Step::Abort]{
+            assert!(effect_allowed(step,true,false));
+            assert!(!effect_allowed(step,false,false));
+        }
+    }
     #[test]fn terminal_answer_requires_exact_fresh_challenge(){
         assert!(exact_answer(b"abc\n","abc"));
         assert!(exact_answer(b"abc\r\n","abc"));

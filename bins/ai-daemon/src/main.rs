@@ -112,6 +112,8 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
+    if ai_daemon::product_credentials::run_cli(args).await? { return Ok(true); }
     #[cfg(all(windows, feature = "browser-session-lab"))]
     if args.first().is_some_and(|cmd|cmd == "lab-browser-owned") {
         use std::io::IsTerminal;
@@ -201,6 +203,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [] => print!("{HELP}"),
         [cmd] if cmd == "--help" => {
             print!("{HELP}");
+            #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
+            print!("{}", ai_daemon::product_credentials::CLI_HELP);
             #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
             print!("{}", claude_profiles::HELP);
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]

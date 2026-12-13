@@ -587,6 +587,12 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
         }
         Ok(v)
     }
+    /// Correlate final Ready with the exact independently staged receipt.
+    pub fn activated_receipt(&mut self, now:u64)->Result<EvidenceId,Error>{
+        self.activated_view(now)?;
+        self.journal.published_registration_receipt(self.store,&self.process.prepared.review.account)
+            .map_err(|_|Error::Review)?.ok_or(Error::Review)
+    }
     /// The non-clone receipt never leaves the owner until independently
     /// verified exit and both stores have recorded registration. Central
     /// authority must keep the account non-admissible until local publication.

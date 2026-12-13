@@ -158,7 +158,7 @@ pub use restore_audit::{MAX_RESTORE_AUDIT_ROWS, RestoreAudit};
 pub use run_sessions::RunSessionRef;
 pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new, FixtureSnapshotReceipt, LabBundleReceipt, review_fixture_snapshot, restore_reviewed_fixture, seal_reviewed_fixture_file, seal_versioned_fixture_file, review_sealed_fixture_file, review_versioned_fixture_file, restore_sealed_fixture_file, restore_versioned_fixture_file, export_versioned_fixture_bundle, review_versioned_fixture_bundle, restore_versioned_fixture_bundle};
+pub use storage::{NATIVE_REGISTRY_DIR,CURRENT_SCHEMA_VERSION, Instance, Status, restore_new, FixtureSnapshotReceipt, LabBundleReceipt, review_fixture_snapshot, restore_reviewed_fixture, seal_reviewed_fixture_file, seal_versioned_fixture_file, review_sealed_fixture_file, review_versioned_fixture_file, restore_sealed_fixture_file, restore_versioned_fixture_file, export_versioned_fixture_bundle, review_versioned_fixture_bundle, restore_versioned_fixture_bundle};
 #[cfg(target_os = "linux")]
 pub use storage::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, review_existing, review_marketplace_cache};
 #[cfg(target_os = "linux")]

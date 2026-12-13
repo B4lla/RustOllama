@@ -23,6 +23,8 @@ mod operations_capture;
 mod model_inventory;
 mod model_catalog_review;
 mod service_review;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+mod product_credentials_view;
 mod planning_review;
 mod browser_review;
 #[cfg(feature="local-resources")]
@@ -1582,10 +1584,16 @@ pub fn model_from_args() -> io::Result<Model> {
     model_from_startup_args(std::env::args_os().skip(1).collect())
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if product_credentials_dir.is_some() && provider_auth_ipc.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose credential inventory or authentication intent endpoint"));
+    }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     let (args, preferences_ipc) = preferences_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1602,6 +1610,15 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, schedule) = schedule_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
+    if offline_db.is_some() && product_credentials_dir.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "live provider IPC cannot be combined with an offline database lease"));
+    }
+    #[cfg(all(target_os="linux",feature="offline-db",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    if offline_db.is_some() && provider_auth_ipc.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "live provider IPC cannot be combined with an offline database lease"));
+    }
     let (args, browser_review) = browser_review::split_startup_args(args)?;
     let (args, planning_review) = service_review::split_planning_args(args)?;
     let (args, service_review) = service_review::split_startup_args(args)?;
@@ -1629,6 +1646,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
         model.diagnostic.configure_inventory(request);
     }
     if let Some(config)=service_review{model.service_review.configure(config);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1871,6 +1890,42 @@ mod integrated_startup_tests {
         assert!(!root.join("missing-store").exists());
         assert!(!root.join("missing-ipc").exists());
         assert!(!root.join("manifest").exists());
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]
+    fn live_credentials_mode_suppresses_synthetic_provider_controls()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let instance=root.join("missing-instance");
+        let args=vec![root.as_os_str().to_owned(),OsString::from("--product-credentials-dir"),
+            instance.clone().into_os_string()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        model.rebuild_providers();
+        assert!(model.provider_controls().is_empty());
+        assert!(model.display.rows.is_empty());
+        assert!(model.diagnostic_visible());
+        assert!(!model.diagnostic_controls().is_empty());
+        assert!(!instance.exists());
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
+    #[test]
+    fn live_provider_modes_reject_offline_database_before_io()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("missing-root");
+        let instance=dir.path().join("missing-instance");
+        for flag in ["--product-credentials-dir","--provider-auth-dir"]{
+            let args=vec![root.clone().into_os_string(),OsString::from("--offline-db"),
+                instance.clone().into_os_string(),OsString::from("workspace"),OsString::from("chat"),
+                OsString::from("0"),OsString::from(flag),instance.clone().into_os_string()];
+            let Err(error)=model_from_startup_args(args)else{panic!("competing database mode accepted");};
+            assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("offline database lease"));
+        }
+        assert!(!root.exists()&&!instance.exists());
         Ok(())
     }
     #[test]

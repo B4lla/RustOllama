@@ -80,12 +80,12 @@ fn validate_codex_view(v:&View,r:&SelectionReview,now:u64)->Result<()>{
 }
 /// Call after the existing JournalLogin.finish and independent registry
 /// readback complete. Unpublished/staged/uncertain enrollment cannot bind F01.
-pub async fn register_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
+pub async fn register_codex(db:&Instance,journal:&Journal,store:&mut impl AnchorStore,
     review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
     let v=codex_review(journal,store,review,now)?;
     register_codex_view(db,&v,review,expected_epoch,now).await
 }
-pub(super) async fn register_codex_view(db:&mut Instance,v:&View,review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
+pub(super) async fn register_codex_view(db:&Instance,v:&View,review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
     validate_codex_view(v,review,now)?;
     let key=&review.snapshot.key;
     let uid=scope(db,key,&review.scope).await?;
@@ -122,7 +122,7 @@ pub async fn reconnect_codex(db:&Instance,journal:&Journal,store:&mut impl Ancho
 /// Fence canonical admission first, then the native journal. If the second
 /// publication fails the F01 epoch stays revoked. Exact review can reconcile
 /// a still-unpublished native fence, never restore the account to live.
-async fn fence_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
+async fn fence_codex(db:&Instance,journal:&Journal,store:&mut impl AnchorStore,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool)->Result<bool>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=owner(db,key).await?;
@@ -140,27 +140,107 @@ async fn fence_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorSto
     Ok(already)
 }
 /// Local native journal fence, retained for the isolated laboratory host.
-pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+pub async fn revoke_codex(db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)->Result<()>{
     let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
     if !already{journal.commit_revoke(store,now,key,generation,true,evidence)?;}
     Ok(())
 }
+// Always attempt emergency delivery even when durable revocation fails:
+// verify() can itself queue emergency stops before returning an error.
+async fn revoke_and_deliver<B:ai_provider_gateway::credential_vault::OsStore>(
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,now:u64,key:&AccountKey)
+    ->std::result::Result<Vec<ai_provider_gateway::credential_broker::Grant>,ai_provider_gateway::credential_broker::host::Error>{
+    let revoked=broker.revoke_account(now,key).await;
+    finish_revocation(revoked,||broker.deliver_registered_stops())
+}
+fn finish_revocation<T,E>(revoked:std::result::Result<T,E>,deliver:impl FnOnce()->std::result::Result<(),E>)
+    ->std::result::Result<T,E>{
+    let delivered=deliver();
+    match (revoked,delivered){(Ok(value),Ok(()))=>Ok(value),(Err(e),_)|(_,Err(e))=>Err(e)}
+}
 /// Principal-wide product revocation: exact current epoch first; then
 /// attempt BOTH durable native/broker fences, including supervisor stops.
 /// No rollback to a live account if either publication is uncertain.
 pub async fn revoke_codex_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
-    db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
     broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
     let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
-    let stops=broker.revoke_account(now,key).await;
+    let stops=revoke_and_deliver(broker,now,key).await;
     let native=if already{Ok(())}else{journal.commit_revoke(store,now,key,generation,true,evidence).map(|_|())};
     match (stops,native){
         (Ok(stops),Ok(()))=>Ok(stops),
         (b,n)=>Err(Error::PartialRevocation{broker_fenced:b.is_ok(),journal_fenced:n.is_ok()})
     }
+}
+/// Stop-only recovery of an uncertain native slot. No path to Ready.
+/// The independent source must verify worker exit and resolved effects
+/// after the principal-wide broker fence, not before it.
+pub trait UncertainRecoverySource {
+    fn review(&mut self,key:&AccountKey,generation:u64,
+        anchor:ai_provider_gateway::codex::checkpoint::Anchor,now:u64)
+        ->Result<ai_provider_gateway::codex::profile_journal::ReconcileReview>;
+}
+pub async fn reconcile_uncertain_codex<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    key:&AccountKey,epoch:Option<&ProviderAccountKey>,source:&mut impl UncertainRecoverySource,
+    confirmed:bool,mut clock:impl FnMut()->u64)->Result<()>{
+    if !confirmed||key.provider.as_str()!="codex"{return Err(Error::Mismatch);}
+    let uid=owner(db,key).await?;
+    let anchor=journal.require_published(store)?;
+    let v=journal.view(key)?.ok_or(Error::Mismatch)?;
+    if v.status!=Status::Uncertain{return Err(Error::Mismatch);}
+    let now=clock();
+    // Fresh onboarding slots may not yet have a canonical epoch. Never
+    // silently treat an existing account as an unpublished onboarding.
+    let first=ProviderAccountKey{id:key.account.as_str().into(),epoch:1};
+    match epoch{
+        Some(e)=>{
+            if e.id!=first.id||!db.is_latest_provider_epoch(uid,e).await?{return Err(Error::Mismatch);}
+            let row=match_codex(db,uid,key,e,&v,v.generation).await?;
+            if row.bound_ms>now||row.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
+            if row.revoked_ms.is_none(){db.revoke_provider_account(uid,e,now).await?;}
+        }
+        None=>{if db.provider_account(uid,&first).await?.is_some(){return Err(Error::Mismatch);}}
+    }
+    let stops=revoke_and_deliver(broker,now,key).await.map_err(Error::Broker)?;
+    // Stop signals are not proof of process exit. Do not discard them and
+    // reconcile in the same call; supervisor must resolve them first.
+    if !stops.is_empty(){return Err(Error::Mismatch);}
+    let before=clock();if before<now{return Err(Error::Mismatch);}
+    let inventory=broker.account_inventory(before,key,0).await.map_err(Error::Broker)?;
+    if inventory.account!=*key||!inventory.revoked||broker.dispatch_held(){return Err(Error::Mismatch);}
+    let revisions=broker.revisions();
+    let review=source.review(key,v.generation,anchor,before)?;
+    let observed=clock();
+    if !recovery_window(before,observed)||review.account!=*key||review.generation!=v.generation{
+        return Err(Error::Mismatch);
+    }
+    // The independent review may outlive authority changes. Recheck the
+    // canonical fence and both broker anchors before publishing a terminal
+    // native state; never treat an old review as authority for a new epoch.
+    match epoch{
+        Some(e)=>{
+            let row=match_codex(db,uid,key,e,&v,v.generation).await?;
+            if !db.is_latest_provider_epoch(uid,e).await?||row.revoked_ms.is_none_or(|at|at>observed){
+                return Err(Error::Mismatch);
+            }
+        }
+        None=>{if db.provider_account(uid,&first).await?.is_some(){return Err(Error::Mismatch);}}
+    }
+    let inventory=broker.account_inventory(observed,key,0).await.map_err(Error::Broker)?;
+    let after=clock();
+    if after<observed||!recovery_window(before,after)||inventory.account!=*key||!inventory.revoked
+        ||broker.dispatch_held()||broker.revisions()!=revisions
+        ||journal.require_published(store)?!=anchor{return Err(Error::Mismatch);}
+    journal.commit_reconcile(store,after,&review)?;
+    Ok(())
+}
+fn recovery_window(start:u64,end:u64)->bool{
+    end.checked_sub(start).is_some_and(|elapsed|elapsed<30_000)
 }
 /// Read actual anchored central authority without accessing secret bytes.
 /// An allowed result is only a deny-list/availability gate, not evidence
@@ -206,31 +286,52 @@ pub async fn logout_codex_with_broker<B:ai_provider_gateway::credential_vault::O
 /// Claude login is human-driven in its isolated native profile. The existing
 /// Authority must independently verify official login and no extra charge.
 /// Do not infer identity or entitlement from CLI text.
-pub async fn register_claude(db:&mut Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+pub async fn register_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
     expected_epoch:u64,now:u64,confirmed:bool)->Result<ProviderAccountKey>{
+    register_claude_at(db,key,requested_scope,authority,expected_epoch,||now,now,confirmed).await
+}
+/// Native leases use the platform's monotonic clock; persisted account
+/// epochs use the canonical host's wall clock. Do not compare the two.
+pub async fn register_claude_at(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+    expected_epoch:u64,native_clock:impl FnOnce()->u64,storage_now:u64,confirmed:bool)->Result<ProviderAccountKey>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=scope(db,key,requested_scope).await?;
     let o=authority.current(key,requested_scope)?;
     if &o.verified.account.key!=key||&o.verified.account.scope!=requested_scope{return Err(Error::Mismatch);}
-    let _pin=Pin::new(o.clone(),now)?;
-    Ok(db.record_native_provider_account(uid,key.account.as_str(),ProviderKind::Claude,expected_epoch,claude_proof(&o)?,now).await?)
+    let _pin=Pin::new(o.clone(),native_clock())?;
+    Ok(db.record_native_provider_account(uid,key.account.as_str(),ProviderKind::Claude,expected_epoch,claude_proof(&o)?,storage_now).await?)
 }
 /// Fresh native Claude observation and canonical account epoch are both
 /// required before admission/reconnect. This does not start the native UI.
 pub async fn review_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
     epoch:&ProviderAccountKey,now:u64)->Result<(Pin,AccountObservation)>{
-    let uid=scope(db,key,requested_scope).await?;
-    if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
+    review_claude_at(db,key,requested_scope,authority,epoch,||now,now).await
+}
+pub async fn review_claude_at(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+    epoch:&ProviderAccountKey,native_clock:impl FnOnce()->u64,storage_now:u64)->Result<(Pin,AccountObservation)>{
     let o=authority.current(key,requested_scope)?;
     if &o.verified.account.key!=key||&o.verified.account.scope!=requested_scope{return Err(Error::Mismatch);}
-    let pin=Pin::new(o.clone(),now)?;
-    let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(&o)?).await?.ok_or(Error::Mismatch)?;
-    if a.revoked_ms.is_some()||a.bound_ms>now{return Err(Error::Mismatch);}Ok((pin,o))
+    let pin=Pin::new(o.clone(),native_clock())?;
+    check_claude_epoch(db,epoch,&o,storage_now).await?;
+    Ok((pin,o))
+}
+/// Exact current canonical epoch and live scope, without reading secrets
+/// or extending the native lease. This also fences superseded live epochs.
+pub(super) async fn check_claude_epoch(db:&Instance,epoch:&ProviderAccountKey,
+    previous:&AccountObservation,storage_now:u64)->Result<()>{
+    let key=&previous.verified.account.key;
+    let uid=scope(db,key,&previous.verified.account.scope).await?;
+    if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
+    let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(previous)?).await?.ok_or(Error::Mismatch)?;
+    if !db.is_latest_provider_epoch(uid,epoch).await?||a.revoked_ms.is_some()||a.bound_ms>storage_now{
+        return Err(Error::Mismatch);
+    }
+    Ok(())
 }
 /// A previously reviewed native observation identifies the exact epoch even
 /// when login has expired. Local fence only: supervisor stop and native
 /// logout still require independent confirmation and cleanup.
-pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)->Result<()>{
+pub async fn revoke_claude(db:&Instance,epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)->Result<()>{
     if !confirmed{return Err(Error::Mismatch);}
     let key=&previous.verified.account.key;let uid=owner(db,key).await?;
     if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
@@ -242,17 +343,34 @@ pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&
 /// Principal-wide Claude denial and stop signals, not native sign-out.
 /// Local epoch stays revoked if broker persistence fails.
 pub async fn revoke_claude_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
-    db:&mut Instance,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    db:&Instance,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
     epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
     revoke_claude(db,epoch,previous,now,confirmed).await?;
-    broker.revoke_account(now,&previous.verified.account.key).await.map_err(Error::Broker)
+    revoke_and_deliver(broker,now,&previous.verified.account.key).await.map_err(Error::Broker)
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     use ai_domain::OwnerId;
     use ai_provider_gateway::{ProviderId,AccountId};
+    #[test]
+    fn revocation_always_attempts_stop_delivery_and_preserves_first_error(){
+        let mut calls=0;
+        let result=finish_revocation(Err::<(),_>("fence"),||{calls+=1;Err("stop")});
+        assert_eq!(result,Err("fence"));
+        assert_eq!(calls,1);
+        assert_eq!(finish_revocation(Ok(7),||Err("stop")),Err("stop"));
+        assert_eq!(finish_revocation(Ok(7),||Ok::<(),&str>(())),Ok(7));
+    }
+    #[test]
+    fn recovery_window_rejects_regression_and_expiry(){
+        assert!(!recovery_window(100,99));
+        assert!(recovery_window(100,100));
+        assert!(recovery_window(100,30_099));
+        assert!(!recovery_window(100,30_100));
+        assert!(recovery_window(u64::MAX-1,u64::MAX));
+    }
     #[test]
     fn native_proof_is_account_generation_and_provider_specific()->std::result::Result<(),Box<dyn std::error::Error>>{
         let key=AccountKey{owner:OwnerId::parse("owner")?,provider:ProviderId::parse("codex")?,account:AccountId::parse("a")?};

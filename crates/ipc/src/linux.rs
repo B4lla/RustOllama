@@ -18,6 +18,7 @@ pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const HISTORY_SOCKET_NAME: &str = "history-v1.sock";
 pub const PREFERENCES_SOCKET_NAME: &str = "preferences-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
+pub const PRODUCT_CREDENTIALS_SOCKET_NAME: &str = "product-credentials-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -79,8 +80,17 @@ fn check_socket(path: &Path, uid: u32) -> Result<fs::Metadata, ControlError> {
 /// A live, inaccessible, timed-out or replaced endpoint is never removed.
 /// As for bind, hostile concurrent changes by the same UID are out of scope.
 pub async fn remove_abandoned_socket(dir: &Path) -> Result<bool, ControlError> {
+    remove_abandoned_named(dir,SOCKET_NAME).await
+}
+
+/// Explicit offline recovery of the read-only credential inventory socket.
+/// Caller must retain the canonical instance lease and verify local owner.
+pub async fn remove_abandoned_product_credentials_socket(dir:&Path)->Result<bool,ControlError>{
+    remove_abandoned_named(dir,PRODUCT_CREDENTIALS_SOCKET_NAME).await
+}
+async fn remove_abandoned_named(dir:&Path,name:&'static str)->Result<bool,ControlError>{
     let uid = local_uid()?;
-    let path = checked_directory(dir)?.join(SOCKET_NAME);
+    let path = checked_directory(dir)?.join(name);
     let before = match fs::symlink_metadata(&path) {
         Ok(_) => check_socket(&path, uid)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -149,6 +159,11 @@ impl Listener {
     /// Separate endpoint; only inert intents and redacted status.
     pub fn bind_provider_auth(dir: &Path) -> Result<Self, ControlError> {
         Self::bind_named(dir, PROVIDER_AUTH_SOCKET_NAME)
+    }
+
+    /// Separate read-only credential status and account inventory endpoint.
+    pub fn bind_product_credentials(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,PRODUCT_CREDENTIALS_SOCKET_NAME)
     }
 
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
@@ -353,5 +368,35 @@ pub async fn provider_auth_request(dir:&Path,request:crate::provider_auth::Reque
         control::send(&mut stream,&request).await?;
         let reply=control::receive(&mut stream).await?;
         crate::provider_auth::validate_reply(request.sequence,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+/// One bounded authenticated credential inventory exchange. The dispatch
+/// callback may read metadata only; no journal write or approval is allowed.
+pub async fn product_credentials_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
+where F:FnOnce(u32,crate::product_credentials::Request)->Fut,
+      Fut:Future<Output=crate::product_credentials::Reply>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::product_credentials::Request=control::receive(&mut stream).await?;
+        crate::product_credentials::validate_request(&request)?;
+        let reply=dispatch(uid,request.clone()).await;
+        crate::product_credentials::validate_reply(&request,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn product_credentials_request(dir:&Path,request:crate::product_credentials::Request)
+    ->Result<crate::product_credentials::Reply,ControlError>{
+    crate::product_credentials::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;
+        let path=checked_directory(dir)?.join(PRODUCT_CREDENTIALS_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;
+        verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::product_credentials::validate_reply(&request,&reply)?;
+        Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }

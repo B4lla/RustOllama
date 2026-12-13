@@ -51,7 +51,7 @@ async fn checked(db:&Instance,uid:u32,r:&Review<'_>,now:u64)->Result<()>{
     let provider=match selection.account.provider.as_str(){"codex"=>ProviderKind::Codex,"claude"=>ProviderKind::Claude,_=>return Err(Error::Mismatch)};
     let account=db.provider_account(uid,r.account).await?.ok_or(Error::Mismatch)?;
     if account.provider!=provider||account.billing!=BillingKind::Subscription||account.revoked_ms.is_some()
-        ||account.bound_ms>now{return Err(Error::Mismatch);}
+        ||account.bound_ms>now||!db.is_latest_provider_epoch(uid,r.account).await?{return Err(Error::Mismatch);}
     Ok(())
 }
 /// Record a fresh negotiation only after the trusted host has independently

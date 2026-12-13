@@ -517,7 +517,8 @@ pub(super) async fn restore_ledger_review(root:&Root,scope:&Scope,candidate:&Pat
         count+=1;if count>512||meta.len()==0||meta.len()>MAX_SEALED{return Err("restore inventory limit".into());}
         let raw=archive_read(&item.path(),MAX_SEALED)?;
         if raw.len() as u64!=meta.len(){return Err("restore candidate changed".into());}
-        if found.insert(id.to_owned(),(name,meta.len(),archive_hash(&raw),union.contains_key(id))).is_some(){
+        let blocked=union.contains_key(id);
+        if found.insert(id.to_owned(),(name,meta.len(),archive_hash(&raw),blocked)).is_some(){
             return Err("duplicate restore result ID".into());
         }
     }

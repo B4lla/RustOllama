@@ -2325,7 +2325,7 @@ mod global_search_view_tests{
         assert!(apply(&mut v,WorkspaceCommand::GotoDraft));
         assert!(key(&mut v,Key::Paste("3")));assert!(key(&mut v,Key::Enter));
         assert!(v.display().rows.iter().any(|r|r.code.as_ref().is_some_and(|c|c.spans.iter().any(|s|s.kind==crate::CodeKind::Keyword&&s.text=="true"))));
-        assert!(key(&mut v,Key::End));assert!(key(&mut v,Key::Paste(" ")));
+        assert!(key(&mut v,Key::Move(crate::input::Motion::End,false)));assert!(key(&mut v,Key::Paste(" ")));
         assert_eq!(v.code_draft().and_then(Draft::code_language),Some(crate::code_view::Language::Json));
         assert_eq!(std::fs::read_to_string(root.join("z.json"))?,text);Ok(())
     }

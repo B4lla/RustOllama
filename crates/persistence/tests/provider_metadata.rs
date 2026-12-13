@@ -181,3 +181,61 @@ async fn native_account_binding_replays_exactly_but_cannot_resurrect()->TestResu
     assert!(!db.is_latest_provider_epoch(UID,&ProviderAccountKey{id:"missing".into(),epoch:1}).await?);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn native_account_publication_uses_shared_instance_without_second_lease()->TestResult{
+    let (dir,db)=fixture().await?;
+    let db=std::sync::Arc::new(db);
+    let read=db.clone();
+    let proof=[17;32];
+    let account=db.record_native_provider_account(UID,"shared-native",ProviderKind::Codex,0,proof,105).await?;
+    let row=read.match_native_provider_account(UID,&account,ProviderKind::Codex,proof).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(row.revoked_ms,None);
+    assert!(Instance::open(dir.path()).await.is_err());
+    read.revoke_provider_account(UID,&account,106).await?;
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(106));
+    drop(read);
+    let db=std::sync::Arc::try_unwrap(db).map_err(|_|StoreError::Integrity)?;
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn native_registration_directory_blocks_fixture_backup_even_before_epoch_exists()->TestResult{
+    let (dir,db)=fixture().await?;
+    std::fs::create_dir(dir.path().join(ai_persistence::NATIVE_REGISTRY_DIR))?;
+    let target=tempfile::tempdir()?;
+    assert!(db.backup(&target.path().join("fixture.sqlite")).await.is_err());
+    db.close().await;
+    assert!(Instance::backup_preflight(dir.path()).await?.fixture_blocked);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_preserves_historical_usage_but_never_rebinds_old_session()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let session=SessionId::parse("s")?;
+    let other=SessionId::parse("other")?;
+    let run=RunId::parse("run")?;
+    let old=db.record_native_provider_account(UID,"native",ProviderKind::Codex,0,[21;32],105).await?;
+    db.append_provider_capability(UID,&old,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&old,1,"old-thread",107).await?;
+    db.bind_provider_turn(UID,&session,&run,&old,1,"old-turn",108).await?;
+    assert!(db.record_native_provider_account(UID,"native",ProviderKind::Codex,1,[22;32],109).await.is_err());
+    db.revoke_provider_account(UID,&old,110).await?;
+    let new=db.record_native_provider_account(UID,"native",ProviderKind::Codex,1,[22;32],111).await?;
+    db.append_provider_capability(UID,&new,0,&capability(),112).await?;
+    assert!(!db.is_latest_provider_epoch(UID,&old).await?);
+    assert!(db.current_provider_capability(UID,&old,113).await?.is_none());
+    assert!(db.bind_provider_session(UID,&other,&old,1,"stale-thread",113).await.is_err());
+    assert!(db.bind_provider_session(UID,&session,&new,1,"new-thread",113).await.is_err());
+    db.bind_provider_session(UID,&other,&new,1,"new-thread",113).await?;
+    add_run(&mut db,"later-run",114).await?;
+    let later=RunId::parse("later-run")?;
+    assert!(db.bind_provider_turn(UID,&session,&later,&old,1,"later-turn",115).await.is_err());
+    assert!(db.bind_provider_turn(UID,&session,&later,&new,1,"later-turn",115).await.is_err());
+    let d=UsageDraft{metric:UsageMetric::Input,observation:TokenObservation::Measured(5),evidence_ref:"late-evidence".into()};
+    assert_eq!(db.append_provider_usage_batch(UID,&session,&run,0,&[d],116).await?,1);
+    assert_eq!(db.inspect_provider_session(UID,&session,117).await?.ok_or(StoreError::Integrity)?.state,ProviderSessionState::AccountRevoked);
+    assert_eq!(db.read_provider_binding(UID,&session).await?.ok_or(StoreError::Integrity)?.account,old);
+    db.close().await;Ok(())
+}

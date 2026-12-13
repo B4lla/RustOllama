@@ -9,7 +9,7 @@ use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::
     host::{Platform,PreparedHost},journal::{self,Journal},
     native::catalog::{self,Catalog},observed::ObservedHost,
 }};
-use std::{future::Future,path::Path,time::Duration};
+use std::{future::Future,path::Path,sync::Arc,time::Duration};
 use tokio::time::{Instant,MissedTickBehavior,interval};
 
 const TICK:Duration=Duration::from_millis(20);
@@ -33,7 +33,7 @@ pub struct Request{
 /// privileged cleanup. A drop is not a release proof.
 pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>{
     endpoint:Endpoint<NativeHost<P,A>,B,C>,
-    instance:Instance,
+    instance:Arc<Instance>,
     stopping:bool,
 }
 impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Service<P,A,B,C>{
@@ -46,10 +46,11 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
         let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
         let instance=Instance::open(&dir).await.map_err(Error::Store)?;
-        Self::open_instance(dir.as_path(),uid,instance,request,platform,authority,observer,broker,admission).await
+        Self::open_instance(dir.as_path(),uid,Arc::new(instance),request,platform,authority,observer,broker,admission).await
     }
-    async fn open_instance(dir:&Path,uid:u32,instance:Instance,request:Request,platform:P,authority:A,
+    async fn open_instance(dir:&Path,uid:u32,instance:Arc<Instance>,request:Request,platform:P,authority:A,
         observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        if instance.instance_directory()!=dir{return Err(Error::Directory);}
         let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
         if owner!=request.scope.owner{return Err(Error::Owner);}
         // F01 is the canonical live project/conversation catalog. Never
@@ -164,7 +165,9 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         if !self.stopping||!self.quiescent(){return Err(self);}
         let Self{endpoint,instance,..}=self;
         drop(endpoint);
-        instance.close().await;
+        // A shared product lease belongs to the broker/recovery owner too.
+        // Never close its pool or release its lock from this service.
+        if let Ok(instance)=Arc::try_unwrap(instance){instance.close().await;}
         Ok(())
     }
 }
@@ -287,6 +290,7 @@ pub mod canonical {
     use crate::canonical_auth;
     use ai_persistence::ProviderAccountKey;
     use authorization::{AccountObservation,Pin};
+    use ai_provider_gateway::{credential_broker::host::{Clock,SystemClock,Service as CredentialService,StopRegistry},credential_vault::OsStore};
     #[derive(Debug)]
     pub enum CanonicalError{Service(Error),Auth(canonical_auth::Error)}
     /// Every native authority read must match the initial canonical pin.
@@ -303,37 +307,132 @@ pub mod canonical {
         service:Service<P,PinnedAuthority<A>,B,C>,
         epoch:ProviderAccountKey,
         previous:AccountObservation,
+        credential_registry:Option<StopRegistry>,
+        last_storage_ms:u64,
     }
     impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> CanonicalService<P,A,B,C>{
-        pub async fn open(dir:&Path,request:Request,epoch:ProviderAccountKey,platform:P,mut authority:A,
+        pub async fn open(dir:&Path,request:Request,epoch:ProviderAccountKey,platform:P,authority:A,
             observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,CanonicalError>{
             let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|CanonicalError::Service(Error::Directory))?;
             let uid=ai_ipc::linux::local_uid().map_err(|_|CanonicalError::Service(Error::Owner))?;
             let instance=Instance::open(&dir).await.map_err(|e|CanonicalError::Service(Error::Store(e)))?;
+            Self::open_leased(dir.as_path(),uid,Arc::new(instance),request,epoch,platform,authority,observer,broker,admission,None).await
+        }
+        /// Product composition on the SAME retained instance returned by
+        /// attach_credential_host. The trusted caller must pass its broker,
+        /// not another principal/installation's service. No second open.
+        pub async fn open_shared<V:OsStore>(instance:Arc<Instance>,request:Request,epoch:ProviderAccountKey,platform:P,authority:A,
+            observer:Box<dyn config_review::Observer>,broker:B,admission:C,credentials:&mut CredentialService<V>)->Result<Self,CanonicalError>{
+            let dir=ai_ipc::linux::checked_directory(instance.instance_directory()).map_err(|_|CanonicalError::Service(Error::Directory))?;
+            let uid=ai_ipc::linux::local_uid().map_err(|_|CanonicalError::Service(Error::Owner))?;
             let key=AccountKey{owner:request.scope.owner.clone(),
                 provider:ProviderId::parse("claude").map_err(|_|CanonicalError::Service(Error::Owner))?,
                 account:request.account.clone()};
-            let (pin,previous)=canonical_auth::review_claude(&instance,&key,&request.scope,&mut authority,&epoch,platform.now_ms())
-                .await.map_err(CanonicalError::Auth)?;
-            let service=Service::open_instance(dir.as_path(),uid,instance,request,platform,
-                PinnedAuthority{inner:authority,pin},observer,broker,admission).await.map_err(CanonicalError::Service)?;
-            Ok(Self{service,epoch,previous})
+            canonical_auth::scope(&instance,&key,&request.scope).await.map_err(CanonicalError::Auth)?;
+            canonical_auth::check_native_broker(credentials,&key,Self::storage_now()?).await.map_err(CanonicalError::Auth)?;
+            Self::open_leased(dir.as_path(),uid,instance,request,epoch,platform,authority,observer,broker,admission,Some(credentials.stop_registry())).await
         }
-        /// Trusted caller drives the original bounded service lifecycle.
-        pub fn service_mut(&mut self)->&mut Service<P,PinnedAuthority<A>,B,C>{&mut self.service}
-        /// Stop admission even if storage returns an uncertain error. Never
-        /// report physical sign-out: drain/exit/native logout are separate.
+        async fn open_leased(dir:&Path,uid:u32,instance:Arc<Instance>,request:Request,epoch:ProviderAccountKey,platform:P,mut authority:A,
+            observer:Box<dyn config_review::Observer>,broker:B,admission:C,credential_registry:Option<StopRegistry>)->Result<Self,CanonicalError>{
+            let key=AccountKey{owner:request.scope.owner.clone(),
+                provider:ProviderId::parse("claude").map_err(|_|CanonicalError::Service(Error::Owner))?,
+                account:request.account.clone()};
+            let now=Self::storage_now()?;
+            let (pin,previous)=canonical_auth::review_claude_at(&instance,&key,&request.scope,&mut authority,&epoch,||platform.now_ms(),now)
+                .await.map_err(CanonicalError::Auth)?;
+            let service=Service::open_instance(dir,uid,instance,request,platform,
+                PinnedAuthority{inner:authority,pin},observer,broker,admission).await.map_err(CanonicalError::Service)?;
+            Ok(Self{service,epoch,previous,credential_registry,last_storage_ms:now})
+        }
+        fn storage_now()->Result<u64,CanonicalError>{
+            SystemClock.now_ms().map_err(|_|CanonicalError::Service(Error::Clock))
+        }
+        async fn check_epoch(&mut self)->Result<(),CanonicalError>{
+            if self.service.stopping(){return Err(CanonicalError::Service(Error::Unresolved));}
+            let now=Self::storage_now()?;
+            if now<self.last_storage_ms{return Err(CanonicalError::Service(Error::Clock));}
+            canonical_auth::check_claude_epoch(&self.service.instance,&self.epoch,&self.previous,now)
+                .await.map_err(CanonicalError::Auth)?;
+            let after=Self::storage_now()?;
+            if after<now{return Err(CanonicalError::Service(Error::Clock));}
+            self.last_storage_ms=after;
+            Ok(())
+        }
+        fn deny<T>(&mut self,error:CanonicalError)->Result<T,CanonicalError>{
+            let _=self.service.stop_admission();
+            Err(error)
+        }
+        async fn guard_local(&mut self)->Result<(),CanonicalError>{
+            if self.credential_registry.is_some(){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if let Err(e)=self.check_epoch().await{return self.deny(e);}
+            Ok(())
+        }
+        fn matches_broker<V:OsStore>(&self,credentials:&CredentialService<V>)->bool{
+            self.credential_registry.as_ref().is_some_and(|registry|registry.same_instance(&credentials.stop_registry()))
+        }
+        async fn guard_shared<V:OsStore>(&mut self,credentials:&mut CredentialService<V>)->Result<(),CanonicalError>{
+            if !self.matches_broker(credentials){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if let Err(e)=self.check_epoch().await{return self.deny(e);}
+            let now=match Self::storage_now(){Ok(now) if now>=self.last_storage_ms=>now,
+                _=>return self.deny(CanonicalError::Service(Error::Clock))};
+            if let Err(e)=canonical_auth::check_native_broker(credentials,&self.previous.verified.account.key,now).await{
+                return self.deny(CanonicalError::Auth(e));
+            }
+            if let Err(e)=self.check_epoch().await{return self.deny(e);}
+            Ok(())
+        }
+        /// No raw mutable service escape: admission is fenced before each
+        /// bounded IPC tick and terminal gesture. Cleanup remains explicit.
+        pub async fn tick(&mut self)->Result<worker::Progress,CanonicalError>{
+            self.guard_local().await?;
+            self.service.tick().map_err(CanonicalError::Service)
+        }
+        pub async fn tick_with_broker<V:OsStore>(&mut self,credentials:&mut CredentialService<V>)->Result<worker::Progress,CanonicalError>{
+            self.guard_shared(credentials).await?;
+            self.service.tick().map_err(CanonicalError::Service)
+        }
+        pub async fn local_terminal(&mut self,key:&control::SessionKey,sequence:u64,
+            action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+            ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,CanonicalError>{
+            self.guard_local().await?;
+            self.service.local_terminal(key,sequence,action).map_err(CanonicalError::Service)
+        }
+        pub async fn local_terminal_with_broker<V:OsStore>(&mut self,credentials:&mut CredentialService<V>,
+            key:&control::SessionKey,sequence:u64,action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+            ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,CanonicalError>{
+            self.guard_shared(credentials).await?;
+            self.service.local_terminal(key,sequence,action).map_err(CanonicalError::Service)
+        }
+        pub fn stopping(&self)->bool{self.service.stopping()}
+        pub fn quiescent(&self)->bool{self.service.quiescent()}
+        pub fn stop_admission(&mut self)->Result<(),CanonicalError>{self.service.stop_admission().map_err(CanonicalError::Service)}
+        pub fn recover(&mut self)->Result<(),CanonicalError>{self.service.recover().map_err(CanonicalError::Service)}
+        pub async fn drain(&mut self)->Result<(),CanonicalError>{self.service.drain().await.map_err(CanonicalError::Service)}
+        /// Local-only fence; product mode must also revoke the broker.
         pub async fn revoke_and_stop(&mut self,now:u64,confirmed:bool)->Result<(),CanonicalError>{
-            if !confirmed{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
-            let revoked=canonical_auth::revoke_claude(&mut self.service.instance,&self.epoch,&self.previous,now,true).await;
+            if !confirmed||self.credential_registry.is_some(){return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
             let stopped=self.service.stop_admission();
+            let revoked=canonical_auth::revoke_claude(&self.service.instance,&self.epoch,&self.previous,now,true).await;
             revoked.map_err(CanonicalError::Auth)?;
             stopped.map_err(CanonicalError::Service)
         }
+        /// Close admission BEFORE an await. Attempt the durable principal
+        /// fences even if stopping fails; retain ownership until drain/close.
+        pub async fn revoke_and_stop_with_broker<V:OsStore>(&mut self,credentials:&mut CredentialService<V>,confirmed:bool)
+            ->Result<(),CanonicalError>{
+            if !confirmed{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if !self.matches_broker(credentials){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            let stopped=self.service.stop_admission();
+            let now=Self::storage_now()?;
+            if now<self.last_storage_ms{return Err(CanonicalError::Service(Error::Clock));}
+            canonical_auth::revoke_claude_with_broker(&self.service.instance,credentials,&self.epoch,&self.previous,now,true)
+                .await.map_err(CanonicalError::Auth)?;
+            stopped.map_err(CanonicalError::Service)
+        }
         pub async fn close(self)->Result<(),Self>{
-            let Self{service,epoch,previous}=self;
+            let Self{service,epoch,previous,credential_registry,last_storage_ms}=self;
             match service.close().await{
-                Ok(())=>Ok(()),Err(service)=>Err(Self{service,epoch,previous})
+                Ok(())=>Ok(()),Err(service)=>Err(Self{service,epoch,previous,credential_registry,last_storage_ms})
             }
         }
     }

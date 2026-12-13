@@ -116,7 +116,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
     pub async fn broker_heartbeat(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,e:LiveEvidence,usage:TokenUsage,
         policy:&Policy,approval:Option<Approval>)->Result<()>{
         self.broker_fenced_job(scope,f)?;
-        let permit=self.broker_heartbeat_request(scope,f,clock,e)
+        let permit=self.broker_heartbeat_request(scope,f,clock,e,usage)
             .and_then(|req|consume(policy,&req,approval,clock.wall_ms));
         if let Err(err)=permit{self.worker_lost(scope,f).await?;return Err(err);}
         if let Err(err)=self.controlled_heartbeat(scope,f,clock,e,usage).await{

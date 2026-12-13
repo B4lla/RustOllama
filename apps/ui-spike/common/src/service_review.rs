@@ -219,10 +219,12 @@ enum Review{
     Database(ai_persistence::OfflineSnapshot),
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     Schedule(crate::schedule_review::Snapshot),
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    Credentials(ai_ipc::product_credentials::Reply),
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -260,6 +262,9 @@ pub(crate) struct View{
     marketplace:Option<crate::marketplace_review::Config>,
     market_filter:u8,market_offset:usize,
     schedule_selected:Option<usize>,db_selected:Option<usize>,db_appearance_applied:bool,
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    credentials:Option<PathBuf>,
+    provider_selected:Option<usize>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -267,6 +272,21 @@ fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
 impl View{
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub(crate) fn configure_credentials(&mut self,dir:PathBuf){self.credentials=Some(dir);}
+    fn credentials_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {p==Panel::Providers&&self.credentials.is_some()}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=p;false}
+    }
+    pub(crate) fn live_provider_panel(&self,p:Panel)->bool{self.auth_panel(p)||self.credentials_panel(p)}
+    fn credentials_next(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.credentials_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(r)))) if crate::product_credentials_view::next(r).is_some())}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=p;false}
+    }
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     pub(crate) fn configure_schedule(&mut self,c:crate::schedule_review::Config){self.schedule=Some(c);}
     fn schedule_panel(&self,p:Panel)->bool{
@@ -303,6 +323,7 @@ impl View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
     fn database_panel(&self,p:Panel)->bool{
+        if self.live_provider_panel(p){return false;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
@@ -573,7 +594,9 @@ impl View{
     }}
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
         Panel::Models=>self.model_catalog.as_ref(),
-        #[cfg(all(target_os="linux",feature="offline-db"))]
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        Panel::Providers if self.credentials.is_some()=>self.credentials.as_ref(),
+            #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Providers if self.db.is_some()=>Some(self.db.as_ref()?.path()),
@@ -892,7 +915,12 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;let _=self.advance();
+        self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;let _=self.advance();
+    }
+    fn provider_count(&self)->usize{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{return page.accounts.len();}
+        0
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
@@ -927,7 +955,10 @@ impl View{
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbExtensionsGlobal|Command::DbExtensionsWorkspace|Command::DbExtensionsSelected|Command::DbProjectTests|Command::DbProjectMemory|Command::DbProjectRoots|Command::DbSnapshots|Command::DbPatches|Command::DbSavedAttachments|Command::DbInstalledModels|Command::DbContextOpen|Command::DbContextLatest|Command::DbContextParent|Command::DbNodes|Command::DbDelegation|Command::DbDistributedDetail|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
-            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
+            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
+            Command::CredentialsNextPage=>self.credentials_next(p),
+            Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
+            Command::ProviderNext=>p==Panel::Providers&&self.pending.is_none()&&self.provider_count()>0&&self.provider_selected.is_none_or(|i|i.checked_add(1).is_some_and(|n|n<self.provider_count())),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
             Command::Rollback=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.previous.contains_key(id)&&self.installed(id).is_some()),
             Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),
@@ -962,6 +993,13 @@ impl View{
                 ("service-auth-cancel-review",Text::AuthCancelReview,Command::AuthCancelReview,false),
                 ("service-auth-poll",Text::AuthPoll,Command::AuthPoll,false)]);
             if self.path(p).is_none()&&!self.database_panel(p){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+        }
+        if self.credentials_panel(p){
+            controls.extend([
+                ("credential-next-page",Text::Next,Command::CredentialsNextPage,false),
+                ("credential-previous-account",Text::Previous,Command::ProviderPrevious,false),
+                ("credential-next-account",Text::Next,Command::ProviderNext,false),
+            ]);
         }
         if self.preferences_panel(p){
             controls.extend([("service-pref-read-theme",Text::PrefReadTheme,Command::PrefReadTheme,false),
@@ -1154,6 +1192,8 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.credentials_panel(p){return self.credentials_send(crate::product_credentials_view::first());}
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1214,6 +1254,27 @@ impl View{
         });
         if worker.is_err(){self.result=Some((p,Err(Failure::Io)));return Some(Notice::Failed);}
         self.pending=Some(Pending{panel:p,cancel,rx});None
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn credentials_send(&mut self,request:ai_ipc::product_credentials::Request)->Option<Notice>{
+        let dir=self.credentials.clone()?;self.result=None;self.provider_selected=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
+        let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-credential-inventory".into()).spawn(move||{
+            let _=tx.send(crate::product_credentials_view::run(&dir,request,&flag).map(Review::Credentials));
+        });
+        if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
+        self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
+    }
+    fn credentials_page(&mut self)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {
+            let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return Some(Notice::Failed);};
+            let Some(request)=crate::product_credentials_view::next(page)else{return Some(Notice::Failed);};
+            self.credentials_send(request)
+        }
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {Some(Notice::Failed)}
     }
     fn poll(&mut self,p:Panel)->Option<Notice>{
         let pending=self.pending.as_ref()?;
@@ -1292,7 +1353,10 @@ impl View{
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
+            Command::CredentialsNextPage=>self.credentials_page(),
+            Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
+            Command::ProviderNext=>{self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -1305,6 +1369,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.credentials_panel(p){
+            tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")
         }else if self.provider_auth_panel(p){
             tr(l,"Codex authentication intents · independent host authorization required","Intenciones de autenticación Codex · autorización independiente del host obligatoria")
         }else if self.preferences_panel(p){
@@ -1353,6 +1419,7 @@ impl View{
         }
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
+                else if self.credentials_panel(p){tr(l,"Reading local credential service; poll for result.","Consultando servicio local de credenciales; consulta el resultado.")}
                 else if Self::local_panel(p){tr(l,"Sampling local counters; poll for result.","Muestreando contadores locales; consulta el resultado.")}
                 else if self.checkpoint_panel(p){tr(l,"Reading selected plan or checkpoint; poll for result.","Consultando plan seleccionado o checkpoint; consulta el resultado.")}
                 else if self.agent_panel(p){tr(l,"Reading selected plan or saved delegation journal; poll for result.","Consultando plan seleccionado o journal de delegación guardado; consulta el resultado.")}
@@ -1378,6 +1445,8 @@ impl View{
             Ok(Review::HistoryIpc(r))=>rows.extend(r.lines(l)),
             #[cfg(all(target_os="linux",feature="project-scheduler"))]
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            Ok(Review::Credentials(r))=>rows.extend(crate::product_credentials_view::lines(r,self.provider_selected,l)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::ModelCatalog(r))=>rows.extend(r.lines(l,self.model_selected)),
             #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -1939,6 +2008,27 @@ mod tests{
         assert!(v.action(Panel::Chat,Command::Read).is_none());
         assert!(v.action(Panel::Chat,Command::Apply).is_none());
         assert!(!dir.path().join(ai_ipc::linux::HISTORY_SOCKET_NAME).exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn live_credential_selection_and_page_are_read_only_and_revision_bound()->io::Result<()>{
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Account};
+        let dir=tempfile::tempdir()?;
+        let mut v=View::default();v.configure_credentials(dir.path().to_owned());
+        assert!(v.action(Panel::Providers,Command::Read).is_some());
+        assert!(v.action(Panel::Providers,Command::AuthPropose(4)).is_none());
+        let accounts=(1..=wire::PAGE_LIMIT).map(|i|Account{id:"codex".into(),epoch:u64::from(i),
+            provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}).collect();
+        v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
+            state:State::Suspended as i32,accounts,more:true}))));
+        assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_some());
+        assert!(v.action(Panel::Providers,Command::Apply).is_none());
+        assert!(v.apply(Panel::Providers,0,Command::ProviderNext).0);
+        assert!(!v.apply(Panel::Providers,0,Command::ProviderNext).0);
+        assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account (inspection only): codex / 1")));
+        v.navigate(Panel::Providers,Panel::Library);
+        assert!(v.provider_selected.is_none());
+        assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_none());
+        Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
