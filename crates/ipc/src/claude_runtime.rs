@@ -87,47 +87,46 @@ pub fn validate_request(q:&Request)->Result<Operation,ControlError>{
 }
 pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
     let op=validate_request(q)?;
-    let bad=ControlError::Invalid;
-    if r.version!=VERSION||r.sequence!=q.sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(bad);}
+    if r.version!=VERSION||r.sequence!=q.sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(ControlError::Invalid);}
     if r.code==Code::Unavailable as i32{
         if *r==(Reply{version:VERSION,sequence:q.sequence,code:Code::Unavailable as i32,..Default::default()}){
             return Ok(());
         }
-        return Err(bad);
+        return Err(ControlError::Invalid);
     }
-    let stage=Stage::try_from(r.stage).map_err(|_|bad)?;
+    let stage=Stage::try_from(r.stage).map_err(|_|ControlError::Invalid)?;
     if r.code!=Code::Ok as i32||r.session!=q.session||r.account!=q.account||r.epoch!=q.epoch
         ||r.revision==0||r.expires_ms<=r.observed_ms||r.expires_ms-r.observed_ms>15_000
         ||stage==Stage::Unknown||r.can_stop&&(r.stopping||r.stop_pending)
         ||r.stop_pending&&r.stopping||r.can_reselect&&(!r.stopping||!r.quiescent||r.recovery_required){
-        return Err(bad);
+        return Err(ControlError::Invalid);
     }
     match op{
         Operation::ReadObservation if r.revision==q.revision&&r.observation_available&&r.observation.is_some()=>{},
         Operation::Status if r.observation.is_none()=>{},
         Operation::ProposeStop if r.revision>q.revision&&r.stop_pending&&r.observation.is_none()=>{},
         Operation::WithdrawStop if r.revision>q.revision&&!r.stop_pending&&r.observation.is_none()=>{},
-        _=>return Err(bad),
+        _=>return Err(ControlError::Invalid),
     }
     if let Some(o)=&r.observation{
         if o.observed_ms>r.observed_ms||o.expires_ms<=r.observed_ms||o.expires_ms<r.expires_ms
             ||o.release.is_empty()||o.release.len()>128||o.release.chars().any(char::is_control)
             ||o.capabilities.len()>16||o.windows.len()>4||o.context.is_some()&&stage!=Stage::Interactive{
-            return Err(bad);
+            return Err(ControlError::Invalid);
         }
         for(i,c)in o.capabilities.iter().enumerate(){
             if !FEATURES.contains(&c.feature.as_str())||Availability::try_from(c.availability).is_err()
-                ||o.capabilities[..i].iter().any(|a|a.feature==c.feature){return Err(bad);}
+                ||o.capabilities[..i].iter().any(|a|a.feature==c.feature){return Err(ControlError::Invalid);}
         }
         for(i,w)in o.windows.iter().enumerate(){
             if !["session","weekly","model_specific","other"].contains(&w.kind.as_str())
                 ||w.used_basis_points.is_some_and(|p|p>1_000_000)||w.reset_unix_ms==Some(0)
                 ||w.used_basis_points.is_none()&&w.reset_unix_ms.is_none()
-                ||o.windows[..i].iter().any(|a|a.kind==w.kind){return Err(bad);}
+                ||o.windows[..i].iter().any(|a|a.kind==w.kind){return Err(ControlError::Invalid);}
         }
         if o.context.as_ref().is_some_and(|c|c.max_tokens==Some(0)
             ||c.used_tokens.zip(c.max_tokens).is_some_and(|(u,m)|u>m)
-            ||c.used_tokens.is_none()&&c.max_tokens.is_none()){return Err(bad);}
+            ||c.used_tokens.is_none()&&c.max_tokens.is_none()){return Err(ControlError::Invalid);}
     }
     Ok(())
 }

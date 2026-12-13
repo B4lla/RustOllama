@@ -138,3 +138,24 @@ pinned F01/F18 account; uncertain writes or outstanding stop requests
 retain the owner for reconciliation. The local-account epoch remains
 one until permanent-ID revocation policy is redesigned. Codex staged
 registration still needs a separate activation reconciliation.
+
+## Claude runtime metadata IPC
+
+HostedClaude owns the existing registered service and the new local
+claude-runtime-v1 listener. Requests pin the exact local session,
+account and epoch; status has a monotonic revision and a short expiry.
+Optional reviewed observations expose only typed capability states,
+subscription windows and occupied/max context when independently
+attributed to the current native interactive attempt. Unknown values
+remain absent. No command, raw terminal output, native thread ID,
+SDK payload, secret, automatic compaction or arbitrary attachment
+enters this socket. The existing native terminal path remains separate
+and continues through the guarded owner. Native polling invalidates
+stale metadata on attempt/stage changes; a stable reviewed observation
+retains its original expiry. A stop proposal targets the exclusive
+registered owner, requires independent local confirmation and is consumed
+before closing admission; it is not sign-out or proof of exit.
+Drain/recovery remain independent of current credentials. The caller
+must drive polling, review and shutdown, and supply actual trusted
+native observations. The main executable and GUI have not been
+connected; no real launch, socket exchange or test was executed.

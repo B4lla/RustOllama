@@ -22,6 +22,7 @@ pub trait Confirmation{fn confirm_stop(&mut self,intent:&StopIntent,now:u64)->bo
 struct Sample{
     stage:protocol::Stage,stopping:bool,recovery:bool,quiescent:bool,reselect:bool,
     observation:Option<protocol::Observation>,
+    attempt:Option<ai_provider_gateway::claude::manual::AttemptId>,
 }
 fn project(v:claude_observations::View)->protocol::Observation{
     protocol::Observation{observed_ms:v.observed_ms,expires_ms:v.expires_ms,release:v.release,
@@ -127,7 +128,8 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let expires=now.checked_add(15_000).ok_or(Error::Denied)?
             .min(observation.as_ref().map_or(u64::MAX,|o|o.expires_ms));
         self.queue.update(Sample{stage,stopping:view.stopping,recovery:view.recovery_required,
-            quiescent:view.quiescent,reselect:view.can_reselect,observation},now,expires)
+            quiescent:view.quiescent,reselect:view.can_reselect,observation,
+            attempt:self.owner.runtime_attempt().cloned()},now,expires)
     }
     /// One short bounded exchange; call tick between exchanges. Never
     /// execute terminal input or a provider action within the socket stack.
@@ -158,11 +160,23 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     }
     pub async fn tick(&mut self)->Result<(),Error>{
         if let Err(e)=self.owner.tick().await{self.queue.clear()?;return Err(e.into());}
-        // Invalidate observations after every native step. A pending stop
-        // targets this entire exclusive registered owner, not a turn; it
-        // remains consumable during supervision until its own deadline.
-        if self.owner.stopping(){self.queue.clear()?;}else{self.queue.clear_sample()?;}
-        Ok(())
+        // A metadata snapshot describes its original observation time;
+        // it remains readable during routine authenticated polling only
+        // while the same attempt and lifecycle identity are retained.
+        let now=self.owner.runtime_now()?;
+        let view=self.owner.lifecycle_view();
+        if now<self.queue.last_now{self.queue.clear()?;return Err(Error::Denied);}
+        if self.owner.stopping(){self.queue.clear()?;}
+        else if self.queue.sample.as_ref().is_some_and(|s|now>=self.queue.expires
+            ||s.stage!=stage(&view)||s.recovery!=view.recovery_required
+            ||s.quiescent!=view.quiescent||s.reselect!=view.can_reselect
+            ||s.attempt.as_ref()!=self.owner.runtime_attempt()){
+            self.queue.clear_sample()?;
+        }
+        if self.queue.pending.as_ref().is_some_and(|p|now>=p.expires_ms){
+            self.queue.pending=None;self.queue.advance()?;
+        }
+        self.queue.last_now=now;Ok(())
     }
     pub async fn local_terminal(&mut self,key:&ai_provider_gateway::claude::manual::dispatch::control::SessionKey,
         sequence:u64,action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)

@@ -245,6 +245,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     pub fn lifecycle_view(&self)->LifecycleView{self.inner.lifecycle_view()}
     pub(crate) fn logical_session(&self)->&SessionId{self.binding.session()}
     pub(crate) fn account_id(&self)->&str{self.binding.pin().verified().account.key.account.as_str()}
+    pub(crate) fn runtime_attempt(&self)->Option<&ai_provider_gateway::claude::manual::AttemptId>{self.inner.endpoint.owner_attempt()}
     pub(crate) fn instance_directory(&self)->&Path{self.inner.instance.instance_directory()}
     pub(crate) fn runtime_now(&mut self)->Result<u64,Error>{
         self.inner.endpoint.owner_now().map_err(Error::Endpoint)

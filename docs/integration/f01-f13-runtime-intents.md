@@ -100,3 +100,23 @@ expired approval cannot silently send the saved prompt alone. A real
 owner must serialize endpoint transitions and preserve registry custody;
 the picker, product launcher, multimedia transfer and graphical client
 remain separate. Protocol regressions written, not executed.
+
+## Exclusive runtime hosting
+
+HostedRuntime binds one provider-runtime listener under the existing
+instance directory and owns exactly one controller enum: Active,
+Maintenance or (opt-in) Attachments. A fresh random revision seed and
+monotonic high-water mark fence old control revisions and data snapshots
+across mode transitions. Pending intents prevent transitions; dropping
+a prepared plan requires explicit discard. Returning to Active requires
+a fresh canonical/live run sample for the same session and account.
+The principal retains all actual F01, ActiveRun, F09 and process leases.
+Only the trusted owner chooses transitions or executes the typed
+controller. Short socket exchanges do not perform provider effects.
+The top-level launcher and GUI still need to instantiate and drive this
+host; it does not itself schedule multiple runs or create native workers.
+
+The imported HostedLogin now retains the exact F18 broker as a mutable
+borrow throughout login, and forwards the async external registry
+review to the unified OAuth stage. The Claude registered owner checks
+the latest account epoch before effects or principal-wide revocation.

@@ -143,8 +143,7 @@ pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     }
 }
 pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
-    let invalid=ControlError::Invalid;
-    if r.version!=VERSION||sequence==0||r.sequence!=sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(invalid);}
+    if r.version!=VERSION||sequence==0||r.sequence!=sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(ControlError::Invalid);}
     match Code::try_from(r.code).map_err(|_|ControlError::Invalid)?{
         Code::Unavailable if r.session.is_empty()&&r.run.is_empty()&&r.revision==0&&r.phase==0
             &&r.allowed.is_empty()&&r.pending==0&&r.account.is_empty()&&r.account_epoch==0
@@ -157,65 +156,65 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
             JobId::parse(&r.account).map_err(|_|ControlError::Invalid)?;
             let p=Phase::try_from(r.phase).map_err(|_|ControlError::Invalid)?;
-            let outcome=Outcome::try_from(r.outcome).map_err(|_|invalid)?;
-            if (p==Phase::Terminal)!=(outcome!=Outcome::Unknown){return Err(invalid);}
+            let outcome=Outcome::try_from(r.outcome).map_err(|_|ControlError::Invalid)?;
+            if (p==Phase::Terminal)!=(outcome!=Outcome::Unknown){return Err(ControlError::Invalid);}
             if p==Phase::Unknown||r.revision==0||r.account_epoch==0||r.expires_ms<=r.observed_ms
-                ||r.allowed.len()>2{return Err(invalid);}
+                ||r.allowed.len()>2{return Err(ControlError::Invalid);}
             let fits=|a:i32|match Action::try_from(a){
                 Ok(Action::RefreshQuota|Action::SendSavedText)=>p==Phase::Ready,
                 Ok(Action::Interrupt)=>p==Phase::Running,
                 Ok(Action::Compact)=>p==Phase::Retained,
                 Ok(Action::SendAttachments)=>p==Phase::AttachmentReview,_=>false};
             for(i,a)in r.allowed.iter().enumerate(){
-                if !fits(*a)||r.allowed[..i].contains(a){return Err(invalid);}
+                if !fits(*a)||r.allowed[..i].contains(a){return Err(ControlError::Invalid);}
             }
-            if r.pending!=0&&(!fits(r.pending)||!r.allowed.is_empty()){return Err(invalid);}
+            if r.pending!=0&&(!fits(r.pending)||!r.allowed.is_empty()){return Err(ControlError::Invalid);}
             if r.pending==Action::SendSavedText as i32{
-                MessageId::parse(&r.pending_message_id).map_err(|_|invalid)?;
-                if r.pending_message_sequence==0{return Err(invalid);}
-            }else if !r.pending_message_id.is_empty()||r.pending_message_sequence!=0{return Err(invalid);}
+                MessageId::parse(&r.pending_message_id).map_err(|_|ControlError::Invalid)?;
+                if r.pending_message_sequence==0{return Err(ControlError::Invalid);}
+            }else if !r.pending_message_id.is_empty()||r.pending_message_sequence!=0{return Err(ControlError::Invalid);}
             if p==Phase::Retained{
-                RunId::parse(&r.maintenance_run).map_err(|_|invalid)?;
+                RunId::parse(&r.maintenance_run).map_err(|_|ControlError::Invalid)?;
                 if r.maintenance_run==r.run||r.message_count!=0||r.omitted_completed!=0
-                    ||r.window_count!=0||r.usage.is_some()||r.response.is_some(){return Err(invalid);}
-            }else if !r.maintenance_run.is_empty(){return Err(invalid);}
+                    ||r.window_count!=0||r.usage.is_some()||r.response.is_some(){return Err(ControlError::Invalid);}
+            }else if !r.maintenance_run.is_empty(){return Err(ControlError::Invalid);}
             if p==Phase::AttachmentReview{
-                let a=r.attachment_offer.as_ref().ok_or(invalid)?;
-                JobId::parse(&a.batch).map_err(|_|invalid)?;
-                MessageId::parse(&a.message_id).map_err(|_|invalid)?;
+                let a=r.attachment_offer.as_ref().ok_or(ControlError::Invalid)?;
+                JobId::parse(&a.batch).map_err(|_|ControlError::Invalid)?;
+                MessageId::parse(&a.message_id).map_err(|_|ControlError::Invalid)?;
                 if a.message_sequence==0||!(1..=8).contains(&a.attachment_count)
                     ||!(1..=65536).contains(&a.outgoing_bytes)||r.message_count!=0
                     ||r.omitted_completed!=0||r.window_count!=0||r.usage.is_some()||r.response.is_some(){
-                    return Err(invalid);
+                    return Err(ControlError::Invalid);
                 }
-            }else if r.attachment_offer.is_some(){return Err(invalid);}
+            }else if r.attachment_offer.is_some(){return Err(ControlError::Invalid);}
             if r.snapshot==0||r.message_count>MAX_PUBLIC_MESSAGES||r.window_count>MAX_WINDOWS
-                ||r.usage.is_some()&&r.response.is_some(){return Err(invalid);}
+                ||r.usage.is_some()&&r.response.is_some(){return Err(ControlError::Invalid);}
             if let Some(u)=&r.usage{
                 if u.model.is_empty()||u.model.len()>128||u.model.contains('\0')
                     ||u.index>=r.window_count.max(1)||u.window.is_some()!=(r.window_count>0)
                     ||u.tokens.as_ref().is_some_and(|t|t.observed_ms>r.observed_ms||t.counts.len()!=9
-                        ||t.counts.iter().any(|c|!c.valid())){return Err(invalid);}
+                        ||t.counts.iter().any(|c|!c.valid())){return Err(ControlError::Invalid);}
                 match (u.quota_observed_ms,u.quota_expires_ms){
                     (Some(a),Some(b)) if a<=r.observed_ms&&r.observed_ms<b&&r.expires_ms<=b=>{},
                     (None,None) if u.window.is_none()&&u.ordinary_usage_allowed.is_none()=>{},
-                    _=>return Err(invalid),
+                    _=>return Err(ControlError::Invalid),
                 }
                 if let Some(w)=&u.window{
                     if w.bucket.is_empty()||w.bucket.len()>128||w.bucket.contains('\0')
-                        ||w.counts.len()!=3||w.counts.iter().any(|c|!c.valid()){return Err(invalid);}
+                        ||w.counts.len()!=3||w.counts.iter().any(|c|!c.valid()){return Err(ControlError::Invalid);}
                 }
             }
             if let Some(c)=&r.response{
-                MessageId::parse(&c.id).map_err(|_|invalid)?;
-                let len=u32::try_from(c.text.len()).map_err(|_|invalid)?;
+                MessageId::parse(&c.id).map_err(|_|ControlError::Invalid)?;
+                let len=u32::try_from(c.text.len()).map_err(|_|ControlError::Invalid)?;
                 if c.index>=r.message_count||c.total_bytes>65536||c.text.len()>MAX_TEXT_CHUNK
                     ||c.text.contains('\0')||c.offset.checked_add(len).is_none_or(|end|end>c.total_bytes)
-                    ||len==0&&c.offset!=c.total_bytes{return Err(invalid);}
+                    ||len==0&&c.offset!=c.total_bytes{return Err(ControlError::Invalid);}
             }
             Ok(())
         }
-        _=>Err(invalid),
+        _=>Err(ControlError::Invalid),
     }
 }
 /// Correlate each page with its exact request, not just the sequence.
