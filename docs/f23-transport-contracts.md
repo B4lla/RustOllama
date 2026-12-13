@@ -426,3 +426,7 @@ Admissions dinámicas emitidas mantienen PendingRelay exacto hasta recibir Tunne
 ## Adquisición integrada de lease F19
 
 AdmissionInput ahora recibe Session, no DataLease fabricado externamente. DaemonTransport::grant_and_admit_authenticated exige journal Starting, registry activo/heartbeat, pin/epoch/ruta exactos y métricas reales ya registradas en F19; adquiere lease Activations exclusivo hasta expiración Participant y emite Admission F23 en el mismo bloque síncrono. Error tras consumo durable conserva lease incierto (host rastrea también escritura ambigua); si no hubo consumo ni Admission expuesta sólo deshace lease F19 local no utilizado, sin declarar ausencia del worker ni liberar F20. Service conserva cancelación del run ante error. Prueba F19 de ruta/métricas exactas, exclusividad, incertidumbre y caducidad escrita; no ejecutada. Pendiente productor de rutas/mediciones y credenciales, coordinación F01.
+
+## Cleanup remoto durante servicio activo
+
+Control::StopRemote y CollectAbsence permiten al productor local ejecutar intercambios autenticados de cleanup sin detener el owner foreground. Presupuesto de cola absoluto, máximo 1s por intercambio, F20 Stopping exigido por métodos existentes. Pumps concurrentes conservan Report si interrumpen cleanup; error devuelve al productor para reintento con nuevo challenge, no afirma ausencia ni libera reserva. Coordinación remota de dial todavía externa. Sin compilación ni ejecución.

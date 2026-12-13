@@ -45,6 +45,8 @@ pub enum Control {
     AddJournal { journal: ai_runtime_llamacpp::rpc_journal::Journal, reply: oneshot::Sender<Result<(), Error>> },
     PrepareAdmission { input: Box<AdmissionInput>, deadline: sockets::Deadline, reply: oneshot::Sender<Result<Admission, Error>> },
     AdmitRelay { input: RelayInput, pulse: PulsePlan, deadline: sockets::Deadline, reply: oneshot::Sender<Result<(), Error>> },
+    StopRemote { participant: Participant, plan: PairPlan, deadline: sockets::Deadline, reply: oneshot::Sender<Result<(), Error>> },
+    CollectAbsence { participant: Participant, plan: PairPlan, deadline: sockets::Deadline, reply: oneshot::Sender<Result<AbsenceProgress, Error>> },
     Shutdown,
 }
 impl Control {
@@ -637,6 +639,46 @@ impl<L: StopAdapter> Service<L> {
                                     completed_during_pulse = finished;
                                 }
                             }
+                            Some(Control::StopRemote { participant, plan, deadline, reply }) => {
+                                if report_sink.is_none() || reply.is_closed() {
+                                    let _ = reply.send(Err(Error::Config));
+                                } else {
+                                    let (result, finished) = {
+                                        let operation = async {
+                                            service.stop_remote(participant, server, plan,
+                                                deadline.remaining().map_err(Error::Sockets)?.min(1000)).await
+                                        };
+                                        tokio::pin!(operation);
+                                        tokio::select! {
+                                            biased;
+                                            result = &mut operation => (result, None),
+                                            report = next_report(&mut pumps) => (Err(Error::Cancelled), Some(report)),
+                                        }
+                                    };
+                                    let _ = reply.send(result);
+                                    completed_during_pulse = finished;
+                                }
+                            }
+                            Some(Control::CollectAbsence { participant, plan, deadline, reply }) => {
+                                if report_sink.is_none() || reply.is_closed() {
+                                    let _ = reply.send(Err(Error::Config));
+                                } else {
+                                    let (result, finished) = {
+                                        let operation = async {
+                                            service.collect_absence(participant, server, plan,
+                                                deadline.remaining().map_err(Error::Sockets)?.min(1000)).await
+                                        };
+                                        tokio::pin!(operation);
+                                        tokio::select! {
+                                            biased;
+                                            result = &mut operation => (result, None),
+                                            report = next_report(&mut pumps) => (Err(Error::Cancelled), Some(report)),
+                                        }
+                                    };
+                                    let _ = reply.send(result);
+                                    completed_during_pulse = finished;
+                                }
+                            }
                             Some(Control::Shutdown) | None => {
                                 // Explicit shutdown of a foreground server seals all
                                 // admissions and retains pending cleanup in the owner.
@@ -781,6 +823,8 @@ impl<L: StopAdapter> Service<L> {
                             Some(Control::AddJournal { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::PrepareAdmission { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::AdmitRelay { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
+                            Some(Control::StopRemote { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
+                            Some(Control::CollectAbsence { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::Shutdown) | None => break Err(Error::Cancelled),
                         }
                     }
