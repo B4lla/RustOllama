@@ -2,7 +2,7 @@
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
 use ai_domain::{Observation, RunId, SessionId};
-use ai_persistence::{Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
+use ai_persistence::{CapabilityRecord, Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
 use pg::lifecycle::process::managed::{ActiveRun, Error as RunError, LiveUsage};
@@ -25,6 +25,16 @@ pub struct ExpectedBinding {
     pub run: RunId,
     pub account: ProviderAccountKey,
     pub capability_revision: u64,
+    pub capability_hash: [u8; 32],
+    pub negotiation: pg::NegotiationId,
+    pub runtime_generation: u64,
+    pub profile_root: [u8; 32],
+}
+
+fn capability_matches(capability: &CapabilityRecord, revision: u64, hash: [u8; 32], now: u64) -> bool {
+    revision != 0 && hash != [0; 32] && capability.revision == revision
+        && capability.hash == hash && capability.observed_ms <= now
+        && capability.expires_ms.is_none_or(|t| t > now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -145,8 +155,8 @@ async fn resolve<A: Authority, S: AnchorStore>(
     }
     let capability = db.current_provider_capability(uid, &expected.account, clock()).await?.ok_or(Error::Binding)?;
     let now = clock();
-    if capability.revision != expected.capability_revision || capability.observed_ms > now
-        || capability.expires_ms.is_some_and(|t| t <= now) || saved.binding.created_ms > now {
+    if !capability_matches(&capability, expected.capability_revision, expected.capability_hash, now)
+        || saved.binding.created_ms > now || expected.profile_root == [0; 32] {
         return Err(Error::Binding);
     }
     let usage = run.review_live_usage(now, decoder)?;
@@ -158,12 +168,15 @@ async fn resolve<A: Authority, S: AnchorStore>(
         || selection.account.owner != scope.owner || selection.account.provider.as_str() != "codex"
         || selection.account.account.as_str() != expected.account.id.as_str()
         || route.native().as_str() != saved.binding.thread_ref.as_str()
+        || route.binding().revision() != &expected.negotiation
+        || route.segment().generation != expected.runtime_generation
+        || route.profile() != expected.profile_root
         || route.binding().billing() != pg::Billing::Subscription {
         return Err(Error::Binding);
     }
-    // The F01 numerical revision is not the gateway negotiation ID. The
-    // principal must retain their verified mapping at admission; do not
-    // derive one from a matching account label or an opaque capability hash.
+    // The F01 numerical revision is not the gateway negotiation ID.
+    // The principal must establish their mapping at admission; both sides
+    // are checked against the exact runtime generation and profile above.
     Ok(usage)
 }
 
@@ -194,6 +207,20 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use ai_domain::EvidenceId;
+    #[test]
+    fn capability_revision_digest_and_time_are_all_required() {
+        let c = CapabilityRecord {
+            revision: 3, hash: [5; 32], adapter_version: "pinned".into(),
+            observed_ms: 10, expires_ms: Some(20),
+        };
+        assert!(capability_matches(&c, 3, [5; 32], 10));
+        assert!(capability_matches(&c, 3, [5; 32], 19));
+        assert!(!capability_matches(&c, 3, [5; 32], 20));
+        assert!(!capability_matches(&c, 3, [5; 32], 9));
+        assert!(!capability_matches(&c, 4, [5; 32], 15));
+        assert!(!capability_matches(&c, 3, [6; 32], 15));
+        assert!(!capability_matches(&c, 3, [0; 32], 15));
+    }
     #[test]
     fn observations_never_turn_unknown_into_zero_or_clamp_percent() {
         assert_eq!(count(&Observation::Unknown), Count::Unknown);

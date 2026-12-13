@@ -3,7 +3,8 @@
 Reuses the canonical v44 account/session APIs and ActiveRun from #11/#30. The
 principal Linux host supplies its authenticated UID and the independently
 established F01 account epoch/capability mapping. It verifies active project,
-conversation, session, run, account, subscription and exact native reference
+conversation, session, run, account, subscription, exact native reference,
+capability digest/revision, runtime negotiation/generation and profile root
 before projecting usage or issuing one explicit quota refresh. No separate
 provider process, catalog, credential store or automatic account fallback.
 
