@@ -270,9 +270,20 @@ async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
     assert!(db.review_provider_maintenance(UID,&m,120).await.is_err());
     m.expected_sequence=2;
     db.review_provider_maintenance(UID,&m,120).await?;
-    assert!(db.complete_provider_maintenance(UID,&m,120,121,||121).await.is_err());
-    db.complete_provider_maintenance(UID,&m,120,130,||122).await?;
-    assert!(db.complete_provider_maintenance(UID,&m,120,130,||123).await.is_err());
+    let mut receipt=ProviderCompactionReceipt{outcome:ProviderCompactionOutcome::CompletedUnmeasured,
+        before:Some(0),after:None,checkpoint_before:[1;32],checkpoint_after:[2;32],runtime_generation:2,observed_ms:120};
+    assert!(db.complete_provider_maintenance(UID,&m,&receipt,121,||121).await.is_err());
+    receipt.checkpoint_after=[1;32];
+    assert!(db.complete_provider_maintenance(UID,&m,&receipt,130,||122).await.is_err());
+    receipt.checkpoint_after=[2;32];
+    let mut samples=0;
+    assert!(db.complete_provider_maintenance(UID,&m,&receipt,130,||{samples+=1;if samples>=3{130}else{122}}).await.is_err());
+    assert_eq!(db.provider_compaction_receipt(UID,&session,&maintenance).await?,None);
+    db.complete_provider_maintenance(UID,&m,&receipt,130,||122).await?;
+    assert_eq!(db.provider_compaction_receipt(UID,&session,&maintenance).await?,Some(receipt.clone()));
+    assert_eq!(db.provider_compaction_receipt(UID+1,&session,&maintenance).await?,None);
+    assert_eq!(db.provider_compaction_receipt(UID,&session,&run).await?,None);
+    assert!(db.complete_provider_maintenance(UID,&m,&receipt,130,||123).await.is_err());
     assert_eq!(db.events_after(&OwnerId::parse("alice")?,&maintenance,2,1).await?[0].event.state(),RunState::Completed);
     assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
     db.close().await;Ok(())

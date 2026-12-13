@@ -277,7 +277,14 @@ impl<'a> HostedRuntime<'a>{
             ||retained.mapping.checkpoint==route.mapping.checkpoint||now>=intent.expires_ms(){
             return Err(Error::ReconciliationRequired.into());
         }
-        db.complete_provider_maintenance(uid,&binding,result.completed_ms,intent.expires_ms(),&mut clock)
+        use ai_persistence::{ProviderCompactionOutcome as Outcome,ProviderCompactionReceipt};
+        let receipt=ProviderCompactionReceipt{
+            outcome:match result.outcome{"completed"=>Outcome::Completed,"completed_unmeasured"=>Outcome::CompletedUnmeasured,
+                "no_reduction"=>Outcome::NoReduction,_=>return Err(Error::ReconciliationRequired.into())},
+            before:result.before,after:result.after,checkpoint_before:route.mapping.checkpoint,
+            checkpoint_after:retained.mapping.checkpoint,runtime_generation:retained.retention.segment.generation,
+            observed_ms:result.completed_ms};
+        db.complete_provider_maintenance(uid,&binding,&receipt,intent.expires_ms(),&mut clock)
             .await.map_err(|_|Error::ReconciliationRequired)?;
         if clock()>=intent.expires_ms(){return Err(Error::ReconciliationRequired.into());}
         self.expected.run=intent.maintenance_run().clone();

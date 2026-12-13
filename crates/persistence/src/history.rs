@@ -22,6 +22,32 @@ pub struct ProviderMaintenance<'a>{
     pub capability_revision:u64,pub native:&'a str,
     pub previous:&'a RunId,pub run:&'a RunId,pub expected_sequence:u64,
 }
+/// Durable observation, not a credential or permission to resume a worker.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProviderCompactionOutcome{Completed,CompletedUnmeasured,NoReduction}
+impl ProviderCompactionOutcome{
+    fn as_str(self)->&'static str{match self{Self::Completed=>"completed",Self::CompletedUnmeasured=>"completed_unmeasured",Self::NoReduction=>"no_reduction"}}
+    fn parse(s:&str)->Result<Self>{match s{"completed"=>Ok(Self::Completed),"completed_unmeasured"=>Ok(Self::CompletedUnmeasured),"no_reduction"=>Ok(Self::NoReduction),_=>Err(StoreError::Integrity)}}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ProviderCompactionReceipt{
+    pub outcome:ProviderCompactionOutcome,pub before:Option<u64>,pub after:Option<u64>,
+    pub checkpoint_before:[u8;32],pub checkpoint_after:[u8;32],
+    pub runtime_generation:u64,pub observed_ms:u64,
+}
+impl ProviderCompactionReceipt{
+    fn validate(&self)->Result<()>{
+        if self.checkpoint_before==[0;32]||self.checkpoint_after==[0;32]||self.checkpoint_before==self.checkpoint_after
+            ||self.runtime_generation==0||[self.before,self.after].into_iter().flatten().any(|n|n>1_000_000_000)
+            ||match (self.outcome,self.before,self.after){
+                (ProviderCompactionOutcome::Completed,Some(a),Some(b))=>b>=a,
+                (ProviderCompactionOutcome::NoReduction,Some(_),Some(_))=>false,
+                (ProviderCompactionOutcome::CompletedUnmeasured,a,b)=>a.is_some()&&b.is_some(),
+                _=>true,
+            }{return Err(StoreError::InvalidEvent);}
+        Ok(())
+    }
+}
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
 fn valid_title(title: &str) -> bool {
@@ -305,18 +331,42 @@ impl Instance {
     /// completion/checkpoint verification. The clock is sampled inside
     /// the same transaction as the predecessor and binding checks.
     pub async fn complete_provider_maintenance(&self,uid:u32,m:&ProviderMaintenance<'_>,
-        observed_ms:u64,expires_ms:u64,mut clock:impl FnMut()->u64)->Result<()>{
+        receipt:&ProviderCompactionReceipt,expires_ms:u64,mut clock:impl FnMut()->u64)->Result<()>{
+        receipt.validate()?;
         let mut tx=self.pool.begin().await?;
         let now=crate::events::guarded_clock_in_tx(&mut tx,||Ok(clock())).await?;
-        if observed_ms>now||now>=expires_ms||expires_ms-now>120_000{return Err(StoreError::InvalidEvent);}
+        if receipt.observed_ms>now||now>=expires_ms||expires_ms-now>120_000{return Err(StoreError::InvalidEvent);}
         let event=maintenance_event(&mut tx,uid,m,now).await?;
         let at=clock();
         if at<now||at>=expires_ms{return Err(StoreError::InvalidEvent);}
         Instance::append_event_in_transaction(&mut tx,&event,None,
             Some((m.expected_sequence,RunState::Model))).await?;
+        sqlx::query("INSERT INTO provider_compaction_receipt(owner_id,run_id,session_id,previous_run_id,terminal_seq,outcome,before_tokens,after_tokens,checkpoint_before,checkpoint_after,runtime_generation,observed_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(event.owner().as_str()).bind(m.run.as_str()).bind(m.session.as_str()).bind(m.previous.as_str())
+            .bind(integer(event.sequence())?).bind(receipt.outcome.as_str())
+            .bind(receipt.before.map(integer).transpose()?).bind(receipt.after.map(integer).transpose()?)
+            .bind(receipt.checkpoint_before.as_slice()).bind(receipt.checkpoint_after.as_slice())
+            .bind(integer(receipt.runtime_generation)?).bind(integer(receipt.observed_ms)?)
+            .execute(&mut *tx).await?;
         let at2=clock();
         if at2<at||at2>=expires_ms{return Err(StoreError::InvalidEvent);}
         tx.commit().await?;Ok(())
+    }
+
+    /// Historical read by trusted local owner and exact logical session/run.
+    /// No current subscription or worker is inferred from this receipt.
+    pub async fn provider_compaction_receipt(&self,uid:u32,session:&SessionId,run:&RunId)->Result<Option<ProviderCompactionReceipt>>{
+        let row:Option<(String,Option<i64>,Option<i64>,Vec<u8>,Vec<u8>,i64,i64)>=sqlx::query_as(
+            "SELECT c.outcome,c.before_tokens,c.after_tokens,c.checkpoint_before,c.checkpoint_after,c.runtime_generation,c.observed_ms FROM provider_compaction_receipt c JOIN local_owner l USING(owner_id) WHERE l.linux_uid=? AND c.session_id=? AND c.run_id=?")
+            .bind(i64::from(uid)).bind(session.as_str()).bind(run.as_str()).fetch_optional(&self.pool).await?;
+        row.map(|(outcome,before,after,old,new,generation,observed)|{
+            let receipt=ProviderCompactionReceipt{outcome:ProviderCompactionOutcome::parse(&outcome)?,
+                before:before.map(unsigned).transpose()?,after:after.map(unsigned).transpose()?,
+                checkpoint_before:old.try_into().map_err(|_|StoreError::Integrity)?,
+                checkpoint_after:new.try_into().map_err(|_|StoreError::Integrity)?,
+                runtime_generation:unsigned(generation)?,observed_ms:unsigned(observed)?};
+            receipt.validate().map_err(|_|StoreError::Integrity)?;Ok(receipt)
+        }).transpose()
     }
 
     pub async fn list_conversations(

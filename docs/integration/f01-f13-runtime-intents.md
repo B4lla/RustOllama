@@ -162,3 +162,7 @@ Direct exit does not clear a durable hold or prove logout. Closed or
 reconciliation-required hosts cannot serve new control effects. Actual
 launch, independent OS/registry reviews and GUI composition remain to
 be wired and validated.
+
+### Durable manual compaction receipt (schema 45)
+
+The retained host publishes the exact before/after checkpoint digests, optional reported occupancy, outcome, native observation time and successor runtime generation in the same SQLite transaction as the distinct maintenance terminal. Readback is scoped to the local owner and logical session/run. Missing occupancy remains NULL, including when the other measurement is zero. No synthetic chat turn, physical resume grant or reconstructed historical receipt is created. Existing schema-44 completions remain without receipts; upgrade is explicit. Backup inventory and semantic checks include the new immutable table. Failure or expiry rolls back the terminal and receipt together; no native retry is authorized.
