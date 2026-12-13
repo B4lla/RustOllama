@@ -14,7 +14,9 @@ use ai_runtime_llamacpp::{
     rpc_supervisor::{Absence, Intent, Participant},
 };
 use std::path::Path;
-use tokio::{net::TcpStream, process::Child};
+use tokio::{net::TcpStream, process::Child, sync::oneshot, time::{self, MissedTickBehavior}};
+use crate::transport_monitor::Clock;
+use std::{net::SocketAddr, time::Duration};
 
 #[derive(Debug)]
 pub enum Error {
@@ -23,6 +25,7 @@ pub enum Error {
     Launch(linux_launch::Error), Child(std::io::Error), Readiness(readiness::Error),
     Probe(super::rpc_probe::Error),
     Tunnel(ai_runtime_llamacpp::rpc_mtls::Error),
+    RelayStopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,7 @@ struct Active {
     closed: Option<ProcessClosed>,
     child: Option<Child>,
     runtime: Option<RuntimeIdentity>,
+    published_channel: Option<(Hash, SocketAddr, Hash)>,
 }
 impl Active {
     fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
@@ -62,6 +66,17 @@ impl Active {
         }
         self.group.seal(true).map_err(Error::Cleanup)?;
         self.group.request_kill().map_err(Error::Cleanup)
+    }
+}
+
+/// If the relay future is dropped, its owned tunnel drops with it and
+/// this guard fences the process. A failed kill is not an absence proof.
+struct RelayGuard<'a> {
+    active: &'a mut Active,
+}
+impl Drop for RelayGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.active.request_stop(stop_intent(self.active.participant));
     }
 }
 
@@ -148,7 +163,7 @@ impl Worker {
         // Install uncertain ownership BEFORE invoking the host callback.
         // If it panics or reports uncertainty, the reservation is retained.
         self.active = Some(Active { participant, group, phase: Phase::LaunchUncertain,
-            launch_fenced: false, closed: None, child: None, runtime: None });
+            launch_fenced: false, closed: None, child: None, runtime: None, published_channel: None });
         Ok(())
     }
 
@@ -306,7 +321,7 @@ impl Worker {
         let identity = self.store.unresolved_group(participant).map_err(Error::Store)?
             .ok_or(Error::Recovery)?;
         let group = OwnedGroup::reopen_for_cleanup(identity, prior_launch_fenced).map_err(Error::Cleanup)?;
-        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None, runtime: None });
+        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None, runtime: None, published_channel: None });
         Ok(())
     }
 
@@ -428,11 +443,74 @@ impl Worker {
         // A send may already have reached the coordinator. Report loss as
         // uncertain and fence the local execution, not as remote rollback.
         if let Some(t) = tunnel {
-            if let Err(error) = t.reviewed_worker_channel(participant, scope.coordinator_pin, local) {
-                let _ = self.request_stop(stop_intent(participant));
-                return Err(Error::Tunnel(error));
+            match t.reviewed_worker_channel(participant, scope.coordinator_pin, local) {
+                Ok(evidence) if result.is_ok() => {
+                    let active = self.active.as_mut().ok_or(Error::Binding)?;
+                    if active.published_channel.is_some() {
+                        return Err(Error::Binding);
+                    }
+                    active.published_channel = Some((scope.coordinator_pin, local, evidence));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = self.request_stop(stop_intent(participant));
+                    return Err(Error::Tunnel(error));
+                }
             }
         }
+        result
+    }
+
+    /// Drive exactly the tunnel whose Ready was successfully published,
+    /// only after the trusted control owner confirms the coordinator's
+    /// durable Ready transition. This boolean is NOT a network ack; the
+    /// control adapter must independently verify journal acceptance.
+    /// No new connections/retries. Caller must monitor route and pairing
+    /// in parallel via its own owner and signal stop (or revoke the grant).
+    /// The sender closing is also cancellation.
+    pub async fn run_published_relay(
+        &mut self, participant: Participant,
+        mut tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
+        coordinator_ready_confirmed: bool, clock: &Clock,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        self.tick(now)?;
+        if !coordinator_ready_confirmed || self.sealed { return Err(Error::Binding); }
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        if active.participant != participant || active.phase != Phase::Running {
+            return Err(Error::Binding);
+        }
+        let (pin, local, expected) = active.published_channel.take().ok_or(Error::Binding)?;
+        // Consumed before await. No other tunnel or second pump is allowed.
+        let guard = RelayGuard { active };
+        if tunnel.reviewed_worker_channel(participant, pin, local).map_err(Error::Tunnel)? != expected {
+            return Err(Error::Binding);
+        }
+        let mut interval = time::interval(Duration::from_millis(100));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut floor = now;
+        let relay = tunnel.worker();
+        tokio::pin!(relay);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break Err(Error::RelayStopped),
+                _ = interval.tick() => {
+                    let at = clock.now().map_err(|_| Error::Clock)?;
+                    if at < floor { break Err(Error::Clock); }
+                    floor = at;
+                    let child = guard.active.child.as_mut().ok_or(Error::Recovery)?;
+                    if at >= participant.expires_at || child.try_wait().map_err(Error::Child)?.is_some() {
+                        break Err(Error::RelayStopped);
+                    }
+                }
+                report = &mut relay => break report.map_err(Error::Tunnel),
+            }
+        };
+        // Drop of guard requests process stop on every result including
+        // normal relay EOF; capacity remains held until positive cleanup.
+        self.now = floor;
         result
     }
 

@@ -498,6 +498,22 @@ impl DaemonTransport {
         result
     }
 
+    /// Trusted local control can inspect whether the exact remote Ready
+    /// is durable and still active before authorizing a one-shot pump.
+    /// This does not deliver an authenticated acknowledgement to the worker.
+    #[cfg(feature = "credential-result-host")]
+    pub fn remote_ready_committed(&mut self, participant: Participant, process_evidence: Digest,
+        now: u64) -> Result<bool, Error> {
+        if self.host.is_sealed() || process_evidence == [0;32] { return Ok(false); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.tick(now).map_err(Error::Journal)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        Ok(active_participant(&view, participant) && view.nodes.iter().any(|n| {
+            n.participant == participant && n.state == NodeState::Ready && n.ready_evidence == Some(process_evidence)
+        }))
+    }
+
     /// Only authenticated, exact remote receipt ingestion calls these
     /// helpers. No Start is dispatched, and a stale/terminal node cannot
     /// be promoted by a late network response.

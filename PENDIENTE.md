@@ -526,3 +526,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 publicación Ready de perfil fijado ligada al Tunnel gestionado real, scope/endpoint/peer/deadline/revocación exactos antes y después; pendiente prueba física de payload, digest binario y F01.
 
 - [x] F23 SHA-256 de helper/runtime/setpriv revisados antes de spawn/exec, hash del ejecutable del Child al observar readiness, revisión lógica F20 ligada al launch. Pendiente política de build/manifest y librerías, validación.
+
+- [x] F23 relay de worker ligado a canal publicado exacto, gate de Ready durable revisado, pump one-shot, monitor de lease/Child y cancelación/Drop stop; consulta local de Ready F20 persistido. Pendiente entrega autenticada de confirmación, servicio F01 y monitor paralelo, pruebas físicas.
