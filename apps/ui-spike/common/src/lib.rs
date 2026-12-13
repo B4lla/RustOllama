@@ -276,6 +276,20 @@ struct CloseSnapshot {
 }
 struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 
+/// A configured history destination, not a discovery result or permission grant.
+#[derive(Debug,Clone,PartialEq,Eq,Hash)]
+pub struct HistoryTab {
+    pub name:String,
+    pub active:bool,
+    pub draft:bool,
+    pub select:Option<Action>,
+}
+impl HistoryTab{
+    pub fn caption(&self)->String{
+        format!("{}{}{}",if self.active{"✓ "}else{""},self.name,if self.draft{" *"}else{""})
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
@@ -551,6 +565,24 @@ impl Model {
         }
         lines
     }
+    pub fn history_tabs(&self)->Vec<HistoryTab>{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat{
+            if let Some(chats)=self.service_review.history_chat_list(){
+                let selected=self.service_review.history_selected_chat();
+                let switchable=!self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none()&&self.chat_generation<u64::MAX;
+                return chats.iter().enumerate().map(|(index,chat)|{
+                    let active=selected==Some(chat.as_str());
+                    let draft=if active{self.composer.has_draft()}else{
+                        self.parked_history_drafts.get(chat.as_str()).is_some_and(|(c,_)|c.has_draft())
+                    };
+                    let select=if switchable&&!active{u8::try_from(index).ok().and_then(|i|self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatSelect(i)))}else{None};
+                    HistoryTab{name:chat.as_str().chars().flat_map(char::escape_default).collect(),active,draft,select}
+                }).collect();
+            }
+        }
+        Vec::new()
+    }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
@@ -688,7 +720,7 @@ impl Model {
     fn dispatch_inner(&mut self, action: Action) -> bool {
         // Do not silently cancel an active IME composition to switch destination.
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext,..})&&self.composition.is_some(){return false;}
+        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_),..})&&self.composition.is_some(){return false;}
          self.pointer_end();
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
@@ -698,7 +730,7 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
-                if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext){
+                if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)){
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
                     {
                         if self.composer.confirming()||self.composer.prepared()||self.composition.is_some(){return false;}

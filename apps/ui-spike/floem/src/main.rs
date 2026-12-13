@@ -1177,6 +1177,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(move |s| if model.with(Model::diagnostic_visible) {
         s.row_gap(SPACE_SMALL as f64)
     } else { s.hide() });
+    let history_tabs=dyn_stack(move ||model.with(Model::history_tabs),|tab|tab.clone(),move |tab|{
+        let action=tab.select;
+        let active=tab.active;
+        button(tab.caption()).keyboard_navigable().disabled(move ||action.is_none())
+            .action(move ||if let Some(action)=action{ui.dispatch(action);})
+            .style(move |s|model.with(|m|control_surface(s,m.palette(),ControlState::new(action.is_some(),active))))
+    }).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let diagnostic_controls = dyn_stack(
         move || model.with(Model::diagnostic_controls), |spec| *spec,
         move |spec| optional_control(spec, ui),
@@ -1217,6 +1224,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(|s| s.row_gap(SPACE_SMALL as f64));
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
+        history_tabs,
         diagnostic,
         diagnostic_controls,
         git_controls,

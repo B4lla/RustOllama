@@ -891,6 +891,20 @@ impl Render for Shell {
             }
             for spec in self.model.review_copy_controls(){diff_toolbar=diff_toolbar.child(review_copy_control(spec,locale,palette,cx));}
         }
+        let mut history_tabs=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (index,tab) in self.model.history_tabs().into_iter().enumerate(){
+            let visual=ControlState::new(tab.select.is_some(),tab.active).visual(palette);
+            let mut item=div().id(("history-tab",index)).p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS))
+                .border_1().border_color(rgb(visual.border)).bg(rgb(visual.background)).text_color(rgb(visual.foreground)).child(tab.caption());
+            if let Some(action)=tab.select{
+                item=item.tab_index(0).cursor_pointer().in_focus(move |s|s.border_color(rgb(visual.focus_border)))
+                    .on_click(cx.listener(move |this,_,_,cx|{let _=this.dispatch(action,cx);}))
+                    .on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){let _=this.dispatch(action,cx);cx.stop_propagation();}
+                    }));
+            }
+            history_tabs=history_tabs.child(item);
+        }
         let mut workspace_tabs=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for (index,tab) in self.model.workspace_tabs().into_iter().enumerate(){
             let title=format!("{}{}{}",if tab.pinned{"[P] "}else{""},tab.name,if tab.attention{" *"}else{""});
@@ -997,6 +1011,7 @@ impl Render for Shell {
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap(px(SPACE)).p(px(PADDING))
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
+            .child(history_tabs)
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))

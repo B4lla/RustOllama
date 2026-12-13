@@ -15,13 +15,21 @@ impl Config{
     pub(crate) fn can_switch(&self,forward:bool)->bool{
         self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
     }
-    pub(crate) fn switch(&mut self,forward:bool)->bool{
-        if !self.can_switch(forward){return false;}
+    pub(crate) fn chats(&self)->&[ConversationId]{&self.chats}
+    pub(crate) fn can_select(&self,index:u8)->bool{
+        self.chats.get(usize::from(index)).is_some_and(|chat|chat!=&self.chat)
+    }
+    pub(crate) fn select(&mut self,index:u8)->bool{
+        if !self.can_select(index){return false;}
         // Do not change target while a confirmed request or incomplete journal exists.
         if self.journal.as_ref().is_some_and(|j|!matches!(j.pending_chat(),Ok(None))){return false;}
+        self.chat=self.chats[usize::from(index)].clone();true
+    }
+    pub(crate) fn switch(&mut self,forward:bool)->bool{
+        if !self.can_switch(forward){return false;}
         let Some(i)=self.index()else{return false;};
         let next=if forward{i+1}else{i-1};
-        self.chat=self.chats[next].clone();true
+        u8::try_from(next).ok().is_some_and(|index|self.select(index))
     }
     pub(crate) fn scope_line(&self,l:Locale)->String{
         let label=if l==Locale::Es{"Destino IPC seleccionado (lista local, permiso validado por daemon)"}else{"Selected IPC destination (local list, grant checked by daemon)"};
@@ -140,7 +148,7 @@ impl Outbox{
         if let Some(j)=&config.journal{if let Some(f)=j.recover(config)?{out.phase=Phase::Uncertain(f);}}
         Ok(out)
     }
-    pub(crate) fn can_stage(&self,token:ComposerToken)->bool{matches!(self.phase,Phase::Idle)&&self.last_saved!=Some(token)}
+    pub(crate) fn can_stage(&self,token:ComposerToken)->bool{matches!(self.phase,Phase::Idle)&&self.saved_revision()!=Some(token.revision)}
     pub(crate) fn stage(&mut self,config:&Config,token:ComposerToken,body:&str)->bool{
         if !self.can_stage(token)||body.trim().is_empty()||body.len()>crate::MAX_DRAFT_BYTES{return false;}
         let mut random=[0u8;16];if getrandom::fill(&mut random).is_err(){return false;}
@@ -237,6 +245,7 @@ mod outbox_tests{
         let saved=o.saved_revision();o.reset_idle_target();
         assert!(o.can_stage(token));o.restore_saved_revision(4,saved);
         assert!(!o.can_stage(ComposerToken{chat_generation:4,revision:2}));
+        assert!(!o.can_stage(ComposerToken{chat_generation:5,revision:2})); // refresh, same composer
         assert!(o.can_stage(ComposerToken{chat_generation:4,revision:3}));Ok(())
     }
 }

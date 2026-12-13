@@ -1962,8 +1962,10 @@
         let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(||invalid("route"))?;
         assert!(m.dispatch(route));
         let old=m.composer_token().ok_or_else(||invalid("composer"))?;
-        let next=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).ok_or_else(||invalid("next"))?;
+        let tabs=m.history_tabs();assert_eq!(tabs.len(),2);assert!(tabs[0].active&&tabs[0].draft);assert!(tabs[0].select.is_none());
+        let next=tabs[1].select.ok_or_else(||invalid("next"))?;
         assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"");
+        let tabs=m.history_tabs();assert!(tabs[1].active&&!tabs[1].draft);assert!(tabs[0].draft);
         assert!(!m.compose_key(old,Key::Insert("stale")));
         assert!(m.any_composer_draft());assert!(!m.request_window_close());
         let close=m.close_confirm_action().ok_or_else(||invalid("close"))?;
