@@ -21,3 +21,7 @@ With both canonical-provider-host and claude-session-lab, CanonicalService::open
 ```sh
 cargo test -p ai-daemon --features canonical-provider-host,claude-session-lab --lib
 ```
+
+## Explicit Codex OAuth controller
+
+Linux canonical-provider-host now owns a borrow of the unique F01 Instance and gated JournalLogin. Fresh slot preflight, initialize/read empty/start confirmed/open browser confirmed/poll/read authenticated account/finish native/publish F01 are separate typed transitions. No URLs or secrets are exported, no automatic browser opening. Native registration retains the original central authority and protected anchor protocol; F01 is only published after Ready readback and fresh independent review. Cancellation/abort keep native reconciliation semantics; no automatic release or login retry. A crash between native and F01 publication is recovered through the existing register_codex exact Ready review, not another OAuth launch. UI action bridge and concrete central authority still required. One pure transition regression, not executed.
