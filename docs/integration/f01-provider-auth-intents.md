@@ -55,3 +55,7 @@ Explicit local recovery fences the exact canonical epoch (or requires no first e
 ## Immediate registered supervisor stop delivery
 
 Native account revocation and uncertain recovery now deliver pending stop requests through the actual broker-owned StopRegistry, using the existing one-request-per-grant policy and fail-closed behavior. Delivery is not exit evidence; reconciliation still requires independent terminal review and no durable dispatch hold. No new registry or automatic retry is created.
+
+## Revocation failure and fresh terminal recovery
+
+All three canonical native revocation paths attempt registered supervisor stop delivery even if durable broker revocation fails (anchor verification may enqueue emergency stops). The original revocation error takes precedence; a delivery failure also blocks success. Uncertain Codex recovery rechecks the exact revoked canonical epoch (or absence of any first epoch), broker inventory, both broker revisions and published native anchor after the independent review. Clock regression or expiry at 30 seconds rejects publication, including time spent awaiting the second authority check. This does not constitute a physical review source or proof of process exit. Two regression tests were added for stop delivery error precedence and the recovery time window; not executed.
