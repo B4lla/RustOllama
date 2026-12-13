@@ -1024,7 +1024,7 @@ mod tests{
         let id=ConversationId::parse("actual-chat").map_err(|_|io::Error::other("invalid ID"))?;
         let mut v=View::default();v.configure_db(config);
         v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Conversations{
-            after:None,records:vec![ConversationSummary{id:id.clone(),created_ms:1}],titles:Default::default(),next:Some(id.clone()),
+            after:None,records:vec![ConversationSummary{id:id.clone(),created_ms:1,title:None}],titles:Default::default(),next:Some(id.clone()),
         }))));
         assert!(v.action(Panel::Chat,Command::DbOpenChat).is_none());
         assert!(matches!(v.db_request(Panel::Chat,Command::DbNext),Some(OfflineRequest::Conversations{after:Some(i)}) if i==id));
@@ -1064,7 +1064,7 @@ mod tests{
         let retired=ProjectId::parse("retired").map_err(|_|io::Error::other("invalid project"))?;
         let mut v=View::default();v.configure_db(config);
         v.result=Some((Panel::Library,Ok(Review::Database(OfflineSnapshot::Projects{workspace:w.clone(),after:None,
-            records:vec![ProjectRecord{id:p.clone(),workspace:w.clone(),retired:false},ProjectRecord{id:retired,workspace:w.clone(),retired:true}],names:Default::default(),next:None}))));
+            records:vec![ProjectRecord{id:p.clone(),workspace:w.clone(),retired:false,display_name:p.as_str().into()},ProjectRecord{id:retired.clone(),workspace:w.clone(),retired:true,display_name:retired.as_str().into()}],names:Default::default(),next:None}))));
         assert!(v.apply(Panel::Library,0,Command::DbSelectNext).0);
         assert!(matches!(v.db_request(Panel::Library,Command::DbSelectedPreferences),Some(OfflineRequest::Preferences{scope:PreferenceScope::Project(id)}) if id==p));
         assert!(v.action(Panel::Chat,Command::DbNext).is_none());

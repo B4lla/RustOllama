@@ -373,6 +373,21 @@ mod tests{
         let snapshot=OfflineSnapshot::Preferences{scope:PreferenceScope::Global,theme:None,language:None};
         assert_eq!(appearance(&snapshot),None);
     }
+    #[test]fn project_and_chat_titles_are_inert_in_offline_review()->Result<(),Box<dyn std::error::Error>>{
+        let chat=ConversationId::parse("c")?;
+        let w=WorkspaceId::parse("w")?;
+        let c=OfflineSnapshot::Chat{chat:chat.clone(),after:0,conversations:vec![ai_persistence::ConversationSummary{
+            id:chat,created_ms:1,title:Some("Title\u{202e}".into())
+        }],titles:[("c".into(),"Title\u{202e}".into())].into_iter().collect(),messages:vec![],next:None};
+        let lines=super::lines(&c,Locale::En,None);
+        assert!(lines.iter().any(|line|line.contains("Title\\u{202e}")));
+        assert!(lines.iter().all(|line|!line.contains('\u{202e}')));
+        let library=OfflineSnapshot::Library{workspace:w.clone(),workspaces:vec![],projects:vec![ai_persistence::ProjectRecord{
+            id:ai_domain::ProjectId::parse("p")?,workspace:w,retired:false,display_name:"Custom name".into()
+        }],names:[("p".into(),"Custom name".into())].into_iter().collect()};
+        assert!(super::lines(&library,Locale::En,None).iter().any(|line|line.contains("Custom name (p)")));
+        Ok(())
+    }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");
         assert!(!short);assert!(!p.chars().any(char::is_control));assert!(p.contains("\\n"));assert!(p.contains("\\u{202e}"));
