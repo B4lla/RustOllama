@@ -51,7 +51,7 @@ async fn owner(db:&Instance,key:&AccountKey)->Result<u32>{
     let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Mismatch)?;
     if db.local_owner_id(uid).await?.as_ref()!=Some(&key.owner){return Err(Error::Mismatch);}Ok(uid)
 }
-async fn scope(db:&Instance,key:&AccountKey,s:&Scope)->Result<u32>{
+pub(super) async fn scope(db:&Instance,key:&AccountKey,s:&Scope)->Result<u32>{
     let uid=owner(db,key).await?;
     if s.owner!=key.owner{return Err(Error::Mismatch);}
     let (who,p)=db.live_subagent_scope(uid,&s.conversation).await?.ok_or(Error::Mismatch)?;
@@ -61,6 +61,10 @@ async fn scope(db:&Instance,key:&AccountKey,s:&Scope)->Result<u32>{
 fn codex_review(journal:&Journal,store:&mut impl AnchorStore,r:&SelectionReview,now:u64)->Result<View>{
     journal.require_published(store)?;
     let v=journal.view(&r.snapshot.key)?.ok_or(Error::Mismatch)?;
+    validate_codex_view(&v,r,now)?;
+    Ok(v)
+}
+fn validate_codex_view(v:&View,r:&SelectionReview,now:u64)->Result<()>{
     if r.snapshot.key.provider.as_str()!="codex"||r.snapshot.scope!=r.scope
         ||r.snapshot.state!=AccountState::Active||r.snapshot.billing!=Billing::Subscription
         ||now>=r.snapshot.valid_until_ms||r.observed_ms>now||now>=r.expires_ms
@@ -70,16 +74,20 @@ fn codex_review(journal:&Journal,store:&mut impl AnchorStore,r:&SelectionReview,
         ||v.profile!=r.profile||v.identity!=Some(r.identity)||v.release!=r.release||v.policy!=r.policy{
         return Err(Error::Mismatch);
     }
-    Ok(v)
+    Ok(())
 }
 /// Call after the existing JournalLogin.finish and independent registry
 /// readback complete. Unpublished/staged/uncertain enrollment cannot bind F01.
 pub async fn register_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
     review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
     let v=codex_review(journal,store,review,now)?;
+    register_codex_view(db,&v,review,expected_epoch,now).await
+}
+pub(super) async fn register_codex_view(db:&mut Instance,v:&View,review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
+    validate_codex_view(v,review,now)?;
     let key=&review.snapshot.key;
     let uid=scope(db,key,&review.scope).await?;
-    let proof=codex_proof(key,&v,v.generation)?;
+    let proof=codex_proof(key,v,v.generation)?;
     Ok(db.record_native_provider_account(uid,key.account.as_str(),ProviderKind::Codex,expected_epoch,proof,now).await?)
 }
 async fn match_codex(db:&Instance,uid:u32,key:&AccountKey,epoch:&ProviderAccountKey,v:&View,generation:u64)

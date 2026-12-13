@@ -431,6 +431,10 @@ fn provider_lines(v:&providers::View,l:Locale,selected:Option<usize>)->Vec<Strin
             rows.push(if *unrevoked_only{tr(l,"Account epochs without recorded revocation","Épocas de cuenta sin revocación registrada")}else{tr(l,"Saved provider account epochs","Épocas de cuenta de proveedor guardadas")}.into());
             for (i,a) in accounts.iter().enumerate(){rows.extend(account_lines(a,l,selected==Some(i)));}
             if accounts.is_empty(){rows.push(tr(l,"No matching account epochs","Sin épocas de cuenta coincidentes").into());}
+            else if let Some(i)=selected.filter(|i|*i<accounts.len()){
+                rows.push(format!("{}: {}/{} · {}",tr(l,"Selected account epoch","Época de cuenta seleccionada"),i+1,accounts.len(),
+                    tr(l,"Inspect detail to read exact bound sessions; selection grants no native action.","Consulta el detalle para leer las sesiones vinculadas exactas; seleccionar no concede acciones nativas.")));
+            }else{rows.push(tr(l,"Use Next to inspect an account; no account selected.","Usa Siguiente para consultar una cuenta; ninguna seleccionada.").into());}
         }
         View::Sessions{account,rows:sessions,..}=>{
             rows.extend(account_lines(account,l,false));
