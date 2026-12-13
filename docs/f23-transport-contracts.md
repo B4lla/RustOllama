@@ -374,3 +374,7 @@ Worker::run_published_relay_with_stop integra una lane control local acotada (mp
 ## Composición de Stop y ausencia en coordinador
 
 RemoteStops::deliver_live_stop y collect_live_absence reciben dos sockets localmente revisados, ejecutan oferta y operación con el mismo TTL, requieren journal F20 Stopping y participante exacto antes de oferta y antes de operación; invalidan permiso restante al retornar. Un Stop ACK no acredita ausencia. Worker expone stop_lane de capacidad uno; el futuro de control toma sólo store e identidad, no el propietario entero. Falta servicio F01 que abra/acepte y empareje sockets, monitor concurrente del coordinador y recovery automático; no se ejecutan pruebas.
+
+## Adquisición explícita de sockets F23
+
+Módulo sockets Linux: Plan revisado fija IP/puerto coordinador e IP fuente worker; rechaza wildcard, multicast, link-local, IPv4 mapped y familias/loopback incompatibles. Listener one-shot bind exacto/backlog 4, hasta 8 conexiones IP no autorizada, deadline <=10s, descarta sin leer; worker bind IP fuente antes de connect. PairPlan exige dos puertos distintos de misma pareja, bind de ambos antes de accept y adquisición concurrente con plazo global. Route se deriva sólo tras comprobar tuple; IP no autentica, cada operación conserva mTLS/pins/scope. No DNS, discovery, retry, listener compartido ni configuración firewall. Regresión escrita, sin ejecutar.

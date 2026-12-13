@@ -16,6 +16,8 @@ pub mod worker;
 pub mod linux_launch;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod readiness;
+#[cfg(target_os = "linux")]
+pub mod sockets;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod rpc_probe;
 #[cfg(target_os = "linux")]
