@@ -12,10 +12,10 @@ pub const VERSION:u32=1;
 pub enum Operation{Unknown=0,Status=1,Propose=2,Withdraw=3,ReadUsage=4,ReadResponse=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2,SendSavedText=3}
+pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2,SendSavedText=3,Compact=4}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3}
+pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3,Retained=4}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
@@ -61,6 +61,7 @@ pub struct Reply{
     #[prost(string,tag="20")]pub pending_message_id:String,
     #[prost(uint64,tag="21")]pub pending_message_sequence:u64,
     #[prost(enumeration="Outcome",tag="22")]pub outcome:i32,
+    #[prost(string,tag="23")]pub maintenance_run:String,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
@@ -107,7 +108,7 @@ pub struct ResponseChunk{
     #[prost(string,tag="5")]pub text:String,
     #[prost(bool,tag="6")]pub complete:bool,
 }
-fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt|Action::SendSavedText))}
+fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt|Action::SendSavedText|Action::Compact))}
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION||r.sequence==0{return Err(ControlError::Invalid);}
     SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
@@ -135,7 +136,8 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             &&r.allowed.is_empty()&&r.pending==0&&r.account.is_empty()&&r.account_epoch==0
             &&r.observed_ms==0&&r.expires_ms==0&&r.snapshot==0&&r.message_count==0
             &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()
-            &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0&&r.outcome==0=>Ok(()),
+            &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0&&r.outcome==0
+            &&r.maintenance_run.is_empty()=>Ok(()),
         Code::Ok=>{
             SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
@@ -147,7 +149,8 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
                 ||r.allowed.len()>2{return Err(invalid);}
             let fits=|a:i32|match Action::try_from(a){
                 Ok(Action::RefreshQuota|Action::SendSavedText)=>p==Phase::Ready,
-                Ok(Action::Interrupt)=>p==Phase::Running,_=>false};
+                Ok(Action::Interrupt)=>p==Phase::Running,
+                Ok(Action::Compact)=>p==Phase::Retained,_=>false};
             for(i,a)in r.allowed.iter().enumerate(){
                 if !fits(*a)||r.allowed[..i].contains(a){return Err(invalid);}
             }
@@ -156,6 +159,11 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
                 MessageId::parse(&r.pending_message_id).map_err(|_|invalid)?;
                 if r.pending_message_sequence==0{return Err(invalid);}
             }else if !r.pending_message_id.is_empty()||r.pending_message_sequence!=0{return Err(invalid);}
+            if p==Phase::Retained{
+                RunId::parse(&r.maintenance_run).map_err(|_|invalid)?;
+                if r.maintenance_run==r.run||r.message_count!=0||r.omitted_completed!=0
+                    ||r.window_count!=0||r.usage.is_some()||r.response.is_some(){return Err(invalid);}
+            }else if !r.maintenance_run.is_empty(){return Err(invalid);}
             if r.snapshot==0||r.message_count>MAX_PUBLIC_MESSAGES||r.window_count>MAX_WINDOWS
                 ||r.usage.is_some()&&r.response.is_some(){return Err(invalid);}
             if let Some(u)=&r.usage{
@@ -211,7 +219,7 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
 pub struct Snapshot {
     pub session:String,pub run:String,pub account:String,pub account_epoch:u64,
     pub revision:u64,pub message_count:u32,pub omitted_completed:u32,
-    pub window_count:u32,pub phase:Phase,pub outcome:Outcome,
+    pub window_count:u32,pub phase:Phase,pub outcome:Outcome,pub maintenance_run:String,
 }
 impl Snapshot{
     pub fn from_status(r:&Reply)->Result<Self,ControlError>{
@@ -227,7 +235,8 @@ impl Snapshot{
             account_epoch:r.account_epoch,revision:r.snapshot,message_count:r.message_count,
             omitted_completed:r.omitted_completed,window_count:r.window_count,
             phase:Phase::try_from(r.phase).map_err(|_|ControlError::Invalid)?,
-            outcome:Outcome::try_from(r.outcome).map_err(|_|ControlError::Invalid)?})
+            outcome:Outcome::try_from(r.outcome).map_err(|_|ControlError::Invalid)?,
+            maintenance_run:r.maintenance_run.clone()})
     }
     pub fn matches(&self,r:&Reply)->Result<(),ControlError>{
         validate_reply(r.sequence,r)?;
@@ -291,6 +300,17 @@ mod tests{
         r.operation=Operation::Propose as i32;r.action=Action::Interrupt as i32;
         assert!(validate_request(&r).is_err());r.revision=1;assert!(validate_request(&r).is_ok());
         r.run.clear();assert!(validate_request(&r).is_err());
+    }
+    #[test]fn retained_status_requires_distinct_maintenance_run(){
+        let mut r=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"session".into(),
+            run:"run".into(),account:"account".into(),account_epoch:1,revision:1,snapshot:1,
+            phase:Phase::Retained as i32,observed_ms:1,expires_ms:2,allowed:vec![Action::Compact as i32],
+            ..Default::default()};
+        assert!(validate_reply(1,&r).is_err());
+        r.maintenance_run="run".into();assert!(validate_reply(1,&r).is_err());
+        r.maintenance_run="maintenance".into();assert!(validate_reply(1,&r).is_ok());
+        r.allowed=vec![Action::SendSavedText as i32];assert!(validate_reply(1,&r).is_err());
+        r.allowed=vec![Action::Compact as i32];r.message_count=1;assert!(validate_reply(1,&r).is_err());
     }
     #[test]fn send_requires_a_saved_message_not_plaintext(){
         let mut r=Request{version:VERSION,sequence:1,operation:Operation::Propose as i32,

@@ -10,6 +10,7 @@ use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 pub mod controls;
+pub mod maintenance;
 #[cfg(feature="codex-attachment-service")]
 pub mod attachments;
 

@@ -70,3 +70,17 @@ These are server/client building blocks. The actual graphical UI and
 physical owner launcher still need wiring. The wire is an unreleased
 development contract; existing consumers must be updated together. No
 socket, provider request, compilation or test execution was performed.
+
+## Retained maintenance endpoint
+An exclusive retained owner can use the same local runtime socket with
+the separate maintenance controller (not concurrently with the active
+run endpoint). The host prepares a distinct canonical maintenance run
+and reviewed checkpoint before exposing a Retained status. Only a
+revision-bound Compact intent is accepted; no arbitrary checkpoint,
+run creation or authority comes from the client. The pending intent and
+one-use plan are consumed before the host's independently confirmed
+maintenance call. Revalidate the retained process and canonical session
+before serving; expiry or drift invalidates the plan. The existing
+manual-compaction path still owns the fresh Gate/Book and native reviews,
+result and uncertainty. No terminal record or successful compaction is
+fabricated. The launcher and graphical consumer remain to be connected.
