@@ -1,8 +1,8 @@
 //! F01/F18/F14 native Claude account registration and explicit selection.
 //! No token custody, login automation, API fallback or terminal scraping.
-use ai_domain::SessionId;
+use ai_domain::{EvidenceId,SessionId};
 use ai_persistence::{BillingKind,Instance,ProviderAccountDraft,ProviderAccountKey,ProviderKind,StoreError};
-use ai_provider_gateway::{AccountKey,Scope,credential_broker::host,credential_vault::OsStore,
+use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,credential_broker::host,credential_vault::OsStore,
     claude::manual::{authorization::Authority,native::catalog::{self,Catalog,Selection}}};
 use serde::Serialize;
 
@@ -101,4 +101,65 @@ pub async fn select_registered<A:Authority,B:OsStore>(
     broker_check(broker,selection.account(),before).await?;
     selection.revalidate(||Ok(clock()))?;
     Ok(selection)
+}
+
+/// Explicit reviewed revocation of a registered, idle native profile.
+/// Holding Catalog excludes an active or unresolved native journal owner.
+/// This is local authorization revocation, not provider-side logout.
+pub struct RevokeReview {
+    pub account:ProviderAccountKey,
+    pub observed_ms:u64,
+    pub expires_ms:u64,
+    pub evidence:EvidenceId,
+    pub confirmed:bool,
+}
+fn current_review(review:&RevokeReview,now:u64)->bool{
+    review.confirmed&&review.account.epoch==1&&review.observed_ms<=now
+        &&now<review.expires_ms&&review.expires_ms-review.observed_ms<=60_000
+}
+pub async fn revoke_idle<B:OsStore>(
+    db:&mut Instance,uid:u32,catalog:&Catalog,broker:&mut host::Service<B>,
+    review:&RevokeReview,mut clock:impl FnMut()->u64,
+)->Result<(),Error>{
+    let owner=db.local_owner_id(uid).await?.ok_or(Error::Review)?;
+    let account=AccountKey{owner,provider:ProviderId::parse("claude").map_err(|_|Error::Review)?,
+        account:AccountId::parse(&review.account.id).map_err(|_|Error::Review)?};
+    let saved=db.provider_account(uid,&review.account).await?.ok_or(Error::Review)?;
+    let start=clock();
+    if !current_review(review,start)||saved.provider!=ProviderKind::Claude
+        ||saved.billing!=BillingKind::Subscription||saved.revoked_ms.is_some()
+        ||saved.bound_ms>start||!catalog.accounts()?.contains(&account){return Err(Error::Review);}
+    broker_check(broker,&account,start).await?;
+    let now=clock();
+    if now<start||!current_review(review,now)||!catalog.accounts()?.contains(&account){
+        return Err(Error::Review);
+    }
+    let stops=broker.revoke_account(now,&account).await.map_err(|_|Error::ReconciliationRequired)?;
+    if !stops.is_empty(){return Err(Error::ReconciliationRequired);}
+    let at=clock();
+    let inventory=broker.account_inventory(at,&account,0).await.map_err(|_|Error::ReconciliationRequired)?;
+    let final_now=clock();
+    if at<now||final_now<at||!current_review(review,final_now)||!inventory.revoked
+        ||!inventory.available||broker.dispatch_held()
+        ||!catalog.accounts().map_err(|_|Error::ReconciliationRequired)?.contains(&account){
+        return Err(Error::ReconciliationRequired);
+    }
+    db.revoke_provider_account(uid,&review.account,final_now).await.map_err(|_|Error::ReconciliationRequired)?;
+    let readback=db.provider_account(uid,&review.account).await.map_err(|_|Error::ReconciliationRequired)?;
+    if readback.is_none_or(|s|s.revoked_ms!=Some(final_now)){return Err(Error::ReconciliationRequired);}
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn revocation_confirmation_expires_and_cannot_reuse_account_epoch(){
+        let mut review=RevokeReview{account:ProviderAccountKey{id:"claude-one".into(),epoch:1},
+            observed_ms:10,expires_ms:20,evidence:EvidenceId::parse("confirm").unwrap(),confirmed:true};
+        assert!(current_review(&review,10));assert!(current_review(&review,19));
+        assert!(!current_review(&review,9));assert!(!current_review(&review,20));
+        review.account.epoch=2;assert!(!current_review(&review,15));
+        review.account.epoch=1;review.confirmed=false;assert!(!current_review(&review,15));
+    }
 }

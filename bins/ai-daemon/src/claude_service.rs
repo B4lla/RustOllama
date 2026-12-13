@@ -293,6 +293,20 @@ pub mod pinned {
             request.delegated_parent,request.size,authority,observer,broker,admit).await?;
         Ok((service,revoke))
     }
+    /// Registered-account counterpart of the laboratory entry point.
+    /// The OS-pinned human broker is reused; no unauthenticated input path.
+    pub async fn open_registered<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
+        dir:&Path,request:NativeRequest,session:&SessionId,credentials:&mut credentials::Service<S>,
+        clock:SessionClock,launcher:L,painter:V,authority:A,
+        observer:Box<dyn config_review::Observer>,ui:U)
+        ->Result<(PinnedService<L,V,A,U>,Revocation<SessionClock,U>),Error>{
+        let (admit,broker,revoke)=broker::bind(clock.clone(),ui,request.session.scope.owner.clone(),
+            request.ui_process,request.ui_executable).map_err(Error::Broker)?;
+        let platform=LinuxPlatform::new(launcher,clock,painter,request.delegated_parent,request.size);
+        let service=Service::open_registered(dir,request.session,session,credentials,
+            platform,authority,observer,broker,admit).await?;
+        Ok((service,revoke))
+    }
     /// Explicit owner loss/shutdown. Do not rely on the next poll alone.
     /// Both revocation and stop admission run even if one of them fails.
     /// The caller still owns service and must drain/reconcile before close.

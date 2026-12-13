@@ -23,3 +23,18 @@ usage inference, terminal transcript extraction or Claude SDK activation.
 Concrete official login observation, AtomicLauncher, NativeUi/Painter,
 Windows implementation and product UI are still required. The account
 catalogue and adapters are not proof that a subscription is authenticated.
+
+## Revocation and pinned native UI route
+
+The native selected generation is rechecked against the current physical
+profile, binary, catalogue fingerprint and journal after external async
+work. The pinned human UI broker also has a registered-account opening
+route. Idle revocation requires the held catalog lease, exact canonical
+account and fresh explicit review; F18 is revoked first and F01 second.
+An outstanding stop request or partial write requires reconciliation.
+The profile and native credential files are preserved. No provider-side
+logout or removal is inferred. Native session/turn IDs remain unknown;
+there is no fabricated provider_session_binding and no durable mapping
+from an interactive CLI attempt to the logical session yet.
+Regression tests for registration-reference drift, catalogue change,
+clock and revocation review are written, not executed.

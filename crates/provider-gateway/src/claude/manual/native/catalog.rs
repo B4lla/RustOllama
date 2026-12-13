@@ -348,12 +348,12 @@ impl Catalog{
         if final_now<now{return Err(Error::Clock);}
         pin.matches(&live,final_now)?;
         self.ready()?;
-        Ok(Selection{journal:self.journal,profiles:self.profiles,pin,authority,now:final_now})
+        Ok(Selection{journal:self.journal,profiles:self.profiles,pin,authority,now:final_now,committed:self.committed})
     }
 }
 /// One selected account, the exact source and exclusive journal lease.
 /// Only construct the strict staged native dispatcher; no launch here.
-pub struct Selection<A:Authority>{journal:Journal,profiles:Profiles,pin:Pin,authority:A,now:u64}
+pub struct Selection<A:Authority>{journal:Journal,profiles:Profiles,pin:Pin,authority:A,now:u64,committed:Option<[u8;32]>}
 impl<A:Authority> Selection<A>{
     pub fn account(&self)->&AccountKey{&self.pin.verified().account.key}
     pub fn scope(&self)->&Scope{&self.pin.verified().account.scope}
@@ -368,8 +368,13 @@ impl<A:Authority> Selection<A>{
         let now=clock()?;
         if now<before{return Err(Error::Clock);}
         self.pin.matches(&live,now)?;
-        self.profiles.select(self.account())?;
+        Prepared::verify(self.pin.verified(),&self.profiles,now)?;
         available(&self.journal)?;
+        let root=self.journal.root();
+        if checked_file(root,&root.join(STAGING))?
+            ||read_catalog(root)?.as_deref().map(fingerprint)!=self.committed{
+            return Err(Error::Uncertain);
+        }
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         self.now=now;
         Ok(now)
@@ -493,6 +498,25 @@ mod tests{
         assert_eq!(selected.account(),&key("first"));assert_eq!(selected.authority.calls,2);
         assert!(Journal::open(&root).is_err());drop(selected);
         assert!(Journal::open(&root).is_ok());
+    }
+    #[test]
+    fn registration_ref_is_generation_bound_and_revalidation_detects_catalog_drift(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();
+        let v=observed(&root);let scope=v.verified.account.scope.clone();
+        let pin=Pin::new(v.clone(),2).unwrap();
+        let mut next=v.clone();next.generation+=1;
+        assert_ne!(pin.registration_ref(),Pin::new(next,2).unwrap().registration_ref());
+        let mut next=v.clone();next.login_binding=ai_domain::EvidenceId::parse("different-login").unwrap();
+        assert_ne!(pin.registration_ref(),Pin::new(next,2).unwrap().registration_ref());
+        let mut selected=c.select(&key("first"),&scope,Source{observation:v,calls:0,drift:false},||Ok(2)).unwrap();
+        assert_eq!(selected.registration_ref(),pin.registration_ref());
+        assert_eq!(selected.revalidate(||Ok(3)),Ok(3));
+        assert_eq!(selected.revalidate(||Ok(2)),Err(Error::Clock));
+        let mut bytes=fs::read(root.join(NAME)).unwrap();bytes.push(b' ');
+        fs::write(root.join(NAME),bytes).unwrap();
+        assert_eq!(selected.revalidate(||Ok(4)),Err(Error::Uncertain));
     }
     #[test]
     fn selection_refuses_authorization_drift_and_extra_charge(){
