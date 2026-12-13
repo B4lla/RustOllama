@@ -139,3 +139,32 @@ fn distributed_metadata_queries_are_scoped_and_do_not_grant_runtime_authority()-
     assert!(!cli(&["lab-canonical-metadata",d,"project","p","test-jobs","-","16"])?.status.success());
     Ok(())
 }
+
+#[test]
+fn saved_inventory_is_not_physical_verification_or_payload_access()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-workspace",d,"w"])?;
+    for (scope,id,query,flag) in [
+        ("global","global",vec!["installed-models","-","-","16"],"inference_authorized"),
+        ("workspace","w",vec!["saved-attachments","-","16"],"payload_access_authorized"),
+    ]{
+        let mut args=vec!["lab-canonical-metadata",d,scope,id];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["physical_verified"],false);
+        assert_eq!(v["result"][flag],false);
+        assert_eq!(v["result"]["records"],serde_json::json!([]));
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"global","global","installed-models","m","-","16"],
+        vec!["lab-canonical-metadata",d,"global","global","saved-attachments","-","16"],
+        vec!["lab-canonical-metadata",d,"workspace","w","saved-attachments","-","17"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    Ok(())
+}

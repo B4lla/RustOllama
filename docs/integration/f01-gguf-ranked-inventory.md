@@ -11,3 +11,7 @@ cargo test -p ai-persistence --test integrated_models --test integrated_attachme
 ```
 
 No builds, tests, real migrations or manual CI executed.
+
+## Daemon and native offline library
+
+Adds explicit installed-models and saved-attachments paged projections without manifest/weight refs or payloads; the former uses a composite cursor. Shared GPUI/Floem offline Library loads the first page of saved model revisions (global local owner) and exact workspace attachments, marks revoked attachments, distinguishes recorded inventory from disk verification, and indicates additional pages. No automatic inference, payload access or UI mutation. Regression sources cover labels, cursor limits and scope. No live UI or runtime executed.
