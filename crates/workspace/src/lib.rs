@@ -9,12 +9,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub mod sync;
 mod binding;
 mod patch;
 mod revision;
 mod session;
 mod structure;
+pub mod sync;
 mod tree;
 mod watch;
 pub use binding::{

@@ -2,82 +2,143 @@
 //! No activation, login, secret, credential locator or recovery approval.
 use crate::control::ControlError;
 use ai_domain::JobId;
-pub const VERSION:u32=1;
-pub const PAGE_LIMIT:u32=8;
-#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+pub const VERSION: u32 = 1;
+pub const PAGE_LIMIT: u32 = 8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation{Unknown=0,Status=1,Accounts=2}
-#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+pub enum Operation {
+    Unknown = 0,
+    Status = 1,
+    Accounts = 2,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-pub enum State{Unknown=0,Suspended=1,Recovery=2,Unavailable=3}
-#[derive(Clone,PartialEq,prost::Message)]
-pub struct Request{
-    #[prost(uint32,tag="1")]pub version:u32,
-    #[prost(uint64,tag="2")]pub sequence:u64,
-    #[prost(enumeration="Operation",tag="3")]pub operation:i32,
-    #[prost(string,tag="4")]pub after_id:String,
-    #[prost(uint64,tag="5")]pub after_epoch:u64,
+pub enum State {
+    Unknown = 0,
+    Suspended = 1,
+    Recovery = 2,
+    Unavailable = 3,
 }
-#[derive(Clone,PartialEq,prost::Message)]
-pub struct Account{
-    #[prost(string,tag="1")]pub id:String,
-    #[prost(uint64,tag="2")]pub epoch:u64,
-    #[prost(string,tag="3")]pub provider:String,
-    #[prost(string,tag="4")]pub billing:String,
-    #[prost(uint64,tag="5")]pub bound_ms:u64,
-    #[prost(uint64,optional,tag="6")]pub revoked_ms:Option<u64>,
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Request {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(uint64, tag = "2")]
+    pub sequence: u64,
+    #[prost(enumeration = "Operation", tag = "3")]
+    pub operation: i32,
+    #[prost(string, tag = "4")]
+    pub after_id: String,
+    #[prost(uint64, tag = "5")]
+    pub after_epoch: u64,
 }
-#[derive(Clone,PartialEq,prost::Message)]
-pub struct Reply{
-    #[prost(uint32,tag="1")]pub version:u32,
-    #[prost(uint64,tag="2")]pub sequence:u64,
-    #[prost(enumeration="State",tag="3")]pub state:i32,
-    #[prost(message,repeated,tag="4")]pub accounts:Vec<Account>,
-    #[prost(bool,tag="5")]pub more:bool,
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Account {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(string, tag = "3")]
+    pub provider: String,
+    #[prost(string, tag = "4")]
+    pub billing: String,
+    #[prost(uint64, tag = "5")]
+    pub bound_ms: u64,
+    #[prost(uint64, optional, tag = "6")]
+    pub revoked_ms: Option<u64>,
 }
-fn valid_id(id:&str)->bool{JobId::parse(id).is_ok()}
-pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
-    if r.version!=VERSION||r.sequence==0{return Err(ControlError::Invalid);}
-    let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
-    let empty=r.after_id.is_empty()&&r.after_epoch==0;
-    match op{
-        Operation::Status if empty=>Ok(op),
-        Operation::Accounts if empty||(valid_id(&r.after_id)&&r.after_epoch>0)=>Ok(op),
-        _=>Err(ControlError::Invalid),
-    }
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Reply {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(uint64, tag = "2")]
+    pub sequence: u64,
+    #[prost(enumeration = "State", tag = "3")]
+    pub state: i32,
+    #[prost(message, repeated, tag = "4")]
+    pub accounts: Vec<Account>,
+    #[prost(bool, tag = "5")]
+    pub more: bool,
 }
-pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
-    let op=validate_request(request)?;
-    if r.version!=VERSION||r.sequence!=request.sequence{return Err(ControlError::Invalid);}
-    let state=State::try_from(r.state).map_err(|_|ControlError::Invalid)?;
-    if state==State::Unknown||r.accounts.len()>PAGE_LIMIT as usize
-        ||(r.more&&r.accounts.len()!=PAGE_LIMIT as usize)
-        ||((state==State::Unavailable||op==Operation::Status)&&(!r.accounts.is_empty()||r.more)){
+fn valid_id(id: &str) -> bool {
+    JobId::parse(id).is_ok()
+}
+pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
+    if r.version != VERSION || r.sequence == 0 {
         return Err(ControlError::Invalid);
     }
-    let mut previous=(request.after_id.as_str(),request.after_epoch);
-    for a in &r.accounts{
-        if !valid_id(&a.id)||a.epoch==0||(a.id.as_str(),a.epoch)<=previous
-            ||!matches!(a.provider.as_str(),"codex"|"claude"|"local"|"other")
-            ||!matches!(a.billing.as_str(),"subscription"|"local"|"api")
-            ||a.revoked_ms.is_some_and(|at|at<a.bound_ms){
+    let op = Operation::try_from(r.operation).map_err(|_| ControlError::Unsupported)?;
+    let empty = r.after_id.is_empty() && r.after_epoch == 0;
+    match op {
+        Operation::Status if empty => Ok(op),
+        Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
+        _ => Err(ControlError::Invalid),
+    }
+}
+pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> {
+    let op = validate_request(request)?;
+    if r.version != VERSION || r.sequence != request.sequence {
+        return Err(ControlError::Invalid);
+    }
+    let state = State::try_from(r.state).map_err(|_| ControlError::Invalid)?;
+    if state == State::Unknown
+        || r.accounts.len() > PAGE_LIMIT as usize
+        || (r.more && r.accounts.len() != PAGE_LIMIT as usize)
+        || ((state == State::Unavailable || op == Operation::Status)
+            && (!r.accounts.is_empty() || r.more))
+    {
+        return Err(ControlError::Invalid);
+    }
+    let mut previous = (request.after_id.as_str(), request.after_epoch);
+    for a in &r.accounts {
+        if !valid_id(&a.id)
+            || a.epoch == 0
+            || (a.id.as_str(), a.epoch) <= previous
+            || !matches!(a.provider.as_str(), "codex" | "claude" | "local" | "other")
+            || !matches!(a.billing.as_str(), "subscription" | "local" | "api")
+            || a.revoked_ms.is_some_and(|at| at < a.bound_ms)
+        {
             return Err(ControlError::Invalid);
         }
-        previous=(a.id.as_str(),a.epoch);
+        previous = (a.id.as_str(), a.epoch);
     }
     Ok(())
 }
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     #[test]
-    fn refuses_uncorrelated_or_nonmonotonic_pages(){
-        let q=Request{version:VERSION,sequence:1,operation:Operation::Accounts as i32,after_id:"a".into(),after_epoch:1};
-        let row=Account{id:"a".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:10,revoked_ms:None};
-        let mut r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![row.clone()],more:false};
-        assert!(validate_reply(&q,&r).is_ok());
-        r.accounts.push(row);assert!(validate_reply(&q,&r).is_err());
-        r.accounts.pop();r.more=true;assert!(validate_reply(&q,&r).is_err());
-        r.more=false;r.sequence=2;assert!(validate_reply(&q,&r).is_err());
+    fn refuses_uncorrelated_or_nonmonotonic_pages() {
+        let q = Request {
+            version: VERSION,
+            sequence: 1,
+            operation: Operation::Accounts as i32,
+            after_id: "a".into(),
+            after_epoch: 1,
+        };
+        let row = Account {
+            id: "a".into(),
+            epoch: 2,
+            provider: "codex".into(),
+            billing: "subscription".into(),
+            bound_ms: 10,
+            revoked_ms: None,
+        };
+        let mut r = Reply {
+            version: VERSION,
+            sequence: 1,
+            state: State::Suspended as i32,
+            accounts: vec![row.clone()],
+            more: false,
+        };
+        assert!(validate_reply(&q, &r).is_ok());
+        r.accounts.push(row);
+        assert!(validate_reply(&q, &r).is_err());
+        r.accounts.pop();
+        r.more = true;
+        assert!(validate_reply(&q, &r).is_err());
+        r.more = false;
+        r.sequence = 2;
+        assert!(validate_reply(&q, &r).is_err());
     }
 }

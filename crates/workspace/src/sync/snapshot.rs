@@ -1,9 +1,9 @@
 //! Physical, private materialization of an exact revision from authorized
 //! scoped blobs. No CAS implementation, persistent publication or sandbox.
 //! The caller owns authorization, OS isolation, pinning and retention.
+pub mod apply;
 pub mod overlay;
 pub mod source;
-pub mod apply;
 use super::{Encoding, Error, Hash, LineEndings, Mirror, Revision, Scope, Stage};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,13 +21,19 @@ pub enum SnapshotError {
     Unsupported,
 }
 impl From<crate::Error> for SnapshotError {
-    fn from(e: crate::Error) -> Self { Self::Storage(e) }
+    fn from(e: crate::Error) -> Self {
+        Self::Storage(e)
+    }
 }
 impl From<io::Error> for SnapshotError {
-    fn from(e: io::Error) -> Self { Self::Storage(e.into()) }
+    fn from(e: io::Error) -> Self {
+        Self::Storage(e.into())
+    }
 }
 impl From<Error> for SnapshotError {
-    fn from(e: Error) -> Self { Self::Protocol(e) }
+    fn from(e: Error) -> Self {
+        Self::Protocol(e)
+    }
 }
 pub type Result<T> = std::result::Result<T, SnapshotError>;
 
@@ -52,7 +58,11 @@ fn check_bytes(file: &super::File, bytes: &[u8]) -> Result<()> {
         let mut lone_cr = false;
         for (i, b) in bytes.iter().enumerate() {
             if *b == b'\n' {
-                if i > 0 && bytes[i - 1] == b'\r' { crlf = true; } else { lf = true; }
+                if i > 0 && bytes[i - 1] == b'\r' {
+                    crlf = true;
+                } else {
+                    lf = true;
+                }
             } else if *b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
                 lone_cr = true;
             }
@@ -74,7 +84,9 @@ fn check_bytes(file: &super::File, bytes: &[u8]) -> Result<()> {
 pub(super) fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     crate::plain(&meta)?;
-    if !meta.is_dir() { return Err(SnapshotError::Integrity); }
+    if !meta.is_dir() {
+        return Err(SnapshotError::Integrity);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -94,8 +106,8 @@ fn ensure_directory(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let created = fs::create_dir(path);
     match created {
-        Ok(()) => {},
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     private_directory(path)
@@ -116,7 +128,9 @@ fn check_file(path: &Path, file: &super::File) -> Result<()> {
         }
     }
     #[cfg(not(unix))]
-    if file.executable { return Err(SnapshotError::Unsupported); }
+    if file.executable {
+        return Err(SnapshotError::Unsupported);
+    }
     check_bytes(file, &crate::read_bounded(path, crate::MAX_FILE)?)
 }
 
@@ -129,8 +143,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn path(&self) -> &Path { self.directory.path() }
-    pub fn revision(&self) -> &Revision { &self.revision }
+    pub fn path(&self) -> &Path {
+        self.directory.path()
+    }
+    pub fn revision(&self) -> &Revision {
+        &self.revision
+    }
 
     /// Check exact directory/file set, content, modes and link types.
     /// Only on a trusted quiescent tree; no race-free OS containment.
@@ -185,7 +203,9 @@ fn materialize(
     if revision.manifest().files().any(|f| f.executable) {
         return Err(SnapshotError::Unsupported);
     }
-    let directory = tempfile::Builder::new().prefix("revision-").tempdir_in(parent)?;
+    let directory = tempfile::Builder::new()
+        .prefix("revision-")
+        .tempdir_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -222,18 +242,25 @@ fn materialize(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            output.set_permissions(fs::Permissions::from_mode(
-                if file.executable { 0o700 } else { 0o600 }
-            ))?;
+            output.set_permissions(fs::Permissions::from_mode(if file.executable {
+                0o700
+            } else {
+                0o600
+            }))?;
         }
         output.sync_all()?;
     }
     // Children before parents; directory sync is Unix-only in the helper.
     let mut dirs: Vec<_> = dirs.into_iter().collect();
     dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for path in dirs { crate::sync_directory(&path)?; }
+    for path in dirs {
+        crate::sync_directory(&path)?;
+    }
     crate::sync_directory(directory.path())?;
-    let snapshot = Snapshot { directory, revision: revision.clone() };
+    let snapshot = Snapshot {
+        directory,
+        revision: revision.clone(),
+    };
     snapshot.verify()?;
     Ok(snapshot)
 }
@@ -241,14 +268,21 @@ fn materialize(
 /// Prepare an exact pending revision only after the Mirror has accepted
 /// all scoped CAS receipts. This copy is not a Publication receipt.
 pub fn prepare_stage(
-    mirror: &mut Mirror, now: u64, stage: &Stage, parent: &Path,
+    mirror: &mut Mirror,
+    now: u64,
+    stage: &Stage,
+    parent: &Path,
     source: &mut impl BlobSource,
 ) -> Result<Snapshot> {
     mirror.advance(now)?;
     if !mirror.missing(stage)?.is_empty() {
         return Err(Error::Evidence.into());
     }
-    let pending = mirror.pending.as_ref().filter(|p| &p.stage == stage).ok_or(Error::Stale)?;
+    let pending = mirror
+        .pending
+        .as_ref()
+        .filter(|p| &p.stage == stage)
+        .ok_or(Error::Stale)?;
     materialize(parent, &pending.revision, source)
 }
 
@@ -256,11 +290,16 @@ pub fn prepare_stage(
 /// The host must subsequently confirm the exact pin/lease and isolation,
 /// recheck authorization and deadline, before running any code.
 pub fn prepare_overlay(
-    mirror: &mut Mirror, now: u64, revision: Hash, parent: &Path,
+    mirror: &mut Mirror,
+    now: u64,
+    revision: Hash,
+    parent: &Path,
     source: &mut impl BlobSource,
 ) -> Result<Snapshot> {
     mirror.advance(now)?;
     let head = mirror.head().ok_or(Error::State)?;
-    if head.hash() != revision { return Err(Error::Stale.into()); }
+    if head.hash() != revision {
+        return Err(Error::Stale.into());
+    }
     materialize(parent, head, source)
 }

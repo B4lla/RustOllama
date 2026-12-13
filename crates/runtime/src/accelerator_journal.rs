@@ -95,10 +95,21 @@ pub struct RecoveryReview {
 #[derive(Debug, Clone, Copy)]
 enum Event {
     Admit(Admission),
-    Retire { admission: Admission, at: u64, evidence: Digest },
-    Failure { admission: Admission, at: u64, evidence: Digest },
+    Retire {
+        admission: Admission,
+        at: u64,
+        evidence: Digest,
+    },
+    Failure {
+        admission: Admission,
+        at: u64,
+        evidence: Digest,
+    },
     Fallback(Admission),
-    Authorize { admission: Admission, target: Digest },
+    Authorize {
+        admission: Admission,
+        target: Digest,
+    },
 }
 
 fn digest(bytes: &[u8]) -> Digest {
@@ -106,7 +117,9 @@ fn digest(bytes: &[u8]) -> Digest {
 }
 
 fn word(bytes: &[u8]) -> Result<u64, Error> {
-    Ok(u64::from_be_bytes(bytes.try_into().map_err(|_| Error::Integrity)?))
+    Ok(u64::from_be_bytes(
+        bytes.try_into().map_err(|_| Error::Integrity)?,
+    ))
 }
 
 fn id(bytes: &[u8]) -> Result<Digest, Error> {
@@ -118,8 +131,16 @@ fn id(bytes: &[u8]) -> Result<Digest, Error> {
 fn encode(event: Event, previous: Digest) -> [u8; RECORD] {
     let (tag, a, at, evidence) = match event {
         Event::Admit(a) => (1, a, a.admitted_at, [0; 32]),
-        Event::Retire { admission, at, evidence } => (2, admission, at, evidence),
-        Event::Failure { admission, at, evidence } => (3, admission, at, evidence),
+        Event::Retire {
+            admission,
+            at,
+            evidence,
+        } => (2, admission, at, evidence),
+        Event::Failure {
+            admission,
+            at,
+            evidence,
+        } => (3, admission, at, evidence),
         Event::Fallback(a) => (4, a, a.admitted_at, [0; 32]),
         Event::Authorize { admission, target } => (5, admission, admission.admitted_at, target),
     };
@@ -186,7 +207,11 @@ impl Ledger {
                 }
                 self.approved = Some(target);
             }
-            Event::Failure { admission, at, evidence } => {
+            Event::Failure {
+                admission,
+                at,
+                evidence,
+            } => {
                 if self.active != Some(admission)
                     || admission.fence.attempt != 1
                     || self.approved.is_none()
@@ -216,7 +241,11 @@ impl Ledger {
                 self.approved = None;
                 self.failed_at = None;
             }
-            Event::Retire { admission, at, evidence } => {
+            Event::Retire {
+                admission,
+                at,
+                evidence,
+            } => {
                 if self.active != Some(admission)
                     || at < admission.admitted_at
                     || self.failed_at.is_some_and(|failed| at < failed)
@@ -259,20 +288,37 @@ impl Ledger {
                     deadline: word(&bytes[81..89])?,
                     peak: word(&bytes[89..97])?,
                 };
-                if bytes[0] == 1 { Event::Admit(admission) } else { Event::Fallback(admission) }
+                if bytes[0] == 1 {
+                    Event::Admit(admission)
+                } else {
+                    Event::Fallback(admission)
+                }
             }
             2 | 3 | 5 => {
                 let a = self.active.ok_or(Error::Integrity)?;
-                if a.fence != fence || a.key != key || a.workload != workload
+                if a.fence != fence
+                    || a.key != key
+                    || a.workload != workload
                     || a.admitted_at != admitted_at
                 {
                     return Err(Error::Integrity);
                 }
                 let evidence = id(&bytes[81..113])?;
                 match bytes[0] {
-                    2 => Event::Retire { admission: a, at, evidence },
-                    3 => Event::Failure { admission: a, at, evidence },
-                    5 => Event::Authorize { admission: a, target: evidence },
+                    2 => Event::Retire {
+                        admission: a,
+                        at,
+                        evidence,
+                    },
+                    3 => Event::Failure {
+                        admission: a,
+                        at,
+                        evidence,
+                    },
+                    5 => Event::Authorize {
+                        admission: a,
+                        target: evidence,
+                    },
                     _ => return Err(Error::Integrity),
                 }
             }
@@ -349,8 +395,12 @@ impl Journal {
         #[cfg(unix)]
         File::open(path.parent().ok_or(Error::Scope)?)?.sync_all()?;
         Ok(Self {
-            file, node, pool, ledger: Ledger::default(),
-            previous: digest(&header), poisoned: false,
+            file,
+            node,
+            pool,
+            ledger: Ledger::default(),
+            previous: digest(&header),
+            poisoned: false,
         })
     }
 
@@ -381,7 +431,14 @@ impl Journal {
             ledger.apply(event)?;
             previous = id(&record[BODY..])?;
         }
-        Ok(Self { file, node, pool, ledger, previous, poisoned: false })
+        Ok(Self {
+            file,
+            node,
+            pool,
+            ledger,
+            previous,
+            poisoned: false,
+        })
     }
 
     pub fn outstanding(&self) -> Option<Admission> {
@@ -409,19 +466,35 @@ impl Journal {
 
     /// Recover only from authenticated positive absence observed after the
     /// recorded admission; neither a restart nor a deadline proves absence.
-    pub fn recover(&mut self, review: RecoveryReview, now: u64, max_age: u64) -> Result<Digest, Error> {
+    pub fn recover(
+        &mut self,
+        review: RecoveryReview,
+        now: u64,
+        max_age: u64,
+    ) -> Result<Digest, Error> {
         if self.outstanding() != Some(review.admission) {
             return Err(Error::Binding);
         }
         if max_age == 0
             || review.recovery_started_at < review.admission.admitted_at
-            || self.ledger.failed_at.is_some_and(|at| review.recovery_started_at < at)
+            || self
+                .ledger
+                .failed_at
+                .is_some_and(|at| review.recovery_started_at < at)
             || review.observed_at < review.recovery_started_at
-            || now.checked_sub(review.observed_at).is_none_or(|age| age > max_age)
+            || now
+                .checked_sub(review.observed_at)
+                .is_none_or(|age| age > max_age)
         {
             return Err(Error::Stale);
         }
-        if [review.process_tree, review.driver_release, review.pool_release].contains(&[0; 32]) {
+        if [
+            review.process_tree,
+            review.driver_release,
+            review.pool_release,
+        ]
+        .contains(&[0; 32])
+        {
             return Err(Error::Binding);
         }
         let mut hash = Sha256::new();
@@ -431,11 +504,19 @@ impl Journal {
         hash.update(self.previous);
         hash.update(review.recovery_started_at.to_be_bytes());
         hash.update(review.observed_at.to_be_bytes());
-        for evidence in [review.process_tree, review.driver_release, review.pool_release] {
+        for evidence in [
+            review.process_tree,
+            review.driver_release,
+            review.pool_release,
+        ] {
             hash.update(evidence);
         }
         let evidence = hash.finalize().into();
-        self.append(Event::Retire { admission: review.admission, at: now, evidence })?;
+        self.append(Event::Retire {
+            admission: review.admission,
+            at: now,
+            evidence,
+        })?;
         Ok(evidence)
     }
 
@@ -445,9 +526,16 @@ impl Journal {
             return Err(Error::RecoveryRequired);
         }
         let pool = PoolCoordinator::restore_retired(
-            self.node, self.pool, self.ledger.last, self.ledger.retired_at,
+            self.node,
+            self.pool,
+            self.ledger.last,
+            self.ledger.retired_at,
         )?;
-        Ok(DurablePool { journal: self, pool, poisoned: false })
+        Ok(DurablePool {
+            journal: self,
+            pool,
+            poisoned: false,
+        })
     }
 }
 
@@ -464,7 +552,13 @@ impl DurablePool {
         self.journal.outstanding()
     }
 
-    pub fn begin(&mut self, catalog: &Catalog<'_>, plan: Plan, prepared: &Prepared, now: u64) -> Result<Launch, Error> {
+    pub fn begin(
+        &mut self,
+        catalog: &Catalog<'_>,
+        plan: Plan,
+        prepared: &Prepared,
+        now: u64,
+    ) -> Result<Launch, Error> {
         if self.poisoned || self.journal.poisoned {
             return Err(Error::RecoveryRequired);
         }
@@ -474,20 +568,31 @@ impl DurablePool {
         if now == 0 {
             return Err(Error::Binding);
         }
-        let approved = plan.fallback.map(|key| key.digest()).transpose().map_err(|_| Error::Binding)?;
+        let approved = plan
+            .fallback
+            .map(|key| key.digest())
+            .transpose()
+            .map_err(|_| Error::Binding)?;
         // Reserve space for every possible event, including final retirement.
         let required = if approved.is_some() { 5 } else { 2 };
         if self.journal.ledger.records > MAX_RECORDS - required {
             return Err(Error::Limit);
         }
-        let incarnation = self.journal.ledger.last.checked_add(1).ok_or(Error::Limit)?;
-        let launch = catalog.begin_auxiliary(&mut self.pool, incarnation, plan, prepared, now)
+        let incarnation = self
+            .journal
+            .ledger
+            .last
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+        let launch = catalog
+            .begin_auxiliary(&mut self.pool, incarnation, plan, prepared, now)
             .map_err(Error::Routing)?;
         self.poisoned = true;
         let admission = Admission::from_launch(launch, prepared.workload(), now)?;
         self.journal.append(Event::Admit(admission))?;
         if let Some(target) = approved {
-            self.journal.append(Event::Authorize { admission, target })?;
+            self.journal
+                .append(Event::Authorize { admission, target })?;
         }
         self.poisoned = false;
         Ok(launch)
@@ -502,7 +607,8 @@ impl DurablePool {
         }
         let admission = self.outstanding().ok_or(Error::Binding)?;
         if launch.pool != self.journal.pool
-            || Admission::from_launch(launch, admission.workload, admission.admitted_at)? != admission
+            || Admission::from_launch(launch, admission.workload, admission.admitted_at)?
+                != admission
         {
             return Err(Error::Binding);
         }
@@ -518,10 +624,16 @@ impl DurablePool {
         now: u64,
     ) -> Result<Digest, Error> {
         let admission = self.outstanding().ok_or(Error::Binding)?;
-        let evidence = self.active_pool(review.absence.launch)?.review_failure(review, now)?;
+        let evidence = self
+            .active_pool(review.absence.launch)?
+            .review_failure(review, now)?;
         if self.pool.state() == Some(accelerator_session::State::AwaitingFallback) {
             self.poisoned = true;
-            self.journal.append(Event::Failure { admission, at: now, evidence })?;
+            self.journal.append(Event::Failure {
+                admission,
+                at: now,
+                evidence,
+            })?;
             self.poisoned = false;
         }
         Ok(evidence)
@@ -548,12 +660,12 @@ impl DurablePool {
         }
         let request = self.pool.request_for(primary.fence.incarnation)?;
         let key = request.fallback.ok_or(Error::Binding)?;
-        if key.digest().map_err(|_| Error::Binding)? != approved
-            || prepared.check_key(key).is_err()
+        if key.digest().map_err(|_| Error::Binding)? != approved || prepared.check_key(key).is_err()
         {
             return Err(Error::Binding);
         }
-        let launch = catalog.fallback(&mut self.pool, primary.fence.incarnation, now)
+        let launch = catalog
+            .fallback(&mut self.pool, primary.fence.incarnation, now)
             .map_err(Error::Routing)?;
         self.poisoned = true;
         let admission = Admission::from_launch(launch, prepared.workload(), now)?;
@@ -563,8 +675,14 @@ impl DurablePool {
     }
 
     /// Explicit job cancellation, including the gap between attempts.
-    pub fn cancel_job(&mut self, launch: Launch, now: u64) -> Result<accelerator_session::Action, Error> {
-        Ok(self.active_pool(launch)?.cancel(launch.fence.incarnation, now)?)
+    pub fn cancel_job(
+        &mut self,
+        launch: Launch,
+        now: u64,
+    ) -> Result<accelerator_session::Action, Error> {
+        Ok(self
+            .active_pool(launch)?
+            .cancel(launch.fence.incarnation, now)?)
     }
 
     pub fn tick(&mut self, launch: Launch, now: u64) -> Result<accelerator_session::Action, Error> {
@@ -579,8 +697,14 @@ impl DurablePool {
         self.pool.terminal()
     }
 
-    pub fn cancel(&mut self, launch: Launch, now: u64) -> Result<accelerator_session::Action, Error> {
-        Ok(self.active_pool(launch)?.cancel_attempt(launch.fence, now)?)
+    pub fn cancel(
+        &mut self,
+        launch: Launch,
+        now: u64,
+    ) -> Result<accelerator_session::Action, Error> {
+        Ok(self
+            .active_pool(launch)?
+            .cancel_attempt(launch.fence, now)?)
     }
 
     pub fn lost(&mut self, launch: Launch, now: u64) -> Result<(), Error> {
@@ -592,19 +716,32 @@ impl DurablePool {
         review: accelerator_session::AbsenceReview,
         now: u64,
     ) -> Result<Digest, Error> {
-        Ok(self.active_pool(review.launch)?.reconcile_review(review, now)?)
+        Ok(self
+            .active_pool(review.launch)?
+            .reconcile_review(review, now)?)
     }
 
     /// Require a terminal session plus a host-authenticated audit reference.
     /// A failed sync blocks this owner; reopen and review the durable record.
-    pub fn retire(&mut self, launch: Launch, evidence: Digest, now: u64) -> Result<Terminal, Error> {
+    pub fn retire(
+        &mut self,
+        launch: Launch,
+        evidence: Digest,
+        now: u64,
+    ) -> Result<Terminal, Error> {
         if evidence == [0; 32] {
             return Err(Error::Binding);
         }
         let admission = self.outstanding().ok_or(Error::Binding)?;
-        let terminal = self.active_pool(launch)?.retire(launch.fence.incarnation, now)?;
+        let terminal = self
+            .active_pool(launch)?
+            .retire(launch.fence.incarnation, now)?;
         self.poisoned = true;
-        self.journal.append(Event::Retire { admission, at: now, evidence })?;
+        self.journal.append(Event::Retire {
+            admission,
+            at: now,
+            evidence,
+        })?;
         self.poisoned = false;
         Ok(terminal)
     }
@@ -622,7 +759,8 @@ impl DurablePool {
         control: crate::openvino_auxiliary::AttemptControl,
     ) -> Result<crate::openvino_auxiliary::DispatchCapture, DispatchError> {
         let pool = self.active_pool(launch).map_err(DispatchError::Journal)?;
-        invocation.dispatch_controlled(pool, launch, now, mode, control)
+        invocation
+            .dispatch_controlled(pool, launch, now, mode, control)
             .await
             .map_err(DispatchError::Native)
     }
@@ -638,7 +776,9 @@ impl DurablePool {
         if capture.fence() != launch.fence {
             return Err(DispatchError::Journal(Error::Binding));
         }
-        capture.publish(pool, review, now).map_err(DispatchError::Completion)
+        capture
+            .publish(pool, review, now)
+            .map_err(DispatchError::Completion)
     }
 }
 
@@ -654,7 +794,9 @@ pub enum DispatchError {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::accelerator::{Backend, Device, Format, Key, Observation, SharedBudget, Support, Task};
+    use crate::accelerator::{
+        Backend, Device, Format, Key, Observation, SharedBudget, Support, Task,
+    };
     use crate::accelerator_routing::{Candidate, PeakReview};
     use crate::accelerator_session::MemoryObservation;
     use crate::auxiliary_task::{ModelSpec, OutputSpec};
@@ -692,31 +834,55 @@ mod tests {
         let workload = prepared.workload();
         let primary = Candidate {
             observation: Observation {
-                key, detected: true, support: Support::Verified,
-                observed_at: now, evidence: [12; 32],
+                key,
+                detected: true,
+                support: Support::Verified,
+                observed_at: now,
+                evidence: [12; 32],
             },
             peak: Some(PeakReview {
-                key, workload, pool: POOL, bytes: 40,
-                evidence: [13; 32], observed_at: now,
+                key,
+                workload,
+                pool: POOL,
+                bytes: 40,
+                evidence: [13; 32],
+                observed_at: now,
             }),
             memory: Some(MemoryObservation {
-                node: 1, pool: POOL, evidence: [14; 32], observed_at: now,
+                node: 1,
+                pool: POOL,
+                evidence: [14; 32],
+                observed_at: now,
                 budget: SharedBudget {
-                    budget_bytes: 100, reserve_bytes: 20,
-                    margin_bytes: 10, active: false,
+                    budget_bytes: 100,
+                    reserve_bytes: 20,
+                    margin_bytes: 10,
+                    active: false,
                 },
             }),
         };
-        let cpu = Key { device: Device::Cpu, device_id: [16; 32], ..key };
+        let cpu = Key {
+            device: Device::Cpu,
+            device_id: [16; 32],
+            ..key
+        };
         let alternate = Candidate {
-            observation: Observation { key: cpu, ..primary.observation },
+            observation: Observation {
+                key: cpu,
+                ..primary.observation
+            },
             peak: primary.peak.map(|peak| PeakReview { key: cpu, ..peak }),
             memory: primary.memory,
         };
         let plan = Plan {
-            job: 1, workload, policy: [15; 32],
-            deadline: now + 100, attempt_timeout: 20, max_age: 10,
-            primary: key, fallback: allow_fallback.then_some(cpu),
+            job: 1,
+            workload,
+            policy: [15; 32],
+            deadline: now + 100,
+            attempt_timeout: 20,
+            max_age: 10,
+            primary: key,
+            fallback: allow_fallback.then_some(cpu),
         };
         (prepared, [primary, alternate], plan)
     }
@@ -747,30 +913,59 @@ mod tests {
     fn fallback_is_journaled_and_restart_only_recovers_exact_secondary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool");
-        let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+        let mut owner = Journal::initialize(&path, 1, POOL)
+            .unwrap()
+            .into_pool()
+            .unwrap();
         let (prepared, routes, plan) = fixture(11, true);
-        let primary = owner.begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11).unwrap();
+        let primary = owner
+            .begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11)
+            .unwrap();
         let primary_admission = owner.outstanding().unwrap();
         owner.lost(primary, 12).unwrap();
-        let invalid = accelerator_session::FailureReview { failure_evidence: [0; 32], ..failure(primary, &prepared, 13) };
+        let invalid = accelerator_session::FailureReview {
+            failure_evidence: [0; 32],
+            ..failure(primary, &prepared, 13)
+        };
         assert!(owner.review_failure(invalid, 13).is_err());
-        assert_eq!(owner.state(), Some(accelerator_session::State::Uncertain(primary)));
-        owner.review_failure(failure(primary, &prepared, 13), 13).unwrap();
-        assert_eq!(owner.state(), Some(accelerator_session::State::AwaitingFallback));
-        assert!(owner.fallback(&Catalog::new(&routes).unwrap(), primary, &prepared, 13).is_err());
+        assert_eq!(
+            owner.state(),
+            Some(accelerator_session::State::Uncertain(primary))
+        );
+        owner
+            .review_failure(failure(primary, &prepared, 13), 13)
+            .unwrap();
+        assert_eq!(
+            owner.state(),
+            Some(accelerator_session::State::AwaitingFallback)
+        );
+        assert!(
+            owner
+                .fallback(&Catalog::new(&routes).unwrap(), primary, &prepared, 13)
+                .is_err()
+        );
         let (_, updated, _) = fixture(14, true);
-        let secondary = owner.fallback(&Catalog::new(&updated).unwrap(), primary, &prepared, 14).unwrap();
+        let secondary = owner
+            .fallback(&Catalog::new(&updated).unwrap(), primary, &prepared, 14)
+            .unwrap();
         assert_eq!(secondary.fence.attempt, 2);
         assert_eq!(secondary.fence.incarnation, primary.fence.incarnation);
         assert!(owner.cancel(primary, 14).is_err());
-        assert!(owner.fallback(&Catalog::new(&updated).unwrap(), primary, &prepared, 14).is_err());
+        assert!(
+            owner
+                .fallback(&Catalog::new(&updated).unwrap(), primary, &prepared, 14)
+                .is_err()
+        );
         let admission = owner.outstanding().unwrap();
         assert_ne!(admission, primary_admission);
         drop(owner);
 
         let mut journal = Journal::open(&path, 1, POOL).unwrap();
         assert_eq!(journal.outstanding(), Some(admission));
-        assert!(matches!(journal.recover(review(primary_admission), 22, 10), Err(Error::Binding)));
+        assert!(matches!(
+            journal.recover(review(primary_admission), 22, 10),
+            Err(Error::Binding)
+        ));
         journal.recover(review(admission), 22, 10).unwrap();
         let mut owner = journal.into_pool().unwrap();
         assert_eq!(begin(&mut owner, 23).unwrap().fence.incarnation, 2);
@@ -780,15 +975,26 @@ mod tests {
     fn restart_between_attempts_never_dispatches_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool");
-        let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+        let mut owner = Journal::initialize(&path, 1, POOL)
+            .unwrap()
+            .into_pool()
+            .unwrap();
         let (prepared, routes, plan) = fixture(11, true);
-        let primary = owner.begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11).unwrap();
-        owner.review_failure(failure(primary, &prepared, 13), 13).unwrap();
+        let primary = owner
+            .begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11)
+            .unwrap();
+        owner
+            .review_failure(failure(primary, &prepared, 13), 13)
+            .unwrap();
         let admission = owner.outstanding().unwrap();
         drop(owner);
         let mut journal = Journal::open(&path, 1, POOL).unwrap();
         assert_eq!(journal.outstanding(), Some(admission));
-        let early = RecoveryReview { recovery_started_at: 12, observed_at: 12, ..review(admission) };
+        let early = RecoveryReview {
+            recovery_started_at: 12,
+            observed_at: 12,
+            ..review(admission)
+        };
         assert!(matches!(journal.recover(early, 14, 10), Err(Error::Stale)));
         journal.recover(review(admission), 22, 10).unwrap();
         let mut owner = journal.into_pool().unwrap();
@@ -799,23 +1005,41 @@ mod tests {
     fn cancelled_attempt_cannot_fallback_after_positive_failure_review() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool");
-        let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+        let mut owner = Journal::initialize(&path, 1, POOL)
+            .unwrap()
+            .into_pool()
+            .unwrap();
         let (prepared, routes, plan) = fixture(11, true);
-        let launch = owner.begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11).unwrap();
+        let launch = owner
+            .begin(&Catalog::new(&routes).unwrap(), plan, &prepared, 11)
+            .unwrap();
         owner.cancel(launch, 12).unwrap();
         owner.lost(launch, 12).unwrap();
-        let evidence = owner.review_failure(failure(launch, &prepared, 13), 13).unwrap();
+        let evidence = owner
+            .review_failure(failure(launch, &prepared, 13), 13)
+            .unwrap();
         assert_eq!(owner.terminal(), Some(Terminal::Cancelled));
         let (_, updated, _) = fixture(14, true);
-        assert!(owner.fallback(&Catalog::new(&updated).unwrap(), launch, &prepared, 14).is_err());
-        assert_eq!(owner.retire(launch, evidence, 14).unwrap(), Terminal::Cancelled);
+        assert!(
+            owner
+                .fallback(&Catalog::new(&updated).unwrap(), launch, &prepared, 14)
+                .is_err()
+        );
+        assert_eq!(
+            owner.retire(launch, evidence, 14).unwrap(),
+            Terminal::Cancelled
+        );
     }
 
     #[test]
     fn replay_rejects_unapproved_secondary_and_missing_failure() {
         let (_, routes, plan) = fixture(11, true);
         let primary = Admission {
-            fence: Fence { incarnation: 1, job: 1, attempt: 1 },
+            fence: Fence {
+                incarnation: 1,
+                job: 1,
+                attempt: 1,
+            },
             key: plan.primary.digest().unwrap(),
             workload: plan.workload,
             admitted_at: 11,
@@ -823,7 +1047,10 @@ mod tests {
             peak: 40,
         };
         let alternate = Admission {
-            fence: Fence { attempt: 2, ..primary.fence },
+            fence: Fence {
+                attempt: 2,
+                ..primary.fence
+            },
             key: routes[1].observation.key.digest().unwrap(),
             admitted_at: 14,
             deadline: 34,
@@ -832,10 +1059,28 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.apply(Event::Admit(primary)).unwrap();
         assert!(ledger.apply(Event::Fallback(alternate)).is_err());
-        ledger.apply(Event::Authorize { admission: primary, target: alternate.key }).unwrap();
+        ledger
+            .apply(Event::Authorize {
+                admission: primary,
+                target: alternate.key,
+            })
+            .unwrap();
         assert!(ledger.apply(Event::Fallback(alternate)).is_err());
-        ledger.apply(Event::Failure { admission: primary, at: 13, evidence: [24; 32] }).unwrap();
-        assert!(ledger.apply(Event::Fallback(Admission { key: [99; 32], ..alternate })).is_err());
+        ledger
+            .apply(Event::Failure {
+                admission: primary,
+                at: 13,
+                evidence: [24; 32],
+            })
+            .unwrap();
+        assert!(
+            ledger
+                .apply(Event::Fallback(Admission {
+                    key: [99; 32],
+                    ..alternate
+                }))
+                .is_err()
+        );
         ledger.apply(Event::Fallback(alternate)).unwrap();
         assert!(ledger.apply(Event::Fallback(alternate)).is_err());
     }
@@ -866,7 +1111,10 @@ mod tests {
     fn outstanding_intent_survives_restart_and_requires_review() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool");
-        let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+        let mut owner = Journal::initialize(&path, 1, POOL)
+            .unwrap()
+            .into_pool()
+            .unwrap();
         let first = begin(&mut owner, 11).unwrap();
         let admission = owner.outstanding().unwrap();
         assert_eq!(admission.fence, first.fence);
@@ -878,12 +1126,28 @@ mod tests {
         assert!(matches!(journal.into_pool(), Err(Error::RecoveryRequired)));
         let mut journal = Journal::open(&path, 1, POOL).unwrap();
         let proof = review(admission);
-        assert!(matches!(journal.recover(RecoveryReview {
-            driver_release: [0; 32], ..proof
-        }, 22, 10), Err(Error::Binding)));
-        assert!(matches!(journal.recover(RecoveryReview {
-            observed_at: 19, ..proof
-        }, 22, 10), Err(Error::Stale)));
+        assert!(matches!(
+            journal.recover(
+                RecoveryReview {
+                    driver_release: [0; 32],
+                    ..proof
+                },
+                22,
+                10
+            ),
+            Err(Error::Binding)
+        ));
+        assert!(matches!(
+            journal.recover(
+                RecoveryReview {
+                    observed_at: 19,
+                    ..proof
+                },
+                22,
+                10
+            ),
+            Err(Error::Stale)
+        ));
         journal.recover(proof, 22, 10).unwrap();
         drop(journal);
         let mut owner = Journal::open(&path, 1, POOL).unwrap().into_pool().unwrap();
@@ -897,7 +1161,10 @@ mod tests {
         for torn in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pool");
-            let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+            let mut owner = Journal::initialize(&path, 1, POOL)
+                .unwrap()
+                .into_pool()
+                .unwrap();
             begin(&mut owner, 11).unwrap();
             drop(owner);
             let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -907,7 +1174,10 @@ mod tests {
                 file.write_all(&[0; RECORD]).unwrap();
             }
             file.sync_all().unwrap();
-            assert!(matches!(Journal::open(&path, 1, POOL), Err(Error::Integrity)));
+            assert!(matches!(
+                Journal::open(&path, 1, POOL),
+                Err(Error::Integrity)
+            ));
         }
     }
 
@@ -915,20 +1185,31 @@ mod tests {
     fn live_retirement_requires_terminal_and_preserves_watermark() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool");
-        let mut owner = Journal::initialize(&path, 1, POOL).unwrap().into_pool().unwrap();
+        let mut owner = Journal::initialize(&path, 1, POOL)
+            .unwrap()
+            .into_pool()
+            .unwrap();
         let launch = begin(&mut owner, 11).unwrap();
         assert!(owner.retire(launch, [1; 32], 12).is_err());
         owner.lost(launch, 12).unwrap();
         let admission = owner.outstanding().unwrap();
-        let evidence = owner.reconcile(accelerator_session::AbsenceReview {
-            launch,
-            workload: admission.workload,
-            observed_at: 13,
-            process_tree: [21; 32],
-            driver_release: [22; 32],
-            pool_release: [23; 32],
-        }, 13).unwrap();
-        assert_eq!(owner.retire(launch, evidence, 14).unwrap(), Terminal::ReconciledUnknown);
+        let evidence = owner
+            .reconcile(
+                accelerator_session::AbsenceReview {
+                    launch,
+                    workload: admission.workload,
+                    observed_at: 13,
+                    process_tree: [21; 32],
+                    driver_release: [22; 32],
+                    pool_release: [23; 32],
+                },
+                13,
+            )
+            .unwrap();
+        assert_eq!(
+            owner.retire(launch, evidence, 14).unwrap(),
+            Terminal::ReconciledUnknown
+        );
         drop(owner);
         let mut owner = Journal::open(&path, 1, POOL).unwrap().into_pool().unwrap();
         assert!(owner.outstanding().is_none());

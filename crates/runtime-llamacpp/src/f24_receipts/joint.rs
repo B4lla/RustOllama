@@ -81,7 +81,12 @@ impl JointLayer {
         let limits = spec.policy.placement_limits;
         let journal = Journal::begin(root, spec, now)?;
         Ok(Self {
-            journal, manifest, binding, limits, completion: None, published: false,
+            journal,
+            manifest,
+            binding,
+            limits,
+            completion: None,
+            published: false,
         })
     }
 
@@ -124,15 +129,23 @@ impl JointLayer {
     ) -> Result<Self, Error> {
         Self::validate(manifest, binding, spec, now)?;
         let view = journal.view()?;
-        if view.id != binding.run || view.phase != Phase::Preparing
+        if view.id != binding.run
+            || view.phase != Phase::Preparing
             || view.nodes.len() != spec.participants.len()
-            || view.nodes.iter().any(|n| !spec.participants.contains(&n.participant))
+            || view
+                .nodes
+                .iter()
+                .any(|n| !spec.participants.contains(&n.participant))
         {
             return Err(Error::Drift);
         }
         Ok(Self {
-            journal, manifest, binding, limits: spec.policy.placement_limits,
-            completion: None, published: false,
+            journal,
+            manifest,
+            binding,
+            limits: spec.policy.placement_limits,
+            completion: None,
+            published: false,
         })
     }
 
@@ -155,8 +168,7 @@ impl JointLayer {
     fn gate(&mut self, now: u64, authority: &mut impl HostAuthority) -> Result<(), Error> {
         let view = self.journal.view()?;
         if !matches!(view.phase, Phase::Stopping | Phase::Terminal)
-            && (now >= self.binding.deadline
-                || !authority.live(self.manifest, self.binding, &view))
+            && (now >= self.binding.deadline || !authority.live(self.manifest, self.binding, &view))
         {
             self.journal.event(Event::Cancel, now)?;
         }
@@ -407,17 +419,34 @@ mod tests {
             accepted: true,
         };
         let mut h = Host(true);
-        run.record_completion(r, q, 76).map_err(|e| format!("{e:?}"))?;
-        assert!(run.collect(o.clone(), &mut h).map_err(|e| format!("{e:?}"))?.is_none());
-        run.drive(77, &mut h, |_| Ok(())).map_err(|e| format!("{e:?}"))?;
-        run.event(Event::Absent(absent(s.participants[0])), 78).map_err(|e| format!("{e:?}"))?;
-        assert!(run.collect(o.clone(), &mut h).map_err(|e| format!("{e:?}"))?.is_none());
-        run.event(Event::Absent(absent(s.participants[1])), 79).map_err(|e| format!("{e:?}"))?;
+        run.record_completion(r, q, 76)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            run.collect(o.clone(), &mut h)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        run.drive(77, &mut h, |_| Ok(()))
+            .map_err(|e| format!("{e:?}"))?;
+        run.event(Event::Absent(absent(s.participants[0])), 78)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            run.collect(o.clone(), &mut h)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        run.event(Event::Absent(absent(s.participants[1])), 79)
+            .map_err(|e| format!("{e:?}"))?;
         let mut wrong = o.clone();
         wrong.reservation = d(99);
         assert!(matches!(run.collect(wrong, &mut h), Err(Error::Drift)));
-        assert!(matches!(run.collect(o.clone(), &mut Host(false)), Err(Error::Unauthorized)));
-        let raw = run.collect(o.clone(), &mut h).map_err(|e| format!("{e:?}"))?
+        assert!(matches!(
+            run.collect(o.clone(), &mut Host(false)),
+            Err(Error::Unauthorized)
+        ));
+        let raw = run
+            .collect(o.clone(), &mut h)
+            .map_err(|e| format!("{e:?}"))?
             .ok_or("missing terminal result")?;
         assert_eq!(raw.committed_tokens, 5);
         assert!(raw.receipt.cleanup_confirmed);
@@ -490,7 +519,10 @@ mod tests {
             self.dispatched.borrow_mut().push(intent);
             Ok(())
         }
-        fn next_event(&mut self, _: Binding) -> Result<Option<adapter::HostEvent>, DispatchUnconfirmed> {
+        fn next_event(
+            &mut self,
+            _: Binding,
+        ) -> Result<Option<adapter::HostEvent>, DispatchUnconfirmed> {
             Ok(self.events.pop_front())
         }
         fn observation(
@@ -527,7 +559,13 @@ mod tests {
             o.step = ticket.step;
             o.ticket_execution = ticket.execution;
             o.reservation = ticket.reservation;
-            match collect_layer(m, &r, o, crate::f24_receipts::tests::limits(), &mut Host(true)) {
+            match collect_layer(
+                m,
+                &r,
+                o,
+                crate::f24_receipts::tests::limits(),
+                &mut Host(true),
+            ) {
                 Ok(raw) => Poll::Finished(Box::new(raw)),
                 Err(_) => Poll::Unknown,
             }
@@ -551,7 +589,10 @@ mod tests {
             adapter::HostEvent::Lifecycle(Event::Ready(ready(s.participants[1]))),
             adapter::HostEvent::Lifecycle(Event::Ready(ready(s.participants[0]))),
             adapter::HostEvent::Lifecycle(Event::Placement(r.placement.clone())),
-            adapter::HostEvent::Completion { receipt: Box::new(r), quality: q },
+            adapter::HostEvent::Completion {
+                receipt: Box::new(r),
+                quality: q,
+            },
             adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[0]))),
             adapter::HostEvent::Lifecycle(Event::Absent(absent(s.participants[1]))),
         ]);
@@ -566,17 +607,30 @@ mod tests {
             dispatched: Rc::clone(&dispatched),
         };
         let (mut driver, recovery) = adapter::LayerAdapter::new(
-            m, host, Baseline { starts: Rc::clone(&starts), ticket: None },
-        ).map_err(|e| format!("{e:?}"))?;
+            m,
+            host,
+            Baseline {
+                starts: Rc::clone(&starts),
+                ticket: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
         let (_, _, baseline) = fixture(true);
-        let bt = driver.start(baseline.step, d(42)).map_err(|e| format!("{e:?}"))?;
+        let bt = driver
+            .start(baseline.step, d(42))
+            .map_err(|e| format!("{e:?}"))?;
         assert!(matches!(driver.poll(bt), Poll::Finished(raw) if raw.strategy.is_none()));
         assert_eq!(*starts.borrow(), 1);
         assert!(dispatched.borrow().is_empty());
-        let ticket = driver.start(o.step, o.reservation).map_err(|e| format!("{e:?}"))?;
+        let ticket = driver
+            .start(o.step, o.reservation)
+            .map_err(|e| format!("{e:?}"))?;
         assert!(dispatched.borrow().is_empty());
         assert!(recovery.drain(ticket).is_err());
-        let wrong = Ticket { reservation: d(99), ..ticket };
+        let wrong = Ticket {
+            reservation: d(99),
+            ..ticket
+        };
         assert_eq!(driver.poll(wrong), Poll::Unknown);
         assert!(dispatched.borrow().is_empty());
         for _ in 0..5 {
@@ -585,9 +639,19 @@ mod tests {
         assert!(matches!(driver.poll(ticket), Poll::Finished(raw)
             if raw.committed_tokens == 5 && raw.receipt.cleanup_confirmed));
         assert_eq!(*starts.borrow(), 1);
-        assert_eq!(dispatched.borrow().iter().filter(|i| matches!(i, Intent::Start { .. })).count(), 2);
+        assert_eq!(
+            dispatched
+                .borrow()
+                .iter()
+                .filter(|i| matches!(i, Intent::Start { .. }))
+                .count(),
+            2
+        );
         assert_eq!(driver.poll(ticket), Poll::Unknown);
-        assert_eq!(driver.start(o.step, o.reservation), Err(StartError::NoEffect));
+        assert_eq!(
+            driver.start(o.step, o.reservation),
+            Err(StartError::NoEffect)
+        );
         Ok(())
     }
 
@@ -610,14 +674,27 @@ mod tests {
             dispatched: Rc::clone(&dispatched),
         };
         let (mut driver, recovery) = adapter::LayerAdapter::new(
-            m, host, Baseline { starts: Rc::new(RefCell::new(0)), ticket: None },
-        ).map_err(|e| format!("{e:?}"))?;
-        let ticket = driver.start(o.step, o.reservation).map_err(|e| format!("{e:?}"))?;
+            m,
+            host,
+            Baseline {
+                starts: Rc::new(RefCell::new(0)),
+                ticket: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let ticket = driver
+            .start(o.step, o.reservation)
+            .map_err(|e| format!("{e:?}"))?;
         driver.request_stop(ticket);
         assert_eq!(driver.poll(ticket), Poll::Unknown);
         assert!(recovery.drain(ticket).map_err(|e| format!("{e:?}"))?);
         assert!(recovery.drain(ticket).map_err(|e| format!("{e:?}"))?);
-        assert!(dispatched.borrow().iter().all(|i| matches!(i, Intent::Stop { .. })));
+        assert!(
+            dispatched
+                .borrow()
+                .iter()
+                .all(|i| matches!(i, Intent::Stop { .. }))
+        );
         assert_eq!(driver.start(o.step, d(99)), Err(StartError::Unknown));
         Ok(())
     }
@@ -630,10 +707,12 @@ mod tests {
         let mut h = Host(true);
         let mut run = JointLayer::begin(dir.path(), m, binding(&o, &s), s, 70, &mut h)
             .map_err(|e| format!("{e:?}"))?;
-        let report = run.drive(71, &mut Host(false), |intent| {
-            assert!(matches!(intent, Intent::Stop { .. }));
-            Ok(())
-        }).map_err(|e| format!("{e:?}"))?;
+        let report = run
+            .drive(71, &mut Host(false), |intent| {
+                assert!(matches!(intent, Intent::Stop { .. }));
+                Ok(())
+            })
+            .map_err(|e| format!("{e:?}"))?;
         assert_eq!(report.observations.len(), 2);
         assert_eq!(report.view.end, Some(End::Cancelled));
         Ok(())

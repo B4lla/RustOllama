@@ -116,7 +116,9 @@ impl Workbench {
             .ok_or_else(|| failure("context deadline overflow"))?;
         let source = match selection {
             ContextSelection::Fragment(index) => self.fragment(scope, revision, index)?,
-            ContextSelection::Lines { start, count } => self.excerpt(scope, revision, start, count)?,
+            ContextSelection::Lines { start, count } => {
+                self.excerpt(scope, revision, start, count)?
+            }
         };
         let payload = serde_json::to_vec(&json!({
             "schema":1,"type":"local_browser_context","trust":"untrusted_data",
@@ -175,7 +177,10 @@ impl Workbench {
         now_ms: u64,
     ) -> io::Result<&[u8]> {
         self.check(scope, revision)?;
-        let pending = self.context.pending.as_ref()
+        let pending = self
+            .context
+            .pending
+            .as_ref()
             .ok_or_else(|| failure("no pending context review"))?;
         if pending.intent != *intent
             || pending.policy_revision != policy_revision
@@ -233,4 +238,3 @@ impl Workbench {
         Ok(())
     }
 }
-

@@ -192,22 +192,50 @@ impl RemotePolicy {
         })
     }
     /// Trusted host only. Does not grant broker permission or authenticate the caller.
-    pub fn narrow(&mut self,scope:&Scope,enabled:bool,domains:Vec<String>,limits:Limits,
-        host_authorized:bool)->Result<(),Error>{
-        if !host_authorized||scope!=&self.scope{return Err(Error::Scope);}
-        if domains.len()>MAX_DOMAINS||domains.iter().any(|d|!valid_domain(d)||!self.domains.contains(d))
-            ||limits.redirects>self.limits.redirects||limits.wire_bytes==0||limits.wire_bytes>self.limits.wire_bytes
-            ||limits.decoded_bytes==0||limits.decoded_bytes>self.limits.decoded_bytes{
+    pub fn narrow(
+        &mut self,
+        scope: &Scope,
+        enabled: bool,
+        domains: Vec<String>,
+        limits: Limits,
+        host_authorized: bool,
+    ) -> Result<(), Error> {
+        if !host_authorized || scope != &self.scope {
+            return Err(Error::Scope);
+        }
+        if domains.len() > MAX_DOMAINS
+            || domains
+                .iter()
+                .any(|d| !valid_domain(d) || !self.domains.contains(d))
+            || limits.redirects > self.limits.redirects
+            || limits.wire_bytes == 0
+            || limits.wire_bytes > self.limits.wire_bytes
+            || limits.decoded_bytes == 0
+            || limits.decoded_bytes > self.limits.decoded_bytes
+        {
             return Err(Error::InvalidPolicy);
         }
-        let unique:std::collections::BTreeSet<_>=domains.iter().collect();
-        if unique.len()!=domains.len(){return Err(Error::InvalidPolicy);}
-        if enabled&&!self.enabled{return Err(Error::Disabled);}
-        self.domains=domains;self.limits=limits;self.enabled=enabled;Ok(())
+        let unique: std::collections::BTreeSet<_> = domains.iter().collect();
+        if unique.len() != domains.len() {
+            return Err(Error::InvalidPolicy);
+        }
+        if enabled && !self.enabled {
+            return Err(Error::Disabled);
+        }
+        self.domains = domains;
+        self.limits = limits;
+        self.enabled = enabled;
+        Ok(())
     }
-    pub fn settings(&self,scope:&Scope,host_authorized:bool)->Result<(bool,&[String],Limits),Error>{
-        if !host_authorized||scope!=&self.scope{return Err(Error::Scope);}
-        Ok((self.enabled,&self.domains,self.limits))
+    pub fn settings(
+        &self,
+        scope: &Scope,
+        host_authorized: bool,
+    ) -> Result<(bool, &[String], Limits), Error> {
+        if !host_authorized || scope != &self.scope {
+            return Err(Error::Scope);
+        }
+        Ok((self.enabled, &self.domains, self.limits))
     }
     /// Trusted host only. Does not grant broker permission or authenticate the caller.
     pub fn set_enabled(&mut self, enabled: bool) {

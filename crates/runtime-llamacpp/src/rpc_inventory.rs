@@ -189,18 +189,18 @@ pub fn linux_route(
         || row.from.is_some_and(|ip| ip != query.local.ip())
         || row.prefsrc.is_some_and(|ip| ip != query.local.ip())
         || row.kind.as_deref().is_some_and(|kind| kind != "unicast")
-        || row.gateway.is_some_and(|ip| {
-            !private(ip) || ip.is_ipv4() != query.local.is_ipv4()
-        })
+        || row
+            .gateway
+            .is_some_and(|ip| !private(ip) || ip.is_ipv4() != query.local.is_ipv4())
     {
         return Err(Error::Changed);
     }
-    let mut matches = inventory.interfaces.iter().filter(|nic| nic.name == row.dev);
+    let mut matches = inventory
+        .interfaces
+        .iter()
+        .filter(|nic| nic.name == row.dev);
     let nic = matches.next().ok_or(Error::Missing)?;
-    if matches.next().is_some()
-        || !nic.up
-        || !nic.addresses.contains(&query.local.ip())
-    {
+    if matches.next().is_some() || !nic.up || !nic.addresses.contains(&query.local.ip()) {
         return Err(Error::Changed);
     }
     Ok(Observation {
@@ -360,7 +360,10 @@ mod tests {
         let inventory = linux_addresses(ADDR).unwrap();
         let first = linux_route(&inventory, ROUTE, query(), 10).unwrap();
         let latest = linux_route(&inventory, ROUTE, query(), 11).unwrap();
-        assert_eq!(first.revalidate(&latest, candidate(), query(), 12, 3), Ok(()));
+        assert_eq!(
+            first.revalidate(&latest, candidate(), query(), 12, 3),
+            Ok(())
+        );
         assert_eq!(
             first.revalidate(&latest, candidate(), query(), 14, 3),
             Err(Error::Stale)

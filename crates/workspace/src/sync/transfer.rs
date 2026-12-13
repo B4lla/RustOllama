@@ -24,12 +24,7 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn begin(
-        mirror: &mut Mirror,
-        now: u64,
-        stage: Stage,
-        hash: Hash,
-    ) -> Result<Self, Error> {
+    pub fn begin(mirror: &mut Mirror, now: u64, stage: Stage, hash: Hash) -> Result<Self, Error> {
         mirror.advance(now)?;
         let total = mirror
             .missing(&stage)?
@@ -65,12 +60,7 @@ impl Receiver {
 
     /// Reconnect within the same in-process stage: return the authoritative
     /// offset. Callers must never advance on a sender's claimed offset.
-    pub fn resume(
-        &self,
-        mirror: &mut Mirror,
-        now: u64,
-        stage: &Stage,
-    ) -> Result<Cursor, Error> {
+    pub fn resume(&self, mirror: &mut Mirror, now: u64, stage: &Stage) -> Result<Cursor, Error> {
         self.check(mirror, now, stage)?;
         Ok(Cursor {
             received: self.bytes.len() as u64,
@@ -99,15 +89,15 @@ impl Receiver {
         if actual != chunk_hash {
             return Err(Error::Evidence);
         }
-        let end = offset.checked_add(chunk.len() as u64).ok_or(Error::Overflow)?;
+        let end = offset
+            .checked_add(chunk.len() as u64)
+            .ok_or(Error::Overflow)?;
         if end > self.total {
             return Err(Error::Limit);
         }
         let received = self.bytes.len() as u64;
         if offset < received {
-            if end > received
-                || self.bytes.get(offset as usize..end as usize) != Some(chunk)
-            {
+            if end > received || self.bytes.get(offset as usize..end as usize) != Some(chunk) {
                 return Err(Error::Conflict);
             }
             return self.resume(mirror, now, stage);
@@ -130,12 +120,7 @@ impl Receiver {
     /// Consume only after all bytes verify and the stage remains live.
     /// The caller still has to write, pin and verify the scoped CAS before
     /// issuing a BlobReceipt; this operation alone cannot publish the head.
-    pub fn finish(
-        self,
-        mirror: &mut Mirror,
-        now: u64,
-        stage: &Stage,
-    ) -> Result<Vec<u8>, Error> {
+    pub fn finish(self, mirror: &mut Mirror, now: u64, stage: &Stage) -> Result<Vec<u8>, Error> {
         self.check(mirror, now, stage)?;
         if !self.complete {
             return Err(Error::State);

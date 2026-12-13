@@ -5,11 +5,11 @@ pub mod catalog;
 pub mod compatibility;
 pub mod inventory;
 pub mod marketplace;
-pub mod upstream;
 pub mod ollama;
 pub mod remote;
 #[cfg(feature = "shared-cas-lab")]
 pub mod shared;
+pub mod upstream;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -300,7 +300,7 @@ impl Store {
         } else {
             match fs::symlink_metadata(&references) {
                 Ok(_) => private_dir(&references)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -479,22 +479,35 @@ impl Store {
     /// Create-only tag. Updating/deleting references waits for lease/GC design.
     pub fn tag(&self, tag: &str, id: &str) -> Result<()> {
         let path = self.tag_path(tag)?;
-        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() { return Err(Error::Exists); }
-        let summary=self.reference_summary()?;
+        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let summary = self.reference_summary()?;
         // Freeze the legacy baseline after the first event. A later tag
         // creation is a journal event, not an edit to the baseline.
-        if summary.head.generation!=0{
-            self.change_reference(&summary.head,catalog::Change::SetTag{tag:tag.into(),expected:None,manifest:id.into()})?;
+        if summary.head.generation != 0 {
+            self.change_reference(
+                &summary.head,
+                catalog::Change::SetTag {
+                    tag: tag.into(),
+                    expected: None,
+                    manifest: id.into(),
+                },
+            )?;
             return Ok(());
         }
-        if summary.tags>=catalog::MAX_INVENTORY{return Err(Error::Limit);}
+        if summary.tags >= catalog::MAX_INVENTORY {
+            return Err(Error::Limit);
+        }
         self.verify(id)?;
         let mut temp = NamedTempFile::new_in(self.root.join("staging"))?;
         temp.write_all(id.as_bytes())?;
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        self.catalog_tag(tag)?.and_then(|v|v.current).ok_or(Error::Missing)
+        self.catalog_tag(tag)?
+            .and_then(|v| v.current)
+            .ok_or(Error::Missing)
     }
     /// Enumerate at most `max` manifests, rejecting rather than returning an incomplete list.
     pub fn list(&self, max: usize) -> Result<Vec<String>> {

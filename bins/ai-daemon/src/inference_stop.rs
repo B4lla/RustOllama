@@ -39,25 +39,32 @@ impl LocalStops {
         if max == 0 || max > MAX_REGISTRATIONS {
             return Err(Error::Capacity);
         }
-        Ok(Self { entries: Vec::new(), max })
+        Ok(Self {
+            entries: Vec::new(),
+            max,
+        })
     }
 
     /// Register before handing off any launch. The returned linear receiver
     /// must accompany the exact owned execution, not a peer-supplied PID.
     pub fn register(&mut self, participant: Participant) -> Result<StopRegistration, Error> {
         let f = participant.fence;
-        if f.run.incarnation == 0 || f.run.job == 0 || f.node == 0
-            || f.peer_epoch == 0 || f.generation == 0
-            || participant.reservation == [0; 32] || participant.expires_at == 0
+        if f.run.incarnation == 0
+            || f.run.job == 0
+            || f.node == 0
+            || f.peer_epoch == 0
+            || f.generation == 0
+            || participant.reservation == [0; 32]
+            || participant.expires_at == 0
             || participant.data.is_some_and(|d| d.grant == [0; 32])
         {
             return Err(Error::Binding);
         }
         if self.entries.iter().any(|e| {
             e.participant.fence == f
-                || participant.data.is_some_and(|d| {
-                    e.participant.data.is_some_and(|old| old.grant == d.grant)
-                })
+                || participant
+                    .data
+                    .is_some_and(|d| e.participant.data.is_some_and(|old| old.grant == d.grant))
         }) {
             return Err(Error::Duplicate);
         }
@@ -65,23 +72,36 @@ impl LocalStops {
             return Err(Error::Capacity);
         }
         let (stop, receiver) = watch::channel(false);
-        self.entries.push(Entry { participant, stop, retired: false });
-        Ok(StopRegistration { participant, receiver })
+        self.entries.push(Entry {
+            participant,
+            stop,
+            retired: false,
+        });
+        Ok(StopRegistration {
+            participant,
+            receiver,
+        })
     }
 
     /// Retire the signal only after an exact positive F20 receipt has been
     /// persisted and the local execution receiver has dropped. Keep tombstones.
     /// The caller must independently verify process-tree/data/reservation absence.
     pub fn reconcile(&mut self, journal: &Journal, absence: Absence) -> Result<(), Error> {
-        let entry = self.entries.iter_mut().find(|e| {
-            e.participant.fence == absence.fence
-                && e.participant.reservation == absence.reservation
-                && e.participant.data == absence.data
-        }).ok_or(Error::Binding)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| {
+                e.participant.fence == absence.fence
+                    && e.participant.reservation == absence.reservation
+                    && e.participant.data == absence.data
+            })
+            .ok_or(Error::Binding)?;
         let view = journal.view().map_err(|_| Error::Recovery)?;
-        if !view.nodes.iter().any(|n| n.participant == entry.participant
-            && n.state == NodeState::Absent && n.absence == Some(absence))
-            || entry.stop.receiver_count() != 0
+        if !view.nodes.iter().any(|n| {
+            n.participant == entry.participant
+                && n.state == NodeState::Absent
+                && n.absence == Some(absence)
+        }) || entry.stop.receiver_count() != 0
         {
             return Err(Error::Recovery);
         }
@@ -92,13 +112,24 @@ impl LocalStops {
 
 impl StopAdapter for LocalStops {
     fn dispatch_stop(&mut self, intent: Intent) -> Result<(), DispatchUnconfirmed> {
-        let Intent::Stop { fence, reservation, data } = intent else {
+        let Intent::Stop {
+            fence,
+            reservation,
+            data,
+        } = intent
+        else {
             return Err(DispatchUnconfirmed);
         };
-        let entry = self.entries.iter().find(|e| {
-            e.participant.fence == fence && e.participant.reservation == reservation
-                && e.participant.data == data && !e.retired
-        }).ok_or(DispatchUnconfirmed)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| {
+                e.participant.fence == fence
+                    && e.participant.reservation == reservation
+                    && e.participant.data == data
+                    && !e.retired
+            })
+            .ok_or(DispatchUnconfirmed)?;
         // A dropped receiver is not proof of process absence. A successful
         // signal only acknowledges a stop request, never physical completion.
         entry.stop.send(true).map_err(|_| DispatchUnconfirmed)
@@ -166,7 +197,10 @@ impl StopRegistration {
     /// must be independently drained or redirected by the launch adapter.
     /// Exit status is local observation, not an Absence receipt.
     pub async fn supervise(mut self, child: Child) -> Result<ChildExit, Error> {
-        let mut owned = OwnedChild { child, reaped: false };
+        let mut owned = OwnedChild {
+            child,
+            reaped: false,
+        };
         let natural = tokio::select! {
             biased;
             _ = self.wait_stop() => None,
@@ -178,36 +212,63 @@ impl StopRegistration {
                 if let Err(error) = owned.child.start_kill() {
                     if let Some(status) = owned.child.try_wait().map_err(Error::Io)? {
                         owned.reaped = true;
-                        return Ok(ChildExit { participant: self.participant, status, stop_requested: true });
+                        return Ok(ChildExit {
+                            participant: self.participant,
+                            status,
+                            stop_requested: true,
+                        });
                     }
                     return Err(Error::Io(error));
                 }
                 let status = timeout(REAP_LIMIT, owned.child.wait())
-                    .await.map_err(|_| Error::ReapTimeout)?
+                    .await
+                    .map_err(|_| Error::ReapTimeout)?
                     .map_err(Error::Io)?;
                 (status, true)
             }
         };
         owned.reaped = true;
-        Ok(ChildExit { participant: self.participant, status, stop_requested })
+        Ok(ChildExit {
+            participant: self.participant,
+            status,
+            stop_requested,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_runtime_llamacpp::rpc_supervisor::{Fence, RunId, DataGrant};
+    use ai_runtime_llamacpp::rpc_supervisor::{DataGrant, Fence, RunId};
 
     fn participant() -> Participant {
         Participant {
-            fence: Fence { run: RunId { incarnation: 1, job: 1 }, node: 1, peer_epoch: 2, generation: 3 },
-            reservation: [1; 32], expires_at: 100,
-            data: Some(DataGrant { link: 1, route_evidence: [2; 32], grant: [3; 32], isolation_review: [4; 32] }),
+            fence: Fence {
+                run: RunId {
+                    incarnation: 1,
+                    job: 1,
+                },
+                node: 1,
+                peer_epoch: 2,
+                generation: 3,
+            },
+            reservation: [1; 32],
+            expires_at: 100,
+            data: Some(DataGrant {
+                link: 1,
+                route_evidence: [2; 32],
+                grant: [3; 32],
+                isolation_review: [4; 32],
+            }),
         }
     }
 
     fn stop(p: Participant) -> Intent {
-        Intent::Stop { fence: p.fence, reservation: p.reservation, data: p.data }
+        Intent::Stop {
+            fence: p.fence,
+            reservation: p.reservation,
+            data: p.data,
+        }
     }
 
     #[test]
@@ -215,7 +276,10 @@ mod tests {
         let mut registry = LocalStops::new(2).unwrap_or_else(|_| panic!("fixture"));
         let p = participant();
         let receiver = registry.register(p).unwrap_or_else(|_| panic!("fixture"));
-        let wrong = Participant { reservation: [9; 32], ..p };
+        let wrong = Participant {
+            reservation: [9; 32],
+            ..p
+        };
         assert!(registry.dispatch_stop(stop(wrong)).is_err());
         assert!(!receiver.stop_requested());
         assert!(registry.register(p).is_err());
@@ -229,7 +293,9 @@ mod tests {
     #[test]
     fn owner_drop_signals_existing_registration() {
         let mut registry = LocalStops::new(1).unwrap_or_else(|_| panic!("fixture"));
-        let receiver = registry.register(participant()).unwrap_or_else(|_| panic!("fixture"));
+        let receiver = registry
+            .register(participant())
+            .unwrap_or_else(|_| panic!("fixture"));
         drop(registry);
         assert!(receiver.stop_requested());
     }
@@ -239,10 +305,22 @@ mod tests {
         let mut registry = LocalStops::new(1).unwrap_or_else(|_| panic!("fixture"));
         let p = participant();
         let _receiver = registry.register(p).unwrap_or_else(|_| panic!("fixture"));
-        assert!(registry.dispatch_stop(Intent::Start {
-            participant: p, role: ai_runtime_llamacpp::rpc_supervisor::Role::Worker,
-        }).is_err());
-        let next = Participant { fence: Fence { generation: 4, ..p.fence }, data: None, ..p };
+        assert!(
+            registry
+                .dispatch_stop(Intent::Start {
+                    participant: p,
+                    role: ai_runtime_llamacpp::rpc_supervisor::Role::Worker,
+                })
+                .is_err()
+        );
+        let next = Participant {
+            fence: Fence {
+                generation: 4,
+                ..p.fence
+            },
+            data: None,
+            ..p
+        };
         assert!(matches!(registry.register(next), Err(Error::Capacity)));
     }
 }

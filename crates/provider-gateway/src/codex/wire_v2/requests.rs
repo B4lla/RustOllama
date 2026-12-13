@@ -2,7 +2,7 @@
 //! overrides, custom providers, API keys, service tiers or permissions.
 //! These builders are NOT authorization: callers must use the lease,
 //! verified native mapping and reviewed effective thread configuration.
-use super::{checked_id, Error};
+use super::{Error, checked_id};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -16,7 +16,11 @@ fn map<T: Serialize>(value: T) -> Result<Map<String, Value>, Error> {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClientInfo<'a> { name: &'static str, title: &'static str, version: &'a str }
+struct ClientInfo<'a> {
+    name: &'static str,
+    title: &'static str,
+    version: &'a str,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
@@ -26,20 +30,34 @@ struct Capabilities {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Initialize<'a> { client_info: ClientInfo<'a>, capabilities: Capabilities }
+struct Initialize<'a> {
+    client_info: ClientInfo<'a>,
+    capabilities: Capabilities,
+}
 pub fn initialize(version: &str) -> Result<Map<String, Value>, Error> {
     checked_id(version)?;
     map(Initialize {
-        client_info: ClientInfo { name: "rust-ai", title: "Rust AI", version },
-        capabilities: Capabilities { experimental_api: false, request_attestation: false,
-            explicit_gateway_oauth: true },
+        client_info: ClientInfo {
+            name: "rust-ai",
+            title: "Rust AI",
+            version,
+        },
+        capabilities: Capabilities {
+            experimental_api: false,
+            request_attestation: false,
+            explicit_gateway_oauth: true,
+        },
     })
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountRead { refresh_token: bool }
+struct AccountRead {
+    refresh_token: bool,
+}
 pub fn account_read() -> Result<Map<String, Value>, Error> {
-    map(AccountRead { refresh_token: false })
+    map(AccountRead {
+        refresh_token: false,
+    })
 }
 /// Read only the reviewed loaded thread's provider. No reserve fallback.
 #[derive(Serialize)]
@@ -51,13 +69,23 @@ struct RateLimits<'a> {
 }
 pub fn rate_limits(thread_id: &str) -> Result<Map<String, Value>, Error> {
     checked_id(thread_id)?;
-    map(RateLimits { thread_id, exclude_reset_credit_details: true, supports_luna_reserve: false })
+    map(RateLimits {
+        thread_id,
+        exclude_reset_credit_details: true,
+        supports_luna_reserve: false,
+    })
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ModelList { limit: u16, include_hidden: bool }
+struct ModelList {
+    limit: u16,
+    include_hidden: bool,
+}
 pub fn model_list() -> Result<Map<String, Value>, Error> {
-    map(ModelList { limit: MODEL_PAGE_LIMIT, include_hidden: false })
+    map(ModelList {
+        limit: MODEL_PAGE_LIMIT,
+        include_hidden: false,
+    })
 }
 
 /// Only literal text; no file, image, skill, plugin or tool grants.
@@ -71,16 +99,33 @@ struct TextInput<'a> {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StartText<'a> { thread_id: &'a str, input: [TextInput<'a>; 1] }
+struct StartText<'a> {
+    thread_id: &'a str,
+    input: [TextInput<'a>; 1],
+}
 pub fn start_text(thread_id: &str, text: &str) -> Result<Map<String, Value>, Error> {
     checked_id(thread_id)?;
-    if text.trim().is_empty() || text.contains('\0') { return Err(Error::Decode); }
-    if text.len() > MAX_TEXT_BYTES { return Err(Error::Limit); }
-    map(StartText { thread_id, input: [TextInput { kind: "text", text, text_elements: [] }] })
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err(Error::Decode);
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(Error::Limit);
+    }
+    map(StartText {
+        thread_id,
+        input: [TextInput {
+            kind: "text",
+            text,
+            text_elements: [],
+        }],
+    })
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Interrupt<'a> { thread_id: &'a str, turn_id: &'a str }
+struct Interrupt<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+}
 pub fn interrupt(thread_id: &str, turn_id: &str) -> Result<Map<String, Value>, Error> {
     checked_id(thread_id)?;
     checked_id(turn_id)?;
@@ -122,7 +167,10 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert!(start_text("", "a").is_err());
         assert!(start_text("thread", " ").is_err());
-        assert_eq!(start_text("thread", &"x".repeat(MAX_TEXT_BYTES + 1)), Err(Error::Limit));
+        assert_eq!(
+            start_text("thread", &"x".repeat(MAX_TEXT_BYTES + 1)),
+            Err(Error::Limit)
+        );
     }
     #[test]
     fn interrupt_has_only_exact_native_references() {

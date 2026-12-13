@@ -155,7 +155,10 @@ async fn explicit_v5_upgrade_preserves_preferences_and_jobs() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        db.status().await?.schema_version,
+        ai_persistence::CURRENT_SCHEMA_VERSION
+    );
     assert!(db.product_preferences().await?.autostart_requested);
     db.close().await;
     Ok(())
@@ -211,12 +214,24 @@ async fn named_conversations_are_atomic_owner_scoped_and_deleted_with_content() 
     db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
     let c = ConversationId::parse("chat")?;
     let other = ConversationId::parse("other")?;
-    assert!(matches!(db.create_named_conversation(42, &c, "bad\nname", 1).await, Err(StoreError::InvalidConversationTitle)));
+    assert!(matches!(
+        db.create_named_conversation(42, &c, "bad\nname", 1).await,
+        Err(StoreError::InvalidConversationTitle)
+    ));
     assert!(db.list_conversations(42, None, 16).await?.is_empty());
-    assert!(db.create_named_conversation(43, &c, "foreign", 1).await.is_err());
-    db.create_named_conversation(42, &c, "Primer chat", 1).await?;
+    assert!(
+        db.create_named_conversation(43, &c, "foreign", 1)
+            .await
+            .is_err()
+    );
+    db.create_named_conversation(42, &c, "Primer chat", 1)
+        .await?;
     db.create_conversation(42, &other, 2).await?;
-    assert!(db.create_named_conversation(42, &c, "duplicate", 3).await.is_err());
+    assert!(
+        db.create_named_conversation(42, &c, "duplicate", 3)
+            .await
+            .is_err()
+    );
     assert!(db.rename_conversation(43, &c, "foreign").await.is_err());
     db.rename_conversation(42, &c, "Conversación de IA").await?;
     db.close().await;
@@ -227,9 +242,13 @@ async fn named_conversations_are_atomic_owner_scoped_and_deleted_with_content() 
     db.delete_conversation(42, &c, 4).await?;
     assert!(db.rename_conversation(42, &c, "resurrect").await.is_err());
     db.close().await;
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
-        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3"))).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_title").fetch_one(&pool).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")))
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_title")
+        .fetch_one(&pool)
+        .await?;
     assert_eq!(count, 0);
     pool.close().await;
     Ok(())
@@ -243,16 +262,40 @@ async fn message_exact_retry_returns_original_sequence_without_mutation() -> Tes
     let c = ConversationId::parse("chat")?;
     let m = MessageId::parse("m")?;
     db.create_conversation(42, &c, 10).await?;
-    assert_eq!(db.append_message(42, &c, &m, MessageRole::User, "same", 11).await?, 1);
-    assert_eq!(db.append_message(42, &c, &m, MessageRole::User, "same", 999).await?, 1);
-    assert!(db.append_message(42, &c, &m, MessageRole::Assistant, "same", 999).await.is_err());
-    assert!(db.append_message(42, &c, &m, MessageRole::User, "changed", 999).await.is_err());
-    assert!(db.append_message(43, &c, &m, MessageRole::User, "same", 999).await.is_err());
+    assert_eq!(
+        db.append_message(42, &c, &m, MessageRole::User, "same", 11)
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.append_message(42, &c, &m, MessageRole::User, "same", 999)
+            .await?,
+        1
+    );
+    assert!(
+        db.append_message(42, &c, &m, MessageRole::Assistant, "same", 999)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.append_message(42, &c, &m, MessageRole::User, "changed", 999)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.append_message(43, &c, &m, MessageRole::User, "same", 999)
+            .await
+            .is_err()
+    );
     let rows = db.read_messages(42, &c, 0, 16).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].created_ms, 11);
     db.delete_conversation(42, &c, 12).await?;
-    assert!(db.append_message(42, &c, &m, MessageRole::User, "same", 999).await.is_err());
+    assert!(
+        db.append_message(42, &c, &m, MessageRole::User, "same", 999)
+            .await
+            .is_err()
+    );
     db.close().await;
     Ok(())
 }

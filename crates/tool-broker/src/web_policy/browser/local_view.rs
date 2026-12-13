@@ -274,14 +274,23 @@ impl Panel {
 
     /// Exact HTML bytes for a disposable offline OS sandbox only.
     /// This does not authorize script execution, network or host rendering.
-    pub fn isolated_html_source(&self, tab:u64, path:&str, hash:[u8;32]) -> Result<&str,Error> {
-        self.verify_selection(tab,path,hash)?;
-        let doc=self.current(tab)?;
-        if doc.kind!=RenderKind::CodeSource || !(doc.path.ends_with(".html") || doc.path.ends_with(".htm"))
-            || doc.content.is_empty() {
+    pub fn isolated_html_source(
+        &self,
+        tab: u64,
+        path: &str,
+        hash: [u8; 32],
+    ) -> Result<&str, Error> {
+        self.verify_selection(tab, path, hash)?;
+        let doc = self.current(tab)?;
+        if doc.kind != RenderKind::CodeSource
+            || !(doc.path.ends_with(".html") || doc.path.ends_with(".htm"))
+            || doc.content.is_empty()
+        {
             return Err(Error::InvalidDocument);
         }
-        if doc.content.len()>256*1024 {return Err(Error::Limit);}
+        if doc.content.len() > 256 * 1024 {
+            return Err(Error::Limit);
+        }
         Ok(&doc.content)
     }
 

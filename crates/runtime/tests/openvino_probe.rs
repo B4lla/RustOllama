@@ -203,8 +203,7 @@ fn reviewed_key() -> ai_runtime::accelerator::Key {
     }
 }
 
-const REVIEWED_INVENTORY: &[u8] =
-    b"OVP1\tinventory\t7631\nD\tCPU\t-\nD\tNPU\t-\nEND\t2\n";
+const REVIEWED_INVENTORY: &[u8] = b"OVP1\tinventory\t7631\nD\tCPU\t-\nD\tNPU\t-\nEND\t2\n";
 
 fn inventory_review() -> InventoryReview<'static> {
     use sha2::{Digest, Sha256};
@@ -297,7 +296,10 @@ fn compatibility_requires_exact_task_and_current_identity() {
         },
         ..task
     };
-    assert_eq!(reviewed_task(detected, wrong, 12, 5), Err(ReviewError::Task));
+    assert_eq!(
+        reviewed_task(detected, wrong, 12, 5),
+        Err(ReviewError::Task)
+    );
     assert_eq!(
         reviewed_task(detected, task, 16, 5),
         Err(ReviewError::Stale)
@@ -325,5 +327,8 @@ fn rejected_task_and_wrong_inventory_never_become_eligible() {
         inventory_evidence: [8; 32],
         ..task
     };
-    assert_eq!(reviewed_task(detected, wrong, 12, 5), Err(ReviewError::Task));
+    assert_eq!(
+        reviewed_task(detected, wrong, 12, 5),
+        Err(ReviewError::Task)
+    );
 }

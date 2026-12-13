@@ -35,8 +35,13 @@ impl Instance {
     pub async fn local_owner_id(&self, uid: u32) -> Result<Option<OwnerId>> {
         let value: Option<String> = sqlx::query_scalar(
             "SELECT owner_id FROM local_owner WHERE singleton=1 AND linux_uid=?",
-        ).bind(i64::from(uid)).fetch_optional(&self.pool).await?;
-        value.map(|id| OwnerId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()
+        )
+        .bind(i64::from(uid))
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|id| OwnerId::parse(&id).map_err(|_| StoreError::Integrity))
+            .transpose()
     }
 
     /// None means unbound or wrong principal. No owner claim or ID is accepted.

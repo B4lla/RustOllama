@@ -6,8 +6,10 @@ use ai_domain::{ConversationId, MessageId};
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
 fn valid_title(title: &str) -> bool {
-    !title.is_empty() && title.len() <= MAX_CONVERSATION_TITLE_BYTES
-        && title.trim() == title && !title.chars().any(char::is_control)
+    !title.is_empty()
+        && title.len() <= MAX_CONVERSATION_TITLE_BYTES
+        && title.trim() == title
+        && !title.chars().any(char::is_control)
 }
 const MAX_PAGE: u32 = 16;
 
@@ -52,11 +54,24 @@ fn integer(value: u64) -> Result<i64> {
 fn unsigned(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| StoreError::Integrity)
 }
-async fn persist_title(conn: &mut sqlx::SqliteConnection, uid: u32, chat: &ConversationId, title: &str) -> Result<()> {
+async fn persist_title(
+    conn: &mut sqlx::SqliteConnection,
+    uid: u32,
+    chat: &ConversationId,
+    title: &str,
+) -> Result<()> {
     let rows = sqlx::query(include_str!("../queries/rename_conversation.sql"))
-        .bind(i64::from(uid)).bind(chat.as_str()).bind(title)
-        .execute(conn).await?.rows_affected();
-    if rows == 1 { Ok(()) } else { Err(StoreError::HistoryUnavailable) }
+        .bind(i64::from(uid))
+        .bind(chat.as_str())
+        .bind(title)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::HistoryUnavailable)
+    }
 }
 fn page(limit: u32) -> Result<i64> {
     if limit == 0 || limit > MAX_PAGE {
@@ -84,19 +99,40 @@ impl Instance {
         Ok(())
     }
     /// Create a conversation and initial title in one transaction.
-    pub async fn create_named_conversation(&mut self, uid: u32, chat: &ConversationId, title: &str, now: u64) -> Result<()> {
-        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+    pub async fn create_named_conversation(
+        &mut self,
+        uid: u32,
+        chat: &ConversationId,
+        title: &str,
+        now: u64,
+    ) -> Result<()> {
+        if !valid_title(title) {
+            return Err(StoreError::InvalidConversationTitle);
+        }
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(include_str!("../queries/create_conversation.sql"))
-            .bind(i64::from(uid)).bind(chat.as_str()).bind(integer(now)?)
-            .execute(&mut *tx).await?.rows_affected();
-        if rows != 1 { return Err(StoreError::HistoryUnavailable); }
+            .bind(i64::from(uid))
+            .bind(chat.as_str())
+            .bind(integer(now)?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if rows != 1 {
+            return Err(StoreError::HistoryUnavailable);
+        }
         persist_title(&mut tx, uid, chat, title).await?;
         tx.commit().await?;
         Ok(())
     }
-    pub async fn rename_conversation(&mut self, uid: u32, chat: &ConversationId, title: &str) -> Result<()> {
-        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+    pub async fn rename_conversation(
+        &mut self,
+        uid: u32,
+        chat: &ConversationId,
+        title: &str,
+    ) -> Result<()> {
+        if !valid_title(title) {
+            return Err(StoreError::InvalidConversationTitle);
+        }
         let mut conn = self.pool.acquire().await?;
         persist_title(&mut conn, uid, chat, title).await
     }
@@ -127,8 +163,14 @@ impl Instance {
         let seq = match appended {
             Some(seq) => seq,
             None => sqlx::query_scalar(include_str!("../queries/replay_message_receipt.sql"))
-                .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body)
-                .fetch_optional(&mut *tx).await?.ok_or(StoreError::HistoryUnavailable)?,
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(id.as_str())
+                .bind(role.as_str())
+                .bind(body)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::HistoryUnavailable)?,
         };
         let seq = unsigned(seq)?;
         tx.commit().await?;
@@ -149,7 +191,9 @@ impl Instance {
                 .await?;
         rows.into_iter()
             .map(|(id, created, title)| {
-                if title.as_deref().is_some_and(|text| !valid_title(text)) { return Err(StoreError::Integrity); }
+                if title.as_deref().is_some_and(|text| !valid_title(text)) {
+                    return Err(StoreError::Integrity);
+                }
                 Ok(ConversationSummary {
                     id: ConversationId::parse(&id).map_err(|_| StoreError::Integrity)?,
                     created_ms: unsigned(created)?,

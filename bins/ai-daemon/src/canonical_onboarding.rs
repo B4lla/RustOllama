@@ -1,128 +1,310 @@
 //! Local human-driven Codex OAuth controller. Retains the existing leased
 //! F01 instance and the native journal/anchor/authority borrows. No RPC from
 //! the UI, URLs, tokens, arbitrary command or automatic browser launch.
-use ai_domain::EvidenceId;
-use ai_persistence::{Instance,ProviderAccountKey};
-use ai_provider_gateway::{AccountKey,Scope,codex::{wire_v2::{self,auth::Phase},
-    profile_journal::{Journal,AnchorStore,SelectionReview}},
-    lifecycle::process::{self,onboarding::{self,JournalLogin,Prepared,Host,Registration,Action},cgroup}};
 use crate::canonical_auth;
+use ai_domain::EvidenceId;
+use ai_persistence::{Instance, ProviderAccountKey};
+use ai_provider_gateway::{
+    AccountKey, Scope,
+    codex::{
+        profile_journal::{AnchorStore, Journal, SelectionReview},
+        wire_v2::{self, auth::Phase},
+    },
+    lifecycle::process::{
+        self, cgroup,
+        onboarding::{self, Action, Host, JournalLogin, Prepared, Registration},
+    },
+};
 #[derive(Debug)]
-pub enum Error{Auth(canonical_auth::Error),Process(process::Error),State}
-impl From<canonical_auth::Error> for Error{fn from(e:canonical_auth::Error)->Self{Self::Auth(e)}}
-impl From<process::Error> for Error{fn from(e:process::Error)->Self{Self::Process(e)}}
-type Result<T>=std::result::Result<T,Error>;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Step{Initialize,CheckAccount,StartConfirmed,OpenBrowserConfirmed,Poll,Cancel,FinishNative,PublishAccount,Abort}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum State{Native(Phase),Activated,Published,Aborted,Reconcile}
-pub fn allows(state:State,initialized:bool,step:Step)->bool{
-    use Step::*;
-    match state{
-        State::Native(phase)=>match step{
-            Initialize=>!initialized&&phase==Phase::Fresh,
-            CheckAccount=>initialized&&matches!(phase,Phase::Fresh|Phase::LoginSucceeded),
-            StartConfirmed=>initialized&&phase==Phase::Empty,
-            OpenBrowserConfirmed=>initialized&&phase==Phase::BrowserReady,
-            Poll=>initialized&&matches!(phase,Phase::CheckingEmpty|Phase::Starting|Phase::AwaitingLogin|Phase::CheckingAccount|Phase::Cancelling),
-            Cancel=>initialized&&matches!(phase,Phase::BrowserReady|Phase::AwaitingLogin),
-            FinishNative=>initialized&&phase==Phase::Verified,
-            Abort=>true,PublishAccount=>false,
-        },
-        State::Activated=>step==PublishAccount,
-        State::Reconcile=>step==Abort,
-        State::Published|State::Aborted=>false,
+pub enum Error {
+    Auth(canonical_auth::Error),
+    Process(process::Error),
+    State,
+}
+impl From<canonical_auth::Error> for Error {
+    fn from(e: canonical_auth::Error) -> Self {
+        Self::Auth(e)
     }
 }
-pub struct Login<'a,H:Host,S:AnchorStore>{
-    db:&'a Instance,native:JournalLogin<'a,H,S>,account:AccountKey,scope:Scope,
-    state:State,epoch:Option<ProviderAccountKey>,
+impl From<process::Error> for Error {
+    fn from(e: process::Error) -> Self {
+        Self::Process(e)
+    }
 }
-impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
+type Result<T> = std::result::Result<T, Error>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Initialize,
+    CheckAccount,
+    StartConfirmed,
+    OpenBrowserConfirmed,
+    Poll,
+    Cancel,
+    FinishNative,
+    PublishAccount,
+    Abort,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Native(Phase),
+    Activated,
+    Published,
+    Aborted,
+    Reconcile,
+}
+pub fn allows(state: State, initialized: bool, step: Step) -> bool {
+    use Step::*;
+    match state {
+        State::Native(phase) => match step {
+            Initialize => !initialized && phase == Phase::Fresh,
+            CheckAccount => initialized && matches!(phase, Phase::Fresh | Phase::LoginSucceeded),
+            StartConfirmed => initialized && phase == Phase::Empty,
+            OpenBrowserConfirmed => initialized && phase == Phase::BrowserReady,
+            Poll => {
+                initialized
+                    && matches!(
+                        phase,
+                        Phase::CheckingEmpty
+                            | Phase::Starting
+                            | Phase::AwaitingLogin
+                            | Phase::CheckingAccount
+                            | Phase::Cancelling
+                    )
+            }
+            Cancel => initialized && matches!(phase, Phase::BrowserReady | Phase::AwaitingLogin),
+            FinishNative => initialized && phase == Phase::Verified,
+            Abort => true,
+            PublishAccount => false,
+        },
+        State::Activated => step == PublishAccount,
+        State::Reconcile => step == Abort,
+        State::Published | State::Aborted => false,
+    }
+}
+pub struct Login<'a, H: Host, S: AnchorStore> {
+    db: &'a Instance,
+    native: JournalLogin<'a, H, S>,
+    account: AccountKey,
+    scope: Scope,
+    state: State,
+    epoch: Option<ProviderAccountKey>,
+}
+impl<'a, H: Host, S: AnchorStore> Login<'a, H, S> {
     /// Fresh native slot only, preflight before claiming or spawning.
     /// Application must supply independently authenticated host and gated
     /// cgroup prepared for this exact login fingerprint.
-    pub async fn launch(db:&'a Instance,prepared:Prepared,scope:Scope,
-        journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
-        group:cgroup::Group,confirmed:bool,mut clock:impl FnMut()->u64)->Result<Self>{
-        if !confirmed{return Err(Error::State);}
-        let key=prepared.review().account.clone();
-        let uid=canonical_auth::scope(db,&key,&scope).await?;
-        if key.provider.as_str()!="codex"||db.provider_account(uid,&ProviderAccountKey{id:key.account.as_str().into(),epoch:1})
-            .await.map_err(canonical_auth::Error::from)?.is_some(){return Err(Error::State);}
-        let native=JournalLogin::launch_with_cgroup(prepared,journal,store,decoder,authority,group,&mut clock)?;
-        Ok(Self{db,native,account:key,scope,state:State::Native(Phase::Fresh),epoch:None})
+    pub async fn launch(
+        db: &'a Instance,
+        prepared: Prepared,
+        scope: Scope,
+        journal: &'a mut Journal,
+        store: &'a mut S,
+        decoder: &wire_v2::Decoder,
+        authority: &'a mut H,
+        group: cgroup::Group,
+        confirmed: bool,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<Self> {
+        if !confirmed {
+            return Err(Error::State);
+        }
+        let key = prepared.review().account.clone();
+        let uid = canonical_auth::scope(db, &key, &scope).await?;
+        if key.provider.as_str() != "codex"
+            || db
+                .provider_account(
+                    uid,
+                    &ProviderAccountKey {
+                        id: key.account.as_str().into(),
+                        epoch: 1,
+                    },
+                )
+                .await
+                .map_err(canonical_auth::Error::from)?
+                .is_some()
+        {
+            return Err(Error::State);
+        }
+        let native = JournalLogin::launch_with_cgroup(
+            prepared, journal, store, decoder, authority, group, &mut clock,
+        )?;
+        Ok(Self {
+            db,
+            native,
+            account: key,
+            scope,
+            state: State::Native(Phase::Fresh),
+            epoch: None,
+        })
     }
-    pub fn state(&self)->State{self.state}
-    pub fn account_id(&self)->&str{self.account.account.as_str()}
-    pub fn account_key(&self)->&AccountKey{&self.account}
-    pub fn scope(&self)->&Scope{&self.scope}
-    pub fn epoch(&self)->Option<&ProviderAccountKey>{self.epoch.as_ref()}
-    pub fn activated_receipt(&mut self,now:u64)->Result<EvidenceId>{
-        self.require(Step::PublishAccount)?;Ok(self.native.activated_receipt(now)?)
+    pub fn state(&self) -> State {
+        self.state
     }
-    pub fn allowed(&self,step:Step)->bool{allows(self.state,self.native.initialized(),step)}
-    fn require(&self,step:Step)->Result<()>{if self.allowed(step){Ok(())}else{Err(Error::State)}}
-    fn update<T>(&mut self,result:std::result::Result<T,process::Error>)->Result<T>{
-        match result{Ok(value)=>{self.state=State::Native(self.native.phase());Ok(value)},
-            Err(e)=>{self.state=State::Reconcile;Err(e.into())}}
+    pub fn account_id(&self) -> &str {
+        self.account.account.as_str()
     }
-    pub async fn initialize(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::Initialize)?;self.state=State::Reconcile;let r=self.native.initialize(timeout,clock).await;self.update(r)
+    pub fn account_key(&self) -> &AccountKey {
+        &self.account
     }
-    pub async fn read_account(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::CheckAccount)?;self.state=State::Reconcile;let r=self.native.send(Action::ReadAccount,timeout,clock).await;self.update(r)
+    pub fn scope(&self) -> &Scope {
+        &self.scope
     }
-    pub async fn start(&mut self,confirmed:bool,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::StartConfirmed)?;if !confirmed{return Err(Error::State);}
-        self.state=State::Reconcile;let r=self.native.send(Action::StartConfirmed,timeout,clock).await;self.update(r)
+    pub fn epoch(&self) -> Option<&ProviderAccountKey> {
+        self.epoch.as_ref()
     }
-    pub fn open_browser(&mut self,confirmed:bool,now:u64)->Result<()>{
-        self.require(Step::OpenBrowserConfirmed)?;if !confirmed{return Err(Error::State);}
-        self.state=State::Reconcile;let r=self.native.open_confirmed_browser(now,true);self.update(r)
+    pub fn activated_receipt(&mut self, now: u64) -> Result<EvidenceId> {
+        self.require(Step::PublishAccount)?;
+        Ok(self.native.activated_receipt(now)?)
     }
-    pub async fn poll(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<onboarding::Progress>{
-        self.require(Step::Poll)?;self.state=State::Reconcile;let r=self.native.poll(timeout,clock).await;self.update(r)
+    pub fn allowed(&self, step: Step) -> bool {
+        allows(self.state, self.native.initialized(), step)
     }
-    pub async fn cancel(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::Cancel)?;self.state=State::Reconcile;let r=self.native.send(Action::Cancel,timeout,clock).await;self.update(r)
+    fn require(&self, step: Step) -> Result<()> {
+        if self.allowed(step) {
+            Ok(())
+        } else {
+            Err(Error::State)
+        }
+    }
+    fn update<T>(&mut self, result: std::result::Result<T, process::Error>) -> Result<T> {
+        match result {
+            Ok(value) => {
+                self.state = State::Native(self.native.phase());
+                Ok(value)
+            }
+            Err(e) => {
+                self.state = State::Reconcile;
+                Err(e.into())
+            }
+        }
+    }
+    pub async fn initialize(&mut self, timeout: u64, clock: impl FnMut() -> u64) -> Result<()> {
+        self.require(Step::Initialize)?;
+        self.state = State::Reconcile;
+        let r = self.native.initialize(timeout, clock).await;
+        self.update(r)
+    }
+    pub async fn read_account(&mut self, timeout: u64, clock: impl FnMut() -> u64) -> Result<()> {
+        self.require(Step::CheckAccount)?;
+        self.state = State::Reconcile;
+        let r = self.native.send(Action::ReadAccount, timeout, clock).await;
+        self.update(r)
+    }
+    pub async fn start(
+        &mut self,
+        confirmed: bool,
+        timeout: u64,
+        clock: impl FnMut() -> u64,
+    ) -> Result<()> {
+        self.require(Step::StartConfirmed)?;
+        if !confirmed {
+            return Err(Error::State);
+        }
+        self.state = State::Reconcile;
+        let r = self
+            .native
+            .send(Action::StartConfirmed, timeout, clock)
+            .await;
+        self.update(r)
+    }
+    pub fn open_browser(&mut self, confirmed: bool, now: u64) -> Result<()> {
+        self.require(Step::OpenBrowserConfirmed)?;
+        if !confirmed {
+            return Err(Error::State);
+        }
+        self.state = State::Reconcile;
+        let r = self.native.open_confirmed_browser(now, true);
+        self.update(r)
+    }
+    pub async fn poll(
+        &mut self,
+        timeout: u64,
+        clock: impl FnMut() -> u64,
+    ) -> Result<onboarding::Progress> {
+        self.require(Step::Poll)?;
+        self.state = State::Reconcile;
+        let r = self.native.poll(timeout, clock).await;
+        self.update(r)
+    }
+    pub async fn cancel(&mut self, timeout: u64, clock: impl FnMut() -> u64) -> Result<()> {
+        self.require(Step::Cancel)?;
+        self.state = State::Reconcile;
+        let r = self.native.send(Action::Cancel, timeout, clock).await;
+        self.update(r)
     }
     /// Existing central registry stages the non-clone receipt, independent
     /// host confirms publication. F01 is not made live until the next step.
-    pub async fn finish_native(&mut self,timeout:u64,clock:impl FnMut()->u64,
-        register:impl FnOnce(&Registration,u64)->std::result::Result<EvidenceId,process::Error>)->Result<()>{
+    pub async fn finish_native(
+        &mut self,
+        timeout: u64,
+        clock: impl FnMut() -> u64,
+        register: impl FnOnce(&Registration, u64) -> std::result::Result<EvidenceId, process::Error>,
+    ) -> Result<()> {
         self.require(Step::FinishNative)?;
-        self.state=State::Reconcile;
-        self.native.finish(timeout,clock,register).await?;
-        self.state=State::Activated;Ok(())
+        self.state = State::Reconcile;
+        self.native.finish(timeout, clock, register).await?;
+        self.state = State::Activated;
+        Ok(())
     }
     /// Explicit second publication with fresh independent subscription review.
     /// On DB failure remain Activated; retry the same exact epoch only.
-    pub async fn publish(&mut self,review:&SelectionReview,now:u64)->Result<ProviderAccountKey>{
+    pub async fn publish(
+        &mut self,
+        review: &SelectionReview,
+        now: u64,
+    ) -> Result<ProviderAccountKey> {
         self.require(Step::PublishAccount)?;
-        if review.snapshot.key!=self.account||review.scope!=self.scope{return Err(Error::State);}
-        let view=self.native.activated_view(now)?;
-        let key=canonical_auth::register_codex_view(self.db,&view,review,0,now).await?;
-        self.epoch=Some(key.clone());self.state=State::Published;Ok(key)
+        if review.snapshot.key != self.account || review.scope != self.scope {
+            return Err(Error::State);
+        }
+        let view = self.native.activated_view(now)?;
+        let key = canonical_auth::register_codex_view(self.db, &view, review, 0, now).await?;
+        self.epoch = Some(key.clone());
+        self.state = State::Published;
+        Ok(key)
     }
     /// Abort is not logout or proof that the reservation was released.
-    pub async fn abort(&mut self,timeout:u64)->Result<onboarding::Exit>{
-        self.require(Step::Abort)?;self.state=State::Reconcile;
-        let exit=self.native.abort(timeout).await?;self.state=State::Aborted;Ok(exit)
+    pub async fn abort(&mut self, timeout: u64) -> Result<onboarding::Exit> {
+        self.require(Step::Abort)?;
+        self.state = State::Reconcile;
+        let exit = self.native.abort(timeout).await?;
+        self.state = State::Aborted;
+        Ok(exit)
     }
 }
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    #[test]fn no_login_without_exact_phase_or_publication(){
-        assert!(!allows(State::Native(Phase::Fresh),false,Step::StartConfirmed));
-        assert!(allows(State::Native(Phase::Empty),true,Step::StartConfirmed));
-        assert!(!allows(State::Native(Phase::Starting),true,Step::OpenBrowserConfirmed));
-        assert!(allows(State::Native(Phase::BrowserReady),true,Step::OpenBrowserConfirmed));
-        assert!(!allows(State::Native(Phase::Verified),true,Step::PublishAccount));
-        assert!(allows(State::Activated,false,Step::PublishAccount));
-        assert!(!allows(State::Activated,false,Step::Abort));
-        assert!(!allows(State::Reconcile,true,Step::PublishAccount));
-        assert!(!allows(State::Published,false,Step::StartConfirmed));
+    #[test]
+    fn no_login_without_exact_phase_or_publication() {
+        assert!(!allows(
+            State::Native(Phase::Fresh),
+            false,
+            Step::StartConfirmed
+        ));
+        assert!(allows(
+            State::Native(Phase::Empty),
+            true,
+            Step::StartConfirmed
+        ));
+        assert!(!allows(
+            State::Native(Phase::Starting),
+            true,
+            Step::OpenBrowserConfirmed
+        ));
+        assert!(allows(
+            State::Native(Phase::BrowserReady),
+            true,
+            Step::OpenBrowserConfirmed
+        ));
+        assert!(!allows(
+            State::Native(Phase::Verified),
+            true,
+            Step::PublishAccount
+        ));
+        assert!(allows(State::Activated, false, Step::PublishAccount));
+        assert!(!allows(State::Activated, false, Step::Abort));
+        assert!(!allows(State::Reconcile, true, Step::PublishAccount));
+        assert!(!allows(State::Published, false, Step::StartConfirmed));
     }
 }

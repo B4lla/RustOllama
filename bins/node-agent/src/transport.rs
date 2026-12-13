@@ -59,8 +59,7 @@ fn check(
     selected: Candidate,
     policy: Policy,
 ) -> Result<(), Error> {
-    let (endpoint, measured_at, metrics) =
-        control.leased_route(lease).map_err(Error::Control)?;
+    let (endpoint, measured_at, metrics) = control.leased_route(lease).map_err(Error::Control)?;
     let participant = request.participant;
     let data = participant.data.ok_or(Error::Binding)?;
     if lease.objective != Objective::Activations
@@ -103,7 +102,9 @@ impl TransportHost {
 
     /// Exact local tracking lookup, not a release or admission receipt.
     pub fn tracks(&self, participant: Participant) -> bool {
-        self.tracked.values().any(|entry| entry.participant == participant)
+        self.tracked
+            .values()
+            .any(|entry| entry.participant == participant)
     }
 
     pub fn status(&self) -> Result<Status, Error> {
@@ -116,8 +117,12 @@ impl TransportHost {
 
     /// Register an externally authenticated trust review.
     pub fn register_trust(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
-        if self.sealed { return Err(Error::Busy); }
-        self.ledger.register_trust(review, now).map_err(Error::Ledger)
+        if self.sealed {
+            return Err(Error::Busy);
+        }
+        self.ledger
+            .register_trust(review, now)
+            .map_err(Error::Ledger)
     }
 
     /// Trusted host metadata; no secret material.
@@ -127,8 +132,12 @@ impl TransportHost {
 
     #[cfg(feature = "rpc-tls-custody")]
     pub(crate) fn confirm_key_ready(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
-        if self.sealed { return Err(Error::Busy); }
-        self.ledger.confirm_key_ready(review, now).map_err(Error::Ledger)
+        if self.sealed {
+            return Err(Error::Busy);
+        }
+        self.ledger
+            .confirm_key_ready(review, now)
+            .map_err(Error::Ledger)
     }
 
     #[cfg(feature = "rpc-tls-custody")]
@@ -138,7 +147,9 @@ impl TransportHost {
 
     #[cfg(feature = "rpc-tls-custody")]
     pub(crate) fn confirm_key_deleted(&mut self, review: TrustReview) -> Result<(), Error> {
-        self.ledger.confirm_key_deleted(review).map_err(Error::Ledger)
+        self.ledger
+            .confirm_key_deleted(review)
+            .map_err(Error::Ledger)
     }
 
     /// One F19 lease maps to one F20 attempt. Their generations are independent.
@@ -160,15 +171,28 @@ impl TransportHost {
         check(control, lease, &request, selected, policy)?;
         let participant = request.participant;
         let grant = participant.data.ok_or(Error::Binding)?.grant;
-        if self.sealed || self.tracked.len() >= MAX_TRACKED
+        if self.sealed
+            || self.tracked.len() >= MAX_TRACKED
             || self.tracked.contains_key(&grant)
             || self.tracked.values().any(|s| s.lease == lease)
         {
             return Err(Error::Busy);
         }
-        let query = Query { local: request.route.local, peer: request.route.peer };
+        let query = Query {
+            local: request.route.local,
+            peer: request.route.peer,
+        };
         let result = self.ledger.issue_scoped(
-            request, routes, policy, selected, &self.buffers, rate, reviewed, latest, max_age, trust,
+            request,
+            routes,
+            policy,
+            selected,
+            &self.buffers,
+            rate,
+            reviewed,
+            latest,
+            max_age,
+            trust,
         );
         let consumed = match self.ledger.pending_cleanup() {
             Ok(pending) => pending.contains(&participant),
@@ -210,7 +234,8 @@ impl TransportHost {
     ) -> Result<Admission, Error> {
         trust.validate_request(&request).map_err(Error::Trust)?;
         self.admit_inner(
-            control, lease, request, routes, policy, selected, rate, reviewed, latest, max_age, trust,
+            control, lease, request, routes, policy, selected, rate, reviewed, latest, max_age,
+            trust,
         )
     }
 
@@ -226,11 +251,14 @@ impl TransportHost {
         if evidence == [0; 32] || generation == 0 {
             return Err(Error::Binding);
         }
-        self.ledger.retire_trust(evidence, generation).map_err(Error::Ledger)?;
+        self.ledger
+            .retire_trust(evidence, generation)
+            .map_err(Error::Ledger)?;
         let mut count = 0;
         let mut failure = None;
         for tracked in self.tracked.values_mut().filter(|s| {
-            s.trust.is_some_and(|t| t.evidence == evidence && t.generation == generation)
+            s.trust
+                .is_some_and(|t| t.evidence == evidence && t.generation == generation)
         }) {
             if !tracked.stop_requested {
                 count += 1;
@@ -256,7 +284,9 @@ impl TransportHost {
         let mut failure = None;
         let mut control_failure = None;
         for tracked in self.tracked.values_mut() {
-            if tracked.stop_requested || clock.is_err() || control.leased_route(tracked.lease).is_err()
+            if tracked.stop_requested
+                || clock.is_err()
+                || control.leased_route(tracked.lease).is_err()
                 || tracked.trust.is_some_and(|t| now >= t.expires_at)
             {
                 if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
@@ -285,8 +315,11 @@ impl TransportHost {
     /// Capture targets are derived only from already admitted exact tuples.
     #[cfg(target_os = "linux")]
     pub(crate) fn capture_targets(&self) -> Vec<(Digest, Query)> {
-        self.tracked.iter().filter(|(_, s)| !s.stop_requested)
-            .map(|(grant, s)| (*grant, s.query)).collect()
+        self.tracked
+            .iter()
+            .filter(|(_, s)| !s.stop_requested)
+            .map(|(grant, s)| (*grant, s.query))
+            .collect()
     }
 
     /// No capture or a changed live observation fences the route and lease.
@@ -303,15 +336,22 @@ impl TransportHost {
         if tracked.stop_requested {
             return Ok(false);
         }
-        if latest.is_some_and(|latest| tracked.baseline.check_live(
-            latest, tracked.candidate, tracked.query, now, max_age,
-        ).is_ok()) {
+        if latest.is_some_and(|latest| {
+            tracked
+                .baseline
+                .check_live(latest, tracked.candidate, tracked.query, now, max_age)
+                .is_ok()
+        }) {
             return Ok(false);
         }
         let route = tracked.candidate.id;
         // Mark every affected local lease before making the durable change.
         let mut failure = None;
-        for session in self.tracked.values_mut().filter(|s| s.candidate.id == route) {
+        for session in self
+            .tracked
+            .values_mut()
+            .filter(|s| s.candidate.id == route)
+        {
             session.stop_requested = true;
             if let Err(error) = control.mark_uncertain(session.lease) {
                 failure = Some(error);
@@ -352,21 +392,42 @@ impl TransportHost {
             if tracked.participant.fence.run != view.id {
                 continue;
             }
-            let node = view.nodes.iter().find(|n| n.participant.fence == tracked.participant.fence
-                && n.participant.reservation == tracked.participant.reservation
-                && n.participant.data == tracked.participant.data).ok_or(Error::Binding)?;
-            if !matches!(node.state, NodeState::Absent | NodeState::Stopping | NodeState::Uncertain) {
-                journal.event(Event::Revoked(tracked.participant.fence), now).map_err(Error::Journal)?;
+            let node = view
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.participant.fence == tracked.participant.fence
+                        && n.participant.reservation == tracked.participant.reservation
+                        && n.participant.data == tracked.participant.data
+                })
+                .ok_or(Error::Binding)?;
+            if !matches!(
+                node.state,
+                NodeState::Absent | NodeState::Stopping | NodeState::Uncertain
+            ) {
+                journal
+                    .event(Event::Revoked(tracked.participant.fence), now)
+                    .map_err(Error::Journal)?;
                 count += 1;
             }
         }
         Ok(count)
     }
 
-    pub fn observe_relay(&mut self, journal: &mut Journal, report: &Report, now: u64) -> Result<(), Error> {
-        let tracked = self.tracked.values_mut().find(|s| s.participant.fence == report.fence)
+    pub fn observe_relay(
+        &mut self,
+        journal: &mut Journal,
+        report: &Report,
+        now: u64,
+    ) -> Result<(), Error> {
+        let tracked = self
+            .tracked
+            .values_mut()
+            .find(|s| s.participant.fence == report.fence)
             .ok_or(Error::Binding)?;
-        self.ledger.observe_relay(journal, report, now).map_err(Error::Ledger)?;
+        self.ledger
+            .observe_relay(journal, report, now)
+            .map_err(Error::Ledger)?;
         if report.end != ai_runtime_llamacpp::rpc_relay::End::Complete {
             tracked.stop_requested = true;
         }
@@ -383,18 +444,25 @@ impl TransportHost {
         let grant = absence.data.ok_or(Error::Binding)?.grant;
         let tracked = self.tracked.get(&grant).ok_or(Error::Binding)?.clone();
         let view = journal.view().map_err(Error::Journal)?;
-        if !view.nodes.iter().any(|n| n.participant.fence == tracked.participant.fence
-            && n.participant.reservation == tracked.participant.reservation
-            && n.participant.data == tracked.participant.data
-            && n.absence == Some(absence)
-            && n.state == NodeState::Absent)
-        {
+        if !view.nodes.iter().any(|n| {
+            n.participant.fence == tracked.participant.fence
+                && n.participant.reservation == tracked.participant.reservation
+                && n.participant.data == tracked.participant.data
+                && n.absence == Some(absence)
+                && n.state == NodeState::Absent
+        }) {
             return Err(Error::Binding);
         }
         // Never retire the data side of a joint F20 memory/data lease.
-        control.check_transport_only_release(tracked.lease).map_err(Error::Control)?;
-        self.ledger.confirm_absence(absence).map_err(Error::Ledger)?;
-        control.confirmed_stopped(tracked.lease).map_err(Error::Control)?;
+        control
+            .check_transport_only_release(tracked.lease)
+            .map_err(Error::Control)?;
+        self.ledger
+            .confirm_absence(absence)
+            .map_err(Error::Ledger)?;
+        control
+            .confirmed_stopped(tracked.lease)
+            .map_err(Error::Control)?;
         self.tracked.remove(&grant);
         Ok(())
     }

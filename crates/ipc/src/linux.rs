@@ -78,15 +78,15 @@ fn check_socket(path: &Path, uid: u32) -> Result<fs::Metadata, ControlError> {
 /// A live, inaccessible, timed-out or replaced endpoint is never removed.
 /// As for bind, hostile concurrent changes by the same UID are out of scope.
 pub async fn remove_abandoned_socket(dir: &Path) -> Result<bool, ControlError> {
-    remove_abandoned_named(dir,SOCKET_NAME).await
+    remove_abandoned_named(dir, SOCKET_NAME).await
 }
 
 /// Explicit offline recovery of the read-only credential inventory socket.
 /// Caller must retain the canonical instance lease and verify local owner.
-pub async fn remove_abandoned_product_credentials_socket(dir:&Path)->Result<bool,ControlError>{
-    remove_abandoned_named(dir,PRODUCT_CREDENTIALS_SOCKET_NAME).await
+pub async fn remove_abandoned_product_credentials_socket(dir: &Path) -> Result<bool, ControlError> {
+    remove_abandoned_named(dir, PRODUCT_CREDENTIALS_SOCKET_NAME).await
 }
-async fn remove_abandoned_named(dir:&Path,name:&'static str)->Result<bool,ControlError>{
+async fn remove_abandoned_named(dir: &Path, name: &'static str) -> Result<bool, ControlError> {
     let uid = local_uid()?;
     let path = checked_directory(dir)?.join(name);
     let before = match fs::symlink_metadata(&path) {
@@ -156,8 +156,8 @@ impl Listener {
     }
 
     /// Separate read-only credential status and account inventory endpoint.
-    pub fn bind_product_credentials(dir:&Path)->Result<Self,ControlError>{
-        Self::bind_named(dir,PRODUCT_CREDENTIALS_SOCKET_NAME)
+    pub fn bind_product_credentials(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, PRODUCT_CREDENTIALS_SOCKET_NAME)
     }
 
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
@@ -267,7 +267,10 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
 
 /// One authenticated browser request, with a separate bounded protocol.
 /// No approval, runtime controls, or external network operation in this API.
-pub async fn browser_session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
+pub async fn browser_session<F, Fut>(
+    peer: AuthenticatedPeer,
+    dispatch: F,
+) -> Result<(), ControlError>
 where
     F: FnOnce(u32, crate::browser::Request) -> Fut,
     Fut: Future<Output = crate::browser::Reply>,
@@ -280,10 +283,15 @@ where
         let reply = dispatch(uid, request).await;
         crate::browser::validate_reply(expected, &reply)?;
         crate::browser::send_reply(&mut stream, &reply).await
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
 
-pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Result<crate::browser::Reply, ControlError> {
+pub async fn browser_request(
+    dir: &Path,
+    request: crate::browser::Request,
+) -> Result<crate::browser::Reply, ControlError> {
     timeout(SESSION_DEADLINE, async {
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(BROWSER_SOCKET_NAME);
@@ -294,61 +302,88 @@ pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Re
         let reply = crate::browser::receive_reply(&mut stream).await?;
         crate::browser::validate_reply(request.sequence, &reply)?;
         Ok(reply)
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
 
 /// One authenticated, bounded intent/status exchange. Synchronous dispatch
 /// deliberately cannot await a subprocess or execute an authorization effect.
-pub async fn provider_auth_session(peer:AuthenticatedPeer,
-    dispatch:impl FnOnce(u32,crate::provider_auth::Request)->crate::provider_auth::Reply)->Result<(),ControlError>{
-    let uid=peer.uid();let mut stream=peer.0;
-    timeout(SESSION_DEADLINE,async{
-        let request:crate::provider_auth::Request=control::receive(&mut stream).await?;
+pub async fn provider_auth_session(
+    peer: AuthenticatedPeer,
+    dispatch: impl FnOnce(u32, crate::provider_auth::Request) -> crate::provider_auth::Reply,
+) -> Result<(), ControlError> {
+    let uid = peer.uid();
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let request: crate::provider_auth::Request = control::receive(&mut stream).await?;
         crate::provider_auth::validate_request(&request)?;
-        let sequence=request.sequence;
-        let reply=dispatch(uid,request);
-        crate::provider_auth::validate_reply(sequence,&reply)?;
-        control::send(&mut stream,&reply).await
-    }).await.map_err(|_|ControlError::Timeout)?
+        let sequence = request.sequence;
+        let reply = dispatch(uid, request);
+        crate::provider_auth::validate_reply(sequence, &reply)?;
+        control::send(&mut stream, &reply).await
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
-pub async fn provider_auth_request(dir:&Path,request:crate::provider_auth::Request)->Result<crate::provider_auth::Reply,ControlError>{
+pub async fn provider_auth_request(
+    dir: &Path,
+    request: crate::provider_auth::Request,
+) -> Result<crate::provider_auth::Reply, ControlError> {
     crate::provider_auth::validate_request(&request)?;
-    timeout(SESSION_DEADLINE,async{
-        let uid=local_uid()?;let path=checked_directory(dir)?.join(PROVIDER_AUTH_SOCKET_NAME);
-        check_socket(&path,uid)?;
-        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
-        control::send(&mut stream,&request).await?;
-        let reply=control::receive(&mut stream).await?;
-        crate::provider_auth::validate_reply(request.sequence,&reply)?;Ok(reply)
-    }).await.map_err(|_|ControlError::Timeout)?
+    timeout(SESSION_DEADLINE, async {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(PROVIDER_AUTH_SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        control::send(&mut stream, &request).await?;
+        let reply = control::receive(&mut stream).await?;
+        crate::provider_auth::validate_reply(request.sequence, &reply)?;
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
 
 /// One bounded authenticated credential inventory exchange. The dispatch
 /// callback may read metadata only; no journal write or approval is allowed.
-pub async fn product_credentials_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
-where F:FnOnce(u32,crate::product_credentials::Request)->Fut,
-      Fut:Future<Output=crate::product_credentials::Reply>{
-    let uid=peer.uid();let mut stream=peer.0;
-    timeout(SESSION_DEADLINE,async{
-        let request:crate::product_credentials::Request=control::receive(&mut stream).await?;
+pub async fn product_credentials_session<F, Fut>(
+    peer: AuthenticatedPeer,
+    dispatch: F,
+) -> Result<(), ControlError>
+where
+    F: FnOnce(u32, crate::product_credentials::Request) -> Fut,
+    Fut: Future<Output = crate::product_credentials::Reply>,
+{
+    let uid = peer.uid();
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let request: crate::product_credentials::Request = control::receive(&mut stream).await?;
         crate::product_credentials::validate_request(&request)?;
-        let reply=dispatch(uid,request.clone()).await;
-        crate::product_credentials::validate_reply(&request,&reply)?;
-        control::send(&mut stream,&reply).await
-    }).await.map_err(|_|ControlError::Timeout)?
+        let reply = dispatch(uid, request.clone()).await;
+        crate::product_credentials::validate_reply(&request, &reply)?;
+        control::send(&mut stream, &reply).await
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
-pub async fn product_credentials_request(dir:&Path,request:crate::product_credentials::Request)
-    ->Result<crate::product_credentials::Reply,ControlError>{
+pub async fn product_credentials_request(
+    dir: &Path,
+    request: crate::product_credentials::Request,
+) -> Result<crate::product_credentials::Reply, ControlError> {
     crate::product_credentials::validate_request(&request)?;
-    timeout(SESSION_DEADLINE,async{
-        let uid=local_uid()?;
-        let path=checked_directory(dir)?.join(PRODUCT_CREDENTIALS_SOCKET_NAME);
-        check_socket(&path,uid)?;
-        let mut stream=UnixStream::connect(path).await?;
-        verify_peer(&stream,uid)?;
-        control::send(&mut stream,&request).await?;
-        let reply=control::receive(&mut stream).await?;
-        crate::product_credentials::validate_reply(&request,&reply)?;
+    timeout(SESSION_DEADLINE, async {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(PRODUCT_CREDENTIALS_SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        control::send(&mut stream, &request).await?;
+        let reply = control::receive(&mut stream).await?;
+        crate::product_credentials::validate_reply(&request, &reply)?;
         Ok(reply)
-    }).await.map_err(|_|ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }

@@ -55,8 +55,7 @@ fn padded_batch_has_explicit_mask_and_backend_independent_workload() {
     assert_eq!(a.shape(), (2, 3));
     assert_eq!(a.tokens(), &[3, 0, 4, 7, 0, 0]);
     assert_eq!(a.attention_mask(), &[1, 1, 1, 1, 0, 0]);
-    let changed = Prepared::new(model, key(model, Device::Cpu), &[&[3, 0, 4], &[8]])
-        .unwrap();
+    let changed = Prepared::new(model, key(model, Device::Cpu), &[&[3, 0, 4], &[8]]).unwrap();
     assert_ne!(a.workload(), changed.workload());
 }
 
@@ -107,7 +106,9 @@ fn classification_has_deterministic_label_order_and_tie_break() {
     let model = spec(OutputSpec::Classification { classes: 3 });
     let route = key(model, Device::IntelArc);
     let prepared = Prepared::new(model, route, &[&[1], &[2]]).unwrap();
-    let output = prepared.finish(route, &[1.0, 1.0, -1.0, 0.0, 2.0, 3.0]).unwrap();
+    let output = prepared
+        .finish(route, &[1.0, 1.0, -1.0, 0.0, 2.0, 3.0])
+        .unwrap();
     assert_eq!(output.decision(), &Decision::Classes(vec![0, 2]));
 }
 
@@ -136,7 +137,10 @@ fn comparison_rejects_decision_changes_despite_numeric_tolerance() {
     assert!(compare_cpu(&a, &c, 0.0, 0.0).unwrap().accepted());
     let other = Prepared::new(model, npu, &[&[2]]).unwrap();
     let different = other.finish(npu, &[0.51, 0.50]).unwrap();
-    assert_eq!(compare_cpu(&a, &different, 0.0, 0.0), Err(Error::Incomparable));
+    assert_eq!(
+        compare_cpu(&a, &different, 0.0, 0.0),
+        Err(Error::Incomparable)
+    );
 }
 
 #[test]
@@ -154,6 +158,9 @@ fn cache_identity_includes_reviewed_model_provenance_and_precision() {
     let mut changed = model;
     changed.precision = [99; 32];
     assert_eq!(changed.cache_key(target), Err(Error::Binding));
-    let invalid = CompileCacheKey { compiler: [0; 32], ..target };
+    let invalid = CompileCacheKey {
+        compiler: [0; 32],
+        ..target
+    };
     assert_eq!(model.cache_key(invalid), Err(Error::Binding));
 }

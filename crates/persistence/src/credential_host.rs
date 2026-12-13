@@ -17,8 +17,7 @@ impl Instance {
         .bind(i64::from(uid))
         .fetch_optional(&self.pool)
         .await?;
-        OwnerId::parse(&owner.ok_or(StoreError::OwnerBinding)?)
-            .map_err(|_| StoreError::Integrity)
+        OwnerId::parse(&owner.ok_or(StoreError::OwnerBinding)?).map_err(|_| StoreError::Integrity)
     }
 
     /// Attach the broker to this exact schema/instance/owner. The host must
@@ -67,10 +66,14 @@ impl Instance {
         verify_local_session_bus().await?;
         let instance = Arc::new(self);
         let config = startup::Configuration::linux_application_backup_anchor(
-            instance.pool.clone(), owner, installation,
+            instance.pool.clone(),
+            owner,
+            installation,
             startup::Lease::retain_host_guard(instance.clone()),
-            witness_collection, boundary_confirmed,
-        ).map_err(|_| StoreError::AuthorityTransition)?;
+            witness_collection,
+            boundary_confirmed,
+        )
+        .map_err(|_| StoreError::AuthorityTransition)?;
         Ok((instance, config))
     }
 }
@@ -80,7 +83,11 @@ impl Instance {
 /// bus substitution. Same-UID programs remain trusted by this model.
 #[cfg(feature = "credential-linux")]
 async fn verify_local_session_bus() -> Result<()> {
-    use std::{fs, os::unix::fs::{FileTypeExt, MetadataExt}, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+        path::PathBuf,
+    };
     let uid = storage::local_uid()?;
     let directory = PathBuf::from(format!("/run/user/{uid}"));
     storage::private_directory(&directory)?;
@@ -98,8 +105,10 @@ async fn verify_local_session_bus() -> Result<()> {
         return Err(StoreError::OwnerBinding);
     }
     let after = fs::symlink_metadata(&socket)?;
-    if !after.file_type().is_socket() || after.uid() != uid
-        || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    if !after.file_type().is_socket()
+        || after.uid() != uid
+        || (before.dev(), before.ino()) != (after.dev(), after.ino())
+    {
         return Err(StoreError::UnsafePath);
     }
     Ok(())

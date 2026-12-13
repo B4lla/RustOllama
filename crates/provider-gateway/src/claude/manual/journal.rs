@@ -5,62 +5,123 @@
 use super::{End, ProcessRef, ReleaseProof, Review, SpawnProof};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
 
-mod record;
 mod lifecycle;
-pub use lifecycle::{Lifecycle,GroupIdentity,GroupPlan};
+mod record;
 use lifecycle::Event;
+pub use lifecycle::{GroupIdentity, GroupPlan, Lifecycle};
 
 const MAGIC: &[u8] = b"rust-ai-claude-reservation-v1\n";
 const SIZE: usize = MAGIC.len() + 65;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Io, Path, Busy, Pending, Corrupt, Correlation, Reconciliation, Legacy }
+pub enum Error {
+    Io,
+    Path,
+    Busy,
+    Pending,
+    Corrupt,
+    Correlation,
+    Reconciliation,
+    Legacy,
+}
 
 /// Length-prefixed fields avoid concatenation ambiguity. Account/scope IDs
 /// never appear in plaintext on disk; digest is a correlation key, not auth.
 fn review_digest(review: &Review) -> [u8; 32] {
     let mut h = Sha256::new();
     fn field(h: &mut Sha256, data: &[u8]) {
-        h.update((data.len() as u64).to_le_bytes()); h.update(data);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
     }
     let a = &review.verified.account;
     field(&mut h, MAGIC);
-    for value in [review.epoch.as_str(), review.attempt.as_str(), a.key.owner.as_str(),
-        a.key.provider.as_str(), a.key.account.as_str(), a.scope.workspace.as_str(),
-        a.scope.conversation.as_str(), review.verified.target.release()] {
+    for value in [
+        review.epoch.as_str(),
+        review.attempt.as_str(),
+        a.key.owner.as_str(),
+        a.key.provider.as_str(),
+        a.key.account.as_str(),
+        a.scope.workspace.as_str(),
+        a.scope.conversation.as_str(),
+        review.verified.target.release(),
+    ] {
         field(&mut h, value.as_bytes());
     }
-    field(&mut h, a.scope.project.as_ref().map_or(b"".as_slice(), |p| p.as_str().as_bytes()));
+    field(
+        &mut h,
+        a.scope
+            .project
+            .as_ref()
+            .map_or(b"".as_slice(), |p| p.as_str().as_bytes()),
+    );
     field(&mut h, &review.serial.to_le_bytes());
     field(&mut h, &review.expires_at_ms.to_le_bytes());
     field(&mut h, &review.verified.target.executable_sha256);
     field(&mut h, &review.verified.target.effective_config_sha256);
-    field(&mut h, review.verified.target.executable().as_os_str().as_encoded_bytes());
-    field(&mut h, review.verified.target.workspace().as_os_str().as_encoded_bytes());
+    field(
+        &mut h,
+        review
+            .verified
+            .target
+            .executable()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    field(
+        &mut h,
+        review
+            .verified
+            .target
+            .workspace()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
     field(&mut h, &review.verified.observed_at_ms.to_le_bytes());
     field(&mut h, &review.verified.valid_until_ms.to_le_bytes());
     field(&mut h, &a.valid_until_ms.to_le_bytes());
-    for id in [&review.verified.official_binary, &review.verified.permitted_interactive_use,
-        &review.verified.subscription_no_extra_charge, &review.verified.effective_config_review,
-        &review.verified.workspace_review] { field(&mut h, id.as_str().as_bytes()); }
+    for id in [
+        &review.verified.official_binary,
+        &review.verified.permitted_interactive_use,
+        &review.verified.subscription_no_extra_charge,
+        &review.verified.effective_config_review,
+        &review.verified.workspace_review,
+    ] {
+        field(&mut h, id.as_str().as_bytes());
+    }
     h.finalize().into()
 }
 fn encode(digest: [u8; 32]) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = MAGIC.to_vec();
-    for b in digest { out.push(HEX[(b >> 4) as usize]); out.push(HEX[(b & 15) as usize]); }
-    out.push(b'\n'); out
-}
-fn regular(meta:&fs::Metadata)->Result<(),Error>{
-    if !meta.is_file()||meta.file_type().is_symlink(){return Err(Error::Path);}
-    #[cfg(unix)]{
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink()!=1{return Err(Error::Path);}
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 15) as usize]);
     }
-    #[cfg(windows)]{
+    out.push(b'\n');
+    out
+}
+fn regular(meta: &fs::Metadata) -> Result<(), Error> {
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(Error::Path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(Error::Path);
+        }
+    }
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes()&0x400!=0{return Err(Error::Path);}
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(Error::Path);
+        }
     }
     Ok(())
 }
@@ -71,28 +132,35 @@ fn checked_file(path: &Path) -> Result<(), Error> {
         Err(_) => Err(Error::Io),
     }
 }
-pub(super) fn private_options()->OpenOptions{
-    let mut options=OpenOptions::new();
-    #[cfg(unix)]{
+pub(super) fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    #[cfg(windows)]{
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::OpenOptionsExt;
         // Open the file itself, not a redirected reparse target. Do not
         // share delete while the handle is held. DACL is an external
         // prerequisite, not established by this mode.
-        options.custom_flags(0x00200000).share_mode(0x00000001|0x00000002);
+        options
+            .custom_flags(0x00200000)
+            .share_mode(0x00000001 | 0x00000002);
     }
     options
 }
-pub(super) fn checked_open(file:&File,path:&Path)->Result<(),Error>{
-    let opened=file.metadata().map_err(|_|Error::Io)?;
-    let named=fs::symlink_metadata(path).map_err(|_|Error::Path)?;
-    regular(&opened)?;regular(&named)?;
-    #[cfg(unix)]{
+pub(super) fn checked_open(file: &File, path: &Path) -> Result<(), Error> {
+    let opened = file.metadata().map_err(|_| Error::Io)?;
+    let named = fs::symlink_metadata(path).map_err(|_| Error::Path)?;
+    regular(&opened)?;
+    regular(&named)?;
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::MetadataExt;
-        if opened.dev()!=named.dev()||opened.ino()!=named.ino()||opened.uid()!=named.uid(){
+        if opened.dev() != named.dev() || opened.ino() != named.ino() || opened.uid() != named.uid()
+        {
             return Err(Error::Path);
         }
     }
@@ -100,34 +168,44 @@ pub(super) fn checked_open(file:&File,path:&Path)->Result<(),Error>{
     // ACL or full filesystem-object identity proof.
     Ok(())
 }
-fn open_root(root:&Path)->Result<File,Error>{
-    super::native::canonical(root,false).map_err(|_|Error::Path)?;
-    let mut options=OpenOptions::new();
+fn open_root(root: &Path) -> Result<File, Error> {
+    super::native::canonical(root, false).map_err(|_| Error::Path)?;
+    let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(windows)]{
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::OpenOptionsExt;
         // BACKUP_SEMANTICS allows directory open; OPEN_REPARSE_POINT
         // rejects redirected objects below. No DELETE sharing.
-        options.custom_flags(0x02000000|0x00200000).share_mode(0x00000001|0x00000002);
+        options
+            .custom_flags(0x02000000 | 0x00200000)
+            .share_mode(0x00000001 | 0x00000002);
     }
-    let file=options.open(root).map_err(|_|Error::Io)?;
-    checked_root(&file,root)?;
+    let file = options.open(root).map_err(|_| Error::Io)?;
+    checked_root(&file, root)?;
     Ok(file)
 }
-fn checked_root(file:&File,root:&Path)->Result<(),Error>{
-    super::native::canonical(root,false).map_err(|_|Error::Path)?;
-    let opened=file.metadata().map_err(|_|Error::Io)?;
-    let named=fs::symlink_metadata(root).map_err(|_|Error::Path)?;
-    if !opened.is_dir()||!named.is_dir()||named.file_type().is_symlink(){return Err(Error::Path);}
-    #[cfg(unix)]{
+fn checked_root(file: &File, root: &Path) -> Result<(), Error> {
+    super::native::canonical(root, false).map_err(|_| Error::Path)?;
+    let opened = file.metadata().map_err(|_| Error::Io)?;
+    let named = fs::symlink_metadata(root).map_err(|_| Error::Path)?;
+    if !opened.is_dir() || !named.is_dir() || named.file_type().is_symlink() {
+        return Err(Error::Path);
+    }
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::MetadataExt;
-        if opened.dev()!=named.dev()||opened.ino()!=named.ino()||opened.uid()!=named.uid(){
+        if opened.dev() != named.dev() || opened.ino() != named.ino() || opened.uid() != named.uid()
+        {
             return Err(Error::Path);
         }
     }
-    #[cfg(windows)]{
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::MetadataExt;
-        if opened.file_attributes()&0x400!=0||named.file_attributes()&0x400!=0{return Err(Error::Path);}
+        if opened.file_attributes() & 0x400 != 0 || named.file_attributes() & 0x400 != 0 {
+            return Err(Error::Path);
+        }
     }
     Ok(())
 }
@@ -142,32 +220,53 @@ pub struct Journal {
     owned: Option<[u8; 32]>,
 }
 impl Journal {
-    pub(super) fn root(&self) -> &Path { &self.root }
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
     pub fn open(root: &Path) -> Result<Self, Error> {
-        let root_handle=open_root(root)?;
+        let root_handle = open_root(root)?;
         let lock_path = root.join("claude-manual.lock");
         let marker = root.join("claude-manual.pending");
         let lifecycle = root.join("claude-manual.lifecycle");
-        checked_file(&lock_path)?; checked_file(&marker)?; checked_file(&lifecycle)?;
-        let lock = private_options().create(true).truncate(false).read(true).write(true)
-            .open(&lock_path).map_err(|_| Error::Io)?;
-        checked_open(&lock,&lock_path)?;
+        checked_file(&lock_path)?;
+        checked_file(&marker)?;
+        checked_file(&lifecycle)?;
+        let lock = private_options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|_| Error::Io)?;
+        checked_open(&lock, &lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
-        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None };
+        let journal = Self {
+            root: root.into(),
+            marker,
+            lifecycle,
+            _lock: lock,
+            root_handle,
+            lock_path,
+            owned: None,
+        };
         journal.check_root()?;
         Ok(journal)
     }
     pub(super) fn check_root(&self) -> Result<(), Error> {
-        checked_root(&self.root_handle,&self.root)?;
-        checked_open(&self._lock,&self.lock_path)?;
+        checked_root(&self.root_handle, &self.root)?;
+        checked_open(&self._lock, &self.lock_path)?;
         checked_file(&self.marker)?;
         checked_file(&self.lifecycle)
     }
     pub(super) fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
-        { self.root_handle.sync_all().map_err(|_| Error::Io) }
+        {
+            self.root_handle.sync_all().map_err(|_| Error::Io)
+        }
         #[cfg(not(unix))]
-        { Ok(()) } // directory flush not established on Windows
+        {
+            Ok(())
+        } // directory flush not established on Windows
     }
     /// Bounded read under the cooperative lock. V1 remains readable for
     /// reconciliation with an independently supplied exact review.
@@ -175,15 +274,23 @@ impl Journal {
         self.check_root()?;
         match private_options().read(true).open(&self.marker) {
             Ok(mut f) => {
-                checked_open(&f,&self.marker)?;
+                checked_open(&f, &self.marker)?;
                 let mut bytes = Vec::new();
-                (&mut f).take((record::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-                checked_open(&f,&self.marker)?;self.check_root()?;
+                (&mut f)
+                    .take((record::MAX_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Error::Io)?;
+                checked_open(&f, &self.marker)?;
+                self.check_root()?;
                 if bytes.starts_with(record::MAGIC) {
                     record::decode(&bytes)?;
-                } else if bytes.len() != SIZE || !bytes.starts_with(MAGIC) ||
-                    bytes.last() != Some(&b'\n') ||
-                    !bytes[MAGIC.len()..bytes.len()-1].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+                } else if bytes.len() != SIZE
+                    || !bytes.starts_with(MAGIC)
+                    || bytes.last() != Some(&b'\n')
+                    || !bytes[MAGIC.len()..bytes.len() - 1]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                {
                     return Err(Error::Corrupt);
                 }
                 Ok(Some(bytes))
@@ -196,11 +303,17 @@ impl Journal {
         self.check_root()?;
         match private_options().read(true).open(&self.lifecycle) {
             Ok(mut f) => {
-                checked_open(&f,&self.lifecycle)?;
+                checked_open(&f, &self.lifecycle)?;
                 let mut bytes = Vec::new();
-                (&mut f).take((lifecycle::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-                checked_open(&f,&self.lifecycle)?;self.check_root()?;
-                if bytes.is_empty() || bytes.len() > lifecycle::MAX_BYTES { return Err(Error::Corrupt); }
+                (&mut f)
+                    .take((lifecycle::MAX_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Error::Io)?;
+                checked_open(&f, &self.lifecycle)?;
+                self.check_root()?;
+                if bytes.is_empty() || bytes.len() > lifecycle::MAX_BYTES {
+                    return Err(Error::Corrupt);
+                }
                 Ok(Some(bytes))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -214,7 +327,9 @@ impl Journal {
             (None, None) => Ok(false),
             (None, Some(_)) => Err(Error::Corrupt),
             (Some(marker), Some(events)) => {
-                if !marker.starts_with(record::MAGIC) { return Err(Error::Corrupt); }
+                if !marker.starts_with(record::MAGIC) {
+                    return Err(Error::Corrupt);
+                }
                 let review = record::decode(&marker)?;
                 lifecycle::decode(&events, &review_digest(&review))?;
                 Ok(true)
@@ -224,7 +339,9 @@ impl Journal {
     }
     /// Historical process identity; absence means unknown, not no spawn.
     pub fn lifecycle(&self, review: &Review) -> Result<Lifecycle, Error> {
-        if !self.matches_review(review)? { return Err(Error::Correlation); }
+        if !self.matches_review(review)? {
+            return Err(Error::Correlation);
+        }
         match self.read_lifecycle()? {
             Some(bytes) => Ok(lifecycle::decode(&bytes, &review_digest(review))?.0),
             None => Ok(Lifecycle::default()),
@@ -235,29 +352,49 @@ impl Journal {
             return Err(Error::Correlation);
         }
         let previous = self.read_lifecycle()?;
-        let next = lifecycle::append(previous.as_deref().unwrap_or(&[]), &review_digest(review), event)?;
+        let next = lifecycle::append(
+            previous.as_deref().unwrap_or(&[]),
+            &review_digest(review),
+            event,
+        )?;
         let mut options = private_options();
         options.append(true);
-        if previous.is_none() { options.create_new(true); }
+        if previous.is_none() {
+            options.create_new(true);
+        }
         let mut f = options.open(&self.lifecycle).map_err(|_| Error::Io)?;
-        checked_open(&f,&self.lifecycle)?;self.check_root()?;
-        f.write_all(&next).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
-        checked_open(&f,&self.lifecycle)?;self.check_root()?;
+        checked_open(&f, &self.lifecycle)?;
+        self.check_root()?;
+        f.write_all(&next)
+            .and_then(|()| f.sync_all())
+            .map_err(|_| Error::Io)?;
+        checked_open(&f, &self.lifecycle)?;
+        self.check_root()?;
         self.sync_parent()
     }
     /// Persist the exact randomly named group intent before mkdir. A crash
     /// after intent but before creation acknowledgment requires reconciliation.
-    pub(super) fn record_group_plan(&mut self, review: &Review, plan: &GroupPlan) -> Result<(), Error> {
+    pub(super) fn record_group_plan(
+        &mut self,
+        review: &Review,
+        plan: &GroupPlan,
+    ) -> Result<(), Error> {
         self.append_event(review, Event::GroupPlan(plan))
     }
-    pub(super) fn record_group_created(&mut self, review: &Review, identity: GroupIdentity) -> Result<(), Error> {
+    pub(super) fn record_group_created(
+        &mut self,
+        review: &Review,
+        identity: GroupIdentity,
+    ) -> Result<(), Error> {
         self.append_event(review, Event::GroupCreated(identity))
     }
     pub(super) fn record_group_removed(&mut self, review: &Review) -> Result<(), Error> {
         self.append_event(review, Event::GroupRemoved)
     }
     pub fn record_spawn(&mut self, proof: &SpawnProof) -> Result<(), Error> {
-        if proof.observed_target != proof.review.verified.target { return Err(Error::Correlation); }
+        if proof.observed_target != proof.review.verified.target {
+            return Err(Error::Correlation);
+        }
         self.append_event(&proof.review, Event::Spawn(&proof.process, &proof.evidence))
     }
     /// Persist before consuming the native suspended-child handle.
@@ -288,7 +425,9 @@ impl Journal {
     }
     pub fn matches_review(&self, review: &Review) -> Result<bool, Error> {
         match self.read_marker()? {
-            Some(bytes) if bytes.starts_with(record::MAGIC) => Ok(record::decode(&bytes)? == *review),
+            Some(bytes) if bytes.starts_with(record::MAGIC) => {
+                Ok(record::decode(&bytes)? == *review)
+            }
             Some(bytes) => Ok(bytes == encode(review_digest(review))),
             None => Ok(false),
         }
@@ -297,14 +436,23 @@ impl Journal {
     /// create_new prevents replacing an unresolved marker. Sync failure is
     /// uncertain: caller must not launch or remove the marker automatically.
     pub fn reserve(&mut self, review: &Review) -> Result<(), Error> {
-        if self.owned.is_some() || self.pending()? { return Err(Error::Pending); }
+        if self.owned.is_some() || self.pending()? {
+            return Err(Error::Pending);
+        }
         let digest = review_digest(review);
         let bytes = record::encode(review)?;
-        let mut f = private_options().write(true).create_new(true).open(&self.marker)
+        let mut f = private_options()
+            .write(true)
+            .create_new(true)
+            .open(&self.marker)
             .map_err(|_| Error::Io)?;
-        checked_open(&f,&self.marker)?;self.check_root()?;
-        f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
-        checked_open(&f,&self.marker)?;self.check_root()?;
+        checked_open(&f, &self.marker)?;
+        self.check_root()?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|_| Error::Io)?;
+        checked_open(&f, &self.marker)?;
+        self.check_root()?;
         self.sync_parent()?;
         self.owned = Some(digest);
         Ok(())
@@ -313,10 +461,12 @@ impl Journal {
     /// ownership is lost; independent reconciliation is mandatory. Proof
     /// authentication and tree/terminal absence are the host's responsibility.
     pub fn clear_after_release(&mut self, proof: &ReleaseProof) -> Result<(), Error> {
-        if !self.pending()? { return Err(Error::Correlation); }
+        if !self.pending()? {
+            return Err(Error::Correlation);
+        }
         match (&proof.end, &proof.process) {
-            (End::NoSpawn, None) => {},
-            (End::ProcessTreeReleased, Some(p)) if p.pid != 0 && p.start_identity != 0 => {},
+            (End::NoSpawn, None) => {}
+            (End::ProcessTreeReleased, Some(p)) if p.pid != 0 && p.start_identity != 0 => {}
             _ => return Err(Error::Correlation),
         }
         let digest = review_digest(&proof.review);
@@ -326,15 +476,19 @@ impl Journal {
         if proof.reconciliation.as_ref() == Some(&proof.evidence) {
             return Err(Error::Reconciliation);
         }
-        if !self.matches_review(&proof.review)? { return Err(Error::Correlation); }
+        if !self.matches_review(&proof.review)? {
+            return Err(Error::Correlation);
+        }
         let events = self.lifecycle(&proof.review)?;
         if let Some(expected) = &events.process {
             if proof.end != End::ProcessTreeReleased || proof.process.as_ref() != Some(expected) {
                 return Err(Error::Correlation);
             }
         }
-        if ((events.stop_requested && !events.stop_acknowledged) ||
-            (events.resume_requested && !events.resume_acknowledged)) && proof.reconciliation.is_none() {
+        if ((events.stop_requested && !events.stop_acknowledged)
+            || (events.resume_requested && !events.resume_acknowledged))
+            && proof.reconciliation.is_none()
+        {
             return Err(Error::Reconciliation);
         }
         // A planned or created group without a durable removal receipt
@@ -367,8 +521,12 @@ impl<'a> CustodyJournal<'a> {
         }
         Ok(Self { journal, review })
     }
-    pub fn review(&self) -> &Review { self.review }
-    pub fn history(&self) -> Result<Lifecycle, Error> { self.journal.lifecycle(self.review) }
+    pub fn review(&self) -> &Review {
+        self.review
+    }
+    pub fn history(&self) -> Result<Lifecycle, Error> {
+        self.journal.lifecycle(self.review)
+    }
     pub(super) fn plan(&mut self, plan: &GroupPlan) -> Result<(), Error> {
         self.journal.record_group_plan(self.review, plan)
     }

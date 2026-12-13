@@ -40,8 +40,14 @@ fn key(stage: &Stage, hash: Hash, total: u64) -> Hash {
     let mut digest = Sha256::new();
     digest.update(b"rustollama-transfer-checkpoint-v1");
     for field in [
-        stage.scope.workspace, stage.scope.project, stage.scope.policy,
-        stage.scope.epoch, stage.node.id, stage.node.epoch, stage.revision, hash,
+        stage.scope.workspace,
+        stage.scope.project,
+        stage.scope.policy,
+        stage.scope.epoch,
+        stage.node.id,
+        stage.node.epoch,
+        stage.revision,
+        hash,
     ] {
         digest.update(field);
     }
@@ -133,14 +139,25 @@ impl Store {
         if raw.len() < HEADER || &raw[..8] != MAGIC {
             return Err(CheckpointError::Corrupt);
         }
-        let key = raw[8..40].try_into().map_err(|_| CheckpointError::Corrupt)?;
-        let len = u64::from_be_bytes(raw[40..48].try_into().map_err(|_| CheckpointError::Corrupt)?);
-        let expected: Hash = raw[48..80].try_into().map_err(|_| CheckpointError::Corrupt)?;
+        let key = raw[8..40]
+            .try_into()
+            .map_err(|_| CheckpointError::Corrupt)?;
+        let len = u64::from_be_bytes(
+            raw[40..48]
+                .try_into()
+                .map_err(|_| CheckpointError::Corrupt)?,
+        );
+        let expected: Hash = raw[48..80]
+            .try_into()
+            .map_err(|_| CheckpointError::Corrupt)?;
         let bytes = &raw[HEADER..];
         if len != bytes.len() as u64 || digest(bytes) != expected {
             return Err(CheckpointError::Corrupt);
         }
-        Ok(Some(Record { key, bytes: bytes.to_vec() }))
+        Ok(Some(Record {
+            key,
+            bytes: bytes.to_vec(),
+        }))
     }
 
     /// Save a live prefix, never regress or overwrite a different transfer.
@@ -179,14 +196,20 @@ impl Store {
     /// blob and node epoch. The checkpoint is only bytes, never permission.
     /// No implicit adoption of a previous epoch or different revision.
     pub fn restore(
-        &self, mirror: &mut Mirror, now: u64, stage: Stage, hash: Hash,
+        &self,
+        mirror: &mut Mirror,
+        now: u64,
+        stage: Stage,
+        hash: Hash,
         resume_confirmed: bool,
     ) -> Result<Option<Receiver>> {
         if !resume_confirmed {
             return Err(Error::Scope.into());
         }
         let mut receiver = Receiver::begin(mirror, now, stage, hash)?;
-        let Some(record) = self.read()? else { return Ok(None); };
+        let Some(record) = self.read()? else {
+            return Ok(None);
+        };
         if record.key != key(&receiver.stage, hash, receiver.total) {
             return Err(CheckpointError::Conflict);
         }
@@ -204,7 +227,9 @@ impl Store {
     /// live; the trusted host authorizes deletion independently.
     /// Corrupt records require separate administrative recovery.
     pub fn discard(&mut self, stage: &Stage, hash: Hash, total: u64) -> Result<bool> {
-        let Some(record) = self.read()? else { return Ok(false); };
+        let Some(record) = self.read()? else {
+            return Ok(false);
+        };
         if record.key != key(stage, hash, total) {
             return Err(CheckpointError::Conflict);
         }

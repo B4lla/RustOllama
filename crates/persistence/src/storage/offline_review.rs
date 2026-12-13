@@ -1,38 +1,76 @@
 //! Explicit offline review of a trusted private Linux instance.
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
-use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
-use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
-    Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES,InstalledModelPage,SavedAttachmentPage,ProviderAccountPage,ProviderAccountKey,ProviderKind,ProviderSessionState};
-use ai_domain::{ConversationId,WorkspaceId,SessionId};
+use super::{
+    DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files,
+    verify_schema,
+};
+use crate::{
+    ConversationSummary, HistoryMessage, InstalledModelPage, Instance, MAX_MESSAGE_BYTES,
+    PreferenceScope, ProjectRecord, ProviderAccountKey, ProviderAccountPage, ProviderKind,
+    ProviderSessionState, ResolvedPreference, Result, SavedAttachmentPage, SettingKey, StoreError,
+    WorkspaceRecord,
+};
+use ai_domain::{ConversationId, SessionId, WorkspaceId};
 use std::path::Path;
 #[derive(Clone)]
 pub enum OfflineRequest {
-    Chat{chat:ConversationId,after:u64},
-    Library{workspace:WorkspaceId},
-    Preferences{scope:PreferenceScope},
+    Chat { chat: ConversationId, after: u64 },
+    Library { workspace: WorkspaceId },
+    Preferences { scope: PreferenceScope },
     Providers,
 }
 /// Deliberately excludes opaque thread and vault references.
 pub struct OfflineProviderSession {
-    pub session:SessionId,pub account:ProviderAccountKey,pub provider:ProviderKind,
-    pub state:ProviderSessionState,pub capability_revision:u64,
+    pub session: SessionId,
+    pub account: ProviderAccountKey,
+    pub provider: ProviderKind,
+    pub state: ProviderSessionState,
+    pub capability_revision: u64,
 }
- // No Debug: messages may contain private content.
+// No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
-    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>},
-    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,models:InstalledModelPage,attachments:SavedAttachmentPage},
-    Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
-    Providers{accounts:ProviderAccountPage,sessions:Vec<OfflineProviderSession>,more_sessions:bool,observed_ms:u64},
+    Chat {
+        chat: ConversationId,
+        after: u64,
+        conversations: Vec<ConversationSummary>,
+        messages: Vec<HistoryMessage>,
+    },
+    Library {
+        workspace: WorkspaceId,
+        workspaces: Vec<WorkspaceRecord>,
+        projects: Vec<ProjectRecord>,
+        models: InstalledModelPage,
+        attachments: SavedAttachmentPage,
+    },
+    Preferences {
+        scope: PreferenceScope,
+        theme: Option<ResolvedPreference>,
+        language: Option<ResolvedPreference>,
+    },
+    Providers {
+        accounts: ProviderAccountPage,
+        sessions: Vec<OfflineProviderSession>,
+        more_sessions: bool,
+        observed_ms: u64,
+    },
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
 /// or writable Instance returned. This is not app authentication.
-pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSnapshot>{
-    if !dir.is_absolute(){return Err(StoreError::UnsafePath);}
-    let lease=lease_with_create(dir,false)?;
-    if !validate_db_files(dir)?{return Err(StoreError::MissingDatabase);}
-    let uid=local_uid()?;
-    let pool=connect(&dir.join(DATABASE),true).await?;
-    let db=Instance{pool,_lease:lease,directory:dir.to_owned()};
+pub async fn review_existing(dir: &Path, request: OfflineRequest) -> Result<OfflineSnapshot> {
+    if !dir.is_absolute() {
+        return Err(StoreError::UnsafePath);
+    }
+    let lease = lease_with_create(dir, false)?;
+    if !validate_db_files(dir)? {
+        return Err(StoreError::MissingDatabase);
+    }
+    let uid = local_uid()?;
+    let pool = connect(&dir.join(DATABASE), true).await?;
+    let db = Instance {
+        pool,
+        _lease: lease,
+        directory: dir.to_owned(),
+    };
     let result=async{
         let version=schema_version(&db.pool).await?;
         if version!=SCHEMA{return Err(StoreError::UnsupportedSchema(version));}
@@ -85,76 +123,196 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
     result
 }
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    use ai_domain::{OwnerId,MessageId,ProjectId};
-    use crate::{MessageRole,Setting,Theme};
-    use std::{fs,os::unix::fs::PermissionsExt};
-    fn private()->Result<tempfile::TempDir>{
-        let dir=tempfile::tempdir()?;
-        fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
+    use crate::{MessageRole, Setting, Theme};
+    use ai_domain::{MessageId, OwnerId, ProjectId};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    fn private() -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
     }
-    fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
-    #[tokio::test]
-    async fn missing_does_not_create_lock_or_database()->Result<()>{
-        let dir=private()?;
-        assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::MissingDatabase)));
-        assert!(fs::read_dir(dir.path())?.next().is_none());Ok(())
+    fn workspace() -> Result<WorkspaceId> {
+        WorkspaceId::parse("w").map_err(|_| StoreError::Integrity)
     }
     #[tokio::test]
-    async fn active_writer_and_unbound_owner_are_distinct()->Result<()>{
-        let dir=private()?;let db=Instance::initialize(dir.path()).await?;
-        assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::Busy)));
+    async fn missing_does_not_create_lock_or_database() -> Result<()> {
+        let dir = private()?;
+        assert!(matches!(
+            review_existing(
+                dir.path(),
+                OfflineRequest::Library {
+                    workspace: workspace()?
+                }
+            )
+            .await,
+            Err(StoreError::MissingDatabase)
+        ));
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn active_writer_and_unbound_owner_are_distinct() -> Result<()> {
+        let dir = private()?;
+        let db = Instance::initialize(dir.path()).await?;
+        assert!(matches!(
+            review_existing(
+                dir.path(),
+                OfflineRequest::Library {
+                    workspace: workspace()?
+                }
+            )
+            .await,
+            Err(StoreError::Busy)
+        ));
         db.close().await;
-        assert!(matches!(review_existing(dir.path(),OfflineRequest::Library{workspace:workspace()?}).await,Err(StoreError::OwnerBinding)));Ok(())
+        assert!(matches!(
+            review_existing(
+                dir.path(),
+                OfflineRequest::Library {
+                    workspace: workspace()?
+                }
+            )
+            .await,
+            Err(StoreError::OwnerBinding)
+        ));
+        Ok(())
     }
     #[tokio::test]
-    async fn saved_provider_accounts_and_revocations_are_observed_without_rebinding()->Result<()>{
-        use crate::{ProviderAccountDraft,BillingKind,CapabilityDraft};
-        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
-        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
-        let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
-        let session=SessionId::parse("s").map_err(|_|StoreError::Integrity)?;
-        db.bind_local_owner(uid,&owner).await?;
-        db.create_conversation(uid,&c,100).await?;db.create_session(uid,&session,&c,101).await?;
-        let key=db.record_provider_account(uid,&ProviderAccountDraft{id:"sub".into(),provider:ProviderKind::Codex,
-            billing:BillingKind::Subscription,vault_ref:Some("opaque-vault".into())},0,105).await?;
-        db.append_provider_capability(uid,&key,0,&CapabilityDraft{adapter_version:"adapter".into(),hash:[7;32],expires_ms:None},106).await?;
-        db.bind_provider_session(uid,&session,&key,1,"opaque-thread",107).await?;
-        db.revoke_provider_account(uid,&key,108).await?;
+    async fn saved_provider_accounts_and_revocations_are_observed_without_rebinding() -> Result<()>
+    {
+        use crate::{BillingKind, CapabilityDraft, ProviderAccountDraft};
+        let dir = private()?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        let uid = local_uid()?;
+        let owner = OwnerId::parse("owner").map_err(|_| StoreError::Integrity)?;
+        let c = ConversationId::parse("chat").map_err(|_| StoreError::Integrity)?;
+        let session = SessionId::parse("s").map_err(|_| StoreError::Integrity)?;
+        db.bind_local_owner(uid, &owner).await?;
+        db.create_conversation(uid, &c, 100).await?;
+        db.create_session(uid, &session, &c, 101).await?;
+        let key = db
+            .record_provider_account(
+                uid,
+                &ProviderAccountDraft {
+                    id: "sub".into(),
+                    provider: ProviderKind::Codex,
+                    billing: BillingKind::Subscription,
+                    vault_ref: Some("opaque-vault".into()),
+                },
+                0,
+                105,
+            )
+            .await?;
+        db.append_provider_capability(
+            uid,
+            &key,
+            0,
+            &CapabilityDraft {
+                adapter_version: "adapter".into(),
+                hash: [7; 32],
+                expires_ms: None,
+            },
+            106,
+        )
+        .await?;
+        db.bind_provider_session(uid, &session, &key, 1, "opaque-thread", 107)
+            .await?;
+        db.revoke_provider_account(uid, &key, 108).await?;
         db.close().await;
-        let OfflineSnapshot::Providers{accounts,sessions,more_sessions,..}=review_existing(dir.path(),OfflineRequest::Providers).await?
-            else{return Err(StoreError::Integrity);};
-        assert_eq!(accounts.records.len(),1);assert_eq!(accounts.records[0].revoked_ms,Some(108));
-        assert_eq!(sessions.len(),1);assert_eq!(sessions[0].account,key);
-        assert_eq!(sessions[0].state,ProviderSessionState::AccountRevoked);
-        assert!(!more_sessions);Ok(())
+        let OfflineSnapshot::Providers {
+            accounts,
+            sessions,
+            more_sessions,
+            ..
+        } = review_existing(dir.path(), OfflineRequest::Providers).await?
+        else {
+            return Err(StoreError::Integrity);
+        };
+        assert_eq!(accounts.records.len(), 1);
+        assert_eq!(accounts.records[0].revoked_ms, Some(108));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].account, key);
+        assert_eq!(sessions[0].state, ProviderSessionState::AccountRevoked);
+        assert!(!more_sessions);
+        Ok(())
     }
     #[tokio::test]
-    async fn real_history_catalog_and_preferences()->Result<()>{
-        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
-        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
-        let w=workspace()?;let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
-        let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
-        db.bind_local_owner(uid,&owner).await?;
-        db.create_workspace(uid,&w).await?;db.create_project(uid,&p,&w).await?;
-        db.rename_project(uid,&p,"Real project").await?;
-        db.create_named_conversation(uid,&c,"Real chat",1).await?;
-        let id=MessageId::parse("m").map_err(|_|StoreError::Integrity)?;
-        db.append_message(uid,&c,&id,MessageRole::User,"actual\nmessage",2).await?;
-        db.set_owner_preference(uid,&PreferenceScope::Global,Setting::Theme(Theme::Dark)).await?;
+    async fn real_history_catalog_and_preferences() -> Result<()> {
+        let dir = private()?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        let uid = local_uid()?;
+        let owner = OwnerId::parse("owner").map_err(|_| StoreError::Integrity)?;
+        let w = workspace()?;
+        let c = ConversationId::parse("chat").map_err(|_| StoreError::Integrity)?;
+        let p = ProjectId::parse("p").map_err(|_| StoreError::Integrity)?;
+        db.bind_local_owner(uid, &owner).await?;
+        db.create_workspace(uid, &w).await?;
+        db.create_project(uid, &p, &w).await?;
+        db.rename_project(uid, &p, "Real project").await?;
+        db.create_named_conversation(uid, &c, "Real chat", 1)
+            .await?;
+        let id = MessageId::parse("m").map_err(|_| StoreError::Integrity)?;
+        db.append_message(uid, &c, &id, MessageRole::User, "actual\nmessage", 2)
+            .await?;
+        db.set_owner_preference(uid, &PreferenceScope::Global, Setting::Theme(Theme::Dark))
+            .await?;
         db.close().await;
-        let OfflineSnapshot::Chat{conversations,messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
-            else{return Err(StoreError::Integrity);};
-        assert_eq!(conversations.len(),1);assert_eq!(conversations[0].title.as_deref(),Some("Real chat"));assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
-        let OfflineSnapshot::Library{projects,..}=review_existing(dir.path(),OfflineRequest::Library{workspace:w.clone()}).await?
-            else{return Err(StoreError::Integrity);};
-        assert_eq!(projects[0].id,p);assert_eq!(projects[0].display_name,"Real project");
-        let OfflineSnapshot::Preferences{theme,language,..}=review_existing(dir.path(),OfflineRequest::Preferences{scope:PreferenceScope::Workspace(w)}).await?
-            else{return Err(StoreError::Integrity);};
-        assert_eq!(theme.map(|r|(r.value,r.source)),Some((Setting::Theme(Theme::Dark),PreferenceScope::Global)));assert!(language.is_none());
-        let missing=ConversationId::parse("missing").map_err(|_|StoreError::Integrity)?;
-        assert!(matches!(review_existing(dir.path(),OfflineRequest::Chat{chat:missing,after:0}).await,Err(StoreError::HistoryUnavailable)));
-        Instance::open(dir.path()).await?.close().await;Ok(())
+        let OfflineSnapshot::Chat {
+            conversations,
+            messages,
+            ..
+        } = review_existing(dir.path(), OfflineRequest::Chat { chat: c, after: 0 }).await?
+        else {
+            return Err(StoreError::Integrity);
+        };
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].title.as_deref(), Some("Real chat"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "actual\nmessage");
+        let OfflineSnapshot::Library { projects, .. } = review_existing(
+            dir.path(),
+            OfflineRequest::Library {
+                workspace: w.clone(),
+            },
+        )
+        .await?
+        else {
+            return Err(StoreError::Integrity);
+        };
+        assert_eq!(projects[0].id, p);
+        assert_eq!(projects[0].display_name, "Real project");
+        let OfflineSnapshot::Preferences {
+            theme, language, ..
+        } = review_existing(
+            dir.path(),
+            OfflineRequest::Preferences {
+                scope: PreferenceScope::Workspace(w),
+            },
+        )
+        .await?
+        else {
+            return Err(StoreError::Integrity);
+        };
+        assert_eq!(
+            theme.map(|r| (r.value, r.source)),
+            Some((Setting::Theme(Theme::Dark), PreferenceScope::Global))
+        );
+        assert!(language.is_none());
+        let missing = ConversationId::parse("missing").map_err(|_| StoreError::Integrity)?;
+        assert!(matches!(
+            review_existing(
+                dir.path(),
+                OfflineRequest::Chat {
+                    chat: missing,
+                    after: 0
+                }
+            )
+            .await,
+            Err(StoreError::HistoryUnavailable)
+        ));
+        Instance::open(dir.path()).await?.close().await;
+        Ok(())
     }
 }

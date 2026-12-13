@@ -1,57 +1,107 @@
 //! Native Windows named-pipe client for a trusted local human UI. The
 //! launcher/provisioner owns secure pipe creation and peer-token checks.
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
-use super::{Client,Operation,Snapshot,MAX_FRAME};
-use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained};
+use super::{Client, MAX_FRAME, Operation, Snapshot};
+use crate::claude::manual::{ProcessRef, os_identity::WindowsRetained};
 use std::time::Duration;
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::windows::named_pipe::{NamedPipeClient, PipeEnd, PipeMode},
+    time::timeout,
+};
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Security,
+    Shape,
+    Peer,
+    Io,
+    Timeout,
+    Protocol(super::Error),
+}
 /// Must query actual server PID/token SID, local endpoint and protected DACL
 /// against trusted launcher identity. No wire field or name-only proof.
-pub trait Security{
-    fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>;
+pub trait Security {
+    fn verify_server(&mut self, pipe: &NamedPipeClient, daemon: &ProcessRef) -> Result<(), Error>;
 }
-pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B}
-impl<B:Security> Session<B>{
-    fn verify(&mut self)->Result<(),Error>{
-        let info=self.pipe.info().map_err(|_|Error::Io)?;
-        if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
+pub struct Session<B: Security> {
+    pipe: NamedPipeClient,
+    client: Client,
+    daemon: WindowsRetained,
+    security: B,
+}
+impl<B: Security> Session<B> {
+    fn verify(&mut self) -> Result<(), Error> {
+        let info = self.pipe.info().map_err(|_| Error::Io)?;
+        if !matches!(info.end, PipeEnd::Client)
+            || !matches!(info.mode, PipeMode::Byte)
+            || info.max_instances != 1
+        {
             return Err(Error::Shape);
         }
-        self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
-        self.security.verify_server(&self.pipe,self.daemon.process())?;
-        self.daemon.require_alive(None).map_err(|_|Error::Peer)
+        self.daemon.require_alive(None).map_err(|_| Error::Peer)?;
+        self.security
+            .verify_server(&self.pipe, self.daemon.process())?;
+        self.daemon.require_alive(None).map_err(|_| Error::Peer)
     }
     /// Accept only a handle opened by a trusted local launcher. Verify
     /// before the first byte; no automatic reconnect or provider login.
-    pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B)->Result<Self,Error>{
-        let daemon=WindowsRetained::open(&daemon,None).map_err(|_|Error::Peer)?;
-        let mut session=Self{pipe,client:Client::new(),daemon,security};
-        session.verify()?;Ok(session)
+    pub fn from_open_pipe(
+        pipe: NamedPipeClient,
+        daemon: ProcessRef,
+        security: B,
+    ) -> Result<Self, Error> {
+        let daemon = WindowsRetained::open(&daemon, None).map_err(|_| Error::Peer)?;
+        let mut session = Self {
+            pipe,
+            client: Client::new(),
+            daemon,
+            security,
+        };
+        session.verify()?;
+        Ok(session)
     }
-    pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.client.snapshot()
+    }
     /// Consuming exchange closes on cancellation or ambiguity. No replay.
-    pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
+    pub async fn exchange(mut self, operation: Operation) -> Result<Self, Error> {
         self.verify()?;
-        let request=self.client.request(operation).map_err(Error::Protocol)?;
-        let deadline=if matches!(operation,Operation::Open|Operation::Confirm|Operation::Resume){
+        let request = self.client.request(operation).map_err(Error::Protocol)?;
+        let deadline = if matches!(
+            operation,
+            Operation::Open | Operation::Confirm | Operation::Resume
+        ) {
             Duration::from_secs(30)
-        }else{Duration::from_secs(12)};
-        let response=timeout(deadline,async{
-            self.pipe.write_all(&request).await.map_err(|_|Error::Io)?;
-            let mut header=[0u8;4];
-            self.pipe.read_exact(&mut header).await.map_err(|_|Error::Io)?;
-            let n=u32::from_be_bytes(header) as usize;
-            if n==0||n>MAX_FRAME{return Err(Error::Protocol(super::Error::Frame));}
-            let mut frame=vec![0;4+n];frame[..4].copy_from_slice(&header);
-            self.pipe.read_exact(&mut frame[4..]).await.map_err(|_|Error::Io)?;
-            Ok::<_,Error>(frame)
-        }).await.map_err(|_|Error::Timeout)??;
+        } else {
+            Duration::from_secs(12)
+        };
+        let response = timeout(deadline, async {
+            self.pipe.write_all(&request).await.map_err(|_| Error::Io)?;
+            let mut header = [0u8; 4];
+            self.pipe
+                .read_exact(&mut header)
+                .await
+                .map_err(|_| Error::Io)?;
+            let n = u32::from_be_bytes(header) as usize;
+            if n == 0 || n > MAX_FRAME {
+                return Err(Error::Protocol(super::Error::Frame));
+            }
+            let mut frame = vec![0; 4 + n];
+            frame[..4].copy_from_slice(&header);
+            self.pipe
+                .read_exact(&mut frame[4..])
+                .await
+                .map_err(|_| Error::Io)?;
+            Ok::<_, Error>(frame)
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
         self.verify()?;
         self.client.accept(&response).map_err(Error::Protocol)?;
         Ok(self)
     }
-    pub fn disconnect(self){drop(self);}
+    pub fn disconnect(self) {
+        drop(self);
+    }
 }

@@ -175,59 +175,99 @@ fn context_handoff_requires_exact_single_use_ask_and_current_revision()
 }
 
 #[test]
-fn loopback_history_and_static_frames_keep_origin_and_revision() -> Result<(), Box<dyn std::error::Error>> {
+fn loopback_history_and_static_frames_keep_origin_and_revision()
+-> Result<(), Box<dyn std::error::Error>> {
     use ai_tool_broker::web_policy::browser::local_view::{Document, Panel, RenderKind};
     let scope = scope("alpha")?;
     let make = |text: &str| -> Result<Panel, io::Error> {
-        let doc = Document::reviewed("index.html".into(), RenderKind::CodeSource,
-            text.as_bytes().to_vec(), digest(text.as_bytes())).map_err(|e| io::Error::other(e.code()))?;
+        let doc = Document::reviewed(
+            "index.html".into(),
+            RenderKind::CodeSource,
+            text.as_bytes().to_vec(),
+            digest(text.as_bytes()),
+        )
+        .map_err(|e| io::Error::other(e.code()))?;
         Panel::load(vec![doc]).map_err(|e| io::Error::other(e.code()))
     };
     let mut model = Workbench::new(scope.clone());
     let rev = model.import_loopback(&scope, 0, make("<p>one</p>")?, 8080, 42, 100)?;
-    assert_eq!(model.view(&scope, rev)?["origin"]["url"], "http://127.0.0.1:8080/index.html");
-    assert_eq!(model.excerpt(&scope, rev, 1, 1)?["type"], "imported_loopback_excerpt");
-    assert_eq!(model.preview_frame(&scope, rev, 1)?["type"], "inert_local_source");
+    assert_eq!(
+        model.view(&scope, rev)?["origin"]["url"],
+        "http://127.0.0.1:8080/index.html"
+    );
+    assert_eq!(
+        model.excerpt(&scope, rev, 1, 1)?["type"],
+        "imported_loopback_excerpt"
+    );
+    assert_eq!(
+        model.preview_frame(&scope, rev, 1)?["type"],
+        "inert_local_source"
+    );
     assert_eq!(model.static_frame(&scope, rev)?["source"], "<p>one</p>");
-    assert!(model.reload_loopback(&scope, rev, make("<p>two</p>")?, 8080, 43, 100).is_err());
+    assert!(
+        model
+            .reload_loopback(&scope, rev, make("<p>two</p>")?, 8080, 43, 100)
+            .is_err()
+    );
     assert_eq!(model.revision(), rev);
     let next = model.reload_loopback(&scope, rev, make("<p>two</p>")?, 8080, 42, 100)?;
     assert!(model.preview_frame(&scope, rev, 1).is_err());
     assert_eq!(model.static_frame(&scope, next)?["source"], "<p>two</p>");
-    let other = model.import_local(&scope, next, "index.html", RenderKind::CodeSource,
-        b"<p>local</p>", &hex(b"<p>local</p>"))?;
+    let other = model.import_local(
+        &scope,
+        next,
+        "index.html",
+        RenderKind::CodeSource,
+        b"<p>local</p>",
+        &hex(b"<p>local</p>"),
+    )?;
     let back = model.back(&scope, other)?;
     assert_eq!(model.view(&scope, back)?["origin"]["pid"], 42);
     Ok(())
 }
 
 #[test]
-fn isolated_html_frame_is_exact_offline_and_separate_from_static_renderer() -> Result<(),Box<dyn std::error::Error>> {
+fn isolated_html_frame_is_exact_offline_and_separate_from_static_renderer()
+-> Result<(), Box<dyn std::error::Error>> {
     use ai_tool_broker::web_policy::browser::local_view::RenderKind;
-    let a=scope("alpha")?;
-    let b=scope("beta")?;
-    let mut model=Workbench::new(a.clone());
-    let text="<html><script>document.title='demo';</script></html>";
-    let bytes=serde_json::to_vec(&json!({
+    let a = scope("alpha")?;
+    let b = scope("beta")?;
+    let mut model = Workbench::new(a.clone());
+    let text = "<html><script>document.title='demo';</script></html>";
+    let bytes = serde_json::to_vec(&json!({
         "schema":1,"type":"reviewed_remote_html_source","trust":"untrusted_data","media":"text/html",
         "url":"https://example.com/a","sha256":hex(text.as_bytes()),"text":text,
         "body_bytes":text.len(),"http_bytes":text.len()+120,"transport_evidence":"1".repeat(64),
         "extraction":{"status":"unsupported_markup","more":false,"runs":[]}
     }))?;
-    let rev=model.import_page(&a,0,&bytes,&hex(&bytes))?;
-    assert!(model.static_frame(&a,rev).is_err());
-    let frame=model.isolated_html_frame(&a,rev)?;
-    assert_eq!(frame["type"],"reviewed_offline_html");
-    assert_eq!(frame["source"],text);
-    assert_eq!(frame["sha256"],hex(text.as_bytes()));
-    assert_eq!(frame["origin"]["authenticity"],"not_authenticated");
-    assert_eq!(frame["network_authorized"],false);
-    assert_eq!(frame["host_execution_authorized"],false);
-    assert!(model.isolated_html_frame(&b,rev).is_err());
-    let local=model.import_local(&a,rev,"index.htm",RenderKind::CodeSource,text.as_bytes(),&hex(text.as_bytes()))?;
-    assert!(model.isolated_html_frame(&a,rev).is_err());
-    assert_eq!(model.isolated_html_frame(&a,local)?["path"],"index.htm");
-    let plain=model.import_local(&a,local,"index.html",RenderKind::Text,b"text",&hex(b"text"))?;
-    assert!(model.isolated_html_frame(&a,plain).is_err());
+    let rev = model.import_page(&a, 0, &bytes, &hex(&bytes))?;
+    assert!(model.static_frame(&a, rev).is_err());
+    let frame = model.isolated_html_frame(&a, rev)?;
+    assert_eq!(frame["type"], "reviewed_offline_html");
+    assert_eq!(frame["source"], text);
+    assert_eq!(frame["sha256"], hex(text.as_bytes()));
+    assert_eq!(frame["origin"]["authenticity"], "not_authenticated");
+    assert_eq!(frame["network_authorized"], false);
+    assert_eq!(frame["host_execution_authorized"], false);
+    assert!(model.isolated_html_frame(&b, rev).is_err());
+    let local = model.import_local(
+        &a,
+        rev,
+        "index.htm",
+        RenderKind::CodeSource,
+        text.as_bytes(),
+        &hex(text.as_bytes()),
+    )?;
+    assert!(model.isolated_html_frame(&a, rev).is_err());
+    assert_eq!(model.isolated_html_frame(&a, local)?["path"], "index.htm");
+    let plain = model.import_local(
+        &a,
+        local,
+        "index.html",
+        RenderKind::Text,
+        b"text",
+        &hex(b"text"),
+    )?;
+    assert!(model.isolated_html_frame(&a, plain).is_err());
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! F22 bounded accelerator attempts and shared-memory fencing. Pure host-side
 //! coordinator: no process, SDK, model download, physical reservation or authority.
-use crate::accelerator::{self, CacheState, Digest, Key, Observation, Outcome, Receipt, SharedBudget};
+use crate::accelerator::{
+    self, CacheState, Digest, Key, Observation, Outcome, Receipt, SharedBudget,
+};
 use sha2::{Digest as Hash, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,9 +515,7 @@ impl PoolCoordinator {
     ) -> Result<(), Error> {
         self.check_incarnation(launch.fence.incarnation)?;
         let session = self.active()?;
-        if session.state != State::Starting(launch)
-            || session.request.workload != workload
-        {
+        if session.state != State::Starting(launch) || session.request.workload != workload {
             return Err(Error::Evidence);
         }
         session.time(now)?;
@@ -653,7 +653,13 @@ impl PoolCoordinator {
         {
             return Err(Error::Stale);
         }
-        if [review.process_tree, review.driver_release, review.pool_release].contains(&[0; 32]) {
+        if [
+            review.process_tree,
+            review.driver_release,
+            review.pool_release,
+        ]
+        .contains(&[0; 32])
+        {
             return Err(Error::Evidence);
         }
         let mut hash = Sha256::new();
@@ -667,20 +673,21 @@ impl PoolCoordinator {
         hash.update(review.launch.pool);
         hash.update(review.workload);
         hash.update(review.observed_at.to_be_bytes());
-        for digest in [review.process_tree, review.driver_release, review.pool_release] {
+        for digest in [
+            review.process_tree,
+            review.driver_release,
+            review.pool_release,
+        ] {
             hash.update(digest);
         }
         Ok(hash.finalize().into())
     }
 
     /// An absence review without a known failure never allows fallback.
-    pub fn reconcile_review(
-        &mut self,
-        review: AbsenceReview,
-        now: u64,
-    ) -> Result<Digest, Error> {
+    pub fn reconcile_review(&mut self, review: AbsenceReview, now: u64) -> Result<Digest, Error> {
         let evidence = self.absence_evidence(review, now, true)?;
-        self.active()?.reconcile_absent(review.launch.fence, evidence, now)?;
+        self.active()?
+            .reconcile_absent(review.launch.fence, evidence, now)?;
         Ok(evidence)
     }
 
@@ -705,7 +712,13 @@ impl PoolCoordinator {
         hash.update(absence);
         hash.update(review.failure_evidence);
         hash.update(review.elapsed_ns.to_be_bytes());
-        hash.update([tag, match review.cache { CacheState::Cold => 1, CacheState::Warm => 2 }]);
+        hash.update([
+            tag,
+            match review.cache {
+                CacheState::Cold => 1,
+                CacheState::Warm => 2,
+            },
+        ]);
         let evidence = hash.finalize().into();
         let session = self.active()?;
         if session.state == State::Uncertain(a.launch) {
@@ -713,18 +726,22 @@ impl PoolCoordinator {
             // quarantine for an unsuccessful receipt. Preserve stop reason.
             session.state = State::Stopping(a.launch);
         }
-        session.report(a.launch.fence, Receipt {
-            requested: a.launch.key,
-            effective: None,
-            workload: a.workload,
-            quality: None,
-            outcome: review.outcome,
-            cleanup_confirmed: true,
-            observed_at: a.observed_at,
-            elapsed_ns: review.elapsed_ns,
-            cache: review.cache,
-            shared_peak_bytes: None,
-        }, now)?;
+        session.report(
+            a.launch.fence,
+            Receipt {
+                requested: a.launch.key,
+                effective: None,
+                workload: a.workload,
+                quality: None,
+                outcome: review.outcome,
+                cleanup_confirmed: true,
+                observed_at: a.observed_at,
+                elapsed_ns: review.elapsed_ns,
+                cache: review.cache,
+                shared_peak_bytes: None,
+            },
+            now,
+        )?;
         Ok(evidence)
     }
 

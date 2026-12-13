@@ -11,21 +11,44 @@ pub struct Stored {
 /// The actual CAS adapter belongs to the storage integration; no hash-only
 /// authorization, no global lookup, no receipt before durable pin.
 pub trait BlobSink {
-    fn lookup_and_pin(&mut self, stage: &Stage, hash: Hash, bytes: u64) -> Result<Option<Stored>, Error>;
+    fn lookup_and_pin(
+        &mut self,
+        stage: &Stage,
+        hash: Hash,
+        bytes: u64,
+    ) -> Result<Option<Stored>, Error>;
     fn store_and_pin(&mut self, stage: &Stage, hash: Hash, bytes: &[u8]) -> Result<Stored, Error>;
 }
-fn observe(mirror: &mut Mirror, now: u64, stage: &Stage, hash: Hash, bytes: u64, stored: Stored) -> Result<(), Error> {
+fn observe(
+    mirror: &mut Mirror,
+    now: u64,
+    stage: &Stage,
+    hash: Hash,
+    bytes: u64,
+    stored: Stored,
+) -> Result<(), Error> {
     if !stored.durable_and_pinned || !valid(stored.evidence) {
         return Err(Error::Evidence);
     }
-    mirror.observe_blob(now, BlobReceipt {
-        stage: stage.clone(), sha256: hash, bytes,
-        evidence: stored.evidence, scoped_verified: true,
-    })
+    mirror.observe_blob(
+        now,
+        BlobReceipt {
+            stage: stage.clone(),
+            sha256: hash,
+            bytes,
+            evidence: stored.evidence,
+            scoped_verified: true,
+        },
+    )
 }
 /// Reuse verified scoped CAS hits; never mark an unverified hit as present.
 /// On adapter/receipt failure, stop and reconcile possible physical effects.
-pub fn reuse(mirror: &mut Mirror, now: u64, stage: &Stage, sink: &mut impl BlobSink) -> Result<usize, Error> {
+pub fn reuse(
+    mirror: &mut Mirror,
+    now: u64,
+    stage: &Stage,
+    sink: &mut impl BlobSink,
+) -> Result<usize, Error> {
     mirror.advance(now)?;
     let mut count = 0;
     for (hash, bytes) in mirror.missing(stage)? {
@@ -49,12 +72,21 @@ pub fn reuse(mirror: &mut Mirror, now: u64, stage: &Stage, sink: &mut impl BlobS
 }
 /// Consume a complete receiver only after its full digest has verified.
 /// The adapter is responsible for a durable pin, not the receiver.
-pub fn accept(mirror: &mut Mirror, now: u64, stage: &Stage, receiver: Receiver, sink: &mut impl BlobSink) -> Result<(), Error> {
+pub fn accept(
+    mirror: &mut Mirror,
+    now: u64,
+    stage: &Stage,
+    receiver: Receiver,
+    sink: &mut impl BlobSink,
+) -> Result<(), Error> {
     let hash = receiver.hash;
     let total = receiver.total;
     let bytes = receiver.finish(mirror, now, stage)?;
-    let result = sink.store_and_pin(stage, hash, &bytes)
+    let result = sink
+        .store_and_pin(stage, hash, &bytes)
         .and_then(|stored| observe(mirror, now, stage, hash, total, stored));
-    if result.is_err() { mirror.abort(stage)?; }
+    if result.is_err() {
+        mirror.abort(stage)?;
+    }
     result
 }

@@ -60,7 +60,8 @@ impl<'a> Ticket<'a> {
     /// describes a runtime failure. Never permit a fallback for this reason.
     #[cfg(any(feature = "native-probe-lab", test))]
     pub(crate) fn cancelled(self) -> Result<(), Error> {
-        self.pool.cancel_attempt(self.launch.fence, self.claimed_at)?;
+        self.pool
+            .cancel_attempt(self.launch.fence, self.claimed_at)?;
         self.pool.lost(self.launch.fence, self.claimed_at)?;
         Ok(())
     }
@@ -187,8 +188,7 @@ impl Captured {
             Some(State::Starting(launch)) if launch == self.launch => {
                 pool.started(review.fence, review.key, review.started_at)?;
             }
-            Some(State::Running(launch) | State::Stopping(launch))
-                if launch == self.launch => {}
+            Some(State::Running(launch) | State::Stopping(launch)) if launch == self.launch => {}
             _ => return Err(Error::Binding),
         }
 
@@ -375,13 +375,20 @@ mod tests {
     fn cancellation_of_another_attempt_does_not_mutate_active_session() {
         let (mut pool, launch, prepared) = fixture();
         let captured = capture(&mut pool, launch, &prepared);
-        let wrong = Fence { attempt: 2, ..launch.fence };
+        let wrong = Fence {
+            attempt: 2,
+            ..launch.fence
+        };
         assert_eq!(
             pool.cancel_attempt(wrong, 13),
             Err(accelerator_session::Error::Stale)
         );
         assert_eq!(pool.state(), Some(State::Starting(launch)));
-        assert!(captured.publish(&mut pool, review(launch, &prepared), 14).is_ok());
+        assert!(
+            captured
+                .publish(&mut pool, review(launch, &prepared), 14)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -403,7 +410,10 @@ mod tests {
     fn reviewed_reconciliation_requires_exact_recent_independent_evidence() {
         use crate::accelerator_session::AbsenceReview;
         let (mut pool, launch, prepared) = fixture();
-        Ticket::claim(&mut pool, launch, &prepared, 12).unwrap().fail().unwrap();
+        Ticket::claim(&mut pool, launch, &prepared, 12)
+            .unwrap()
+            .fail()
+            .unwrap();
         let proof = AbsenceReview {
             launch,
             workload: prepared.workload(),
@@ -413,12 +423,30 @@ mod tests {
             pool_release: [23; 32],
         };
         for bad in [
-            AbsenceReview { workload: [99; 32], ..proof },
-            AbsenceReview { process_tree: [0; 32], ..proof },
-            AbsenceReview { driver_release: [0; 32], ..proof },
-            AbsenceReview { pool_release: [0; 32], ..proof },
-            AbsenceReview { observed_at: 11, ..proof },
-            AbsenceReview { observed_at: 15, ..proof },
+            AbsenceReview {
+                workload: [99; 32],
+                ..proof
+            },
+            AbsenceReview {
+                process_tree: [0; 32],
+                ..proof
+            },
+            AbsenceReview {
+                driver_release: [0; 32],
+                ..proof
+            },
+            AbsenceReview {
+                pool_release: [0; 32],
+                ..proof
+            },
+            AbsenceReview {
+                observed_at: 11,
+                ..proof
+            },
+            AbsenceReview {
+                observed_at: 15,
+                ..proof
+            },
         ] {
             assert!(pool.reconcile_review(bad, 14).is_err());
             assert_eq!(pool.state(), Some(State::Uncertain(launch)));
@@ -472,7 +500,9 @@ mod tests {
         let (mut pool, launch, prepared) = fixture();
         let captured = capture(&mut pool, launch, &prepared);
         assert_eq!(pool.state(), Some(State::Starting(launch)));
-        let output = captured.publish(&mut pool, review(launch, &prepared), 14).unwrap();
+        let output = captured
+            .publish(&mut pool, review(launch, &prepared), 14)
+            .unwrap();
         assert_eq!(output.decision(), &Decision::Classes(vec![1]));
         assert_eq!(pool.terminal(), Some(Terminal::Completed));
         assert_eq!(pool.retire(1, 15), Ok(Terminal::Completed));

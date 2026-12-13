@@ -158,7 +158,9 @@ fn admission_rechecks_budget_and_reserves_only_the_approved_route() {
     busy.memory.as_mut().unwrap().budget.active = true;
     let routes = [busy];
     assert_eq!(
-        Catalog::new(&routes).unwrap().begin(&mut pool, 1, plan(), 11),
+        Catalog::new(&routes)
+            .unwrap()
+            .begin(&mut pool, 1, plan(), 11),
         Err(Error::Compatibility(accelerator::Error::SharedResourceBusy))
     );
     let routes = [route];
