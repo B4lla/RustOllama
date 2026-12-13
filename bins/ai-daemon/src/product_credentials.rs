@@ -135,9 +135,74 @@ impl ProductCredentials{
 fn configuration_valid(installation:Hash,witness:&str,vault:&str,confirmed:bool)->bool{
     confirmed&&installation!=[0;32]&&!witness.trim().is_empty()&&!vault.trim().is_empty()&&witness!=vault
 }
+/// Explicit daemon entrypoint. This command changes startup journals and
+/// ends suspended. It is not a read-only status command, a login, or a
+/// persistent service. Never accept credentials or provider secrets here.
+pub const CLI_HELP:&str="\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  Both require fresh controlling-terminal confirmation. Reopen updates startup journals; neither enables the broker.\n";
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum StartupAction{Reopen,Provision}
+fn installation_hex(raw:&str)->Option<Hash>{
+    if raw.len()!=64||!raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return None;}
+    let mut result=[0;32];
+    for (i,pair) in raw.as_bytes().chunks_exact(2).enumerate(){
+        let text=std::str::from_utf8(pair).ok()?;
+        result[i]=u8::from_str_radix(text,16).ok()?;
+    }
+    (result!=[0;32]).then_some(result)
+}
+fn collection_path(raw:&str)->bool{
+    raw.strip_prefix("/org/freedesktop/secrets/collection/").is_some_and(|id|
+        !id.is_empty()&&id.len()<=160&&id!="session"&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))
+}
+fn cli_error()->std::io::Error{std::io::Error::other("product credential startup refused")}
+pub async fn run_cli(args:&[std::ffi::OsString])->Result<bool,std::io::Error>{
+    if !args.first().is_some_and(|a|a=="product-credentials"){return Ok(false);}
+    if args.len()==2&&args[1]=="--help"{print!("{CLI_HELP}");return Ok(true);}
+    let [_,action,dir,installation,witness,vault,confirmation]=args else{return Err(cli_error());};
+    let action=match action.to_str(){Some("reopen")=>StartupAction::Reopen,
+        Some("provision")=>StartupAction::Provision,_=>return Err(cli_error())};
+    if confirmation!="--reviewed-boundary"{return Err(cli_error());}
+    let installation_text=installation.to_str().ok_or_else(cli_error)?;
+    let installation=installation_hex(installation_text).ok_or_else(cli_error)?;
+    let witness=witness.to_str().filter(|s|collection_path(s)).ok_or_else(cli_error)?;
+    let vault=vault.to_str().filter(|s|collection_path(s)).ok_or_else(cli_error)?;
+    if witness==vault{return Err(cli_error());}
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir)).map_err(|_|cli_error())?;
+    // Escape the displayed local path; an operator-visible confirmation must
+    // not include terminal control sequences from filesystem names.
+    let description=format!("Credential authority {:?}\nDirectory: {:?}\nInstallation: {}\nWitness: {}\nVault: {}\nConfirm that the installation identity is stable outside app backups, both collections are private, persistent and excluded from backup/sync. This changes startup journals and leaves the broker suspended.",
+        action,dir,installation_text,witness,vault);
+    let mut terminal=crate::provider_auth_launcher::Terminal::open().map_err(|_|cli_error())?;
+    if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|cli_error())?{
+        return Err(cli_error());
+    }
+    let owner=match action{
+        StartupAction::Reopen=>ProductCredentials::reopen(&dir,installation,witness,vault,true).await,
+        StartupAction::Provision=>ProductCredentials::provision(&dir,installation,witness,vault,true,true).await,
+    }.map_err(|_|cli_error())?;
+    let status=owner.summary();
+    if status.available{return Err(cli_error());}
+    // No raw recovery plan, vault locator, installation or provider identity
+    // is printed. Recovery stays pending for an independent trusted host.
+    println!("credential_startup={:?} recovery_required={} available=false dispatch_held={}",
+        action,status.recovery_required,status.dispatch_held.map_or("unknown",|v|if v{"true"}else{"false"}));
+    Ok(true)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cli_identifiers_are_canonical_and_nonzero(){
+        assert_eq!(installation_hex(&"01".repeat(32)),Some([1;32]));
+        assert!(installation_hex(&"00".repeat(32)).is_none());
+        assert!(installation_hex(&"AA".repeat(32)).is_none());
+        assert!(installation_hex("123").is_none());
+        assert!(collection_path("/org/freedesktop/secrets/collection/rustollama"));
+        for bad in ["default","/org/freedesktop/secrets/collection/session",
+            "/org/freedesktop/secrets/collection/a/b","/org/freedesktop/secrets/collection/a\n"]{
+            assert!(!collection_path(bad));
+        }
+    }
     #[test]
     fn refuses_implicit_or_shared_collection_boundary(){
         assert!(!configuration_valid([0;32],"w","v",true));
