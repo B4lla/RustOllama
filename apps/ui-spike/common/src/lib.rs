@@ -534,7 +534,16 @@ impl Model {
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
-        controls.extend(self.service_review.controls(self.display.panel));controls
+        controls.extend(self.service_review.controls(self.display.panel));
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&!self.composer.confirming()&&!self.composer.body_text().trim().is_empty(){
+            if let Some(token)=self.composer_token(){
+                if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcStage(token)){
+                    controls.push(ControlSpec{id:"service-history-save-stage",label:Text::HistoryIpcStage,action:Some(action),selected:false});
+                }
+            }
+        }
+        controls
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
@@ -654,6 +663,13 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if let ServiceReviewCommand::HistoryIpcStage(token)=command{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}
+                        return self.service_review.stage_history_save(panel,revision,token,self.composer.body_text());}
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {let _=token;return false;}
+                }
                 if command==ServiceReviewCommand::DbOpenProjectChat{
                     if !self.service_review.take_project_chat(panel,revision){return false;}
                     self.update_display(Panel::Chat,0,true);

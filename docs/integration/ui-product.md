@@ -274,3 +274,14 @@ cargo test -p ai-daemon exact_grant_and_idempotent_append
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_client_escapes_payload_and_fences_cursor
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_ipc_controls_require_explicit_source_and_chat_panel
 ```
+
+
+### Native composer save-only outbox
+- Merged #30 at `e23cde8` via `031f83b` (18 paths, two exports reconciled), retaining encrypted synthetic fixture backup/isolated restore and prior UI exports. Not production backup.
+- Both native workbenches can stage the actual composer body after a successful explicit daemon history read, check the exact composer generation/revision at stage, freeze destination/body/random 128-bit message ID, review escaped text, then explicitly confirm save-only. No provider route, context reference, attachment or tool is sent.
+- Separate in-memory write outbox survives panel navigation, retains exact request until receipt, and does not cancel admitted writes or discard uncertain outcomes. Explicit retry reuses ID/body; no automatic retry or fallback. Acknowledgement prevents re-staging unchanged composer token; draft is not silently cleared. Closing process loses pending retry state (durable client outbox still pending). Read history again after receipt to inspect persisted message.
+- Written regression source; no compilation, tests, migration or CI execution.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc frozen_outbox_preserves_identity_and_refuses_uncertain_discard
+```

@@ -7,6 +7,20 @@ use std::{ffi::OsString,io,path::PathBuf,sync::atomic::AtomicBool};
 #[derive(Clone)]
 pub(crate) struct Config{directory:PathBuf,chat:ConversationId}
 impl Config{
+    pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    pub(crate) fn append_request(&self,id:&str,body:&str)->Result<Request,Failure>{
+        let r=Request{version:history::VERSION,operation:Operation::AppendUser as i32,chat:self.chat.as_str().into(),
+            message_id:id.into(),body:body.into(),..Default::default()};
+        history::validate_request(&r).map_err(|_|Failure::Invalid)?;
+        Ok(r)
+    }
+    fn append(&self,request:Request)->Result<u64,Failure>{
+        if request.chat!=self.chat.as_str()||history::validate_request(&request).ok()!=Some(Operation::AppendUser){return Err(Failure::Invalid);}
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+        let reply=rt.block_on(linux::history_request(&self.directory,request)).map_err(|_|Failure::Io)?;
+        if reply.code!=Code::Ok as i32||reply.committed_sequence==0{return Err(Failure::Invalid);}
+        Ok(reply.committed_sequence)
+    }
     pub(crate) fn request(&self,after:u64)->Request{
         Request{version:history::VERSION,operation:Operation::ReadPage as i32,chat:self.chat.as_str().into(),after,..Default::default()}
     }
@@ -33,6 +47,7 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
 }
 pub(crate) struct Snapshot{reply:Reply}
 impl Snapshot{
+    pub(crate) fn matches(&self,config:&Config)->bool{self.reply.chat==config.chat.as_str()}
     pub(crate) fn next(&self,config:&Config)->Option<u64>{
         (self.reply.chat==config.chat.as_str()).then_some(self.reply.next).flatten()
     }
@@ -65,5 +80,90 @@ mod tests{
         assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
         let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?};
         assert_eq!(snapshot.next(&other),None);Ok(())
+    }
+}
+
+// This outbox deliberately has no Debug/Serialize. The frozen draft remains in
+// memory across navigation and lost replies, but not across process restart.
+use crate::ComposerToken;
+use std::sync::mpsc::{self,Receiver,TryRecvError};
+struct Frozen{token:ComposerToken,request:Request}
+enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Uncertain(Frozen),Saved(Frozen,u64)}
+pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>}
+impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None}}}
+impl Outbox{
+    pub(crate) fn can_stage(&self,token:ComposerToken)->bool{matches!(self.phase,Phase::Idle)&&self.last_saved!=Some(token)}
+    pub(crate) fn stage(&mut self,config:&Config,token:ComposerToken,body:&str)->bool{
+        if !self.can_stage(token)||body.trim().is_empty()||body.len()>crate::MAX_DRAFT_BYTES{return false;}
+        let mut random=[0u8;16];if getrandom::fill(&mut random).is_err(){return false;}
+        let id=format!("ui-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
+        let Ok(request)=config.append_request(&id,body)else{return false;};
+        self.phase=Phase::Review(Frozen{token,request});true
+    }
+    pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
+    pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
+    pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
+    pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    pub(crate) fn discard_review(&mut self)->bool{
+        if !self.reviewing(){return false;}self.phase=Phase::Idle;true
+    }
+    pub(crate) fn acknowledge(&mut self)->bool{
+        let Phase::Saved(f,_) = &self.phase else{return false;};
+        self.last_saved=Some(f.token);self.phase=Phase::Idle;true
+    }
+    pub(crate) fn start(&mut self,config:&Config,retry:bool)->bool{
+        if if retry{!self.uncertain()}else{!self.reviewing()}{return false;}
+        let old=std::mem::replace(&mut self.phase,Phase::Idle);
+        let frozen=match old{Phase::Review(f)|Phase::Uncertain(f)=>f,_=>return false};
+        if frozen.request.chat!=config.chat().as_str(){
+            self.phase=if retry{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};return false;
+        }
+        let request=frozen.request.clone();let config=config.clone();let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-history-save".into()).spawn(move||{let _=tx.send(config.append(request));});
+        self.phase=if worker.is_ok(){Phase::Running(frozen,rx)}else if retry{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};
+        worker.is_ok()
+    }
+    pub(crate) fn poll(&mut self)->bool{
+        let Phase::Running(_,rx)=&self.phase else{return false;};
+        let result=match rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return false,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+        let Phase::Running(f,_) = std::mem::replace(&mut self.phase,Phase::Idle) else{return false;};
+        self.phase=match result{Ok(seq) if seq>0=>Phase::Saved(f,seq),_=>Phase::Uncertain(f)};true
+    }
+    pub(crate) fn lines(&self,l:Locale)->Vec<String>{
+        let tr=|en,es|if l==Locale::Es{es}else{en};
+        let (f,status)=match &self.phase{
+            Phase::Idle=>return vec![],
+            Phase::Review(f)=>(f,tr("Review frozen text before saving (not sending to model)","Revisa el texto fijado antes de guardar (sin enviar al modelo)")),
+            Phase::Running(f,..)=>(f,tr("Saving; navigation does not cancel the write","Guardando; navegar no cancela la escritura")),
+            Phase::Uncertain(f)=>(f,tr("Outcome unknown; retry uses the exact same ID and body. Do not create a new message.","Resultado incierto; reintentar usa el mismo ID y texto. No crear otro mensaje.")),
+            Phase::Saved(f,_) =>(f,tr("Durable receipt received; no model invoked","Recibo persistente recibido; no se invocó al modelo")),
+        };
+        let mut rows=vec![status.into(),format!("{}: {} · {} · {} B",tr("Destination","Destino"),f.request.chat,f.request.message_id,f.request.body.len())];
+        if let Phase::Saved(_,seq)=&self.phase{rows.push(format!("{}: {seq}",tr("Saved sequence","Secuencia guardada")));}
+        // Exact escaped text, bounded by the composer. Never interpreted as Markdown.
+        rows.push(f.request.body.chars().flat_map(char::escape_default).collect());
+        if self.uncertain(){rows.push(tr("Pending request is held only in this process; closing loses retry state.","La solicitud pendiente se conserva solo en este proceso; cerrar pierde el estado de reintento.").into());}
+        rows
+    }
+}
+#[cfg(test)]
+mod outbox_tests{
+    use super::*;
+    #[test]fn frozen_outbox_preserves_identity_and_refuses_uncertain_discard()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?};
+        let token=ComposerToken{chat_generation:1,revision:2};let mut o=Outbox::default();
+        assert!(o.stage(&config,token,"original"));
+        let Phase::Review(f)=&o.phase else{panic!("review")};
+        let req=f.request.clone();assert_eq!(req.body,"original");assert_eq!(req.chat,"chat");
+        assert!(!o.stage(&config,token,"changed"));
+        let Phase::Review(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("review")};
+        o.phase=Phase::Uncertain(f);
+        assert!(!o.discard_review());assert!(!o.can_stage(token));
+        let Phase::Uncertain(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("uncertain")};
+        assert_eq!(f.request,req);
+        let (tx,rx)=mpsc::sync_channel(1);tx.send(Ok(7)).map_err(|_|io::Error::other("channel"))?;
+        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge());
+        assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));Ok(())
     }
 }
