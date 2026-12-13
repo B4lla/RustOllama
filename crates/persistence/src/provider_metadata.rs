@@ -125,6 +125,15 @@ impl Instance {
         let result=row.map(|(r,v,h,o,e)|Ok::<_,StoreError>(CapabilityRecord{revision:uint(r)?,adapter_version:v,hash:decode_hash(h)?,observed_ms:uint(o)?,expires_ms:e.map(uint).transpose()?})).transpose()?;
         tx.commit().await?;Ok(result)
     }
+    /// A new logical session for explicit account selection must not have
+    /// any existing run or provider binding. This is metadata only.
+    pub async fn unused_provider_session(&self,uid:u32,session:&SessionId)->Result<bool> {
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_session s JOIN conversation c USING(owner_id,conversation_id) WHERE s.owner_id=?1 AND s.session_id=?2 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL AND NOT EXISTS(SELECT 1 FROM provider_session_binding p WHERE p.owner_id=s.owner_id AND p.session_id=s.session_id) AND NOT EXISTS(SELECT 1 FROM run_session r WHERE r.owner_id=s.owner_id AND r.session_id=s.session_id))")
+            .bind(&owner).bind(session.as_str()).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
+    }
     /// A binding is immutable; no automatic migration to another account.
     /// Exact retries of a still-current binding succeed without rewriting it.
     /// v22 denies API billing regardless of metadata.

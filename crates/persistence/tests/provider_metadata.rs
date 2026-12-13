@@ -136,3 +136,22 @@ async fn exact_account_and_registration_readback() -> TestResult {
     assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(110));
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn switch_target_must_be_unused_and_owner_scoped() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let old=SessionId::parse("s")?;
+    let fresh=SessionId::parse("other")?;
+    assert!(!db.unused_provider_session(UID,&old).await?);
+    assert!(db.unused_provider_session(UID,&fresh).await?);
+    assert!(db.unused_provider_session(UID+1,&fresh).await.is_err());
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&fresh,&k,1,"native",107).await?;
+    assert!(!db.unused_provider_session(UID,&fresh).await?);
+    let closed=SessionId::parse("closed")?;
+    db.create_session(UID,&closed,&ConversationId::parse("chat")?,108).await?;
+    db.close_session(UID,&closed,109).await?;
+    assert!(matches!(db.unused_provider_session(UID,&closed).await,Ok(false)|Err(StoreError::InvalidScope)));
+    db.close().await;Ok(())
+}
