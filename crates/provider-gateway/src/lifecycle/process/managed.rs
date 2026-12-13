@@ -57,6 +57,34 @@ fn reject(mut process: Process, pool: &mut Pool, now: u64, error: Error) -> Reje
     Rejected { error, process }
 }
 
+/// Opaque snapshot of the exact admitted text destination. This is not a
+/// credential, a network grant or proof of the physical HTTP endpoint.
+/// It is issued only from a live, revalidated native thread.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TextRoute {
+    segment: Segment,
+    lease: Lease,
+    connection: codex::ConnectionId,
+    native: codex::NativeThreadRef,
+    release: Digest,
+    profile: Digest,
+    account: AccountSnapshot,
+    negotiated: Negotiated,
+    auto: bool,
+}
+impl TextRoute {
+    pub fn binding(&self) -> &crate::Binding { self.segment.thread.binding() }
+    pub fn lease(&self) -> &Lease { &self.lease }
+    pub fn segment(&self) -> &Segment { &self.segment }
+    pub fn connection(&self) -> &codex::ConnectionId { &self.connection }
+    pub fn native(&self) -> &codex::NativeThreadRef { &self.native }
+    pub fn release(&self) -> Digest { self.release }
+    pub fn profile(&self) -> Digest { self.profile }
+    pub fn account(&self) -> &AccountSnapshot { &self.account }
+    pub fn negotiated(&self) -> &Negotiated { &self.negotiated }
+    pub fn auto_compaction(&self) -> bool { self.auto }
+}
+
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
     process: Option<Process>,
     transport: Option<Transport>,
@@ -159,6 +187,48 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         self.transport.as_mut().ok_or(Error::State)?.bind_native(self.pool, self.book, now, link, &self.account,
             &self.negotiated, self.segment.policy_revision)?;
         Ok(())
+    }
+
+    /// Resolve a live route for external text review. Do not construct it
+    /// from a catalog row or an IPC assertion. History and authentication
+    /// must still be current; no retained or in-flight turn can be used.
+    pub fn review_text_route(&mut self, now: u64, decoder: &wire_v2::Decoder)
+        -> Result<TextRoute, Error> {
+        if self.status() != OwnerStatus::Active {
+            return Err(Error::State);
+        }
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        let transport = self.transport.as_mut().ok_or(Error::State)?;
+        process.revalidate_pinned_auth(self.pool, transport, now, decoder, &mut self.host)?;
+        if transport.phase() != codex::Phase::ThreadReady || !transport.history_ready()
+            || transport.approval_unresolved() || transport.terminal().is_some() {
+            return Err(Error::State);
+        }
+        let proof = transport.verified_native(self.pool, now, &self.account,
+            &self.negotiated, self.segment.policy_revision)?;
+        Ok(TextRoute {
+            segment: self.segment.clone(), lease: self.lease.clone(),
+            connection: process.connection.clone().ok_or(Error::State)?,
+            native: proof.native().clone(), release: process.start.release,
+            profile: process.start.profile_root, account: self.account.clone(),
+            negotiated: self.negotiated.clone(), auto: proof.auto_compaction().is_some(),
+        })
+    }
+
+    /// Keep a reviewed text payload pinned to the original run, native
+    /// connection, account, model, history, policy and auto-compaction mode.
+    /// The caller still owns the content authorization; no retry or fallback.
+    pub async fn send_reviewed_text(&mut self, route: &TextRoute, text: &str,
+        decoder: &wire_v2::Decoder, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        if &self.review_text_route(clock(), decoder)? != route {
+            return Err(Error::State);
+        }
+        if route.auto_compaction() {
+            self.send_text_auto(text, decoder, timeout_ms, clock).await
+        } else {
+            self.send_text(text, decoder, timeout_ms, clock).await
+        }
     }
 
     pub async fn send_text(&mut self, text: &str, decoder: &wire_v2::Decoder,

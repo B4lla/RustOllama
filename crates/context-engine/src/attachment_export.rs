@@ -10,6 +10,7 @@ use crate::{
 use ai_provider_gateway as pg;
 use ai_tool_broker as broker;
 use sha2::{Digest, Sha256};
+pub mod codex;
 const MAX_PAYLOAD: usize = 1024 * 1024;
 const MAX_TTL_MS: u64 = 5 * 60 * 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

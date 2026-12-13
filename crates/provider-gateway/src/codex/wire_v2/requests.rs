@@ -6,7 +6,7 @@ use super::{checked_id, Error};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MODEL_PAGE_LIMIT: u16 = 100;
 fn map<T: Serialize>(value: T) -> Result<Map<String, Value>, Error> {
     match serde_json::to_value(value).map_err(|_| Error::Decode)? {
@@ -72,10 +72,15 @@ struct TextInput<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StartText<'a> { thread_id: &'a str, input: [TextInput<'a>; 1] }
-pub fn start_text(thread_id: &str, text: &str) -> Result<Map<String, Value>, Error> {
-    checked_id(thread_id)?;
+/// Shared preflight for an exact reviewed text payload. No RPC or grant.
+pub fn validate_text(text: &str) -> Result<(), Error> {
     if text.trim().is_empty() || text.contains('\0') { return Err(Error::Decode); }
     if text.len() > MAX_TEXT_BYTES { return Err(Error::Limit); }
+    Ok(())
+}
+pub fn start_text(thread_id: &str, text: &str) -> Result<Map<String, Value>, Error> {
+    checked_id(thread_id)?;
+    validate_text(text)?;
     map(StartText { thread_id, input: [TextInput { kind: "text", text, text_elements: [] }] })
 }
 #[derive(Serialize)]
