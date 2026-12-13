@@ -8,7 +8,7 @@ use sha2::{Sha256,Digest};
 use ai_domain::{EvidenceId,OwnerId};
 use ai_persistence::{Instance,ProviderAccountKey,NATIVE_REGISTRY_DIR};
 use ai_provider_gateway::{AccountKey,AccountId,Scope,
-    codex::{profile_journal::{Journal,AnchorStore,SelectionReview},checkpoint::Anchor,wire_v2::{self,auth}},
+    codex::{profile_journal::{Journal,AnchorStore,SelectionReview,ActivationReview,View},checkpoint::Anchor,wire_v2::{self,auth}},
     lifecycle::process::{self,onboarding::{Host,Prepared,Registration,Exit}}};
 use crate::provider_auth_launcher::RegistrationAuthority;
 const MAX_RECORD:u64=4096;
@@ -127,6 +127,39 @@ impl<'a> Registry<'a>{
         if saved.evidence()?!=*staged||r.generation!=1||saved.profile!=r.profile||saved.release!=r.release
             ||saved.identity!=r.identity||saved.policy!=r.policy{return Err(process::Error::Review);}Ok(())
     }
+    /// Recover only a published RegistrationPending state. Never recover
+    /// Uncertain, Enrolling or an unpublished anchor by guessing an outcome.
+    /// Physical profile identity and absence of workers must be independently
+    /// reviewed again; the persisted receipt alone cannot activate a slot.
+    pub async fn recover_pending<B:ai_provider_gateway::credential_vault::OsStore>(
+        &self,journal:&mut Journal,store:&mut impl AnchorStore,
+        broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+        key:&AccountKey,source:&mut impl PendingRecoverySource,confirmed:bool,
+        mut clock:impl FnMut()->u64)->Result<()>{
+        if !confirmed{return Err(process::Error::Review);}
+        let now=clock();
+        crate::canonical_auth::check_native_broker(broker,key,now).await.map_err(|_|process::Error::Review)?;
+        let (view,claim,staged,anchor)=journal.pending_registration_review(store,key)
+            .map_err(|_|process::Error::Review)?.ok_or(process::Error::Review)?;
+        let saved=self.read(key)?;
+        if saved.evidence()?!=staged||saved.claim!=claim.as_str()||view.generation!=1
+            ||view.profile!=saved.profile||view.release!=saved.release||view.schema!=saved.schema
+            ||view.policy!=saved.policy||view.identity!=Some(saved.identity)||saved.verified_ms>now{
+            return Err(process::Error::Review);
+        }
+        let review=source.review_pending(key,&view,&claim,&staged,anchor,clock())?;
+        let after=clock();
+        if after<now||review.account!=*key||review.generation!=view.generation
+            ||review.claim!=claim||review.staged!=staged||review.anchor!=anchor
+            ||review.observed_ms<now||review.observed_ms>after||after>=review.expires_ms{
+            return Err(process::Error::Review);
+        }
+        crate::canonical_auth::check_native_broker(broker,key,after).await.map_err(|_|process::Error::Review)?;
+        let final_now=clock();
+        if final_now<after||final_now>=review.expires_ms{return Err(process::Error::Review);}
+        journal.commit_activation(store,final_now,&review).map_err(|_|process::Error::Review)?;
+        Ok(())
+    }
     /// Crash after Ready and before F01 publication: no new OAuth launch.
     /// Requires fresh independent review and exact anchored stage readback.
     pub async fn recover_ready<B:ai_provider_gateway::credential_vault::OsStore>(&self,journal:&Journal,
@@ -143,6 +176,12 @@ impl<'a> Registry<'a>{
     }
 }
 /// Independent physical identity and entitlement observation remains mandatory.
+/// Trusted physical recovery source, not a UI assertion. Must verify the
+/// exact isolated profile, current authenticated identity and quiescence.
+pub trait PendingRecoverySource{
+    fn review_pending(&mut self,key:&AccountKey,view:&View,claim:&EvidenceId,
+        staged:&EvidenceId,anchor:Anchor,now:u64)->Result<ActivationReview>;
+}
 pub trait SelectionSource{
     fn review(&mut self,key:&AccountKey,scope:&Scope,now:u64)->Result<SelectionReview>;
 }
@@ -192,7 +231,7 @@ mod tests{
         use std::os::unix::fs::{PermissionsExt,symlink};
         let root=io(tempfile::tempdir())?;
         io(fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)))?;
-        let db=Instance::initialize(root.path()).await.map_err(|_|process::Error::Review)?;
+        let mut db=Instance::initialize(root.path()).await.map_err(|_|process::Error::Review)?;
         let uid=ai_ipc::linux::local_uid().map_err(|_|process::Error::Review)?;
         let owner=OwnerId::parse("owner").map_err(|_|process::Error::Review)?;
         db.bind_local_owner(uid,&owner).await.map_err(|_|process::Error::Review)?;

@@ -556,6 +556,22 @@ impl Journal {
         self.state.registration_receipts.get(&Key::from(account))
             .map(|s| EvidenceId::parse(s).map_err(|_| Error::Integrity)).transpose()
     }
+    /// Exact published pending registration, for independent recovery only.
+    /// No state transition or permission is granted by this read.
+    pub fn pending_registration_review(&self, store: &mut impl AnchorStore, account: &AccountKey)
+        -> Result<Option<(View, EvidenceId, EvidenceId, Anchor)>, Error> {
+        let anchor = self.require_published(store)?;
+        let key = Key::from(account);
+        let Some(p) = self.state.profiles.get(&key) else { return Ok(None); };
+        if p.status != Status::RegistrationPending { return Ok(None); }
+        let claim = p.hold.as_ref().ok_or(Error::Integrity)?;
+        let staged = self.state.registration_pending.get(&key).ok_or(Error::Integrity)?;
+        if self.state.registration_receipts.get(&key) != Some(staged) || p.identity.is_none() {
+            return Err(Error::Integrity);
+        }
+        Ok(Some((View::from(p), EvidenceId::parse(claim).map_err(|_| Error::Integrity)?,
+            EvidenceId::parse(staged).map_err(|_| Error::Integrity)?, anchor)))
+    }
     /// Owner-scoped, bounded public metadata. Never expose native identity,
     /// profile path/hash, credentials, or another owner's account IDs.
     /// Removed tombstones are not listed; a row is not a broker grant.
