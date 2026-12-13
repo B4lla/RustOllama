@@ -1876,6 +1876,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].status, Status::RegistrationPending);
         assert!(list[0].held);
+        assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));
         assert!(j.list_accounts(&mut store, &OwnerId::parse("other").unwrap(), None, 16).unwrap().is_empty());
         assert!(j.append(3, &ev("bad-run"), Change::Acquire { key: k.clone(), generation: 1, run: "run".into() }).is_err());
         let mut activation = ActivationReview { account: account.clone(), generation: 1, claim: ev("claim"),
@@ -1886,6 +1887,9 @@ mod tests {
         j.commit_activation(&mut store, 3, &activation).unwrap();
         assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Ready);
         assert!(j.commit_activation(&mut store, 3, &activation).is_err());
+        drop(j);
+        let mut j=Journal::open(&path,[9;32]).unwrap();
+        assert_eq!(j.published_registration_receipt(&mut store,&account).unwrap(),Some(ev("staged")));
         let mut removal = RemovalReview { account: account.clone(), generation: 1, anchor: store.0,
             evidence: ev("removed"), observed_ms: 4, expires_ms: 20, confirmed: true, registry_removed: true,
             credentials_removed: true, profile_cleanup_verified: true, no_live_workers: true, effects_resolved: true };

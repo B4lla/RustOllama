@@ -129,8 +129,11 @@ impl<'a> Registry<'a>{
     }
     /// Crash after Ready and before F01 publication: no new OAuth launch.
     /// Requires fresh independent review and exact anchored stage readback.
-    pub async fn recover_ready(&self,journal:&Journal,store:&mut impl AnchorStore,review:&SelectionReview,now:u64)
-        ->Result<ProviderAccountKey>{
+    pub async fn recover_ready<B:ai_provider_gateway::credential_vault::OsStore>(&self,journal:&Journal,
+        store:&mut impl AnchorStore,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+        review:&SelectionReview,now:u64)->Result<ProviderAccountKey>{
+        crate::canonical_auth::check_native_broker(broker,&review.snapshot.key,now).await
+            .map_err(|_|process::Error::Review)?;
         let staged=journal.published_registration_receipt(store,&review.snapshot.key)
             .map_err(|_|process::Error::Review)?.ok_or(process::Error::Review)?;
         self.validate_selection(review,&staged)?;
@@ -184,6 +187,39 @@ impl<H:Host> Host for RegistryHost<'_,'_,H>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn private_registry_reopens_exact_record_and_rejects_modified_or_aliased_bytes()->Result<()>{
+        use std::os::unix::fs::{PermissionsExt,symlink};
+        let root=io(tempfile::tempdir())?;
+        io(fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)))?;
+        let db=Instance::initialize(root.path()).await.map_err(|_|process::Error::Review)?;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|process::Error::Review)?;
+        let owner=OwnerId::parse("owner").map_err(|_|process::Error::Review)?;
+        db.bind_local_owner(uid,&owner).await.map_err(|_|process::Error::Review)?;
+        let key=AccountKey{owner,provider:ai_provider_gateway::ProviderId::parse("codex").map_err(|_|process::Error::Review)?,
+            account:AccountId::parse("a").map_err(|_|process::Error::Review)?};
+        let registry=Registry::initialize(&db).await?;
+        assert!(Registry::initialize(&db).await.is_err());
+        let path=registry.path(&key)?;
+        let r=Record{version:1,owner:"owner".into(),account:"a".into(),profile:[1;32],release:[2;32],schema:[3;32],
+            policy:[4;32],identity:[5;32],fingerprint:[6;32],claim:"claim".into(),identity_evidence:"identity".into(),exit_evidence:"exit".into(),verified_ms:1};
+        let bytes=r.bytes()?;
+        // Synthetic metadata-only readback fixture; no real OAuth receipt.
+        let mut f=io(OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path))?;
+        io(f.write_all(&bytes))?;io(f.sync_all())?;drop(f);drop(registry);
+        let reopened=Registry::open(&db).await?;
+        assert!(reopened.read(&key)?==r);
+        let mut changed=bytes.clone();changed.push(b' ');
+        io(fs::write(&path,&changed))?;
+        assert!(reopened.read(&key).is_err());
+        io(fs::write(&path,&bytes))?;
+        let alias=root.path().join("alias");
+        io(fs::hard_link(&path,&alias))?;assert!(reopened.read(&key).is_err());
+        io(fs::remove_file(&alias))?;
+        io(fs::rename(&path,&alias))?;io(symlink(&alias,&path))?;
+        assert!(reopened.read(&key).is_err());
+        drop(reopened);db.close().await;Ok(())
+    }
     #[test]fn receipt_digest_binds_every_identity_and_claim_field()->Result<()>{
         let mut r=Record{version:1,owner:"owner".into(),account:"a".into(),profile:[1;32],release:[2;32],schema:[3;32],
             policy:[4;32],identity:[5;32],fingerprint:[6;32],claim:"claim".into(),identity_evidence:"identity".into(),exit_evidence:"exit".into(),verified_ms:1};
