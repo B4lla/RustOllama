@@ -7,3 +7,7 @@ Physical context import deliberately excluded until a single CAS physical author
 ```sh
 cargo test -p ai-persistence --test context_retrieval --test provider_metadata
 ```
+
+## Daemon projections
+
+Five additional read-only queries on `lab-canonical-metadata`: attachments, context, provider-accounts, provider-sessions and provider-usage. Scope-specific reads, explicit observed UTC, bounded pagination, no vault/thread/evidence refs exported. Unknown tokens serialized as null (not zero), observed values carry measured/estimated labels. Historical saved provider sessions never grant reconnect. Existing Linux lab commands, provider profiles and UI are unchanged. CLI regression sources cover query scopes, empty metadata, cursor/limit rejection and no authorization. Live adapters and populated end-to-end UI tests remain pending.

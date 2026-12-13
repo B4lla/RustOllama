@@ -1,10 +1,10 @@
 //! Read-only canonical F01 metadata, not physical CAS or scheduler authority.
-use ai_domain::JobId;
-use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError};
+use ai_domain::{JobId,RunId,SessionId};
+use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric};
 use serde_json::{json,Value};
 use std::{ffi::OsString,path::Path};
 
-const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>";
+const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>";
 fn arg(raw:&OsString)->Result<&str,StoreError>{raw.to_str().ok_or(StoreError::InvalidScope)}
 fn limit(raw:&OsString)->Result<u32,StoreError>{
     let n=crate::parse_number::<u32>(raw)?;
@@ -16,6 +16,16 @@ fn namespace(raw:&OsString)->Result<CasNamespace,StoreError>{
 }
 fn optional(raw:&OsString)->Result<Option<&str>,StoreError>{let s=arg(raw)?;Ok((s!="-").then_some(s))}
 fn hex(hash:[u8;32])->String{hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+
+fn observation(value:TokenObservation)->Value{
+    match value{
+        TokenObservation::Unknown=>json!({"kind":"unknown","tokens":null}),
+        TokenObservation::Estimated(n)=>json!({"kind":"estimated","tokens":n}),
+        TokenObservation::Measured(n)=>json!({"kind":"measured","tokens":n}),
+    }
+}
+fn billing(value:BillingKind)->&'static str{match value{BillingKind::Subscription=>"subscription",BillingKind::Local=>"local",BillingKind::Api=>"api"}}
+fn metric(value:UsageMetric)->&'static str{match value{UsageMetric::Input=>"input_tokens",UsageMetric::Output=>"output_tokens",UsageMetric::Cached=>"cached_tokens",UsageMetric::Context=>"context_tokens",UsageMetric::Billed=>"billed_tokens"}}
 
 async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])->Result<Value,StoreError>{
     match query{
@@ -57,6 +67,58 @@ async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])-
                 "manifest_ref":r.manifest.id,"manifest_hash":hex(r.manifest.hash)
             })).collect();
             Ok(json!({"kind":"model-revisions","records":records,"next":page.next}))
+        }
+        [cmd,after,size] if cmd=="attachments"=>{
+            let page=db.list_attachments(uid,scope,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"media":r.media.as_str(),"bytes":r.bytes,"created_ms":r.created_ms,"revoked_ms":r.revoked_ms
+            })).collect();
+            Ok(json!({"kind":"attachments","records":records,"next":page.next}))
+        }
+        [cmd,rev] if cmd=="context"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let revision=optional(rev)?.map(str::parse::<u64>).transpose().map_err(|_|StoreError::InvalidScope)?;
+            let record=db.read_context_revision(uid,session,revision).await?.map(|r|json!({
+                "revision":r.revision,"parent":r.parent,"available_tokens":r.available_tokens,
+                "total":observation(r.total_tokens),"created_ms":r.created_ms,"sealed_ms":r.sealed_ms,
+                "change":r.change.map(|c|format!("{c:?}")),
+                "members":r.members.into_iter().map(|m|json!({"id":m.id,"pinned":m.pinned,"observation":observation(m.tokens)})).collect::<Vec<_>>()
+            }));
+            Ok(json!({"kind":"context","record":record}))
+        }
+        [cmd,after,epoch,size] if cmd=="provider-accounts" && matches!(scope,PreferenceScope::Global)=>{
+            let cursor=match (optional(after)?,optional(epoch)?){
+                (None,None)=>None,
+                (Some(id),Some(epoch))=>Some(ProviderAccountKey{id:id.into(),epoch:epoch.parse().map_err(|_|StoreError::InvalidScope)?}),
+                _=>return Err(StoreError::InvalidScope)
+            };
+            let page=db.list_provider_accounts(uid,cursor.as_ref(),limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.key.id,"epoch":r.key.epoch,"provider":r.provider.as_str(),"billing":billing(r.billing),
+                "bound_ms":r.bound_ms,"revoked_ms":r.revoked_ms
+            })).collect();
+            let next=page.next.map(|k|json!({"id":k.id,"epoch":k.epoch}));
+            Ok(json!({"kind":"provider-accounts","records":records,"next":next}))
+        }
+        [cmd,after,size,now] if cmd=="provider-sessions" && matches!(scope,PreferenceScope::Global)=>{
+            let cursor=optional(after)?.map(SessionId::parse).transpose().map_err(|_|StoreError::InvalidScope)?;
+            let now=crate::parse_number::<u64>(now)?;
+            let page=db.list_saved_provider_sessions(uid,cursor.as_ref(),limit(size)?,now).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "session":r.session.as_str(),"provider":r.provider.as_str(),"state":r.state.as_str(),
+                "account_id":r.binding.account.id,"epoch":r.binding.account.epoch,
+                "capability_revision":r.binding.capability_revision,"created_ms":r.binding.created_ms
+            })).collect();
+            Ok(json!({"kind":"provider-sessions","records":records,"next":page.next.as_ref().map(SessionId::as_str),"observed_ms":now,"reconnect_authorized":false}))
+        }
+        [cmd,run,after,size] if cmd=="provider-usage"=>{
+            let PreferenceScope::Session(session)=scope else{return Err(StoreError::InvalidScope);};
+            let run=RunId::parse(arg(run)?).map_err(|_|StoreError::InvalidScope)?;
+            let page=db.list_provider_usage(uid,session,&run,crate::parse_number::<u64>(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "sequence":r.sequence,"metric":metric(r.metric),"observation":observation(r.observation),"recorded_ms":r.recorded_ms
+            })).collect();
+            Ok(json!({"kind":"provider-usage","records":records,"next":page.next}))
         }
         _=>Err(StoreError::InvalidScope),
     }

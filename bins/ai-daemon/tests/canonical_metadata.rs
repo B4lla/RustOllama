@@ -33,3 +33,37 @@ fn canonical_pages_are_scoped_bounded_and_not_dispatch_authority()->TestResult{
     assert!(!cli(&["lab-canonical-metadata",d,"project","p","schedules","-","16"])?.status.success());
     Ok(())
 }
+
+#[test]
+fn context_attachments_and_provider_metadata_do_not_leak_secrets_or_authorize_reconnect()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-workspace",d,"w"])?;
+    success(&["lab-create-chat",d,"chat"])?;
+    success(&["lab-create-session",d,"s","chat"])?;
+    for (scope,id,query) in [
+        ("workspace","w",vec!["attachments","-","16"]),
+        ("session","s",vec!["context","-"]),
+        ("global","global",vec!["provider-accounts","-","-","16"]),
+        ("global","global",vec!["provider-sessions","-","16","100"]),
+    ]{
+        let mut args=vec!["lab-canonical-metadata",d,scope,id];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["dispatch_authorized"],false);
+        if v["result"]["kind"]=="provider-sessions"{assert_eq!(v["result"]["reconnect_authorized"],false);}
+        let raw=String::from_utf8(out.stdout)?;
+        for forbidden in ["credential_ref","vault_ref","thread_ref","evidence_ref"]{assert!(!raw.contains(forbidden));}
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"workspace","w","context","-"],
+        vec!["lab-canonical-metadata",d,"global","global","provider-accounts","a","-","16"],
+        vec!["lab-canonical-metadata",d,"global","global","provider-sessions","-","17","100"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    Ok(())
+}
