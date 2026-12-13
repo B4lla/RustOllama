@@ -11,3 +11,7 @@ Ten additional regression sources imported. Pairing and remote claim tests defer
 ```sh
 cargo test -p ai-persistence --test sync_test_jobs
 ```
+
+## Reviewed node authority and remote claims
+
+Integrates durable one-time pairing decisions, epoch rotation, grant expiry/revocation, channel/peer binding, byte and call budgets, exact slot claims and reconciliation. The local host must independently authenticate the peer and out-of-band review; these APIs do not perform TLS, issue certificates or trust a peer-supplied identity. Pending claims remain uncertain across restart and cannot automatically replay. Read/stage wrappers recheck exact authority and content. Two offline daemon queries expose redacted pairing and grant status, explicitly not transport authentication or authorization. Five additional canonical regression sources imported. No network, process launch or validation execution.

@@ -14,6 +14,7 @@ mod context_metadata;
 mod attachment_content;
 mod context_attachment;
 mod node_metadata;
+mod node_authority;
 mod delegation_metadata;
 mod delegation_admission;
 mod delegation_lifecycle;
@@ -76,6 +77,7 @@ pub use tool_policy_metadata::{ToolAction,PolicyDecision,ToolPolicyRule,ToolPoli
 pub use tool_intent_metadata::{ToolIntent,DeclaredDecision,ToolDecision,ToolJournalState,ToolIntentSummary,ToolIntentPage,ToolAuditEvent,ToolRecoveryReport};
 #[cfg(feature = "tool-scope")]
 pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
+pub use node_authority::{PairingChallenge,PairingReview,PairingOutcome,PairingRecord,RemoteWorkspaceDirection,RemoteWorkspaceGrantDraft,RemoteWorkspaceGrant,RemoteWorkspacePeer,RemoteWorkspaceClaim,RemoteWorkspaceClaimOutcome,RemoteWorkspaceGrantStatus};
 pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
 pub use delegation_admission::{DelegationFence,AgentPlacement,PlacementMode,PlacementChoice,DelegationAttemptKey,DelegationReadiness};
 pub use delegation_lifecycle::{AgentStop,DelegatedResultDraft,DelegatedResultContent};
