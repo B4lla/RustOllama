@@ -1,6 +1,14 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod backup_inventory;
+mod backup_content;
+mod backup_envelope;
+mod backup_vault;
+#[cfg(any(windows, test))]
+mod backup_vault_disk;
+#[cfg(windows)]
+mod backup_vault_windows;
+mod restore_content;
 mod backup_manifest;
 mod backup_rotation;
 mod catalog;
@@ -71,6 +79,12 @@ mod settings;
 mod storage;
 mod structured_history;
 
+pub use backup_content::BackupContentPreflight;
+pub use backup_envelope::{BackupEnvelopeError,BackupLabKey,OpenedLabBackup,MAX_LAB_BACKUP_BLOBS,MAX_LAB_BACKUP_BYTES,open_lab_backup,seal_lab_backup};
+pub use backup_vault::{BackupKeyVersion,BackupVaultError,LabBackupVault,open_versioned_lab_backup,rotate_lab_backup_key,seal_versioned_lab_backup};
+#[cfg(windows)]
+pub use backup_vault_windows::WindowsDpapiBackupVault;
+pub use restore_content::RestoreContentAudit;
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_manifest::{
     BACKUP_MANIFEST_VERSION, BackupManifest, CasInventory, CiphertextReceipt,
@@ -116,10 +130,10 @@ pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemD
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
-pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
 pub use model_import::{GgufImportDraft,GgufManifest,ImportedGguf};
 pub use ranked_retrieval::{RetrievalSearchLimits,RankedHit,RankedSelection,RankedFragment};
 pub use persisted_inventory::{InstalledModelCursor,InstalledModelReference,InstalledModelPage,SavedAttachmentReference,SavedAttachmentPage};
+pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
 pub use cas_retention::{CasQuotaDraft,CasVolumeQuota,CasQuotaStatus,CasRetirementCandidate,CasRetirementReceipt,CasOrphanCandidate,CasCleanupPreview,CasOrphanMark,CasOrphanState,CasOrphanStatus,CAS_ORPHAN_GRACE_MS};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
@@ -144,7 +158,7 @@ pub use restore_audit::{MAX_RESTORE_AUDIT_ROWS, RestoreAudit};
 pub use run_sessions::RunSessionRef;
 pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new};
+pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new, FixtureSnapshotReceipt, LabBundleReceipt, review_fixture_snapshot, restore_reviewed_fixture, seal_reviewed_fixture_file, seal_versioned_fixture_file, review_sealed_fixture_file, review_versioned_fixture_file, restore_sealed_fixture_file, restore_versioned_fixture_file, export_versioned_fixture_bundle, review_versioned_fixture_bundle, restore_versioned_fixture_bundle};
 #[cfg(target_os = "linux")]
 pub use storage::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, review_existing, review_marketplace_cache};
 #[cfg(target_os = "linux")]
@@ -174,6 +188,9 @@ pub enum StoreError {
     InvalidScope,
     CasTransition,
     CasLimit,
+    BackupEnvelope(BackupEnvelopeError),
+    BackupVault(BackupVaultError),
+    SnapshotReceiptMismatch,
     ModelImport,
     AttachmentContent,
     CasCancelled,
@@ -253,6 +270,9 @@ impl fmt::Display for StoreError {
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
             Self::CasLimit => f.write_str("CAS byte or entry limit exceeded"),
+            Self::BackupEnvelope(error) => fmt::Display::fmt(error, f),
+            Self::BackupVault(error) => fmt::Display::fmt(error, f),
+            Self::SnapshotReceiptMismatch => f.write_str("fixture snapshot receipt mismatch"),
             Self::ModelImport => f.write_str("GGUF import or verification failed"),
             Self::AttachmentContent => f.write_str("attachment content or range validation failed"),
             Self::CasCancelled => f.write_str("CAS import cancelled"),

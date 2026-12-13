@@ -62,7 +62,7 @@ const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
 /// prevents cooperating processes from racing; it is NOT user authentication.
-struct Lease {
+pub(super) struct Lease {
     _file: File,
 }
 
@@ -177,7 +177,7 @@ pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
         Err(err) => Err(err.into()),
     }
 }
-fn lease(dir: &Path) -> Result<Lease> {
+pub(super) fn lease(dir: &Path) -> Result<Lease> {
     lease_with_create(dir, true)
 }
 fn lease_with_create(dir: &Path, create: bool) -> Result<Lease> {
@@ -320,7 +320,13 @@ pub(super) fn sync_published_parent(parent: &Path) -> Result<()> {
     Ok(())
 }
 
+const BUNDLE_RESTORE_STAGING: &str = ".bundle-restore-";
 fn ensure_new_db(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name().to_string_lossy().starts_with(BUNDLE_RESTORE_STAGING) {
+            return Err(StoreError::HistorySnapshotBlocked);
+        }
+    }
     if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
     if validate_db_files(dir)? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
@@ -945,22 +951,53 @@ impl Instance {
     }
     /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
+    /// Read metadata and verify candidate blobs in one transaction under a
+    /// cooperative offline lease. No output file, payload export or authority.
+    pub async fn backup_content_preflight(
+        dir: &Path,
+        uid: u32,
+        limits: crate::CasAuditLimits,
+    ) -> Result<crate::BackupContentPreflight> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            let mut sqlite = crate::backup_inventory::inventory(&mut tx, version).await?;
+            if crate::physical_cas::cas_layout_present(dir)? { sqlite.fixture_blocked = true; }
+            integrity_on(&mut tx).await?;
+            let set = crate::backup_content::candidates(&mut tx, uid, limits).await?;
+            let (verified_blobs, missing_blobs, corrupt_blobs) =
+                crate::physical_cas::verify_backup_candidates(dir, &set.blobs)?;
+            tx.commit().await?;
+            Ok(crate::BackupContentPreflight {
+                sqlite, candidate_refs: set.candidates, excluded_refs: set.excluded,
+                unique_blobs: set.blobs.len(), expected_bytes: set.bytes,
+                verified_blobs, missing_blobs, corrupt_blobs,
+            })
+        }.await;
+        pool.close().await;
+        result
+    }
     pub async fn backup(&self, destination: &Path) -> Result<()> {
-        // Even if the DB is temporarily missing, do not allow reserved names
-        // in the instance directory as backup destinations.
+        self.export_fixture_snapshot(destination).await.map(|_| ())
+    }
+    /// Export a validated, standalone synthetic fixture and exact receipt.
+    pub async fn export_fixture_snapshot(&self, destination: &Path) -> Result<FixtureSnapshotReceipt> {
         let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
         if fs::canonicalize(parent)? == fs::canonicalize(&self.directory)? {
             return Err(StoreError::UnsafePath);
         }
-        // Use the same nonblocking lease in the destination directory: a
-        // restore or another cooperating writer cannot race publication.
         let _destination_lease = lease(parent)?;
         if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(parent)? {
             return Err(StoreError::HistorySnapshotBlocked);
         }
-        prepare_snapshot(&self.pool, destination, false)
-            .await?
-            .publish(destination)
+        let prepared = prepare_snapshot(&self.pool, destination, false).await?;
+        let receipt = receipt_from_seal(prepared.schema, &seal_source(prepared.temporary.as_ref())?);
+        prepared.publish(destination)?;
+        Ok(receipt)
     }
     pub async fn close(self) {
         self.pool.close().await;
@@ -999,7 +1036,334 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// An integrity comparison for trusted local test fixtures. Not authentication,
+/// encryption, permission to copy user data, or proof of provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixtureSnapshotReceipt {
+    pub schema: i64,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+fn receipt_from_seal(schema: i64, seal: &SourceSeal) -> FixtureSnapshotReceipt {
+    FixtureSnapshotReceipt { schema, bytes: seal.stamp.len, sha256: seal.digest }
+}
+
+fn trusted_fixture_source_lease(source: &Path) -> Result<Lease> {
+    let parent = source.parent().ok_or(StoreError::UnsafePath)?;
+    let source_lease = lease(parent)?;
+    if crate::physical_cas::cas_layout_present(parent)? {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    if !regular_if_exists(source)? {
+        return Err(StoreError::MissingDatabase);
+    }
+    Ok(source_lease)
+}
+
+/// Review a trusted standalone fixture under its directory lease, without
+/// altering its SQLite content or creating a restore destination.
+pub async fn review_fixture_snapshot(source: &Path) -> Result<FixtureSnapshotReceipt> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    review_fixture_snapshot_leased(source).await
+}
+
+async fn review_fixture_snapshot_leased(source: &Path) -> Result<FixtureSnapshotReceipt> {
+    let seal = seal_source(source)?;
+    let pool = connect(source, true).await?;
+    let result = async {
+        fixture_snapshot_guard(&pool).await?;
+        integrity(&pool).await?;
+        schema_version(&pool).await
+    }.await;
+    pool.close().await;
+    let schema = result?;
+    verify_source(source, &seal)?;
+    Ok(receipt_from_seal(schema, &seal))
+}
+
+fn read_standalone_lab_file(source: &Path, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    require_no_companions(source)?;
+    let before = source_stamp(&fs::symlink_metadata(source)?)?;
+    let len = usize::try_from(before.len).ok().filter(|n| *n <= max)
+        .ok_or(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Limit))?;
+    let mut file = File::open(source)?;
+    if source_stamp(&file.metadata()?)? != before { return Err(StoreError::SourceChanged); }
+    let mut bytes = zeroize::Zeroizing::new(vec![0; len]);
+    file.read_exact(&mut bytes[..])?;
+    if file.read(&mut [0])? != 0 || source_stamp(&file.metadata()?)? != before
+        || source_stamp(&fs::symlink_metadata(source)?)? != before
+    {
+        return Err(StoreError::SourceChanged);
+    }
+    require_no_companions(source)?;
+    Ok(bytes)
+}
+
+/// Encrypt an already existing, reviewed non-sensitive fixture. No plaintext
+/// file is created by this operation. Real instance storage stays blocked.
+pub async fn seal_reviewed_fixture_file(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
+) -> Result<()> {
+    seal_reviewed_fixture_using(source, destination, expected,
+        |bytes| crate::seal_lab_backup(key, bytes, &[]).map_err(StoreError::BackupEnvelope)).await
+}
+
+/// As for the explicit-key fixture writer, but use the vault's active
+/// generation and store its authenticated selector in the envelope.
+pub async fn seal_versioned_fixture_file(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt, vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    seal_reviewed_fixture_using(source, destination, expected,
+        |bytes| crate::seal_versioned_lab_backup(vault, bytes, &[])).await
+}
+
+async fn seal_reviewed_fixture_using(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt,
+    seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let source_dir = source.parent().ok_or(StoreError::UnsafePath)?;
+    let destination_dir = destination.parent().ok_or(StoreError::UnsafePath)?;
+    if fs::canonicalize(source_dir)? == fs::canonicalize(destination_dir)? {
+        return Err(StoreError::UnsafePath);
+    }
+    let _destination_lease = lease(destination_dir)?;
+    if crate::physical_cas::cas_layout_present(destination_dir)? {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    require_no_companions(destination)?;
+    // Bound the file before the SQLite review and compare exactly what will
+    // be encrypted to the same receipt, not a separately opened copy.
+    let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES)?;
+    let actual_digest: [u8; 32] = Sha256::digest(&bytes[..]).into();
+    if actual_digest != expected.sha256 || bytes.len() as u64 != expected.bytes
+        || review_fixture_snapshot_leased(source).await? != expected
+    {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+    let sealed = seal(&bytes)?;
+    publish_encrypted_fixture(destination, destination_dir, &sealed)
+}
+
+fn publish_encrypted_fixture(destination: &Path, destination_dir: &Path, sealed: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut pending = tempfile::NamedTempFile::new_in(destination_dir)?;
+    pending.write_all(sealed)?;
+    pending.as_file().sync_all()?;
+    require_no_companions(destination)?;
+    pending.persist_noclobber(destination).map_err(|error| error.error)?;
+    sync_published_parent(destination_dir)
+}
+
+/// Summary of the assembled fixture, not evidence of restoration authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabBundleReceipt {
+    pub sqlite: FixtureSnapshotReceipt,
+    pub blobs: usize,
+    pub blob_bytes: u64,
+}
+
+// A matching inventory of names and columns is not proof that the schema
+// has the original constraints or trigger/view definitions. Compare the
+// SQL itself with a fresh in-memory application of our ordered registry.
+async fn verify_fixture_bundle_schema(conn: &mut SqliteConnection) -> Result<()> {
+    type SchemaEntry = (String, String, String, Option<String>);
+    const SCHEMA_SQL: &str =
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name LIMIT ?";
+    let reference = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(true))
+        .await?;
+    let expected = async {
+        initialize_schema(&reference).await?;
+        let entries = sqlx::query_as::<_, SchemaEntry>(SCHEMA_SQL)
+            .bind(4097_i64)
+            .fetch_all(&reference)
+            .await?;
+        if entries.len() > 4096 {
+            return Err(StoreError::BackupInventoryUnavailable);
+        }
+        Ok::<_, StoreError>(entries)
+    }
+    .await;
+    reference.close().await;
+    let expected = expected?;
+    let actual = sqlx::query_as::<_, SchemaEntry>(SCHEMA_SQL)
+        .bind((expected.len() + 1) as i64)
+        .fetch_all(conn)
+        .await?;
+    if actual != expected {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    Ok(())
+}
+
+async fn inspect_fixture_bundle(
+    pool: &SqlitePool, uid: u32,
+) -> Result<crate::backup_content::CandidateSet> {
+    let mut tx = pool.begin().await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+    if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+    verify_fixture_bundle_schema(&mut tx).await?;
+    let report = crate::backup_inventory::inventory(&mut tx, version).await?;
+    if report.sqlite_allocated_bytes > crate::MAX_LAB_BACKUP_BYTES as u64 {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Limit));
+    }
+
+    // Only the explicit synthetic fixture profile is allowed. No application
+    // history, leases, provider data, attachments, settings or tombstones.
+    if report.tables.iter().any(|table| table.rows != 0 && !matches!(
+        table.table, "scope" | "product_preference" | "local_owner" |
+        "owner_workspace" | "cas_blob" | "cas_ref"
+    )) {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    let supported: i64 = sqlx::query_scalar(
+        "SELECT
+           (SELECT count(*)=1 FROM scope WHERE kind=0 AND id='global')
+           AND (SELECT count(*)=1 FROM scope)
+           AND (SELECT count(*)=1 FROM product_preference WHERE singleton=1 AND autostart_requested=0)
+           AND (SELECT count(*)=1 FROM local_owner WHERE owner_id='backup-fixture' AND linux_uid=?)
+           AND (SELECT count(*)=1 FROM owner_workspace WHERE owner_id='backup-fixture' AND workspace_id='fixture-workspace' AND retired=0)
+           AND (SELECT count(*)=1 FROM owner_workspace)
+           AND NOT EXISTS(SELECT 1 FROM cas_ref WHERE owner_id<>'backup-fixture' OR scope_kind<>1 OR scope_id<>'fixture-workspace' OR namespace<>'artifact' OR deleted_ms IS NOT NULL OR pinned<>0)"
+    ).bind(i64::from(uid)).fetch_one(&mut *tx).await?;
+    if supported != 1 { return Err(StoreError::HistorySnapshotBlocked); }
+
+    integrity_on(&mut tx).await?;
+    let set = crate::backup_content::candidates(&mut tx, uid, crate::CasAuditLimits {
+        max_entries: crate::MAX_LAB_BACKUP_BLOBS,
+        max_verify_bytes: crate::MAX_LAB_BACKUP_BYTES as u64,
+    }).await?;
+    let stored = report.tables.iter().find(|table| table.table == "cas_blob").ok_or(StoreError::Integrity)?.rows;
+    if set.excluded > 0 || set.blobs.is_empty() || stored != set.blobs.len() as u64 {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    let framing = (12 + set.blobs.len() * 36) as u64;
+    if report.sqlite_allocated_bytes.checked_add(set.bytes).and_then(|n| n.checked_add(framing))
+        .is_none_or(|n| n > crate::MAX_LAB_BACKUP_BYTES as u64)
+    {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Limit));
+    }
+    tx.commit().await?;
+    Ok(set)
+}
+
+/// Seal the standalone SQLite snapshot and exactly its verified synthetic
+/// CAS objects from one cooperatively leased offline instance. Explicit test
+/// profile only: never use this path for real product data.
+pub async fn export_versioned_fixture_bundle(
+    directory: &Path, destination: &Path, uid: u32, vault: &dyn crate::LabBackupVault,
+) -> Result<LabBundleReceipt> {
+    let _source_lease = lease(directory)?;
+    if !validate_db_files(directory)? { return Err(StoreError::MissingDatabase); }
+    let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
+    if destination.extension().is_none_or(|ext| ext != "sealed") {
+        return Err(StoreError::UnsafePath);
+    }
+    let canonical_source = fs::canonicalize(directory)?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    if canonical_parent.starts_with(&canonical_source) { return Err(StoreError::UnsafePath); }
+    let _destination_lease = lease(parent)?;
+    if crate::physical_cas::cas_layout_present(parent)? || validate_db_files(parent)? {
+        return Err(StoreError::UnsafePath);
+    }
+    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    require_no_companions(destination)?;
+
+    // The test SQLite snapshot briefly exists in an owned private directory.
+    // Product export will need a separate non-persistent plaintext strategy.
+    let staging = tempfile::Builder::new().prefix(".bundle-fixture-").tempdir_in(parent)?;
+    private_staging(staging.path())?;
+    let temp = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
+    let staged: &Path = temp.as_ref();
+    let path_name = staged.to_str().ok_or(StoreError::UnsafePath)?;
+    let source = connect(&directory.join(DATABASE), true).await?;
+    let capture = async {
+        let candidates = inspect_fixture_bundle(&source, uid).await?;
+        sqlx::query("VACUUM INTO ?").bind(path_name).execute(&source).await?;
+        Ok::<_, StoreError>(candidates)
+    }.await;
+    source.close().await;
+    let expected = capture?;
+
+    let snapshot = connect(staged, true).await?;
+    let from_snapshot = inspect_fixture_bundle(&snapshot, uid).await;
+    snapshot.close().await;
+    if from_snapshot? != expected { return Err(StoreError::SourceChanged); }
+    let sqlite = read_standalone_lab_file(staged, crate::MAX_LAB_BACKUP_BYTES)?;
+    drop(temp);
+    staging.close()?;
+
+    let blobs = crate::physical_cas::read_backup_candidates(directory, &expected.blobs)?;
+    let refs: Vec<_> = blobs.iter().map(|bytes| bytes.as_slice()).collect();
+    let sealed = crate::seal_versioned_lab_backup(vault, &sqlite, &refs)?;
+    let archive = crate::open_versioned_lab_backup(vault, &sealed)?;
+    let output = describe_bundle(&archive)?;
+    if output.sqlite.sha256 != <[u8;32]>::from(Sha256::digest(&sqlite[..]))
+        || !archive.blobs().map(|(hash, data)| (*hash, data.len() as u64))
+            .eq(expected.blobs.iter().map(|blob| (blob.hash, blob.bytes)))
+    {
+        return Err(StoreError::Integrity);
+    }
+    publish_encrypted_fixture(destination, parent, &sealed)?;
+    Ok(output)
+}
+
+fn describe_bundle(archive: &crate::OpenedLabBackup) -> Result<LabBundleReceipt> {
+    let mut blob_bytes = 0u64;
+    for (_, blob) in archive.blobs() {
+        blob_bytes = blob_bytes.checked_add(blob.len() as u64).ok_or(StoreError::Integrity)?;
+    }
+    Ok(LabBundleReceipt {
+        sqlite: FixtureSnapshotReceipt {
+            schema: i64::from(archive.schema()), bytes: archive.sqlite_bytes().len() as u64,
+            sha256: Sha256::digest(archive.sqlite_bytes()).into(),
+        },
+        blobs: archive.blobs().len(),
+        blob_bytes,
+    })
+}
+
+/// Authenticate a fixture bundle without extracting or opening any SQLite.
+/// This is a byte-level description, not a restore or a compatibility check.
+pub fn review_versioned_fixture_bundle(source: &Path, vault: &dyn crate::LabBackupVault) -> Result<LabBundleReceipt> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let archive = crate::open_versioned_lab_backup(vault, &bytes)?;
+    if archive.blobs().len() == 0 { return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload)); }
+    describe_bundle(&archive)
+}
+
+/// Authenticate a sealed SQLite-only fixture and return the receipt without
+/// writing or opening its plaintext as a database. Not a restore command.
+pub fn review_sealed_fixture_file(source: &Path, key: &crate::BackupLabKey) -> Result<FixtureSnapshotReceipt> {
+    review_sealed_fixture_using(source, |bytes| crate::open_lab_backup(key, bytes).map_err(StoreError::BackupEnvelope))
+}
+
+pub fn review_versioned_fixture_file(
+    source: &Path, vault: &dyn crate::LabBackupVault,
+) -> Result<FixtureSnapshotReceipt> {
+    review_sealed_fixture_using(source, |bytes| crate::open_versioned_lab_backup(vault, bytes))
+}
+
+fn review_sealed_fixture_using(
+    source: &Path, open: impl FnOnce(&[u8]) -> Result<crate::OpenedLabBackup>,
+) -> Result<FixtureSnapshotReceipt> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let opened = open(&bytes)?;
+    if opened.blobs().len() != 0 { return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload)); }
+    Ok(FixtureSnapshotReceipt {
+        schema: i64::from(opened.schema()), bytes: opened.sqlite_bytes().len() as u64,
+        sha256: Sha256::digest(opened.sqlite_bytes()).into(),
+    })
+}
+
 struct PreparedSnapshot {
+    schema: i64,
     // Drop the temporary file before its owned directory on error.
     temporary: tempfile::TempPath,
     _staging: tempfile::TempDir,
@@ -1009,105 +1373,90 @@ impl PreparedSnapshot {
         let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
         private_directory(parent)?;
         require_no_companions(destination)?;
-        self.temporary
-            .persist_noclobber(destination)
-            .map_err(|error| error.error)?;
+        self.temporary.persist_noclobber(destination).map_err(|error| error.error)?;
         sync_published_parent(parent)
     }
 }
 
-async fn prepare_snapshot(
-    pool: &SqlitePool,
-    destination: &Path,
-    revoke_grants: bool,
-) -> Result<PreparedSnapshot> {
+async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<PreparedSnapshot> {
     fixture_snapshot_guard(pool).await?;
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
-    if regular_if_exists(destination)? {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
-    }
+    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
     require_no_companions(destination)?;
     // Keep SQLite's temporary main file and any rollback/WAL companions inside
     // a dedicated directory. RAII cleanup owns only this newly created staging
     // directory, never files adjacent to the final backup name.
-    let staging = tempfile::Builder::new()
-        .prefix(".snapshot-")
-        .tempdir_in(parent)?;
+    let staging = tempfile::Builder::new().prefix(".snapshot-").tempdir_in(parent)?;
     private_staging(staging.path())?;
     let temporary = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
     let path: &Path = temporary.as_ref();
     let name = path.to_str().ok_or(StoreError::UnsafePath)?;
     // The target is an empty temporary file. VACUUM INTO produces a transactionally
     // consistent snapshot including committed WAL data. Do not copy DB/WAL separately.
-    sqlx::query("VACUUM INTO ?")
-        .bind(name)
-        .execute(pool)
-        .await?;
+    sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
     // Restoring an old snapshot must not silently reactivate grants or pending work.
     // Modify only the unpublished temporary copy, with rollback journal mode.
-    if revoke_grants {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Delete)
-            .synchronous(SqliteSynchronous::Full);
-        let restored = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let result = async {
-            fixture_snapshot_guard(&restored).await?;
-            integrity(&restored).await?;
-            let version = schema_version(&restored).await?;
-            let mut tx = restored.begin().await?;
-            let exhausted: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted') AND last_seq=9223372036854775807)").fetch_one(&mut *tx).await?;
-            if exhausted != 0 { return Err(StoreError::Integrity); }
-            let inserted = sqlx::query(include_str!("../queries/restore_interrupt_events.sql")).execute(&mut *tx).await?;
-            let updated = sqlx::query(include_str!("../queries/restore_interrupt_runs.sql")).execute(&mut *tx).await?;
-            if inserted.rows_affected() != updated.rows_affected() { return Err(StoreError::Integrity); }
-            if version >= 2 {
-                sqlx::query("UPDATE product_preference SET autostart_requested=0 WHERE singleton=1").execute(&mut *tx).await?;
+    if revoke_grants { quarantine_fixture(path).await?; }
+    verify_prepared_fixture(temporary, staging).await
+}
+
+async fn quarantine_fixture(path: &Path) -> Result<()> {
+    let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
+        .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
+    let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    let result = async {
+        fixture_snapshot_guard(&restored).await?;
+        integrity(&restored).await?;
+        let version = schema_version(&restored).await?;
+        let mut tx = restored.begin().await?;
+        let exhausted: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted') AND last_seq=9223372036854775807)").fetch_one(&mut *tx).await?;
+        if exhausted != 0 { return Err(StoreError::Integrity); }
+        let inserted = sqlx::query(include_str!("../queries/restore_interrupt_events.sql")).execute(&mut *tx).await?;
+        let updated = sqlx::query(include_str!("../queries/restore_interrupt_runs.sql")).execute(&mut *tx).await?;
+        if inserted.rows_affected() != updated.rows_affected() { return Err(StoreError::Integrity); }
+        if version >= 2 {
+            sqlx::query("UPDATE product_preference SET autostart_requested=0 WHERE singleton=1").execute(&mut *tx).await?;
+        }
+        if version >= 4 {
+            sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
+        }
+        if version >= 13 {
+            sqlx::query(include_str!("../queries/restore_check_jobs_v13.sql")).execute(&mut *tx).await?;
+        } else if version >= 5 {
+            sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
+        }
+        let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
+        if pending != 0 { return Err(StoreError::Integrity); }
+        for (minimum, query) in [
+            (2, "SELECT EXISTS(SELECT 1 FROM product_preference WHERE autostart_requested<>0)"),
+            (4, "SELECT EXISTS(SELECT 1 FROM replay_grant WHERE revoked<>1)"),
+            (5, "SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE state IN ('queued','running'))"),
+        ] {
+            if version >= minimum {
+                let pending: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
+                if pending != 0 { return Err(StoreError::Integrity); }
             }
-            if version >= 4 {
-                sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
-            }
-            if version >= 5 {
-                let restore_sql = if version >= 13 {
-                    include_str!("../queries/restore_check_jobs_v13.sql")
-                } else {
-                    include_str!("../queries/restore_check_jobs.sql")
-                };
-                sqlx::query(restore_sql).execute(&mut *tx).await?;
-            }
-            let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
-            if pending != 0 { return Err(StoreError::Integrity); }
-            for (minimum, query) in [
-                (2, "SELECT EXISTS(SELECT 1 FROM product_preference WHERE autostart_requested<>0)"),
-                (4, "SELECT EXISTS(SELECT 1 FROM replay_grant WHERE revoked<>1)"),
-                (5, "SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE state IN ('queued','running'))"),
-            ] {
-                if version >= minimum {
-                    let pending: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
-                    if pending != 0 { return Err(StoreError::Integrity); }
-                }
-            }
-            tx.commit().await?;
-            Ok::<(), StoreError>(())
-        }.await;
-        restored.close().await;
-        result?;
-    }
+        }
+        tx.commit().await?;
+        Ok::<(), StoreError>(())
+    }.await;
+    restored.close().await;
+    result
+}
+
+async fn verify_prepared_fixture(
+    temporary: tempfile::TempPath, staging: tempfile::TempDir,
+) -> Result<PreparedSnapshot> {
+    let path: &Path = temporary.as_ref();
     let check = connect(path, true).await?;
     let result = async {
         fixture_snapshot_guard(&check).await?;
         integrity(&check).await?;
-        Ok::<(), StoreError>(())
-    }
-    .await;
+        schema_version(&check).await
+    }.await;
     check.close().await;
-    result?;
+    let schema = result?;
     // All SQLite pools are closed before publication. A surviving companion
     // or unknown file means the copy is not proven standalone.
     require_no_companions(path)?;
@@ -1115,43 +1464,210 @@ async fn prepare_snapshot(
     if entries.next().transpose()?.is_none() || entries.next().transpose()?.is_some() {
         return Err(StoreError::Integrity);
     }
-    if !regular_if_exists(path)? {
-        return Err(StoreError::Integrity);
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?
-        .sync_all()?;
-    Ok(PreparedSnapshot {
-        temporary,
-        _staging: staging,
-    })
+    if !regular_if_exists(path)? { return Err(StoreError::Integrity); }
+    OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
+    Ok(PreparedSnapshot { schema, temporary, _staging: staging })
 }
 
 /// Restore only into an empty, private, leased directory; never replace a DB.
 /// Source must be a trusted standalone snapshot; no untrusted import API.
 pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
+    restore_fixture(source, dir, None).await
+}
+
+/// As for restore_new, with an explicit receipt and a dedicated target directory.
+/// A mismatch never publishes a candidate or changes the original fixture.
+pub async fn restore_reviewed_fixture(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt,
+) -> Result<()> {
+    restore_fixture(source, dir, Some(expected)).await
+}
+
+/// Authenticate a previously reviewed, SQLite-only test fixture and restore it
+/// to an empty isolated instance. Plaintext is staged only after authentication
+/// and exact receipt comparison; it is rechecked and quarantined before publication.
+pub async fn restore_sealed_fixture_file(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
+) -> Result<()> {
+    restore_sealed_fixture_using(source, dir, expected,
+        |bytes| crate::open_lab_backup(key, bytes).map_err(StoreError::BackupEnvelope)).await
+}
+
+pub async fn restore_versioned_fixture_file(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt, vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    restore_sealed_fixture_using(source, dir, expected,
+        |bytes| crate::open_versioned_lab_backup(vault, bytes)).await
+}
+
+/// Restore a previously reviewed SQLite/CAS fixture to a private, empty
+/// instance. SQLite is the activation marker: CAS is verified, installed
+/// and synced first, and a cooperating reader can never open half a bundle.
+pub async fn restore_versioned_fixture_bundle(
+    source: &Path,
+    dir: &Path,
+    expected: LabBundleReceipt,
+    uid: u32,
+    vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    use std::io::Write;
+
+    let _target_lease = lease(dir)?;
+    ensure_new_db(dir)?;
+    require_isolated_bundle_target(dir, None)?;
+    let parent = source.parent().ok_or(StoreError::UnsafePath)?;
+    let target = fs::canonicalize(dir)?;
+    let origin = fs::canonicalize(parent)?;
+    if target.starts_with(&origin) || origin.starts_with(&target) {
+        return Err(StoreError::UnsafePath);
+    }
+
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let encrypted = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let archive = crate::open_versioned_lab_backup(vault, &encrypted)?;
+    if archive.blobs().len() == 0 {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload));
+    }
+    if describe_bundle(&archive)? != expected {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(BUNDLE_RESTORE_STAGING)
+        .tempdir_in(dir)?;
+    private_staging(staging.path())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
+    temporary.write_all(archive.sqlite_bytes())?;
+    temporary.as_file().sync_all()?;
+    let temporary = temporary.into_temp_path();
+    let path: &Path = temporary.as_ref();
+    let seal = seal_source(path)?;
+    if seal.digest != expected.sqlite.sha256 || seal.stamp.len != expected.sqlite.bytes {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    // Authentication alone does not permit importing live history or
+    // authority. Verify the same exact synthetic profile as at export.
+    let pool = connect(path, true).await?;
+    let checked = inspect_fixture_bundle(&pool, uid).await;
+    pool.close().await;
+    let checked = checked?;
+    verify_source(path, &seal)?;
+    if !archive.blobs().map(|(digest, blob)| (*digest, blob.len() as u64))
+        .eq(checked.blobs.iter().map(|blob| (blob.hash, blob.bytes)))
+    {
+        return Err(StoreError::CasContentMismatch);
+    }
+    crate::physical_cas::stage_fixture_bundle_objects(staging.path(), &archive)?;
+    drop(archive);
+    let unchanged = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    if unchanged[..] != encrypted[..] {
+        return Err(StoreError::SourceChanged);
+    }
+    require_isolated_bundle_target(dir, Some(staging.path()))?;
+    require_no_companions(&dir.join(DATABASE))?;
+
+    // Once installation starts, leave an incomplete CAS in place on error.
+    // New/open cannot activate it without the DB marker, nor can a retry
+    // overwrite it. A post-publication sync error remains ambiguous.
+    crate::physical_cas::publish_fixture_bundle_objects(staging.path(), dir)?;
+    PreparedSnapshot { schema: expected.sqlite.schema, temporary, _staging: staging }
+        .publish(&dir.join(DATABASE))
+}
+
+fn require_isolated_bundle_target(dir: &Path, staging: Option<&Path>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != "instance.lock" && staging.is_none_or(|path| entry.path() != path) {
+            return Err(StoreError::UnsafePath);
+        }
+    }
+    Ok(())
+}
+
+async fn restore_sealed_fixture_using(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt,
+    open: impl FnOnce(&[u8]) -> Result<crate::OpenedLabBackup>,
+) -> Result<()> {
+    use std::io::Write;
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
+    let source_dir = source.parent().ok_or(StoreError::UnsafePath)?;
+    if fs::canonicalize(source_dir)? == fs::canonicalize(dir)? {
+        return Err(StoreError::UnsafePath);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != "instance.lock" { return Err(StoreError::UnsafePath); }
+    }
+
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let encrypted = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let opened = open(&encrypted)?;
+    if opened.blobs().len() != 0 {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload));
+    }
+    let digest: [u8; 32] = Sha256::digest(opened.sqlite_bytes()).into();
+    if expected.schema != i64::from(opened.schema()) || expected.bytes != opened.sqlite_bytes().len() as u64
+        || expected.sha256 != digest
+    {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    let staging = tempfile::Builder::new().prefix(".sealed-restore-").tempdir_in(dir)?;
+    private_staging(staging.path())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
+    temporary.write_all(opened.sqlite_bytes())?;
+    temporary.as_file().sync_all()?;
+    drop(opened);
+    let temporary = temporary.into_temp_path();
+    let path: &Path = temporary.as_ref();
+
+    // A holder of the encryption key can encrypt arbitrary bytes. Never
+    // treat valid AEAD as permission to import history, CAS or live authority.
+    let actual = review_fixture_snapshot_leased(path).await?;
+    if actual != expected { return Err(StoreError::SnapshotReceiptMismatch); }
+    quarantine_fixture(path).await?;
+    let prepared = verify_prepared_fixture(temporary, staging).await?;
+    if prepared.schema != expected.schema { return Err(StoreError::SnapshotReceiptMismatch); }
+    let current = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    if current[..] != encrypted[..] { return Err(StoreError::SourceChanged); }
+    prepared.publish(&dir.join(DATABASE))
+}
+
+async fn restore_fixture(
+    source: &Path, dir: &Path, expected: Option<FixtureSnapshotReceipt>,
+) -> Result<()> {
+    let _lease = lease(dir)?;
+    ensure_new_db(dir)?;
+    if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
     let source_parent = source.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(source_parent)?;
     if fs::canonicalize(source_parent)? == fs::canonicalize(dir)? {
         return Err(StoreError::UnsafePath);
     }
-    let _source_lease = lease(source_parent)?;
-    if crate::physical_cas::cas_layout_present(source_parent)? { return Err(StoreError::HistorySnapshotBlocked); }
-    if !regular_if_exists(source)? {
-        return Err(StoreError::MissingDatabase);
+    if expected.is_some() {
+        for entry in fs::read_dir(dir)? {
+            if entry?.file_name() != "instance.lock" {
+                return Err(StoreError::UnsafePath);
+            }
+        }
     }
+    let _source_lease = trusted_fixture_source_lease(source)?;
     let seal = seal_source(source)?;
+    if expected.is_some_and(|receipt| receipt.bytes != seal.stamp.len || receipt.sha256 != seal.digest) {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
     let source_pool = connect(source, true).await?;
     let destination = dir.join(DATABASE);
     let result = async {
+        if let Some(expected) = expected {
+            if schema_version(&source_pool).await? != expected.schema {
+                return Err(StoreError::SnapshotReceiptMismatch);
+            }
+        }
         integrity(&source_pool).await?;
         prepare_snapshot(&source_pool, &destination, true).await
-    }
-    .await;
+    }.await;
     source_pool.close().await;
     let prepared = result?;
     // Verify the source again only after SQLite has released its handles.
