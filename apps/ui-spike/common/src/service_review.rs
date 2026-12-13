@@ -563,6 +563,8 @@ impl View{
         Panel::Models=>self.model_catalog.as_ref(),
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        Panel::Providers if self.db.is_some()=>Some(self.db.as_ref()?.path()),
         #[cfg(all(target_os="linux",feature="project-scheduler"))]
         Panel::Jobs=>Some(self.schedule.as_ref()?.path()),
         Panel::Browser=>Some(self.browser.as_ref()?.path()),
@@ -1302,7 +1304,7 @@ mod tests{
         let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing config");};
         let mut v=View::default();v.configure_db(config);
-        assert!(v.action(Panel::Providers,Command::Read).is_none());
+        assert!(v.action(Panel::Providers,Command::Read).is_some());
         assert!(v.action(Panel::Providers,Command::DbSessions).is_some());
         assert!(v.action(Panel::Providers,Command::Apply).is_none());
         let id=ai_domain::SessionId::parse("s").map_err(|_|io::Error::other("session ID"))?;

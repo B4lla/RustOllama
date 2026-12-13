@@ -180,15 +180,19 @@ name = "ai-persistence"
 version = "0.0.52"
 dependencies = [
  "ai-domain",
+ "ai-gguf-format",
  "ai-performance",
+ "ai-provider-gateway",
  "ai-tool-broker",
  "fs2",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
