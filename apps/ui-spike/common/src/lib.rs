@@ -18,6 +18,8 @@ mod model_inventory;
 mod service_review;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod provider_auth_view;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+mod product_credentials_view;
 mod browser_review;
 mod planning_review;
 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1313,7 +1315,11 @@ pub fn model_from_args() -> io::Result<Model> {
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, provider_auth_dir) = provider_auth_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if product_credentials_dir.is_some()&&provider_auth_dir.is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"choose credential inventory or authentication intent endpoint"));}
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1344,6 +1350,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if let Some(dir)=provider_auth_dir{model.service_review.configure_auth(dir);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
