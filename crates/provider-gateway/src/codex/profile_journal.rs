@@ -129,6 +129,7 @@ struct SwitchRecord {
 struct State {
     profiles: BTreeMap<Key, Profile>,
     registration_pending: BTreeMap<Key, String>,
+    registration_receipts: BTreeMap<Key, String>,
     switches: BTreeMap<String, SwitchRecord>,
     evidence: BTreeSet<String>,
     runs: BTreeSet<String>,
@@ -186,6 +187,7 @@ impl State {
                 if matches!(&e.change, Change::StageRegistration { .. }) {
                     p.status = Status::RegistrationPending;
                     self.registration_pending.insert(key.clone(), e.evidence.clone());
+                    self.registration_receipts.insert(key.clone(), e.evidence.clone());
                 } else {
                     p.status = Status::Ready; p.hold = None;
                 }
@@ -543,6 +545,16 @@ impl Journal {
     }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?; Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
+    }
+    /// Exact stage receipt retained across activation and journal replay.
+    /// A legacy Register entry deliberately has no central staged receipt.
+    /// Caller must still compare the independent central record and fresh
+    /// native identity; this is not a grant or an activation operation.
+    pub fn published_registration_receipt(&self, store: &mut impl AnchorStore, account: &AccountKey)
+        -> Result<Option<EvidenceId>, Error> {
+        self.require_published(store)?;
+        self.state.registration_receipts.get(&Key::from(account))
+            .map(|s| EvidenceId::parse(s).map_err(|_| Error::Integrity)).transpose()
     }
     /// Owner-scoped, bounded public metadata. Never expose native identity,
     /// profile path/hash, credentials, or another owner's account IDs.

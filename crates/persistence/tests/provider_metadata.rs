@@ -198,3 +198,14 @@ async fn native_account_publication_uses_shared_instance_without_second_lease()-
     let db=std::sync::Arc::try_unwrap(db).map_err(|_|StoreError::Integrity)?;
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn native_registration_directory_blocks_fixture_backup_even_before_epoch_exists()->TestResult{
+    let (dir,db)=fixture().await?;
+    std::fs::create_dir(dir.path().join(ai_persistence::NATIVE_REGISTRY_DIR))?;
+    let target=tempfile::tempdir()?;
+    assert!(db.backup(&target.path().join("fixture.sqlite")).await.is_err());
+    db.close().await;
+    assert!(Instance::backup_preflight(dir.path()).await?.fixture_blocked);
+    Ok(())
+}

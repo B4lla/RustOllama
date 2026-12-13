@@ -468,7 +468,8 @@ impl Instance {
         &mut self,
         candidate: &mut Instance,
     ) -> Result<RestoreAudit> {
-        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(&candidate.directory)? {
+        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(&candidate.directory)?
+            || crate::storage::native_registry_present(&self.directory)? || crate::storage::native_registry_present(&candidate.directory)? {
             return Err(StoreError::RestoreAuditUnavailable);
         }
         let authority = inventory(self).await?;

@@ -29,3 +29,7 @@ F18's attach_credential_host retains an Arc<Instance>, so requiring a second mut
 ## Product host drive and live broker admission
 
 Adds a library product launch/drive entrypoint accepting the already attached anchored F18 service and existing native host/registry. Preflight checks exact owner/project and actual broker availability; each requested effect rechecks the broker after independent terminal confirmation. Denial prevents initialization, login, browser, poll, native finish and publication; explicit cancel/abort remain available. Registry selection is freshly acquired only for publication; staging still uses the original linear native receipt. Bounded drive retains the endpoint on pause/error; never retries an effect or enables a suspended broker. Expired intents are discarded before prompting. The central registry implementation and final binary wiring remain separate; no claim that F18 alone proves login or entitlement. One policy regression source added, not executed.
+
+## Native registry recovery boundary
+
+Journal replay now retains exact StageRegistration evidence even after activation. Published lookup requires matching independent anchor; legacy Register entries have no staged receipt. Reserved native-provider-registry-v1 directory is excluded from all synthetic fixture snapshot/bundle paths and destination initialization, including malformed entries. Presence blocks fixture backup before any canonical epoch is published. This is not a production backup or automatic journal repair. One regression source added, not executed.
