@@ -4,6 +4,7 @@
 use super::{
     absence_store::{self, Identity, PoolBytes, ReservationPolicy, ReservationStatus, Store},
     cleanup::{self, OwnedGroup, ProcessClosed},
+    linux_launch::{self, LaunchSpec},
     stop_intent, StopBook,
 };
 use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route};
@@ -12,12 +13,13 @@ use ai_runtime_llamacpp::{
     rpc_supervisor::{Absence, Intent, Participant},
 };
 use std::path::Path;
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, process::Child};
 
 #[derive(Debug)]
 pub enum Error {
     Binding, Busy, Clock, Recovery, LaunchUncertain,
     Store(absence_store::Error), Cleanup(cleanup::Error), Stop(super::Error),
+    Launch(linux_launch::Error), Child(std::io::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,13 +38,24 @@ struct Active {
     phase: Phase,
     launch_fenced: bool,
     closed: Option<ProcessClosed>,
+    child: Option<Child>,
 }
 impl Active {
     fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
         if stop_intent(self.participant) != intent { return Err(Error::Binding); }
         if self.phase == Phase::ProcessClosed { return Ok(()); }
         self.phase = Phase::Stopping;
-        if !self.launch_fenced { return Err(Error::Recovery); }
+        if !self.launch_fenced {
+            // A bootstrap with unknown placement may still be outside the
+            // cgroup. Kill/reap the owned handle before sealing the group.
+            let child = self.child.as_mut().ok_or(Error::Recovery)?;
+            if child.try_wait().map_err(Error::Child)?.is_none() {
+                child.start_kill().map_err(Error::Child)?;
+                return Err(Error::Recovery);
+            }
+            self.child = None;
+            self.launch_fenced = true;
+        }
         self.group.seal(true).map_err(Error::Cleanup)?;
         self.group.request_kill().map_err(Error::Cleanup)
     }
@@ -107,6 +120,15 @@ impl Worker {
         group_path: &Path, containment_reviewed: bool, now: u64,
         launch: impl FnOnce(Participant, &Path) -> LaunchOutcome,
     ) -> Result<LaunchOutcome, Error> {
+        self.prepare_launch(participant, allocation, host_memory_pool, group_path, containment_reviewed, now)?;
+        let result = launch(participant, group_path);
+        self.finish_launch(result)
+    }
+
+    fn prepare_launch(
+        &mut self, participant: Participant, allocation: Vec<PoolBytes>, host_memory_pool: u64,
+        group_path: &Path, containment_reviewed: bool, now: u64,
+    ) -> Result<(), Error> {
         self.advance(now)?;
         if self.sealed || self.recovering { return Err(Error::Recovery); }
         if self.active.is_some() { return Err(Error::Busy); }
@@ -122,8 +144,11 @@ impl Worker {
         // Install uncertain ownership BEFORE invoking the host callback.
         // If it panics or reports uncertainty, the reservation is retained.
         self.active = Some(Active { participant, group, phase: Phase::LaunchUncertain,
-            launch_fenced: false, closed: None });
-        let result = launch(participant, group_path);
+            launch_fenced: false, closed: None, child: None });
+        Ok(())
+    }
+
+    fn finish_launch(&mut self, result: LaunchOutcome) -> Result<LaunchOutcome, Error> {
         let active = self.active.as_mut().ok_or(Error::Recovery)?;
         match result {
             LaunchOutcome::Started => {
@@ -137,6 +162,30 @@ impl Worker {
             LaunchOutcome::Uncertain => return Err(Error::LaunchUncertain),
         }
         Ok(result)
+    }
+
+    /// Concrete local Linux launch. Reserve and bind the group before
+    /// spawn. Keep the child handle before any await. The marker proves
+    /// bootstrap placement only, not runtime exec or protocol readiness.
+    /// Dropping this future leaves owned state requiring stop/reap.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_contained(
+        &mut self, participant: Participant, allocation: Vec<PoolBytes>, host_memory_pool: u64,
+        group_path: &Path, containment_reviewed: bool, now: u64, spec: &LaunchSpec,
+    ) -> Result<LaunchOutcome, Error> {
+        self.prepare_launch(participant, allocation, host_memory_pool, group_path, containment_reviewed, now)?;
+        let child = spec.spawn(group_path).map_err(Error::Launch)?;
+        let active = self.active.as_mut().ok_or(Error::Recovery)?;
+        active.child = Some(child);
+        let child = active.child.as_mut().ok_or(Error::Recovery)?;
+        if let Err(error) = linux_launch::joined(child).await {
+            let _ = child.start_kill();
+            active.phase = Phase::Stopping;
+            return Err(Error::Launch(error));
+        }
+        // No subsequent runtime code can start outside this group under
+        // the reviewed root-owned containment contract.
+        self.finish_launch(LaunchOutcome::Started)
     }
 
     /// Stop the exact owned execution. The acknowledgement covers the
@@ -153,6 +202,12 @@ impl Worker {
         if !confirmed || active.participant != participant || active.phase == Phase::Running {
             return Err(Error::Binding);
         }
+        if let Some(child) = &mut active.child {
+            if child.try_wait().map_err(Error::Child)?.is_none() {
+                return Err(Error::Recovery);
+            }
+            active.child = None;
+        }
         active.launch_fenced = true;
         active.request_stop(stop_intent(participant))
     }
@@ -160,7 +215,12 @@ impl Worker {
     pub fn tick(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         if let Some(active) = &mut self.active {
-            if now >= active.participant.expires_at || self.sealed || active.phase == Phase::Stopping {
+            let child_exited = match &mut active.child {
+                Some(child) => child.try_wait().map_err(Error::Child)?.is_some(),
+                None => false,
+            };
+            if child_exited || now >= active.participant.expires_at || self.sealed
+                || matches!(active.phase, Phase::Stopping | Phase::LaunchUncertain) {
                 active.request_stop(stop_intent(active.participant))?;
             }
         }
@@ -183,7 +243,7 @@ impl Worker {
         let identity = self.store.unresolved_group(participant).map_err(Error::Store)?
             .ok_or(Error::Recovery)?;
         let group = OwnedGroup::reopen_for_cleanup(identity, prior_launch_fenced).map_err(Error::Cleanup)?;
-        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None });
+        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None });
         Ok(())
     }
 
@@ -203,6 +263,10 @@ impl Worker {
         if active.phase == Phase::ProcessClosed { return Ok(()); }
         if active.phase != Phase::Stopping { return Err(Error::Binding); }
         active.request_stop(stop_intent(participant))?;
+        if let Some(child) = &mut active.child {
+            if child.try_wait().map_err(Error::Child)?.is_none() { return Err(Error::Recovery); }
+            active.child = None;
+        }
         let closed = active.group.retire().map_err(Error::Cleanup)?;
         active.closed = Some(closed);
         active.phase = Phase::ProcessClosed;

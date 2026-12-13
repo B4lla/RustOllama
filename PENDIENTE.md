@@ -514,3 +514,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 tombstones durables de challenges Stop del Worker gestionado, compartidos con publicación de ausencia; expectativa activa no se restaura. Pruebas escritas, no ejecutadas.
 
 - [x] F23 bootstrap Linux root-only con entrada previa del helper al cgroup, comprobación membership y exec sin privilegios mediante setpriv; pendiente conectar ownership Child y validar instalación/namespace/device/egress.
+
+- [x] F23 Worker::launch_contained conecta bootstrap Linux real al propietario de reservas, retiene Child antes de await y reapea antes de retiro; pendiente loop F01, readiness, aislamiento de red/GPU y aceptación física.

@@ -1,4 +1,5 @@
-//! Explicit one-shot diagnostics. No listeners, subprocesses or service installation.
+//! Explicit one-shot diagnostics and opt-in internal Linux runtime bootstrap.
+//! No listeners or service installation.
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(all(target_os = "linux", feature = "rpc-transport-host", feature = "credential-receipt-journal"))]
