@@ -17,6 +17,7 @@ pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const HISTORY_SOCKET_NAME: &str = "history-v1.sock";
 pub const PREFERENCES_SOCKET_NAME: &str = "preferences-v1.sock";
+pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -144,6 +145,11 @@ impl Listener {
     /// Separate explicitly granted chat history endpoint. Host retains the DB lease.
     pub fn bind_history(dir:&Path)->Result<Self,ControlError>{Self::bind_named(dir,HISTORY_SOCKET_NAME)}
     pub fn bind_preferences(dir:&Path)->Result<Self,ControlError>{Self::bind_named(dir,PREFERENCES_SOCKET_NAME)}
+
+    /// Separate endpoint; only inert intents and redacted status.
+    pub fn bind_provider_auth(dir: &Path) -> Result<Self, ControlError> {
+        Self::bind_named(dir, PROVIDER_AUTH_SOCKET_NAME)
+    }
 
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
@@ -321,5 +327,31 @@ pub async fn preferences_request(dir:&Path,request:crate::preferences::Request)-
         crate::history::send(&mut stream,&request).await?;
         let reply=crate::history::receive(&mut stream).await?;
         crate::preferences::validate_reply(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+/// One authenticated, bounded intent/status exchange. Synchronous dispatch
+/// deliberately cannot await a subprocess or execute an authorization effect.
+pub async fn provider_auth_session(peer:AuthenticatedPeer,
+    dispatch:impl FnOnce(u32,crate::provider_auth::Request)->crate::provider_auth::Reply)->Result<(),ControlError>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::provider_auth::Request=control::receive(&mut stream).await?;
+        crate::provider_auth::validate_request(&request)?;
+        let sequence=request.sequence;
+        let reply=dispatch(uid,request);
+        crate::provider_auth::validate_reply(sequence,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn provider_auth_request(dir:&Path,request:crate::provider_auth::Request)->Result<crate::provider_auth::Reply,ControlError>{
+    crate::provider_auth::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(PROVIDER_AUTH_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::provider_auth::validate_reply(request.sequence,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }

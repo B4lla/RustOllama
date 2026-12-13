@@ -3,6 +3,7 @@ pub mod browser;
 pub mod control;
 pub mod history;
 pub mod preferences;
+pub mod provider_auth;
 pub mod delegation;
 pub mod frame;
 #[cfg(target_os = "linux")]

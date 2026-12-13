@@ -1,0 +1,7 @@
+# Provider authentication intent IPC
+
+Separate provider-auth-v1 socket, same UID/private directory, bounded 4096-byte protobuf frames and five-second I/O deadline. Status, propose and withdraw only; messages contain no approval, path, secret, OAuth URL or host evidence. An accepted intent is not authentication or execution. Synchronous socket handler cannot await native process effects. Only trusted application host may execute an intent after independent confirmation. Protocol regression source added, not executed.
+
+## Controller dispatch
+
+Endpoint wraps the actual canonical_onboarding::Login, exposes redacted phases and permitted steps, keeps at most one exact account/attempt/revision intent for 30 seconds, rejects wrong UID/stale revisions/expired intents, and consumes before trusted execution. Independent Confirmation is mandatory for every step; finish/publish still require the real central registry callback/selection review. Socket cannot carry those inputs. Cancel/abort do not claim logout or release. Local launcher must generate a fresh attempt ID and bind the endpoint in the existing leased directory. UI client and concrete human gesture/central authority implementation remain pending. Added queue regression, not executed.
