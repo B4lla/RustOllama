@@ -16,6 +16,8 @@ mod preferences_capture;
 mod operations_capture;
 mod model_inventory;
 mod service_review;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+mod provider_auth_view;
 mod browser_review;
 mod planning_review;
 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1310,6 +1312,8 @@ pub fn model_from_args() -> io::Result<Model> {
     model_from_startup_args(std::env::args_os().skip(1).collect())
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args, provider_auth_dir) = provider_auth_view::split_args(args)?;
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1338,6 +1342,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(capture) = operations { model.diagnostic.configure_operations(capture); }
     if let Some(request) = inventory { model.diagnostic.configure_inventory(request); }
     if let Some(config)=service_review{model.service_review.configure(config);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(dir)=provider_auth_dir{model.service_review.configure_auth(dir);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
