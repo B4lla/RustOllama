@@ -1,0 +1,35 @@
+#![cfg(target_os = "linux")]
+use std::{fs,os::unix::fs::PermissionsExt,process::{Command,Output}};
+type TestResult=Result<(),Box<dyn std::error::Error>>;
+fn cli(args:&[&str])->std::io::Result<Output>{Command::new(env!("CARGO_BIN_EXE_ai-daemon")).args(args).output()}
+fn success(args:&[&str])->TestResult{
+    let out=cli(args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));Ok(())
+}
+#[test]
+fn canonical_pages_are_scoped_bounded_and_not_dispatch_authority()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-workspace",d,"w"])?;
+    success(&["lab-create-project",d,"p","w"])?;
+    for (kind,id,query) in [("global","global",vec!["cas","artifact","-","16"]),
+        ("project","p",vec!["schedules","-","16"]),("workspace","w",vec!["workspace-head"])]{
+        let mut args=vec!["lab-canonical-metadata",d,kind,id];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["physical_verified"],false);assert_eq!(v["dispatch_authorized"],false);
+        assert_eq!(v["source"],"canonical-f01-metadata");
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"project","missing","schedules","-","16"],
+        vec!["lab-canonical-metadata",d,"global","global","cas","artifact","-","65"],
+        vec!["lab-canonical-metadata",d,"workspace","w","model-revisions","m","0","16"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    success(&["lab-retire-project",d,"p","--confirm"])?;
+    assert!(!cli(&["lab-canonical-metadata",d,"project","p","schedules","-","16"])?.status.success());
+    Ok(())
+}

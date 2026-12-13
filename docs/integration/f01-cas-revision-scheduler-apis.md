@@ -7,3 +7,14 @@ Imported regression sources exercise metadata deduplication, scope, pins and lea
 ```sh
 cargo test -p ai-persistence --test cas_revisions --test scheduled_jobs
 ```
+
+## Explicit daemon inspection
+
+Linux `lab-canonical-metadata` reads bounded pages of canonical CAS references, schedules, occurrences, model revisions and workspace head through F01's existing lease and kernel UID. JSON explicitly marks physical verification and dispatch authorization false. This is separate from the F16 laboratory command and does not infer a mapping between roots. No payload, file path, raw prompt or command is returned. CLI regression sources cover scope, page size and retired project refusal.
+
+```sh
+ai-daemon lab-canonical-metadata --help
+ai-daemon lab-canonical-metadata /private/data global global cas artifact - 16
+ai-daemon lab-canonical-metadata /private/data project p schedules - 16
+cargo test -p ai-daemon --test canonical_metadata
+```

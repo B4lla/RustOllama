@@ -4,7 +4,7 @@ use ai_domain::{Project, Session, Workspace};
 use ai_persistence::{Instance, Language, PreferenceScope, Setting, SettingKey, StoreError, Theme};
 use std::{ffi::OsString, path::Path};
 
-fn scope(kind: &OsString, id: &OsString) -> Result<PreferenceScope, StoreError> {
+pub(super) fn scope(kind: &OsString, id: &OsString) -> Result<PreferenceScope, StoreError> {
     match kind.to_str() {
         Some("global") if id == "global" => Ok(PreferenceScope::Global),
         Some("workspace") => Ok(PreferenceScope::Workspace(parse_id::<Workspace>(id)?)),
