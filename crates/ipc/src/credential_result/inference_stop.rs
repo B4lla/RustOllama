@@ -18,6 +18,7 @@ const ABSENCE_ALPN: &[u8] = b"rustollama-inference-absence/1";
 const EVIDENCE_SIZE: usize = 96;
 const READY_ALPN: &[u8] = b"rustollama-inference-ready/1";
 const READY_SIZE: usize = 128;
+const READY_COMMIT_ALPN: &[u8] = b"rustollama-inference-ready-commit/1";
 
 /// Host-reviewed readiness; authenticated origin is not protocol correctness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +370,106 @@ impl Client {
     }
 }
 
+/// The confirmation commits to the complete Ready payload and the exact
+/// attempt/challenge. Different data-channel evidence cannot reuse it.
+fn committed_frame(scope: Scope, evidence: ReadyEvidence) -> Result<[u8; FRAME], Error> {
+    let mut frame = scope.frame(9)?;
+    let mut h = Sha256::new();
+    h.update(b"rustollama.inference.ready.committed.v1");
+    h.update(frame);
+    h.update(evidence.encode()?);
+    frame[9..].copy_from_slice(&h.finalize());
+    Ok(frame)
+}
+fn check_ready_commit(
+    version: Option<ProtocolVersion>, alpn: Option<&[u8]>,
+    chain: Option<&[rustls::pki_types::CertificateDer<'static>]>, pin: Hash,
+) -> Result<(), Error> {
+    if version != Some(ProtocolVersion::TLSv1_3) || alpn != Some(READY_COMMIT_ALPN) {
+        return Err(Error::Protocol);
+    }
+    if checked_chain(chain.ok_or(Error::Certificate)?)? != pin { return Err(Error::Pin); }
+    Ok(())
+}
+
+impl Server {
+    /// The synchronous trusted callback must persist and recheck Ready
+    /// before returning success. A rejected or ambiguous commit emits no
+    /// positive acknowledgement. A failed ACK does not undo a commit.
+    pub async fn commit_inference_ready(
+        &self, socket: TcpStream, route: Route, scope: Scope, timeout_ms: u64,
+        commit: impl FnOnce(ReadyEvidence) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let request = scope.frame(7)?;
+        let reply = scope.frame(8)?;
+        route.check(&socket)?;
+        if self.pin != scope.coordinator_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![READY_COMMIT_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_ready_commit(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.worker_pin)?;
+            stream.write_all(&request).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != reply { return Err(Error::Scope); }
+            let mut bytes = [0; READY_SIZE];
+            stream.read_exact(&mut bytes).await.map_err(|_| Error::Io)?;
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            let evidence = ReadyEvidence::decode(bytes)?;
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            commit(evidence)?;
+            // Sync filesystem work is not preemptible by timeout.
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            stream.write_all(&committed_frame(scope, evidence)?).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+impl Client {
+    /// Success requires the exact authenticated post-commit frame and EOF,
+    /// not merely a successful local write. No automatic replay.
+    pub async fn publish_committed_inference_ready(
+        &self, socket: TcpStream, route: Route, scope: Scope,
+        evidence: ReadyEvidence, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let request = scope.frame(7)?;
+        let reply = scope.frame(8)?;
+        let ack = committed_frame(scope, evidence)?;
+        let bytes = evidence.encode()?;
+        route.check(&socket)?;
+        if self.pin != scope.worker_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![READY_COMMIT_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsConnector::from(Arc::new(config)).connect(self.name.clone(), socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_ready_commit(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.coordinator_pin)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != request { return Err(Error::Scope); }
+            stream.write_all(&reply).await.map_err(|_| Error::Io)?;
+            stream.write_all(&bytes).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != ack { return Err(Error::Scope); }
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            Ok(())
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +484,11 @@ mod tests {
             epoch: 1, attempt: [4;32], challenge: [5;32] };
         assert_ne!(s.frame(5), s.frame(3));
         assert_ne!(s.frame(6), s.frame(2));
+        let ack = committed_frame(s, r);
+        assert!(ack.is_ok());
+        assert_ne!(ack, s.frame(9));
+        assert_ne!(ack, committed_frame(s, ReadyEvidence { data_ready_evidence: Some([9;32]), ..r }));
+        assert_ne!(ack, committed_frame(Scope { challenge: [8;32], ..s }, r));
     }
 
     #[test]

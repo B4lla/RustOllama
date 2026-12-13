@@ -437,9 +437,26 @@ impl Worker {
             (None, None) => None,
             _ => return Err(Error::Binding),
         };
-        let result = self.publish_ready(scope, participant, receipt.endpoint(), now, runtime_revision,
-            super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence,
-            client, socket, route, timeout_ms).await;
+        // The committed path is distinct from the legacy one-way Ready.
+        // Consume before I/O, and install relay authority only after the
+        // exact authenticated post-journal confirmation.
+        let remaining = participant.expires_at.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 || scope.epoch != self.epoch
+            || self.active.as_ref().is_some_and(|a| a.published_channel.is_some())
+        { return Err(Error::Binding); }
+        let ready = self.confirm_rpc_ready(participant, receipt.endpoint(), now, runtime_revision,
+            super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence)?;
+        self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+        let evidence = ai_ipc::credential_result::inference_stop::ReadyEvidence {
+            runtime_revision: ready.runtime_revision, protocol_revision: ready.protocol_revision,
+            process_evidence: ready.process_evidence, data_ready_evidence: ready.data_ready_evidence,
+        };
+        let result = client.publish_committed_inference_ready(socket, route, scope, evidence, timeout_ms.min(remaining))
+            .await.map_err(|e| Error::Stop(super::Error::Wire(e)));
+        if result.is_err() {
+            let _ = self.request_stop(stop_intent(participant));
+            return result;
+        }
         // A send may already have reached the coordinator. Report loss as
         // uncertain and fence the local execution, not as remote rollback.
         if let Some(t) = tunnel {
@@ -461,22 +478,22 @@ impl Worker {
         result
     }
 
-    /// Drive exactly the tunnel whose Ready was successfully published,
-    /// only after the trusted control owner confirms the coordinator's
-    /// durable Ready transition. This boolean is NOT a network ack; the
-    /// control adapter must independently verify journal acceptance.
+    /// Drive exactly the tunnel whose Ready received an authenticated
+    /// post-commit confirmation. No caller-supplied boolean can authorize
+    /// the pump; the private one-shot binding is installed only by the
+    /// committed publication path.
     /// No new connections/retries. Caller must monitor route and pairing
     /// in parallel via its own owner and signal stop (or revoke the grant).
     /// The sender closing is also cancellation.
     pub async fn run_published_relay(
         &mut self, participant: Participant,
         mut tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
-        coordinator_ready_confirmed: bool, clock: &Clock,
+        clock: &Clock,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
         let now = clock.now().map_err(|_| Error::Clock)?;
         self.tick(now)?;
-        if !coordinator_ready_confirmed || self.sealed { return Err(Error::Binding); }
+        if self.sealed { return Err(Error::Binding); }
         let active = self.active.as_mut().ok_or(Error::Binding)?;
         if active.participant != participant || active.phase != Phase::Running {
             return Err(Error::Binding);

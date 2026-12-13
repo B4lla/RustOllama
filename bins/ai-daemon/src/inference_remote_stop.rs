@@ -188,6 +188,68 @@ impl RemoteStops {
         transport.record_remote_ready(participant, ready, now).map_err(Error::Lifecycle)
     }
 
+    /// Product readiness exchange: compare the worker's exporter evidence
+    /// to our actual managed tunnel, persist the exact F20 Ready and send
+    /// a positive confirmation only while pairing and journal are live.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_live_ready(
+        &mut self, registry: &Registry, participant: Participant, challenge: Hash,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+        mut tunnel: Option<&mut ai_runtime_llamacpp::rpc_mtls::Tunnel>,
+    ) -> Result<(), Error> {
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
+        let scope = self.ready_scope(registry, participant, challenge, now)?;
+        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
+        let session = Session { peer: scope.worker_pin, epoch: scope.epoch };
+        let deadline = registry.verified_deadline(scope.node, session, now)
+            .map_err(Error::Pairing)?.min(participant.expires_at);
+        let remaining = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        let channel = match (participant.data, tunnel.as_deref_mut()) {
+            (Some(_), Some(t)) => Some(t.reviewed_coordinator_channel(participant, scope.worker_pin)
+                .map_err(|_| Error::Binding)?),
+            (None, None) => None,
+            _ => return Err(Error::Binding),
+        };
+        self.receipt_challenges.insert(challenge);
+        let mut failure = None;
+        let result = server.commit_inference_ready(socket, route, scope, timeout_ms.min(remaining), |evidence| {
+            let commit = (|| -> Result<(), Error> {
+                let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+                registry.verified_deadline(scope.node, session, now).map_err(Error::Pairing)?;
+                if evidence.data_ready_evidence != channel { return Err(Error::Binding); }
+                if let Some(t) = tunnel.as_deref_mut() {
+                    if Some(t.reviewed_coordinator_channel(participant, scope.worker_pin).map_err(|_| Error::Binding)?) != channel {
+                        return Err(Error::Binding);
+                    }
+                }
+                let ready = ai_runtime_llamacpp::rpc_supervisor::Ready {
+                    fence: participant.fence, reservation: participant.reservation, data: participant.data,
+                    runtime_revision: evidence.runtime_revision, protocol_revision: evidence.protocol_revision,
+                    process_evidence: evidence.process_evidence, data_ready_evidence: evidence.data_ready_evidence,
+                };
+                transport.record_remote_ready(participant, ready, now).map_err(Error::Lifecycle)?;
+                let after = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+                registry.verified_deadline(scope.node, session, after).map_err(Error::Pairing)?;
+                if !transport.remote_ready_committed(participant, ready.process_evidence, after).map_err(Error::Lifecycle)? {
+                    return Err(Error::Binding);
+                }
+                if let Some(t) = tunnel.as_deref_mut() {
+                    t.reviewed_coordinator_channel(participant, scope.worker_pin).map_err(|_| Error::Binding)?;
+                }
+                Ok(())
+            })();
+            match commit {
+                Ok(()) => Ok(()),
+                Err(error) => { failure = Some(error); Err(WireError::Scope) }
+            }
+        }).await;
+        if let Some(error) = failure { return Err(error); }
+        result.map_err(Error::Wire)
+    }
+
     /// A receipt may arrive before the Stop acknowledgement or after it.
     /// Both require an exact pending journal intent; neither is a Start.
     pub fn absence_scope(&self, registry: &Registry, intent: Intent, challenge: Hash) -> Result<Scope, Error> {

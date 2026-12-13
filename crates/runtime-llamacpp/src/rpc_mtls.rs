@@ -903,6 +903,17 @@ impl Tunnel {
         Ok(self.evidence)
     }
 
+    /// Counterpart of reviewed_worker_channel for the exact managed
+    /// coordinator tunnel. The TLS exporter digest must match both peers.
+    pub fn reviewed_coordinator_channel(&mut self, participant: Participant, worker_pin: Digest)
+        -> Result<Digest, Error> {
+        if !self.managed || self.participant != participant || self.binding.side != Side::Coordinator
+            || self.binding.peer != worker_pin
+        { return Err(Error::Binding); }
+        self.permit.check_live().map_err(Error::Relay)?;
+        Ok(self.evidence)
+    }
+
     pub async fn worker(self) -> Result<Report, Error> {
         Ok(self.permit.worker(self.stream).await?)
     }
