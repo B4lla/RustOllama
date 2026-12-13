@@ -12,6 +12,8 @@ pub mod mappings;
 pub mod absence_store;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod worker;
+#[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
+pub mod linux_launch;
 #[cfg(target_os = "linux")]
 pub mod cleanup;
 
