@@ -1,0 +1,57 @@
+# F09/F13 — reviewed attachment text dispatch
+Source: integration/product-f24-f20 at 931e1c106d6a22ace6717e2dc1125fc11e754b31. This change connects the existing F09 export gate to the admitted Codex ActiveRun rather than introducing a second transport.
+
+- Resolve an opaque TextRoute from the actual authenticated, ready thread; bind the account, model, native connection, run, history, policy and compaction mode.
+- Compose a single prompt plus one to eight exact UTF-8 derivatives, with explicit untrusted-content separator. The full message is the review preview; the approval fingerprint binds its bytes and route.
+- Require the existing F09 lease, explicit Ask approval, verified destination, fresh ACL and exact content. Recheck route before using the existing pinned send_text/send_text_auto paths. Subscription only; no fallback, retries, arbitrary RPC or automatic upload.
+- Shared 64 KiB text validation, including JSON-escaping path from the existing transport. Three unit tests written for composition, ordering and total limits. Each attachment requires its own live lease and grant; one failure prevents the sole outgoing turn. Duplicate original/derivative pairs are rejected, and an in-flight RPC blocks route preparation.
+
+Remaining development: wire trusted destination/ACL resolution to the actual F01/F18 authority in daemon, hold authority across physical dispatch, native UI full-preview confirmation and attachment picker, durable receipts, raw image modalities, Claude SDK/terminal separation. The bridge is a library integration, not yet reachable from the graphical composer. No actual provider call was made.
+
+Validation (not run): cargo test -p ai-context-engine --features export-lab --lib; cargo test -p ai-provider-gateway --lib; cargo check -p ai-context-engine --features export-lab. Existing integration lockfile/SHA256SUMS reconciliation remains pending.
+
+## Canonical composer and multimedia preparation
+
+The daemon now prepares an exact persisted user-message receipt using the
+canonical selected-message reader. The frozen preview binds the account
+epoch, capability, runtime generation, route, prompt, message ID/sequence
+and short deadline. Only explicit confirmation of that digest, a fresh
+canonical session and exact unchanged message/route can reach the existing
+pinned text turn; no auto-send on storage and no retry on uncertainty.
+Known quota denial blocks; absent quota or context is not treated as zero.
+No IPC/UI connection, tokenizer or occupied-context inference is introduced.
+
+The image-lab/export-lab combination adds a metadata-free PNG candidate
+from an authorized decoded image (max edge 512, explicit downscale consent,
+128 KiB). The ordered preview supports up to four images and 128 KiB
+total, with exact source/derivative bytes, original lease, prompt, model
+and destination binding. It requires verified image capability and native
+subscription routing. A changed image, grant, route or expired review
+invalidates it. The exact pinned upstream image input schema was not
+retrievable; therefore the preview explicitly reports transport unavailable
+and cannot issue an upload/turn or grant. A future adapter must verify the
+wire schema and acquire separate network approval. No raw image, path,
+base64 placeholder or silent OCR conversion is sent.
+
+Both text routes now pass the exact content-review expiry into the
+existing staged write, not just a relative timeout. That deadline can
+only narrow the lease or auto-compaction window and is checked before
+staging, before the physical write and on completion. Regression tests
+cover exact digest confirmation and expiry, explicit image downscaling,
+encoded byte limits, format, digest, revocation and revision changes.
+They were written, not executed.
+
+## Canonical saved message and attachment service
+
+The optional codex-attachment-service combines the exact canonical
+F01 saved user message with the existing ordered F09 text export plan.
+The host supplies already prepared derivatives, live leases, destination
+and ACL review. The one-use confirmation binds the saved message receipt,
+physical route, full composed plaintext, exact destination, ordered
+source/derivative identities and provenance. The daemon re-reads the
+message and live binding, obtains every F09 approval, rechecks all current
+derivatives and passes the earliest deadline through the pinned text
+write. No implicit attachment selection, raw path, image/PDF upload or
+fallback to sending the prompt alone. This is the service-side bridge;
+a UI picker/registry owner and IPC intent for that prepared batch remain
+separate. No execution/validation performed.

@@ -41,6 +41,8 @@ pub enum Decoded {
     ThreadNotice(codex::wire_v2::events::Key),
     ThreadStatus { thread: codex::NativeThreadRef, status: codex::wire_v2::events::Status },
     StreamItem { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, event: codex::wire_v2::events::Event },
+    PublicStream { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef,
+        event: codex::wire_v2::events::Event, text: Option<codex::wire_v2::events::PublicText> },
     TrackedTerminal { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, outcome: codex::Outcome, items: Vec<(codex::wire_v2::events::Key, codex::wire_v2::events::Kind)> },
     Text {
         thread: codex::NativeThreadRef,
@@ -64,6 +66,52 @@ pub enum Decoded {
     },
 }
 
+/// Bounded, reviewed replacement snapshots in first-item order. Completed
+/// text is authoritative only for that item, not the provider run outcome.
+#[derive(Default)]
+struct PublicBuffer {
+    items: Vec<codex::wire_v2::events::PublicText>,
+    bytes: usize,
+    omitted_completed: usize,
+}
+impl PublicBuffer {
+    fn apply(&mut self, event: &codex::wire_v2::events::Event,
+        text: Option<codex::wire_v2::events::PublicText>) -> Result<(), Error> {
+        use codex::wire_v2::events::{Event, Kind, Stage};
+        let (key, complete) = match event {
+            Event::Delta { key, kind: Kind::AgentMessage, .. } => (*key, false),
+            Event::Lifecycle { key, kind: Kind::AgentMessage, stage: Stage::Completed, .. } => (*key, true),
+            _ => return Err(Error::Correlation),
+        };
+        let pos = self.items.iter().position(|v| v.key == key);
+        if pos.is_some_and(|p| self.items[p].complete()) { return Err(Error::Correlation); }
+        let Some(text) = text else {
+            // Withheld content invalidates the previous visible snapshot,
+            // including when the final full response cannot be reviewed.
+            if let Some(p) = pos {
+                self.bytes -= self.items.remove(p).body().len();
+            }
+            if complete {
+                self.omitted_completed = self.omitted_completed.checked_add(1).ok_or(Error::Limit)?;
+            }
+            return Ok(());
+        };
+        if text.key != key || text.complete() != complete { return Err(Error::Correlation); }
+        if let Some(p) = pos {
+            if self.items[p].id() != text.id() { return Err(Error::Correlation); }
+        } else if self.items.iter().any(|v| v.id() == text.id()) { return Err(Error::Correlation); }
+        let old = pos.map_or(0, |p| self.items[p].body().len());
+        let next = self.bytes.checked_sub(old).and_then(|n| n.checked_add(text.body().len()))
+            .ok_or(Error::Limit)?;
+        if next > 4 * 1024 * 1024 || (pos.is_none() && self.items.len() >= 128) {
+            return Err(Error::Limit);
+        }
+        match pos { Some(p) => self.items[p] = text, None => self.items.push(text) }
+        self.bytes = next;
+        Ok(())
+    }
+}
+
 /// No raw prompt, stderr, response or native credential is retained or logged.
 /// Only one bounded frame may remain pending across calls.
 pub struct Transport {
@@ -79,13 +127,14 @@ pub struct Transport {
     thread_plan: Option<codex::wire_v2::threads::Plan>,
     verified_thread: Option<codex::wire_v2::threads::Verified>,
     stream: codex::wire_v2::events::Tracker,
+    public: PublicBuffer,
     history: Option<codex::wire_v2::history::Pager>,
     history_review: Option<codex::wire_v2::history_text::Review>,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, auth_fence_reported: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None, history_review: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, auth_fence_reported: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), public: Default::default(), history: None, history_review: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -193,6 +242,7 @@ impl Transport {
         self.verified_thread = None;
         self.history = None;
         self.history_review = None;
+        self.public = PublicBuffer::default();
         self.dispatch.quarantine(pool);
     }
     /// Encode the envelope ourselves: the caller cannot override id/method.
@@ -311,6 +361,7 @@ impl Transport {
         let thread_plan = &mut self.thread_plan;
         let verified_thread = &mut self.verified_thread;
         let stream = &mut self.stream;
+        let public = &mut self.public;
         let history = &mut self.history;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
@@ -396,6 +447,12 @@ impl Transport {
                             return Err(Error::Correlation);
                         }
                         // Status is informational only, never terminal or authorization.
+                    },
+                    (codex::Incoming::Notification(codex::Method::TextDelta | codex::Method::ItemCompleted),
+                        Decoded::PublicStream { thread, turn, event, text }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        if let Some(reference) = stream.accept(event.clone())? { evidence(reference).map_err(|_| Error::Sink)?; }
+                        public.apply(&event, text)?;
                     },
                     (codex::Incoming::Notification(codex::Method::ItemStarted | codex::Method::ItemCompleted |
                         codex::Method::TextDelta | codex::Method::CommandOutput | codex::Method::FileOutput |
@@ -626,6 +683,10 @@ impl Transport {
     pub(crate) fn history_ready(&self) -> bool {
         self.verified_thread.as_ref().is_some_and(|p| !p.resumed() || self.history().is_some())
     }
+    pub(crate) fn native_bound(&self) -> bool { self.dispatch.native_bound() }
+    pub(crate) fn turn_receipt(&self) -> Option<&super::TurnReceipt> { self.dispatch.receipt() }
+    pub(crate) fn public_text(&self) -> &[codex::wire_v2::events::PublicText] { &self.public.items }
+    pub(crate) fn omitted_public_text(&self) -> usize { self.public.omitted_completed }
     pub(crate) fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.dispatch.session.native_turn() }
 
     /// Pinned projection for a deliberately narrow set of v2 messages.
@@ -767,4 +828,43 @@ impl Write for Limited {
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[cfg(test)]
+mod public_buffer_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use codex::wire_v2::events::{Event, Key, Kind, Stage, PublicText};
+    use ai_domain::MessageId;
+    fn text(key: Key, complete: bool, body: &str) -> PublicText {
+        PublicText { key, id: MessageId::parse("m").unwrap(), complete, body: body.into() }
+    }
+    #[test]
+    fn replacement_and_withholding_never_append_or_keep_unreviewed_preview() {
+        let key = Key::new("item").unwrap();
+        let delta = Event::Delta { key, kind: Kind::AgentMessage, evidence: None };
+        let final_event = Event::Lifecycle { key, kind: Kind::AgentMessage, stage: Stage::Completed, evidence: None };
+        let mut b = PublicBuffer::default();
+        b.apply(&delta, Some(text(key, false, "Ho"))).unwrap();
+        b.apply(&delta, Some(text(key, false, "Hola"))).unwrap();
+        assert_eq!(b.items.len(), 1);
+        assert_eq!(b.items[0].body(), "Hola");
+        assert_eq!(b.bytes, 4);
+        b.apply(&final_event, None).unwrap();
+        assert!(b.items.is_empty());
+        assert_eq!(b.bytes, 0);
+        assert_eq!(b.omitted_completed, 1);
+    }
+    #[test]
+    fn completed_text_is_immutable_and_only_agent_events_are_accepted() {
+        let key = Key::new("item").unwrap();
+        let mut b = PublicBuffer::default();
+        let end = Event::Lifecycle { key, kind: Kind::AgentMessage, stage: Stage::Completed, evidence: None };
+        let private = Event::Delta { key, kind: Kind::Reasoning, evidence: None };
+        assert_eq!(b.apply(&private, None), Err(Error::Correlation));
+        assert_eq!(b.apply(&end, Some(text(key, false, "x"))), Err(Error::Correlation));
+        b.apply(&end, Some(text(key, true, "final"))).unwrap();
+        assert_eq!(b.apply(&end, None), Err(Error::Correlation));
+        assert_eq!(b.items[0].body(), "final");
+    }
 }

@@ -1,0 +1,154 @@
+//! Read-only native Claude lifecycle and reviewed observations. The only
+//! mutation request is an inert stop intent; no terminal input, SDK,
+//! login credential, native attempt ID or command is accepted.
+use ai_domain::{SessionId,JobId};
+use crate::control::ControlError;
+use prost::Message;
+pub const VERSION:u32=1;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum Operation{Unknown=0,Status=1,ReadObservation=2,ProposeStop=3,WithdrawStop=4}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum Stage{Unknown=0,Idle=1,Review=2,Preparing=3,Suspended=4,Interactive=5,Stopping=6,Uncertain=7,RecoveryRequired=8}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum Code{Unknown=0,Ok=1,Unavailable=2}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum Availability{Unknown=0,NativeHumanOnly=1,Unsupported=2,Blocked=3}
+#[derive(Clone,PartialEq,prost::Message)]
+pub struct Request{
+    #[prost(uint32,tag="1")]pub version:u32,
+    #[prost(uint64,tag="2")]pub sequence:u64,
+    #[prost(string,tag="3")]pub session:String,
+    #[prost(string,tag="4")]pub account:String,
+    #[prost(uint64,tag="5")]pub epoch:u64,
+    #[prost(enumeration="Operation",tag="6")]pub operation:i32,
+    #[prost(uint64,tag="7")]pub revision:u64,
+}
+#[derive(Clone,PartialEq,prost::Message)]
+pub struct Reply{
+    #[prost(uint32,tag="1")]pub version:u32,
+    #[prost(uint64,tag="2")]pub sequence:u64,
+    #[prost(enumeration="Code",tag="3")]pub code:i32,
+    #[prost(string,tag="4")]pub session:String,
+    #[prost(string,tag="5")]pub account:String,
+    #[prost(uint64,tag="6")]pub epoch:u64,
+    #[prost(uint64,tag="7")]pub revision:u64,
+    #[prost(uint64,tag="8")]pub observed_ms:u64,
+    #[prost(uint64,tag="9")]pub expires_ms:u64,
+    #[prost(enumeration="Stage",tag="10")]pub stage:i32,
+    #[prost(bool,tag="11")]pub stopping:bool,
+    #[prost(bool,tag="12")]pub recovery_required:bool,
+    #[prost(bool,tag="13")]pub quiescent:bool,
+    #[prost(bool,tag="14")]pub can_reselect:bool,
+    #[prost(bool,tag="15")]pub can_stop:bool,
+    #[prost(bool,tag="16")]pub stop_pending:bool,
+    #[prost(bool,tag="17")]pub observation_available:bool,
+    #[prost(message,optional,tag="18")]pub observation:Option<Observation>,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Capability{
+    #[prost(string,tag="1")]pub feature:String,
+    #[prost(enumeration="Availability",tag="2")]pub availability:i32,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Window{
+    #[prost(string,tag="1")]pub kind:String,
+    #[prost(uint32,optional,tag="2")]pub used_basis_points:Option<u32>,
+    #[prost(uint64,optional,tag="3")]pub reset_unix_ms:Option<u64>,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Context{
+    #[prost(uint64,optional,tag="1")]pub used_tokens:Option<u64>,
+    #[prost(uint64,optional,tag="2")]pub max_tokens:Option<u64>,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Observation{
+    #[prost(uint64,tag="1")]pub observed_ms:u64,
+    #[prost(uint64,tag="2")]pub expires_ms:u64,
+    #[prost(string,tag="3")]pub release:String,
+    #[prost(message,repeated,tag="4")]pub capabilities:Vec<Capability>,
+    #[prost(message,repeated,tag="5")]pub windows:Vec<Window>,
+    #[prost(message,optional,tag="6")]pub context:Option<Context>,
+}
+const FEATURES:[&str;16]=["interactive_cli","model","effort","mcp","hooks","plugins","skills","subagents",
+    "native_permissions","context","compact","usage","subscription_limits","resume","structured_events","cancel"];
+pub fn validate_request(q:&Request)->Result<Operation,ControlError>{
+    if q.version!=VERSION||q.sequence==0||q.epoch!=1{return Err(ControlError::Invalid);}
+    SessionId::parse(&q.session).map_err(|_|ControlError::Invalid)?;
+    JobId::parse(&q.account).map_err(|_|ControlError::Invalid)?;
+    match Operation::try_from(q.operation).map_err(|_|ControlError::Unsupported)?{
+        Operation::Status if q.revision==0=>Ok(Operation::Status),
+        o @ (Operation::ReadObservation|Operation::ProposeStop|Operation::WithdrawStop) if q.revision>0=>Ok(o),
+        _=>Err(ControlError::Invalid),
+    }
+}
+pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
+    let op=validate_request(q)?;
+    if r.version!=VERSION||r.sequence!=q.sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(ControlError::Invalid);}
+    if r.code==Code::Unavailable as i32{
+        if *r==(Reply{version:VERSION,sequence:q.sequence,code:Code::Unavailable as i32,..Default::default()}){
+            return Ok(());
+        }
+        return Err(ControlError::Invalid);
+    }
+    let stage=Stage::try_from(r.stage).map_err(|_|ControlError::Invalid)?;
+    if r.code!=Code::Ok as i32||r.session!=q.session||r.account!=q.account||r.epoch!=q.epoch
+        ||r.revision==0||r.expires_ms<=r.observed_ms||r.expires_ms-r.observed_ms>15_000
+        ||stage==Stage::Unknown||r.can_stop&&(r.stopping||r.stop_pending)
+        ||r.stop_pending&&r.stopping||r.can_reselect&&(!r.stopping||!r.quiescent||r.recovery_required){
+        return Err(ControlError::Invalid);
+    }
+    match op{
+        Operation::ReadObservation if r.revision==q.revision&&r.observation_available&&r.observation.is_some()=>{},
+        Operation::Status if r.observation.is_none()=>{},
+        Operation::ProposeStop if r.revision>q.revision&&r.stop_pending&&r.observation.is_none()=>{},
+        Operation::WithdrawStop if r.revision>q.revision&&!r.stop_pending&&r.observation.is_none()=>{},
+        _=>return Err(ControlError::Invalid),
+    }
+    if let Some(o)=&r.observation{
+        if o.observed_ms>r.observed_ms||o.expires_ms<=r.observed_ms||o.expires_ms<r.expires_ms
+            ||o.release.is_empty()||o.release.len()>128||o.release.chars().any(char::is_control)
+            ||o.capabilities.len()>16||o.windows.len()>4||o.context.is_some()&&stage!=Stage::Interactive{
+            return Err(ControlError::Invalid);
+        }
+        for(i,c)in o.capabilities.iter().enumerate(){
+            if !FEATURES.contains(&c.feature.as_str())||Availability::try_from(c.availability).is_err()
+                ||o.capabilities[..i].iter().any(|a|a.feature==c.feature){return Err(ControlError::Invalid);}
+        }
+        for(i,w)in o.windows.iter().enumerate(){
+            if !["session","weekly","model_specific","other"].contains(&w.kind.as_str())
+                ||w.used_basis_points.is_some_and(|p|p>1_000_000)||w.reset_unix_ms==Some(0)
+                ||w.used_basis_points.is_none()&&w.reset_unix_ms.is_none()
+                ||o.windows[..i].iter().any(|a|a.kind==w.kind){return Err(ControlError::Invalid);}
+        }
+        if o.context.as_ref().is_some_and(|c|c.max_tokens==Some(0)
+            ||c.used_tokens.zip(c.max_tokens).is_some_and(|(u,m)|u>m)
+            ||c.used_tokens.is_none()&&c.max_tokens.is_none()){return Err(ControlError::Invalid);}
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn stop_intent_requires_exact_session_and_epoch(){
+        let mut q=Request{version:VERSION,sequence:1,session:"s".into(),account:"a".into(),
+            epoch:1,operation:Operation::ProposeStop as i32,revision:2};
+        assert!(validate_request(&q).is_ok());
+        q.epoch=2;assert!(validate_request(&q).is_err());
+        q.epoch=1;q.revision=0;assert!(validate_request(&q).is_err());
+    }
+    #[test]fn context_cannot_be_attributed_outside_interactive_stage(){
+        let q=Request{version:VERSION,sequence:1,session:"s".into(),account:"a".into(),epoch:1,
+            operation:Operation::ReadObservation as i32,revision:2};
+        let mut r=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"s".into(),account:"a".into(),
+            epoch:1,revision:2,observed_ms:1,expires_ms:2,stage:Stage::Idle as i32,observation_available:true,
+            observation:Some(Observation{observed_ms:1,expires_ms:2,release:"fixture".into(),
+                context:Some(Context{used_tokens:Some(0),max_tokens:None}),..Default::default()}),
+            ..Default::default()};
+        assert!(validate_exchange(&q,&r).is_err());r.stage=Stage::Interactive as i32;
+        assert!(validate_exchange(&q,&r).is_ok());r.revision=3;assert!(validate_exchange(&q,&r).is_err());
+    }
+}

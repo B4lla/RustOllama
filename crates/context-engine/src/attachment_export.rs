@@ -10,6 +10,9 @@ use crate::{
 use ai_provider_gateway as pg;
 use ai_tool_broker as broker;
 use sha2::{Digest, Sha256};
+pub mod codex;
+#[cfg(feature = "image-lab")]
+pub mod media;
 const MAX_PAYLOAD: usize = 1024 * 1024;
 const MAX_TTL_MS: u64 = 5 * 60 * 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +71,12 @@ fn same_scope(s: &Scope, p: &pg::Scope) -> bool {
         && s.project == p.project
         && s.conversation == p.conversation
 }
+/// Existing generic inference export remains supported. Native-agent
+/// export is restricted to the official Codex subscription route.
+fn export_mode(mode: pg::Mode, provider: &str, billing: pg::Billing) -> bool {
+    mode == pg::Mode::Inference
+        || (mode == pg::Mode::NativeAgent && provider == "codex" && billing == pg::Billing::Subscription)
+}
 fn verify_provider(
     s: &Scope,
     b: &pg::Binding,
@@ -77,7 +86,7 @@ fn verify_provider(
 ) -> Result<(), Error> {
     if !same_scope(s, &b.selection().scope)
         || !matches!(b.billing(), pg::Billing::Api | pg::Billing::Subscription)
-        || b.selection().mode != pg::Mode::Inference
+        || !export_mode(b.selection().mode, b.selection().account.provider.as_str(), b.billing())
     {
         return Err(Error::Denied);
     }
@@ -278,5 +287,17 @@ impl<'a> Plan<'a> {
             fingerprint: self.request.fingerprint,
             destination: self.destination,
         })
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    #[test]
+    fn native_export_only_for_codex_subscription() {
+        assert!(export_mode(pg::Mode::Inference, "claude", pg::Billing::Api));
+        assert!(export_mode(pg::Mode::NativeAgent, "codex", pg::Billing::Subscription));
+        assert!(!export_mode(pg::Mode::NativeAgent, "codex", pg::Billing::Api));
+        assert!(!export_mode(pg::Mode::NativeAgent, "claude", pg::Billing::Subscription));
     }
 }

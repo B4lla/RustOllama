@@ -56,6 +56,20 @@ impl AccountObservation {
         Ok(())
     }
 }
+/// Shared canonical native-account proof. Identity metadata only, never
+/// a credential or evidence of current authorization. Callers must
+/// separately verify the observation and the live account.
+pub fn native_account_proof(o:&AccountObservation)->Result<[u8;32],Error>{
+    use sha2::{Digest,Sha256};
+    let key=&o.verified.account.key;
+    if key.provider.as_str()!="claude"||o.generation==0{return Err(Error::Identity);}
+    let mut h=Sha256::new();h.update(b"rustollama/f01/native-login/v1");
+    fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
+    for s in [key.owner.as_str(),key.provider.as_str(),key.account.as_str()]{field(&mut h,s.as_bytes());}
+    h.update(o.generation.to_be_bytes());
+    field(&mut h,o.login_binding.as_str().as_bytes());
+    Ok(h.finalize().into())
+}
 /// Immutable pin: scope, target, entitlement, native login generation and
 /// evidence are exact. A change requires a new explicit selection after
 /// independently releasing the previous worker. It cannot extend a lease.
@@ -66,6 +80,24 @@ impl Pin {
         observation.check(now)?;Ok(Self{original:observation})
     }
     pub fn verified(&self)->&Verified{&self.original.verified}
+    pub fn expires_ms(&self)->u64{self.original.valid_until_ms}
+    pub fn native_account_proof(&self)->Result<[u8;32],Error>{native_account_proof(&self.original)}
+    pub fn distinct_evidence(&self,evidence:&EvidenceId)->bool{self.separate(evidence)}
+    /// Stable opaque registry reference for this independently observed native
+    /// login generation. Never derived from a token, username or config file.
+    /// This is a correlation value, not authorization or a vault slot.
+    pub fn registration_ref(&self)->String {
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"rustollama/claude-native-registration/v1");
+        let account=&self.original.verified.account.key;
+        for value in [account.owner.as_str(),account.provider.as_str(),account.account.as_str(),
+            self.original.login_binding.as_str()] {
+            h.update((value.len() as u64).to_le_bytes());h.update(value.as_bytes());
+        }
+        h.update(self.original.generation.to_le_bytes());
+        format!("claude-{:x}",h.finalize())
+    }
     pub fn matches(&self,current:&AccountObservation,now:u64)->Result<(),Error>{
         self.original.check(now)?;current.check(now)?;
         if current.verified!=self.original.verified||

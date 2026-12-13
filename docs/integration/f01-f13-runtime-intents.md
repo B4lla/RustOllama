@@ -1,0 +1,122 @@
+# F01/F13 — local Codex runtime control intents
+
+A separate provider-runtime-v1.sock uses the existing private-directory,
+SO_PEERCRED, bounded frame and session deadline helpers. The client must
+provide the exact logical session and run even for status. Status exposes
+only account/epoch, logical IDs, phase, revision and expiry. It cannot
+discover another run, receive a native thread ID or send arbitrary RPCs.
+
+The trusted owner samples the current authenticated ActiveRun and canonical
+F01 binding before serving requests. Each sample has at most 15 seconds of
+validity. One revision-bound pending intent may request quota refresh or
+interrupt of the exact native turn. Changed routes, phases, turn identity,
+expiry or allowed actions invalidate the intent. The supervisor consumes
+it before any await, independently confirms the human gesture, rechecks
+F01 and the pinned owner, then uses the existing typed request. A write
+failure requires reconciliation; no automatic replay. The synchronous IPC
+dispatch cannot perform native operations. The underlying owner remains
+responsible for polling replies and publishing terminal records.
+
+No real launcher binds this socket in the product yet. No UI client,
+persistent intent queue, Windows transport, live token/window payload
+over IPC, compositor send or manual-compaction IPC has been connected.
+The existing UsageView is returned only to the trusted caller. The
+deadline bounds admission and the requested timeout, not a hard real-time
+revocation fence. Native authority and owner serialization are required.
+No compile, tests, CI or provider operations have been executed.
+
+## OAuth composition
+
+The canonical onboarding controller now uses the reviewed external
+registrar stage, with a single canonical account publication after
+native activation, and a live shared clock for stage freshness.
+The intent executor checks F18 before ordinary effects and clips the
+requested timeout to the remaining intent lifetime; cleanup may still
+be requested after a broker denial. Publication uncertainty is latched
+as Reconcile, and the IPC status cannot advertise a published epoch
+until the controller reaches Published. The same anchored broker must
+be supplied by the owning host; this is not proof of actual OAuth.
+
+## Reviewed response and usage pages
+Runtime status includes a content snapshot revision separate from the
+control revision, response item count, omitted completed items, quota
+window count and native terminal outcome. Only the authenticated live
+owner samples it, and response publication requires exact F01 turn
+receipt persistence/readback. Each response page contains at most 1024
+UTF-8 bytes from one sanitized item, with exact ID, offset, total length
+and native item completion. Consumers replace the previous preview,
+not append raw deltas. Usage pages expose the existing reported/unknown/
+not-applicable counts (including measured zero), thread cumulative and
+last-call counters, model context maximum and one quota window per
+page; no occupied-context or billed-token estimate is inferred. The
+snapshot expires no later than its quota, lease and authorization.
+Client helpers reassemble one item or usage view, reject mixed snapshots,
+account epochs, duplicate windows, mismatched lengths and invalid
+UTF-8 offsets. They do not retry automatically. Existing 4 KiB frame
+limit is preserved.
+
+## Saved text intent
+SendSavedText proposes only an exact canonical message ID and sequence
+in the bound session/run. It is not a request carrying a raw prompt,
+attachment, arbitrary path or RPC. After independently approving the
+intent, the host prepares a fresh saved-message review and must display
+and separately confirm its exact full text and destination. The
+confirmation defaults to deny. The intent deadline also bounds the
+content review and physical write. Unknown quota is not zero, and known
+quota denial or unresolved native effects prevent sending. Attachments
+remain a separate explicit reviewed route.
+
+These are server/client building blocks. The actual graphical UI and
+physical owner launcher still need wiring. The wire is an unreleased
+development contract; existing consumers must be updated together. No
+socket, provider request, compilation or test execution was performed.
+
+## Retained maintenance endpoint
+An exclusive retained owner can use the same local runtime socket with
+the separate maintenance controller (not concurrently with the active
+run endpoint). The host prepares a distinct canonical maintenance run
+and reviewed checkpoint before exposing a Retained status. Only a
+revision-bound Compact intent is accepted; no arbitrary checkpoint,
+run creation or authority comes from the client. The pending intent and
+one-use plan are consumed before the host's independently confirmed
+maintenance call. Revalidate the retained process and canonical session
+before serving; expiry or drift invalidates the plan. The existing
+manual-compaction path still owns the fresh Gate/Book and native reviews,
+result and uncertainty. No terminal record or successful compaction is
+fabricated. The launcher and graphical consumer remain to be connected.
+
+## Prepared attachment batch intents
+The optional attachment service can expose a separate single-batch
+controller on the runtime socket instead of the active text controller.
+A host-generated batch ID, exact saved message receipt, number of
+derivatives and total outgoing UTF-8 bytes identify the offer. Only
+SendAttachments can be proposed or withdrawn for that batch; no raw
+path, prompt, source data or approval crosses IPC. The local host
+must revalidate the canonical message and live route before serving,
+display the complete composed text and destination, and independently
+confirm the consumed batch. The attachment service then rechecks all
+F09 grants, ACL and leases before the sole pinned write. Failed or
+expired approval cannot silently send the saved prompt alone. A real
+owner must serialize endpoint transitions and preserve registry custody;
+the picker, product launcher, multimedia transfer and graphical client
+remain separate. Protocol regressions written, not executed.
+
+## Exclusive runtime hosting
+
+HostedRuntime binds one provider-runtime listener under the existing
+instance directory and owns exactly one controller enum: Active,
+Maintenance or (opt-in) Attachments. A fresh random revision seed and
+monotonic high-water mark fence old control revisions and data snapshots
+across mode transitions. Pending intents prevent transitions; dropping
+a prepared plan requires explicit discard. Returning to Active requires
+a fresh canonical/live run sample for the same session and account.
+The principal retains all actual F01, ActiveRun, F09 and process leases.
+Only the trusted owner chooses transitions or executes the typed
+controller. Short socket exchanges do not perform provider effects.
+The top-level launcher and GUI still need to instantiate and drive this
+host; it does not itself schedule multiple runs or create native workers.
+
+The imported HostedLogin now retains the exact F18 broker as a mutable
+borrow throughout login, and forwards the async external registry
+review to the unified OAuth stage. The Claude registered owner checks
+the latest account epoch before effects or principal-wide revocation.

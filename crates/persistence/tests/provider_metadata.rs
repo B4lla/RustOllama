@@ -120,6 +120,126 @@ async fn provider_session_receipt_recovers_without_rebinding() -> TestResult {
 }
 
 #[tokio::test]
+async fn exact_account_and_registration_readback() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let draft=provider("new-account",BillingKind::Subscription);
+    let account=db.record_provider_account(UID,&draft,0,105).await?;
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.key,account);
+    assert!(db.matches_provider_registration(UID,&account,&draft,105).await?);
+    assert!(!db.matches_provider_registration(UID,&account,&draft,106).await?);
+    let mut different=draft.clone();different.vault_ref=Some("other-ref".into());
+    assert!(!db.matches_provider_registration(UID,&account,&different,105).await?);
+    assert!(db.provider_account(UID+1,&account).await.is_err());
+    assert!(db.matches_provider_registration(UID+1,&account,&draft,105).await.is_err());
+    db.revoke_provider_account(UID,&account,110).await?;
+    assert!(!db.matches_provider_registration(UID,&account,&draft,105).await?);
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(110));
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn switch_target_must_be_unused_and_owner_scoped() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let old=SessionId::parse("s")?;
+    let fresh=SessionId::parse("other")?;
+    assert!(!db.unused_provider_session(UID,&old).await?);
+    assert!(db.unused_provider_session(UID,&fresh).await?);
+    assert!(db.unused_provider_session(UID+1,&fresh).await.is_err());
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&fresh,&k,1,"native",107).await?;
+    assert!(!db.unused_provider_session(UID,&fresh).await?);
+    let closed=SessionId::parse("closed")?;
+    db.create_session(UID,&closed,&ConversationId::parse("chat")?,108).await?;
+    db.close_session(UID,&closed,109).await?;
+    assert!(matches!(db.unused_provider_session(UID,&closed).await,Ok(false)|Err(StoreError::InvalidScope)));
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn turn_receipt_exact_scope_account_and_capability() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let session=SessionId::parse("s")?;
+    let run=RunId::parse("run")?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",107).await?;
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,1,"turn").await?);
+    db.bind_provider_turn(UID,&session,&run,&k,1,"turn",108).await?;
+    assert!(db.matches_provider_turn(UID,&session,&run,&k,1,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,1,"other-turn").await?);
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,2,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&SessionId::parse("other")?,&run,&k,1,"turn").await?);
+    assert!(db.matches_provider_turn(UID+1,&session,&run,&k,1,"turn").await.is_err());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_history_batch_is_atomic_scoped_and_exactly_replayable() -> TestResult {
+    use ai_domain::{MessageId,ProjectId};
+    let (_dir,mut db)=fixture().await?;
+    let chat=ConversationId::parse("import-chat")?;
+    let workspace=WorkspaceId::parse("w")?;
+    let project=ProjectId::parse("p")?;
+    db.create_project(UID,&project,&workspace).await?;
+    db.create_conversation(UID,&chat,103).await?;
+    db.bind_conversation_project(UID,&chat,&project).await?;
+    let session=SessionId::parse("import-session")?;
+    db.create_session(UID,&session,&chat,104).await?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",107).await?;
+    let first=MessageId::parse("first")?;
+    let second=MessageId::parse("second")?;
+    let third=MessageId::parse("third")?;
+    let batch=[HistoryDraft{id:&first,role:MessageRole::User,body:"Hola"},
+        HistoryDraft{id:&second,role:MessageRole::Assistant,body:"Respuesta"}];
+    assert!(db.append_provider_history(UID+1,&session,&chat,&k,1,"native",&batch,108).await.is_err());
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"different",&batch,108).await.is_err());
+    assert_eq!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,108).await?,vec![1,2]);
+    assert_eq!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,109).await?,vec![1,2]);
+    let conflict=[HistoryDraft{id:&third,role:MessageRole::Assistant,body:"new"},
+        HistoryDraft{id:&second,role:MessageRole::Assistant,body:"changed"}];
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&conflict,110).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
+    db.revoke_provider_account(UID,&k,111).await?;
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,112).await.is_err());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
+    use ai_domain::{MessageId,ProjectId};
+    let (_dir,mut db)=fixture().await?;
+    let chat=ConversationId::parse("turn-chat")?;
+    let project=ProjectId::parse("turn-project")?;
+    db.create_project(UID,&project,&WorkspaceId::parse("w")?).await?;
+    db.create_conversation(UID,&chat,103).await?;
+    db.bind_conversation_project(UID,&chat,&project).await?;
+    let session=SessionId::parse("turn-session")?;
+    db.create_session(UID,&session,&chat,104).await?;
+    let run=RunId::parse("turn-run")?;
+    db.append_session_start(UID,&session,&RunEvent::new(RunEventInput{
+        owner:OwnerId::parse("alice")?,run:run.clone(),correlation:CorrelationId::parse("corr")?,
+        version:Version::V1,sequence:1,created_ms:105,timestamp_ms:105,origin:Origin::Local,state:RunState::Queued
+    })?).await?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,106).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),107).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",108).await?;
+    let id=MessageId::parse("response")?;
+    let response=[HistoryDraft{id:&id,role:MessageRole::Assistant,body:"Respuesta"}];
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,109).await.is_err());
+    db.bind_provider_turn(UID,&session,&run,&k,1,"turn",110).await?;
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"foreign",&response,111).await.is_err());
+    let user=[HistoryDraft{id:&id,role:MessageRole::User,body:"not assistant"}];
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&user,111).await.is_err());
+    assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,111).await?,vec![1]);
+    assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,112).await?,vec![1]);
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
 async fn stale_session_capability_cannot_admit_new_turn_even_with_latest_revision()->TestResult{
     let (_dir,mut db)=fixture().await?;
     let s=SessionId::parse("s")?;let r=RunId::parse("run")?;

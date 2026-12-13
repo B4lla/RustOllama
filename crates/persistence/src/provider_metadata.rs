@@ -64,9 +64,6 @@ impl Instance {
         tx.commit().await?;Ok(ProviderAccountKey{id:d.id.clone(),epoch:uint(epoch)?})
     }
     /// Persist an independently reviewed native subscription account identity.
-    /// A shared leased Instance is sufficient: the exact successor check and
-    /// insertion are in one SQLite transaction. Conflicting writes fail closed.
-    /// The authenticated host must still serialize account lifecycle effects.
     /// The digest is an opaque non-secret host binding, not a credential.
     /// An exact retry is allowed only at the expected successor epoch, and
     /// a previously revoked native identity cannot be silently reactivated.
@@ -116,6 +113,29 @@ impl Instance {
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())
     }
+    /// Exact owner/account/epoch lookup; never exposes the credential reference.
+    pub async fn provider_account(&self,uid:u32,k:&ProviderAccountKey)->Result<Option<ProviderAccountSummary>> {
+        if !valid_key(k) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let row:Option<(String,String,i64,Option<i64>)>=sqlx::query_as("SELECT provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=?")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).fetch_optional(&mut *tx).await?;
+        let record=row.map(|(p,b,t,r)|{
+            if r.is_some_and(|x|x<t) {return Err(StoreError::Integrity);}
+            Ok(ProviderAccountSummary{key:k.clone(),provider:ProviderKind::parse(&p)?,billing:BillingKind::parse(&b)?,bound_ms:uint(t)?,revoked_ms:r.map(uint).transpose()?})
+        }).transpose()?;
+        tx.commit().await?;Ok(record)
+    }
+    /// Confirm the exact immutable registration staged by a trusted host.
+    /// No retrieval of the opaque vault reference; no login or grant.
+    pub async fn matches_provider_registration(&self,uid:u32,k:&ProviderAccountKey,d:&ProviderAccountDraft,bound_ms:u64)->Result<bool> {
+        if !valid_key(k)||k.id!=d.id||d.vault_ref.as_deref().is_some_and(|r|!valid_id(r)) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=? AND provider=? AND billing_kind=? AND credential_ref IS ? AND bound_ms=? AND revoked_ms IS NULL)")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(d.provider.as_str()).bind(d.billing.as_str()).bind(d.vault_ref.as_deref()).bind(int(bound_ms)?).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
+    }
     pub async fn list_provider_accounts(&self,uid:u32,after:Option<&ProviderAccountKey>,limit:u32)->Result<ProviderAccountPage> {
         if !(1..=64).contains(&limit)||after.is_some_and(|k|!valid_key(k)) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
@@ -141,20 +161,6 @@ impl Instance {
             .bind(&owner).bind(&k.id).bind(epoch).bind(rev).bind(&d.adapter_version).bind(d.hash.as_slice()).bind(int(now)?).bind(d.expires_ms.map(int).transpose()?).execute(&mut *tx).await?;
         tx.commit().await?;uint(rev)
     }
-    /// Exact epoch lookup, with no credential reference returned.
-    pub async fn provider_account(&self,uid:u32,k:&ProviderAccountKey)->Result<Option<ProviderAccountSummary>>{
-        if !valid_key(k){return Err(StoreError::ProviderTransition);}
-        let mut tx=self.pool.begin().await?;
-        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
-        let row:Option<(String,String,i64,Option<i64>)>=sqlx::query_as(
-            "SELECT provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=?")
-            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).fetch_optional(&mut *tx).await?;
-        let result=row.map(|(p,b,bound,revoked)|Ok::<_,StoreError>(ProviderAccountSummary{
-            key:k.clone(),provider:ProviderKind::parse(&p)?,billing:BillingKind::parse(&b)?,
-            bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?
-        })).transpose()?;
-        tx.commit().await?;Ok(result)
-    }
     /// Principal-wide effects may target only the newest exact epoch, even
     /// if that epoch is already revoked. Historical receipts remain readable.
     pub async fn is_latest_provider_epoch(&self,uid:u32,k:&ProviderAccountKey)->Result<bool>{
@@ -173,6 +179,15 @@ impl Instance {
             .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(int(now)?).fetch_optional(&mut *tx).await?;
         let result=row.map(|(r,v,h,o,e)|Ok::<_,StoreError>(CapabilityRecord{revision:uint(r)?,adapter_version:v,hash:decode_hash(h)?,observed_ms:uint(o)?,expires_ms:e.map(uint).transpose()?})).transpose()?;
         tx.commit().await?;Ok(result)
+    }
+    /// A new logical session for explicit account selection must not have
+    /// any existing run or provider binding. This is metadata only.
+    pub async fn unused_provider_session(&self,uid:u32,session:&SessionId)->Result<bool> {
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_session s JOIN conversation c USING(owner_id,conversation_id) WHERE s.owner_id=?1 AND s.session_id=?2 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL AND NOT EXISTS(SELECT 1 FROM provider_session_binding p WHERE p.owner_id=s.owner_id AND p.session_id=s.session_id) AND NOT EXISTS(SELECT 1 FROM run_session r WHERE r.owner_id=s.owner_id AND r.session_id=s.session_id))")
+            .bind(&owner).bind(session.as_str()).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
     }
     /// A binding is immutable; no automatic migration to another account.
     /// Exact retries of a still-current binding succeed without rewriting it.
@@ -207,6 +222,16 @@ impl Instance {
             .bind(run.as_str()).bind(turn).bind(int(now)?).bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).execute(&mut *tx).await?.rows_affected();
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())
+    }
+    /// Verify the immutable turn receipt without exposing provider IDs.
+    /// Exact match only, with the original session and owner.
+    pub async fn matches_provider_turn(&self,uid:u32,session:&SessionId,run:&RunId,k:&ProviderAccountKey,capability:u64,turn:&str)->Result<bool> {
+        if !valid_key(k)||capability==0||!valid_id(turn) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN provider_session_binding s USING(owner_id,session_id) WHERE t.owner_id=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=? AND s.account_id=? AND s.epoch=? AND s.capability_revision=?)")
+            .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(turn).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
     }
     /// Historical binding metadata; not proof of a currently connected session.
     pub async fn read_provider_binding(&self,uid:u32,session:&SessionId)->Result<Option<ProviderBinding>> {

@@ -4,7 +4,9 @@
 use ai_ipc::{provider_auth as wire,linux::{self,Listener},control::ControlError};
 use ai_provider_gateway::{codex::{wire_v2::auth::Phase as NativePhase,profile_journal::{AnchorStore,SelectionReview}},
     lifecycle::process::{self,onboarding::{Host,Registration}}};
-use ai_domain::{EvidenceId,JobId};
+use ai_domain::JobId;
+use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
+use crate::codex_accounts::RegistryReview;
 use crate::canonical_onboarding::{Login,State,Step};
 const TTL_MS:u64=30_000;
 const STEPS:[wire::Step;9]=[wire::Step::Initialize,wire::Step::CheckAccount,wire::Step::StartLogin,
@@ -103,9 +105,7 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
     pub fn state(&self)->State{self.login.state()}
     pub fn account_key(&self)->&ai_provider_gateway::AccountKey{self.login.account_key()}
     pub fn scope(&self)->&ai_provider_gateway::Scope{self.login.scope()}
-    pub fn pending_at(&mut self,now:u64)->Result<Option<Intent>,Error>{
-        self.queue.observe(now)?;Ok(self.queue.pending.clone())
-    }
+    pub fn pending_at(&mut self,now:u64)->Result<Option<Intent>,Error>{self.queue.observe(now)?;Ok(self.queue.pending.clone())}
     pub fn epoch(&self)->Option<&ai_persistence::ProviderAccountKey>{self.login.epoch()}
     fn allowed(&self)->Vec<wire::Step>{
         STEPS.into_iter().filter(|s|local(*s).is_some_and(|s|self.login.allowed(s))).collect()
@@ -129,13 +129,19 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
     }
     /// Trusted local host only. Independent review/registration callbacks are
     /// not IPC data. If a future is cancelled, the consumed intent cannot replay.
-    pub async fn execute(&mut self,intent:&Intent,authority:&mut impl Confirmation,timeout:u64,
-        mut clock:impl FnMut()->u64,register:impl FnOnce(&Registration,u64)->ResultEvidence,
+    pub async fn execute<V:OsStore>(&mut self,intent:&Intent,authority:&mut impl Confirmation,timeout:u64,
+        mut clock:impl FnMut()->u64,broker:&mut host::Service<V>,
+        register:impl std::ops::AsyncFnOnce(&Registration,u64)->ResultReview,
         review:Option<&SelectionReview>)->Result<(),Error>{
         let allowed=self.allowed();let now=clock();
         self.queue.consume(intent,now,&allowed,authority)?;
-        let after=clock();
-        if after<now||after>=intent.expires_ms{return Err(Error::Rejected);}
+        if !matches!(intent.step,wire::Step::Abort|wire::Step::Cancel){
+            self.login.check_broker(broker,clock()).await.map_err(Error::Controller)?;
+        }
+        let at=clock();
+        if at<now||at>=intent.expires_ms{return Err(Error::Rejected);}
+        let timeout=timeout.min(intent.expires_ms-at);
+        if timeout==0{return Err(Error::Rejected);}
         let result=match intent.step{
             wire::Step::Initialize=>self.login.initialize(timeout,&mut clock).await,
             wire::Step::CheckAccount=>self.login.read_account(timeout,&mut clock).await,
@@ -143,15 +149,15 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
             wire::Step::OpenBrowser=>self.login.open_browser(true,clock()),
             wire::Step::Poll=>self.login.poll(timeout,&mut clock).await.map(|_|()),
             wire::Step::Cancel=>self.login.cancel(timeout,&mut clock).await,
-            wire::Step::FinishNative=>self.login.finish_native(timeout,&mut clock,register).await,
-            wire::Step::PublishAccount=>self.login.publish(review.ok_or(Error::Rejected)?,clock()).await.map(|_|()),
+            wire::Step::FinishNative=>self.login.finish_native(timeout,&mut clock,broker,register).await,
+            wire::Step::PublishAccount=>self.login.publish(review.ok_or(Error::Rejected)?,broker,&mut clock).await.map(|_|()),
             wire::Step::Abort=>self.login.abort(timeout).await.map(|_|()),
             wire::Step::Unknown=>return Err(Error::Rejected),
         };
         result.map_err(Error::Controller)
     }
 }
-type ResultEvidence=Result<EvidenceId,process::Error>;
+type ResultReview=Result<RegistryReview,process::Error>;
 #[cfg(test)]
 mod tests{
     use super::*;

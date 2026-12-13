@@ -590,8 +590,19 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
     /// The non-clone receipt never leaves the owner until independently
     /// verified exit and both stores have recorded registration. Central
     /// authority must keep the account non-admissible until local publication.
-    pub async fn finish(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    pub async fn finish(&mut self, timeout_ms: u64, clock: impl FnMut() -> u64,
         register: impl FnOnce(&Registration, u64) -> Result<EvidenceId, Error>,
+    ) -> Result<(), Error> {
+        self.finish_async(timeout_ms, clock, async move |registration, now| register(registration, now)).await
+    }
+
+    /// The registry may need async database I/O. The durable onboarding
+    /// claim remains held throughout, including cancellation during the
+    /// callback. Revalidate the exact claim and expiry after the await,
+    /// before publishing local RegistrationPending and final Ready.
+    /// No automatic retry of an ambiguous central commit.
+    pub async fn finish_async(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        register: impl std::ops::AsyncFnOnce(&Registration, u64) -> Result<EvidenceId, Error>,
     ) -> Result<(), Error> {
         if self.blocked { return Err(Error::State); }
         let registration = {
@@ -601,7 +612,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
         };
         self.blocked = true;
         let now = clock();
-        let result = (|| {
+        let result = async {
             if now < self.process.last_now || now >= self.process.prepared.review.expires_ms {
                 return Err(Error::Timeout);
             }
@@ -613,11 +624,25 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 return Err(Error::Review);
             }
             self.process.tree.verify_cleanup_barrier()?;
-            let evidence = register(&registration, now)?;
-            let staged = self.journal.commit_registration(self.store, registration, &evidence, now)
+            let duration = budget(self.process.prepared.review.expires_ms, now, timeout_ms)?;
+            let evidence = tokio::time::timeout(duration, register(&registration, now)).await
+                .map_err(|_| Error::Timeout)??;
+            let registered_now = clock();
+            if registered_now < now || registered_now >= self.process.prepared.review.expires_ms {
+                return Err(Error::Timeout);
+            }
+            self.journal.require_published(self.store).map_err(|_| Error::Review)?;
+            self.journal.check_onboarding(&self.process.prepared, &registration.claim, registered_now)
+                .map_err(|_| Error::Review)?;
+            if !self.authority.check_claim(&self.process.prepared, &registration.claim, registered_now)
+                || !self.authority.revalidate(&self.process.prepared.review, registered_now) {
+                return Err(Error::Review);
+            }
+            self.process.tree.verify_cleanup_barrier()?;
+            let staged = self.journal.commit_registration(self.store, registration, &evidence, registered_now)
                 .map_err(|_| Error::Review)?;
             let observed = clock();
-            if observed < now || observed >= self.process.prepared.review.expires_ms {
+            if observed < registered_now || observed >= self.process.prepared.review.expires_ms {
                 return Err(Error::Timeout);
             }
             let activation = self.authority.confirm_registration(&self.process.prepared,
@@ -633,7 +658,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
             self.journal.commit_activation(self.store, final_now, &activation)
                 .map_err(|_| Error::Review)?;
             Ok(())
-        })();
+        }.await;
         if result.is_err() {
             let mut host = JournalAuthority { journal: self.journal, store: self.store,
                 host: self.authority, last_now: now.max(self.process.last_now) };

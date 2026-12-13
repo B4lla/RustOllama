@@ -1,0 +1,161 @@
+# F01/F18/F14 — canonical Claude Code accounts
+
+The existing official human-only CLI catalogue and native selection are
+reused. The registration API requires a selected verified official
+isolated native login, zero-extra-charge review, exact live project/session,
+fresh authority before and after the broker inventory check, and explicit
+confirmation. F01 stores an opaque digest of account, observed login binding
+and generation, not a credential or fabricated F18 slot. New enrollment
+requires a new internal account ID. The profile projection exposes only
+registered/revoked/paths-available and unverified authorization.
+
+The existing Linux Service::open_registered entry point opens the same
+instance and profile journal, checks the exact canonical logical session,
+unused session state, account epoch and registration reference, F18
+inventory, and revalidates the existing selection before constructing the
+dispatcher and binding the native human IPC endpoint. This does not bind
+a fabricated provider thread or start a process. The older Service::open
+remains the explicit laboratory route. F18 is checked at entry; the supplied
+native authority must independently enforce revocation and login on every
+effect. No automatic account rotation, model prompt injection, API billing,
+usage inference, terminal transcript extraction or Claude SDK activation.
+
+Concrete official login observation, AtomicLauncher, NativeUi/Painter,
+Windows implementation and product UI are still required. The account
+catalogue and adapters are not proof that a subscription is authenticated.
+
+## Revocation and pinned native UI route
+
+The native selected generation is rechecked against the current physical
+profile, binary, catalogue fingerprint and journal after external async
+work. The pinned human UI broker also has a registered-account opening
+route. Idle revocation requires the held catalog lease, exact canonical
+account and fresh explicit review; F18 is revoked first and F01 second.
+An outstanding stop request or partial write requires reconciliation.
+The profile and native credential files are preserved. No provider-side
+logout or removal is inferred. Native session/turn IDs remain unknown;
+there is no fabricated provider_session_binding and no durable mapping
+from an interactive CLI attempt to the logical session yet.
+Regression tests for registration-reference drift, catalogue change,
+clock and revocation review are written, not executed.
+
+## Logical session correlation before spawn
+
+Registered Claude services now configure an exact local session and
+controller epoch on the selected journal. The reservation record writes
+this correlation before the existing physical launch boundary. V3 payloads
+retain the v2 envelope and include the logical session and account epoch;
+legacy v2 payloads retain their original canonical encoding. V3 lifecycle
+checksums bind the complete reservation, not merely the native review.
+Mismatched epoch, scope, account or local session cannot reserve or clear
+a different attempt. No additional SQL migration or native thread ID is
+introduced. The existing reservation remains until physical release;
+this is recovery correlation, not an archived transcript or successful
+provider turn. The local filesystem journal is cooperative and the
+existing native host remains responsible for actual physical authority.
+
+## Owner lifecycle and recovery
+
+The native controller now exposes a host-only sampled lifecycle projection
+without a connected peer or input grant. The daemon associates it with the
+selected canonical session and reports idle/review/preparing/suspended/
+interactive/stopping/uncertain/recovery-required distinctly. Account
+reselection is reported only after shutdown admission and full quiescence.
+Startup recovery reads the V3 reservation correlation and checks the
+historical account and current canonical project/session separately;
+missing/closed/revoked records are diagnostic, never a reason to block
+privileged cleanup or adopt the old process. This view does not expose
+PIDs, paths, evidence, raw native IDs or credentials. Regression tests
+cover legacy encoding, local correlation after restart, epoch mismatches
+and lifecycle receipt substitution. No tests/build/CI were executed.
+
+## Continuous registered service guard
+
+The registered entry point now returns a distinct owner that retains the
+same shared anchored F18 service for the entire lifetime. Before each
+bounded IPC tick and authenticated local terminal gesture it checks live
+F01 session/scope, immutable account epoch/registration, broker inventory,
+revocation and dispatch hold. A 250 ms budget covers broker lock acquisition
+and the asynchronous review, using the existing wire clock plus elapsed
+monotonic time. The broker mutex remains held for the bounded synchronous
+effect; adapters must not acquire it recursively. A denial closes admission
+and requests cleanup, while drain and recovery remain usable without
+credentials. The legacy lab route is unchanged. The caller must keep
+driving the owner and enforce native deadlines independently; this is
+not an autonomous or hard real-time revocation monitor. The concrete
+native authority remains mandatory. The Codex launch gate is not used as
+a substitute for the atomic Claude launcher.
+
+## Physical parent identity before launch
+
+The Linux platform pins the actual cgroup-v2 domain parent descriptor
+before confirmation, checks its boot/device/inode and current pathname
+before and after launcher attestation, and creates the fresh child from
+the retained descriptor only. It refuses root, non-cgroup and threaded
+parents and rechecks after the durable group intent and creation. No
+existing group is adopted. This does not prove exclusive delegation or
+supply clone/exec suspension, terminal ownership or a native launcher.
+Regression tests for invalid parent paths and review-time fencing were
+written, not executed.
+
+## Reviewed capability, usage and context metadata
+
+The registered Claude owner can request a read-only observation from an
+independently trusted native observer. It rechecks F01/F18 and uses the
+exact native login pin and canonical session. The capability policy
+exposes native-human-only, unknown, unsupported and policy-blocked
+states; it does not authorize SDK, headless automation or compact
+commands. Observed account windows remain separate from per-run usage.
+Context is accepted only for the current interactive attempt. Missing
+counts remain absent; no context maximum, percentage, billed tokens or
+cost is inferred. The response expiry is bounded by the earliest
+capability expiry and login review. A supplied observer must enforce
+its own synchronous effect/time limits; no provider network request,
+terminal parsing or actual observer implementation is added.
+
+A selected registered account can also inspect the existing typed
+configuration inventory in its exact reviewed workspace. The daemon
+projects six source categories, known model/effort aliases, declared
+permission modes, model counts, findings and managed-source absence
+without paths or arbitrary values. Effective model and effort are
+intentionally unknown. Both the native selection and broker are
+rechecked; this is a read-only settings projection, not an entitlement
+or execution grant. No usage receipt is fabricated in F01: reviewed
+native account windows/context do not represent measured run-level
+tokens in schema v22. Tests are written but not executed.
+
+## Unified canonical registration and service
+
+New Claude registrations use the same domain-separated native proof
+as canonical_auth in #30. Existing exact legacy declarations can be
+read without rewriting them; the service pins one format and never
+falls back during execution. The canonical service now delegates to
+RegisteredService, requires the logical session and shared F18 broker,
+and no longer exposes a mutable unguarded Service. Its source API
+changes accordingly. The legacy laboratory open remains explicitly
+separate. Active revocation closes admission before fencing the
+pinned F01/F18 account; uncertain writes or outstanding stop requests
+retain the owner for reconciliation. The local-account epoch remains
+one until permanent-ID revocation policy is redesigned. Codex staged
+registration still needs a separate activation reconciliation.
+
+## Claude runtime metadata IPC
+
+HostedClaude owns the existing registered service and the new local
+claude-runtime-v1 listener. Requests pin the exact local session,
+account and epoch; status has a monotonic revision and a short expiry.
+Optional reviewed observations expose only typed capability states,
+subscription windows and occupied/max context when independently
+attributed to the current native interactive attempt. Unknown values
+remain absent. No command, raw terminal output, native thread ID,
+SDK payload, secret, automatic compaction or arbitrary attachment
+enters this socket. The existing native terminal path remains separate
+and continues through the guarded owner. Native polling invalidates
+stale metadata on attempt/stage changes; a stable reviewed observation
+retains its original expiry. A stop proposal targets the exclusive
+registered owner, requires independent local confirmation and is consumed
+before closing admission; it is not sign-out or proof of exit.
+Drain/recovery remain independent of current credentials. The caller
+must drive polling, review and shutdown, and supply actual trusted
+native observations. The main executable and GUI have not been
+connected; no real launch, socket exchange or test was executed.

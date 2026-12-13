@@ -22,6 +22,26 @@ pub struct NativeLink {
     pub mapping: NativeRef,
 }
 
+/// Acknowledged turn metadata retained for this one dispatch even after
+/// the protocol session clears its active turn. No output or credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnReceipt {
+    turn: codex::NativeTurnRef,
+    accepted_ms: u64,
+    terminal: Option<(codex::Outcome, u64)>,
+}
+impl TurnReceipt {
+    pub fn turn(&self) -> &codex::NativeTurnRef { &self.turn }
+    pub fn accepted_ms(&self) -> u64 { self.accepted_ms }
+    pub fn terminal(&self) -> Option<(codex::Outcome, u64)> { self.terminal }
+    fn finish(&mut self, turn: &codex::NativeTurnRef, outcome: codex::Outcome, now: u64) -> Result<(), Error> {
+        if &self.turn != turn || self.terminal.is_some() || now < self.accepted_ms
+            || outcome == codex::Outcome::Unknown { return Err(Error::State); }
+        self.terminal = Some((outcome, now));
+        Ok(())
+    }
+}
+
 /// Exclusive claim on one Book admission and Pool lease. No retries or fallback.
 /// Abandonment requires explicit abort or supervisor expiry/reconciliation.
 pub struct CodexDispatch {
@@ -31,6 +51,7 @@ pub struct CodexDispatch {
     native_bound: bool,
     attempted: bool,
     terminal: Option<codex::Outcome>,
+    receipt: Option<TurnReceipt>,
 }
 impl CodexDispatch {
     pub fn open(pool: &mut Pool, book: &Book, now: u64, lease: Lease, session: codex::Session,
@@ -55,10 +76,12 @@ impl CodexDispatch {
             _ => return Err(Error::Identity),
         };
         pool.worker_mut(lease.worker)?.dispatch_claimed = true;
-        Ok(Self { lease, pending, session, native_bound, attempted: false, terminal: None })
+        Ok(Self { lease, pending, session, native_bound, attempted: false, terminal: None, receipt: None })
     }
 
     pub fn phase(&self) -> codex::Phase { self.session.phase() }
+    pub(crate) fn native_bound(&self) -> bool { self.native_bound }
+    pub(crate) fn receipt(&self) -> Option<&TurnReceipt> { self.receipt.as_ref() }
     pub fn pending(&self) -> Option<&codex::Ticket> { self.session.pending() }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.terminal }
     fn active(&self, pool: &mut Pool, now: u64) -> Result<(), Error> {
@@ -128,9 +151,23 @@ impl CodexDispatch {
         self.active(pool, now)?;
         let rejected = matches!(self.session.pending(), Some(t) if t.operation() == codex::Operation::StartTurn)
             && matches!(&reply, codex::Reply::Error(_));
+        let accepted = match &reply {
+            codex::Reply::Turn(turn) => {
+                if !self.native_bound || !self.attempted || self.receipt.is_some()
+                    || self.session.pending().is_none_or(|t| t.operation() != codex::Operation::StartTurn) {
+                    self.quarantine(pool);
+                    return Err(Error::State);
+                }
+                Some(turn.clone())
+            }
+            _ => None,
+        };
         if let Err(e) = self.session.reply_from_envelope(connection, envelope, reply) {
             self.quarantine(pool);
             return Err(e.into());
+        }
+        if let Some(turn) = accepted {
+            self.receipt = Some(TurnReceipt { turn, accepted_ms: now, terminal: None });
         }
         if rejected {
             self.quarantine(pool);
@@ -162,7 +199,7 @@ impl CodexDispatch {
             return Err(e.into());
         }
         self.terminal = Some(outcome);
-        if outcome == codex::Outcome::Unknown {
+        if self.receipt.as_mut().is_none_or(|r| r.finish(turn, outcome, now).is_err()) {
             self.quarantine(pool);
             return Err(Error::State);
         }
@@ -197,5 +234,24 @@ impl CodexDispatch {
         self.active(pool, now)?;
         self.quarantine(pool);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn one_turn_receipt_survives_terminal_and_rejects_replay() {
+        let turn = codex::NativeTurnRef::parse("turn").unwrap();
+        let other = codex::NativeTurnRef::parse("other").unwrap();
+        let mut r = TurnReceipt { turn: turn.clone(), accepted_ms: 10, terminal: None };
+        assert!(r.finish(&other, codex::Outcome::Completed, 10).is_err());
+        assert!(r.finish(&turn, codex::Outcome::Completed, 9).is_err());
+        assert!(r.finish(&turn, codex::Outcome::Unknown, 10).is_err());
+        assert!(r.finish(&turn, codex::Outcome::Completed, 10).is_ok());
+        assert_eq!(r.turn(), &turn);
+        assert_eq!(r.terminal(), Some((codex::Outcome::Completed, 10)));
+        assert!(r.finish(&turn, codex::Outcome::Failed, 11).is_err());
     }
 }

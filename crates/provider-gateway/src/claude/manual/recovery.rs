@@ -5,11 +5,12 @@
 //! that the original tree and terminal have been released.
 use super::{EpochId,Handoff,ProcessRef,Review,Verified};
 use super::host::Platform;
-use super::journal::{self,Journal,Lifecycle};
+use super::journal::{self,Journal,Lifecycle,LocalSession};
 use super::observed::ObservedHost;
 use super::supervisor::{self,BackendError,Host,Isolation,Launch,Observation,Supervisor};
 use super::terminal_access;
 use ai_domain::OwnerId;
+use crate::{AccountKey,Scope};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Owner,NothingPending,Journal(journal::Error),Supervisor(supervisor::Error) }
@@ -39,9 +40,19 @@ pub struct Status{
     pub resume_acknowledged:bool,pub stop_requested:bool,pub stop_acknowledged:bool,
     pub direct_child_exited:bool,
 }
+/// Historical local correlation; never authorizes an adopted native session.
+#[derive(Clone,PartialEq,Eq)]
+pub struct Correlation {
+    pub local: LocalSession,
+    pub account: AccountKey,
+    pub scope: Scope,
+    pub epoch: EpochId,
+    pub attempt: super::AttemptId,
+}
 pub struct Recovery<P:Platform>{
     supervisor:Supervisor<ObservedHost<RecoveryHost<P>>>,
     historical:Lifecycle,
+    correlation:Option<Correlation>,
 }
 impl<P:Platform> Recovery<P>{
     pub fn open(journal:Journal,owner:&OwnerId,epoch:EpochId,platform:P)->Result<Self,Error>{
@@ -50,11 +61,16 @@ impl<P:Platform> Recovery<P>{
         if &review.verified.account.key.owner!=owner||&review.verified.account.scope.owner!=owner||
             review.verified.account.key.provider.as_str()!="claude"{return Err(Error::Owner);}
         let historical=journal.lifecycle(&review).map_err(Error::Journal)?;
+        let correlation=journal.saved_local_session().map_err(Error::Journal)?.map(|local|Correlation{
+            local,account:review.verified.account.key.clone(),scope:review.verified.account.scope.clone(),
+            epoch:review.epoch.clone(),attempt:review.attempt.clone(),
+        });
         let now=platform.now_ms();
         let host=ObservedHost::new(RecoveryHost{platform});
         let supervisor=Supervisor::durable_terminal(host,epoch,now,journal).map_err(Error::Supervisor)?;
-        Ok(Self{supervisor,historical})
+        Ok(Self{supervisor,historical,correlation})
     }
+    pub fn correlation(&self)->Option<&Correlation>{self.correlation.as_ref()}
     pub fn status(&self)->Status{
         Status{recovery_required:self.supervisor.status().recovery_required,
             recorded_process:self.historical.process.is_some(),resume_requested:self.historical.resume_requested,

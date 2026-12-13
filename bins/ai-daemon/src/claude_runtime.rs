@@ -1,0 +1,196 @@
+//! The registered Claude owner hosts this metadata sidecar; actual terminal
+//! gestures still go through the native authenticated control surface.
+use crate::{claude_service::{RegisteredService,LifecycleView,Error as ServiceError},claude_observations};
+use ai_provider_gateway::{credential_vault::OsStore,claude::manual::{host::Platform,
+    authorization,dispatch::control::wire::{self,worker::linux::Admission}}};
+use ai_ipc::{claude_runtime as protocol,linux::{self,Listener},control::ControlError};
+use std::time::Duration;
+#[derive(Debug)]
+pub enum Error{Service(ServiceError),Control(ControlError),Denied}
+impl From<ServiceError> for Error{fn from(e:ServiceError)->Self{Self::Service(e)}}
+impl From<ControlError> for Error{fn from(e:ControlError)->Self{Self::Control(e)}}
+#[derive(Clone,PartialEq,Eq)]
+pub struct StopIntent{session:String,account:String,revision:u64,expires_ms:u64}
+impl StopIntent{
+    pub fn session(&self)->&str{&self.session}
+    pub fn account(&self)->&str{&self.account}
+    pub fn revision(&self)->u64{self.revision}
+    pub fn expires_ms(&self)->u64{self.expires_ms}
+}
+pub trait Confirmation{fn confirm_stop(&mut self,intent:&StopIntent,now:u64)->bool;}
+#[derive(PartialEq,Eq)]
+struct Sample{
+    stage:protocol::Stage,stopping:bool,recovery:bool,quiescent:bool,reselect:bool,
+    observation:Option<protocol::Observation>,
+    attempt:Option<ai_provider_gateway::claude::manual::AttemptId>,
+}
+fn project(v:claude_observations::View)->protocol::Observation{
+    protocol::Observation{observed_ms:v.observed_ms,expires_ms:v.expires_ms,release:v.release,
+        capabilities:v.capabilities.into_iter().map(|c|protocol::Capability{
+            feature:c.feature.into(),availability:match c.availability{
+                "native_human_only"=>protocol::Availability::NativeHumanOnly,
+                "unsupported"=>protocol::Availability::Unsupported,
+                "blocked"=>protocol::Availability::Blocked,_=>protocol::Availability::Unknown} as i32
+        }).collect(),windows:v.windows.into_iter().map(|w|protocol::Window{
+            kind:w.kind.into(),used_basis_points:w.used_basis_points,reset_unix_ms:w.reset_unix_ms
+        }).collect(),context:v.context.map(|c|protocol::Context{used_tokens:c.used_tokens,max_tokens:c.max_tokens})}
+}
+fn stage(v:&LifecycleView)->protocol::Stage{
+    match v.stage{"idle"=>protocol::Stage::Idle,"review"=>protocol::Stage::Review,
+        "preparing"=>protocol::Stage::Preparing,"suspended"=>protocol::Stage::Suspended,
+        "interactive"=>protocol::Stage::Interactive,"stopping"=>protocol::Stage::Stopping,
+        "uncertain"=>protocol::Stage::Uncertain,_=>protocol::Stage::RecoveryRequired}
+}
+struct Queue{
+    uid:u32,session:String,account:String,revision:u64,last_now:u64,
+    sample:Option<Sample>,expires:u64,pending:Option<StopIntent>,
+}
+impl Queue{
+    fn advance(&mut self)->Result<(),Error>{
+        self.revision=self.revision.checked_add(1).ok_or(Error::Denied)?;Ok(())
+    }
+    fn clear(&mut self)->Result<(),Error>{self.sample=None;self.pending=None;self.advance()}
+    fn clear_sample(&mut self)->Result<(),Error>{self.sample=None;self.advance()}
+    fn update(&mut self,sample:Sample,now:u64,expires:u64)->Result<(),Error>{
+        if now<self.last_now||now>=expires{self.clear()?;return Err(Error::Denied);}
+        if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear_sample()?;}
+        if sample.stopping||self.pending.as_ref().is_some_and(|p|now>=p.expires_ms){self.pending=None;}
+        self.last_now=now;self.expires=expires;self.sample=Some(sample);Ok(())
+    }
+    fn request(&mut self,uid:u32,q:&protocol::Request,now:u64)->Result<protocol::Reply,Error>{
+        if uid!=self.uid||q.session!=self.session||q.account!=self.account||q.epoch!=1{
+            return Err(Error::Denied);
+        }
+        let op=protocol::validate_request(q)?;
+        if now<self.last_now||now>=self.expires{self.clear()?;return Err(Error::Denied);}
+        self.last_now=now;
+        if self.pending.as_ref().is_some_and(|p|now>=p.expires_ms){self.pending=None;self.advance()?;}
+        let s=self.sample.as_ref().ok_or(Error::Denied)?;
+        let can_stop=!s.stopping;
+        match op{
+            protocol::Operation::Status=>{},
+            protocol::Operation::ReadObservation if q.revision==self.revision&&s.observation.is_some()=>{},
+            protocol::Operation::ProposeStop if q.revision==self.revision&&can_stop&&self.pending.is_none()=>{
+                self.advance()?;
+                self.pending=Some(StopIntent{session:self.session.clone(),account:self.account.clone(),
+                    revision:self.revision,expires_ms:self.expires});
+            }
+            protocol::Operation::WithdrawStop if q.revision==self.revision&&self.pending.is_some()=>{
+                self.advance()?;self.pending=None;
+            }
+            _=>return Err(Error::Denied),
+        }
+        let s=self.sample.as_ref().ok_or(Error::Denied)?;
+        Ok(protocol::Reply{version:protocol::VERSION,sequence:q.sequence,code:protocol::Code::Ok as i32,
+            session:self.session.clone(),account:self.account.clone(),epoch:1,revision:self.revision,
+            observed_ms:now,expires_ms:self.expires,stage:s.stage as i32,stopping:s.stopping,
+            recovery_required:s.recovery,quiescent:s.quiescent,can_reselect:s.reselect,
+            can_stop:can_stop&&self.pending.is_none(),stop_pending:self.pending.is_some(),
+            observation_available:s.observation.is_some(),
+            observation:if op==protocol::Operation::ReadObservation{s.observation.clone()}else{None}})
+    }
+}
+/// Owns the listener and registered native owner together. No alternate
+/// mutable Service escape hatch. Host drives tick explicitly and performs
+/// native local-terminal actions through the guarded owner.
+pub struct HostedClaude<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore>{
+    listener:Listener,owner:RegisteredService<P,A,B,C,V>,queue:Queue,
+}
+impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsStore> HostedClaude<P,A,B,C,V>{
+    pub fn new(mut owner:RegisteredService<P,A,B,C,V>,revision:u64)->Result<Self,(RegisteredService<P,A,B,C,V>,Error)>{
+        if revision==0||revision==u64::MAX{return Err((owner,Error::Denied));}
+        let uid=match linux::local_uid(){Ok(v)=>v,Err(e)=>return Err((owner,e.into()))};
+        let now=match owner.runtime_now(){Ok(v)=>v,Err(e)=>return Err((owner,e.into()))};
+        let listener=match Listener::bind_claude_runtime(owner.instance_directory()){
+            Ok(v)=>v,Err(e)=>return Err((owner,e.into()))};
+        let queue=Queue{uid,session:owner.logical_session().as_str().into(),account:owner.account_id().into(),
+            revision,last_now:now,sample:None,expires:0,pending:None};
+        Ok(Self{listener,owner,queue})
+    }
+    /// Refresh only from the same authorized owner. Unknown observations
+    /// are omitted, never synthesized. Cleanup does not require credentials.
+    pub async fn sample(&mut self,source:Option<&mut impl claude_observations::Observer>)->Result<(),Error>{
+        let observation=if self.owner.stopping(){None}else{
+            if let Err(e)=self.owner.review_metadata().await{self.queue.clear()?;return Err(e.into());}
+            match source{
+                Some(s)=>match self.owner.observe(s).await{
+                    Ok(v)=>Some(project(v)),Err(e)=>{self.queue.clear()?;return Err(e.into());}},
+                None=>None,
+            }
+        };
+        let now=self.owner.runtime_now()?;
+        let view=self.owner.lifecycle_view();
+        let stage=stage(&view);
+        let mut observation=observation;
+        if stage!=protocol::Stage::Interactive{
+            if let Some(o)=observation.as_mut(){o.context=None;}
+        }
+        let expires=now.checked_add(15_000).ok_or(Error::Denied)?
+            .min(observation.as_ref().map_or(u64::MAX,|o|o.expires_ms));
+        self.queue.update(Sample{stage,stopping:view.stopping,recovery:view.recovery_required,
+            quiescent:view.quiescent,reselect:view.can_reselect,observation,
+            attempt:self.owner.runtime_attempt().cloned()},now,expires)
+    }
+    /// One short bounded exchange; call tick between exchanges. Never
+    /// execute terminal input or a provider action within the socket stack.
+    pub async fn serve_one(&mut self,wait_ms:u64)->Result<bool,Error>{
+        if wait_ms==0||wait_ms>20{return Err(Error::Denied);}
+        let peer=match tokio::time::timeout(Duration::from_millis(wait_ms),self.listener.accept()).await{
+            Err(_)=>return Ok(false),Ok(Ok(p))=>p,Ok(Err(e))=>return Err(e.into())};
+        let owner=&mut self.owner;let queue=&mut self.queue;
+        match tokio::time::timeout(Duration::from_millis(20),linux::claude_runtime_session(peer,|uid,q|{
+            let seq=q.sequence;
+            match owner.runtime_now().map_err(Error::from).and_then(|now|queue.request(uid,&q,now)){
+                Ok(r)=>r,Err(_)=>protocol::Reply{version:protocol::VERSION,sequence:seq,
+                    code:protocol::Code::Unavailable as i32,..Default::default()},
+            }
+        })).await{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
+    }
+    pub fn pending(&self)->Option<&StopIntent>{self.queue.pending.as_ref()}
+    pub fn confirm_stop(&mut self,intent:&StopIntent,authority:&mut impl Confirmation)->Result<(),Error>{
+        let now=self.owner.runtime_now()?;
+        if self.owner.stopping()||self.queue.pending.as_ref()!=Some(intent)||now<self.queue.last_now||now>=intent.expires_ms{
+            return Err(Error::Denied);
+        }
+        self.queue.clear()?;
+        if !authority.confirm_stop(intent,now){return Err(Error::Denied);}
+        let at=self.owner.runtime_now()?;
+        if at<now||at>=intent.expires_ms{return Err(Error::Denied);}
+        self.owner.stop_admission()?;Ok(())
+    }
+    pub async fn tick(&mut self)->Result<(),Error>{
+        if let Err(e)=self.owner.tick().await{self.queue.clear()?;return Err(e.into());}
+        // A metadata snapshot describes its original observation time;
+        // it remains readable during routine authenticated polling only
+        // while the same attempt and lifecycle identity are retained.
+        let now=self.owner.runtime_now()?;
+        let view=self.owner.lifecycle_view();
+        if now<self.queue.last_now{self.queue.clear()?;return Err(Error::Denied);}
+        if self.owner.stopping(){self.queue.clear()?;}
+        else if self.queue.sample.as_ref().is_some_and(|s|now>=self.queue.expires
+            ||s.stage!=stage(&view)||s.recovery!=view.recovery_required
+            ||s.quiescent!=view.quiescent||s.reselect!=view.can_reselect
+            ||s.attempt.as_ref()!=self.owner.runtime_attempt()){
+            self.queue.clear_sample()?;
+        }
+        if self.queue.pending.as_ref().is_some_and(|p|now>=p.expires_ms){
+            self.queue.pending=None;self.queue.advance()?;
+        }
+        self.queue.last_now=now;Ok(())
+    }
+    pub async fn local_terminal(&mut self,key:&ai_provider_gateway::claude::manual::dispatch::control::SessionKey,
+        sequence:u64,action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        self.queue.clear_sample()?;
+        Ok(self.owner.local_terminal(key,sequence,action).await?)
+    }
+    pub async fn revoke_and_stop(&mut self,confirmed:bool)->Result<(),Error>{
+        self.queue.clear()?;self.owner.revoke_and_stop(confirmed).await?;Ok(())
+    }
+    pub async fn drain(&mut self)->Result<(),Error>{
+        self.queue.clear()?;self.owner.stop_admission()?;self.owner.drain().await?;Ok(())
+    }
+    pub fn into_owner(self)->RegisteredService<P,A,B,C,V>{
+        let Self{listener,owner,..}=self;drop(listener);owner
+    }
+}

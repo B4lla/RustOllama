@@ -16,6 +16,8 @@ use tokio::{
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
+pub const PROVIDER_RUNTIME_SOCKET_NAME: &str = "provider-runtime-v1.sock";
+pub const CLAUDE_RUNTIME_SOCKET_NAME: &str = "claude-runtime-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -145,6 +147,12 @@ impl Listener {
         Self::bind_named(dir, PROVIDER_AUTH_SOCKET_NAME)
     }
 
+    pub fn bind_provider_runtime(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,PROVIDER_RUNTIME_SOCKET_NAME)
+    }
+    pub fn bind_claude_runtime(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,CLAUDE_RUNTIME_SOCKET_NAME)
+    }
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(name);
@@ -305,5 +313,99 @@ pub async fn provider_auth_request(dir:&Path,request:crate::provider_auth::Reque
         control::send(&mut stream,&request).await?;
         let reply=control::receive(&mut stream).await?;
         crate::provider_auth::validate_reply(request.sequence,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+/// One bounded exchange with the in-memory intent queue. No provider
+/// effect occurs under the IPC deadline or within the dispatcher.
+pub async fn provider_runtime_session(peer:AuthenticatedPeer,
+    dispatch:impl FnOnce(u32,crate::provider_runtime::Request)->crate::provider_runtime::Reply)
+    ->Result<(),ControlError>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::provider_runtime::Request=control::receive(&mut stream).await?;
+        crate::provider_runtime::validate_request(&request)?;
+        let reply=dispatch(uid,request.clone());
+        crate::provider_runtime::validate_exchange(&request,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn provider_runtime_request(dir:&Path,request:crate::provider_runtime::Request)
+    ->Result<crate::provider_runtime::Reply,ControlError>{
+    crate::provider_runtime::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(PROVIDER_RUNTIME_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::provider_runtime::validate_exchange(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+/// Fetch one immutable progressive response item, not an unbounded stream.
+/// The caller may refresh the status explicitly if this snapshot changes.
+/// All exchanges use the existing authenticated request path.
+pub async fn provider_runtime_response(dir:&Path,snapshot:crate::provider_runtime::Snapshot,
+    index:u32,sequence:&mut u64)->Result<crate::provider_runtime::ResponseItem,ControlError>{
+    let mut assembly=crate::provider_runtime::ResponseAssembler::new(snapshot,index)?;
+    // A 64 KiB item needs at most 65 UTF-8-aligned 1024-byte chunks.
+    for _ in 0..66{
+        *sequence=sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        let request=assembly.request(*sequence)?;
+        let reply=provider_runtime_request(dir,request.clone()).await?;
+        if assembly.push(&request,&reply)?{return assembly.finish();}
+    }
+    Err(ControlError::Invalid)
+}
+/// Fetch the token summary and up to sixteen windows from one snapshot.
+/// Refuse mixed payloads and duplicate buckets even if the server replies
+/// with a matching snapshot number.
+pub async fn provider_runtime_usage(dir:&Path,snapshot:&crate::provider_runtime::Snapshot,
+    sequence:&mut u64)->Result<Vec<crate::provider_runtime::UsagePage>,ControlError>{
+    let mut pages:Vec<crate::provider_runtime::UsagePage>=Vec::new();
+    if snapshot.window_count>crate::provider_runtime::MAX_WINDOWS{return Err(ControlError::Invalid);}
+    for index in 0..snapshot.window_count.max(1){
+        *sequence=sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        let reply=provider_runtime_request(dir,snapshot.usage_request(*sequence,index)).await?;
+        snapshot.matches(&reply)?;
+        let page=reply.usage.ok_or(ControlError::Invalid)?;
+        if let Some(first)=pages.first(){
+            if first.tokens!=page.tokens||first.model!=page.model
+                ||first.quota_observed_ms!=page.quota_observed_ms
+                ||first.quota_expires_ms!=page.quota_expires_ms
+                ||first.ordinary_usage_allowed!=page.ordinary_usage_allowed
+                ||pages.iter().any(|p|p.window.as_ref().zip(page.window.as_ref())
+                    .is_some_and(|(a,b)|a.bucket==b.bucket)){
+                return Err(ControlError::Invalid);
+            }
+        }
+        pages.push(page);
+    }
+    Ok(pages)
+}
+
+pub async fn claude_runtime_session(peer:AuthenticatedPeer,
+    dispatch:impl FnOnce(u32,crate::claude_runtime::Request)->crate::claude_runtime::Reply)
+    ->Result<(),ControlError>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::claude_runtime::Request=control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_request(&request)?;
+        let reply=dispatch(uid,request.clone());
+        crate::claude_runtime::validate_exchange(&request,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn claude_runtime_request(dir:&Path,request:crate::claude_runtime::Request)
+    ->Result<crate::claude_runtime::Reply,ControlError>{
+    crate::claude_runtime::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(CLAUDE_RUNTIME_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::claude_runtime::validate_exchange(&request,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }

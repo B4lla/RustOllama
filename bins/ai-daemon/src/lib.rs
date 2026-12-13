@@ -6,8 +6,21 @@ pub mod delegation_worker;
 #[cfg(target_os = "linux")]
 pub mod inference_worker;
 
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_provider;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_accounts;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+pub mod codex_selection;
+
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 pub mod claude_service;
+#[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+pub mod claude_observations;
+#[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+pub mod claude_runtime;
+#[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+pub mod claude_accounts;
 
 #[cfg(all(target_os = "linux", feature = "credential-marketplace"))]
 pub mod credential_marketplace;
