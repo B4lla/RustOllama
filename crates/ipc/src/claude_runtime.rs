@@ -130,9 +130,78 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
     }
     Ok(())
 }
+/// Client-side snapshot reducer for a single selected account/session.
+/// The caller supplies the same monotonic clock domain as the daemon.
+/// No cached observation survives a failed exchange or selection change.
+pub struct ClientSnapshot{
+    session:String,account:String,next_sequence:u64,last_now:u64,
+    status:Option<Reply>,observation:Option<Observation>,
+}
+impl ClientSnapshot{
+    pub fn new(session:String,account:String)->Result<Self,ControlError>{
+        SessionId::parse(&session).map_err(|_|ControlError::Invalid)?;
+        JobId::parse(&account).map_err(|_|ControlError::Invalid)?;
+        Ok(Self{session,account,next_sequence:1,last_now:0,status:None,observation:None})
+    }
+    pub fn clear(&mut self){self.status=None;self.observation=None;}
+    pub fn expire(&mut self,now:u64){
+        if now<self.last_now||self.status.as_ref().is_some_and(|r|now>=r.expires_ms){self.clear();}
+        if self.observation.as_ref().is_some_and(|o|now>=o.expires_ms){self.observation=None;}
+        self.last_now=self.last_now.max(now);
+    }
+    pub fn status(&mut self,now:u64)->Option<&Reply>{self.expire(now);self.status.as_ref()}
+    pub fn observation(&mut self,now:u64)->Option<&Observation>{self.expire(now);self.observation.as_ref()}
+    pub fn request(&mut self,op:Operation,now:u64)->Result<Request,ControlError>{
+        self.expire(now);
+        if now<self.last_now{return Err(ControlError::Invalid);}
+        let revision=match op{
+            Operation::Status=>0,
+            Operation::ReadObservation if self.status.as_ref().is_some_and(|r|r.observation_available)=>
+                self.status.as_ref().map_or(0,|r|r.revision),
+            Operation::ProposeStop if self.status.as_ref().is_some_and(|r|r.can_stop)=>
+                self.status.as_ref().map_or(0,|r|r.revision),
+            Operation::WithdrawStop if self.status.as_ref().is_some_and(|r|r.stop_pending)=>
+                self.status.as_ref().map_or(0,|r|r.revision),
+            _=>return Err(ControlError::Invalid),
+        };
+        let q=Request{version:VERSION,sequence:self.next_sequence,session:self.session.clone(),
+            account:self.account.clone(),epoch:1,operation:op as i32,revision};
+        validate_request(&q)?;
+        self.next_sequence=self.next_sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        Ok(q)
+    }
+    pub fn accept(&mut self,q:&Request,mut r:Reply,now:u64)->Result<(),ControlError>{
+        self.expire(now);
+        if now<self.last_now||q.session!=self.session||q.account!=self.account
+            ||q.sequence.checked_add(1)!=Some(self.next_sequence)
+            ||validate_exchange(q,&r).is_err()||r.code!=Code::Ok as i32
+            ||r.observed_ms>now||now>=r.expires_ms
+            ||self.status.as_ref().is_some_and(|old|r.revision<old.revision||r.observed_ms<old.observed_ms){
+            self.clear();return Err(ControlError::Invalid);
+        }
+        let same=self.status.as_ref().is_some_and(|old|old.revision==r.revision&&old.stage==r.stage);
+        if !same||!r.observation_available||r.stopping{self.observation=None;}
+        if let Some(o)=r.observation.take(){self.observation=Some(o);}
+        self.status=Some(r);Ok(())
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn client_clears_on_expiry_and_wrong_account(){
+        let mut client=ClientSnapshot::new("s".into(),"a".into()).expect("fixture");
+        let q=client.request(Operation::Status,1).expect("status");
+        let r=Reply{version:VERSION,sequence:q.sequence,code:Code::Ok as i32,
+            session:"s".into(),account:"a".into(),epoch:1,revision:1,observed_ms:1,
+            expires_ms:10,stage:Stage::Idle as i32,..Default::default()};
+        assert!(client.accept(&q,r.clone(),2).is_ok());
+        assert!(client.status(3).is_some());
+        assert!(client.status(10).is_none());
+        let q=client.request(Operation::Status,11).expect("status");
+        let mut r=r;r.sequence=q.sequence;r.account="other".into();r.observed_ms=11;r.expires_ms=20;
+        assert!(client.accept(&q,r,12).is_err());
+        assert!(client.status(12).is_none());
+    }
     #[test]fn stop_intent_requires_exact_session_and_epoch(){
         let mut q=Request{version:VERSION,sequence:1,session:"s".into(),account:"a".into(),
             epoch:1,operation:Operation::ProposeStop as i32,revision:2};
