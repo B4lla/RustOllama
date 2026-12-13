@@ -6,6 +6,9 @@ mod backup_rotation;
 mod catalog;
 mod cas_metadata;
 mod physical_cas;
+mod model_import;
+mod ranked_retrieval;
+mod persisted_inventory;
 mod cas_retention;
 mod context_metadata;
 mod attachment_content;
@@ -72,6 +75,9 @@ pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemD
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
+pub use model_import::{GgufImportDraft,GgufManifest,ImportedGguf};
+pub use ranked_retrieval::{RetrievalSearchLimits,RankedHit,RankedSelection,RankedFragment};
+pub use persisted_inventory::{InstalledModelCursor,InstalledModelReference,InstalledModelPage,SavedAttachmentReference,SavedAttachmentPage};
 pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
 pub use cas_retention::{CasQuotaDraft,CasVolumeQuota,CasQuotaStatus,CasRetirementCandidate,CasRetirementReceipt,CasOrphanCandidate,CasCleanupPreview,CasOrphanMark,CasOrphanState,CasOrphanStatus,CAS_ORPHAN_GRACE_MS};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
@@ -117,6 +123,7 @@ pub enum StoreError {
     InvalidScope,
     CasTransition,
     CasLimit,
+    ModelImport,
     AttachmentContent,
     CasCancelled,
     CasContentMismatch,
@@ -195,6 +202,7 @@ impl fmt::Display for StoreError {
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
             Self::CasLimit => f.write_str("CAS byte or entry limit exceeded"),
+            Self::ModelImport => f.write_str("GGUF import or verification failed"),
             Self::AttachmentContent => f.write_str("attachment content or range validation failed"),
             Self::CasCancelled => f.write_str("CAS import cancelled"),
             Self::CasContentMismatch => f.write_str("CAS content length or digest mismatch"),
