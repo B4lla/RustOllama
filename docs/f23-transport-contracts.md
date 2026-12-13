@@ -358,3 +358,7 @@ Nuevo ALPN rustollama-inference-ready-commit/1, frames 7/8/9: ACK deriva del sco
 ## Challenges durables en coordinador
 
 Store de mappings conserva tombstones compartidos de Stop/Ready/ausencia (campo opcional legacy, máximo 4096, envelope 2 MiB). RemoteStops comprueba y persiste antes de I/O en modo durable; recovery no rearma expectativas, no permite reutilizar challenge entre operaciones. Modo lab sin store sigue sólo en memoria. Worker AwaitingCommit se trata como incierto al siguiente tick si el future de publicación se cancela antes del ACK. No compaction/rollback protection. Regresión de recuperación de tombstone ampliada; no ejecutada.
+
+## Distribución autenticada de challenges
+
+Nuevo ALPN rustollama-inference-offer/1: oferta acotada de challenge, propósito Stop/Ready/Absence y TTL relativo <=10 s, frame ligado a pins, nodo, epoch, intento y dirección. El worker debe seleccionar el intento y propósito desde su propietario local antes de conectar, y reservar durablemente el challenge mediante callback antes del ACK. ACK acredita aceptación de oferta, no ejecución. No Start, argumentos, rutas elegidas por peer ni descubrimiento. Integración de propietarios en siguiente bloque; pruebas de correlación escritas, no ejecutadas.

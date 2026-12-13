@@ -532,3 +532,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 confirmación Ready post-commit mTLS con ACK ligado a scope/payload, exporter de ambos túneles y revalidación F20; elimina booleano externo del relay gestionado. Pendiente servicio F01 y monitor paralelo, pruebas físicas.
 
 - [x] F23 tombstones coordinator durables compartidos Stop/Ready/ausencia antes de I/O y estado AwaitingCommit fail-closed ante cancelación del future. Pendiente generación y distribución de scopes autenticados F01, compaction y pruebas físicas.
+
+- [x] F23 wire mTLS de oferta de challenge Stop/Ready/Absence con scope exacto, TTL acotado y callback durable previo a ACK; pendiente conexión a propietarios y sockets F01.

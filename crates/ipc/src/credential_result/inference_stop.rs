@@ -470,8 +470,158 @@ impl Client {
     }
 }
 
+/// Only these operations can be offered. No Start, executable, arguments,
+/// reservation mutation or arbitrary RPC payload is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OfferPurpose { Stop = 1, Ready = 2, Absence = 3 }
+
+const OFFER_ALPN: &[u8] = b"rustollama-inference-offer/1";
+const OFFER_SIZE: usize = 41;
+
+/// Independently known local identity and attempt, without the challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferTarget {
+    pub coordinator_pin: Hash,
+    pub worker_pin: Hash,
+    pub node: Hash,
+    pub epoch: u64,
+    pub attempt: Hash,
+    pub purpose: OfferPurpose,
+}
+impl OfferTarget {
+    pub fn scope(self, challenge: Hash) -> Scope {
+        Scope { coordinator_pin: self.coordinator_pin, worker_pin: self.worker_pin,
+            node: self.node, epoch: self.epoch, attempt: self.attempt, challenge }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub target: OfferTarget,
+    pub challenge: Hash,
+    pub ttl_ms: u64,
+}
+impl Offer {
+    pub fn scope(self) -> Scope { self.target.scope(self.challenge) }
+    fn payload(self) -> Result<[u8; OFFER_SIZE], Error> {
+        self.scope().frame(10)?;
+        if self.ttl_ms == 0 || self.ttl_ms > 10_000 { return Err(Error::Scope); }
+        let mut bytes = [0; OFFER_SIZE];
+        bytes[0] = self.target.purpose as u8;
+        bytes[1..9].copy_from_slice(&self.ttl_ms.to_be_bytes());
+        bytes[9..].copy_from_slice(&self.challenge);
+        Ok(bytes)
+    }
+    fn decode(target: OfferTarget, bytes: [u8; OFFER_SIZE]) -> Result<Self, Error> {
+        if bytes[0] != target.purpose as u8 { return Err(Error::Scope); }
+        let mut ttl = [0;8]; ttl.copy_from_slice(&bytes[1..9]);
+        let mut challenge = [0;32]; challenge.copy_from_slice(&bytes[9..]);
+        let offer = Self { target, challenge, ttl_ms: u64::from_be_bytes(ttl) };
+        offer.payload()?;
+        Ok(offer)
+    }
+    fn frame(self, direction: u8) -> Result<[u8; FRAME], Error> {
+        let mut frame = self.scope().frame(direction)?;
+        let mut h = Sha256::new();
+        h.update(b"rustollama.inference.offer.v1");
+        h.update(frame);
+        h.update(self.payload()?);
+        frame[9..].copy_from_slice(&h.finalize());
+        Ok(frame)
+    }
+}
+fn check_offer(version: Option<ProtocolVersion>, alpn: Option<&[u8]>,
+    chain: Option<&[rustls::pki_types::CertificateDer<'static>]>, pin: Hash) -> Result<(), Error> {
+    if version != Some(ProtocolVersion::TLSv1_3) || alpn != Some(OFFER_ALPN) {
+        return Err(Error::Protocol);
+    }
+    if checked_chain(chain.ok_or(Error::Certificate)?)? != pin { return Err(Error::Pin); }
+    Ok(())
+}
+impl Server {
+    /// Deliver only a locally authorized, pre-reserved challenge. The
+    /// receipt acknowledges worker acceptance of the offer, not execution.
+    pub async fn send_inference_offer(&self, socket: TcpStream, route: Route, offer: Offer,
+        timeout_ms: u64) -> Result<(), Error> {
+        let payload = offer.payload()?;
+        let frame = offer.frame(10)?;
+        let expected = offer.frame(11)?;
+        route.check(&socket)?;
+        if self.pin != offer.target.coordinator_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms.min(offer.ttl_ms))?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![OFFER_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_offer(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), offer.target.worker_pin)?;
+            stream.write_all(&payload).await.map_err(|_| Error::Io)?;
+            stream.write_all(&frame).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            let mut ack = [0; FRAME];
+            stream.read_exact(&mut ack).await.map_err(|_| Error::Io)?;
+            if ack != expected { return Err(Error::Scope); }
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            Ok(())
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+impl Client {
+    /// Worker chooses the expected attempt and purpose from its local
+    /// owner, NOT from the wire. Persist the challenge in the callback
+    /// before acknowledging; a failed/ambiguous ACK is not permission
+    /// to replay. No unsolicited messages or commands.
+    pub async fn receive_inference_offer(&self, socket: TcpStream, route: Route, target: OfferTarget,
+        timeout_ms: u64, accept: impl FnOnce(Offer) -> Result<(), Error>) -> Result<Offer, Error> {
+        route.check(&socket)?;
+        if self.pin != target.worker_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![OFFER_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsConnector::from(Arc::new(config)).connect(self.name.clone(), socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_offer(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), target.coordinator_pin)?;
+            let mut payload = [0; OFFER_SIZE];
+            stream.read_exact(&mut payload).await.map_err(|_| Error::Io)?;
+            let offer = Offer::decode(target, payload)?;
+            let mut frame = [0; FRAME];
+            stream.read_exact(&mut frame).await.map_err(|_| Error::Io)?;
+            if frame != offer.frame(10)? { return Err(Error::Scope); }
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            accept(offer)?;
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            stream.write_all(&offer.frame(11)?).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            Ok(offer)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offer_is_bound_to_attempt_purpose_ttl_and_challenge() {
+        let target = OfferTarget { coordinator_pin: [1;32], worker_pin: [2;32], node: [3;32],
+            epoch: 1, attempt: [4;32], purpose: OfferPurpose::Stop };
+        let offer = Offer { target, challenge: [5;32], ttl_ms: 1000 };
+        let payload = offer.payload().unwrap_or_else(|_| panic!("fixture"));
+        assert_eq!(Offer::decode(target, payload), Ok(offer));
+        assert_ne!(offer.frame(10), offer.frame(11));
+        assert_ne!(offer.frame(10), Offer { ttl_ms: 999, ..offer }.frame(10));
+        assert_ne!(offer.frame(10), Offer { target: OfferTarget { attempt: [7;32], ..target }, ..offer }.frame(10));
+        assert!(Offer::decode(OfferTarget { purpose: OfferPurpose::Ready, ..target }, payload).is_err());
+        assert!(Offer { ttl_ms: 10_001, ..offer }.payload().is_err());
+    }
+
     use super::*;
     #[test]
     fn readiness_encoding_rejects_empty_and_direction_is_separate() {
