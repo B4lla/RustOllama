@@ -151,3 +151,15 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -
 ```
 
 - Synchronized #30 schema-22 head `432b4096e330dec8479ef15d45d57415a7305e92` via `4eef92f` (15 changed base paths, one divergent storage file reconciled). F01 migrations 19–22 integrate context ledger, attachment/retrieval metadata, extension catalog and provider-account epochs/sessions/turn/usage metadata. These are canonical schema declarations, not yet authenticated product adapters. Existing offline review, marketplace cache and authority exports retained; no migration actually run.
+
+## F01 provider account and usage history
+- Synced #30 at `95b3980` via `92bc3d1` (28 base paths; storage export reconciliation). Canonical migrations 23–32 retained: nodes, delegation/memory, workspace sync, test jobs, model weight bindings, retrieval/context attachment bindings, compaction policy and connector schema/call bindings. No migration executed.
+- Existing Linux `offline-db` now exposes F01 v22 provider history in Providers: exact (account ID, epoch) keys, all/unrevoked filters, provider and billing kind, binding/revocation time, latest capability revision/adapter/expiry, bound logical sessions, turns and individual usage receipts. Each query validates canonical provider metadata integrity, owner UID and exact parent chain; sessions from deleted conversations excluded. Fifteen rows plus lookahead; parent navigation and typed cursors; independent observations across pages. No credential/thread/turn/evidence refs, capability hashes or provider calls. No aggregate token/spend totals (receipts may overlap), current quota, login state or current capability inferred. No account switching, revocation or native launch. Existing logical sessions/contract review remain separate sources.
+- Tests written for revoked and subsequent epochs, cross-epoch rejection, receipt pagination, unknown vs measured values, redaction and UI action boundaries. No compilation or tests run.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::provider_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db service_review
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```

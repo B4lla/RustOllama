@@ -237,6 +237,56 @@ mod tests{
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
     #[tokio::test]
+    async fn provider_history_binds_exact_epoch_session_run_and_usage()->Result<()>{
+        use ai_domain::{CorrelationId,Origin,RunEvent,RunEventInput,RunId,RunState,Version};
+        use providers::{Query,View,AccountKey,Observation};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let c=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        let s=SessionId::parse("session").map_err(|_|StoreError::Integrity)?;
+        let run=RunId::parse("run").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;
+        db.create_conversation(uid,&c,1).await?;db.create_session(uid,&s,2).await?;
+        let event=RunEvent::new(RunEventInput{owner:owner.clone(),run:run.clone(),
+            correlation:CorrelationId::parse("corr").map_err(|_|StoreError::Integrity)?,created_ms:3,timestamp_ms:4,
+            sequence:1,version:Version::V1,origin:Origin::Local,state:RunState::Queued}).map_err(|_|StoreError::Integrity)?;
+        db.append_session_start(uid,&s,&event).await?;
+        sqlx::query("INSERT INTO provider_account_epoch(owner_id,account_id,epoch,provider,billing_kind,credential_ref,bound_ms) VALUES('owner','a',1,'codex','subscription','private-vault-ref',2)").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO provider_capability_revision VALUES('owner','a',1,1,'adapter',?,3,100)").bind(vec![1u8;32]).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO provider_session_binding VALUES('owner','session','a',1,'private-thread',1,4)").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO provider_turn_binding VALUES('owner','run','session','private-turn',5)").execute(&db.pool).await?;
+        for i in 1..=17_i64{
+            let (value,observation)=if i==17{(None,"unknown")}else{(Some(i),"measured")};
+            sqlx::query("INSERT INTO provider_usage_receipt VALUES('owner','run',?,'input_tokens',?,?,'private-evidence',?)")
+                .bind(i).bind(value).bind(observation).bind(5+i).execute(&db.pool).await?;
+        }
+        sqlx::query("UPDATE provider_account_epoch SET revoked_ms=30 WHERE account_id='a' AND epoch=1").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO provider_account_epoch(owner_id,account_id,epoch,provider,billing_kind,credential_ref,bound_ms) VALUES('owner','a',2,'codex','subscription','different-vault-ref',31)").execute(&db.pool).await?;
+        db.close().await;
+        let old=AccountKey{id:"a".into(),epoch:1};let new=AccountKey{id:"a".into(),epoch:2};
+        let OfflineSnapshot::Providers{view:View::Accounts{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Accounts{unrevoked_only:false,after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),2);assert_eq!(rows[0].revoked_ms,Some(30));assert_eq!(rows[1].key,new);
+        assert!(!format!("{rows:?}").contains("private-vault-ref"));
+        let OfflineSnapshot::Providers{view:View::Accounts{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Accounts{unrevoked_only:true,after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),1);assert_eq!(rows[0].key,new);
+        let OfflineSnapshot::Providers{view:View::Sessions{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Sessions{account:old.clone(),after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows[0].id,s);
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Providers{query:Query::Runs{account:new.clone(),session:s.clone(),after:None}}).await,Err(StoreError::HistoryUnavailable)));
+        let OfflineSnapshot::Providers{view:View::Runs{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Runs{account:old.clone(),session:s.clone(),after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows[0].id,run);assert_eq!(rows[0].receipts,17);
+        let OfflineSnapshot::Providers{view:View::Usage{rows,next:Some(next),..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Usage{account:old.clone(),session:s.clone(),run:run.clone(),after:0}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),15);assert_eq!(next,15);
+        let OfflineSnapshot::Providers{view:View::Usage{rows,next,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Usage{account:old,session:s,run,after:next}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),2);assert_eq!(rows[1].observation,Observation::Unknown);assert_eq!(rows[1].value,None);assert!(next.is_none());
+        Instance::open(dir.path()).await?.close().await;Ok(())
+    }
+    #[tokio::test]
     async fn authority_history_is_conversation_bound_and_paginated()->Result<()>{
         use ai_domain::{CorrelationId,Origin,RunEvent,RunEventInput,RunId,RunState,Version};
         use authority::{Query,View,QuestionState,CallState};

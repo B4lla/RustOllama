@@ -630,3 +630,6 @@ Linux-only `download-review`: `--download-review <absolute-data> <absolute-cas> 
 
 ### Saved question and tool history
 With the existing Linux `offline-db` option, Chat offers question and tool-intent history, recorded-pending filters, selection and answer-version/event detail. All reads are scoped to the displayed conversation (open a selected chat first), with 15 rows per page. Recorded approvals and pending records are historical metadata, not current consent or actionable requests. No question/answer contents, actual answer submission, approval, execution, or resume. Tests written, not run.
+
+### Saved provider account and usage history
+With Linux `offline-db`, Providers can read all saved account epochs or those without recorded revocation, then select an account epoch, its visible bound session, and run to browse individual usage receipts. Parent and Next page controls retain exact keys. Values explicitly distinguish measured, estimated and unknown; no totals, cost or quota inferred. No login, account switching or provider calls. Tests written, not executed.

@@ -1201,6 +1201,25 @@ mod tests{
         assert!(v.action(Panel::Library,Command::DbAuthorityDetail).is_none());
         v.navigate(Panel::Chat,Panel::Library);assert!(v.result.is_none());assert!(v.db_selected.is_none());Ok(())
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn provider_history_keeps_epoch_and_never_grants_account_action()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,OfflineRequest,offline_providers::{View as ProviderView,Query,Account,AccountKey,Provider,Billing}};
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::db_review::split_startup_args(vec!["fixtures".into(),"--offline-db".into(),
+            dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_db(config);
+        let key=AccountKey{id:"a".into(),epoch:2};
+        let a=Account{key:key.clone(),provider:Provider::Codex,billing:Billing::Subscription,bound_ms:1,revoked_ms:None,latest:None};
+        v.result=Some((Panel::Providers,Ok(Review::Database(OfflineSnapshot::Providers{
+            view:ProviderView::Accounts{unrevoked_only:true,rows:vec![a],next:Some(key.clone())}}))));
+        assert!(v.action(Panel::Providers,Command::DbProviderDetail).is_none());
+        assert!(v.apply(Panel::Providers,0,Command::DbSelectNext).0);
+        assert!(matches!(v.db_request(Panel::Providers,Command::DbProviderDetail),Some(OfflineRequest::Providers{query:Query::Sessions{account,after:None}}) if account==key));
+        assert!(matches!(v.db_request(Panel::Providers,Command::DbNext),Some(OfflineRequest::Providers{query:Query::Accounts{unrevoked_only:true,after:Some(a)}}) if a==key));
+        assert!(v.action(Panel::Providers,Command::Apply).is_none());
+        assert!(v.action(Panel::Chat,Command::DbProviderDetail).is_none());
+        v.navigate(Panel::Providers,Panel::Chat);assert!(v.result.is_none());assert!(v.db_selected.is_none());Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];
