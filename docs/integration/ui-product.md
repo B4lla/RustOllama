@@ -163,3 +163,6 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 ```
+
+- Synced #30 at `931e1c1` via `7fc5586` (29 base paths, one divergent storage file reconciled with native UI reader exports). F01 migrations 33–44 include delegation placement/inputs/workflow, workspace manifest/receive/authority, managed test lifecycle, credential broker, CAS quota/retention, project names, conversation titles and credential journal. Canonical migration code retained; schema presence is not authenticated runtime authority. No migration executed.
+- `7a5ecaf`: existing owner-scoped Chat and Library pages read saved conversation titles and project display names from F01 v42/v43, with bounded label validation/escaping and ID fallback. Canonical IDs, cursors and selections unchanged. Metadata only; no rename operations. Extended regression source, not executed.

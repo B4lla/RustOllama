@@ -633,3 +633,5 @@ With the existing Linux `offline-db` option, Chat offers question and tool-inten
 
 ### Saved provider account and usage history
 With Linux `offline-db`, Providers can read all saved account epochs or those without recorded revocation, then select an account epoch, its visible bound session, and run to browse individual usage receipts. Parent and Next page controls retain exact keys. Values explicitly distinguish measured, estimated and unknown; no totals, cost or quota inferred. No login, account switching or provider calls. Tests written, not executed.
+
+F01 v42/v43 titles and project names are shown in Chat and Library where persisted, with IDs retained and fallback when absent. Existing owner-scoped read only; rename remains pending.
