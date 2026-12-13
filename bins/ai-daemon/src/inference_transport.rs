@@ -498,6 +498,38 @@ impl DaemonTransport {
         result
     }
 
+    /// Only authenticated, exact remote receipt ingestion calls these
+    /// helpers. No Start is dispatched, and a stale/terminal node cannot
+    /// be promoted by a late network response.
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn require_starting(&mut self, participant: Participant, now: u64) -> Result<(), Error> {
+        if self.host.is_sealed() { return Err(Error::Binding); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.tick(now).map_err(Error::Journal)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        if !matches!(view.phase, Phase::StartingWorkers | Phase::StartingCoordinator)
+            || !view.nodes.iter().any(|n| n.participant == participant && n.state == NodeState::Starting)
+        { return Err(Error::Binding); }
+        Ok(())
+    }
+
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn record_remote_ready(&mut self, participant: Participant,
+        ready: ai_runtime_llamacpp::rpc_supervisor::Ready, now: u64) -> Result<(), Error> {
+        self.require_starting(participant, now)?;
+        if ready.fence != participant.fence || ready.reservation != participant.reservation
+            || ready.data != participant.data { return Err(Error::Binding); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let result = self.journals[index].event(Event::Ready(ready), now).map_err(Error::Journal);
+        // F20 may persist an abort even for a rejected Ready (e.g. wrong
+        // revision). Fence all affected data grants before returning.
+        let fenced = fence_journals(&mut self.host, &mut self.control, &mut self.journals, now);
+        result?;
+        fenced?;
+        Ok(())
+    }
+
     pub fn observe_relay(&mut self, report: &Report, now: u64) -> Result<(), Error> {
         let index = journal_index(&self.journals, report.fence.run)?;
         self.host.observe_relay(&mut self.journals[index], report, now).map_err(Error::Host)

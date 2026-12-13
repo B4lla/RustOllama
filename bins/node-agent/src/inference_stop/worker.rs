@@ -353,6 +353,30 @@ impl Worker {
         }).await.map_err(Error::Stop)
     }
 
+    /// One reviewed Ready publication. The challenge is consumed durably
+    /// before I/O, and current listener ownership is rechecked. This
+    /// requires the independent local protocol/data readiness observations.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_ready(
+        &mut self, scope: Scope, participant: Participant, endpoint: std::net::SocketAddrV4,
+        now: u64, runtime_revision: Hash, protocol_revision: Hash, protocol_evidence: Hash,
+        data_ready_evidence: Option<Hash>, client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let remaining = participant.expires_at.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 || scope.epoch != self.epoch {
+            return Err(Error::Binding);
+        }
+        let ready = self.confirm_rpc_ready(participant, endpoint, now, runtime_revision,
+            protocol_revision, protocol_evidence, data_ready_evidence)?;
+        self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+        let evidence = ai_ipc::credential_result::inference_stop::ReadyEvidence {
+            runtime_revision: ready.runtime_revision, protocol_revision: ready.protocol_revision,
+            process_evidence: ready.process_evidence, data_ready_evidence: ready.data_ready_evidence,
+        };
+        client.send_inference_ready(socket, route, scope, evidence, timeout_ms.min(remaining))
+            .await.map_err(|e| Error::Stop(super::Error::Wire(e)))
+    }
+
     pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,
         client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {

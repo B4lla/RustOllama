@@ -16,6 +16,38 @@ const MAGIC: &[u8; 8] = b"ROSTOP01";
 const FRAME: usize = 41;
 const ABSENCE_ALPN: &[u8] = b"rustollama-inference-absence/1";
 const EVIDENCE_SIZE: usize = 96;
+const READY_ALPN: &[u8] = b"rustollama-inference-ready/1";
+const READY_SIZE: usize = 128;
+
+/// Host-reviewed readiness; authenticated origin is not protocol correctness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyEvidence {
+    pub runtime_revision: Hash,
+    pub protocol_revision: Hash,
+    pub process_evidence: Hash,
+    pub data_ready_evidence: Option<Hash>,
+}
+impl ReadyEvidence {
+    fn encode(self) -> Result<[u8; READY_SIZE], Error> {
+        if [self.runtime_revision, self.protocol_revision, self.process_evidence].contains(&[0;32])
+            || self.data_ready_evidence == Some([0;32])
+        { return Err(Error::Scope); }
+        let mut bytes = [0; READY_SIZE];
+        bytes[..32].copy_from_slice(&self.runtime_revision);
+        bytes[32..64].copy_from_slice(&self.protocol_revision);
+        bytes[64..96].copy_from_slice(&self.process_evidence);
+        bytes[96..].copy_from_slice(&self.data_ready_evidence.unwrap_or([0;32]));
+        Ok(bytes)
+    }
+    fn decode(bytes: [u8; READY_SIZE]) -> Result<Self, Error> {
+        let mut fields = [[0u8;32];4];
+        for (field, part) in fields.iter_mut().zip(bytes.chunks_exact(32)) { field.copy_from_slice(part); }
+        let result = Self { runtime_revision: fields[0], protocol_revision: fields[1],
+            process_evidence: fields[2], data_ready_evidence: (fields[3] != [0;32]).then_some(fields[3]) };
+        result.encode()?;
+        Ok(result)
+    }
+}
 
 /// Positive observations supplied by the worker's trusted host. TLS
 /// authenticates the source, not the physical truth of these observations.
@@ -255,9 +287,104 @@ impl Client {
     }
 }
 
+impl Server {
+    /// Receive authenticated reviewed readiness, not a launch or Stop acknowledgement.
+    /// No persistence or runtime correctness is implied by a successful exchange.
+    pub async fn receive_inference_ready(
+        &self, socket: TcpStream, route: Route, scope: Scope, timeout_ms: u64,
+    ) -> Result<ReadyEvidence, Error> {
+        let request = scope.frame(5)?;
+        let reply = scope.frame(6)?;
+        route.check(&socket)?;
+        if self.pin != scope.coordinator_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![READY_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_ready(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.worker_pin)?;
+            stream.write_all(&request).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != reply { return Err(Error::Scope); }
+            let mut bytes = [0; READY_SIZE];
+            stream.read_exact(&mut bytes).await.map_err(|_| Error::Io)?;
+            let mut extra = [0; 1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 {
+                return Err(Error::Protocol);
+            }
+            ReadyEvidence::decode(bytes)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
+fn check_ready(
+    version: Option<ProtocolVersion>, alpn: Option<&[u8]>,
+    chain: Option<&[rustls::pki_types::CertificateDer<'static>]>, pin: Hash,
+) -> Result<(), Error> {
+    if version != Some(ProtocolVersion::TLSv1_3) || alpn != Some(READY_ALPN) {
+        return Err(Error::Protocol);
+    }
+    if checked_chain(chain.ok_or(Error::Certificate)?)? != pin { return Err(Error::Pin); }
+    Ok(())
+}
+
+impl Client {
+    /// The host must independently verify runtime, protocol and data readiness.
+    /// A successful send is not a durable coordinator receipt.
+    pub async fn send_inference_ready(
+        &self, socket: TcpStream, route: Route, scope: Scope,
+        evidence: ReadyEvidence, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let request = scope.frame(5)?;
+        let reply = scope.frame(6)?;
+        let bytes = evidence.encode()?;
+        route.check(&socket)?;
+        if self.pin != scope.worker_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![READY_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsConnector::from(Arc::new(config)).connect(self.name.clone(), socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_ready(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.coordinator_pin)?;
+            let mut received = [0; FRAME];
+            stream.read_exact(&mut received).await.map_err(|_| Error::Io)?;
+            if received != request { return Err(Error::Scope); }
+            let mut extra = [0; 1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 {
+                return Err(Error::Protocol);
+            }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            stream.write_all(&reply).await.map_err(|_| Error::Io)?;
+            stream.write_all(&bytes).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readiness_encoding_rejects_empty_and_direction_is_separate() {
+        let r = ReadyEvidence { runtime_revision: [1;32], protocol_revision: [2;32],
+            process_evidence: [3;32], data_ready_evidence: Some([4;32]) };
+        assert_eq!(r.encode().and_then(ReadyEvidence::decode), Ok(r));
+        assert_eq!(ReadyEvidence::decode([0; READY_SIZE]), Err(Error::Scope));
+        assert_eq!(ReadyEvidence { data_ready_evidence: Some([0;32]), ..r }.encode(), Err(Error::Scope));
+        let s = Scope { coordinator_pin: [1;32], worker_pin: [2;32], node: [3;32],
+            epoch: 1, attempt: [4;32], challenge: [5;32] };
+        assert_ne!(s.frame(5), s.frame(3));
+        assert_ne!(s.frame(6), s.frame(2));
+    }
+
     #[test]
     fn absence_evidence_has_exact_finite_encoding() {
         let evidence = Evidence {

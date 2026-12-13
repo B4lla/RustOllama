@@ -518,3 +518,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 Worker::launch_contained conecta bootstrap Linux real al propietario de reservas, retiene Child antes de await y reapea antes de retiro; pendiente loop F01, readiness, aislamiento de red/GPU y aceptación física.
 
 - [x] F23 AwaitingReadiness y observación Linux de listener exacto del runtime hijo (exe/UID/GID/caps/cgroup/netns/inode), generación Ready sólo con evidencia independiente revisada. Pendiente probe RPC específico y entrega autenticada a F20.
+
+- [x] F23 Ready remoto mTLS separado, evidencia tipada y correlación exacta, publicación Worker y persistencia F20 con comprobación de pairing/Starting y fencing al abortar. Pendiente probe real de protocolo/data plane y control F01, validación.

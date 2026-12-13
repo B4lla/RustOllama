@@ -138,6 +138,56 @@ impl RemoteStops {
         })
     }
 
+    /// Readiness is permitted only for an exact mapped, non-stopping
+    /// participant on a currently verified active pairing epoch.
+    pub fn ready_scope(&self, registry: &Registry, participant: Participant, challenge: Hash, now: u64)
+        -> Result<Scope, Error> {
+        if now >= participant.expires_at || challenge == [0;32] || self.receipt_challenges.contains(&challenge)
+            || self.store.as_ref().is_none_or(|s| !s.matches(registry.installation(), registry.coordinator_pin()))
+        { return Err(Error::Binding); }
+        let intent = stop_intent(participant);
+        let entry = self.entries.iter().find(|e| e.intent == intent && !e.pending).ok_or(Error::Binding)?;
+        let identity = registry.identity(entry.node).map_err(Error::Pairing)?;
+        if identity.pin != entry.pin || identity.epoch != participant.fence.peer_epoch || identity.state != State::Active {
+            return Err(Error::Binding);
+        }
+        registry.verified_deadline(entry.node, Session { peer: entry.pin, epoch: identity.epoch }, now)
+            .map_err(Error::Pairing)?;
+        Ok(Scope { coordinator_pin: registry.coordinator_pin(), worker_pin: entry.pin,
+            node: entry.node, epoch: identity.epoch, attempt: attempt(intent)?, challenge })
+    }
+
+    /// The external control owner distributes an independently fresh scope.
+    /// Both before and after network I/O the exact F20 participant must be
+    /// Starting and the pairing heartbeat must still be verified.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn receive_live_ready(
+        &mut self, registry: &Registry, participant: Participant, challenge: Hash,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<(), Error> {
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
+        let scope = self.ready_scope(registry, participant, challenge, now)?;
+        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
+        let deadline = registry.verified_deadline(scope.node, Session { peer: scope.worker_pin, epoch: scope.epoch }, now)
+            .map_err(Error::Pairing)?.min(participant.expires_at);
+        let remaining = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        self.receipt_challenges.insert(challenge);
+        let evidence = server.receive_inference_ready(socket, route, scope, timeout_ms.min(remaining))
+            .await.map_err(Error::Wire)?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        registry.verified_deadline(scope.node, Session { peer: scope.worker_pin, epoch: scope.epoch }, now)
+            .map_err(Error::Pairing)?;
+        let ready = ai_runtime_llamacpp::rpc_supervisor::Ready {
+            fence: participant.fence, reservation: participant.reservation, data: participant.data,
+            runtime_revision: evidence.runtime_revision, protocol_revision: evidence.protocol_revision,
+            process_evidence: evidence.process_evidence, data_ready_evidence: evidence.data_ready_evidence,
+        };
+        transport.record_remote_ready(participant, ready, now).map_err(Error::Lifecycle)
+    }
+
     /// A receipt may arrive before the Stop acknowledgement or after it.
     /// Both require an exact pending journal intent; neither is a Start.
     pub fn absence_scope(&self, registry: &Registry, intent: Intent, challenge: Hash) -> Result<Scope, Error> {
