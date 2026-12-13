@@ -5,7 +5,7 @@ use ai_domain::{EvidenceId, MessageId, Observation, RunId, SessionId};
 use ai_persistence::{BillingKind, CapabilityRecord, HistoryDraft, Instance, MessageRole, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
-use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage, TextRoute}};
+use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage, TextRoute, RetainedRoute}};
 use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -518,6 +518,158 @@ pub async fn import_reviewed_history<A: Authority, S: AnchorStore>(
     let final_now = clock();
     if final_now < at || final_now >= expires { return Err(Error::ReconciliationRequired); }
     Ok(ImportedHistory { messages: sequences.len(), omitted, last_sequence: sequences.last().copied() })
+}
+
+/// Frozen explicit maintenance review. Does not grant a worker or dispatch.
+pub struct ManualCompactPlan {
+    expected:ExpectedBinding, route:RetainedRoute, maintenance:RunId,
+    digest:[u8;32], created_ms:u64, expires_ms:u64,
+}
+impl ManualCompactPlan {
+    pub fn digest(&self)->[u8;32]{self.digest}
+    pub fn expires_ms(&self)->u64{self.expires_ms}
+}
+#[derive(Debug,Serialize)]
+pub struct CompactPreview{
+    pub account:String,pub session:String,pub model:String,
+    pub maintenance_run:String,pub expires_ms:u64,
+    pub occupied_context_tokens:Option<u64>,
+}
+#[derive(Debug,Serialize)]
+pub struct CompactResult{
+    pub outcome:&'static str,pub before:Option<u64>,pub after:Option<u64>,
+    pub completed_ms:u64,pub runtime_generation:u64,
+    pub requires_terminal_record:bool,
+}
+async fn retained_binding(db:&Instance,uid:u32,expected:&ExpectedBinding,
+    route:&RetainedRoute,maintenance:&RunId,now:u64)->Result<(),Error>{
+    let scope=db.browser_session_scope(uid,&expected.session).await?.ok_or(Error::Scope)?;
+    let selection=route.retention.segment.thread.binding().selection();
+    if route.retention.previous.run!=expected.run||maintenance==&expected.run
+        ||selection.scope.owner!=scope.owner||selection.scope.workspace!=scope.workspace
+        ||selection.scope.project.as_ref()!=Some(&scope.project)||selection.scope.conversation!=scope.conversation
+        ||selection.account.provider.as_str()!="codex"||selection.account.account.as_str()!=expected.account.id
+        ||selection.account.owner!=scope.owner||route.account.key!=selection.account
+        ||route.retention.segment.generation!=expected.runtime_generation
+        ||route.mapping.profile!=expected.profile_root||route.negotiated.revision!=expected.negotiation
+        ||route.account.billing!=pg::Billing::Subscription
+        ||route.retention.segment.thread.binding().capabilities().compaction!=ai_domain::Support::Supported{
+        return Err(Error::Binding);
+    }
+    for id in [&expected.run,maintenance]{
+        let link=db.run_session(uid,id).await?.ok_or(Error::Scope)?;
+        if link.session!=expected.session||link.conversation!=scope.conversation
+            ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project){
+            return Err(Error::Scope);
+        }
+    }
+    let saved=db.inspect_provider_session(uid,&expected.session,now).await?.ok_or(Error::Binding)?;
+    if saved.state!=ProviderSessionState::Saved||saved.provider!=ProviderKind::Codex
+        ||saved.binding.account!=expected.account||saved.binding.capability_revision!=expected.capability_revision
+        ||saved.binding.thread_ref!=route.native.as_str()||saved.binding.created_ms>now{
+        return Err(Error::Binding);
+    }
+    let account=db.provider_account(uid,&expected.account).await?.ok_or(Error::Binding)?;
+    if expected.account.epoch!=1||account.revoked_ms.is_some()||account.bound_ms>now
+        ||account.provider!=ProviderKind::Codex||account.billing!=BillingKind::Subscription{
+        return Err(Error::Binding);
+    }
+    let c=db.current_provider_capability(uid,&expected.account,now).await?.ok_or(Error::Binding)?;
+    if !capability_matches(&c,expected.capability_revision,expected.capability_hash,now){
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+/// Prepare a confirmed maintenance operation for an already registered
+/// separate F01 run. No context occupancy is inferred from cumulative tokens.
+pub async fn prepare_manual_compact<A:Authority,S:AnchorStore>(
+    db:&Instance,uid:u32,expected:&ExpectedBinding,maintenance:RunId,
+    run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],
+    mut clock:impl FnMut()->u64,
+)->Result<(ManualCompactPlan,CompactPreview),Error>{
+    if nonce==[0;32]{return Err(Error::Binding);}
+    let before=clock();
+    let route=run.review_retained_route(before,decoder)?;
+    retained_binding(db,uid,expected,&route,&maintenance,before).await?;
+    let now=clock();
+    if now<before||run.review_retained_route(now,decoder)?!=route{return Err(Error::Binding);}
+    let expires=now.checked_add(60_000).ok_or(Error::Binding)?
+        .min(route.account.valid_until_ms).min(route.negotiated.valid_until_ms);
+    if now>=expires{return Err(Error::Binding);}
+    let mut h=Sha256::new();h.update(b"rustollama/f01/manual-compact/v1");h.update(nonce);
+    for id in [expected.session.as_str(),expected.run.as_str(),maintenance.as_str(),expected.account.id.as_str(),
+        route.native.as_str(),expected.negotiation.as_str()]{
+        h.update((id.len() as u64).to_le_bytes());h.update(id.as_bytes());
+    }
+    h.update(route.retention.checkpoint);h.update(route.retention.segment.history);
+    h.update(route.retention.segment.workspace_revision);h.update(route.retention.segment.policy_revision);
+    h.update(route.retention.previous.worker.epoch);h.update(route.retention.previous.worker.id.to_le_bytes());
+    h.update(route.release);h.update(expected.profile_root);h.update(expected.capability_hash);
+    for n in [expected.account.epoch,expected.runtime_generation,expected.capability_revision,now,expires]{
+        h.update(n.to_le_bytes());
+    }
+    let digest=h.finalize().into();
+    let preview=CompactPreview{account:expected.account.id.clone(),session:expected.session.as_str().into(),
+        model:route.retention.segment.thread.binding().selection().model.as_str().into(),
+        maintenance_run:maintenance.as_str().into(),expires_ms:expires,occupied_context_tokens:None};
+    Ok((ManualCompactPlan{expected:expected.clone(),route,maintenance,digest,
+        created_ms:now,expires_ms:expires},preview))
+}
+/// Consume the explicit confirmation; use the existing native Gate/Book
+/// maintenance route with independent host reviews. Never retry ambiguous I/O.
+pub async fn compact_saved<A:Authority+pg::lifecycle::process::compact::Host,S:AnchorStore>(
+    db:&Instance,uid:u32,plan:ManualCompactPlan,confirmation:PromptConfirmation,
+    run:&mut ActiveRun<'_,A,S>,gate:&mut pg::compaction::Gate,
+    access:pg::lifecycle::AccessReview,resume:pg::lifecycle::sessions::ResumeReview,
+    decoder:&Decoder,timeout_ms:u64,mut clock:impl FnMut()->u64,
+    review:impl FnOnce(&pg::lifecycle::process::reuse::Retention,&pg::lifecycle::Lease)
+        ->Result<(pg::lifecycle::process::reuse::Review,pg::compaction::Live,pg::compaction::Review),
+            pg::lifecycle::process::Error>,
+)->Result<CompactResult,Error>{
+    let now=clock();
+    if !prompt_confirmation_valid(plan.digest,plan.created_ms,plan.expires_ms,now,&confirmation){
+        return Err(Error::Binding);
+    }
+    let fresh=run.review_retained_route(now,decoder)?;
+    if fresh!=plan.route||resume.segment!=fresh.retention.segment||resume.native!=fresh.mapping
+        ||access.binding!=*fresh.retention.segment.thread.binding(){return Err(Error::Binding);}
+    retained_binding(db,uid,&plan.expected,&fresh,&plan.maintenance,now).await?;
+    let at=clock();
+    if at<now||at>=plan.expires_ms||run.review_retained_route(at,decoder)?!=fresh{
+        return Err(Error::Binding);
+    }
+    let expires=plan.expires_ms;
+    let budget=timeout_ms.min(expires-at);
+    if budget==0{return Err(Error::Binding);}
+    let event=run.compact_manual(gate,plan.maintenance.clone(),access,resume,
+        fresh.account.clone(),fresh.negotiated.clone(),decoder,budget,&mut clock,|retention,lease|{
+            if retention!=&fresh.retention{return Err(pg::lifecycle::process::Error::Review);}
+            let (reuse,live,mut approved)=review(retention,lease)?;
+            if approved.plan.trigger!=pg::compaction::Trigger::Manual
+                ||approved.plan.action!=Some(pg::compaction::Action::Compact)||!approved.confirmed{
+                return Err(pg::lifecycle::process::Error::Review);
+            }
+            approved.expires_ms=approved.expires_ms.min(expires);
+            Ok((reuse,live,approved))
+        }).await.map_err(|_|Error::ReconciliationRequired)?;
+    let after=clock();
+    let route=run.review_retained_route(after,decoder).map_err(|_|Error::ReconciliationRequired)?;
+    if after<at||after>=expires||route.retention.previous.run!=plan.maintenance
+        ||route.native!=fresh.native||route.mapping.checkpoint==fresh.mapping.checkpoint{
+        return Err(Error::ReconciliationRequired);
+    }
+    let saved=db.inspect_provider_session(uid,&plan.expected.session,after).await
+        .map_err(|_|Error::ReconciliationRequired)?.ok_or(Error::ReconciliationRequired)?;
+    if saved.state!=ProviderSessionState::Saved||saved.binding.account!=plan.expected.account
+        ||saved.binding.thread_ref!=route.native.as_str()
+        ||saved.binding.capability_revision!=plan.expected.capability_revision{return Err(Error::ReconciliationRequired);}
+    use pg::compaction::Outcome::*;
+    Ok(CompactResult{outcome:match event.outcome{
+        Completed=>"completed",CompletedUnmeasured=>"completed_unmeasured",NoReduction=>"no_reduction",
+        Configured=>"configured",AppliedDifferent=>"applied_different",FailedClean=>"failed_clean",
+        Unknown=>"unknown",Reconciled=>"reconciled"},
+        before:event.before,after:event.after,completed_ms:event.at_ms,
+        runtime_generation:route.retention.segment.generation,requires_terminal_record:true})
 }
 
 /// Returns redacted observations without network traffic or secret references.
