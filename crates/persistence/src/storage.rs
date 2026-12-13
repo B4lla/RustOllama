@@ -1191,5 +1191,7 @@ pub use offline_review::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, revi
 pub use offline_review::authority as offline_authority;
 #[cfg(target_os = "linux")]
 pub use offline_review::providers as offline_providers;
+#[cfg(target_os = "linux")]
+pub use offline_review::distributed as offline_distributed;
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use offline_review::OfflineProjectReview;

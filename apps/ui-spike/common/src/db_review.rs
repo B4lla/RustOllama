@@ -17,7 +17,7 @@ impl Config{
         _=>None
     }}
 }
-pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings)}
+pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Cluster|Panel::Agents)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -80,6 +80,10 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
     OfflineSnapshot::Authority{chat,view}=>Some(OfflineRequest::Authority{chat:chat.clone(),query:authority_next(view)?}),
     OfflineSnapshot::Providers{view}=>Some(OfflineRequest::Providers{query:provider_next(view)?}),
+    OfflineSnapshot::Nodes{view:ai_persistence::offline_distributed::NodeView::Catalog{next:Some(after),..}}=>Some(OfflineRequest::Nodes{query:ai_persistence::offline_distributed::NodeQuery::Catalog{after:Some(after.clone())}}),
+    OfflineSnapshot::Nodes{view:ai_persistence::offline_distributed::NodeView::Detail{node,next:Some(after),..}}=>Some(OfflineRequest::Nodes{query:ai_persistence::offline_distributed::NodeQuery::Detail{key:node.key.clone(),after:Some(after.clone())}}),
+    OfflineSnapshot::Delegation{chat,view:ai_persistence::offline_distributed::DelegationView::Catalog{next:Some(after),..}}=>Some(OfflineRequest::Delegation{chat:chat.clone(),query:ai_persistence::offline_distributed::DelegationQuery::Catalog{after:Some(after.clone())}}),
+    OfflineSnapshot::Delegation{chat,view:ai_persistence::offline_distributed::DelegationView::Tasks{session,run,page}}=>Some(OfflineRequest::Delegation{chat:chat.clone(),query:ai_persistence::offline_distributed::DelegationQuery::Tasks{session:session.clone(),run:run.clone(),after:page.next?}}),
     OfflineSnapshot::Extensions{scope,page}=>Some(OfflineRequest::Extensions{scope:scope.clone(),after:Some(page.next.clone()?)}),
     OfflineSnapshot::TestJobs{project,page}=>Some(OfflineRequest::TestJobs{project:project.clone(),after:Some(page.next.clone()?)}),
     OfflineSnapshot::ProjectMemory{project,consent:Some(c),next:Some(after),..} if c.enabled=>Some(OfflineRequest::ProjectMemory{project:project.clone(),consent:Some(c.revision),after:Some(after.clone())}),
@@ -117,7 +121,7 @@ pub(crate) fn provider_parent(snapshot:&OfflineSnapshot)->Option<OfflineRequest>
     };Some(OfflineRequest::Providers{query})
 }
 pub(crate) fn authority_chat(snapshot:&OfflineSnapshot)->Option<&ConversationId>{match snapshot{
-    OfflineSnapshot::Chat{chat,..}|OfflineSnapshot::Authority{chat,..}=>Some(chat),_=>None,
+    OfflineSnapshot::Chat{chat,..}|OfflineSnapshot::Authority{chat,..}|OfflineSnapshot::Delegation{chat,..}=>Some(chat),_=>None,
 }}
 fn authority_next(v:&authority::View)->Option<authority::Query>{
     use authority::{View,Query};
@@ -159,11 +163,19 @@ pub(crate) fn project_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ai_pers
 pub(crate) fn project_chat_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
     match snapshot{OfflineSnapshot::ProjectConversations{records,..}=>records.get(index).map(|r|&r.id),_=>None}
 }
+pub(crate) fn distributed_detail(snapshot:&OfflineSnapshot,index:usize)->Option<OfflineRequest>{
+    use ai_persistence::offline_distributed::{NodeView,NodeQuery,DelegationView,DelegationQuery};
+    match snapshot{
+        OfflineSnapshot::Nodes{view:NodeView::Catalog{rows,..}}=>Some(OfflineRequest::Nodes{query:NodeQuery::Detail{key:rows.get(index)?.key.clone(),after:None}}),
+        OfflineSnapshot::Delegation{chat,view:DelegationView::Catalog{rows,..}}=>{let row=rows.get(index)?;Some(OfflineRequest::Delegation{chat:chat.clone(),query:DelegationQuery::Tasks{session:row.session.clone(),run:row.run.clone(),after:0}})},
+        _=>None,
+    }
+}
 pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
     conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
         ||matches!(snapshot,OfflineSnapshot::Projects{records,..} if records.get(index).is_some())
         ||matches!(snapshot,OfflineSnapshot::Sessions{records,..} if records.get(index).is_some())
-        ||authority_detail(snapshot,index).is_some()||provider_detail(snapshot,index).is_some()
+        ||authority_detail(snapshot,index).is_some()||provider_detail(snapshot,index).is_some()||distributed_detail(snapshot,index).is_some()
 }
 pub(crate) fn selected_scope(snapshot:&OfflineSnapshot,index:usize)->Option<PreferenceScope>{
     if let Some(w)=workspace_at(snapshot,index){
@@ -259,6 +271,8 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
         }
         OfflineSnapshot::Authority{chat,view}=>rows.extend(authority_lines(chat,view,l,selected)),
         OfflineSnapshot::Providers{view}=>rows.extend(provider_lines(view,l,selected)),
+        OfflineSnapshot::Nodes{view}=>rows.extend(node_lines(view,l,selected)),
+        OfflineSnapshot::Delegation{chat,view}=>rows.extend(delegation_lines(chat,view,l,selected)),
         OfflineSnapshot::TestJobs{project,page}=>{
             use ai_persistence::TestJobState::*;
             rows.push(format!("{}: {} · {}: {}",tr(l,"Recorded test jobs","Trabajos de testing registrados"),project.as_str(),tr(l,"Records","Registros"),page.records.len()));
@@ -484,4 +498,54 @@ mod provider_recovery_tests{
             assert!(labels.iter().all(|l|!l.contains("logged in")&&!l.contains("sesión iniciada")));
         }
     }
+}
+
+fn node_lines(view:&ai_persistence::offline_distributed::NodeView,l:Locale,selected:Option<usize>)->Vec<String>{
+    use ai_persistence::offline_distributed::{NodeView,NodeRow};
+    fn state(n:&NodeRow,at:u64,l:Locale)->&'static str{
+        if n.revoked_ms.is_some(){tr(l,"Recorded revoked","Revocado en registro")}
+        else if n.paired_ms>at{tr(l,"Future dated","Fecha futura")}
+        else if n.expires_ms<=at{tr(l,"Expired","Caducado")}
+        else{tr(l,"Unexpired declaration","Declaración vigente")}
+    }
+    let mut rows=vec![tr(l,"Recorded nodes; no live pairing or capacity guarantee","Nodos registrados; sin emparejamiento vivo ni garantía de capacidad").into()];
+    match view{
+        NodeView::Catalog{rows:nodes,observed_ms,..}=>{
+            for (i,n) in nodes.iter().enumerate(){rows.push(format!("{}{} / {} · {} · {} ms",if selected==Some(i){"▸ "}else{""},n.key.id,n.key.epoch,state(n,*observed_ms,l),n.expires_ms));}
+            if nodes.is_empty(){rows.push(tr(l,"No recorded nodes","Sin nodos registrados").into());}
+        }
+        NodeView::Detail{node,inventory,reservations,observed_ms,..}=>{
+            rows.push(format!("{} / {} · {} · {} ms",node.key.id,node.key.epoch,state(node,*observed_ms,l),observed_ms));
+            if let Some(i)=inventory{
+                rows.push(format!("{} {} · {} ms",tr(l,"Recorded inventory revision","Revisión de inventario registrada"),i.revision,i.observed_ms));
+                let bytes=|v:Option<u64>|v.map_or_else(||tr(l,"unknown","desconocido").into(),|n|format!("{n} B"));
+                for m in &i.domains{rows.push(format!("{} · {:?} · {:?} · {}: {} · {}: {} · {}: {}",m.id,m.kind,m.observation,tr(l,"Installed","Instalada"),bytes(m.installed),tr(l,"Available","Disponible"),bytes(m.available),tr(l,"Reservable","Reservable"),bytes(m.reservable)));}
+                for d in &i.devices{rows.push(format!("{} · {:?} · {}: {}",d.id,d.kind,tr(l,"Memory domain","Dominio de memoria"),d.domain.as_deref().unwrap_or("—")));}
+            }else{rows.push(tr(l,"No eligible sealed inventory","Sin inventario sellado elegible").into());}
+            rows.push(tr(l,"Recorded reservations across all epochs for this node","Reservas registradas de todas las épocas del nodo").into());
+            for r in reservations{
+                let status=if r.released_ms.is_some(){tr(l,"Recorded released","Liberación registrada")}else if r.expires_ms<=*observed_ms{tr(l,"Expired, not released","Caducada, no liberada")}else{tr(l,"Unreleased","Sin liberar")};
+                rows.push(format!("{} · {:?} · epoch {} / rev {} · {} · {} B · {} · {} ms",r.id,r.kind,r.epoch,r.inventory,r.domain,r.bytes,status,r.expires_ms));
+            }
+        }
+    }
+    rows
+}
+fn delegation_lines(chat:&ConversationId,view:&ai_persistence::offline_distributed::DelegationView,l:Locale,selected:Option<usize>)->Vec<String>{
+    use ai_persistence::offline_distributed::DelegationView;
+    let mut rows=vec![format!("{}: {}",tr(l,"Recorded delegation for conversation","Delegación registrada de conversación"),chat.as_str())];
+    match view{
+        DelegationView::Catalog{rows:runs,..}=>{
+            for(i,r)in runs.iter().enumerate(){rows.push(format!("{}{} · {}: {}",if selected==Some(i){"▸ "}else{""},r.run.as_str(),tr(l,"Session","Sesión"),r.session.as_str()));}
+            if runs.is_empty(){rows.push(tr(l,"No delegation runs recorded","Sin ejecuciones de delegación registradas").into());}
+        }
+        DelegationView::Tasks{session,run,page}=>{
+            rows.push(format!("{} / {}",session.as_str(),run.as_str()));
+            for task in &page.records{
+                rows.push(format!("#{} {} · {:?} · {}: {} · {}: {} ms · {}: {}",task.ordinal,task.id,task.state,tr(l,"Token budget","Presupuesto de tokens"),task.tokens,tr(l,"Deadline","Límite"),task.deadline_ms,tr(l,"Sealed","Sellada"),task.sealed));
+                rows.push(format!("{}: {}",tr(l,"Dependencies","Dependencias"),task.dependencies.join(", ")));
+            }
+        }
+    }
+    rows.push(tr(l,"Stored state and budgets only, not live execution, usage, or dispatch authority.","Solo estado y presupuestos guardados; sin ejecución viva, consumo ni autorización de despacho.").into());rows
 }

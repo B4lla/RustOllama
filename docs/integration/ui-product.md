@@ -212,3 +212,15 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo test -p ai-persistence project_metadata_review_keeps_scope_and_memory_epoch
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db project_tests_and_memory_require_exact_selected_project
 ```
+
+
+## Canonical node and delegation review
+- Synced #30 at `7e55697` via `9536720`: 14 upstream paths, two divergent persistence export files reconciled with physical CAS and backup guards intact.
+- Cluster reads latest recorded node epochs (15 rows), selects exact epoch, reads eligible sealed inventory with capacity observations and device/domain mapping, and pages all-epoch recorded resource reservations (15 rows). Changed latest epoch rejects stale selection. Expiry is not release; no live pairing, probing, reservation, scheduling or release. Local measurements remain independent. Boot IDs, capability hashes, work refs and evidence are omitted from projections.
+- Chat and Agents read conversation-scoped delegation budget run catalogs and exact session/run task pages; Agents uses the explicitly configured conversation, Chat uses the currently displayed conversation. Shows stored state, budget tokens, deadlines, dependencies and seals only. No live execution, actual usage, attempt launch or authority. The F15 laboratory source remains independent.
+- Existing Linux offline lease and shared worker/revision/cancellation. Written regression sources; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence distributed_review_fences_node_epochs_and_chat_scope
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db,local-resources,agent-status distributed_controls_keep_sources_and_epochs_separate
+```

@@ -104,6 +104,8 @@ pub use storage::{OfflineRequest, OfflineSnapshot, OfflineMemoryRow, review_exis
 pub use storage::offline_authority;
 #[cfg(target_os = "linux")]
 pub use storage::offline_providers;
+#[cfg(target_os = "linux")]
+pub use storage::offline_distributed;
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use storage::OfflineProjectReview;
 pub use structured_history::{

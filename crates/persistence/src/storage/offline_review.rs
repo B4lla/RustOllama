@@ -7,6 +7,7 @@ use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
 use std::{path::Path,collections::BTreeMap};
 pub mod authority;
 pub mod providers;
+pub mod distributed;
 
 /// Inspect only an explicitly chosen standalone cache snapshot. The owner
 /// digest identifies the cache namespace; it is not F01 authentication.
@@ -53,6 +54,8 @@ pub enum OfflineRequest {
     Sessions{after:Option<SessionId>},
     Authority{chat:ConversationId,query:authority::Query},
     Providers{query:providers::Query},
+    Nodes{query:distributed::NodeQuery},
+    Delegation{chat:ConversationId,query:distributed::DelegationQuery},
     Extensions{scope:PreferenceScope,after:Option<String>},
     TestJobs{project:ProjectId,after:Option<String>},
     ProjectMemory{project:ProjectId,consent:Option<u64>,after:Option<String>},
@@ -75,6 +78,8 @@ pub enum OfflineSnapshot {
     Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
     Authority{chat:ConversationId,view:authority::View},
     Providers{view:providers::View},
+    Nodes{view:distributed::NodeView},
+    Delegation{chat:ConversationId,view:distributed::DelegationView},
     Extensions{scope:PreferenceScope,page:crate::ExtensionPage},
     TestJobs{project:ProjectId,page:crate::TestJobPage},
     ProjectMemory{project:ProjectId,consent:Option<crate::MemoryConsent>,observed_ms:u64,records:Vec<OfflineMemoryRow>,next:Option<String>},
@@ -193,6 +198,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 Ok(OfflineSnapshot::Sessions{after,records,next})
             }
             OfflineRequest::Providers{query}=>Ok(OfflineSnapshot::Providers{view:providers::read(&db,uid,query).await?}),
+            OfflineRequest::Nodes{query}=>Ok(OfflineSnapshot::Nodes{view:distributed::nodes(&db,uid,query).await?}),
+            OfflineRequest::Delegation{chat,query}=>{let view=distributed::delegation(&db,uid,&chat,query).await?;Ok(OfflineSnapshot::Delegation{chat,view})},
             OfflineRequest::Authority{chat,query}=>{
                 let view=authority::read(&db,uid,&chat,query).await?;
                 Ok(OfflineSnapshot::Authority{chat,view})
@@ -309,6 +316,35 @@ mod tests{
         fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
+    #[tokio::test]
+    async fn distributed_review_fences_node_epochs_and_chat_scope()->Result<()>{
+        use distributed::{NodeQuery,NodeView,DelegationQuery,DelegationView};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;
+        let h=[7;32];
+        for i in 0..17{db.record_node_epoch(uid,&format!("node-{i:02}"),0,h,"review",100,200).await?;}
+        let chat=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        db.create_conversation(uid,&chat,1).await?;db.close().await;
+        let OfflineSnapshot::Nodes{view:NodeView::Catalog{rows,next:Some(cursor),..}}=review_existing(dir.path(),OfflineRequest::Nodes{query:NodeQuery::Catalog{after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),15);assert_eq!(cursor,"node-14");let key=rows[0].key.clone();
+        let OfflineSnapshot::Nodes{view:NodeView::Catalog{rows,next,..}}=review_existing(dir.path(),OfflineRequest::Nodes{query:NodeQuery::Catalog{after:Some(cursor)}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(rows.len(),2);assert!(next.is_none());
+        let OfflineSnapshot::Nodes{view:NodeView::Detail{inventory,reservations,..}}=review_existing(dir.path(),OfflineRequest::Nodes{query:NodeQuery::Detail{key:key.clone(),after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(inventory.is_none());assert!(reservations.is_empty());
+        let mut db=Instance::open(dir.path()).await?;db.revoke_node_epoch(uid,&key,150).await?;
+        db.record_node_epoch(uid,&key.id,1,h,"review",201,300).await?;db.close().await;
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Nodes{query:NodeQuery::Detail{key,after:None}}).await,Err(StoreError::SourceChanged)));
+        let OfflineSnapshot::Delegation{view:DelegationView::Catalog{rows,..},..}=review_existing(dir.path(),OfflineRequest::Delegation{chat:chat.clone(),query:DelegationQuery::Catalog{after:None}}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(rows.is_empty());
+        let missing=ConversationId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::Delegation{chat:missing,query:DelegationQuery::Catalog{after:None}}).await,Err(StoreError::HistoryUnavailable)));
+        Ok(())
+    }
     #[tokio::test]
     async fn project_metadata_review_keeps_scope_and_memory_epoch()->Result<()>{
         use crate::{BlobMetadata,CasNamespace,CasObject,ScheduleArtifact,TestProfileDraft,TestJobDraft,TestOs,TestArch,TestJobState,ProjectMemoryDraft,MemoryKind};
