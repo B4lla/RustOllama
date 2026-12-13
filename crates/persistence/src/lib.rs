@@ -31,6 +31,16 @@ mod test_input_review;
 mod test_lifecycle;
 mod test_metadata;
 mod extension_metadata;
+mod skill_content;
+mod schema_document;
+mod context_toolset;
+mod tool_arguments;
+#[cfg(feature = "tool-scope")]
+mod connector_call;
+#[cfg(feature = "tool-scope")]
+mod credential_broker;
+#[cfg(all(target_os = "linux", feature = "credential-host"))]
+mod credential_host;
 mod connector_metadata;
 mod question_broker;
 mod tool_policy_metadata;
@@ -70,6 +80,14 @@ pub use backup_rotation::{
     MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
     RotationError, RotationPreview, preview_lab_rotation,
 };
+pub use skill_content::{SkillDocumentMetadata,SkillContentKey,SkillContent,SkillLoadMode,parse_flat_skill_document};
+pub use schema_document::validate_schema_document;
+pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,ConnectorSchemaDraft,StoredContextToolSchema};
+pub use tool_arguments::validate_tool_arguments;
+#[cfg(feature = "tool-scope")]
+pub use connector_call::ConnectorCallSpec;
+#[cfg(feature = "tool-scope")]
+pub use credential_broker::{GitBrokerHost,GitBrokerAccount,BrokerJob,BrokerPeer,BrokerRequest,BrokerReview,BrokerGrantDraft,BrokerGrantKey,BrokerGrantState,BrokerGrantStatus,BrokerResolution};
 pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft,ExtensionSummary,ExtensionPage,SkillMode,SkillSelection};
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
 pub use question_broker::{QuestionDraft,QuestionState,QuestionSummary,QuestionPage,AnswerDraft,AnswerReceipt,AnswerPage};
