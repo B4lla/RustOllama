@@ -5,7 +5,16 @@ mod backup_manifest;
 mod backup_rotation;
 mod catalog;
 mod cas_metadata;
+mod physical_cas;
+mod cas_retention;
 mod context_metadata;
+mod attachment_content;
+mod context_attachment;
+mod node_metadata;
+mod delegation_metadata;
+mod project_memory_metadata;
+mod sync_metadata;
+mod test_metadata;
 mod extension_metadata;
 mod connector_metadata;
 mod question_broker;
@@ -53,15 +62,23 @@ pub use tool_policy_metadata::{ToolAction,PolicyDecision,ToolPolicyRule,ToolPoli
 pub use tool_intent_metadata::{ToolIntent,DeclaredDecision,ToolDecision,ToolJournalState,ToolIntentSummary,ToolIntentPage,ToolAuditEvent,ToolRecoveryReport};
 #[cfg(feature = "tool-scope")]
 pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
+pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
+pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
+pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
+pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
+pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
+pub use context_attachment::{ContextAttachmentDraft,ContextAttachmentStatus};
 pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemDraft, TokenObservation, ContextMember, ContextRevisionDraft, ContextChangeKind, ContextChange, ContextRevisionRecord};
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
+pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
+pub use cas_retention::{CasQuotaDraft,CasVolumeQuota,CasQuotaStatus,CasRetirementCandidate,CasRetirementReceipt,CasOrphanCandidate,CasCleanupPreview,CasOrphanMark,CasOrphanState,CasOrphanStatus,CAS_ORPHAN_GRACE_MS};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
 pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
 pub use scheduled_recovery::{AttemptRecord, AttemptState, ScheduleRecoveryReport};
-pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingReview, ScheduleMissedClosure};
+pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingReview, ScheduleMissedClosure, SchedulePayloadProof};
 pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
@@ -99,7 +116,18 @@ pub enum StoreError {
     UnsupportedSchema(i64),
     InvalidScope,
     CasTransition,
+    CasLimit,
+    AttachmentContent,
+    CasCancelled,
+    CasContentMismatch,
+    CasBlobMissing,
+    CasMetadataCommitUnknown,
     ContextTransition,
+    NodeTransition,
+    DelegationTransition,
+    MemoryTransition,
+    SyncTransition,
+    TestTransition,
     ExtensionTransition,
     QuestionTransition,
     AuthorityTransition,
@@ -166,7 +194,18 @@ impl fmt::Display for StoreError {
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
+            Self::CasLimit => f.write_str("CAS byte or entry limit exceeded"),
+            Self::AttachmentContent => f.write_str("attachment content or range validation failed"),
+            Self::CasCancelled => f.write_str("CAS import cancelled"),
+            Self::CasContentMismatch => f.write_str("CAS content length or digest mismatch"),
+            Self::CasBlobMissing => f.write_str("CAS physical blob missing"),
+            Self::CasMetadataCommitUnknown => f.write_str("CAS bytes published; metadata commit not confirmed; inspect before retry"),
             Self::ContextTransition => f.write_str("context metadata transition unavailable"),
+            Self::NodeTransition => f.write_str("node resource metadata transition unavailable"),
+            Self::DelegationTransition => f.write_str("delegation metadata transition unavailable"),
+            Self::MemoryTransition => f.write_str("project memory metadata transition unavailable"),
+            Self::SyncTransition => f.write_str("workspace sync metadata transition unavailable"),
+            Self::TestTransition => f.write_str("test job metadata transition unavailable"),
             Self::ExtensionTransition => f.write_str("extension metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question transition unavailable"),
             Self::AuthorityTransition => f.write_str("tool authority transition unavailable"),

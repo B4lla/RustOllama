@@ -468,6 +468,9 @@ impl Instance {
         &mut self,
         candidate: &mut Instance,
     ) -> Result<RestoreAudit> {
+        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(&candidate.directory)? {
+            return Err(StoreError::RestoreAuditUnavailable);
+        }
         let authority = inventory(self).await?;
         let candidate = inventory(candidate).await?;
         if authority.binding != candidate.binding {
