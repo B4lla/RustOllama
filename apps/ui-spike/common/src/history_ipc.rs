@@ -7,6 +7,25 @@ use crate::{Locale,catalog_capture::{self,Failure}};
 use ai_domain::ConversationId;
 use ai_ipc::{control::ControlError,history::{self,Code,Operation,Request,Reply},linux};
 use std::{ffi::OsString,io,path::PathBuf,sync::atomic::AtomicBool};
+/// Explicit, text-only checkpoint. No requests, credentials, attachments or
+/// executable route/context settings are serialized.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftEntry{
+    pub chat:String,
+    pub body:String,
+    pub title:String,
+    pub acknowledged:bool,
+}
+impl DraftEntry{
+    fn valid(&self)->bool{
+        ConversationId::parse(&self.chat).is_ok()&&self.body.len()<=crate::MAX_DRAFT_BYTES
+            &&self.body.split('\n').count()<=32
+            &&!self.body.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t'))
+            &&self.title.len()<=history::MAX_TITLE&&!self.title.chars().any(char::is_control)
+            &&(!self.acknowledged||!self.body.trim().is_empty())
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Config{directory:PathBuf,chat:ConversationId,chats:Vec<ConversationId>,journal:Option<Arc<journal::Journal>>}
 impl Config{
@@ -16,6 +35,31 @@ impl Config{
         self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
     }
     pub(crate) fn chats(&self)->&[ConversationId]{&self.chats}
+    pub(crate) fn checkpoint_enabled(&self)->bool{self.journal.is_some()}
+    fn validate_drafts(&self,entries:&[DraftEntry])->io::Result<()>{
+        if entries.len()!=self.chats.len()||entries.iter().any(|e|!e.valid())
+            ||self.chats.iter().any(|c|entries.iter().filter(|e|e.chat==c.as_str()).count()!=1){
+            return Err(io::Error::other("draft checkpoint does not match configured conversations"));
+        }
+        Ok(())
+    }
+    pub(crate) fn load_drafts(&self)->io::Result<Option<Vec<DraftEntry>>>{
+        let Some(j)=&self.journal else{return Ok(None);};
+        let Some(entries)=j.load_drafts()?else{return Ok(None);};
+        self.validate_drafts(&entries)?;
+        if j.pending_chat()?.is_some(){return Err(io::Error::other("draft checkpoint conflicts with pending outbox"));}
+        Ok(Some(entries))
+    }
+    pub(crate) fn write_drafts(&self,entries:Option<&[DraftEntry]>)->io::Result<()>{
+        let j=self.journal.as_ref().ok_or_else(||io::Error::other("durable outbox required"))?;
+        // Never overwrite an unreadable or differently scoped checkpoint.
+        self.load_drafts()?;
+        if j.pending_chat()?.is_some(){return Err(io::Error::other("pending outbox"));}
+        match entries{
+            Some(entries)=>{self.validate_drafts(entries)?;j.save_drafts(entries)}
+            None=>j.clear_drafts(),
+        }
+    }
     pub(crate) fn can_select(&self,index:u8)->bool{
         self.chats.get(usize::from(index)).is_some_and(|chat|chat!=&self.chat)
     }

@@ -470,6 +470,8 @@ pub struct Model {
     parked_history_drafts: std::collections::BTreeMap<String,(Composer,Option<u64>,Composer)>,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     history_title: Composer,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    history_checkpoint_status:Option<(bool,bool)>,
     settings: Settings,
     studio: Studio,
     context_generation:u64,
@@ -538,7 +540,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), service_review: service_review::View::default(), #[cfg(feature="manual-pty")] manual_pty: manual_pty::View::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] parked_history_drafts:std::collections::BTreeMap::new(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_title:Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), service_review: service_review::View::default(), #[cfg(feature="manual-pty")] manual_pty: manual_pty::View::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] parked_history_drafts:std::collections::BTreeMap::new(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_title:Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_checkpoint_status:None, settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -568,8 +570,42 @@ impl Model {
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
             lines.push(if self.locale()==Locale::Es{format!("Borradores de otras conversaciones en memoria: {count}")}else{format!("Other conversation drafts in memory: {count}")});
+            if let Some((remove,ok))=self.history_checkpoint_status{
+                lines.push(self.text(match (remove,ok){(false,true)=>Text::HistoryDraftSaved,(true,true)=>Text::HistoryDraftRemoved,(_,false)=>Text::HistoryDraftFailed}).into());
+            }
         }
         lines
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn configure_history_with_drafts(&mut self,config:history_ipc::Config)->io::Result<()>{
+        let restored=config.load_drafts()?;
+        self.service_review.configure_history_ipc(config)?;
+        if let Some(entries)=restored{
+            let active=self.service_review.history_selected_chat().ok_or_else(||invalid("history selection"))?.to_owned();
+            for entry in entries{
+                let composer=Composer::from_body(&entry.body);
+                let saved=entry.acknowledged.then_some(composer.revision());
+                let title=Composer::from_body(&entry.title);
+                if entry.chat==active{
+                    self.composer=composer;self.history_title=title;
+                    self.service_review.restore_history_saved_revision(self.chat_generation,saved);
+                }else{self.parked_history_drafts.insert(entry.chat,(composer,saved,title));}
+            }
+        }
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn history_checkpoint_entries(&self)->Vec<history_ipc::DraftEntry>{
+        let Some(chats)=self.service_review.history_chat_list()else{return Vec::new();};
+        let selected=self.service_review.history_selected_chat();
+        chats.iter().map(|chat|{
+            let state=if selected==Some(chat.as_str()){
+                Some((&self.composer,self.service_review.history_saved_revision(),&self.history_title))
+            }else{self.parked_history_drafts.get(chat.as_str()).map(|(c,s,t)|(c,*s,t))};
+            let (body,title,acknowledged)=state.map_or_else(||(String::new(),String::new(),false),|(c,s,t)|(
+                c.body_text().to_owned(),t.body_text().to_owned(),s==Some(c.revision())&&!c.body_text().trim().is_empty()));
+            history_ipc::DraftEntry{chat:chat.as_str().into(),body,title,acknowledged}
+        }).collect()
     }
     pub fn history_title_visible(&self)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -660,6 +696,15 @@ impl Model {
         }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if let Some(token)=self.history_title_token(){
+            if let Some(composer)=self.composer_token(){
+                if !self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none(){
+                    for (id,label,remove) in [("history-draft-checkpoint",Text::HistoryDraftCheckpoint,false),("history-draft-remove",Text::HistoryDraftRemove,true)]{
+                        if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryDraftCheckpoint(composer,token,remove)){
+                            controls.push(ControlSpec{id,label,action:Some(action),selected:false});
+                        }
+                    }
+                }
+            }
             if ai_ipc::history::valid_title(self.history_title.body_text()){
                 for (id,label,command) in [("service-history-admin-create",Text::HistoryAdminCreate,ServiceReviewCommand::HistoryAdminCreate(token)),("service-history-admin-rename",Text::HistoryAdminRename,ServiceReviewCommand::HistoryAdminRename(token))]{
                     if let Some(action)=self.service_review.action(Panel::Chat,command){controls.push(ControlSpec{id,label,action:Some(action),selected:false});}
@@ -777,9 +822,9 @@ impl Model {
         changed
     }
     fn dispatch_inner(&mut self, action: Action) -> bool {
-        // Do not silently cancel an active IME composition to switch destination.
+        // Do not silently cancel an active IME composition to switch or checkpoint.
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_),..})&&self.composition.is_some(){return false;}
+        if matches!(action,Action::ServiceReview{command:ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)|ServiceReviewCommand::HistoryDraftCheckpoint(..),..})&&self.composition.is_some(){return false;}
          self.pointer_end();
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
@@ -811,6 +856,19 @@ impl Model {
                     }
                     #[cfg(not(all(target_os="linux",feature="history-ipc")))]
                     {return false;}
+                }
+                if let ServiceReviewCommand::HistoryDraftCheckpoint(composer,title,remove)=command{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {
+                        if self.composer_token()!=Some(composer)||self.history_title_token()!=Some(title)
+                            ||self.composer.confirming()||self.composer.prepared(){return false;}
+                        if self.service_review.action(panel,command)!=Some(Action::ServiceReview{panel,revision,command}){return false;}
+                        let entries=self.history_checkpoint_entries();
+                        let ok=self.service_review.write_history_checkpoint(panel,revision,command,&entries).is_ok();
+                        self.history_checkpoint_status=Some((remove,ok));return true;
+                    }
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {let _=(composer,title,remove);return false;}
                 }
                 if let ServiceReviewCommand::HistoryAdminCreate(token)|ServiceReviewCommand::HistoryAdminRename(token)=command{
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1571,7 +1629,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if let Some(config)=offline_db{model.service_review.configure_db(config);}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
-    if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config)?;}
+    if let Some(config)=history_ipc{model.configure_history_with_drafts(config)?;}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     if let Some(config)=preferences_ipc{model.service_review.configure_preferences_ipc(config);}
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]

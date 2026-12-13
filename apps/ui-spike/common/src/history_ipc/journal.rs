@@ -1,6 +1,6 @@
 //! Explicit opt-in local journal for one confirmed append across explicit chat grants. Plaintext in a
 //! private owner directory, not encrypted. Same-UID hostile code is out of scope.
-use super::{Config,Frozen,Request,Operation,history};
+use super::{Config,DraftEntry,Frozen,Request,Operation,history};
 use fs2::FileExt;
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
@@ -9,6 +9,9 @@ const RECORD:&str="history-pending-v1.json";
 const STAGING:&str="history-pending-v1.tmp";
 const LOCK:&str="history-pending-v1.lock";
 const LIMIT:u64=64*1024;
+const DRAFT_RECORD:&str="history-drafts-v1.json";
+const DRAFT_STAGING:&str="history-drafts-v1.tmp";
+const DRAFT_LIMIT:u64=512*1024;
 fn invalid()->io::Error{io::Error::other("history outbox unavailable or inconsistent; inspect private journal offline")}
 fn private_dir(path:&Path)->io::Result<PathBuf>{
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -26,6 +29,16 @@ struct Record{version:u32,daemon:String,dev:u64,ino:u64,chat:String,id:String,bo
 #[serde(deny_unknown_fields)]
 struct Envelope{record:Record,sha256:String}
 fn digest(record:&Record)->io::Result<String>{
+    let bytes=serde_json::to_vec(record).map_err(|_|invalid())?;
+    Ok(Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect())
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftRecord{version:u32,daemon:String,dev:u64,ino:u64,entries:Vec<DraftEntry>}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftEnvelope{record:DraftRecord,sha256:String}
+fn draft_digest(record:&DraftRecord)->io::Result<String>{
     let bytes=serde_json::to_vec(record).map_err(|_|invalid())?;
     Ok(Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect())
 }
@@ -94,8 +107,55 @@ impl Journal{
         // No composer generation survives a restart; the frozen request does.
         Ok(Some(Frozen{token:None,request:r}))
     }
+    fn check_draft_staging(&self)->io::Result<()>{
+        match fs::symlink_metadata(self.root.join(DRAFT_STAGING)){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+            _=>Err(invalid()),
+        }
+    }
+    pub(super) fn load_drafts(&self)->io::Result<Option<Vec<DraftEntry>>>{
+        self.check_roots()?;self.check_draft_staging()?;
+        let path=self.root.join(DRAFT_RECORD);
+        let before=match check_file(&path,self.uid){
+            Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e),
+        };
+        if before.len()>DRAFT_LIMIT{return Err(invalid());}
+        let f=File::open(&path)?;
+        if !same(&before,&f.metadata()?){return Err(invalid());}
+        let mut bytes=Vec::new();f.take(DRAFT_LIMIT+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64!=before.len()||bytes.len() as u64>DRAFT_LIMIT{return Err(invalid());}
+        let envelope:DraftEnvelope=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
+        let r=envelope.record;
+        if envelope.sha256!=draft_digest(&r)?||r.version!=1||r.daemon!=self.daemon.to_str().ok_or_else(invalid)?
+            ||(r.dev,r.ino)!=self.daemon_identity||r.entries.is_empty()||r.entries.len()>history::MAX_CHAT_GRANTS
+            ||r.entries.iter().any(|e|!e.valid())
+            ||r.entries.iter().enumerate().any(|(i,e)|r.entries[..i].iter().any(|old|old.chat==e.chat)){
+            return Err(invalid());
+        }
+        Ok(Some(r.entries))
+    }
+    pub(super) fn save_drafts(&self,entries:&[DraftEntry])->io::Result<()>{
+        self.load_drafts()?;
+        if self.load_record()?.is_some(){return Err(invalid());}
+        let record=DraftRecord{version:1,daemon:self.daemon.to_str().ok_or_else(invalid)?.into(),
+            dev:self.daemon_identity.0,ino:self.daemon_identity.1,entries:entries.to_vec()};
+        let bytes=serde_json::to_vec(&DraftEnvelope{sha256:draft_digest(&record)?,record}).map_err(|_|invalid())?;
+        if bytes.len() as u64>DRAFT_LIMIT{return Err(invalid());}
+        let temp=self.root.join(DRAFT_STAGING);
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        // Same exclusive cooperating-client lease as the append journal.
+        fs::rename(&temp,self.root.join(DRAFT_RECORD))?;self.sync_root()
+    }
+    pub(super) fn clear_drafts(&self)->io::Result<()>{
+        if self.load_drafts()?.is_some(){fs::remove_file(self.root.join(DRAFT_RECORD))?;}
+        self.sync_root()
+    }
     pub(super) fn persist(&self,r:&Request)->io::Result<()>{
         let record=self.record(r)?;
+        // Before admitting an append, invalidate any older text-only snapshot.
+        // Otherwise an acknowledged message could be restored as a fresh draft.
+        self.clear_drafts()?;
         if let Some(existing)=self.load_record()?{
             if existing!=record{return Err(invalid());}
             // Also covers a previous rename whose directory sync failed.
@@ -162,6 +222,40 @@ mod tests{
         assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,request);
         j.acknowledge(&request)?;
         assert!(c.switch(false));assert_eq!(c.chat().as_str(),"a");Ok(())
+    }
+    #[test]fn draft_checkpoint_is_scoped_and_invalidated_before_append()->io::Result<()>{
+        let root=private()?;let daemon=private()?;
+        let args=|grants:&str|vec!["fixtures".into(),"--history-ipc".into(),
+            daemon.path().as_os_str().to_owned(),grants.into(),"--durable-outbox".into(),root.path().as_os_str().to_owned()];
+        let entries=vec![DraftEntry{chat:"a".into(),body:"first".into(),title:"One".into(),acknowledged:true},
+            DraftEntry{chat:"b".into(),body:"second".into(),title:"Two".into(),acknowledged:false}];
+        {
+            let (_,Some(c))=super::super::split_startup_args(args("a,b"))?else{panic!("config")};
+            c.write_drafts(Some(&entries))?;
+            assert_eq!(c.load_drafts()?,Some(entries.clone()));
+            assert_eq!(check_file(&root.path().join(DRAFT_RECORD),fs::metadata(root.path())?.uid())?.mode()&0o777,0o600);
+        }
+        {
+            let (_,Some(c))=super::super::split_startup_args(args("a,c"))?else{panic!("config")};
+            assert!(c.load_drafts().is_err());assert!(c.write_drafts(None).is_err());
+        }
+        let (_,Some(c))=super::super::split_startup_args(args("b,a"))?else{panic!("config")};
+        assert_eq!(c.load_drafts()?,Some(entries.clone()));
+        let r=c.append_request("stable","second").map_err(|_|invalid())?;
+        let j=c.journal.as_ref().ok_or_else(invalid)?;
+        j.persist(&r)?;
+        assert!(c.load_drafts()?.is_none());assert!(c.write_drafts(Some(&entries)).is_err());
+        j.acknowledge(&r)?;c.write_drafts(Some(&entries))?;c.write_drafts(None)?;
+        assert!(c.load_drafts()?.is_none());Ok(())
+    }
+    #[test]fn draft_checkpoint_rejects_corruption_and_incomplete_staging()->io::Result<()>{
+        let root=private()?;let daemon=private()?;
+        let j=Journal::open(root.path(),daemon.path())?;
+        fs::write(root.path().join(DRAFT_STAGING),b"partial")?;
+        assert!(j.load_drafts().is_err());assert!(j.clear_drafts().is_err());
+        fs::remove_file(root.path().join(DRAFT_STAGING))?;
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.path().join(DRAFT_RECORD))?;
+        file.write_all(b"{}")?;assert!(j.load_drafts().is_err());assert!(j.clear_drafts().is_err());Ok(())
     }
     #[test]fn journal_rejects_staging_and_corrupt_record()->io::Result<()>{
         let root=private()?;let daemon=private()?;
