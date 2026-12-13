@@ -27,6 +27,7 @@ pub enum Cause {
     Cancelled,
     Deadline,
     Snapshot,
+    CampaignFailed,
 }
 #[derive(Debug)]
 pub struct Failure {
@@ -83,7 +84,8 @@ impl Project<'_> {
 
 fn running_ticket(record: &trial::Record) -> Result<Ticket, Cause> {
     if record.state != trial::State::Running || record.plan.digest().map_err(Cause::Trial)? != record.reservation
-        || record.plan.route().map_err(Cause::Trial)? != trial::Route::Experimental(Kind::Layer) {
+        || !matches!(record.plan.route().map_err(Cause::Trial)?,
+            trial::Route::StableBaseline | trial::Route::Experimental(Kind::Layer)) {
         return Err(Cause::Binding);
     }
     let execution = record.execution.filter(|d| *d != [0; 32] && *d != record.reservation)
@@ -137,7 +139,18 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
         clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &watch::Receiver<bool>,
     ) -> Result<Ticket, Cause> {
         if !timing.valid() { return Err(Cause::Binding); }
-        let wall = Instant::now() + timing.wall_budget;
+        self.start_step_until(ledger, plan, authority, snapshot, clock, timing,
+            cancel, Instant::now() + timing.wall_budget).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_step_until(
+        &mut self, ledger: &mut planning::Ledger, plan: trial::Plan,
+        authority: &mut impl trial::Authority,
+        snapshot: &mut impl FnMut() -> Option<Snapshot>,
+        clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &watch::Receiver<bool>,
+        wall: Instant,
+    ) -> Result<Ticket, Cause> {
         check_time(cancel, wall, clock(), plan.deadline)?;
         let initial = snapshot().ok_or(Cause::Snapshot)?;
         check_time(cancel, wall, clock(), plan.deadline)?;
@@ -147,8 +160,47 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
             if cancelled(cancel) || Instant::now() >= wall { return None; }
             Some(fresh)
         };
-        self.supervisor.start_refreshed(ledger, &initial, plan, authority,
-            clock, timing.max_age, &mut refresh).await.map_err(Cause::Trial)
+        let result = self.supervisor.start_refreshed(ledger, &initial, plan, authority,
+            clock, timing.max_age, &mut refresh).await;
+        if result.is_err() && self.supervisor.requires_recovery() {
+            let _ = self.supervisor.request_stop_only();
+        }
+        result.map_err(Cause::Trial)
+    }
+
+    /// Drive the complete, explicitly reviewed worklist from its beginning.
+    /// No generated plans, resumed prefixes, automatic retries or new ledger.
+    /// All steps share one wall deadline. Stable baseline uses only its own
+    /// adapter; candidate work uses the paired F20 HTTP/physical lifecycle.
+    /// Complete is not eligibility: sealing and evaluation stay separate.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_campaign(
+        &mut self, plans: &[trial::Plan], ledger: &mut planning::Ledger,
+        authority: &mut impl trial::Authority, evidence: &mut impl trial::evidence::Store,
+        snapshot: &mut impl FnMut() -> Option<Snapshot>, clock: &mut impl FnMut() -> u64,
+        timing: Timing, cancel: &mut watch::Receiver<bool>,
+    ) -> Result<usize, Failure> {
+        if !timing.valid() { return Err(Cause::Binding.into()); }
+        self.supervisor.validate_worklist(plans).map_err(Cause::Trial)?;
+        let wall = Instant::now() + timing.wall_budget;
+        for plan in plans {
+            check_time(cancel, wall, clock(), plan.deadline)?;
+            self.start_step_until(ledger, plan.clone(), authority, snapshot, clock,
+                timing, cancel, wall).await?;
+            self.drive_step_until(ledger, authority, evidence, snapshot, clock,
+                timing, cancel, wall).await?;
+            if self.supervisor.campaign().state() == runner::State::Failed {
+                return Err(Cause::CampaignFailed.into());
+            }
+        }
+        let run = self.supervisor.campaign();
+        if run.state() != runner::State::Complete || run.receipts().len() != plans.len()
+            || self.supervisor.raw().len() != plans.len() || self.supervisor.active().is_some()
+            || self.supervisor.requires_recovery()
+        {
+            return Err(Cause::Binding.into());
+        }
+        Ok(plans.len())
     }
 
     /// Drive exactly one already started experimental candidate. No implicit
@@ -163,15 +215,42 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
         clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), Failure> {
         let record = self.supervisor.active().ok_or(Cause::Binding)?;
-        let ticket = running_ticket(record)?;
-        let deadline = record.plan.deadline;
+        if record.plan.route().map_err(Cause::Trial)? != trial::Route::Experimental(Kind::Layer) {
+            return Err(Cause::Binding.into());
+        }
+        self.drive_step(ledger, authority, evidence, snapshot, clock, timing, cancel).await
+    }
+
+    /// Poll either exact route. Baseline never invokes candidate HTTP I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_step(
+        &mut self, ledger: &mut planning::Ledger, authority: &mut impl trial::Authority,
+        evidence: &mut impl trial::evidence::Store, snapshot: &mut impl FnMut() -> Option<Snapshot>,
+        clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), Failure> {
+        let record = self.supervisor.active().ok_or(Cause::Binding)?;
+        let _ = running_ticket(record)?;
         if !timing.valid() {
             // A correctly identified running trial must not be left live
             // merely because the caller supplied invalid polling limits.
             let stop_error = self.supervisor.stop().await.err();
             return Err(Failure { cause: Cause::Binding, stop_error });
         }
-        let wall = Instant::now() + timing.wall_budget;
+        self.drive_step_until(ledger, authority, evidence, snapshot, clock,
+            timing, cancel, Instant::now() + timing.wall_budget).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_step_until(
+        &mut self, ledger: &mut planning::Ledger, authority: &mut impl trial::Authority,
+        evidence: &mut impl trial::evidence::Store, snapshot: &mut impl FnMut() -> Option<Snapshot>,
+        clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &mut watch::Receiver<bool>,
+        wall: Instant,
+    ) -> Result<(), Failure> {
+        let record = self.supervisor.active().ok_or(Cause::Binding)?;
+        let ticket = running_ticket(record)?;
+        let deadline = record.plan.deadline;
+        let baseline = record.plan.route().map_err(Cause::Trial)? == trial::Route::StableBaseline;
         let mut ticks = tokio::time::interval(timing.poll);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Keep the entire work future inside this scope, so it is dropped
@@ -182,6 +261,17 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
                 if poll(&mut *self.supervisor, ledger, authority, evidence,
                     snapshot, clock, timing.max_age, ticket, wall, cancel).await? { return Ok(()); }
                 check_time(cancel, wall, clock(), deadline)?;
+                if baseline {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.changed() => {
+                            if cancelled(cancel) { return Err(Cause::Cancelled); }
+                        }
+                        _ = tokio::time::sleep_until(wall) => return Err(Cause::Deadline),
+                        _ = ticks.tick() => {}
+                    }
+                    continue;
+                }
                 let work = self.recovery.drive_local_io_once(ticket);
                 tokio::pin!(work);
                 loop {
@@ -219,7 +309,12 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
             Err(cause) => {
                 let stop_error = if self.supervisor.active().is_some_and(|r| r.state == trial::State::Running) {
                     self.supervisor.stop().await.err()
-                } else { None };
+                } else {
+                    if self.supervisor.requires_recovery() {
+                        let _ = self.supervisor.request_stop_only();
+                    }
+                    None
+                };
                 Err(Failure { cause, stop_error })
             }
         }

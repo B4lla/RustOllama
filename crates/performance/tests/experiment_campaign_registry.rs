@@ -3429,6 +3429,87 @@ mod trial_supervisor_tests {
         Ok(())
     }
 
+
+    #[tokio::test]
+    async fn campaign_worklist_preflight_rejects_late_drift_before_effects() -> Result<(), String> {
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let template = plan(&run);
+        let plans: Vec<_> = run.steps().iter().map(|step| {
+            let mut item = template.clone();
+            item.step = *step;
+            item.job = u64::from(step.sequence);
+            item
+        }).collect();
+        let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
+            .map_err(|e| format!("{e:?}"))?;
+        let sup = tr::Supervisor::new(j, run, Runtime { unknown: false, stopped: false },
+            d(92), d(141)).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(sup.validate_worklist(&plans), Ok(()));
+        assert_eq!(sup.validate_worklist(&plans[..plans.len()-1]), Err(tr::Error::Drift));
+        let last = plans.len()-1;
+        let mut changed = plans.clone();
+        changed[last].job = plans[0].job;
+        assert_eq!(sup.validate_worklist(&changed), Err(tr::Error::Drift));
+        changed = plans.clone();
+        changed[last].approval = d(199);
+        assert_eq!(sup.validate_worklist(&changed), Err(tr::Error::Drift));
+        changed = plans.clone();
+        changed.swap(0, last);
+        assert_eq!(sup.validate_worklist(&changed), Err(tr::Error::Drift));
+        assert!(sup.active().is_none());
+        assert!(!sup.requires_recovery());
+        let inspect = tr::Journal::new(p, m.key.scope, d(140))
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(inspect.unresolved().await.map_err(|e| format!("{e:?}"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_only_keeps_unknown_and_ledger_fenced() -> Result<(), String> {
+        use std::{cell::RefCell, rc::Rc};
+        struct Tracked(Rc<RefCell<Vec<ad::Ticket>>>);
+        impl ad::Adapter for Tracked {
+            fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
+                Ok(ad::Ticket { step, reservation, execution: d(151) })
+            }
+            fn poll(&mut self, _: ad::Ticket) -> ad::Poll { ad::Poll::Pending }
+            fn request_stop(&mut self, t: ad::Ticket) { self.0.borrow_mut().push(t); }
+        }
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let plan = plan(&run);
+        let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
+            .map_err(|e| format!("{e:?}"))?;
+        let stops = Rc::new(RefCell::new(Vec::new()));
+        let mut sup = tr::Supervisor::new(j, run, Tracked(Rc::clone(&stops)),
+            d(92), d(141)).map_err(|e| format!("{e:?}"))?;
+        let mut l = ledger()?;
+        let mut a = Authority(true);
+        assert_eq!(sup.request_stop_only(), None);
+        let ticket = sup.start(&mut l, &c, &s, m, plan, &mut a, 100, 20)
+            .await.map_err(|e| format!("{e:?}"))?;
+        sup.stop().await.map_err(|e| format!("{e:?}"))?;
+        assert!(sup.requires_recovery());
+        assert_eq!(sup.request_stop_only(), Some(ticket));
+        assert_eq!(sup.stop().await, Err(tr::Error::RecoveryRequired));
+        assert_eq!(&*stops.borrow(), &[ticket, ticket, ticket]);
+        assert_eq!(l.available(1), Ok(30));
+        let inspect = tr::Journal::new(p, m.key.scope, d(140))
+            .map_err(|e| format!("{e:?}"))?;
+        let rows = inspect.unresolved().await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, tr::State::Unknown);
+        assert_eq!(rows[0].execution, Some(ticket.execution));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn trial_supervisor_unknown_start_keeps_reservation() -> Result<(), String> {
         let p = pool().await?;

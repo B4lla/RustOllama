@@ -654,6 +654,67 @@ impl<A: Adapter> Supervisor<A> {
     pub fn active(&self) -> Option<&Record> {
         self.active.as_ref()
     }
+
+    /// Validate the complete, explicitly supplied worklist before its first
+    /// step. This is structural preflight only: each start still rechecks
+    /// live authority, SQL history, deadlines and the shared ledger.
+    pub fn validate_worklist(&self, plans: &[Plan]) -> Result<(), Error> {
+        if self.uncertain {
+            return Err(Error::RecoveryRequired);
+        }
+        if self.active.is_some() || self.campaign.state() != runner::State::Ready
+            || !self.campaign.receipts().is_empty() || !self.raw.is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let spec = self.campaign.spec();
+        let steps = self.campaign.steps();
+        if plans.len() != steps.len() {
+            return Err(Error::Drift);
+        }
+        let mut jobs = BTreeSet::new();
+        let mut reservations = BTreeSet::new();
+        for (plan, step) in plans.iter().zip(steps) {
+            if plan.step != *step || plan.manifest != spec.manifest
+                || plan.scope != self.journal.scope || plan.boot != self.journal.boot
+                || plan.pool_snapshot != self.pool_snapshot || plan.approval != self.approval
+                || plan.catalog_revision != spec.catalog_revision
+                || plan.settings_revision != spec.settings_revision
+                || plan.deadline > spec.deadline
+                || !jobs.insert(plan.job) || !reservations.insert(plan.digest()?)
+            {
+                return Err(Error::Drift);
+            }
+            let needs_placement = matches!(plan.route()?,
+                Route::Experimental(Kind::HybridPlacement | Kind::Tensor));
+            if needs_placement != plan.placement.is_some() {
+                return Err(Error::Unauthorized);
+            }
+        }
+        Ok(())
+    }
+
+    /// True also for an ambiguous SQL write whose in-memory record has not
+    /// reached Unknown. It is not proof of any physical state.
+    pub fn requires_recovery(&self) -> bool {
+        self.uncertain
+    }
+
+    /// Best-effort stop for the exact known ticket even when a cancelled or
+    /// ambiguous write fenced normal transitions. Never changes SQL, clears
+    /// uncertainty, retries dispatch or releases ledger credits.
+    pub fn request_stop_only(&mut self) -> Option<adapter::Ticket> {
+        let r = self.active.as_ref()?;
+        if !r.state.unresolved() || r.plan.digest().ok()? != r.reservation {
+            return None;
+        }
+        let t = Self::ticket(r).ok()?;
+        if !super::present(t.execution) || t.execution == t.reservation {
+            return None;
+        }
+        self.adapter.request_stop(t);
+        Some(t)
+    }
     /// Seal only a complete campaign whose raw receipts match the durable
     /// terminal records. Provenance authorization remains a separate gate.
     pub async fn seal(
@@ -1284,6 +1345,7 @@ impl<A: Adapter> Supervisor<A> {
     }
     pub async fn stop(&mut self) -> Result<(), Error> {
         if self.uncertain {
+            let _ = self.request_stop_only();
             return Err(Error::RecoveryRequired);
         }
         let Some(r) = self.active.clone() else {

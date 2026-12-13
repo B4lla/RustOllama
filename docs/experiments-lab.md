@@ -236,3 +236,7 @@ Las rutas legacy Scheduler y Driver no admiten hybrid/tensor: requieren Coordina
 ### Inicio con autorización viva
 
 `start_refreshed` y `start_placement_refreshed` comprueban snapshot y reloj fresco en los tres límites SQL; el plan placement sigue ligado a topología revisada. Antes de reservar, revocación/expiry no consume créditos; tras Intent, Unknown durable impide dispatch; tras ACK, stop exacto y Unknown retienen créditos. `LayerTrials::start_step` es el punto explícito para un host autorizado, con cancelación y wall budget. No ejecuta el siguiente paso ni activa el daemon. Prueba de cinco escenarios escrita y no ejecutada.
+
+### Campaña Layer explícita completa
+
+`Supervisor::validate_worklist` comprueba la lista completa de planes aportados antes de efectos; no genera reservas ni autoriza ejecución. `LayerTrials::run_campaign` consume sólo una campaña nueva, alterna baseline/candidato según worklist, reutiliza un único límite wall y Ledger, mantiene las comprobaciones vivas por paso y se detiene ante fallo de calidad/soak. Baseline nunca llama al I/O del candidato. `request_stop_only` permite pedir stop del ticket conocido incluso con escritura SQL/CAS ambigua; no confirma ausencia, no altera SQL y no libera créditos. Sellado, evaluación y reconciliación independiente siguen separados. Dos regresiones escritas, no ejecutadas; falta invocación por daemon/host físico.
