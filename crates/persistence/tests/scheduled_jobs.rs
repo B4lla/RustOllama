@@ -198,3 +198,37 @@ async fn timing_review_distinguishes_skip_run_once_and_manual_missed()->TestResu
     db.close().await;Ok(())
 }
 
+#[tokio::test]
+async fn schedule_payload_preflight_rejects_missing_corrupt_provider_and_stale_review()->TestResult{
+    use ai_persistence::{CasPhysicalLimits,VerifiedBlob};
+    use sha2::{Digest,Sha256};
+    let (dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Global;let job=JobId::parse("physical")?;
+    let bytes=b"local prompt";let hash:[u8;32]=Sha256::digest(bytes).into();
+    let limits=CasPhysicalLimits{max_blob_bytes:65536,max_committed_bytes:262144,max_entries:32};
+    db.import_cas_bytes(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:"physical-prompt".into()},VerifiedBlob{hash,bytes:bytes.len() as u64},105,false,limits,bytes.as_slice(),|_|true).await?;
+    let mut d=draft();d.prompt=ScheduleArtifact{id:"physical-prompt".into(),hash};
+    db.create_schedule_draft(UID,&scope,&job,&d,&[occurrence(200,"p1")],110).await?;
+    let review=db.review_schedule_timing(UID,&scope,&job,1,120).await?;
+    let proof=db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await?;
+    assert_eq!(proof.prompt_bytes,bytes.len() as u64);assert_eq!(proof.snapshot_bytes,None);
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,121,review.digest,None,100,0).await.is_err());
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,1,0).await.is_err());
+    let filename=hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    let blob=dir.path().join("cas-v1/blobs").join(filename);
+    std::fs::write(&blob,b"wrong")?;
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    std::fs::write(&blob,bytes)?;
+    let legacy=JobId::parse("legacy")?;
+    db.create_schedule_draft(UID,&scope,&legacy,&draft(),&[occurrence(200,"legacy1")],110).await?;
+    let legacy_review=db.review_schedule_timing(UID,&scope,&legacy,1,120).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&legacy,1,120,legacy_review.digest,None,100,0).await.is_err());
+    let provider=JobId::parse("provider")?;d.target=ScheduleTarget::Provider{model:"model".into(),account:"account".into()};
+    db.create_schedule_draft(UID,&scope,&provider,&d,&[occurrence(200,"provider1")],110).await?;
+    let provider_review=db.review_schedule_timing(UID,&scope,&provider,1,120).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&provider,1,120,provider_review.digest,None,100,0).await.is_err());
+    assert!(db.verify_schedule_payload(UID+1,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    db.cancel_schedule_occurrence(UID,&scope,&job,1,200,121).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    db.close().await;Ok(())
+}
