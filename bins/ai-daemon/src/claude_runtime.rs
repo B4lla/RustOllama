@@ -49,9 +49,11 @@ impl Queue{
         self.revision=self.revision.checked_add(1).ok_or(Error::Denied)?;Ok(())
     }
     fn clear(&mut self)->Result<(),Error>{self.sample=None;self.pending=None;self.advance()}
+    fn clear_sample(&mut self)->Result<(),Error>{self.sample=None;self.advance()}
     fn update(&mut self,sample:Sample,now:u64,expires:u64)->Result<(),Error>{
         if now<self.last_now||now>=expires{self.clear()?;return Err(Error::Denied);}
-        if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear()?;}
+        if self.sample.as_ref()!=Some(&sample)||now>=self.expires{self.clear_sample()?;}
+        if sample.stopping||self.pending.as_ref().is_some_and(|p|now>=p.expires_ms){self.pending=None;}
         self.last_now=now;self.expires=expires;self.sample=Some(sample);Ok(())
     }
     fn request(&mut self,uid:u32,q:&protocol::Request,now:u64)->Result<protocol::Reply,Error>{
@@ -122,7 +124,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         if stage!=protocol::Stage::Interactive{
             if let Some(o)=observation.as_mut(){o.context=None;}
         }
-        let expires=now.checked_add(5_000).ok_or(Error::Denied)?
+        let expires=now.checked_add(15_000).ok_or(Error::Denied)?
             .min(observation.as_ref().map_or(u64::MAX,|o|o.expires_ms));
         self.queue.update(Sample{stage,stopping:view.stopping,recovery:view.recovery_required,
             quiescent:view.quiescent,reselect:view.can_reselect,observation},now,expires)
@@ -145,7 +147,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     pub fn pending(&self)->Option<&StopIntent>{self.queue.pending.as_ref()}
     pub fn confirm_stop(&mut self,intent:&StopIntent,authority:&mut impl Confirmation)->Result<(),Error>{
         let now=self.owner.runtime_now()?;
-        if self.queue.pending.as_ref()!=Some(intent)||now<self.queue.last_now||now>=intent.expires_ms{
+        if self.owner.stopping()||self.queue.pending.as_ref()!=Some(intent)||now<self.queue.last_now||now>=intent.expires_ms{
             return Err(Error::Denied);
         }
         self.queue.clear()?;
@@ -156,9 +158,20 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     }
     pub async fn tick(&mut self)->Result<(),Error>{
         if let Err(e)=self.owner.tick().await{self.queue.clear()?;return Err(e.into());}
-        // Any physical step can change the interactive attempt. Do not
-        // retain a previous context observation after that boundary.
-        self.queue.clear()?;Ok(())
+        // Invalidate observations after every native step. A pending stop
+        // targets this entire exclusive registered owner, not a turn; it
+        // remains consumable during supervision until its own deadline.
+        if self.owner.stopping(){self.queue.clear()?;}else{self.queue.clear_sample()?;}
+        Ok(())
+    }
+    pub async fn local_terminal(&mut self,key:&ai_provider_gateway::claude::manual::dispatch::control::SessionKey,
+        sequence:u64,action:ai_provider_gateway::claude::manual::live_surface::local_panel::LocalAction)
+        ->Result<ai_provider_gateway::claude::manual::live_surface::local_panel::LocalResult,Error>{
+        self.queue.clear_sample()?;
+        Ok(self.owner.local_terminal(key,sequence,action).await?)
+    }
+    pub async fn revoke_and_stop(&mut self,confirmed:bool)->Result<(),Error>{
+        self.queue.clear()?;self.owner.revoke_and_stop(confirmed).await?;Ok(())
     }
     pub async fn drain(&mut self)->Result<(),Error>{
         self.queue.clear()?;self.owner.stop_admission()?;self.owner.drain().await?;Ok(())

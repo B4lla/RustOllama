@@ -47,6 +47,8 @@ impl Endpoint{
         self.last_now=now;Ok(())
     }
     pub fn pending(&self)->Option<&Intent>{self.pending.as_ref()}
+    pub(super) fn high_water(&self)->u64{self.revision}
+    pub(super) fn has_plan(&self)->bool{self.plan.is_some()}
     /// Host must call before advertising the retained plan again, and
     /// invalidate it if external native authority, checkpoint or F01 drift.
     pub async fn revalidate<A:Authority,S:AnchorStore>(&mut self,db:&Instance,

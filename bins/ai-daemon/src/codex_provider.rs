@@ -11,6 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 pub mod controls;
 pub mod maintenance;
+pub mod runtime_host;
 #[cfg(feature="codex-attachment-service")]
 pub mod attachments;
 

@@ -113,9 +113,14 @@ pub struct Endpoint{
 impl Endpoint{
     /// Called only by the owner that already holds the run and F01 lease.
     pub fn new(expected:ExpectedBinding,now:u64)->Result<Self,Error>{
-        let uid=linux::local_uid().map_err(|_|Error::Scope)?;
-        Ok(Self{expected,uid,revision:1,last_now:now,sample:None,pending:None,snapshot:1})
+        Self::new_seeded(expected,now,1)
     }
+    pub(super) fn new_seeded(expected:ExpectedBinding,now:u64,seed:u64)->Result<Self,Error>{
+        if seed==0||seed==u64::MAX{return Err(Error::Binding);}
+        let uid=linux::local_uid().map_err(|_|Error::Scope)?;
+        Ok(Self{expected,uid,revision:seed,last_now:now,sample:None,pending:None,snapshot:seed})
+    }
+    pub(super) fn high_water(&self)->u64{self.revision.max(self.snapshot)}
     fn advance(&mut self)->Result<(),Error>{
         self.revision=self.revision.checked_add(1).ok_or(Error::Binding)?;Ok(())
     }

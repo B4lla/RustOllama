@@ -22,6 +22,7 @@ impl SavedAttachments<'_>{
     pub fn message_sequence(&self)->u64{self.prompt.sequence()}
     pub fn digest(&self)->[u8;32]{self.digest}
     pub fn expires_ms(&self)->u64{self.expires_ms}
+    pub(super) fn expected(&self)->&ExpectedBinding{&self.prompt.expected}
 }
 /// Freeze the complete ordered outgoing payload, not just filenames or
 /// content labels. The saved message is read from the canonical chat.
@@ -139,6 +140,8 @@ impl<'a> Endpoint<'a>{
         self.revision=self.revision.checked_add(1).ok_or(Error::Binding)?;Ok(())
     }
     pub fn pending(&self)->Option<&BatchIntent>{self.pending.as_ref()}
+    pub(super) fn high_water(&self)->u64{self.revision}
+    pub(super) fn has_plan(&self)->bool{self.plan.is_some()}
     /// Before publishing status, recheck the canonical message and live
     /// route. Final F09 ACL/lease checks remain mandatory at dispatch.
     pub async fn revalidate<A:Authority,S:AnchorStore>(&mut self,db:&mut Instance,
