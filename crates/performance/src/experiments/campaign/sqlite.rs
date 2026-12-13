@@ -170,6 +170,16 @@ impl Journal {
             registry: Some(registry),
         })
     }
+    /// Inspect exact durable states without generating Lost events, creating
+    /// heads or modifying the journal. Startup recovery remains separate.
+    pub async fn inspect(pool: &SqlitePool, scope: Digest) -> Result<Vec<registry::Entry>, Error> {
+        if !super::present(scope) {
+            return Err(Error::Scope);
+        }
+        let staging = read_journal(pool, scope).await?;
+        Ok(registry::Registry::inspect(staging)?)
+    }
+
     /// Open for an explicit result registration during a live session.
     /// Unlike startup open(), never commit staged Lost events or expose
     /// a journal containing unresolved admissions. Recovery is separate.

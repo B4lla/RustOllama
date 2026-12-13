@@ -73,6 +73,30 @@ fn classify(metadata: super::super::Recovery, scopes: &BTreeSet<Digest>,
 }
 
 impl Instance {
+    /// Live, read-only barrier for a new host operation. Never runs startup
+    /// quarantine or accepts a previous audit as a launch permission.
+    /// If SQL is not quiescent, the caller must use explicit recovery.
+    pub async fn audit_f24_distributed_live(&self, uid: u32, boot: Digest)
+        -> Result<Audit, Error>
+    {
+        let metadata = self.inspect_f24_metadata(uid, boot).await?;
+        if !metadata.metadata_clear() {
+            return Err(Error::Unconfirmed);
+        }
+        self.audit_f24_inventory(uid, boot, metadata).await
+    }
+
+    /// Derive a live project only after a fresh SQL/F20 audit. This merely
+    /// checks durable records, never supplies physical absence, lease,
+    /// permission or ledger authority. The host must still hold its gate.
+    pub async fn f24_live_project(
+        &mut self, uid: u32, project: &ai_domain::ProjectId, boot: Digest,
+    ) -> Result<super::super::Project<'_>, Error> {
+        let audit = self.audit_f24_distributed_live(uid, boot).await?;
+        if !audit.records_clear() { return Err(Error::Unconfirmed); }
+        Ok(self.f24_project(uid, project, boot).await?)
+    }
+
     /// Startup under the instance lease. Quarantine SQL metadata with the
     /// existing recovery operation, then inventory all owned (also retired)
     /// scopes and all F20 attempts under the global F20 lock. No process or
@@ -81,6 +105,12 @@ impl Instance {
         -> Result<Audit, Error>
     {
         let metadata = self.recover_f24_metadata(uid, boot).await?;
+        self.audit_f24_inventory(uid, boot, metadata).await
+    }
+
+    async fn audit_f24_inventory(&self, uid: u32, boot: Digest,
+        metadata: super::super::Recovery) -> Result<Audit, Error>
+    {
         if metadata.unresolved_trials > MAX_UNRESOLVED {
             return Err(Error::Metadata(MetadataError::Limit));
         }
@@ -132,6 +162,14 @@ mod tests {
             .map_err(|e| format!("{e:?}"))?;
         assert!(audit.records_clear());
         assert_eq!(audit.physical_attempts, 0);
+        let live = db.audit_f24_distributed_live(42, [2; 32]).await
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(live, audit);
+        let handle = db.f24_live_project(42, &project, [2; 32]).await
+            .map_err(|e| format!("{e:?}"))?;
+        drop(handle);
+        assert!(matches!(db.f24_live_project(43, &project, [2; 32]).await,
+            Err(Error::Metadata(MetadataError::Owner))));
         assert!(!dir.path().join("rpc-runs").exists());
         assert!(matches!(db.audit_f24_distributed_startup(43, [2; 32]).await,
             Err(Error::Metadata(MetadataError::Owner))));

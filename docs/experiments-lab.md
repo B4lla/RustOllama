@@ -248,3 +248,7 @@ Las rutas legacy Scheduler y Driver no admiten hybrid/tensor: requieren Coordina
 ### Registro explícito desde el host
 
 Tras `LayerTrials::finalize_campaign`, soltar el handle prestado y llamar a `Project::register_finalized`. El resultado queda ligado al boot, pool, manifest, revisiones y capability exacta; se exige reloj y snapshot actuales, global gate, scope live y ausencia de trials/admisiones inciertos. `Journal::open_quiescent` no persiste eventos de recuperación ni sustituye el arranque. `finalize_campaign` tiene wall budget explícito y muestrea cancelación entre I/O; no interrumpe escrituras. El registro no es activación ni permiso de launch. La invocación por daemon/host físico sigue pendiente. Regresiones escritas, no ejecutadas.
+
+### Barrera de recuperación en sesión viva
+
+`Journal::inspect` reproduce eventos confirmados sin generar Lost ni escribir SQL; `Instance::inspect_f24_metadata` revisa todos los scopes, incluidos retirados. `audit_f24_distributed_live` exige metadatos quiescentes y coteja inventario F20 sin crear store, y `f24_live_project` ofrece preflight explícito para el host. Registro y nuevas admisiones requieren barrera global de metadatos; apertura de admisiones no ejecuta quarantine. El daemon invoca la comprobación live tras startup limpio con el mismo boot, sólo diagnóstico: no se habilita F24 ni se presume ausencia física. Regresiones ampliadas, no ejecutadas.

@@ -471,7 +471,8 @@ pub struct Registry<S: Store> {
     poisoned: bool,
 }
 impl<S: Store> Registry<S> {
-    pub fn open(mut store: S) -> Result<Self, Error> {
+    // Replay the exact committed projection without generating recovery events.
+    fn replay(store: &mut S) -> Result<Projection, Error> {
         let events = store.load(MAX_EVENTS).map_err(Error::Storage)?;
         if events.len() > MAX_EVENTS {
             return Err(Error::Full);
@@ -483,6 +484,16 @@ impl<S: Store> Registry<S> {
         for e in events {
             projection.apply(e).map_err(|_| Error::Corrupt)?;
         }
+        Ok(projection)
+    }
+
+    /// Diagnostic view only: no Store::append and no recovery transitions.
+    pub(super) fn inspect(mut store: S) -> Result<Vec<Entry>, Error> {
+        Ok(Self::replay(&mut store)?.entries)
+    }
+
+    pub fn open(mut store: S) -> Result<Self, Error> {
+        let projection = Self::replay(&mut store)?;
         let mut registry = Self {
             store,
             projection,

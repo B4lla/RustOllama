@@ -1431,6 +1431,10 @@ mod sqlite_tests {
             .fetch_one(&p).await.map_err(|e| e.to_string())?;
         assert!(matches!(db::Journal::open_quiescent(p.clone(), m.key.scope).await,
             Err(db::Error::ReloadRequired)));
+        let inspected = db::Journal::inspect(&p, m.key.scope)
+            .await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(inspected.len(), 1);
+        assert_eq!(inspected[0].state, State::Admitted);
         let after: i64 = sqlx::query_scalar("SELECT count(*) FROM f24_journal_events")
             .fetch_one(&p).await.map_err(|e| e.to_string())?;
         assert_eq!(before, after);
@@ -1439,6 +1443,9 @@ mod sqlite_tests {
         let recovered = db::Journal::open(p.clone(), m.key.scope)
             .await.map_err(|e| format!("{e:?}"))?;
         assert_eq!(recovered.entries().map_err(|e| format!("{e:?}"))?[0].state, State::Unknown);
+        let inspected = db::Journal::inspect(&p, m.key.scope)
+            .await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(inspected[0].state, State::Unknown);
         assert!(matches!(db::Journal::open_quiescent(p, m.key.scope).await,
             Err(db::Error::ReloadRequired)));
         Ok(())

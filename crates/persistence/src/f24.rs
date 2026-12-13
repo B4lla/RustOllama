@@ -201,6 +201,18 @@ impl Instance {
         uid: u32,
         boot: Digest,
     ) -> Result<Recovery, Error> {
+        self.scan_f24_metadata(uid, boot, true).await
+    }
+
+    /// Inspect every owned scope in a live session, including retired ones.
+    /// No quarantine, writes, schema creation or physical authorization.
+    pub async fn inspect_f24_metadata(&self, uid: u32, boot: Digest) -> Result<Recovery, Error> {
+        self.scan_f24_metadata(uid, boot, false).await
+    }
+
+    async fn scan_f24_metadata(&self, uid: u32, boot: Digest, startup: bool)
+        -> Result<Recovery, Error>
+    {
         if !present(boot) {
             return Err(Error::Invalid);
         }
@@ -266,8 +278,13 @@ impl Instance {
         };
         // Every scope was checked before performing the first quarantine write.
         for scope in bound {
-            let journal = sqlite::Journal::open(self.pool.clone(), scope).await?;
-            for e in journal.entries()? {
+            let entries = if startup {
+                let journal = sqlite::Journal::open(self.pool.clone(), scope).await?;
+                journal.entries()?.to_vec()
+            } else {
+                sqlite::Journal::inspect(&self.pool, scope).await?
+            };
+            for e in &entries {
                 if matches!(e.state, State::Admitted | State::Stopping | State::Unknown) {
                     report.unresolved_admissions = report
                         .unresolved_admissions
@@ -285,10 +302,14 @@ impl Instance {
             // settings are re-enabled by startup or by this metadata report.
             let _ = sqlite::load_settings(&self.pool, scope).await?;
             let trials = trial::Journal::new(self.pool.clone(), scope, boot)?;
-            let unknown = trials.quarantine_startup().await?;
+            let unresolved = if startup {
+                trials.quarantine_startup().await?
+            } else {
+                trials.unresolved().await?
+            };
             report.unresolved_trials = report
                 .unresolved_trials
-                .checked_add(unknown.len())
+                .checked_add(unresolved.len())
                 .ok_or(Error::Limit)?;
         }
         Ok(report)
@@ -448,8 +469,8 @@ impl Project<'_> {
         if self.instance.f24_scope(self.uid, &self.project, true).await? != self.scope {
             return Err(Error::Scope);
         }
-        let trials = trial::Journal::new(self.instance.pool.clone(), self.scope, self.boot)?;
-        if !trials.unresolved().await?.is_empty() {
+        let report = self.instance.inspect_f24_metadata(self.uid, self.boot).await?;
+        if !report.metadata_clear() {
             return Err(Error::Trial(trial::Error::RecoveryRequired));
         }
         result.register(&mut journal, self.boot, authority, clock, refresh)
@@ -460,7 +481,13 @@ impl Project<'_> {
         &mut self,
         snapshot: Digest,
     ) -> Result<Bound<'_, backend::Coordinator>, Error> {
-        let j = sqlite::Journal::open(self.instance.pool.clone(), self.scope).await?;
+        if self.instance.f24_scope(self.uid, &self.project, true).await? != self.scope {
+            return Err(Error::Scope);
+        }
+        if !self.instance.inspect_f24_metadata(self.uid, self.boot).await?.metadata_clear() {
+            return Err(Error::Trial(trial::Error::RecoveryRequired));
+        }
+        let j = sqlite::Journal::open_quiescent(self.instance.pool.clone(), self.scope).await?;
         Ok(Bound {
             inner: backend::Coordinator::new(j, self.boot, snapshot)?,
             _lease: PhantomData,
@@ -589,6 +616,8 @@ mod tests {
         let report = db.recover_f24_metadata(42, d(1)).await?;
         assert_eq!(report.scopes, 1);
         assert!(report.metadata_clear());
+        assert_eq!(db.inspect_f24_metadata(42, d(1)).await?, report);
+        assert_eq!(db.inspect_f24_metadata(43, d(1)).await, Err(Error::Owner));
         db.close().await;
         Ok(())
     }
