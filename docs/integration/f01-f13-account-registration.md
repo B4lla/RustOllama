@@ -26,3 +26,20 @@ schema, dependencies, tests executed or provider contact.
 Validation later: cargo test -p ai-persistence --test provider_metadata;
 cargo test -p ai-provider-gateway --lib;
 cargo test -p ai-daemon --features codex-provider-service --lib.
+
+## Management adapters
+
+The registrar now runs only after the actual official receipt is available.
+The catalog reconciles exact F01 account epoch, anchored journal status and
+F18 inventory; mismatches are surfaced as reconciliation-required, not
+ready or logged out. ReadyProfile does not certify network login.
+
+Explicit idle revocation first disables the account centrally via F18,
+then records F01 revocation and publishes the local journal revocation.
+Any failure after the first effect is reconciliation-required; no replay.
+A grant stop request or existing/retired worker is not physical cleanup.
+The separate official Linux logout wrapper requires all three revocations,
+no held profile/workers and the existing cgroup/independent host reviews;
+it does not assert server-wide token revocation or delete a profile.
+The active-run retirement path, concrete registrar/host and Windows remain
+unwired. No automatic account rotation, API fallback, build or tests.
