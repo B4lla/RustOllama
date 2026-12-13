@@ -232,6 +232,8 @@ pub(crate) struct View{
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     history_outbox:crate::history_ipc::Outbox,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    parked_history_outboxes:std::collections::BTreeMap<String,crate::history_ipc::Outbox>,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     history_admin:crate::history_ipc::admin::Admin,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     preferences_ipc:Option<crate::preferences_ipc::Config>,
@@ -588,7 +590,7 @@ impl View{
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
-    pub(crate) fn configure_history_ipc(&mut self,c:crate::history_ipc::Config)->io::Result<()>{self.history_outbox=crate::history_ipc::Outbox::recover(&c)?;self.history_ipc=Some(c);Ok(())}
+    pub(crate) fn configure_history_ipc(&mut self,c:crate::history_ipc::Config)->io::Result<()>{if self.history_ipc.is_some(){return Err(io::Error::other("history configuration already attached"));}self.history_outbox=crate::history_ipc::Outbox::recover(&c)?;self.history_ipc=Some(c);Ok(())}
     fn history_ipc_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {p==Panel::Chat&&self.history_ipc.is_some()}
@@ -702,6 +704,28 @@ impl View{
     pub(crate) fn history_chat_list(&self)->Option<&[ai_domain::ConversationId]>{
         self.history_ipc.as_ref().map(|c|c.chats())
     }
+    // Only selected-chat operations have controls. A parked worker owns its
+    // immutable request and receiver; selection never polls, cancels or retries it.
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_pending_label(&self,chat:&str,l:Locale)->Option<&'static str>{
+        if self.history_selected_chat()==Some(chat){self.history_outbox.pending_label(l)}
+        else{self.parked_history_outboxes.get(chat).and_then(|o|o.pending_label(l))}
+    }
+    pub(crate) fn history_close_state(&self)->Option<(u64,usize,bool)>{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            if self.history_ipc.is_some(){
+                let count=usize::from(!self.history_outbox.idle())+usize::from(self.history_admin.busy())
+                    +self.parked_history_outboxes.values().filter(|o|!o.idle()).count();
+                if count>0{
+                    let running=self.history_outbox.running()||self.history_admin.running()
+                        ||self.parked_history_outboxes.values().any(|o|o.running());
+                    return Some((self.revision,count,running));
+                }
+            }
+        }
+        None
+    }
     fn history_checkpoint_available(&self)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {self.history_ipc.as_ref().is_some_and(|c|c.checkpoint_enabled())&&self.history_title_editable()}
@@ -721,7 +745,7 @@ impl View{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {
             let Some(config)=self.history_ipc.as_ref()else{return false;};
-            self.history_outbox.idle()&&!self.history_admin.busy()&&self.pending.is_none()&&
+            (!config.checkpoint_enabled()||self.history_outbox.idle())&&!self.history_admin.busy()&&self.pending.is_none()&&
                 match c{
                     Command::HistoryChatPrevious=>config.can_switch(false),
                     Command::HistoryChatNext=>config.can_switch(true),
@@ -736,11 +760,21 @@ impl View{
     pub(crate) fn switch_history_chat(&mut self,p:Panel,revision:u64,c:Command)->bool{
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.history_switch_available(c){return false;}
         let Some(config)=self.history_ipc.as_mut()else{return false;};
+        let previous=config.chat().as_str().to_owned();
         let changed=match c{Command::HistoryChatSelect(i)=>config.select(i),Command::HistoryChatNext=>config.switch(true),Command::HistoryChatPrevious=>config.switch(false),_=>false};
         if !changed{return false;}
         self.result=None;self.db_selected=None;self.db_appearance_applied=false;
         self.history_admin=crate::history_ipc::admin::Admin::default();
-        self.history_outbox.reset_idle_target();
+        if config.checkpoint_enabled(){
+            // The v1 journal still permits one durable pending request globally.
+            self.history_outbox.reset_idle_target();
+        }else{
+            let next=self.parked_history_outboxes.remove(config.chat().as_str()).unwrap_or_default();
+            let previous_outbox=std::mem::replace(&mut self.history_outbox,next);
+            if !previous_outbox.idle()||previous_outbox.saved_revision().is_some(){
+                self.parked_history_outboxes.insert(previous,previous_outbox);
+            }
+        }
         self.advance()
     }
     fn history_ipc_available(&self,c:Command)->bool{
@@ -1376,7 +1410,11 @@ impl View{
             }
         }}}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        if p==Panel::Chat{if let Some(c)=&self.history_ipc{rows.push(c.scope_line(l));rows.push(tr(l,"Drafts stay in memory per destination; finish pending writes or reviews before switching.","Los borradores quedan en memoria por destino; termina las escrituras o revisiones pendientes antes de cambiar.").into());rows.extend(self.history_admin.lines(c,l));}rows.extend(self.history_outbox.lines(l));}
+        if p==Panel::Chat{if let Some(c)=&self.history_ipc{rows.push(c.scope_line(l));rows.push(if c.checkpoint_enabled(){
+            tr(l,"Durable v1 outbox: finish the pending write or review before switching.","Buzón durable v1: termina la escritura o revisión pendiente antes de cambiar.").into()
+        }else{
+            tr(l,"In-memory outboxes are independent; select a tab to review, poll, retry or acknowledge its pending write. Closing loses volatile state.","Los buzones en memoria son independientes; selecciona una pestaña para revisar, consultar, reintentar o reconocer su escritura pendiente. Cerrar pierde el estado volátil.").into()
+        });rows.extend(self.history_admin.lines(c,l));}rows.extend(self.history_outbox.lines(l));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if p==Panel::Settings{if let Some(c)=&self.preferences_ipc{rows.extend(self.preferences_view.lines(c,l));}}
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
@@ -1850,6 +1888,44 @@ mod tests{
         assert!(v.action(Panel::Chat,Command::HistoryChatSelect(1)).is_none());
         assert!(v.action(Panel::Chat,Command::HistoryChatSelect(16)).is_none());
         assert!(v.switch_history_chat(Panel::Chat,v.revision,Command::HistoryChatSelect(0)));Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]fn history_volatile_outboxes_park_exact_requests_and_fence_actions()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let mut v=View::default();
+        let (_,Some(c))=crate::history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        v.configure_history_ipc(c)?;
+        let token=crate::ComposerToken{chat_generation:1,revision:2};
+        assert!(v.history_outbox.stage(v.history_ipc.as_ref().unwrap(),token,"first"));
+        let confirm=v.action(Panel::Chat,Command::HistoryIpcConfirmSave).unwrap();
+        assert_eq!(v.history_pending_label("a",Locale::En),Some("review"));
+        assert!(v.switch_history_chat(Panel::Chat,v.revision,Command::HistoryChatSelect(1)));
+        assert!(v.history_outbox.idle());assert_eq!(v.history_pending_label("a",Locale::En),Some("review"));
+        assert!(v.action(Panel::Chat,Command::HistoryIpcConfirmSave).is_none());
+        let Action::ServiceReview{panel,revision,command}=confirm else{panic!("confirm")};
+        assert!(!v.apply(panel,revision,command).0);
+        assert!(v.history_outbox.stage(v.history_ipc.as_ref().unwrap(),token,"second"));
+        assert_eq!(v.history_close_state().map(|(_,n,running)|(n,running)),Some((2,false)));
+        assert!(v.switch_history_chat(Panel::Chat,v.revision,Command::HistoryChatSelect(0)));
+        assert!(v.history_outbox.lines(Locale::En).iter().any(|l|l=="first"));
+        assert!(!v.history_outbox.lines(Locale::En).iter().any(|l|l=="second"));
+        assert!(v.apply(Panel::Chat,v.revision,Command::HistoryIpcCancelReview).0);
+        assert!(v.history_outbox.idle());assert_eq!(v.history_pending_label("b",Locale::En),Some("review"));
+        assert!(v.switch_history_chat(Panel::Chat,v.revision,Command::HistoryChatSelect(1)));
+        assert!(v.history_outbox.lines(Locale::En).iter().any(|l|l=="second"));
+        assert!(v.apply(Panel::Chat,v.revision,Command::HistoryIpcCancelReview).0);
+        assert!(v.history_close_state().is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]fn history_durable_review_still_blocks_switch()->io::Result<()>{
+        use std::os::unix::fs::PermissionsExt;
+        let dir=tempfile::tempdir()?;let journal=tempfile::tempdir()?;
+        for p in [dir.path(),journal.path()]{std::fs::set_permissions(p,std::fs::Permissions::from_mode(0o700))?;}
+        let (_,Some(c))=crate::history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into(),"--durable-outbox".into(),journal.path().as_os_str().to_owned()])?else{panic!("config")};
+        let mut v=View::default();v.configure_history_ipc(c)?;
+        assert!(v.history_outbox.stage(v.history_ipc.as_ref().unwrap(),crate::ComposerToken{chat_generation:1,revision:1},"first"));
+        assert!(v.action(Panel::Chat,Command::HistoryChatSelect(1)).is_none());
+        assert!(!v.switch_history_chat(Panel::Chat,v.revision,Command::HistoryChatSelect(1)));
+        Ok(())
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     #[test]fn history_ipc_controls_require_explicit_source_and_chat_panel()->io::Result<()>{

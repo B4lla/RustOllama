@@ -273,6 +273,7 @@ struct CloseSnapshot {
     composer: Option<(u64, u64, bool)>,
     studio: Option<(u64, bool)>,
     workspace: Option<(u64, bool)>,
+    history_operations:Option<(u64,usize,bool)>,
 }
 struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 
@@ -286,11 +287,14 @@ pub struct HistoryTab {
     pub name:String,
     pub active:bool,
     pub draft:bool,
+    pub pending:Option<String>,
     pub select:Option<Action>,
 }
 impl HistoryTab{
     pub fn caption(&self)->String{
-        format!("{}{}{}",if self.active{"✓ "}else{""},self.name,if self.draft{" *"}else{""})
+        let mut caption=format!("{}{}{}",if self.active{"✓ "}else{""},self.name,if self.draft{" *"}else{""});
+        if let Some(pending)=&self.pending{caption.push_str(" · ");caption.push_str(pending);}
+        caption
     }
 }
 
@@ -667,7 +671,8 @@ impl Model {
                         self.parked_history_drafts.get(chat.as_str()).is_some_and(|(c,_,title)|c.has_draft()||title.has_draft())
                     };
                     let select=if switchable&&!active{u8::try_from(index).ok().and_then(|i|self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatSelect(i)))}else{None};
-                    HistoryTab{name:chat.as_str().chars().flat_map(char::escape_default).collect(),active,draft,select}
+                    HistoryTab{name:chat.as_str().chars().flat_map(char::escape_default).collect(),active,draft,
+                        pending:self.service_review.history_pending_label(chat.as_str(),self.locale()).map(str::to_owned),select}
                 }).collect();
             }
         }

@@ -201,6 +201,16 @@ impl Outbox{
         self.phase=Phase::Review(Frozen{token:Some(token),request});true
     }
     pub(crate) fn idle(&self)->bool{matches!(self.phase,Phase::Idle)}
+    pub(crate) fn pending_label(&self,l:Locale)->Option<&'static str>{
+        let (en,es)=match &self.phase{
+            Phase::Idle=>return None,
+            Phase::Review(_)=>("review","revisión"),
+            Phase::Running(..)=>("saving / check result","guardando / consultar resultado"),
+            Phase::Uncertain(_)=>("outcome unknown","resultado incierto"),
+            Phase::Saved(..)=>("receipt to acknowledge","recibo pendiente de reconocer"),
+        };
+        Some(if l==Locale::Es{es}else{en})
+    }
     // The caller has already fenced pending operations and changed composer generation.
     // Keep durability enabled across target changes; clear only the old token.
     pub(crate) fn reset_idle_target(&mut self){
