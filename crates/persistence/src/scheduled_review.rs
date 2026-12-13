@@ -1,12 +1,14 @@
 //! Offline schedule review over v16. No arming, provider call, timer,
 //! grant, retry or worker launch. UTC is a host declaration.
-use crate::{Instance,PreferenceScope,Result,StoreError,ScheduleArtifact,ScheduleTarget,MissedPolicy,ScheduleRule};
+use crate::{Instance,PreferenceScope,Result,StoreError,ScheduleArtifact,ScheduleTarget,MissedPolicy,ScheduleRule,WorkspaceSnapshot,CasObject,CasNamespace,MAX_CAS_INLINE_BYTES};
 use crate::scheduled_jobs::{int,uint,owner,job_state};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
+use crate::revision_metadata::current_workspace_snapshot_on;
 use ai_domain::JobId;
 use sha2::{Digest,Sha256};
 use sqlx::{Sqlite,Transaction};
 
+const MAX_PROMPT:u64=65536;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ScheduleWindow{
     Upcoming,DueWindow,MissedManual,SkipCandidate,Superseded,CatchUpReview,
@@ -25,6 +27,11 @@ pub struct ScheduleTimingReview{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct ScheduleMissedClosure{pub skipped:u64,pub expired:u64}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct SchedulePayloadProof{
+    pub revision:u64,pub review_digest:[u8;32],pub prompt_bytes:u64,pub snapshot_bytes:Option<u64>,
+    pub workspace:Option<WorkspaceSnapshot>,
+}
 #[derive(Debug,Clone,PartialEq,Eq)]
 struct Occurrence{
     due:u64,latest:u64,expires:u64,created:u64,key:String,state:String,attempts:u64,
@@ -154,5 +161,33 @@ impl Instance{
             if reason=="skipped"{result.skipped+=1;}else{result.expired+=1;}
         }
         tx.commit().await?;Ok(result)
+    }
+    /// Offline payload preflight for a local paused draft, with the exact
+    /// review and current workspace (if any). A snapshot digest is checked,
+    /// not interpreted as a filesystem manifest or permission to access it.
+    /// No plaintext is returned, and no authorization/arming is produced.
+    pub async fn verify_schedule_payload(&self,uid:u32,scope:&PreferenceScope,job:&JobId,expected:u64,now:u64,review_digest:[u8;32],workspace:Option<&WorkspaceSnapshot>,max_prompt:u64,max_snapshot:u64)->Result<SchedulePayloadProof>{
+        if !valid_hash(&review_digest)||!(1..=MAX_PROMPT).contains(&max_prompt)||max_snapshot>MAX_CAS_INLINE_BYTES{return Err(StoreError::ScheduleTransition);}
+        let mut tx=self.pool.begin().await?;
+        let s=snapshot_on(&mut tx,uid,scope,job,expected,now).await?;
+        let current_workspace=current_workspace_snapshot_on(&mut tx,&s.owner,scope).await?;
+        if !s.paused||!matches!(&s.target,ScheduleTarget::Local(_))||digest(&s,scope,job,now)!=review_digest
+            ||current_workspace.as_ref()!=workspace||(!matches!(scope,PreferenceScope::Global)&&workspace.is_none()){
+            return Err(StoreError::ScheduleTransition);
+        }
+        tx.commit().await?;
+        let prompt=self.read_cas_bytes(uid,scope,&CasObject{namespace:CasNamespace::Artifact,id:s.prompt.id.clone()},s.prompt.hash,max_prompt).await?;
+        let text=std::str::from_utf8(&prompt).map_err(|_|StoreError::ScheduleTransition)?;
+        if text.trim().is_empty()||text.contains('\0'){return Err(StoreError::ScheduleTransition);}
+        let snapshot_bytes=if let Some(a)=&s.snapshot{
+            let blob=self.verify_cas_blob(uid,scope,&CasObject{namespace:CasNamespace::Revision,id:a.id.clone()},a.hash,max_snapshot).await?;
+            if blob.bytes==0{return Err(StoreError::ScheduleTransition);}
+            Some(blob.bytes)
+        }else{None};
+        let mut tx=self.pool.begin().await?;
+        let current=snapshot_on(&mut tx,uid,scope,job,expected,now).await?;
+        if current!=s||current_workspace_snapshot_on(&mut tx,&current.owner,scope).await?!=current_workspace{return Err(StoreError::ScheduleTransition);}
+        tx.commit().await?;
+        Ok(SchedulePayloadProof{revision:expected,review_digest,prompt_bytes:prompt.len() as u64,snapshot_bytes,workspace:current_workspace})
     }
 }

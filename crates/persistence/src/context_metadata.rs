@@ -1,6 +1,8 @@
 //! Offline context ledger. A receipt is host-supplied metadata, not proof of
 //! tokenization, provider state, export permission or successful compaction.
-use crate::{Instance,PreferenceScope,Result,ScheduleArtifact,StoreError};
+use crate::{Instance,PreferenceScope,Result,ScheduleArtifact,StoreError,CasNamespace,CasObject,CasPhysicalLimits,VerifiedBlob,MAX_CAS_INLINE_BYTES};
+use crate::physical_cas::put_physical_ref_on;
+use sha2::{Digest,Sha256};
 use sqlx::{Sqlite,Transaction};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
@@ -106,6 +108,29 @@ impl Instance {
         let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
         insert_context_item_on(&mut tx,&owner,session,d,now).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Physical writer for local text items (not attachments). Exact caller
+    /// digest, bytes, UTF-8 and SQL lineage; no role or permission inference.
+    /// CAS metadata and item commit together; a failed DB write can leave
+    /// an audited orphan file. Never creates a summary from history itself.
+    pub async fn import_context_text(&mut self,uid:u32,session:&SessionId,d:&ContextItemDraft,text:&str,now:u64,limits:CasPhysicalLimits)->Result<()> {
+        validate_context_item(d)?;
+        let bytes=text.as_bytes();
+        let hash:[u8;32]=Sha256::digest(bytes).into();
+        if d.bytes!=bytes.len() as u64||d.content.hash!=hash{return Err(StoreError::ContextTransition);}
+        if d.bytes>MAX_CAS_INLINE_BYTES{return Err(StoreError::CasLimit);}
+        let scope=PreferenceScope::Session(session.clone());
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&scope).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM context_item WHERE owner_id=? AND session_id=? AND item_id=?) OR EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=? AND scope_kind=3 AND scope_id=? AND namespace='artifact' AND object_id=?)")
+            .bind(&owner).bind(session.as_str()).bind(&d.id).bind(&owner).bind(session.as_str()).bind(&d.content.id).fetch_one(&mut *tx).await?;
+        if exists!=0{return Err(StoreError::ContextTransition);}
+        let object=CasObject{namespace:CasNamespace::Artifact,id:d.content.id.clone()};
+        put_physical_ref_on(&self.directory,&mut tx,&owner,&scope,&object,VerifiedBlob{hash,bytes:d.bytes},now,false,limits,bytes,|_|true,|_|Ok(())).await?;
+        insert_context_item_on(&mut tx,&owner,session,d,now).await?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
         Ok(())
     }
 
