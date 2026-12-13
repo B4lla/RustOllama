@@ -68,6 +68,29 @@ impl ProductCredentials{
         broker.set_available(now,true,true).await.map_err(Error::Host)?;
         Ok(())
     }
+    /// Explicit shutdown fence. Even an anchor failure may queue emergency
+    /// stops, so attempt registered delivery before reporting the error.
+    /// Delivery is not terminal evidence; the owner remains available for
+    /// independent reconciliation.
+    pub async fn suspend(&mut self)->Result<(),Error>{
+        let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        let fenced=broker.set_available(now,false,false).await;
+        let delivered=broker.deliver_registered_stops();
+        match (fenced,delivered){
+            (Ok(_),Ok(()))=>Ok(()),
+            (Err(e),_)|(_,Err(e))=>Err(Error::Host(e)),
+        }
+    }
+    /// Privileged cleanup/recovery access for a retained service even when
+    /// suspended or holding a dispatch. This is not a launch authorization.
+    /// The native launchers still enforce their own anchored live gates.
+    pub fn management_parts(&mut self)->Result<(&Arc<Instance>,&mut Broker),Error>{
+        match &mut self.state{
+            Started::Suspended(broker)=>Ok((&self.instance,broker)),
+            _=>Err(Error::Denied),
+        }
+    }
     /// Exact pair for the Codex/Claude product library launchers. Retain
     /// this owner throughout all native work and do not substitute a broker.
     /// A clone of the Arc does not authorize dispatch by itself.
