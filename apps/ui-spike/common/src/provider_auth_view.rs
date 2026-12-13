@@ -1,6 +1,6 @@
 //! Explicit local intent client, never a provider authentication authority.
 use crate::{Locale,Text,catalog_capture::{self,Failure}};
-use ai_ipc::provider_auth::{self as wire,Request,Reply,Operation,Step,Phase,Code};
+use ai_ipc::provider_auth::{self as wire,Request,Reply,Operation,Phase,Code};
 use std::{path::{Path,PathBuf},ffi::OsString,io,sync::atomic::AtomicBool};
 pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PathBuf>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--provider-auth-dir").then_some(i)).collect();
@@ -61,6 +61,7 @@ pub(crate) fn lines(r:&Reply,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    use ai_ipc::provider_auth::Step;
     #[test]fn request_binds_exact_attempt_and_revision(){
         let mut r=Reply{version:wire::VERSION,sequence:1,code:Code::Ok as i32,attempt:"attempt".into(),
             account:"a".into(),revision:7,phase:Phase::BrowserReady as i32,allowed:vec![Step::OpenBrowser as i32],..Default::default()};

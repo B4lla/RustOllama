@@ -63,24 +63,24 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
             Err(e)=>{self.state=State::Reconcile;Err(e.into())}}
     }
     pub async fn initialize(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::Initialize)?;let r=self.native.initialize(timeout,clock).await;self.update(r)
+        self.require(Step::Initialize)?;self.state=State::Reconcile;let r=self.native.initialize(timeout,clock).await;self.update(r)
     }
     pub async fn read_account(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::CheckAccount)?;let r=self.native.send(Action::ReadAccount,timeout,clock).await;self.update(r)
+        self.require(Step::CheckAccount)?;self.state=State::Reconcile;let r=self.native.send(Action::ReadAccount,timeout,clock).await;self.update(r)
     }
     pub async fn start(&mut self,confirmed:bool,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
         self.require(Step::StartConfirmed)?;if !confirmed{return Err(Error::State);}
-        let r=self.native.send(Action::StartConfirmed,timeout,clock).await;self.update(r)
+        self.state=State::Reconcile;let r=self.native.send(Action::StartConfirmed,timeout,clock).await;self.update(r)
     }
     pub fn open_browser(&mut self,confirmed:bool,now:u64)->Result<()>{
         self.require(Step::OpenBrowserConfirmed)?;if !confirmed{return Err(Error::State);}
-        let r=self.native.open_confirmed_browser(now,true);self.update(r)
+        self.state=State::Reconcile;let r=self.native.open_confirmed_browser(now,true);self.update(r)
     }
     pub async fn poll(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<onboarding::Progress>{
-        self.require(Step::Poll)?;let r=self.native.poll(timeout,clock).await;self.update(r)
+        self.require(Step::Poll)?;self.state=State::Reconcile;let r=self.native.poll(timeout,clock).await;self.update(r)
     }
     pub async fn cancel(&mut self,timeout:u64,clock:impl FnMut()->u64)->Result<()>{
-        self.require(Step::Cancel)?;let r=self.native.send(Action::Cancel,timeout,clock).await;self.update(r)
+        self.require(Step::Cancel)?;self.state=State::Reconcile;let r=self.native.send(Action::Cancel,timeout,clock).await;self.update(r)
     }
     /// Existing central registry stages the non-clone receipt, independent
     /// host confirms publication. F01 is not made live until the next step.

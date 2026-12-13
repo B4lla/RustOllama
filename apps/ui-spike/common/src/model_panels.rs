@@ -164,7 +164,7 @@ impl Model {
         if self.display.panel==Panel::Browser {self.browser.enter();self.rebuild_browser();}
     }
     pub fn provider_action(&self,command:ProviderCommand)->Option<Action> {
-        if self.display.panel!=Panel::Providers || self.display.loading || self.display.error.is_some(){return None;}
+        if self.service_review.auth_panel(Panel::Providers)||self.display.panel!=Panel::Providers || self.display.loading || self.display.error.is_some(){return None;}
         self.providers.allowed(command).then_some(Action::Providers{revision:self.providers.revision,command})
     }
     pub fn provider_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {

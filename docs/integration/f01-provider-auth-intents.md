@@ -9,3 +9,7 @@ Endpoint wraps the actual canonical_onboarding::Login, exposes redacted phases a
 ## Native UI client
 
 Shared GPUI/Floem diagnostic-ipc feature, explicit final startup argument --provider-auth-dir <absolute instance directory>. Providers panel suppresses fixture controls in this mode. Request status then propose only the exact allowed step or withdraw the pending step. Each call uses a bounded background read worker, no automatic retry. Cancel local read is not withdraw; refresh status after ambiguity. Phase and pending confirmation are shown in EN/ES; publication is not a live session grant. No credentials, direct approvals, or browser URLs in UI. One client correlation regression added, not run. Host launcher and independent confirmation implementation remain required.
+
+## Interruption and stale UI actions
+
+Native OAuth controller now enters Reconcile before each effectful await (including progress reads), restoring the actual phase only on a successful return. Dropping a future cannot expose the previous actionable phase. UI clears the previous snapshot before sending, suppresses direct synthetic actions in live mode, and offers status refresh rather than replay. Added one UI regression for stale actions and local cancellation, not executed.

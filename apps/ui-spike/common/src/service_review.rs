@@ -242,7 +242,7 @@ impl View{
     }
     fn auth_command(&self,p:Panel,step:u8,withdraw:bool)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        {self.auth_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Auth(r))) ) if crate::provider_auth_view::command(r,step,withdraw).is_some())}
+        {self.auth_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Auth(r)))) if crate::provider_auth_view::command(r,step,withdraw).is_some())}
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {let _=(p,step,withdraw);false}
     }
@@ -609,6 +609,27 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::Remove).is_none());
         v.navigate(Panel::Providers,Panel::Library);
         assert!(v.provider_selected.is_none());assert!(v.action(Panel::Providers,Command::ProviderNext).is_none());
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn live_auth_controls_reject_stale_snapshot_and_do_not_replay()->io::Result<()>{
+        use ai_ipc::provider_auth::{self as wire,Reply,Phase,Code,Step};
+        let dir=tempfile::tempdir()?;
+        let mut v=View::default();v.configure_auth(dir.path().to_owned());
+        assert!(v.action(Panel::Providers,Command::Read).is_some());
+        assert!(v.action(Panel::Providers,Command::AuthPropose(4)).is_none());
+        let reply=Reply{version:wire::VERSION,sequence:1,code:Code::Ok as i32,attempt:"a".into(),
+            account:"codex-a".into(),revision:2,phase:Phase::BrowserReady as i32,
+            allowed:vec![Step::OpenBrowser as i32],..Default::default()};
+        v.result=Some((Panel::Providers,Ok(Review::Auth(reply))));
+        assert!(v.action(Panel::Providers,Command::AuthPropose(4)).is_some());
+        assert!(v.action(Panel::Providers,Command::AuthPropose(3)).is_none());
+        assert!(v.action(Panel::Studio,Command::AuthPropose(4)).is_none());
+        assert!(v.action(Panel::Providers,Command::AuthWithdraw(4)).is_none());
+        assert!(v.apply(Panel::Providers,0,Command::Cancel).0);
+        assert!(v.action(Panel::Providers,Command::AuthPropose(4)).is_none());
+        assert!(!v.apply(Panel::Providers,0,Command::AuthPropose(4)).0);
+        assert!(v.action(Panel::Providers,Command::Read).is_some());
         Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
