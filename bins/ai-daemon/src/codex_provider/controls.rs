@@ -18,12 +18,14 @@ impl Stamp{
         let mut allowed=Vec::new();
         if phase==wire::Phase::Ready&&live.refresh_available{allowed.push(wire::Action::RefreshQuota);}
         if phase==wire::Phase::Running&&live.interrupt_available{allowed.push(wire::Action::Interrupt);}
+        if phase==wire::Phase::Ready&&prompt_allowed(live){allowed.push(wire::Action::SendSavedText);}
         Self{route:live.route().clone(),turn:live.native_turn().cloned(),phase,allowed}
     }
 }
 #[derive(Clone,PartialEq,Eq)]
 pub struct Intent{
     revision:u64,action:wire::Action,expires_ms:u64,session:SessionId,run:RunId,
+    message:Option<(MessageId,u64)>,
 }
 impl Intent{
     pub fn action(&self)->wire::Action{self.action}
@@ -31,11 +33,15 @@ impl Intent{
     pub fn run(&self)->&RunId{&self.run}
     pub fn revision(&self)->u64{self.revision}
     pub fn expires_ms(&self)->u64{self.expires_ms}
+    pub fn message(&self)->Option<(&MessageId,u64)>{self.message.as_ref().map(|(id,seq)|(id,*seq))}
 }
 pub trait Confirmation{
     /// Independent local human review of this exact intent. Never infer
     /// confirmation from the presence of the request or from peer UID.
     fn confirm(&mut self,intent:&Intent,now:u64)->bool;
+    /// A separate trusted review of the exact full plaintext and destination.
+    /// Default deny; the wire never carries a confirmation or a digest.
+    fn confirm_text(&mut self,_:&Intent,_:&SavedPrompt,_:u64)->bool{false}
 }
 #[derive(PartialEq,Eq)]
 struct Payload{
@@ -165,9 +171,12 @@ impl Endpoint{
                 wire::Operation::Propose if self.pending.is_none()&&self.sample.as_ref()
                     .is_some_and(|s|s.stamp.allowed.contains(&action))=>{
                     let expires=self.sample.as_ref().ok_or(Error::Binding)?.expires;
+                    let message=if action==wire::Action::SendSavedText{
+                        Some((MessageId::parse(&r.message_id).map_err(|_|Error::Binding)?,r.message_sequence))
+                    }else{None};
                     self.advance()?;
                     self.pending=Some(Intent{revision:self.revision,action,expires_ms:expires,
-                        session:self.expected.session.clone(),run:self.expected.run.clone()});
+                        session:self.expected.session.clone(),run:self.expected.run.clone(),message});
                 }
                 wire::Operation::Withdraw if self.pending.as_ref().is_some_and(|p|p.action==action)=>{
                     self.pending=None;self.advance()?;
@@ -188,7 +197,9 @@ impl Endpoint{
             pending:self.pending.as_ref().map_or(0,|p|p.action as i32),account:self.expected.account.id.clone(),
             account_epoch:self.expected.account.epoch,observed_ms:s.observed,expires_ms:s.expires,
             snapshot:self.snapshot,message_count:s.payload.messages.len() as u32,
-            omitted_completed:s.payload.omitted,window_count:s.payload.windows.len() as u32,usage,response})
+            omitted_completed:s.payload.omitted,window_count:s.payload.windows.len() as u32,usage,response,
+            pending_message_id:self.pending.as_ref().and_then(Intent::message).map_or_else(String::new,|(id,_)|id.as_str().into()),
+            pending_message_sequence:self.pending.as_ref().and_then(Intent::message).map_or(0,|(_,n)|n)})
     }
     pub fn dispatch(&mut self,uid:u32,r:wire::Request,now:u64)->wire::Reply{
         match self.request(uid,&r,now){
@@ -204,7 +215,7 @@ impl Endpoint{
     /// physical route must still match; a failed write cannot replay it.
     pub async fn execute<A:Authority,S:AnchorStore>(&mut self,intent:&Intent,confirm:&mut impl Confirmation,
         db:&mut Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,timeout:u64,
-        mut clock:impl FnMut()->u64)->Result<Ticket,Error>{
+        nonce:[u8;32],mut clock:impl FnMut()->u64)->Result<Ticket,Error>{
         let now=clock();self.clock(now)?;
         if self.pending.as_ref()!=Some(intent)||now>=intent.expires_ms{return Err(Error::Binding);}
         let sample=self.sample.take().ok_or(Error::Binding)?;
@@ -216,10 +227,25 @@ impl Endpoint{
             ||!sample.stamp.allowed.contains(&intent.action){return Err(Error::Binding);}
         let budget=timeout.min(intent.expires_ms-at);
         if budget==0{return Err(Error::Binding);}
+        if intent.action==wire::Action::SendSavedText{
+            let (id,seq)=intent.message().ok_or(Error::Binding)?;
+            // Nonce comes from the trusted owner, not the wire. The action
+            // explicitly sends only this persisted text, never attachments.
+            let plan=prepare_saved_prompt_until(db,self.uid,&self.expected,run,decoder,id,seq,
+                nonce,intent.expires_ms,&mut clock).await?;
+            let reviewed=clock();
+            if reviewed<at||reviewed>=plan.expires_ms()||!confirm.confirm_text(intent,&plan,reviewed){
+                return Err(Error::Binding);
+            }
+            let confirmation=PromptConfirmation{digest:plan.digest(),confirmed:true,reviewed_ms:reviewed};
+            let after=clock();
+            if after<reviewed||after>=intent.expires_ms{return Err(Error::Binding);}
+            return send_saved_prompt(db,self.uid,plan,confirmation,run,decoder,budget,&mut clock).await;
+        }
         match intent.action{
             wire::Action::RefreshQuota=>run.refresh_reviewed_quota(fresh.route(),decoder,budget,clock).await,
             wire::Action::Interrupt=>run.interrupt(decoder,budget,clock).await,
-            wire::Action::Unknown=>return Err(Error::Binding),
+            wire::Action::Unknown|wire::Action::SendSavedText=>return Err(Error::Binding),
         }.map_err(|_|Error::ReconciliationRequired)
     }
 }

@@ -12,7 +12,7 @@ pub const VERSION:u32=1;
 pub enum Operation{Unknown=0,Status=1,Propose=2,Withdraw=3,ReadUsage=4,ReadResponse=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2}
+pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2,SendSavedText=3}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3}
@@ -31,6 +31,8 @@ pub struct Request{
     #[prost(uint64,tag="8")]pub snapshot:u64,
     #[prost(uint32,tag="9")]pub index:u32,
     #[prost(uint32,tag="10")]pub offset:u32,
+    #[prost(string,tag="11")]pub message_id:String,
+    #[prost(uint64,tag="12")]pub message_sequence:u64,
 }
 #[derive(Clone,PartialEq,prost::Message)]
 pub struct Reply{
@@ -53,6 +55,8 @@ pub struct Reply{
     #[prost(uint32,tag="17")]pub window_count:u32,
     #[prost(message,optional,tag="18")]pub usage:Option<UsagePage>,
     #[prost(message,optional,tag="19")]pub response:Option<ResponseChunk>,
+    #[prost(string,tag="20")]pub pending_message_id:String,
+    #[prost(uint64,tag="21")]pub pending_message_sequence:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
@@ -99,12 +103,17 @@ pub struct ResponseChunk{
     #[prost(string,tag="5")]pub text:String,
     #[prost(bool,tag="6")]pub complete:bool,
 }
-fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt))}
+fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt|Action::SendSavedText))}
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION||r.sequence==0{return Err(ControlError::Invalid);}
     SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
     RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
-    match Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?{
+    let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
+    if op==Operation::Propose&&r.action==Action::SendSavedText as i32{
+        MessageId::parse(&r.message_id).map_err(|_|ControlError::Invalid)?;
+        if r.message_sequence==0{return Err(ControlError::Invalid);}
+    }else if !r.message_id.is_empty()||r.message_sequence!=0{return Err(ControlError::Invalid);}
+    match op{
         Operation::Status if r.revision==0&&r.action==0&&r.snapshot==0&&r.index==0&&r.offset==0=>Ok(Operation::Status),
         op @ (Operation::Propose|Operation::Withdraw) if r.revision>0&&action(r.action)
             &&r.snapshot==0&&r.index==0&&r.offset==0=>Ok(op),
@@ -121,7 +130,8 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
         Code::Unavailable if r.session.is_empty()&&r.run.is_empty()&&r.revision==0&&r.phase==0
             &&r.allowed.is_empty()&&r.pending==0&&r.account.is_empty()&&r.account_epoch==0
             &&r.observed_ms==0&&r.expires_ms==0&&r.snapshot==0&&r.message_count==0
-            &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()=>Ok(()),
+            &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()
+            &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0=>Ok(()),
         Code::Ok=>{
             SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
@@ -130,12 +140,16 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             if p==Phase::Unknown||r.revision==0||r.account_epoch==0||r.expires_ms<=r.observed_ms
                 ||r.allowed.len()>2{return Err(invalid);}
             let fits=|a:i32|match Action::try_from(a){
-                Ok(Action::RefreshQuota)=>p==Phase::Ready,
+                Ok(Action::RefreshQuota|Action::SendSavedText)=>p==Phase::Ready,
                 Ok(Action::Interrupt)=>p==Phase::Running,_=>false};
             for(i,a)in r.allowed.iter().enumerate(){
                 if !fits(*a)||r.allowed[..i].contains(a){return Err(invalid);}
             }
             if r.pending!=0&&(!fits(r.pending)||!r.allowed.is_empty()){return Err(invalid);}
+            if r.pending==Action::SendSavedText as i32{
+                MessageId::parse(&r.pending_message_id).map_err(|_|invalid)?;
+                if r.pending_message_sequence==0{return Err(invalid);}
+            }else if !r.pending_message_id.is_empty()||r.pending_message_sequence!=0{return Err(invalid);}
             if r.snapshot==0||r.message_count>MAX_PUBLIC_MESSAGES||r.window_count>MAX_WINDOWS
                 ||r.usage.is_some()&&r.response.is_some(){return Err(invalid);}
             if let Some(u)=&r.usage{
@@ -176,6 +190,8 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
             &&r.usage.as_ref().is_some_and(|u|u.index==q.index),
         Operation::ReadResponse=>r.snapshot==q.snapshot&&r.usage.is_none()
             &&r.response.as_ref().is_some_and(|c|c.index==q.index&&c.offset==q.offset),
+        Operation::Propose if q.action==Action::SendSavedText as i32=>r.usage.is_none()&&r.response.is_none()
+            &&r.pending==q.action&&r.pending_message_id==q.message_id&&r.pending_message_sequence==q.message_sequence,
         _=>r.usage.is_none()&&r.response.is_none(),
     };
     if !ok{return Err(ControlError::Invalid);}Ok(())

@@ -258,16 +258,24 @@ fn prompt_confirmation_valid(digest:[u8;32],created:u64,expires:u64,now:u64,c:&P
     c.confirmed&&c.digest==digest&&created<=c.reviewed_ms&&c.reviewed_ms<=now&&now<expires
 }
 fn prompt_allowed(usage:&LiveUsage)->bool{
-    usage.phase==Phase::ThreadReady&&usage.receipt().is_none()
+    usage.text_available&&usage.phase==Phase::ThreadReady&&usage.receipt().is_none()
         &&!usage.quota.as_ref().is_some_and(|q|q.ordinary_usage_allowed==Some(false))
 }
 /// Select a canonical user-message receipt, not a raw client body. Quota
 /// denial is respected; unknown quota/context never becomes a token estimate.
 pub async fn prepare_saved_prompt<A:Authority,S:AnchorStore>(
     db:&mut Instance,uid:u32,expected:&ExpectedBinding,run:&mut ActiveRun<'_,A,S>,
-    decoder:&Decoder,id:&MessageId,sequence:u64,nonce:[u8;32],mut clock:impl FnMut()->u64,
+    decoder:&Decoder,id:&MessageId,sequence:u64,nonce:[u8;32],clock:impl FnMut()->u64,
 )->Result<SavedPrompt,Error>{
-    if nonce==[0;32]{return Err(Error::Binding);}
+    prepare_saved_prompt_until(db,uid,expected,run,decoder,id,sequence,nonce,u64::MAX,clock).await
+}
+/// Bound a saved-text review to an already consumed local intent.
+pub async fn prepare_saved_prompt_until<A:Authority,S:AnchorStore>(
+    db:&mut Instance,uid:u32,expected:&ExpectedBinding,run:&mut ActiveRun<'_,A,S>,
+    decoder:&Decoder,id:&MessageId,sequence:u64,nonce:[u8;32],intent_expires:u64,
+    mut clock:impl FnMut()->u64,
+)->Result<SavedPrompt,Error>{
+    if nonce==[0;32]||clock()>=intent_expires{return Err(Error::Binding);}
     let usage=resolve(db,uid,expected,run,decoder,&mut clock,true).await?;
     if !prompt_allowed(&usage){return Err(Error::Busy);}
     let route=run.review_text_route(clock(),decoder)?;
@@ -284,7 +292,7 @@ pub async fn prepare_saved_prompt<A:Authority,S:AnchorStore>(
     pg::codex::wire_v2::requests::validate_text(&saved.body).map_err(|_|Error::Binding)?;
     let expires=now.checked_add(120_000).ok_or(Error::Binding)?
         .min(route.lease().deadline_ms).min(route.account().valid_until_ms)
-        .min(route.negotiated().valid_until_ms);
+        .min(route.negotiated().valid_until_ms).min(intent_expires);
     if clock()>=expires{return Err(Error::Binding);}
     let digest=prompt_digest(expected,&route,id,sequence,&saved.body,now,expires,nonce);
     Ok(SavedPrompt{expected:expected.clone(),route,id:id.clone(),sequence,body:saved.body,

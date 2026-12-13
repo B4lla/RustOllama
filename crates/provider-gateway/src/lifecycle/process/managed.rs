@@ -104,6 +104,7 @@ pub struct LiveUsage {
     pub quota: Option<wire_v2::quota::Snapshot>,
     pub refresh_available: bool,
     pub interrupt_available: bool,
+    pub text_available: bool,
     native_turn: Option<codex::NativeTurnRef>,
     receipt: Option<crate::lifecycle::dispatch::TurnReceipt>,
     public_text: Vec<wire_v2::events::PublicText>,
@@ -300,6 +301,9 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             interrupt_available: phase==codex::Phase::Running && transport.pending().is_none()
                 && !transport.approval_unresolved() && transport.terminal().is_none()
                 && transport.native_turn().is_some(),
+            text_available: phase==codex::Phase::ThreadReady && transport.history_ready()
+                && transport.pending().is_none() && !transport.approval_unresolved()
+                && transport.terminal().is_none() && transport.turn_receipt().is_none(),
             native_turn: transport.native_turn().cloned(),
             receipt: transport.turn_receipt().cloned(),
             public_text: transport.public_text().to_vec(),

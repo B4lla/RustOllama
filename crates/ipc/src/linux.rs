@@ -321,9 +321,8 @@ pub async fn provider_runtime_session(peer:AuthenticatedPeer,
     timeout(SESSION_DEADLINE,async{
         let request:crate::provider_runtime::Request=control::receive(&mut stream).await?;
         crate::provider_runtime::validate_request(&request)?;
-        let sequence=request.sequence;
-        let reply=dispatch(uid,request);
-        crate::provider_runtime::validate_reply(sequence,&reply)?;
+        let reply=dispatch(uid,request.clone());
+        crate::provider_runtime::validate_exchange(&request,&reply)?;
         control::send(&mut stream,&reply).await
     }).await.map_err(|_|ControlError::Timeout)?
 }
@@ -336,6 +335,6 @@ pub async fn provider_runtime_request(dir:&Path,request:crate::provider_runtime:
         let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
         control::send(&mut stream,&request).await?;
         let reply=control::receive(&mut stream).await?;
-        crate::provider_runtime::validate_reply(request.sequence,&reply)?;Ok(reply)
+        crate::provider_runtime::validate_exchange(&request,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }
