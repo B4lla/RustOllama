@@ -480,6 +480,27 @@ mod tests {
     }
 
     #[test]
+    fn offered_permit_is_exact_single_use_and_expiring() {
+        let p = participant();
+        let intent = stop_intent(p);
+        let mut remote = RemoteStops::new(1).unwrap_or_else(|_| panic!("fixture"));
+        let target = OfferTarget { coordinator_pin: [1;32], worker_pin: [2;32], node: [3;32],
+            epoch: p.fence.peer_epoch, attempt: attempt(intent).unwrap_or_else(|_| panic!("fixture")),
+            purpose: OfferPurpose::Stop };
+        let offer = Offer { target, challenge: [7;32], ttl_ms: 1000 };
+        assert!(remote.consume_challenge(offer.challenge).is_ok());
+        remote.offered.insert(offer.challenge, (offer, Instant::now() + Duration::from_secs(1)));
+        assert_eq!(remote.challenge_available(offer.challenge, intent, OfferPurpose::Ready).ok(), Some(false));
+        assert_eq!(remote.challenge_available(offer.challenge, intent, OfferPurpose::Stop).ok(), Some(true));
+        assert!(remote.consume_operation(offer.scope(), OfferPurpose::Stop, 1000).is_ok());
+        assert!(remote.consume_operation(offer.scope(), OfferPurpose::Stop, 1000).is_err());
+        let expired = Offer { challenge: [8;32], ..offer };
+        assert!(remote.consume_challenge(expired.challenge).is_ok());
+        remote.offered.insert(expired.challenge, (expired, Instant::now()));
+        assert!(remote.consume_operation(expired.scope(), OfferPurpose::Stop, 1000).is_err());
+    }
+
+    #[test]
     fn exact_attempt_includes_grant_and_reservation() {
         let p = participant();
         let digest = attempt(stop_intent(p)).ok();

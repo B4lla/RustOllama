@@ -536,3 +536,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 wire mTLS de oferta de challenge Stop/Ready/Absence con scope exacto, TTL acotado y callback durable previo a ACK; pendiente conexión a propietarios y sockets F01.
 
 - [x] F23 generación CSPRNG y oferta autenticada con tombstones previos a I/O/ACK en coordinador y worker; permisos volátiles one-shot por propósito/TTL para Stop/Ready/Absence. Pendiente loop/listener F01 y validación física.
+
+- [x] F23 prioridad de Stop sobre oferta Ready pendiente, consumo antes de promoción Ready y regresión de permiso one-shot/caducidad.

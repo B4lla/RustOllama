@@ -379,7 +379,8 @@ impl Worker {
         let now = clock.now().map_err(|_| Error::Clock)?;
         self.advance(now)?;
         if timeout_ms == 0 || timeout_ms > 10_000
-            || self.offered.as_ref().is_some_and(|(_, until)| *until > start)
+            || self.offered.as_ref().is_some_and(|(offer, until)| *until > start
+                && !(purpose == OfferPurpose::Stop && offer.target.purpose == OfferPurpose::Ready))
             || participant.fence.peer_epoch != self.epoch
         { return Err(Error::Binding); }
         self.offered = None;
@@ -517,8 +518,6 @@ impl Worker {
         if timeout_ms == 0 || timeout_ms > 10_000 || scope.epoch != self.epoch
             || self.active.as_ref().is_some_and(|a| a.published_channel.is_some())
         { return Err(Error::Binding); }
-        let ready = self.confirm_rpc_ready(participant, receipt.endpoint(), now, runtime_revision,
-            super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence)?;
         let timeout_ms = match self.consume_offer(scope, OfferPurpose::Ready, timeout_ms.min(remaining))? {
             Some(ttl) => ttl,
             None => {
@@ -526,6 +525,8 @@ impl Worker {
                 timeout_ms.min(remaining)
             }
         };
+        let ready = self.confirm_rpc_ready(participant, receipt.endpoint(), now, runtime_revision,
+            super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence)?;
         let evidence = ai_ipc::credential_result::inference_stop::ReadyEvidence {
             runtime_revision: ready.runtime_revision, protocol_revision: ready.protocol_revision,
             process_evidence: ready.process_evidence, data_ready_evidence: ready.data_ready_evidence,
