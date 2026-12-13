@@ -1,0 +1,205 @@
+//! F01/F13 host service for live Codex observations and explicit quota refresh.
+//! Call only from the principal supervisor with its authenticated OS UID and
+//! canonical runtime binding. No IPC endpoint or provider process is started.
+use ai_domain::{Observation, RunId, SessionId};
+use ai_persistence::{Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
+use ai_provider_gateway as pg;
+use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
+use pg::lifecycle::process::managed::{ActiveRun, Error as RunError, LiveUsage};
+use serde::Serialize;
+
+#[derive(Debug)]
+pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy }
+impl From<StoreError> for Error {
+    fn from(e: StoreError) -> Self { Self::Persistence(e) }
+}
+impl From<RunError> for Error {
+    fn from(e: RunError) -> Self { Self::Run(e) }
+}
+
+/// Must originate from the trusted owner that established the canonical
+/// session/run mapping and broker account epoch, not from an IPC request.
+/// The account name alone cannot prove a particular credential epoch.
+pub struct ExpectedBinding {
+    pub session: SessionId,
+    pub run: RunId,
+    pub account: ProviderAccountKey,
+    pub capability_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum Count { Reported(u64), Unknown, NotApplicable }
+
+fn count(value: &Observation<u64>) -> Count {
+    match value {
+        Observation::Reported { value, .. } => Count::Reported(*value),
+        Observation::NotApplicable => Count::NotApplicable,
+        _ => Count::Unknown,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenCounts {
+    pub input: Count,
+    pub output: Count,
+    pub total: Count,
+}
+impl From<&pg::TokenUsage> for TokenCounts {
+    fn from(v: &pg::TokenUsage) -> Self {
+        Self { input: count(&v.input), output: count(&v.output), total: count(&v.total) }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenView {
+    pub observed_ms: u64,
+    /// Provider thread cumulative counters, not total for this run.
+    pub thread_total: TokenCounts,
+    /// Most recent model call as reported; not necessarily a complete turn.
+    pub last_reported: TokenCounts,
+    pub thread_cached_input: Count,
+    pub thread_reasoning_output: Count,
+    /// Maximum context window, not current occupied context.
+    pub model_context_window: Count,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Window {
+    pub bucket: String,
+    pub used_percent: Count,
+    pub duration_minutes: Count,
+    pub reset_unix_ms: Count,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuotaView {
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+    pub ordinary_usage_allowed: Option<bool>,
+    pub windows: Vec<Window>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageView {
+    pub account: String,
+    pub account_epoch: u64,
+    pub session: String,
+    pub run: String,
+    pub model: String,
+    pub phase: &'static str,
+    pub tokens: Option<TokenView>,
+    /// None means missing or stale, not unlimited or zero.
+    pub quota: Option<QuotaView>,
+    pub refresh_available: bool,
+}
+
+fn project(usage: &LiveUsage, expected: &ExpectedBinding) -> UsageView {
+    let selection = usage.route().binding().selection();
+    let tokens = usage.tokens.as_ref().map(|t| TokenView {
+        observed_ms: t.observed_ms,
+        thread_total: (&t.thread_total).into(),
+        last_reported: (&t.last_reported).into(),
+        thread_cached_input: count(&t.cached_input),
+        thread_reasoning_output: count(&t.reasoning_output),
+        model_context_window: count(&t.model_context_window),
+    });
+    let quota = usage.quota.as_ref().map(|q| QuotaView {
+        observed_ms: q.projection().observed_ms,
+        expires_ms: q.projection().expires_ms,
+        ordinary_usage_allowed: q.ordinary_usage_allowed,
+        windows: q.projection().windows.iter().map(|w| Window {
+            bucket: w.bucket.as_str().to_owned(),
+            used_percent: count(&w.used_percent),
+            duration_minutes: count(&w.duration_minutes),
+            reset_unix_ms: count(&w.reset_unix_ms),
+        }).collect(),
+    });
+    UsageView {
+        account: expected.account.id.clone(), account_epoch: expected.account.epoch,
+        session: expected.session.as_str().to_owned(), run: expected.run.as_str().to_owned(),
+        model: selection.model.as_str().to_owned(),
+        phase: match usage.phase { Phase::ThreadReady => "thread_ready", Phase::Running => "running", _ => "unavailable" },
+        tokens, quota, refresh_available: usage.refresh_available,
+    }
+}
+
+/// Project-bound sessions only, with the exact canonical account epoch,
+/// capability and native reference. Existing F01 instance lease is retained
+/// by the caller; this is not a second instance or vault.
+async fn resolve<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder,
+    clock: &mut impl FnMut() -> u64,
+) -> Result<LiveUsage, Error> {
+    let scope = db.browser_session_scope(uid, &expected.session).await?.ok_or(Error::Scope)?;
+    let link = db.run_session(uid, &expected.run).await?.ok_or(Error::Scope)?;
+    if link.session != expected.session || link.conversation != scope.conversation
+        || link.project.as_ref().is_none_or(|p| p.workspace != scope.workspace || p.project != scope.project) {
+        return Err(Error::Scope);
+    }
+    let saved = db.inspect_provider_session(uid, &expected.session, clock()).await?.ok_or(Error::Binding)?;
+    if saved.state != ProviderSessionState::Saved || saved.provider != ProviderKind::Codex
+        || saved.binding.account != expected.account || saved.binding.capability_revision != expected.capability_revision {
+        return Err(Error::Binding);
+    }
+    let capability = db.current_provider_capability(uid, &expected.account, clock()).await?.ok_or(Error::Binding)?;
+    let now = clock();
+    if capability.revision != expected.capability_revision || capability.observed_ms > now
+        || capability.expires_ms.is_some_and(|t| t <= now) || saved.binding.created_ms > now {
+        return Err(Error::Binding);
+    }
+    let usage = run.review_live_usage(now, decoder)?;
+    let route = usage.route();
+    let selection = route.binding().selection();
+    if route.lease().run != expected.run || selection.scope.owner != scope.owner
+        || selection.scope.workspace != scope.workspace || selection.scope.project.as_ref() != Some(&scope.project)
+        || selection.scope.conversation != scope.conversation
+        || selection.account.owner != scope.owner || selection.account.provider.as_str() != "codex"
+        || selection.account.account.as_str() != expected.account.id.as_str()
+        || route.native().as_str() != saved.binding.thread_ref.as_str()
+        || route.binding().billing() != pg::Billing::Subscription {
+        return Err(Error::Binding);
+    }
+    // The F01 numerical revision is not the gateway negotiation ID. The
+    // principal must retain their verified mapping at admission; do not
+    // derive one from a matching account label or an opaque capability hash.
+    Ok(usage)
+}
+
+/// Returns redacted observations without network traffic or secret references.
+pub async fn read<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<UsageView, Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock).await?;
+    Ok(project(&usage, expected))
+}
+
+/// The selected owner sends one existing account/rateLimits request. No
+/// implicit retries, account switching or polling; the owner polls its
+/// normal event stream and read() projects the accepted result afterwards.
+pub async fn refresh<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, timeout_ms: u64,
+    mut clock: impl FnMut() -> u64,
+) -> Result<Ticket, Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock).await?;
+    if !usage.refresh_available { return Err(Error::Busy); }
+    Ok(run.refresh_reviewed_quota(usage.route(), decoder, timeout_ms, clock).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ai_domain::EvidenceId;
+    #[test]
+    fn observations_never_turn_unknown_into_zero_or_clamp_percent() {
+        assert_eq!(count(&Observation::Unknown), Count::Unknown);
+        assert_eq!(count(&Observation::NotApplicable), Count::NotApplicable);
+        let evidence = EvidenceId::parse("test").unwrap();
+        assert_eq!(count(&Observation::Reported { value: 0, evidence: evidence.clone() }), Count::Reported(0));
+        assert_eq!(count(&Observation::Reported { value: 125, evidence }), Count::Reported(125));
+    }
+}
