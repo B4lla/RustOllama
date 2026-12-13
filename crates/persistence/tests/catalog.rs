@@ -195,3 +195,31 @@ async fn scheduler_scope_is_project_only_and_fails_after_retirement() -> TestRes
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn project_display_name_keeps_identity_and_respects_retirement() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    let w = WorkspaceId::parse("w")?;
+    let p = ProjectId::parse("p")?;
+    db.create_workspace(42, &w).await?;
+    db.create_project(42, &p, &w).await?;
+    assert_eq!(db.list_projects(42, &w, None, 1).await?[0].display_name, "p");
+    assert!(db.rename_project(43, &p, "foreign").await.is_err());
+    for name in ["", " spaced ", "bad\nname", &"é".repeat(129)] {
+        assert!(matches!(db.rename_project(42, &p, name).await, Err(StoreError::InvalidProjectName)));
+    }
+    db.rename_project(42, &p, "Proyecto de IA").await?;
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let row = db.list_projects(42, &w, None, 1).await?.remove(0);
+    assert_eq!(row.id, p);
+    assert_eq!(row.workspace, w);
+    assert_eq!(row.display_name, "Proyecto de IA");
+    db.retire_project(42, &p).await?;
+    assert!(db.rename_project(42, &p, "retired").await.is_err());
+    assert_eq!(db.list_projects(42, &w, None, 1).await?[0].display_name, "Proyecto de IA");
+    db.close().await;
+    Ok(())
+}

@@ -29,10 +29,10 @@ pub use backup_rotation::{
     MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
     RotationError, RotationPreview, preview_lab_rotation,
 };
-pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
+pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
-pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
+pub use history::{ConversationSummary, HistoryMessage, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
     CHECK_BATCH_LIMIT, CheckAdmission, CheckCancelReason, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent,
@@ -67,6 +67,7 @@ pub enum StoreError {
     InvalidScope,
     CatalogUnavailable,
     InvalidCatalogPage,
+    InvalidProjectName,
     OwnerBinding,
     ReplayGrant,
     RunBinding,
@@ -76,6 +77,7 @@ pub enum StoreError {
     MaintenanceClock,
     HistoryUnavailable,
     InvalidHistory,
+    InvalidConversationTitle,
     SessionUnavailable,
     InvalidSessionPage,
     HistorySnapshotBlocked,
@@ -105,6 +107,8 @@ impl fmt::Display for StoreError {
             Self::SessionUnavailable => f.write_str("session transition unavailable"),
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
+            Self::InvalidConversationTitle => f.write_str("invalid conversation title"),
+            Self::InvalidProjectName => f.write_str("invalid project display name"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
             Self::SourceChanged => f.write_str("restore source changed; candidate not published"),
             Self::PublicationDurabilityUnknown(_) => f.write_str("file published; directory sync failed, durability unknown; inspect before retry"),
