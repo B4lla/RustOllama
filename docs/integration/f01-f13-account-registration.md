@@ -43,3 +43,17 @@ no held profile/workers and the existing cgroup/independent host reviews;
 it does not assert server-wide token revocation or delete a profile.
 The active-run retirement path, concrete registrar/host and Windows remain
 unwired. No automatic account rotation, API fallback, build or tests.
+
+## Reconciled OAuth publication
+The shared canonical OAuth controller now uses the reviewed external
+registrar stage from #32. Staging no longer inserts a generic F01 account
+before native activation. Only the subsequent canonical publication
+writes the native proof/epoch, with exact retry semantics. The controller
+requires the central F18 broker at launch, native finish and publication;
+the intent executor checks it before normal effects, while cancel/abort
+remain available for cleanup. The caller must retain the same anchored
+broker and serialize it throughout each effect. The registrar is still
+independent and must read back the actual central record and activation
+anchor. The new API requires adaptation of any downstream callers.
+Uncertain post-publication state is reconciliation, not automatic retry.
+No real OAuth or external registrar was executed.

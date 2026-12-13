@@ -2,7 +2,7 @@
 //! The existing onboarding authority still owns the claim, native registry,
 //! physical isolation and final activation. No OAuth secret is copied.
 use ai_domain::{EvidenceId,OwnerId};
-use ai_persistence::{BillingKind,Instance,ProviderAccountDraft,ProviderAccountKey,ProviderKind,StoreError};
+use ai_persistence::{BillingKind,Instance,ProviderAccountKey,ProviderKind,StoreError};
 use ai_provider_gateway as pg;
 use pg::{AccountKey,credential_broker::host,credential_vault::OsStore};
 use pg::lifecycle::process::{self,onboarding::{Host,JournalLogin,Registration}};
@@ -66,10 +66,10 @@ fn evidence(r:&Registration,k:&ProviderAccountKey,registry_ref:&str,at:u64)->Res
     EvidenceId::parse(&id).map_err(|_|Error::Review)
 }
 
-/// Stage a canonical account declaration and verify exact readback. A
-/// committed row alone is NOT a ready profile. Any ambiguous write leaves
-/// onboarding held; no retry or epoch recycling. F18 revocation is by
-/// account identity, so new enrollment requires a fresh internal account ID.
+/// Stage the reviewed external registry receipt, not a live F01 account.
+/// Canonical publication is a distinct step after native activation.
+/// The host must independently read back the central record and anchor.
+/// F18 revocation is permanent for the internal ID; no epoch recycling.
 pub async fn stage<B:OsStore>(
     db:&mut Instance,uid:u32,broker:&mut host::Service<B>,registration:&Registration,
     review:&RegistryReview,mut clock:impl FnMut()->u64,
@@ -83,17 +83,15 @@ pub async fn stage<B:OsStore>(
     if inventory.revoked || !inventory.available || broker.dispatch_held() {
         return Err(Error::Review);
     }
-    let draft=ProviderAccountDraft{id:review.account.account.as_str().to_owned(),
-        provider:ProviderKind::Codex,billing:BillingKind::Subscription,
-        vault_ref:Some(review.registry_ref.clone())};
-    let key=db.record_provider_account(uid,&draft,0,now).await?;
-    if !db.matches_provider_registration(uid,&key,&draft,now).await? {return Err(Error::Review);}
+    let key=ProviderAccountKey{id:review.account.account.as_str().to_owned(),epoch:1};
+    if db.provider_account(uid,&key).await?.is_some(){return Err(Error::Review);}
     let final_now=clock();
     if final_now<now || !check(registration,review,&owner,final_now) {return Err(Error::ReconciliationRequired);}
     evidence(registration,&key,&review.registry_ref,now)
 }
 
-/// Compose the official owner with the asynchronous canonical stage.
+/// Compose the official owner with the asynchronous external stage.
+/// This no longer inserts a generic live F01 account before activation.
 /// The native registrar must first durably stage the exact central mapping,
 /// and Host::confirm_registration must independently read it back with the
 /// published journal anchor. These host functions are not supplied here.

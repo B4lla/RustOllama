@@ -4,7 +4,9 @@
 use ai_ipc::{provider_auth as wire,linux::{self,Listener},control::ControlError};
 use ai_provider_gateway::{codex::{wire_v2::auth::Phase as NativePhase,profile_journal::{AnchorStore,SelectionReview}},
     lifecycle::process::{self,onboarding::{Host,Registration}}};
-use ai_domain::{EvidenceId,JobId};
+use ai_domain::JobId;
+use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
+use crate::codex_accounts::RegistryReview;
 use crate::canonical_onboarding::{Login,State,Step};
 use std::path::Path;
 const TTL_MS:u64=30_000;
@@ -123,11 +125,16 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
     }
     /// Trusted local host only. Independent review/registration callbacks are
     /// not IPC data. If a future is cancelled, the consumed intent cannot replay.
-    pub async fn execute(&mut self,intent:&Intent,authority:&mut impl Confirmation,timeout:u64,
-        mut clock:impl FnMut()->u64,register:impl FnOnce(&Registration,u64)->ResultEvidence,
+    pub async fn execute<V:OsStore>(&mut self,intent:&Intent,authority:&mut impl Confirmation,timeout:u64,
+        mut clock:impl FnMut()->u64,broker:&mut host::Service<V>,
+        register:impl std::ops::AsyncFnOnce(&Registration,u64)->ResultReview,
         review:Option<&SelectionReview>)->Result<(),Error>{
         let allowed=self.allowed();let now=clock();
         self.queue.consume(intent,now,&allowed,authority)?;
+        if !matches!(intent.step,wire::Step::Abort|wire::Step::Cancel){
+            self.login.check_broker(broker,clock()).await.map_err(Error::Controller)?;
+        }
+        if clock()>=intent.expires_ms{return Err(Error::Rejected);}
         let result=match intent.step{
             wire::Step::Initialize=>self.login.initialize(timeout,&mut clock).await,
             wire::Step::CheckAccount=>self.login.read_account(timeout,&mut clock).await,
@@ -135,15 +142,15 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
             wire::Step::OpenBrowser=>self.login.open_browser(true,clock()),
             wire::Step::Poll=>self.login.poll(timeout,&mut clock).await.map(|_|()),
             wire::Step::Cancel=>self.login.cancel(timeout,&mut clock).await,
-            wire::Step::FinishNative=>self.login.finish_native(timeout,&mut clock,register).await,
-            wire::Step::PublishAccount=>self.login.publish(review.ok_or(Error::Rejected)?,clock()).await.map(|_|()),
+            wire::Step::FinishNative=>self.login.finish_native(timeout,&mut clock,broker,register).await,
+            wire::Step::PublishAccount=>self.login.publish(review.ok_or(Error::Rejected)?,broker,&mut clock).await.map(|_|()),
             wire::Step::Abort=>self.login.abort(timeout).await.map(|_|()),
             wire::Step::Unknown=>return Err(Error::Rejected),
         };
         result.map_err(Error::Controller)
     }
 }
-type ResultEvidence=Result<EvidenceId,process::Error>;
+type ResultReview=Result<RegistryReview,process::Error>;
 #[cfg(test)]
 mod tests{
     use super::*;
