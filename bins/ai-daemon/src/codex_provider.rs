@@ -8,6 +8,7 @@ use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, 
 use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage}};
 use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy, ReconciliationRequired }
@@ -246,6 +247,7 @@ pub struct RecordedPoll {
     pub progress: ReadProgress,
     /// Replace the previous preview for this run, never append deltas.
     pub public_text: Vec<PublicMessage>,
+    pub omitted_completed_messages: usize,
     pub usage: UsageView,
     pub evidence: Vec<EvidenceId>,
 }
@@ -288,7 +290,84 @@ pub async fn poll_recorded<A: Authority, S: AnchorStore>(
     } else if !evidence.is_empty() {
         return Err(Error::ReconciliationRequired);
     }
-    Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence, public_text: public_messages(&usage) })
+    Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence, public_text: public_messages(&usage),
+        omitted_completed_messages: usage.omitted_public_text() })
+}
+
+/// A separate local-storage review, not merely permission to display text.
+/// The trusted principal binds confirmation to the exact final batch digest.
+/// Neither the review nor the digest is a permission to start another turn.
+pub struct CompletedTextReview {
+    pub digest: [u8; 32],
+    pub expires_ms: u64,
+    pub confirmed_local_copy: bool,
+}
+fn completed_digest(usage: &LiveUsage) -> Result<[u8; 32], Error> {
+    let receipt = usage.receipt().ok_or(Error::Busy)?;
+    if receipt.terminal().is_none_or(|(outcome, _)| outcome != pg::codex::Outcome::Completed)
+        || usage.public_text().iter().any(|m| !m.complete()) {
+        return Err(Error::Busy);
+    }
+    let mut h = Sha256::new();
+    h.update(b"rustollama/completed-visible-text/v1");
+    fn field(h: &mut Sha256, v: &[u8]) {
+        h.update((v.len() as u64).to_le_bytes()); h.update(v);
+    }
+    let route = usage.route();
+    field(&mut h, route.lease().run.as_str().as_bytes());
+    field(&mut h, route.native().as_str().as_bytes());
+    field(&mut h, receipt.turn().as_str().as_bytes());
+    h.update((usage.omitted_public_text() as u64).to_le_bytes());
+    h.update((usage.public_text().len() as u64).to_le_bytes());
+    for m in usage.public_text() {
+        field(&mut h, m.id().as_str().as_bytes());
+        field(&mut h, m.body().as_bytes());
+    }
+    Ok(h.finalize().into())
+}
+/// Get the digest of the final reviewed assistant text for a principal
+/// storage confirmation. Omitted items are included in the digest count.
+pub async fn review_completed_text<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<[u8; 32], Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    completed_digest(&usage)
+}
+/// Persist final reviewed assistant messages only after native completion
+/// and exact local-storage confirmation. No partial previews are stored.
+pub async fn persist_completed_text<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, review: &CompletedTextReview,
+    mut clock: impl FnMut() -> u64,
+) -> Result<ImportedHistory, Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    let now = clock();
+    if !review.confirmed_local_copy || now >= review.expires_ms
+        || review.expires_ms > usage.route().lease().deadline_ms
+        || review.expires_ms - now > 120_000 || completed_digest(&usage)? != review.digest {
+        return Err(Error::Binding);
+    }
+    persist_receipt(db, uid, expected, run, decoder, &usage, &mut clock).await
+        .map_err(|_| Error::ReconciliationRequired)?;
+    let at = clock();
+    let fresh = run.review_live_usage(at, decoder)?;
+    if at < now || at >= review.expires_ms || fresh.route() != usage.route()
+        || completed_digest(&fresh)? != review.digest { return Err(Error::Binding); }
+    let entries: Vec<_> = fresh.public_text().iter().map(|message| HistoryDraft {
+        id: message.id(), role: MessageRole::Assistant, body: message.body(),
+    }).collect();
+    let receipt = fresh.receipt().ok_or(Error::Binding)?;
+    let route = fresh.route();
+    let sequences = tokio::time::timeout(std::time::Duration::from_millis(review.expires_ms - at),
+        db.append_provider_turn_text(uid, &expected.session, &route.binding().selection().scope.conversation,
+            &expected.account, expected.capability_revision, route.native().as_str(),
+            &expected.run, receipt.turn().as_str(), &entries, at)
+    ).await.map_err(|_| Error::ReconciliationRequired)??;
+    let final_now = clock();
+    if final_now < at || final_now >= review.expires_ms { return Err(Error::ReconciliationRequired); }
+    Ok(ImportedHistory { messages: sequences.len(), omitted: fresh.omitted_public_text(),
+        last_sequence: sequences.last().copied() })
 }
 
 /// Metadata receipt for an explicitly reviewed local history copy.

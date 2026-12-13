@@ -206,3 +206,35 @@ async fn reviewed_history_batch_is_atomic_scoped_and_exactly_replayable() -> Tes
     assert!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,112).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
+    use ai_domain::{MessageId,ProjectId};
+    let (_dir,mut db)=fixture().await?;
+    let chat=ConversationId::parse("turn-chat")?;
+    let project=ProjectId::parse("turn-project")?;
+    db.create_project(UID,&project,&WorkspaceId::parse("w")?).await?;
+    db.create_conversation(UID,&chat,103).await?;
+    db.bind_conversation_project(UID,&chat,&project).await?;
+    let session=SessionId::parse("turn-session")?;
+    db.create_session(UID,&session,&chat,104).await?;
+    let run=RunId::parse("turn-run")?;
+    db.append_session_start(UID,&session,&RunEvent::new(RunEventInput{
+        owner:OwnerId::parse("alice")?,run:run.clone(),correlation:CorrelationId::parse("corr")?,
+        version:Version::V1,sequence:1,created_ms:105,timestamp_ms:105,origin:Origin::Local,state:RunState::Queued
+    })?).await?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,106).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),107).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",108).await?;
+    let id=MessageId::parse("response")?;
+    let response=[HistoryDraft{id:&id,role:MessageRole::Assistant,body:"Respuesta"}];
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,109).await.is_err());
+    db.bind_provider_turn(UID,&session,&run,&k,1,"turn",110).await?;
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"foreign",&response,111).await.is_err());
+    let user=[HistoryDraft{id:&id,role:MessageRole::User,body:"not assistant"}];
+    assert!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&user,111).await.is_err());
+    assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,111).await?,vec![1]);
+    assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,112).await?,vec![1]);
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    db.close().await;Ok(())
+}

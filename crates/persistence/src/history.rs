@@ -1,7 +1,7 @@
 //! Offline fixture history. UID must come from the trusted local caller, not a model
 //! or wire request. No provider, IPC, or secret storage is authorized here.
 use crate::{Instance, Result, StoreError};
-use ai_domain::{ConversationId, MessageId, SessionId};
+use ai_domain::{ConversationId, MessageId, RunId, SessionId};
 use crate::{ProviderAccountKey, ProviderKind, ProviderSessionState};
 use std::collections::BTreeSet;
 
@@ -157,6 +157,28 @@ impl Instance {
         account: &ProviderAccountKey, revision: u64, native: &str,
         entries: &[HistoryDraft<'_>], now: u64,
     ) -> Result<Vec<u64>> {
+        self.append_provider_messages(uid, session, chat, account, revision, native, None, entries, now).await
+    }
+
+    /// The caller has reviewed completed assistant items and the exact native
+    /// terminal. F01 also requires the immutable turn receipt in the same
+    /// transaction as the messages. This does not mark the run completed.
+    pub async fn append_provider_turn_text(
+        &mut self, uid: u32, session: &SessionId, chat: &ConversationId,
+        account: &ProviderAccountKey, revision: u64, native: &str,
+        run: &RunId, turn: &str, entries: &[HistoryDraft<'_>], now: u64,
+    ) -> Result<Vec<u64>> {
+        if entries.len() > 128 || entries.iter().any(|e| e.role != MessageRole::Assistant) {
+            return Err(StoreError::InvalidHistory);
+        }
+        self.append_provider_messages(uid, session, chat, account, revision, native, Some((run, turn)), entries, now).await
+    }
+
+    async fn append_provider_messages(
+        &mut self, uid: u32, session: &SessionId, chat: &ConversationId,
+        account: &ProviderAccountKey, revision: u64, native: &str,
+        turn: Option<(&RunId, &str)>, entries: &[HistoryDraft<'_>], now: u64,
+    ) -> Result<Vec<u64>> {
         if entries.len() > 1024 { return Err(StoreError::InvalidHistory); }
         let mut ids = BTreeSet::new();
         let mut bytes = 0usize;
@@ -181,6 +203,12 @@ impl Instance {
             || &saved.binding.account != account || saved.binding.capability_revision != revision
             || saved.binding.thread_ref != native {
             return Err(StoreError::ProviderTransition);
+        }
+        if let Some((run, turn)) = turn {
+            let yes: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN local_owner l USING(owner_id) WHERE l.singleton=1 AND l.linux_uid=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=?)")
+                .bind(i64::from(uid)).bind(session.as_str()).bind(run.as_str()).bind(turn)
+                .fetch_one(&mut *tx).await?;
+            if yes != 1 { return Err(StoreError::ProviderTransition); }
         }
         let mut sequences = Vec::with_capacity(entries.len());
         for entry in entries {

@@ -96,6 +96,7 @@ pub struct LiveUsage {
     native_turn: Option<codex::NativeTurnRef>,
     receipt: Option<crate::lifecycle::dispatch::TurnReceipt>,
     public_text: Vec<wire_v2::events::PublicText>,
+    omitted_public_text: usize,
 }
 impl LiveUsage {
     pub fn route(&self) -> &TextRoute { &self.route }
@@ -104,6 +105,7 @@ impl LiveUsage {
     /// Acknowledged turn, including terminal in the same read. Host-only.
     pub fn receipt(&self) -> Option<&crate::lifecycle::dispatch::TurnReceipt> { self.receipt.as_ref() }
     pub fn public_text(&self) -> &[wire_v2::events::PublicText] { &self.public_text }
+    pub fn omitted_public_text(&self) -> usize { self.omitted_public_text }
 }
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
@@ -266,6 +268,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             native_turn: transport.native_turn().cloned(),
             receipt: transport.turn_receipt().cloned(),
             public_text: transport.public_text().to_vec(),
+            omitted_public_text: transport.omitted_public_text(),
         })
     }
 

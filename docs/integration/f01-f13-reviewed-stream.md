@@ -17,3 +17,20 @@ the accepted turn receipt is persisted. It does not expose a live IPC
 endpoint. The default Host implementation withholds all text; the actual
 principal redaction/authorization review must be connected before enabling.
 Preview text is not a canonical message or proof of a terminal run.
+
+## Completed assistant messages
+
+The daemon exposes an explicit final-batch digest for local-storage review.
+The digest binds the run, native thread, accepted turn, reviewed message
+IDs and exact bodies, including the omitted-completed count. Only a
+confirmed completed native turn and an unexpired matching review can
+store assistant items. SQLite verifies the existing canonical turn
+receipt inside the same transaction as the messages; changed receipts
+or message bodies fail closed. No incomplete previews, failed or
+interrupted turn text, reasoning or tool output is written by this route.
+Deterministic IDs are shared with reviewed history import; incompatible
+body reviews or order conflicts require reconciliation, not duplication.
+This is not a canonical run terminal producer or a live authenticated
+IPC/UI route. The trusted principal must supply redaction and storage
+review. Regression tests cover replacement, withholding, immutable
+completion, exact turn receipt and replay; not executed.
