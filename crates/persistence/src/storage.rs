@@ -62,7 +62,7 @@ const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
 /// prevents cooperating processes from racing; it is NOT user authentication.
-struct Lease {
+pub(super) struct Lease {
     _file: File,
 }
 
@@ -177,7 +177,7 @@ pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
         Err(err) => Err(err.into()),
     }
 }
-fn lease(dir: &Path) -> Result<Lease> {
+pub(super) fn lease(dir: &Path) -> Result<Lease> {
     lease_with_create(dir, true)
 }
 fn lease_with_create(dir: &Path, create: bool) -> Result<Lease> {
@@ -945,6 +945,36 @@ impl Instance {
     }
     /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
+    /// Read metadata and verify candidate blobs in one transaction under a
+    /// cooperative offline lease. No output file, payload export or authority.
+    pub async fn backup_content_preflight(
+        dir: &Path,
+        uid: u32,
+        limits: crate::CasAuditLimits,
+    ) -> Result<crate::BackupContentPreflight> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            let mut sqlite = crate::backup_inventory::inventory(&mut tx, version).await?;
+            if crate::physical_cas::cas_layout_present(dir)? { sqlite.fixture_blocked = true; }
+            integrity_on(&mut tx).await?;
+            let set = crate::backup_content::candidates(&mut tx, uid, limits).await?;
+            let (verified_blobs, missing_blobs, corrupt_blobs) =
+                crate::physical_cas::verify_backup_candidates(dir, &set.blobs)?;
+            tx.commit().await?;
+            Ok(crate::BackupContentPreflight {
+                sqlite, candidate_refs: set.candidates, excluded_refs: set.excluded,
+                unique_blobs: set.blobs.len(), expected_bytes: set.bytes,
+                verified_blobs, missing_blobs, corrupt_blobs,
+            })
+        }.await;
+        pool.close().await;
+        result
+    }
     pub async fn backup(&self, destination: &Path) -> Result<()> {
         // Even if the DB is temporarily missing, do not allow reserved names
         // in the instance directory as backup destinations.
