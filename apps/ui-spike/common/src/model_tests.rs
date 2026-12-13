@@ -1957,6 +1957,13 @@
         let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
         m.service_review.configure_history_ipc(config)?;
         assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+        assert!(m.history_title_key(title,Key::Insert("First title")));
+        assert!(!m.history_title_key(title,Key::Insert("stale")));
+        let title=m.history_title_token().ok_or_else(||invalid("title"))?;
+        assert!(!m.history_title_key(title,Key::Paste("bad\nline")));
+        assert!(!m.history_title_key(title,Key::Paste(&"x".repeat(257))));
+        assert!(!m.history_title_key(title,Key::Enter));
         let token=m.composer_token().ok_or_else(||invalid("composer"))?;
         assert!(m.compose_key(token,Key::Insert("first")));
         let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(||invalid("route"))?;
@@ -1965,6 +1972,8 @@
         let tabs=m.history_tabs();assert_eq!(tabs.len(),2);assert!(tabs[0].active&&tabs[0].draft);assert!(tabs[0].select.is_none());
         let next=tabs[1].select.ok_or_else(||invalid("next"))?;
         assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"");
+        assert_eq!(m.history_title.body_text(),"");
+        assert!(!m.history_title_key(title,Key::Insert("stale")));
         let tabs=m.history_tabs();assert!(tabs[1].active&&!tabs[1].draft);assert!(tabs[0].draft);
         assert!(!m.compose_key(old,Key::Insert("stale")));
         assert!(m.any_composer_draft());assert!(!m.request_window_close());
@@ -1974,6 +1983,7 @@
         assert_ne!(m.close_confirm_action(),Some(close));
         let previous=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatPrevious).ok_or_else(||invalid("previous"))?;
         assert!(m.dispatch(previous));assert_eq!(m.composer.body_text(),"first");assert_eq!(m.composer.route(),Route::Local);
+        assert_eq!(m.history_title.body_text(),"First title");
         assert!(!m.dispatch(next));
         let token=m.composer_token().ok_or_else(||invalid("composer"))?;
         assert!(m.compose_key(token,Key::Undo));assert_eq!(m.composer.body_text(),"");

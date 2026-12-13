@@ -49,7 +49,7 @@ pub struct ChatInfo{
     #[prost(string,optional,tag="2")] pub title:Option<String>,
     #[prost(uint64,tag="3")] pub last_sequence:u64,
 }
-fn valid_title(t:&str)->bool{!t.is_empty()&&t.len()<=MAX_TITLE&&t.trim()==t&&!t.chars().any(char::is_control)}
+pub fn valid_title(t:&str)->bool{!t.is_empty()&&t.len()<=MAX_TITLE&&t.trim()==t&&!t.chars().any(char::is_control)}
 fn valid_info(i:&ChatInfo)->bool{
     match ChatState::try_from(i.state){
         Ok(ChatState::Live)=>i.last_sequence<=i64::MAX as u64&&i.title.as_deref().is_none_or(valid_title),

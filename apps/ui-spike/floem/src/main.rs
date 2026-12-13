@@ -619,6 +619,9 @@ fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
 }
 
 fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
+    editor_event_inner(event,ui,composer,false)
+}
+fn editor_event_inner(event:&Event,ui:ReadUi,composer:bool,history_title:bool)->EventPropagation{
     let model = ui.model;
     let Event::KeyDown(event) = event else { return EventPropagation::Continue; };
     let (name, text) = match &event.key.logical_key {
@@ -641,6 +644,20 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
     let Some(key) = keyboard(name, text, modifiers.contains(Modifiers::SHIFT),
         modifiers.intersects(Modifiers::CONTROL | Modifiers::META),
         modifiers.intersects(Modifiers::ALT | Modifiers::ALTGR)) else { return EventPropagation::Continue; };
+    if history_title{
+        let Some(token)=model.with(Model::history_title_token)else{return EventPropagation::Continue;};
+        let mut handled=false;
+        match key{
+            EditorKey::Copy|EditorKey::Cut=>if let Some(text)=model.with(|m|m.history_title_selected_text(token)){
+                if Clipboard::set_contents(text).is_ok(){
+                    if key==EditorKey::Cut{model.update(|m|handled=m.history_title_key(token,EditorKey::Cut));}else{handled=true;}
+                }
+            },
+            EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.history_title_key(token,EditorKey::Paste(&text)));},
+            _=>model.update(|m|handled=m.history_title_key(token,key)),
+        }
+        return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
+    }
     if composer {
         let Some(token)=model.with(Model::composer_token) else { return EventPropagation::Continue; };
         let mut handled=false;
@@ -1177,6 +1194,14 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(move |s| if model.with(Model::diagnostic_visible) {
         s.row_gap(SPACE_SMALL as f64)
     } else { s.hide() });
+    let history_title=v_stack((
+        label(move ||model.with(|m|m.text(Text::HistoryTitleInput))),
+        label(move ||model.with(Model::history_title_excerpt)).style(|s|s.width_full().min_width(0.).text_clip()),
+        label(move ||model.with(Model::history_title_status)),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event_inner(event,ui,false,true))
+        .style(move |s|if model.with(Model::history_title_visible){
+            let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
+        }else{s.hide()});
     let history_tabs=dyn_stack(move ||model.with(Model::history_tabs),|tab|tab.clone(),move |tab|{
         let action=tab.select;
         let active=tab.active;
@@ -1225,6 +1250,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         history_tabs,
+        history_title,
         diagnostic,
         diagnostic_controls,
         git_controls,

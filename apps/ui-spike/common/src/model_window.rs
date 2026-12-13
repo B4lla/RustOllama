@@ -70,7 +70,7 @@ impl Model {
         let dirty = tabs.iter().filter(|(token,dirty)| *dirty && matches(token)).count();
         if !window && (targets.is_empty() || (matches!(scope, CloseScope::Discard(_)) && dirty == 0)) { return None; }
         Some(CloseSnapshot { panel:self.display.panel, active, tabs, targets, dirty,
-            composer:window.then(|| (self.composer.revision(), self.any_composer_draft())),
+            composer:window.then(|| (self.composer.revision(), self.history_title_revision(), self.any_composer_draft())),
             studio:window.then(|| (self.studio.revision, self.studio.any_dirty())),
             workspace:window.then(||self.workspace_view.dirty_state()) })
     }
@@ -93,7 +93,7 @@ impl Model {
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight(){return false;}
         let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
-        if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,dirty)| dirty)
+        if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             && !snapshot.studio.is_some_and(|(_,dirty)| dirty)
             && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) {
             #[cfg(feature="manual-pty")]
@@ -131,10 +131,10 @@ impl Model {
         };
         let mut summary = format!("{} · {}: {} · {}: {}", self.text(label),self.text(Text::CloseAffected),
             r.snapshot.targets.len(),self.text(Text::CloseDirty),r.snapshot.dirty);
-        if r.snapshot.composer.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseChatDraft))); }
+        if r.snapshot.composer.is_some_and(|(_,_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseChatDraft))); }
         if r.snapshot.studio.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseSkillDrafts))); }
         if r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}: {}",self.text(Text::WorkspaceUnsaved),self.workspace_view.attention_count())); }
-        if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,dirty)| dirty)
+        if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             || r.snapshot.studio.is_some_and(|(_,dirty)| dirty)
             || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) {
             summary.push_str(&format!(" · {}",self.text(Text::CloseLoss)));

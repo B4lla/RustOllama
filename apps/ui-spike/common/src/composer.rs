@@ -178,6 +178,19 @@ impl Composer {
         if range.is_empty() { return None; }
         self.draft.text.get(range)
     }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn title_key(&mut self,key:Key<'_>)->bool{
+        match key{
+            Key::Insert(value)|Key::Paste(value)=>{
+                if value.chars().any(char::is_control){return false;}
+                let Some((next,_))=self.candidate(self.draft.selection.range(),value)else{return false;};
+                if next.len()>ai_ipc::history::MAX_TITLE{return false;}
+                self.key(key)
+            }
+            Key::Move(..)|Key::SelectAll|Key::Backspace|Key::Delete|Key::DeleteWordBackward|Key::DeleteWordForward|Key::Cut|Key::Undo|Key::Redo=>self.key(key),
+            _=>false,
+        }
+    }
     pub fn key(&mut self, key: Key<'_>) -> bool {
         if self.confirm_clear {
             return key==Key::Escape && self.apply(ComposeCommand::CancelClear);
