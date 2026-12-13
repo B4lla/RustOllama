@@ -306,6 +306,11 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
         item: &str, text: &str) -> Result<EvidenceId, Error> {
         self.active()?; self.authority.delta(method, thread, turn, item, text)
     }
+    fn review_public_text(&mut self, thread: &NativeThreadRef, turn: &NativeTurnRef,
+        view: events::TextReview<'_>) -> Result<Option<String>, Error> {
+        self.active()?;
+        self.authority.review_public_text(thread, turn, view)
+    }
     fn telemetry_evidence(&mut self, method: Method) -> Result<EvidenceId, Error> {
         self.active()?; self.authority.telemetry_evidence(method)
     }

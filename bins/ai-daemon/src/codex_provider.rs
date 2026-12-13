@@ -244,8 +244,25 @@ pub async fn bind_active_turn<A: Authority, S: AnchorStore>(
 /// receipt persistence. No raw text, reasoning or unverified delta is copied.
 pub struct RecordedPoll {
     pub progress: ReadProgress,
+    /// Replace the previous preview for this run, never append deltas.
+    pub public_text: Vec<PublicMessage>,
     pub usage: UsageView,
     pub evidence: Vec<EvidenceId>,
+}
+
+/// Sanitized assistant text only. Deliberately no Debug.
+#[derive(Serialize)]
+pub struct PublicMessage {
+    pub id: String,
+    pub text: String,
+    pub complete: bool,
+}
+fn public_messages(usage: &LiveUsage) -> Vec<PublicMessage> {
+    usage.public_text().iter().map(|message| PublicMessage {
+        id: message.id().as_str().to_owned(),
+        text: message.body().to_owned(),
+        complete: message.complete(),
+    }).collect()
 }
 
 /// One bounded poll for an already bound session, before the owner applies
@@ -271,7 +288,7 @@ pub async fn poll_recorded<A: Authority, S: AnchorStore>(
     } else if !evidence.is_empty() {
         return Err(Error::ReconciliationRequired);
     }
-    Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence })
+    Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence, public_text: public_messages(&usage) })
 }
 
 /// Metadata receipt for an explicitly reviewed local history copy.
