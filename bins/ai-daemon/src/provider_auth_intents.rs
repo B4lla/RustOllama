@@ -8,7 +8,6 @@ use ai_domain::JobId;
 use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
 use crate::codex_accounts::RegistryReview;
 use crate::canonical_onboarding::{Login,State,Step};
-use std::path::Path;
 const TTL_MS:u64=30_000;
 const STEPS:[wire::Step;9]=[wire::Step::Initialize,wire::Step::CheckAccount,wire::Step::StartLogin,
     wire::Step::OpenBrowser,wire::Step::Poll,wire::Step::Cancel,wire::Step::FinishNative,wire::Step::PublishAccount,wire::Step::Abort];
@@ -103,6 +102,8 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
         Ok(Self{login,queue})
     }
     pub fn pending(&self)->Option<&Intent>{self.queue.pending.as_ref()}
+    pub fn state(&self)->State{self.login.state()}
+    pub fn epoch(&self)->Option<&ai_persistence::ProviderAccountKey>{self.login.epoch()}
     fn allowed(&self)->Vec<wire::Step>{
         STEPS.into_iter().filter(|s|local(*s).is_some_and(|s|self.login.allowed(s))).collect()
     }

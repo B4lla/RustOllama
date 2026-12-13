@@ -12,7 +12,9 @@ use crate::canonical_provider::{self,Review};
 #[derive(Debug)]
 pub enum Error{Store(StoreError),Journal(ai_provider_gateway::codex::profile_journal::Error),
     Provider(canonical_provider::Error),Claude(ai_provider_gateway::claude::manual::authorization::Error),
-    Logout(logout::Error),Mismatch}
+    Logout(logout::Error),Mismatch,
+    Broker(ai_provider_gateway::credential_broker::host::Error),
+    PartialRevocation{broker_fenced:bool,journal_fenced:bool}}
 impl std::fmt::Display for Error{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("native provider authentication lifecycle refused")}
 }
@@ -118,8 +120,8 @@ pub async fn reconnect_codex(db:&Instance,journal:&Journal,store:&mut impl Ancho
 /// Fence canonical admission first, then the native journal. If the second
 /// publication fails the F01 epoch stays revoked. Exact review can reconcile
 /// a still-unpublished native fence, never restore the account to live.
-pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
-    key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)->Result<()>{
+async fn fence_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
+    key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool)->Result<bool>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=owner(db,key).await?;
     journal.require_published(store)?;
@@ -130,9 +132,42 @@ pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl 
         return Err(Error::Mismatch);
     }
     let record=match_codex(db,uid,key,epoch,&v,generation).await?;
+    if !db.is_latest_provider_epoch(uid,epoch).await?{return Err(Error::Mismatch);}
     if record.bound_ms>now||record.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
     if record.revoked_ms.is_none(){db.revoke_provider_account(uid,epoch,now).await?;}
+    Ok(already)
+}
+/// Local native journal fence, retained for the isolated laboratory host.
+pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)->Result<()>{
+    let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
     if !already{journal.commit_revoke(store,now,key,generation,true,evidence)?;}
+    Ok(())
+}
+/// Principal-wide product revocation: exact current epoch first; then
+/// attempt BOTH durable native/broker fences, including supervisor stops.
+/// No rollback to a live account if either publication is uncertain.
+pub async fn revoke_codex_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)
+    ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
+    let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
+    let stops=broker.revoke_account(now,key).await;
+    let native=if already{Ok(())}else{journal.commit_revoke(store,now,key,generation,true,evidence).map(|_|())};
+    match (stops,native){
+        (Ok(stops),Ok(()))=>Ok(stops),
+        (b,n)=>Err(Error::PartialRevocation{broker_fenced:b.is_ok(),journal_fenced:n.is_ok()})
+    }
+}
+/// Read actual anchored central authority without accessing secret bytes.
+/// An allowed result is only a deny-list/availability gate, not evidence
+/// of subscription entitlement or a fresh native login.
+pub async fn check_native_broker<B:ai_provider_gateway::credential_vault::OsStore>(
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,key:&AccountKey,now:u64)->Result<()>{
+    if !matches!(key.provider.as_str(),"codex"|"claude"){return Err(Error::Mismatch);}
+    let inventory=broker.account_inventory(now,key,0).await.map_err(Error::Broker)?;
+    if inventory.account!=*key||inventory.revoked||!inventory.available||broker.dispatch_held(){return Err(Error::Mismatch);}
     Ok(())
 }
 /// Execute the existing dedicated Codex logout child only after BOTH durable
@@ -150,8 +185,21 @@ pub async fn logout_codex(db:&Instance,journal:&mut Journal,store:&mut impl Anch
         return Err(Error::Mismatch);
     }
     let account=match_codex(db,uid,&r.account,epoch,&v,original_generation).await?;
-    if account.revoked_ms.is_none_or(|at|at>now){return Err(Error::Mismatch);}
+    if account.revoked_ms.is_none_or(|at|at>now)||!db.is_latest_provider_epoch(uid,epoch).await?{return Err(Error::Mismatch);}
     Ok(logout::execute_with_cgroup(prepared,journal,store,decoder,host,timeout_ms,group,clock).await?)
+}
+/// Product logout requires a verified principal-wide broker fence as well
+/// as the exact F01/native fences. A held dispatch cannot be ignored.
+pub async fn logout_codex_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    epoch:&ProviderAccountKey,original_generation:u64,prepared:logout::Prepared,
+    decoder:&wire_v2::Decoder,host:&mut impl logout::Host,group:cgroup::Group,
+    timeout_ms:u64,mut clock:impl FnMut()->u64)->Result<EvidenceId>{
+    let now=clock();
+    let inventory=broker.account_inventory(now,&prepared.review().account,0).await.map_err(Error::Broker)?;
+    if !inventory.revoked||broker.dispatch_held(){return Err(Error::Mismatch);}
+    logout_codex(db,journal,store,epoch,original_generation,prepared,decoder,host,group,timeout_ms,clock).await
 }
 /// Claude login is human-driven in its isolated native profile. The existing
 /// Authority must independently verify official login and no extra charge.
@@ -185,10 +233,19 @@ pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&
     let key=&previous.verified.account.key;let uid=owner(db,key).await?;
     if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
     let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(previous)?).await?.ok_or(Error::Mismatch)?;
-    if a.bound_ms>now||a.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
+    if !db.is_latest_provider_epoch(uid,epoch).await?||a.bound_ms>now||a.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
     if a.revoked_ms.is_none(){db.revoke_provider_account(uid,epoch,now).await?;}Ok(())
 }
 
+/// Principal-wide Claude denial and stop signals, not native sign-out.
+/// Local epoch stays revoked if broker persistence fails.
+pub async fn revoke_claude_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&mut Instance,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)
+    ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
+    revoke_claude(db,epoch,previous,now,confirmed).await?;
+    broker.revoke_account(now,&previous.verified.account.key).await.map_err(Error::Broker)
+}
 #[cfg(test)]
 mod tests{
     use super::*;

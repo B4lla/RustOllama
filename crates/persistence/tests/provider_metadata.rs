@@ -295,5 +295,9 @@ async fn native_account_binding_replays_exactly_but_cannot_resurrect()->TestResu
     assert!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,1,proof,108).await.is_err());
     assert!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Claude,1,[8;32],108).await.is_err());
     let next=db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,1,[8;32],108).await?;
-    assert_eq!(next.epoch,2);db.close().await;Ok(())
+    assert_eq!(next.epoch,2);
+    assert!(!db.is_latest_provider_epoch(UID,&k).await?);
+    assert!(db.is_latest_provider_epoch(UID,&next).await?);
+    assert!(!db.is_latest_provider_epoch(UID,&ProviderAccountKey{id:"missing".into(),epoch:1}).await?);
+    db.close().await;Ok(())
 }
