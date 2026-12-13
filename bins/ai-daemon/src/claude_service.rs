@@ -1,7 +1,8 @@
 //! Local human-only Claude control service. Selection, storage leases,
 //! native lifecycle and actual Linux IPC are composed in one owner.
 //! No default login, authority, platform, remote/model route or auto-start.
-use ai_persistence::{Instance,StoreError};
+use ai_persistence::{BillingKind,Instance,ProviderAccountKey,ProviderKind,StoreError};
+use serde::Serialize;
 use ai_domain::SessionId;
 use ai_provider_gateway::{credential_broker::host as credentials,credential_vault::OsStore};
 use crate::claude_accounts;
@@ -38,6 +39,7 @@ pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Adm
     endpoint:Endpoint<NativeHost<P,A>,B,C>,
     instance:Instance,
     stopping:bool,
+    local_session:Option<SessionId>,
 }
 impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Service<P,A,B,C>{
     /// Explicit activation; the caller must supply independently authenticated
@@ -68,7 +70,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         // pending reservations; never select a new account during recovery.
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
             .map_err(Error::Catalog)?;
-        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission)
+        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission,None)
     }
     /// Product-oriented entry point: require the exact canonical logical
     /// session and registered native login generation before binding IPC.
@@ -91,10 +93,11 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let mut selection=claude_accounts::select_registered(&instance,uid,session,credentials,selection,
             ||platform.now_ms()).await.map_err(Error::Canonical)?;
         selection.bind_local_session(session.clone(),request.epoch.clone()).map_err(Error::Catalog)?;
-        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission)
+        Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission,Some(session.clone()))
     }
     fn finish_open(dir:&Path,instance:Instance,epoch:EpochId,selection:catalog::Selection<A>,
-        platform:P,observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
+        platform:P,observer:Box<dyn config_review::Observer>,broker:B,admission:C,
+        local_session:Option<SessionId>)->Result<Self,Error>{
         let before=platform.now_ms();
         let dispatcher=selection.into_dispatcher(platform,observer,epoch.clone())
             .map_err(Error::Dispatch)?;
@@ -106,10 +109,19 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         // cannot leave an externally reachable half-configured service.
         let listener=Listener::bind(&dir).map_err(Error::Endpoint)?;
         let endpoint=Endpoint::new(listener,worker,admission);
-        Ok(Self{endpoint,instance,stopping:false})
+        Ok(Self{endpoint,instance,stopping:false,local_session})
     }
     pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
     pub fn stopping(&self)->bool{self.stopping}
+    /// Trusted owner view, not a wire response or a terminal grant.
+    pub fn lifecycle_view(&self)->LifecycleView{
+        let s=self.endpoint.owner_status();
+        LifecycleView{session:self.local_session.as_ref().map(|id|id.as_str().to_owned()),
+            stage:stage_label(s.stage),sampled_at_ms:s.sampled_at_ms,
+            controller_session:s.has_controller_session,recovery_required:s.recovery_required,
+            direct_child_exited:s.direct_child_exited,quiescent:self.quiescent(),
+            stopping:self.stopping,can_reselect:self.stopping&&self.quiescent()&&s.can_reselect}
+    }
     /// Trusted local UI event only, not a daemon IPC or tool action.
     /// Broker authenticates the exact physical gesture and session.
     pub fn local_terminal(&mut self,key:&control::SessionKey,sequence:u64,
@@ -195,12 +207,32 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
     }
 }
 
+#[derive(Debug,Serialize)]
+pub struct LifecycleView {
+    pub session:Option<String>,
+    pub stage:&'static str,
+    pub sampled_at_ms:u64,
+    pub controller_session:bool,
+    pub recovery_required:bool,
+    pub direct_child_exited:bool,
+    pub quiescent:bool,
+    pub stopping:bool,
+    pub can_reselect:bool,
+}
+fn stage_label(stage:control::Stage)->&'static str{
+    use control::Stage::*;
+    match stage{
+        Idle=>"idle",Review=>"review",Preparing=>"preparing",Suspended=>"suspended",
+        Interactive=>"interactive",Stopping=>"stopping",Uncertain=>"uncertain",RecoveryRequired=>"recovery_required",
+    }
+}
 /// Separate offline startup recovery owner. It does not construct a selected
 /// dispatcher or bind a listener, and does not require the old account to
 /// be logged in. Native release must still be independently established.
 pub struct RecoveryService<P:Platform>{
     recovery:ai_provider_gateway::claude::manual::recovery::Recovery<P>,
     instance:Instance,
+    uid:u32,
 }
 #[derive(Debug)]
 pub enum RecoveryError{
@@ -217,19 +249,43 @@ impl<P:Platform> RecoveryService<P>{
         let journal=Journal::open(&dir).map_err(RecoveryError::Journal)?;
         let recovery=ai_provider_gateway::claude::manual::recovery::Recovery::open(
             journal,&owner,epoch,platform).map_err(RecoveryError::Native)?;
-        Ok(Self{recovery,instance})
+        Ok(Self{recovery,instance,uid})
     }
     pub fn status(&self)->ai_provider_gateway::claude::manual::recovery::Status{self.recovery.status()}
+    /// Correlation is diagnostic. Revocation, closed sessions and catalogue
+    /// absence never prevent privileged physical cleanup.
+    pub async fn correlation(&self)->Result<Option<RecoveryCorrelation>,RecoveryError>{
+        let Some(c)=self.recovery.correlation()else{return Ok(None);};
+        let account=ProviderAccountKey{id:c.account.account.as_str().into(),epoch:c.local.account_epoch};
+        let saved=self.instance.provider_account(self.uid,&account).await.map_err(RecoveryError::Store)?;
+        let live=self.instance.browser_session_scope(self.uid,&c.local.session).await.map_err(RecoveryError::Store)?;
+        let account_matches=saved.as_ref().is_some_and(|s|s.provider==ProviderKind::Claude&&s.billing==BillingKind::Subscription);
+        let scope_matches=live.as_ref().is_some_and(|s|s.owner==c.scope.owner&&s.workspace==c.scope.workspace
+            &&Some(&s.project)==c.scope.project.as_ref()&&s.conversation==c.scope.conversation);
+        Ok(Some(RecoveryCorrelation{session:c.local.session.as_str().into(),account:account.id,
+            account_epoch:account.epoch,account_matches,account_revoked:saved.is_some_and(|s|s.revoked_ms.is_some()),
+            live_scope_matches:scope_matches,recovery_required:self.status().recovery_required}))
+    }
     pub fn reconcile(&mut self)->Result<(),RecoveryError>{
         self.recovery.reconcile().map_err(RecoveryError::Native)
     }
     pub async fn close(self)->Result<(),Self>{
         if !self.recovery.resolved(){return Err(self);}
-        let Self{recovery,instance}=self;
+        let Self{recovery,instance,..}=self;
         drop(recovery);instance.close().await;Ok(())
     }
 }
 
+#[derive(Debug,Serialize)]
+pub struct RecoveryCorrelation{
+    pub session:String,
+    pub account:String,
+    pub account_epoch:u64,
+    pub account_matches:bool,
+    pub account_revoked:bool,
+    pub live_scope_matches:bool,
+    pub recovery_required:bool,
+}
 /// Explicit offline socket cleanup. It is intentionally forbidden while
 /// a native reservation is pending, even if the old socket is unreachable.
 pub async fn remove_stale_socket(dir:&Path)->Result<bool,Error>{

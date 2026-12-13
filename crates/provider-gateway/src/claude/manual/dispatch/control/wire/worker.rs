@@ -117,6 +117,7 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
         Self{control,authority,peer:None,seen:Vec::new(),shutdown:false}
     }
     pub fn connected(&self)->bool{self.peer.is_some()}
+    pub fn owner_status(&self)->super::super::OwnerStatus{self.control.owner_status()}
     /// Release is not inferred from a closed socket or from stop acceptance.
     pub fn quiescent(&self)->bool{
         self.peer.is_none()&&self.control.session.is_none()&&self.control.dispatcher.can_reselect()

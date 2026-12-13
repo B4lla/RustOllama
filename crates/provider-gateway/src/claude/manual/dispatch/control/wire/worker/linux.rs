@@ -115,6 +115,7 @@ impl<H:Host,A:Authority,B:Admission> Endpoint<H,A,B>{
         Self{listener:Some(listener),worker,broker}
     }
     pub fn quiescent(&self)->bool{self.worker.quiescent()}
+    pub fn owner_status(&self)->crate::claude::manual::dispatch::control::OwnerStatus{self.worker.owner_status()}
     /// Only the trusted daemon owner may reconcile before accepting peers.
     pub fn recover(&mut self)->Result<(),Error>{self.worker.recover().map_err(Error::Worker)}
     pub fn tick(&mut self)->Result<Progress,Error>{

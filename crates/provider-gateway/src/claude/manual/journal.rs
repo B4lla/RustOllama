@@ -455,3 +455,67 @@ impl<'a> CustodyJournal<'a> {
         self.journal.record_group_removed(self.review)
     }
 }
+
+#[cfg(test)]
+mod local_session_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{AccountSnapshot,AccountState,Billing};
+    use crate::claude::manual::{AttemptId,Target,Verified};
+    use ai_domain::{ConversationId,EvidenceId,OwnerId,ProjectId,WorkspaceId};
+    fn review()->Review{
+        let owner=OwnerId::parse("owner").unwrap();
+        let base=if cfg!(windows){PathBuf::from("C:\\fixture")}else{PathBuf::from("/fixture")};
+        let e=|s:&str|EvidenceId::parse(s).unwrap();
+        Review{epoch:EpochId::parse("epoch").unwrap(),attempt:AttemptId::parse("attempt").unwrap(),
+            serial:1,expires_at_ms:30,verified:Verified{
+            target:Target::new(base.join("claude"),base.join("workspace"),"fixture".into(),[1;32],[2;32]).unwrap(),
+            account:AccountSnapshot{key:AccountKey{owner:owner.clone(),provider:crate::ProviderId::parse("claude").unwrap(),
+                account:crate::AccountId::parse("account").unwrap()},scope:Scope{owner,
+                workspace:WorkspaceId::parse("workspace").unwrap(),project:Some(ProjectId::parse("project").unwrap()),
+                conversation:ConversationId::parse("chat").unwrap()},state:AccountState::Active,
+                billing:Billing::Subscription,valid_until_ms:100},
+            official_binary:e("binary"),permitted_interactive_use:e("terms"),subscription_no_extra_charge:e("billing"),
+            effective_config_review:e("config"),workspace_review:e("workspace"),observed_at_ms:1,valid_until_ms:80}}
+    }
+    fn local(id:&str)->LocalSession{
+        LocalSession{session:SessionId::parse(id).unwrap(),account_epoch:1}
+    }
+    fn root()->tempfile::TempDir{
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        d
+    }
+    #[test]
+    fn legacy_record_keeps_encoding_and_v3_round_trips(){
+        let r=review();
+        let v2=record::encode(&r).unwrap();
+        assert_eq!(record::decode_bound(&v2).unwrap(),(r.clone(),None));
+        let v3=record::encode_bound(&r,Some(&local("s"))).unwrap();
+        assert_eq!(record::decode_bound(&v3).unwrap(),(r.clone(),Some(local("s"))));
+        assert_eq!(marker_digest(&v2,&r).unwrap(),review_digest(&r));
+        assert_ne!(marker_digest(&v2,&r).unwrap(),marker_digest(&v3,&r).unwrap());
+        assert_ne!(marker_digest(&v3,&r).unwrap(),
+            marker_digest(&record::encode_bound(&r,Some(&local("other"))).unwrap(),&r).unwrap());
+    }
+    #[test]
+    fn bound_marker_survives_restart_and_receipts_reject_foreign_local_session(){
+        let dir=root();let root=fs::canonicalize(dir.path()).unwrap();
+        let r=review();let mut j=Journal::open(&root).unwrap();
+        j.bind_local_session(local("s"),r.epoch.clone(),r.verified.account.key.clone(),
+            r.verified.account.scope.clone()).unwrap();
+        let mut other=r.clone();other.epoch=EpochId::parse("other").unwrap();
+        assert_eq!(j.reserve(&other),Err(Error::Correlation));
+        j.reserve(&r).unwrap();j.record_stop(&r).unwrap();
+        assert_eq!(j.saved_local_session().unwrap(),Some(local("s")));
+        drop(j);
+        let j=Journal::open(&root).unwrap();
+        assert!(j.pending().unwrap());assert!(j.lifecycle(&r).unwrap().stop_requested);
+        assert_eq!(j.saved_local_session().unwrap(),Some(local("s")));
+        fs::write(root.join("claude-manual.pending"),record::encode_bound(&r,Some(&local("other"))).unwrap()).unwrap();
+        assert_eq!(j.pending(),Err(Error::Corrupt));
+    }
+}

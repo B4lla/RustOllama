@@ -53,3 +53,18 @@ introduced. The existing reservation remains until physical release;
 this is recovery correlation, not an archived transcript or successful
 provider turn. The local filesystem journal is cooperative and the
 existing native host remains responsible for actual physical authority.
+
+## Owner lifecycle and recovery
+
+The native controller now exposes a host-only sampled lifecycle projection
+without a connected peer or input grant. The daemon associates it with the
+selected canonical session and reports idle/review/preparing/suspended/
+interactive/stopping/uncertain/recovery-required distinctly. Account
+reselection is reported only after shutdown admission and full quiescence.
+Startup recovery reads the V3 reservation correlation and checks the
+historical account and current canonical project/session separately;
+missing/closed/revoked records are diagnostic, never a reason to block
+privileged cleanup or adopt the old process. This view does not expose
+PIDs, paths, evidence, raw native IDs or credentials. Regression tests
+cover legacy encoding, local correlation after restart, epoch mismatches
+and lifecycle receipt substitution. No tests/build/CI were executed.
