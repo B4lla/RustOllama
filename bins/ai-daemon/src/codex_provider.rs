@@ -2,7 +2,7 @@
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
 use ai_domain::{EvidenceId, Observation, RunId, SessionId};
-use ai_persistence::{BillingKind, CapabilityRecord, Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
+use ai_persistence::{BillingKind, CapabilityRecord, HistoryDraft, Instance, MessageRole, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
 use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage}};
@@ -272,6 +272,48 @@ pub async fn poll_recorded<A: Authority, S: AnchorStore>(
         return Err(Error::ReconciliationRequired);
     }
     Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence })
+}
+
+/// Copy only the complete independently reviewed native history revision.
+    /// No raw reasoning/tool output, no provider replay, no implicit import
+    /// or transfer to a different account. Preserve deterministic message IDs.
+#[derive(Debug, Serialize)]
+pub struct ImportedHistory {
+    pub messages: usize,
+    pub omitted: usize,
+    pub last_sequence: Option<u64>,
+}
+pub async fn import_reviewed_history<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<ImportedHistory, Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    let now = clock();
+    let route = run.review_text_route(now, decoder)?;
+    if &route != usage.route() { return Err(Error::Binding); }
+    let (review, batch) = run.history_text(now).ok_or(Error::Busy)?;
+    if review.local_session != expected.session || &review.lease != route.lease()
+        || &review.connection != route.connection() || &review.binding != &route.segment().thread
+        || &review.native != route.native() || !review.confirmed_local_copy {
+        return Err(Error::Binding);
+    }
+    let expires = review.expires_ms.min(route.lease().deadline_ms);
+    let entries: Vec<_> = batch.messages().iter().map(|message| HistoryDraft {
+        id: &message.id, role: match message.role {
+            pg::codex::wire_v2::history_text::Role::User => MessageRole::User,
+            pg::codex::wire_v2::history_text::Role::Assistant => MessageRole::Assistant,
+        }, body: message.body(),
+    }).collect();
+    let omitted = batch.omitted_messages();
+    let at = clock();
+    if at < now || at >= expires { return Err(Error::Binding); }
+    let sequences = tokio::time::timeout(std::time::Duration::from_millis(expires - at),
+        db.append_provider_history(uid, &expected.session, &route.binding().selection().scope.conversation,
+            &expected.account, expected.capability_revision, route.native().as_str(), &entries, at)
+    ).await.map_err(|_| Error::ReconciliationRequired)??;
+    let final_now = clock();
+    if final_now < at || final_now >= expires { return Err(Error::ReconciliationRequired); }
+    Ok(ImportedHistory { messages: sequences.len(), omitted, last_sequence: sequences.last().copied() })
 }
 
 /// Returns redacted observations without network traffic or secret references.

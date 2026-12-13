@@ -44,3 +44,17 @@ I/O or persistence requires reconciliation, not automatic replay. Quota
 refresh is unavailable after terminal. Receipts are in memory until the
 canonical write succeeds; a crash before that write still needs recovery.
 No text stream or durable terminal event producer is connected here.
+
+## Reviewed native history to F01
+
+The daemon imports a complete, explicitly approved and sanitized history
+batch from the existing pinned history-text reader. It checks the exact
+lease, session, connection, native thread, binding and expiry. F01 verifies
+live project/session and immutable account/capability/thread binding inside
+one transaction, with at most 1024 messages/4 MiB, distinct deterministic
+IDs, monotonic receipt order and exact replay. A conflict rolls back the
+whole batch. Import time is used for local timestamps, not untrusted vendor
+timestamps. It does not import reasoning, tools, images or unreviewed
+content, nor deduplicate independent local messages by body. This is
+explicit history import, not live text streaming. Physical authority,
+IPC and UI still need to be connected. Tests written, not run.

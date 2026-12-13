@@ -1,7 +1,9 @@
 //! Offline fixture history. UID must come from the trusted local caller, not a model
 //! or wire request. No provider, IPC, or secret storage is authorized here.
 use crate::{Instance, Result, StoreError};
-use ai_domain::{ConversationId, MessageId};
+use ai_domain::{ConversationId, MessageId, SessionId};
+use crate::{ProviderAccountKey, ProviderKind, ProviderSessionState};
+use std::collections::BTreeSet;
 
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
@@ -46,6 +48,12 @@ pub struct HistoryMessage {
     pub body: String,
     pub created_ms: u64,
 }
+/// Reviewed local copy only. No Debug to avoid logging the message body.
+pub struct HistoryDraft<'a> {
+    pub id: &'a MessageId,
+    pub role: MessageRole,
+    pub body: &'a str,
+}
 fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| StoreError::IntegerRange)
 }
@@ -63,6 +71,28 @@ fn page(limit: u32) -> Result<i64> {
         return Err(StoreError::InvalidHistory);
     }
     Ok(i64::from(limit))
+}
+async fn append_on(conn: &mut sqlx::SqliteConnection, uid: u32, chat: &ConversationId,
+    id: &MessageId, role: MessageRole, body: &str, now: u64,
+) -> Result<u64> {
+        let appended: Option<i64> =
+            sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(id.as_str())
+                .bind(role.as_str())
+                .bind(body)
+                .bind(integer(now)?)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let seq = match appended {
+            Some(seq) => seq,
+            None => sqlx::query_scalar(include_str!("../queries/replay_message_receipt.sql"))
+                .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body)
+                .fetch_optional(&mut *conn).await?.ok_or(StoreError::HistoryUnavailable)?,
+        };
+        let seq = unsigned(seq)?;
+    Ok(seq)
 }
 impl Instance {
     pub async fn create_conversation(
@@ -114,26 +144,56 @@ impl Instance {
             return Err(StoreError::InvalidHistory);
         }
         let mut tx = self.pool.begin().await?;
-        let appended: Option<i64> =
-            sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
-                .bind(i64::from(uid))
-                .bind(chat.as_str())
-                .bind(id.as_str())
-                .bind(role.as_str())
-                .bind(body)
-                .bind(integer(now)?)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let seq = match appended {
-            Some(seq) => seq,
-            None => sqlx::query_scalar(include_str!("../queries/replay_message_receipt.sql"))
-                .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body)
-                .fetch_optional(&mut *tx).await?.ok_or(StoreError::HistoryUnavailable)?,
-        };
-        let seq = unsigned(seq)?;
+        let seq = append_on(&mut tx, uid, chat, id, role, body, now).await?;
         tx.commit().await?;
         Ok(seq)
     }
+    /// Atomically append a bounded reviewed native history batch for the
+    /// exact active canonical project/session binding. A failed item,
+    /// mismatched receipt or order rolls back the entire batch.
+    /// The caller still owns provider authentication and text review.
+    pub async fn append_provider_history(
+        &mut self, uid: u32, session: &SessionId, chat: &ConversationId,
+        account: &ProviderAccountKey, revision: u64, native: &str,
+        entries: &[HistoryDraft<'_>], now: u64,
+    ) -> Result<Vec<u64>> {
+        if entries.len() > 1024 { return Err(StoreError::InvalidHistory); }
+        let mut ids = BTreeSet::new();
+        let mut bytes = 0usize;
+        for entry in entries {
+            bytes = bytes.checked_add(entry.body.len()).ok_or(StoreError::InvalidHistory)?;
+            if entry.body.is_empty() || entry.body.len() > MAX_MESSAGE_BYTES
+                || entry.body.contains('\0') || bytes > 4 * 1024 * 1024
+                || !ids.insert(entry.id.as_str()) {
+                return Err(StoreError::InvalidHistory);
+            }
+        }
+        let mut tx = self.pool.begin().await?;
+        let scope: Option<(String, String, String, String)> =
+            sqlx::query_as(include_str!("../queries/browser_session_scope.sql"))
+                .bind(i64::from(uid)).bind(session.as_str()).fetch_optional(&mut *tx).await?;
+        if scope.as_ref().is_none_or(|(_, c, _, _)| c != chat.as_str()) {
+            return Err(StoreError::InvalidScope);
+        }
+        let saved = crate::provider_sessions::inspect_on(&mut tx, uid, session, now).await?
+            .ok_or(StoreError::ProviderTransition)?;
+        if saved.state != ProviderSessionState::Saved || saved.provider != ProviderKind::Codex
+            || &saved.binding.account != account || saved.binding.capability_revision != revision
+            || saved.binding.thread_ref != native {
+            return Err(StoreError::ProviderTransition);
+        }
+        let mut sequences = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let seq = append_on(&mut tx, uid, chat, entry.id, entry.role, entry.body, now).await?;
+            if sequences.last().is_some_and(|last| *last >= seq) {
+                return Err(StoreError::InvalidHistory);
+            }
+            sequences.push(seq);
+        }
+        tx.commit().await?;
+        Ok(sequences)
+    }
+
     pub async fn list_conversations(
         &self,
         uid: u32,

@@ -173,3 +173,34 @@ async fn turn_receipt_exact_scope_account_and_capability() -> TestResult {
     assert!(db.matches_provider_turn(UID+1,&session,&run,&k,1,"turn").await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_history_batch_is_atomic_scoped_and_exactly_replayable() -> TestResult {
+    use ai_domain::{MessageId,ProjectId};
+    let (_dir,mut db)=fixture().await?;
+    let chat=ConversationId::parse("chat")?;
+    let workspace=WorkspaceId::parse("w")?;
+    let project=ProjectId::parse("p")?;
+    db.create_project(UID,&project,&workspace).await?;
+    db.bind_conversation_project(UID,&chat,&project).await?;
+    let session=SessionId::parse("s")?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",107).await?;
+    let first=MessageId::parse("first")?;
+    let second=MessageId::parse("second")?;
+    let third=MessageId::parse("third")?;
+    let batch=[HistoryDraft{id:&first,role:MessageRole::User,body:"Hola"},
+        HistoryDraft{id:&second,role:MessageRole::Assistant,body:"Respuesta"}];
+    assert!(db.append_provider_history(UID+1,&session,&chat,&k,1,"native",&batch,108).await.is_err());
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"different",&batch,108).await.is_err());
+    assert_eq!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,108).await?,vec![1,2]);
+    assert_eq!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,109).await?,vec![1,2]);
+    let conflict=[HistoryDraft{id:&third,role:MessageRole::Assistant,body:"new"},
+        HistoryDraft{id:&second,role:MessageRole::Assistant,body:"changed"}];
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&conflict,110).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
+    db.revoke_provider_account(UID,&k,111).await?;
+    assert!(db.append_provider_history(UID,&session,&chat,&k,1,"native",&batch,112).await.is_err());
+    db.close().await;Ok(())
+}
