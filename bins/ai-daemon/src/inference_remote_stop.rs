@@ -2,14 +2,15 @@
 //! automatic connection, launch, remote absence proof or resource release.
 use crate::inference_transport::{self, AbsenceProgress, DaemonTransport, Recovery, StopAdapter};
 use ai_node_agent::transport_monitor::Clock;
-use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route, Server};
+use ai_ipc::credential_result::{inference_stop::{Scope, Offer, OfferTarget, OfferPurpose}, Client, Error as WireError, Hash, Route, Server};
 use ai_node_agent::{control::Session, credential_pairing::{self, Registry, State}};
 use ai_runtime_llamacpp::{
     rpc_journal::DispatchUnconfirmed,
     rpc_supervisor::{Absence, Intent, Participant},
 };
 use ai_node_agent::inference_stop::{stop_intent, mappings::{self, Mapping, Store}};
-use std::path::Path;
+use std::{path::Path, collections::BTreeMap, time::Duration};
+use tokio::time::Instant;
 use tokio::net::TcpStream;
 
 const MAX_STOPS: usize = 384;
@@ -44,19 +45,20 @@ pub struct RemoteStops {
     max: usize,
     store: Option<Store>,
     receipt_challenges: std::collections::BTreeSet<Hash>,
+    offered: BTreeMap<Hash, (Offer, Instant)>,
 }
 
 impl RemoteStops {
     pub fn new(max: usize) -> Result<Self, Error> {
         if max == 0 || max > MAX_STOPS { return Err(Error::Capacity); }
-        Ok(Self { entries: Vec::new(), max, store: None, receipt_challenges: Default::default() })
+        Ok(Self { entries: Vec::new(), max, store: None, receipt_challenges: Default::default(), offered: Default::default() })
     }
 
     /// Explicit new durable mapping store; no fallback if recovery fails.
     pub fn provision(root: &Path, registry: &Registry, max: usize, confirmed: bool) -> Result<Self, Error> {
         let store = Store::provision(root, registry.installation(), registry.coordinator_pin(), max, confirmed)
             .map_err(Error::Storage)?;
-        Ok(Self { entries: Vec::new(), max, store: Some(store), receipt_challenges: Default::default() })
+        Ok(Self { entries: Vec::new(), max, store: Some(store), receipt_challenges: Default::default(), offered: Default::default() })
     }
 
     /// Restore routing tombstones only. All entries remain non-pending
@@ -73,7 +75,7 @@ impl RemoteStops {
             entries.push(Entry { intent: stop_intent(mapping.participant), node: mapping.node,
                 pin: mapping.pin, pending: false, acknowledged: false });
         }
-        Ok(Self { entries, max: store.max(), store: Some(store), receipt_challenges: Default::default() })
+        Ok(Self { entries, max: store.max(), store: Some(store), receipt_challenges: Default::default(), offered: Default::default() })
     }
 
     pub fn register(
@@ -123,6 +125,68 @@ impl RemoteStops {
         Ok(())
     }
 
+    fn challenge_available(&self, challenge: Hash, intent: Intent, purpose: OfferPurpose) -> Result<bool, Error> {
+        if let Some((offer, until)) = self.offered.get(&challenge) {
+            return Ok(Instant::now() < *until && offer.target.purpose == purpose
+                && offer.target.attempt == attempt(intent)?);
+        }
+        Ok(!self.challenge_used(challenge)?)
+    }
+
+    fn consume_operation(&mut self, scope: Scope, purpose: OfferPurpose, timeout_ms: u64) -> Result<u64, Error> {
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        if let Some((offer, until)) = self.offered.remove(&scope.challenge) {
+            if offer.scope() != scope || offer.target.purpose != purpose { return Err(Error::Binding); }
+            let remaining = u64::try_from(until.saturating_duration_since(Instant::now()).as_millis())
+                .map_err(|_| Error::Binding)?;
+            if remaining == 0 { return Err(Error::Binding); }
+            return Ok(timeout_ms.min(remaining));
+        }
+        self.consume_challenge(scope.challenge)?;
+        Ok(timeout_ms)
+    }
+
+    /// Generate and reserve a fresh challenge before delivering it to a
+    /// worker. Only successful authenticated offer ACK creates an in-memory
+    /// operation permit. Crash, timeout, lost ACK and cancellation burn it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn offer_challenge(
+        &mut self, registry: &Registry, participant: Participant, purpose: OfferPurpose,
+        server: &Server, socket: TcpStream, route: Route, ttl_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<Scope, Error> {
+        if self.store.is_none() || ttl_ms == 0 || ttl_ms > 10_000 { return Err(Error::Binding); }
+        let started = Instant::now();
+        self.offered.retain(|_, (_, until)| *until > started);
+        if self.offered.len() >= MAX_STOPS { return Err(Error::Capacity); }
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        let challenge = mappings::fresh_challenge().map_err(Error::Storage)?;
+        let intent = stop_intent(participant);
+        let scope = match purpose {
+            OfferPurpose::Ready => {
+                transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
+                self.ready_scope(registry, participant, challenge, now)?
+            }
+            OfferPurpose::Stop => self.scope(registry, intent, challenge)?,
+            OfferPurpose::Absence => self.absence_scope(registry, intent, challenge)?,
+        };
+        let ttl_ms = if purpose == OfferPurpose::Ready {
+            let session = Session { peer: scope.worker_pin, epoch: scope.epoch };
+            let deadline = registry.verified_deadline(scope.node, session, now).map_err(Error::Pairing)?
+                .min(participant.expires_at);
+            ttl_ms.min(deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?)
+        } else { ttl_ms };
+        let offer = Offer { target: OfferTarget { coordinator_pin: scope.coordinator_pin,
+            worker_pin: scope.worker_pin, node: scope.node, epoch: scope.epoch,
+            attempt: scope.attempt, purpose }, challenge, ttl_ms };
+        self.consume_challenge(challenge)?;
+        let until = started + Duration::from_millis(ttl_ms);
+        server.send_inference_offer(socket, route, offer, ttl_ms).await.map_err(Error::Wire)?;
+        if Instant::now() >= until { return Err(Error::Binding); }
+        self.offered.insert(challenge, (offer, until));
+        Ok(scope)
+    }
+
     fn owns_fence(&self, intent: Intent) -> bool {
         let Intent::Stop { fence, .. } = intent else { return false; };
         self.entries.iter().any(|e| matches!(e.intent, Intent::Stop { fence: expected, .. } if expected == fence))
@@ -146,7 +210,7 @@ impl RemoteStops {
         // but never on a different epoch or a fully revoked identity.
         if identity.pin != entry.pin || identity.epoch != fence.peer_epoch
             || !matches!(identity.state, State::Active | State::Suspended | State::Revoking)
-            || challenge == [0; 32] || self.challenge_used(challenge)?
+            || challenge == [0; 32] || !self.challenge_available(challenge, intent, OfferPurpose::Stop)?
         {
             return Err(Error::Binding);
         }
@@ -160,7 +224,8 @@ impl RemoteStops {
     /// participant on a currently verified active pairing epoch.
     pub fn ready_scope(&self, registry: &Registry, participant: Participant, challenge: Hash, now: u64)
         -> Result<Scope, Error> {
-        if now >= participant.expires_at || challenge == [0;32] || self.challenge_used(challenge)?
+        if now >= participant.expires_at || challenge == [0;32]
+            || !self.challenge_available(challenge, stop_intent(participant), OfferPurpose::Ready)?
             || self.store.as_ref().is_none_or(|s| !s.matches(registry.installation(), registry.coordinator_pin()))
         { return Err(Error::Binding); }
         let intent = stop_intent(participant);
@@ -187,11 +252,11 @@ impl RemoteStops {
         let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
         transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
         let scope = self.ready_scope(registry, participant, challenge, now)?;
-        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
         let deadline = registry.verified_deadline(scope.node, Session { peer: scope.worker_pin, epoch: scope.epoch }, now)
             .map_err(Error::Pairing)?.min(participant.expires_at);
         let remaining = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
         if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        if self.offered.contains_key(&challenge) { return Err(Error::Binding); }
         self.consume_challenge(challenge)?;
         let evidence = server.receive_inference_ready(socket, route, scope, timeout_ms.min(remaining))
             .await.map_err(Error::Wire)?;
@@ -219,7 +284,6 @@ impl RemoteStops {
         let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
         transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
         let scope = self.ready_scope(registry, participant, challenge, now)?;
-        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
         let session = Session { peer: scope.worker_pin, epoch: scope.epoch };
         let deadline = registry.verified_deadline(scope.node, session, now)
             .map_err(Error::Pairing)?.min(participant.expires_at);
@@ -231,9 +295,9 @@ impl RemoteStops {
             (None, None) => None,
             _ => return Err(Error::Binding),
         };
-        self.consume_challenge(challenge)?;
+        let timeout_ms = self.consume_operation(scope, OfferPurpose::Ready, timeout_ms.min(remaining))?;
         let mut failure = None;
-        let result = server.commit_inference_ready(socket, route, scope, timeout_ms.min(remaining), |evidence| {
+        let result = server.commit_inference_ready(socket, route, scope, timeout_ms, |evidence| {
             let commit = (|| -> Result<(), Error> {
                 let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
                 registry.verified_deadline(scope.node, session, now).map_err(Error::Pairing)?;
@@ -279,7 +343,7 @@ impl RemoteStops {
         let Intent::Stop { fence, .. } = intent else { return Err(Error::Binding); };
         if identity.pin != entry.pin || identity.epoch != fence.peer_epoch
             || !matches!(identity.state, State::Active | State::Suspended | State::Revoking)
-            || challenge == [0; 32] || self.challenge_used(challenge)?
+            || challenge == [0; 32] || !self.challenge_available(challenge, intent, OfferPurpose::Absence)?
         {
             return Err(Error::Binding);
         }
@@ -292,9 +356,8 @@ impl RemoteStops {
         server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<Absence, Error> {
         let scope = self.absence_scope(registry, intent, challenge)?;
-        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
         // Consume before await; never reuse an ambiguous network attempt.
-        self.consume_challenge(challenge)?;
+        let timeout_ms = self.consume_operation(scope, OfferPurpose::Absence, timeout_ms)?;
         let evidence = server.receive_inference_absence(socket, route, scope, timeout_ms)
             .await.map_err(Error::Wire)?;
         ai_node_agent::inference_stop::absence_from_evidence(intent, evidence).map_err(Error::Wire)
@@ -333,7 +396,7 @@ impl RemoteStops {
         server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
         let scope = self.scope(registry, intent, challenge)?;
-        self.consume_challenge(challenge)?;
+        let timeout_ms = self.consume_operation(scope, OfferPurpose::Stop, timeout_ms)?;
         server.send_inference_stop(socket, route, scope, timeout_ms).await.map_err(Error::Wire)?;
         let entry = self.entries.iter_mut().find(|e| e.intent == intent).ok_or(Error::Binding)?;
         entry.acknowledged = true;

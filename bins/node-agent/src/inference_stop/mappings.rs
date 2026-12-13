@@ -116,6 +116,14 @@ fn write(root: &Path, uid: u32, saved: &Saved, initial: bool) -> Result<(), Erro
     Ok(())
 }
 
+/// Use the OS CSPRNG; no fallback to time, counter or peer-provided data.
+pub fn fresh_challenge() -> Result<Hash, Error> {
+    let mut challenge = [0;32];
+    getrandom::fill(&mut challenge).map_err(|_| Error::Binding)?;
+    if challenge == [0;32] { return Err(Error::Binding); }
+    Ok(challenge)
+}
+
 pub struct Store {
     root: PathBuf,
     uid: u32,

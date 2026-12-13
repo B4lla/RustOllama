@@ -534,3 +534,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 tombstones coordinator durables compartidos Stop/Ready/ausencia antes de I/O y estado AwaitingCommit fail-closed ante cancelación del future. Pendiente generación y distribución de scopes autenticados F01, compaction y pruebas físicas.
 
 - [x] F23 wire mTLS de oferta de challenge Stop/Ready/Absence con scope exacto, TTL acotado y callback durable previo a ACK; pendiente conexión a propietarios y sockets F01.
+
+- [x] F23 generación CSPRNG y oferta autenticada con tombstones previos a I/O/ACK en coordinador y worker; permisos volátiles one-shot por propósito/TTL para Stop/Ready/Absence. Pendiente loop/listener F01 y validación física.

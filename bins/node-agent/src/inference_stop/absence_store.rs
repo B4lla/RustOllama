@@ -439,6 +439,12 @@ impl Store {
         self.remember_challenge(scope.challenge)
     }
 
+    /// An authenticated offer of an already stored absence reserves the
+    /// same tombstone namespace as live Stop/Ready offers.
+    pub(super) fn remember_absence_offer(&mut self, scope: Scope, participant: Participant) -> Result<(), Error> {
+        self.consume_challenge(scope, participant).map(|_| ())
+    }
+
     fn remember_challenge(&mut self, challenge: Hash) -> Result<(), Error> {
         if self.saved.challenges.contains(&challenge) { return Err(Error::Conflict); }
         if self.saved.challenges.len() >= MAX_CHALLENGES { return Err(Error::Capacity); }

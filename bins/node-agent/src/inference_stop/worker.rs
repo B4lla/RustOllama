@@ -8,7 +8,7 @@ use super::{
     readiness::{self, ListenerObservation, RuntimeIdentity},
     stop_intent, StopBook,
 };
-use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route};
+use ai_ipc::credential_result::{inference_stop::{Scope, Offer, OfferTarget, OfferPurpose}, Client, Error as WireError, Hash, Route};
 use ai_runtime_llamacpp::{
     rpc_route_ledger::LocalGrantClosed,
     rpc_supervisor::{Absence, Intent, Participant},
@@ -90,13 +90,15 @@ pub struct Worker {
     now: u64,
     recovering: bool,
     sealed: bool,
+    identity: Identity,
+    offered: Option<(Offer, time::Instant)>,
 }
 impl Worker {
     fn build(store: Store, identity: Identity, epoch: u64, now: u64, recovering: bool)
         -> Result<Self, Error> {
         let stops = StopBook::new(identity.node, identity.coordinator, identity.worker, epoch, now, 384)
             .map_err(Error::Stop)?;
-        Ok(Self { store, stops, active: None, epoch, now, recovering, sealed: false })
+        Ok(Self { store, stops, active: None, epoch, now, recovering, sealed: false, identity, offered: None })
     }
 
     pub fn provision(root: &Path, identity: Identity, policy: ReservationPolicy,
@@ -366,6 +368,70 @@ impl Worker {
         Ok(absence)
     }
 
+    /// Accept an offer for a locally owned attempt, not an arbitrary
+    /// network-selected participant. Reserve the raw challenge before ACK.
+    /// Only a completed exchange creates a volatile one-shot permit.
+    pub async fn receive_offer(
+        &mut self, participant: Participant, purpose: OfferPurpose, clock: &Clock,
+        client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
+    ) -> Result<Scope, Error> {
+        let start = time::Instant::now();
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        self.advance(now)?;
+        if timeout_ms == 0 || timeout_ms > 10_000
+            || self.offered.as_ref().is_some_and(|(_, until)| *until > start)
+            || participant.fence.peer_epoch != self.epoch
+        { return Err(Error::Binding); }
+        self.offered = None;
+        match purpose {
+            OfferPurpose::Ready => {
+                if self.sealed || self.recovering || now >= participant.expires_at
+                    || self.active.as_ref().is_none_or(|a| a.participant != participant || a.phase != Phase::AwaitingReadiness)
+                { return Err(Error::Binding); }
+            }
+            OfferPurpose::Stop => {
+                if self.active.as_ref().is_none_or(|a| a.participant != participant) { return Err(Error::Binding); }
+            }
+            OfferPurpose::Absence => {
+                if self.store.receipt(participant).map_err(Error::Store)?.is_none() { return Err(Error::Binding); }
+            }
+        }
+        let target = OfferTarget { coordinator_pin: self.identity.coordinator, worker_pin: self.identity.worker,
+            node: self.identity.node, epoch: self.epoch,
+            attempt: super::attempt(stop_intent(participant)).map_err(|e| Error::Stop(super::Error::Wire(e)))?,
+            purpose };
+        let mut failure = None;
+        let result = client.receive_inference_offer(socket, route, target, timeout_ms, |offer| {
+            let saved = match purpose {
+                OfferPurpose::Absence => self.store.remember_absence_offer(offer.scope(), participant),
+                _ => self.store.remember_stop_challenge(offer.scope(), participant),
+            };
+            saved.map_err(|error| { failure = Some(error); WireError::Scope })
+        }).await;
+        if let Some(error) = failure { return Err(Error::Store(error)); }
+        let offer = result.map_err(|e| Error::Stop(super::Error::Wire(e)))?;
+        let until = start + Duration::from_millis(offer.ttl_ms.min(timeout_ms));
+        if time::Instant::now() >= until { return Err(Error::Binding); }
+        self.offered = Some((offer, until));
+        Ok(offer.scope())
+    }
+
+    /// Consume an offered challenge once, with exact purpose/scope and
+    /// monotonic remaining time. No fallback on mismatch or expired offer.
+    fn consume_offer(&mut self, scope: Scope, purpose: OfferPurpose, timeout_ms: u64)
+        -> Result<Option<u64>, Error> {
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        if self.offered.as_ref().is_none_or(|(offer, _)| offer.challenge != scope.challenge) {
+            return Ok(None);
+        }
+        let (offer, until) = self.offered.take().ok_or(Error::Binding)?;
+        if offer.scope() != scope || offer.target.purpose != purpose { return Err(Error::Binding); }
+        let remaining = u64::try_from(until.saturating_duration_since(time::Instant::now()).as_millis())
+            .map_err(|_| Error::Clock)?;
+        if remaining == 0 { return Err(Error::Binding); }
+        Ok(Some(remaining.min(timeout_ms)))
+    }
+
     /// Expected scope comes from independent authenticated local control.
     pub fn expect_stop(&mut self, scope: Scope, participant: Participant, expires_at: u64, now: u64)
         -> Result<(), Error> {
@@ -374,7 +440,14 @@ impl Worker {
             || scope.epoch != self.epoch
             || !expires_at.checked_sub(now).is_some_and(|ttl| ttl > 0 && ttl <= 10_000)
         { return Err(Error::Binding); }
-        self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+        let ttl = expires_at - now;
+        let expires_at = match self.consume_offer(scope, OfferPurpose::Stop, ttl)? {
+            Some(remaining) => now.checked_add(remaining).ok_or(Error::Clock)?,
+            None => {
+                self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+                expires_at
+            }
+        };
         self.stops.expect(scope, participant, expires_at, now).map_err(Error::Stop)
     }
 
@@ -446,7 +519,13 @@ impl Worker {
         { return Err(Error::Binding); }
         let ready = self.confirm_rpc_ready(participant, receipt.endpoint(), now, runtime_revision,
             super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence)?;
-        self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+        let timeout_ms = match self.consume_offer(scope, OfferPurpose::Ready, timeout_ms.min(remaining))? {
+            Some(ttl) => ttl,
+            None => {
+                self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
+                timeout_ms.min(remaining)
+            }
+        };
         let evidence = ai_ipc::credential_result::inference_stop::ReadyEvidence {
             runtime_revision: ready.runtime_revision, protocol_revision: ready.protocol_revision,
             process_evidence: ready.process_evidence, data_ready_evidence: ready.data_ready_evidence,
@@ -538,6 +617,11 @@ impl Worker {
     pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,
         client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
+        if let Some(timeout_ms) = self.consume_offer(scope, OfferPurpose::Absence, timeout_ms)? {
+            let absence = self.store.receipt(participant).map_err(Error::Store)?.ok_or(Error::Recovery)?;
+            return super::publish_absence(client, socket, route, scope, participant, absence, timeout_ms)
+                .await.map_err(|e| Error::Stop(super::Error::Wire(e)));
+        }
         self.store.publish(scope, participant, client, socket, route, timeout_ms).await.map_err(Error::Store)
     }
 }
