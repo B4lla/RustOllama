@@ -1290,7 +1290,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]] [--provider-auth-dir <absolute-instance-directory> | --product-credentials-dir <absolute-instance-directory>] (Linux diagnostic-ipc; incompatible with offline-db)"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1324,6 +1324,11 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
+    if offline_db.is_some()&&(product_credentials_dir.is_some()||provider_auth_dir.is_some()){
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "live provider IPC cannot be combined with an offline database lease"));
+    }
     let (args, browser_review) = browser_review::split_startup_args(args)?;
     let (args, planning_review) = service_review::split_planning_args(args)?;
     let (args, service_review) = service_review::split_startup_args(args)?;
@@ -1578,6 +1583,23 @@ mod integrated_startup_tests {
         assert!(!root.join("missing-store").exists());
         assert!(!root.join("missing-ipc").exists());
         assert!(!root.join("manifest").exists());
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
+    #[test]
+    fn live_provider_modes_reject_offline_database_before_io()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("missing-root");
+        let instance=dir.path().join("missing-instance");
+        for flag in ["--product-credentials-dir","--provider-auth-dir"]{
+            let args=vec![root.clone().into_os_string(),OsString::from("--offline-db"),
+                instance.clone().into_os_string(),OsString::from("workspace"),OsString::from("chat"),
+                OsString::from("0"),OsString::from(flag),instance.clone().into_os_string()];
+            let Err(error)=model_from_startup_args(args)else{panic!("competing database mode accepted");};
+            assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("offline database lease"));
+        }
+        assert!(!root.exists()&&!instance.exists());
         Ok(())
     }
     #[test]
