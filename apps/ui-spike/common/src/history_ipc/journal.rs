@@ -1,4 +1,4 @@
-//! Explicit opt-in local journal for one confirmed append. Plaintext in a
+//! Explicit opt-in local journal for one confirmed append across explicit chat grants. Plaintext in a
 //! private owner directory, not encrypted. Same-UID hostile code is out of scope.
 use super::{Config,Frozen,Request,Operation,history};
 use fs2::FileExt;
@@ -50,10 +50,7 @@ impl Journal{
         journal.check_roots()?;
         // Never silently remove or overwrite crash staging. No request was
         // admitted until the complete record was renamed and directory synced.
-        match fs::symlink_metadata(journal.root.join(STAGING)){
-            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
-            _=>return Err(invalid()),
-        }
+        journal.check_staging()?;
         Ok(journal)
     }
     fn check_roots(&self)->io::Result<()>{
@@ -64,6 +61,12 @@ impl Journal{
         if !same(&check_file(&self.root.join(LOCK),self.uid)?,&self._lock.metadata()?){return Err(invalid());}
         Ok(())
     }
+    fn check_staging(&self)->io::Result<()>{
+        match fs::symlink_metadata(self.root.join(STAGING)){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+            _=>Err(invalid()),
+        }
+    }
     fn sync_root(&self)->io::Result<()>{File::open(&self.root)?.sync_all()}
     fn record(&self,r:&Request)->io::Result<Record>{
         if history::validate_request(r).ok()!=Some(Operation::AppendUser)||r.body.len()>crate::MAX_DRAFT_BYTES{return Err(invalid());}
@@ -71,7 +74,7 @@ impl Journal{
             chat:r.chat.clone(),id:r.message_id.clone(),body:r.body.clone()})
     }
     fn load_record(&self)->io::Result<Option<Record>>{
-        self.check_roots()?;let path=self.root.join(RECORD);
+        self.check_roots()?;self.check_staging()?;let path=self.root.join(RECORD);
         let before=match check_file(&path,self.uid){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
         if before.len()>LIMIT{return Err(invalid());}
         let f=File::open(&path)?;if !same(&before,&f.metadata()?){return Err(invalid());}
@@ -80,6 +83,9 @@ impl Journal{
         let envelope:Envelope=serde_json::from_slice(&bytes).map_err(|_|invalid())?;
         if envelope.sha256!=digest(&envelope.record)?{return Err(invalid());}
         Ok(Some(envelope.record))
+    }
+    pub(super) fn pending_chat(&self)->io::Result<Option<String>>{
+        Ok(self.load_record()?.map(|record|record.chat))
     }
     pub(super) fn recover(&self,config:&Config)->io::Result<Option<Frozen>>{
         let Some(record)=self.load_record()? else{return Ok(None);};
@@ -133,6 +139,29 @@ mod tests{
         let f=j.recover(&c)?.ok_or_else(invalid)?;assert_eq!(f.request,r);assert!(f.token.is_none());
         let other=Config{directory:c.directory.clone(),chat:ai_domain::ConversationId::parse("other").map_err(|_|invalid())?,chats:vec![],journal:None};
         assert!(j.recover(&other).is_err());j.acknowledge(&r)?;assert!(j.recover(&c)?.is_none());Ok(())
+    }
+    #[test]fn multi_chat_journal_restores_exact_grant_and_preserves_durability()->io::Result<()>{
+        let root=private()?;let daemon=private()?;
+        let args=|grants:&str|vec!["fixtures".into(),"--history-ipc".into(),
+            daemon.path().as_os_str().to_owned(),grants.into(),"--durable-outbox".into(),root.path().as_os_str().to_owned()];
+        let request={
+            let (_,Some(mut c))=super::super::split_startup_args(args("a,b"))?else{panic!("config")};
+            let mut out=super::super::Outbox::recover(&c)?;
+            assert!(c.switch(true));out.reset_idle_target();
+            assert!(out.lines(crate::Locale::En).iter().any(|s|s.contains("Durable local outbox")));
+            let r=c.append_request("stable","message").map_err(|_|invalid())?;
+            c.journal.as_ref().ok_or_else(invalid)?.persist(&r)?;
+            assert!(!c.switch(false));r
+        };
+        assert!(super::super::split_startup_args(args("a,c")).is_err());
+        let (_,Some(mut c))=super::super::split_startup_args(args("c,a,b"))?else{panic!("config")};
+        assert_eq!(c.chat().as_str(),"b");
+        let out=super::super::Outbox::recover(&c)?;
+        assert!(out.uncertain());assert!(!c.switch(false));
+        let j=c.journal.as_ref().ok_or_else(invalid)?;
+        assert_eq!(j.recover(&c)?.ok_or_else(invalid)?.request,request);
+        j.acknowledge(&request)?;
+        assert!(c.switch(false));assert_eq!(c.chat().as_str(),"a");Ok(())
     }
     #[test]fn journal_rejects_staging_and_corrupt_record()->io::Result<()>{
         let root=private()?;let daemon=private()?;

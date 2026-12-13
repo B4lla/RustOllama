@@ -701,7 +701,7 @@ impl View{
         if !config.switch(c==Command::HistoryChatNext){return false;}
         self.result=None;self.db_selected=None;self.db_appearance_applied=false;
         self.history_admin=crate::history_ipc::admin::Admin::default();
-        self.history_outbox=crate::history_ipc::Outbox::default();
+        self.history_outbox.reset_idle_target();
         self.advance()
     }
     fn history_ipc_available(&self,c:Command)->bool{

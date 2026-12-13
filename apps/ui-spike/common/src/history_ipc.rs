@@ -13,11 +13,12 @@ impl Config{
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
     fn index(&self)->Option<usize>{self.chats.iter().position(|c|c==&self.chat)}
     pub(crate) fn can_switch(&self,forward:bool)->bool{
-        if self.journal.is_some(){return false;}
         self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
     }
     pub(crate) fn switch(&mut self,forward:bool)->bool{
         if !self.can_switch(forward){return false;}
+        // Do not change target while a confirmed request or incomplete journal exists.
+        if self.journal.as_ref().is_some_and(|j|!matches!(j.pending_chat(),Ok(None))){return false;}
         let Some(i)=self.index()else{return false;};
         let next=if forward{i+1}else{i-1};
         self.chat=self.chats[next].clone();true
@@ -56,18 +57,27 @@ impl Config{
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one chat");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one pending message across the list");
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
     let chats=history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
-    let chat=chats.first().ok_or_else(invalid)?.clone();
+    let mut chat=chats.first().ok_or_else(invalid)?.clone();
     let journal=match extra{
         []=>None,
-        [flag,root] if chats.len()==1&&flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
+        [flag,root] if flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
         _=>return Err(invalid()),
     };
-    Ok((args,Some(Config{directory,chat,chats,journal})))
+    // Recovery may select a non-first grant, but must never add a grant.
+    // Validate the entire record against the exact selected destination before UI startup.
+    if let Some(j)=&journal{
+        if let Some(pending)=j.pending_chat()?{
+            chat=chats.iter().find(|c|c.as_str()==pending.as_str()).ok_or_else(invalid)?.clone();
+        }
+    }
+    let config=Config{directory,chat,chats,journal};
+    if let Some(j)=&config.journal{j.recover(&config)?;}
+    Ok((args,Some(config)))
 }
 pub(crate) struct Snapshot{reply:Reply}
 impl Snapshot{
@@ -93,7 +103,7 @@ impl Snapshot{
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test]fn multi_chat_config_preserves_exact_target_and_blocks_journal_combo()->io::Result<()>{
+    #[test]fn multi_chat_config_preserves_exact_target_and_rejects_shared_directory()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let args=vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()];
         let (_,Some(mut c))=split_startup_args(args.clone())?else{panic!("config")};
@@ -139,6 +149,11 @@ impl Outbox{
         self.phase=Phase::Review(Frozen{token:Some(token),request});true
     }
     pub(crate) fn idle(&self)->bool{matches!(self.phase,Phase::Idle)}
+    // The caller has already fenced pending operations and changed composer generation.
+    // Keep durability enabled across target changes; clear only the old token.
+    pub(crate) fn reset_idle_target(&mut self){
+        if self.idle(){self.last_saved=None;self.journal_error=false;}
+    }
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
