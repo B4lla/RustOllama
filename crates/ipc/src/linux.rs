@@ -16,6 +16,7 @@ use tokio::{
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
+pub const PROVIDER_RUNTIME_SOCKET_NAME: &str = "provider-runtime-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -145,6 +146,9 @@ impl Listener {
         Self::bind_named(dir, PROVIDER_AUTH_SOCKET_NAME)
     }
 
+    pub fn bind_provider_runtime(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,PROVIDER_RUNTIME_SOCKET_NAME)
+    }
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(name);
@@ -305,5 +309,33 @@ pub async fn provider_auth_request(dir:&Path,request:crate::provider_auth::Reque
         control::send(&mut stream,&request).await?;
         let reply=control::receive(&mut stream).await?;
         crate::provider_auth::validate_reply(request.sequence,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+/// One bounded exchange with the in-memory intent queue. No provider
+/// effect occurs under the IPC deadline or within the dispatcher.
+pub async fn provider_runtime_session(peer:AuthenticatedPeer,
+    dispatch:impl FnOnce(u32,crate::provider_runtime::Request)->crate::provider_runtime::Reply)
+    ->Result<(),ControlError>{
+    let uid=peer.uid();let mut stream=peer.0;
+    timeout(SESSION_DEADLINE,async{
+        let request:crate::provider_runtime::Request=control::receive(&mut stream).await?;
+        crate::provider_runtime::validate_request(&request)?;
+        let sequence=request.sequence;
+        let reply=dispatch(uid,request);
+        crate::provider_runtime::validate_reply(sequence,&reply)?;
+        control::send(&mut stream,&reply).await
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn provider_runtime_request(dir:&Path,request:crate::provider_runtime::Request)
+    ->Result<crate::provider_runtime::Reply,ControlError>{
+    crate::provider_runtime::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(PROVIDER_RUNTIME_SOCKET_NAME);
+        check_socket(&path,uid)?;
+        let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        control::send(&mut stream,&request).await?;
+        let reply=control::receive(&mut stream).await?;
+        crate::provider_runtime::validate_reply(request.sequence,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }

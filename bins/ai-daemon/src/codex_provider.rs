@@ -9,6 +9,7 @@ use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunErro
 use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+pub mod controls;
 
 #[derive(Debug)]
 pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy, ReconciliationRequired }
