@@ -222,7 +222,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -781,6 +781,7 @@ impl View{
             match c{
                 Command::AuthStatus=>self.provider_auth_view.can_status(),
                 Command::AuthBind=>self.provider_auth_view.can_bind(),
+                Command::AuthRelease=>self.provider_auth_ipc.as_ref().is_some_and(|c|self.provider_auth_view.can_release(c)),
                 Command::AuthPropose(step)=>self.provider_auth_view.can_propose(step),
                 Command::AuthWithdraw=>self.provider_auth_view.can_withdraw(),
                 Command::AuthConfirmIntent|Command::AuthCancelReview=>self.provider_auth_view.reviewing(),
@@ -798,6 +799,7 @@ impl View{
             match c{
                 Command::AuthStatus=>self.provider_auth_view.status(config),
                 Command::AuthBind=>self.provider_auth_view.bind(),
+                Command::AuthRelease=>self.provider_auth_view.release(config),
                 Command::AuthPropose(step)=>self.provider_auth_view.propose(config,step),
                 Command::AuthWithdraw=>self.provider_auth_view.withdraw(config),
                 Command::AuthConfirmIntent=>self.provider_auth_view.confirm(config),
@@ -830,7 +832,7 @@ impl View{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
             Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll|Command::PrefApplyAppearance=>self.preferences_panel(p)&&self.pending.is_none()&&self.preference_available(c),
             Command::HistoryChatPrevious|Command::HistoryChatNext=>self.history_ipc_panel(p)&&self.history_switch_available(c),
-            Command::AuthStatus|Command::AuthBind|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>self.provider_auth_panel(p)&&self.provider_auth_available(c),
+            Command::AuthStatus|Command::AuthBind|Command::AuthRelease|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>self.provider_auth_panel(p)&&self.provider_auth_available(c),
             Command::HistoryIpcRead|Command::HistoryIpcNext=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
             Command::HistoryAdminDescribe|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>
                 self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_admin_available(c),
@@ -871,6 +873,7 @@ impl View{
         if self.provider_auth_panel(p){
             controls.extend([("service-auth-status",Text::AuthStatus,Command::AuthStatus,false),
                 ("service-auth-bind",Text::AuthBind,Command::AuthBind,false),
+                ("service-auth-release",Text::AuthRelease,Command::AuthRelease,false),
                 ("service-auth-initialize",Text::AuthInitialize,Command::AuthPropose(1),false),
                 ("service-auth-check-account",Text::AuthCheckAccount,Command::AuthPropose(2),false),
                 ("service-auth-start-login",Text::AuthStartLogin,Command::AuthPropose(3),false),
@@ -1182,7 +1185,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if matches!(c,Command::PrefApplyAppearance|Command::DbApplyAppearance|Command::DbOpenProjectChat|Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryChatPrevious|Command::HistoryChatNext)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::AuthStatus|Command::AuthBind|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>return (self.provider_auth_command(c),None),
+            Command::AuthStatus|Command::AuthBind|Command::AuthRelease|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>return (self.provider_auth_command(c),None),
             Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll=>return (self.preference_command(c),None),
             Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave|Command::HistoryIpcPollSave|Command::HistoryIpcCancelReview|Command::HistoryIpcAckSave=>return (self.history_save_command(c),None),
             Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryChatPrevious|Command::HistoryChatNext=>return (false,None),

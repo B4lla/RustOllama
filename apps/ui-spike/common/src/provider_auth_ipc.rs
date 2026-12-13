@@ -43,17 +43,31 @@ fn correlate(pin:Option<&Pin>,q:&wire::Request,r:&wire::Reply,min_revision:u64)-
     }
 }
 enum Phase{Idle,Candidate(wire::Reply),Observed(wire::Reply),Review(wire::Request),Running(Receiver<Result<wire::Reply,Failure>>),Unknown}
-pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64,pin:Option<Pin>}
-impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0,pin:None}}}
+pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64,pin:Option<Pin>,finished:Vec<Pin>}
+impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0,pin:None,finished:Vec::new()}}}
 impl View{
     pub(crate) fn configure(&mut self,c:&Config){*self=Self::default();self.pin=c.pin.clone();}
-    pub(crate) fn can_bind(&self)->bool{self.pin.is_none()&&matches!(self.phase,Phase::Candidate(_))}
+    pub(crate) fn can_bind(&self)->bool{self.pin.is_none()&&matches!(&self.phase,Phase::Candidate(r) if !self.finished.contains(&Pin::from_reply(r)))}
     pub(crate) fn bind(&mut self)->bool{
         if !self.can_bind(){return false;}
         let Phase::Candidate(r)=&self.phase else{return false;};
         self.pin=Some(Pin::from_reply(r));self.min_revision=r.revision;
         // Never allow actions from the discovery response itself. Re-read exact pin.
         self.phase=Phase::Idle;true
+    }
+    /// Only discovery mode can explicitly release a terminal, unambiguous attempt.
+    /// Keep a bounded set of retired attempt/account identities to reject replay.
+    pub(crate) fn can_release(&self,c:&Config)->bool{
+        c.pin.is_none()&&self.pin.is_some()&&self.finished.len()<64&&
+            matches!(&self.phase,Phase::Observed(r) if r.pending==0&&
+                matches!(wire::Phase::try_from(r.phase),Ok(wire::Phase::Published|wire::Phase::Aborted)))
+    }
+    pub(crate) fn release(&mut self,c:&Config)->bool{
+        if !self.can_release(c){return false;}
+        let Some(pin)=self.pin.take()else{return false;};
+        self.finished.push(pin);self.min_revision=0;self.phase=Phase::Idle;
+        // Sequence stays monotonic over all attempts in this window.
+        true
     }
     pub(crate) fn can_status(&self)->bool{!matches!(self.phase,Phase::Review(_)|Phase::Running(_))&&self.sequence<u64::MAX}
     pub(crate) fn can_propose(&self,step:u8)->bool{
@@ -116,11 +130,16 @@ impl View{
                "Solo intención: confirmación independiente del host obligatoria; sin credenciales ni URLs del navegador.").into()];
         match &self.phase{
             Phase::Idle=>{},
-            Phase::Candidate(r)=>rows.push(format!("{}: {} · {}: {} · {}",tr("Discovered attempt","Intento descubierto"),r.attempt,tr("Account ID","ID de cuenta"),r.account,tr("Review and pin explicitly","Revisa y fija explícitamente"))),
+            Phase::Candidate(r)=>{
+                rows.push(format!("{}: {} · {}: {}",tr("Discovered attempt","Intento descubierto"),r.attempt,tr("Account ID","ID de cuenta"),r.account));
+                rows.push(if self.finished.contains(&Pin::from_reply(r)){tr("Previously released attempt; wait for another host attempt.","Intento ya liberado; consulta otro intento del host.")}
+                    else{tr("Review and pin explicitly","Revisa y fija explícitamente")}.into());
+            }
             Phase::Observed(r)=>{
                 rows.push(format!("{}: {} · r{}",tr("Observed phase","Fase observada"),phase_label(r.phase,l),r.revision));
                 if r.pending!=0{rows.push(format!("{}: {} · {}",tr("Pending intent","Intención pendiente"),step_label(r.pending,l),tr("Awaiting independent host decision; may expire","Pendiente de decisión independiente del host; puede caducar")));}
                 if r.published_epoch!=0{rows.push(format!("{}: {}",tr("Observed published epoch","Epoch publicado observado"),r.published_epoch));}
+                if self.can_release(c){rows.push(tr("Finished attempt may be released explicitly to discover another account; not logout.","Puedes liberar explícitamente el intento terminado para descubrir otra cuenta; no es cerrar sesión.").into());}
                 if !r.allowed.is_empty(){rows.push(format!("{}: {}",tr("Allowed proposals","Propuestas permitidas"),r.allowed.iter().map(|s|step_label(*s,l)).collect::<Vec<_>>().join(", ")));}
             }
             Phase::Review(q)=>rows.push(format!("{}: {} · r{} · {}",if q.operation==wire::Operation::Withdraw as i32{tr("Review withdrawal","Revisar retirada")}else{tr("Review proposal","Revisar propuesta")},step_label(q.step,l),q.revision,tr("Not execution approval","No es autorización de ejecución"))),
@@ -170,6 +189,12 @@ mod tests{
         v.configure(&discovery);v.phase=Phase::Candidate(r.clone());assert!(!v.can_propose(3));assert!(v.can_bind());assert!(v.bind());
         assert!(!v.can_propose(3));assert!(!v.can_bind());assert_eq!(v.min_revision,2);
         let status=wire::Request{version:wire::VERSION,sequence:1,operation:wire::Operation::Status as i32,..Default::default()};
-        let mut other=r.clone();other.attempt="replacement".into();assert!(correlate(v.pin.as_ref(),&status,&other,2).is_err());Ok(())
+        let mut other=r.clone();other.attempt="replacement".into();assert!(correlate(v.pin.as_ref(),&status,&other,2).is_err());
+        v.phase=Phase::Observed(r.clone());assert!(!v.can_release(&discovery));
+        let mut finished=r.clone();finished.phase=wire::Phase::Published as i32;finished.allowed.clear();finished.published_epoch=1;
+        v.phase=Phase::Observed(finished.clone());v.sequence=10;
+        assert!(!v.release(&c));assert!(v.release(&discovery));assert_eq!(v.sequence,10);assert!(v.pin.is_none());
+        v.phase=Phase::Candidate(finished);assert!(!v.can_bind());
+        other.account="second".into();v.phase=Phase::Candidate(other);assert!(v.can_bind());assert!(v.bind());assert!(!v.can_propose(3));Ok(())
     }
 }
