@@ -544,3 +544,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 composición coordinador de oferta+Stop y oferta+Absence en dos sockets revisados, gate F20 Stopping exacto antes de ambas operaciones; stop_lane capacidad uno. Pendiente listeners/dispatcher F01 y monitor paralelo del coordinador.
 
 - [x] F23 listeners one-shot y conexión worker con IP fuente revisada, pares de sockets oferta/operación, deadlines y rechazo de endpoints no autorizados. Pendiente despacho/owner F01 y validación física.
+
+- [x] F23 dispatcher explícito de sockets por Ready/Stop/Absence en ambos extremos, presupuesto monotónico común y conexión de lane Stop. Pendiente servicio F01 que coordine planes y monitor concurrente.

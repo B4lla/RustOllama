@@ -378,3 +378,7 @@ RemoteStops::deliver_live_stop y collect_live_absence reciben dos sockets localm
 ## Adquisición explícita de sockets F23
 
 Módulo sockets Linux: Plan revisado fija IP/puerto coordinador e IP fuente worker; rechaza wildcard, multicast, link-local, IPv4 mapped y familias/loopback incompatibles. Listener one-shot bind exacto/backlog 4, hasta 8 conexiones IP no autorizada, deadline <=10s, descarta sin leer; worker bind IP fuente antes de connect. PairPlan exige dos puertos distintos de misma pareja, bind de ambos antes de accept y adquisición concurrente con plazo global. Route se deriva sólo tras comprobar tuple; IP no autentica, cada operación conserva mTLS/pins/scope. No DNS, discovery, retry, listener compartido ni configuración firewall. Regresión escrita, sin ejecutar.
+
+## Dispatcher explícito por operación
+
+RemoteStops::accept_live_ready/stop/absence aceptan PairListener prebound, comprueban estado F20 antes de accept y ejecutan oferta/operación correspondiente; Worker::connect_probed_ready/stop/absence abre PairPlan, autentica oferta, ejecuta probe/stop/recibo y mantiene plazo monotónico común. StopExchange::connect prepara lane concurrente. Deadline consume tiempo de adquisición y fases; no reinicio automático de timeout, salvo cola externa StopExchange que debe entregarse inmediatamente y conserva TTL negociado. No selección por payload remoto ni listener general. Sigue pendiente servicio F01 que coordine cuándo abrir puertos/operaciones y monitor de coordinador durante pump. Sin ejecución ni compilación.

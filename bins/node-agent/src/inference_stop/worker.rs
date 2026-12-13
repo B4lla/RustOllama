@@ -26,6 +26,7 @@ pub enum Error {
     Probe(super::rpc_probe::Error),
     Tunnel(ai_runtime_llamacpp::rpc_mtls::Error),
     RelayStopped,
+    Sockets(super::sockets::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,19 @@ pub struct StopExchange {
     pub stop_socket: TcpStream,
     pub stop_route: Route,
     pub timeout_ms: u64,
+}
+
+impl StopExchange {
+    /// Dial the pre-reviewed pair from the worker's bound source IP.
+    /// The caller must enqueue immediately; acquisition consumes the budget.
+    pub async fn connect(participant: Participant, plan: super::sockets::PairPlan,
+        timeout_ms: u64) -> Result<Self, Error> {
+        let budget = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let pair = plan.connect(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        Ok(Self { participant, offer_socket: pair.offer.stream, offer_route: pair.offer.route,
+            stop_socket: pair.operation.stream, stop_route: pair.operation.route,
+            timeout_ms: budget.remaining().map_err(Error::Sockets)? })
+    }
 }
 
 /// The producer can queue at most one paired stop exchange. No task is spawned.
@@ -719,6 +733,66 @@ impl Worker {
         }
         self.now = floor;
         result
+    }
+
+    /// Connect the configured pair, receive the exact authenticated Ready
+    /// offer, run the pinned probe, and obtain the durable Ready ACK.
+    /// Acquisition and all phases share a monotonic timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_probed_ready(
+        &mut self, participant: Participant, plan: super::sockets::PairPlan,
+        endpoint: std::net::SocketAddrV4, expected_devices: u32,
+        tunnel: Option<&mut ai_runtime_llamacpp::rpc_mtls::Tunnel>,
+        client: &Client, clock: &Clock, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let budget = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let pair = plan.connect(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        let scope = self.receive_offer(participant, OfferPurpose::Ready, clock, client,
+            pair.offer.stream, pair.offer.route, budget.remaining().map_err(Error::Sockets)?).await?;
+        let result = async {
+            let now = clock.now().map_err(|_| Error::Clock)?;
+            let receipt = time::timeout(Duration::from_millis(budget.remaining().map_err(Error::Sockets)?),
+                self.probe_rpc(participant, endpoint, now, expected_devices))
+                .await.map_err(|_| Error::RelayStopped)??;
+            let now = clock.now().map_err(|_| Error::Clock)?;
+            self.publish_probed_ready(scope, participant, receipt, now, tunnel,
+                client, pair.operation.stream, pair.operation.route,
+                budget.remaining().map_err(Error::Sockets)?).await
+        }.await;
+        if result.is_err() {
+            self.offered = None;
+            let _ = self.request_stop(stop_intent(participant));
+        }
+        result
+    }
+
+    /// Exact Stop exchange for an idle/awaiting/stopping worker. While a
+    /// relay owns the worker, use StopExchange::connect and its stop lane.
+    pub async fn connect_stop(
+        &mut self, participant: Participant, plan: super::sockets::PairPlan,
+        client: &Client, clock: &Clock, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let budget = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let pair = plan.connect(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        let scope = self.receive_offer(participant, OfferPurpose::Stop, clock, client,
+            pair.offer.stream, pair.offer.route, budget.remaining().map_err(Error::Sockets)?).await?;
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        let expires = now.checked_add(budget.remaining().map_err(Error::Sockets)?).ok_or(Error::Clock)?;
+        self.expect_stop(scope, participant, expires, now)?;
+        self.receive_stop(scope.challenge, now, client, pair.operation.stream, pair.operation.route).await
+    }
+
+    /// Re-present only an immutable local absence receipt on a new scope.
+    pub async fn connect_absence(
+        &mut self, participant: Participant, plan: super::sockets::PairPlan,
+        client: &Client, clock: &Clock, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let budget = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        let pair = plan.connect(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
+        let scope = self.receive_offer(participant, OfferPurpose::Absence, clock, client,
+            pair.offer.stream, pair.offer.route, budget.remaining().map_err(Error::Sockets)?).await?;
+        self.publish_absence(scope, participant, client, pair.operation.stream, pair.operation.route,
+            budget.remaining().map_err(Error::Sockets)?).await
     }
 
     pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,

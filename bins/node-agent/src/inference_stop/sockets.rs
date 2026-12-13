@@ -57,6 +57,18 @@ impl Plan {
         Ok(Connected { stream, route })
     }
 }
+/// Monotonic end-to-end budget shared by socket acquisition and the
+/// authenticated exchanges. Never refresh the timeout between phases.
+pub struct Deadline(Instant);
+impl Deadline {
+    pub fn new(ms: u64) -> Result<Self, Error> { Ok(Self(until(ms)?)) }
+    pub fn remaining(&self) -> Result<u64, Error> {
+        let ms = u64::try_from(self.0.saturating_duration_since(Instant::now()).as_millis())
+            .map_err(|_| Error::Timeout)?;
+        if ms == 0 { Err(Error::Timeout) } else { Ok(ms) }
+    }
+}
+
 fn until(ms: u64) -> Result<Instant, Error> {
     if ms == 0 || ms > MAX_MS { return Err(Error::Binding); }
     Ok(Instant::now() + Duration::from_millis(ms))

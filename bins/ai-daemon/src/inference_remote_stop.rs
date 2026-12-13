@@ -24,6 +24,7 @@ pub enum Error {
     Storage(mappings::Error),
     Pairing(credential_pairing::Error),
     Wire(WireError),
+    Sockets(ai_node_agent::inference_stop::sockets::Error),
 }
 
 fn attempt(intent: Intent) -> Result<Hash, Error> {
@@ -37,6 +38,13 @@ pub struct OperationSockets {
     pub offer_route: Route,
     pub operation: TcpStream,
     pub operation_route: Route,
+}
+
+impl From<ai_node_agent::inference_stop::sockets::SocketPair> for OperationSockets {
+    fn from(pair: ai_node_agent::inference_stop::sockets::SocketPair) -> Self {
+        Self { offer: pair.offer.stream, offer_route: pair.offer.route,
+            operation: pair.operation.stream, operation_route: pair.operation.route }
+    }
 }
 
 struct Entry {
@@ -402,6 +410,67 @@ impl RemoteStops {
         let absence = self.receive_absence(registry, intent, challenge, server, socket, route, timeout_ms).await?;
         let now = clock.now().map_err(|error| Error::Lifecycle(inference_transport::Error::Monitor(error)))?;
         recovery.absent(absence, now).map_err(Error::Lifecycle)
+    }
+
+    /// Accept a locally prebound pair, offer Ready and commit only against
+    /// the exact managed tunnel. Listener, offer and operation consume
+    /// the same monotonic budget. No incoming command selects an action.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_live_ready(
+        &mut self, registry: &Registry, participant: Participant,
+        server: &Server, listener: ai_node_agent::inference_stop::sockets::PairListener,
+        ttl_ms: u64, clock: &Clock, transport: &mut DaemonTransport,
+        tunnel: Option<&mut ai_runtime_llamacpp::rpc_mtls::Tunnel>,
+    ) -> Result<(), Error> {
+        use ai_node_agent::inference_stop::sockets::Deadline;
+        let budget = Deadline::new(ttl_ms).map_err(Error::Sockets)?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        transport.require_starting(participant, now).map_err(Error::Lifecycle)?;
+        let sockets: OperationSockets = listener.accept(budget.remaining().map_err(Error::Sockets)?)
+            .await.map_err(Error::Sockets)?.into();
+        let scope = self.offer_challenge(registry, participant, OfferPurpose::Ready,
+            server, sockets.offer, sockets.offer_route, budget.remaining().map_err(Error::Sockets)?,
+            clock, transport).await?;
+        let result = match budget.remaining() {
+            Ok(remaining) => self.commit_live_ready(registry, participant, scope.challenge,
+                server, sockets.operation, sockets.operation_route, remaining, clock, transport, tunnel).await,
+            Err(error) => Err(Error::Sockets(error)),
+        };
+        self.offered.remove(&scope.challenge);
+        result
+    }
+
+    /// Accept and dispatch a Stop pair only for an already stopping run.
+    pub async fn accept_live_stop(
+        &mut self, registry: &Registry, participant: Participant,
+        server: &Server, listener: ai_node_agent::inference_stop::sockets::PairListener,
+        ttl_ms: u64, clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<(), Error> {
+        use ai_node_agent::inference_stop::sockets::Deadline;
+        let budget = Deadline::new(ttl_ms).map_err(Error::Sockets)?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        transport.require_stopping(participant, now).map_err(Error::Lifecycle)?;
+        let sockets = listener.accept(budget.remaining().map_err(Error::Sockets)?)
+            .await.map_err(Error::Sockets)?;
+        self.deliver_live_stop(registry, participant, server, sockets.into(),
+            budget.remaining().map_err(Error::Sockets)?, clock, transport).await
+    }
+
+    /// Accept an absence pair; release remains gated on durable F20
+    /// receipt and local data-plane teardown, not the TCP connection.
+    pub async fn accept_live_absence(
+        &mut self, registry: &Registry, participant: Participant,
+        server: &Server, listener: ai_node_agent::inference_stop::sockets::PairListener,
+        ttl_ms: u64, clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<AbsenceProgress, Error> {
+        use ai_node_agent::inference_stop::sockets::Deadline;
+        let budget = Deadline::new(ttl_ms).map_err(Error::Sockets)?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        transport.require_stopping(participant, now).map_err(Error::Lifecycle)?;
+        let sockets = listener.accept(budget.remaining().map_err(Error::Sockets)?)
+            .await.map_err(Error::Sockets)?;
+        self.collect_live_absence(registry, participant, server, sockets.into(),
+            budget.remaining().map_err(Error::Sockets)?, clock, transport).await
     }
 
     /// Deliver the offer and its exact Stop on separate reviewed sockets.
