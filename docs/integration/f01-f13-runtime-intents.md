@@ -84,3 +84,19 @@ before serving; expiry or drift invalidates the plan. The existing
 manual-compaction path still owns the fresh Gate/Book and native reviews,
 result and uncertainty. No terminal record or successful compaction is
 fabricated. The launcher and graphical consumer remain to be connected.
+
+## Prepared attachment batch intents
+The optional attachment service can expose a separate single-batch
+controller on the runtime socket instead of the active text controller.
+A host-generated batch ID, exact saved message receipt, number of
+derivatives and total outgoing UTF-8 bytes identify the offer. Only
+SendAttachments can be proposed or withdrawn for that batch; no raw
+path, prompt, source data or approval crosses IPC. The local host
+must revalidate the canonical message and live route before serving,
+display the complete composed text and destination, and independently
+confirm the consumed batch. The attachment service then rechecks all
+F09 grants, ACL and leases before the sole pinned write. Failed or
+expired approval cannot silently send the saved prompt alone. A real
+owner must serialize endpoint transitions and preserve registry custody;
+the picker, product launcher, multimedia transfer and graphical client
+remain separate. Protocol regressions written, not executed.

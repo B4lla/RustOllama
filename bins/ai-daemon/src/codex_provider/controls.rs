@@ -208,7 +208,7 @@ impl Endpoint{
             omitted_completed:s.payload.omitted,window_count:s.payload.windows.len() as u32,usage,response,
             pending_message_id:self.pending.as_ref().and_then(Intent::message).map_or_else(String::new,|(id,_)|id.as_str().into()),
             pending_message_sequence:self.pending.as_ref().and_then(Intent::message).map_or(0,|(_,n)|n),
-            outcome:s.stamp.outcome as i32,maintenance_run:String::new()})
+            outcome:s.stamp.outcome as i32,maintenance_run:String::new(),attachment_offer:None})
     }
     pub fn dispatch(&mut self,uid:u32,r:wire::Request,now:u64)->wire::Reply{
         match self.request(uid,&r,now){
@@ -254,7 +254,7 @@ impl Endpoint{
         match intent.action{
             wire::Action::RefreshQuota=>run.refresh_reviewed_quota(fresh.route(),decoder,budget,clock).await,
             wire::Action::Interrupt=>run.interrupt(decoder,budget,clock).await,
-            wire::Action::Unknown|wire::Action::SendSavedText|wire::Action::Compact=>return Err(Error::Binding),
+            wire::Action::Unknown|wire::Action::SendSavedText|wire::Action::Compact|wire::Action::SendAttachments=>return Err(Error::Binding),
         }.map_err(|_|Error::ReconciliationRequired)
     }
 }

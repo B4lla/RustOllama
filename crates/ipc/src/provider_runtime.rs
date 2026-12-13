@@ -12,10 +12,10 @@ pub const VERSION:u32=1;
 pub enum Operation{Unknown=0,Status=1,Propose=2,Withdraw=3,ReadUsage=4,ReadResponse=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2,SendSavedText=3,Compact=4}
+pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2,SendSavedText=3,Compact=4,SendAttachments=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3,Retained=4}
+pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3,Retained=4,AttachmentReview=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
@@ -36,6 +36,7 @@ pub struct Request{
     #[prost(uint32,tag="10")]pub offset:u32,
     #[prost(string,tag="11")]pub message_id:String,
     #[prost(uint64,tag="12")]pub message_sequence:u64,
+    #[prost(string,tag="13")]pub attachment_batch:String,
 }
 #[derive(Clone,PartialEq,prost::Message)]
 pub struct Reply{
@@ -62,6 +63,16 @@ pub struct Reply{
     #[prost(uint64,tag="21")]pub pending_message_sequence:u64,
     #[prost(enumeration="Outcome",tag="22")]pub outcome:i32,
     #[prost(string,tag="23")]pub maintenance_run:String,
+    #[prost(message,optional,tag="24")]pub attachment_offer:Option<AttachmentOffer>,
+}
+/// Host-prepared batch metadata only, never paths, source bytes or grants.
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct AttachmentOffer{
+    #[prost(string,tag="1")]pub batch:String,
+    #[prost(string,tag="2")]pub message_id:String,
+    #[prost(uint64,tag="3")]pub message_sequence:u64,
+    #[prost(uint32,tag="4")]pub attachment_count:u32,
+    #[prost(uint32,tag="5")]pub outgoing_bytes:u32,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
@@ -108,12 +119,15 @@ pub struct ResponseChunk{
     #[prost(string,tag="5")]pub text:String,
     #[prost(bool,tag="6")]pub complete:bool,
 }
-fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt|Action::SendSavedText|Action::Compact))}
+fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt|Action::SendSavedText|Action::Compact|Action::SendAttachments))}
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION||r.sequence==0{return Err(ControlError::Invalid);}
     SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
     RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
     let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
+    if matches!(op,Operation::Propose|Operation::Withdraw)&&r.action==Action::SendAttachments as i32{
+        JobId::parse(&r.attachment_batch).map_err(|_|ControlError::Invalid)?;
+    }else if !r.attachment_batch.is_empty(){return Err(ControlError::Invalid);}
     if op==Operation::Propose&&r.action==Action::SendSavedText as i32{
         MessageId::parse(&r.message_id).map_err(|_|ControlError::Invalid)?;
         if r.message_sequence==0{return Err(ControlError::Invalid);}
@@ -137,7 +151,7 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             &&r.observed_ms==0&&r.expires_ms==0&&r.snapshot==0&&r.message_count==0
             &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()
             &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0&&r.outcome==0
-            &&r.maintenance_run.is_empty()=>Ok(()),
+            &&r.maintenance_run.is_empty()&&r.attachment_offer.is_none()=>Ok(()),
         Code::Ok=>{
             SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
@@ -150,7 +164,8 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             let fits=|a:i32|match Action::try_from(a){
                 Ok(Action::RefreshQuota|Action::SendSavedText)=>p==Phase::Ready,
                 Ok(Action::Interrupt)=>p==Phase::Running,
-                Ok(Action::Compact)=>p==Phase::Retained,_=>false};
+                Ok(Action::Compact)=>p==Phase::Retained,
+                Ok(Action::SendAttachments)=>p==Phase::AttachmentReview,_=>false};
             for(i,a)in r.allowed.iter().enumerate(){
                 if !fits(*a)||r.allowed[..i].contains(a){return Err(invalid);}
             }
@@ -164,6 +179,16 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
                 if r.maintenance_run==r.run||r.message_count!=0||r.omitted_completed!=0
                     ||r.window_count!=0||r.usage.is_some()||r.response.is_some(){return Err(invalid);}
             }else if !r.maintenance_run.is_empty(){return Err(invalid);}
+            if p==Phase::AttachmentReview{
+                let a=r.attachment_offer.as_ref().ok_or(invalid)?;
+                JobId::parse(&a.batch).map_err(|_|invalid)?;
+                MessageId::parse(&a.message_id).map_err(|_|invalid)?;
+                if a.message_sequence==0||!(1..=8).contains(&a.attachment_count)
+                    ||!(1..=65536).contains(&a.outgoing_bytes)||r.message_count!=0
+                    ||r.omitted_completed!=0||r.window_count!=0||r.usage.is_some()||r.response.is_some(){
+                    return Err(invalid);
+                }
+            }else if r.attachment_offer.is_some(){return Err(invalid);}
             if r.snapshot==0||r.message_count>MAX_PUBLIC_MESSAGES||r.window_count>MAX_WINDOWS
                 ||r.usage.is_some()&&r.response.is_some(){return Err(invalid);}
             if let Some(u)=&r.usage{
@@ -206,6 +231,9 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
             &&r.response.as_ref().is_some_and(|c|c.index==q.index&&c.offset==q.offset),
         Operation::Propose if q.action==Action::SendSavedText as i32=>r.usage.is_none()&&r.response.is_none()
             &&r.pending==q.action&&r.pending_message_id==q.message_id&&r.pending_message_sequence==q.message_sequence,
+        Operation::Propose|Operation::Withdraw if q.action==Action::SendAttachments as i32=>
+            r.attachment_offer.as_ref().is_some_and(|a|a.batch==q.attachment_batch)
+            &&r.pending==if op==Operation::Propose{q.action}else{0},
         Operation::Propose=>r.usage.is_none()&&r.response.is_none()&&r.pending==q.action,
         Operation::Withdraw=>r.usage.is_none()&&r.response.is_none()&&r.pending==0,
         _=>r.usage.is_none()&&r.response.is_none(),
@@ -219,7 +247,7 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
 pub struct Snapshot {
     pub session:String,pub run:String,pub account:String,pub account_epoch:u64,
     pub revision:u64,pub message_count:u32,pub omitted_completed:u32,
-    pub window_count:u32,pub phase:Phase,pub outcome:Outcome,pub maintenance_run:String,
+    pub window_count:u32,pub phase:Phase,pub outcome:Outcome,pub maintenance_run:String,pub attachment_offer:Option<AttachmentOffer>,
 }
 impl Snapshot{
     pub fn from_status(r:&Reply)->Result<Self,ControlError>{
@@ -236,7 +264,7 @@ impl Snapshot{
             omitted_completed:r.omitted_completed,window_count:r.window_count,
             phase:Phase::try_from(r.phase).map_err(|_|ControlError::Invalid)?,
             outcome:Outcome::try_from(r.outcome).map_err(|_|ControlError::Invalid)?,
-            maintenance_run:r.maintenance_run.clone()})
+            maintenance_run:r.maintenance_run.clone(),attachment_offer:r.attachment_offer.clone()})
     }
     pub fn matches(&self,r:&Reply)->Result<(),ControlError>{
         validate_reply(r.sequence,r)?;
@@ -300,6 +328,22 @@ mod tests{
         r.operation=Operation::Propose as i32;r.action=Action::Interrupt as i32;
         assert!(validate_request(&r).is_err());r.revision=1;assert!(validate_request(&r).is_ok());
         r.run.clear();assert!(validate_request(&r).is_err());
+    }
+    #[test]fn attachment_offer_requires_exact_batch_and_no_text_fallback(){
+        let mut q=Request{version:VERSION,sequence:1,session:"s".into(),run:"r".into(),
+            revision:1,operation:Operation::Propose as i32,action:Action::SendAttachments as i32,
+            ..Default::default()};
+        assert!(validate_request(&q).is_err());q.attachment_batch="batch".into();
+        assert!(validate_request(&q).is_ok());
+        let mut r=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"s".into(),
+            run:"r".into(),account:"a".into(),account_epoch:1,revision:2,snapshot:2,
+            phase:Phase::AttachmentReview as i32,observed_ms:1,expires_ms:2,
+            pending:Action::SendAttachments as i32,attachment_offer:Some(AttachmentOffer{
+                batch:"batch".into(),message_id:"m".into(),message_sequence:1,attachment_count:1,outgoing_bytes:10}),
+            ..Default::default()};
+        assert!(validate_exchange(&q,&r).is_ok());
+        q.attachment_batch="different".into();assert!(validate_exchange(&q,&r).is_err());
+        r.pending=0;r.allowed=vec![Action::SendSavedText as i32];assert!(validate_reply(1,&r).is_err());
     }
     #[test]fn retained_status_requires_distinct_maintenance_run(){
         let mut r=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"session".into(),
