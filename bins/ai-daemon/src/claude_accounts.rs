@@ -67,6 +67,7 @@ impl RegisteredBinding{
     pub(crate) async fn revoke<B:OsStore>(&self,db:&mut Instance,
         broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
         let k=key(&self.account);
+        if !db.is_latest_provider_epoch(self.uid,&k).await?{return Err(Error::Review);}
         let saved=db.provider_account(self.uid,&k).await?.ok_or(Error::Review)?;
         if saved.bound_ms!=self.bound_ms||saved.bound_ms>now||saved.provider!=ProviderKind::Claude
             ||saved.billing!=BillingKind::Subscription{return Err(Error::Review);}
@@ -95,6 +96,7 @@ impl RegisteredBinding{
         broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
         scoped(db,self.uid,&self.session,&self.scope).await?;
         let account=key(&self.account);
+        if !db.is_latest_provider_epoch(self.uid,&account).await?{return Err(Error::Review);}
         let matches=match &self.registration{
             Registration::Native(proof)=>db.match_native_provider_account(self.uid,&account,ProviderKind::Claude,*proof).await?
                 .is_some_and(|s|s.bound_ms==self.bound_ms&&s.revoked_ms.is_none()),

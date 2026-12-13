@@ -3,7 +3,8 @@
 //! is independent of the GUI's same-UID intent; no approval on the wire.
 use std::{fs::{File,OpenOptions},io::{self,Read,Write,IsTerminal},os::unix::fs::OpenOptionsExt,time::Duration};
 use tokio::io::unix::AsyncFd;
-use ai_domain::EvidenceId;
+use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
+use crate::codex_accounts::RegistryReview;
 use ai_ipc::{control::ControlError,linux::{self,Listener},provider_auth::Step};
 use ai_persistence::{Instance,ProviderAccountKey};
 use ai_provider_gateway::{Scope,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
@@ -75,18 +76,18 @@ impl Confirmation for Approved{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Tick{Idle,RequestHandled,Denied,EffectCompleted}
-pub struct HostedLogin<'a,H:Host,S:AnchorStore>{
+pub struct HostedLogin<'a,H:Host,S:AnchorStore,V:OsStore>{
     // Drop listener first so no new requests while native state is released.
-    listener:Listener,endpoint:Endpoint<'a,H,S>,
+    listener:Listener,endpoint:Endpoint<'a,H,S>,broker:&'a mut host::Service<V>,
 }
-impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
+impl<'a,H:Host,S:AnchorStore,V:OsStore> HostedLogin<'a,H,S,V>{
     /// Trusted reviewed configuration only; not a CLI that accepts arbitrary
     /// executables, account attestations or authority from the client.
     /// Bind the socket under the existing exclusive instance lease before
     /// launching the native child. Failure drops only our own listener.
     pub async fn launch(db:&'a mut Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
-        group:cgroup::Group,terminal:&mut Terminal,mut clock:impl FnMut()->u64)->Result<Self,Error>{
+        group:cgroup::Group,terminal:&mut Terminal,broker:&'a mut host::Service<V>,mut clock:impl FnMut()->u64)->Result<Self,Error>{
         let dir=linux::checked_directory(db.instance_directory())?;
         let attempt=random_hex()?;
         let now=clock();
@@ -98,9 +99,9 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
         if !terminal.challenge(&text,Duration::from_millis(remaining.min(CONFIRM_MS))).await?{return Err(Error::Denied);}
         let after=clock();if after<now||after>=review.expires_ms{return Err(Error::Denied);}
         let listener=Listener::bind_provider_auth(&dir)?;
-        let login=Login::launch(db,prepared,scope,journal,store,decoder,authority,group,true,&mut clock).await?;
+        let login=Login::launch(db,prepared,scope,journal,store,decoder,authority,group,true,broker,&mut clock).await?;
         let endpoint=Endpoint::new(login,attempt,clock())?;
-        Ok(Self{listener,endpoint})
+        Ok(Self{listener,endpoint,broker})
     }
     pub fn state(&self)->State{self.endpoint.state()}
     pub fn epoch(&self)->Option<&ProviderAccountKey>{self.endpoint.epoch()}
@@ -115,7 +116,7 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
     /// stage and selection review are still independently supplied by the
     /// existing native authority; terminal consent is necessary, not sufficient.
     pub async fn review_pending(&mut self,terminal:&mut Terminal,mut clock:impl FnMut()->u64,
-        register:impl FnOnce(&Registration,u64)->Result<EvidenceId,process::Error>,
+        register:impl std::ops::AsyncFnOnce(&Registration,u64)->Result<RegistryReview,process::Error>,
         review:Option<&SelectionReview>)->Result<Tick,Error>{
         let Some(intent)=self.endpoint.pending().cloned()else{return Ok(Tick::Idle);};
         let now=clock();
@@ -129,7 +130,7 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
         // Negative response consumes the intent as well. If the host's
         // review expires, the queue will discard it on the next status read.
         let mut confirmation=Approved(approved.then_some(intent.clone()));
-        let result=self.endpoint.execute(&intent,&mut confirmation,IO_MS,&mut clock,register,review).await;
+        let result=self.endpoint.execute(&intent,&mut confirmation,IO_MS,&mut clock,&mut *self.broker,register,review).await;
         match result{Ok(())=>Ok(Tick::EffectCompleted),
             Err(crate::provider_auth_intents::Error::Rejected) if !approved=>Ok(Tick::Denied),
             Err(e)=>Err(e.into())}
