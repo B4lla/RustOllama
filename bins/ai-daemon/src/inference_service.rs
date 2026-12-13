@@ -22,7 +22,7 @@ use tokio::{net::TcpStream, sync::{mpsc, oneshot}, time::{self, MissedTickBehavi
 
 #[derive(Debug)]
 pub enum Error {
-    Config, Cancelled, Clock,
+    Config, Cancelled, Clock, Capacity,
     Transport(inference_transport::Error),
     Remote(inference_remote_stop::Error),
     Pairing(credential_pairing::Error),
@@ -40,7 +40,19 @@ pub enum Control {
     ExecutionPulse { participant: Participant, plan: sockets::Plan, timeout_ms: u64, reply: oneshot::Sender<Result<Hash, Error>> },
     Suspend { node: Hash, session: Session },
     Cancel(RunId),
+    AdmitRelay { input: RelayInput, pulse: PulsePlan, deadline: sockets::Deadline, reply: oneshot::Sender<Result<(), Error>> },
     Shutdown,
+}
+impl Control {
+    /// Queue time is charged to the admission budget. This accepts only
+    /// an already authorized managed tunnel, never a remote Start command.
+    pub fn admit_relay(input: RelayInput, pulse: PulsePlan, timeout_ms: u64,
+        reply: oneshot::Sender<Result<(), Error>>) -> Result<Self, Error> {
+        if timeout_ms == 0 || timeout_ms > 1000 || input.participant != pulse.participant {
+            return Err(Error::Config);
+        }
+        Ok(Self::AdmitRelay { input, pulse, deadline: sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?, reply })
+    }
 }
 pub fn control_lane() -> (mpsc::Sender<Control>, mpsc::Receiver<Control>) {
     mpsc::channel(16)
@@ -148,6 +160,11 @@ impl<L: StopAdapter> Service<L> {
         Ok(Self { transport, registry, remote, local, collector, clock,
             period: Duration::from_millis(period_ms), max_age_ms })
     }
+    /// Register a journal already durably created by the F20 owner.
+    pub fn add_journal(&mut self, journal: ai_runtime_llamacpp::rpc_journal::Journal) -> Result<(), Error> {
+        self.transport.add_journal(journal).map_err(Error::Transport)
+    }
+
     pub fn status(&self) -> Result<ServiceStatus, Error> {
         self.transport.status().map_err(Error::Transport)
     }
@@ -251,7 +268,7 @@ impl<L: StopAdapter> Service<L> {
     pub async fn run_relays(&mut self, server: &Server, inputs: Vec<RelayInput>,
         ready_timeout_ms: u64, incoming: mpsc::Receiver<Control>,
     ) -> Result<Vec<Report>, Error> {
-        self.run_relays_inner(server, inputs, ready_timeout_ms, incoming, None).await
+        self.run_relays_inner(server, inputs, ready_timeout_ms, incoming, None, None).await
     }
 
     /// Automatically schedule execution pulses from F20 last_pulse and TTL.
@@ -267,7 +284,38 @@ impl<L: StopAdapter> Service<L> {
                     || old.plan.coordinator() == plan.plan.coordinator())
         }) { return Err(Error::Config); }
         self.run_relays_inner(server, inputs, ready_timeout_ms, incoming,
-            Some(PulseSchedule { plans, notices })).await
+            Some(PulseSchedule { plans, notices }), None).await
+    }
+
+    /// Long-lived foreground loop, including idle periods. Reports are
+    /// sent to a bounded local consumer after durable observation, rather
+    /// than accumulated in memory. New relay commands use the same owner.
+    /// F20 creation/launch and transport admission are separate operations.
+    pub async fn serve_relays(&mut self, server: &Server, incoming: mpsc::Receiver<Control>,
+        notices: mpsc::Sender<PulseNotice>, reports: mpsc::Sender<Report>,
+    ) -> Result<(), Error> {
+        self.run_relays_inner(server, Vec::new(), 1000, incoming,
+            Some(PulseSchedule { plans: Vec::new(), notices }), Some(reports)).await.map(|_| ())
+    }
+
+    async fn prepare_dynamic_relay(&mut self, server: &Server, mut input: RelayInput,
+        deadline: sockets::Deadline,
+    ) -> Result<ActivePump, Error> {
+        let now = self.now()?;
+        let identity = self.registry.identity(input.node).map_err(Error::Pairing)?;
+        let session = Session { peer: identity.pin, epoch: input.participant.fence.peer_epoch };
+        self.registry.verified_deadline(input.node, session, now).map_err(Error::Pairing)?;
+        if !self.transport.tracks_participant(input.participant) { return Err(Error::Config); }
+        input.tunnel.reviewed_coordinator_channel(input.participant, session.peer).map_err(Error::Tunnel)?;
+        self.transport.require_starting(input.participant, now).map_err(Error::Transport)?;
+        let listener = input.ready_plan.bind().map_err(Error::Sockets)?;
+        self.remote.accept_live_ready(&self.registry, input.participant, server, listener,
+            deadline.remaining().map_err(Error::Sockets)?.min(1000), &self.clock,
+            &mut self.transport, Some(&mut input.tunnel)).await.map_err(Error::Remote)?;
+        self.registry.verified_deadline(input.node, session, self.now()?).map_err(Error::Pairing)?;
+        let channel = input.tunnel.reviewed_coordinator_channel(input.participant, session.peer).map_err(Error::Tunnel)?;
+        Ok(ActivePump { participant: input.participant, node: input.node, session, channel,
+            future: Box::pin(input.tunnel.coordinator(input.local_socket)) })
     }
 
     async fn scheduled_pulse(&mut self, server: &Server, plan: PulsePlan, until: u64,
@@ -287,9 +335,10 @@ impl<L: StopAdapter> Service<L> {
     }
 
     async fn run_relays_inner(&mut self, server: &Server, inputs: Vec<RelayInput>,
-        ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>, schedule: Option<PulseSchedule>,
+        ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>, mut schedule: Option<PulseSchedule>,
+        report_sink: Option<mpsc::Sender<Report>>,
     ) -> Result<Vec<Report>, Error> {
-        if inputs.is_empty() || inputs.len() > MAX_BATCH_RELAYS { return Err(Error::Config); }
+        if (inputs.is_empty() && report_sink.is_none()) || inputs.len() > MAX_BATCH_RELAYS { return Err(Error::Config); }
         for (i, input) in inputs.iter().enumerate() {
             let p = input.participant;
             if p.data.is_none() || inputs[..i].iter().any(|old| {
@@ -334,7 +383,7 @@ impl<L: StopAdapter> Service<L> {
             }
             let mut ticks = time::interval(service.period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            while !pumps.is_empty() {
+            while !pumps.is_empty() || report_sink.is_some() {
                 // A monitor or prior receipt may already have moved a run
                 // to Stopping. Retire only that run's pumps before asking
                 // for another live heartbeat window.
@@ -348,7 +397,10 @@ impl<L: StopAdapter> Service<L> {
                     service.cancel(id)?;
                     pumps.retain(|p| p.participant.fence.run != id);
                 }
-                if pumps.is_empty() { break; }
+                if pumps.is_empty() && report_sink.is_none() { break; }
+                if let Some(schedule) = &mut schedule {
+                    schedule.plans.retain(|plan| pumps.iter().any(|pump| pump.participant == plan.participant));
+                }
                 let mut cancel_after = None;
                 let mut completed_during_pulse = None;
                 let next_pulse = match &schedule {
@@ -414,7 +466,55 @@ impl<L: StopAdapter> Service<L> {
                                 }
                             }
                             Some(Control::Cancel(id)) => { cancel_after = Some(id); }
-                            Some(Control::Shutdown) | None => return Err(Error::Cancelled),
+                            Some(Control::AdmitRelay { input, pulse, deadline, reply }) => {
+                                let participant = input.participant;
+                                let conflict = pumps.iter().any(|old| {
+                                    old.node == input.node || old.participant.fence == participant.fence
+                                        || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant)
+                                }) || schedule.as_ref().is_some_and(|s| s.plans.iter().any(|old|
+                                    old.plan.coordinator() == pulse.plan.coordinator()));
+                                if report_sink.is_none() || schedule.is_none() || participant.data.is_none()
+                                    || pulse.participant != participant || conflict
+                                {
+                                    let _ = reply.send(Err(Error::Config));
+                                } else if pumps.len() >= MAX_BATCH_RELAYS {
+                                    let _ = reply.send(Err(Error::Capacity));
+                                } else if deadline.remaining().is_err() || reply.is_closed() {
+                                    let _ = reply.send(Err(Error::Cancelled));
+                                } else {
+                                    let (result, finished) = {
+                                        let ready = service.prepare_dynamic_relay(server, input, deadline);
+                                        tokio::pin!(ready);
+                                        tokio::select! {
+                                            biased;
+                                            result = &mut ready => (result, None),
+                                            report = next_report(&mut pumps) => (Err(Error::Cancelled), Some(report)),
+                                        }
+                                    };
+                                    match result {
+                                        Ok(pump) => {
+                                            if reply.send(Ok(())).is_err() {
+                                                drop(pump);
+                                                cancel_after = Some(participant.fence.run);
+                                            } else {
+                                                schedule.as_mut().ok_or(Error::Config)?.plans.push(pulse);
+                                                pumps.push(pump);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            cancel_after = Some(participant.fence.run);
+                                            let _ = reply.send(Err(error));
+                                        }
+                                    }
+                                    completed_during_pulse = finished;
+                                }
+                            }
+                            Some(Control::Shutdown) | None => {
+                                // Explicit shutdown of a foreground server seals all
+                                // admissions and retains pending cleanup in the owner.
+                                service.shutdown_step()?;
+                                break;
+                            }
                         }
                         completed_during_pulse
                     }
@@ -457,7 +557,11 @@ impl<L: StopAdapter> Service<L> {
                             }
                             let now = service.now()?;
                             service.transport.observe_relay(&report, now).map_err(Error::Transport)?;
-                            reports.push(report);
+                            if let Some(sink) = &report_sink {
+                                sink.try_send(report).map_err(|_| Error::Capacity)?;
+                            } else {
+                                reports.push(report);
+                            }
                             if report.end != End::Complete {
                                 service.cancel(id)?;
                                 pumps.retain(|p| p.participant.fence.run != id);
@@ -544,6 +648,7 @@ impl<L: StopAdapter> Service<L> {
                                 service.cancel(run)?;
                                 if run == participant.fence.run { break Err(Error::Cancelled); }
                             }
+                            Some(Control::AdmitRelay { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::Shutdown) | None => break Err(Error::Cancelled),
                         }
                     }

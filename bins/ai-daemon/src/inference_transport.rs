@@ -337,6 +337,13 @@ impl DaemonTransport {
         Ok(())
     }
 
+    /// A relay submitted to the foreground service must belong to this
+    /// exact owner, not merely hold a tunnel from another ledger.
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn tracks_participant(&self, participant: Participant) -> bool {
+        self.host.tracks(participant)
+    }
+
     pub fn status(&self) -> Result<ServiceStatus, Error> {
         let mut stopping_runs = 0;
         let mut terminal_runs = 0;
