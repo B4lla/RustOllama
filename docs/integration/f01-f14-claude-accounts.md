@@ -38,3 +38,18 @@ there is no fabricated provider_session_binding and no durable mapping
 from an interactive CLI attempt to the logical session yet.
 Regression tests for registration-reference drift, catalogue change,
 clock and revocation review are written, not executed.
+
+## Logical session correlation before spawn
+
+Registered Claude services now configure an exact local session and
+controller epoch on the selected journal. The reservation record writes
+this correlation before the existing physical launch boundary. V3 payloads
+retain the v2 envelope and include the logical session and account epoch;
+legacy v2 payloads retain their original canonical encoding. V3 lifecycle
+checksums bind the complete reservation, not merely the native review.
+Mismatched epoch, scope, account or local session cannot reserve or clear
+a different attempt. No additional SQL migration or native thread ID is
+introduced. The existing reservation remains until physical release;
+this is recovery correlation, not an archived transcript or successful
+provider turn. The local filesystem journal is cooperative and the
+existing native host remains responsible for actual physical authority.

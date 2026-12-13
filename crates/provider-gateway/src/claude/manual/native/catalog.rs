@@ -358,6 +358,14 @@ impl<A:Authority> Selection<A>{
     pub fn account(&self)->&AccountKey{&self.pin.verified().account.key}
     pub fn scope(&self)->&Scope{&self.pin.verified().account.scope}
     pub fn registration_ref(&self)->String{self.pin.registration_ref()}
+    /// Configure the durable reservation before constructing the dispatcher.
+    /// The host must already have checked the canonical F01 session.
+    pub fn bind_local_session(&mut self,session:ai_domain::SessionId,epoch:EpochId)->Result<(),Error>{
+        let account=self.account().clone();
+        let scope=self.scope().clone();
+        self.journal.bind_local_session(journal::LocalSession{session,account_epoch:1},epoch,account,scope)
+            .map_err(|_|Error::Uncertain)
+    }
     /// Recheck the exact selected generation after external async work.
     /// Does not renew a lease or expose the authority. Any mismatch denies.
     pub fn revalidate(&mut self,mut clock:impl FnMut()->Result<u64,Error>)->Result<u64,Error>{

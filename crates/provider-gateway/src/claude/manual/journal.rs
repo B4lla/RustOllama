@@ -2,7 +2,9 @@
 //! native session IDs are serialized; v2 contains private review metadata. OS lock is cooperative, not sandbox.
 //! A trusted host owns a private directory on a local filesystem. Directory
 //! durability on Windows and ACL/reparse checks need independent validation.
-use super::{End, ProcessRef, ReleaseProof, Review, SpawnProof};
+use super::{End, EpochId, ProcessRef, ReleaseProof, Review, SpawnProof};
+use ai_domain::SessionId;
+use crate::{AccountKey, Scope};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
@@ -131,6 +133,42 @@ fn checked_root(file:&File,root:&Path)->Result<(),Error>{
     }
     Ok(())
 }
+/// Local canonical correlation, never a provider thread ID or input grant.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct LocalSession {
+    pub session: SessionId,
+    pub account_epoch: u64,
+}
+#[derive(Clone)]
+struct SelectionBinding {
+    local: LocalSession,
+    epoch: EpochId,
+    account: AccountKey,
+    scope: Scope,
+}
+impl SelectionBinding {
+    fn matches(&self, review:&Review)->bool{
+        self.epoch==review.epoch && self.account==review.verified.account.key
+            && self.scope==review.verified.account.scope
+    }
+}
+/// V2 receipts retain the original digest. V3 receipts also bind the
+/// complete canonical reservation, including its logical session.
+fn marker_digest(bytes:&[u8],review:&Review)->Result<[u8;32],Error>{
+    if bytes.starts_with(record::MAGIC) {
+        let (saved,local)=record::decode_bound(bytes)?;
+        if &saved!=review{return Err(Error::Correlation);}
+        if local.is_some(){
+            let mut h=Sha256::new();
+            h.update(b"rustollama/claude-reservation-local/v3");
+            h.update(bytes);
+            return Ok(h.finalize().into());
+        }
+    } else if bytes!=encode(review_digest(review)){
+        return Err(Error::Correlation);
+    }
+    Ok(review_digest(review))
+}
 pub struct Journal {
     root: PathBuf,
     marker: PathBuf,
@@ -140,6 +178,7 @@ pub struct Journal {
     root_handle: File,
     lock_path: PathBuf,
     owned: Option<[u8; 32]>,
+    selection: Option<SelectionBinding>,
 }
 impl Journal {
     pub(super) fn root(&self) -> &Path { &self.root }
@@ -153,7 +192,7 @@ impl Journal {
             .open(&lock_path).map_err(|_| Error::Io)?;
         checked_open(&lock,&lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
-        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None };
+        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None, selection: None };
         journal.check_root()?;
         Ok(journal)
     }
@@ -216,7 +255,7 @@ impl Journal {
             (Some(marker), Some(events)) => {
                 if !marker.starts_with(record::MAGIC) { return Err(Error::Corrupt); }
                 let review = record::decode(&marker)?;
-                lifecycle::decode(&events, &review_digest(&review))?;
+                lifecycle::decode(&events, &marker_digest(&marker,&review)?)?;
                 Ok(true)
             }
             (Some(_), None) => Ok(true),
@@ -224,18 +263,17 @@ impl Journal {
     }
     /// Historical process identity; absence means unknown, not no spawn.
     pub fn lifecycle(&self, review: &Review) -> Result<Lifecycle, Error> {
-        if !self.matches_review(review)? { return Err(Error::Correlation); }
+        let digest=self.bound_digest(review)?;
         match self.read_lifecycle()? {
-            Some(bytes) => Ok(lifecycle::decode(&bytes, &review_digest(review))?.0),
+            Some(bytes) => Ok(lifecycle::decode(&bytes, &digest)?.0),
             None => Ok(Lifecycle::default()),
         }
     }
     fn append_event(&mut self, review: &Review, event: Event<'_>) -> Result<(), Error> {
-        if self.owned != Some(review_digest(review)) || !self.matches_review(review)? {
-            return Err(Error::Correlation);
-        }
+        let digest=self.bound_digest(review)?;
+        if self.owned != Some(digest) { return Err(Error::Correlation); }
         let previous = self.read_lifecycle()?;
-        let next = lifecycle::append(previous.as_deref().unwrap_or(&[]), &review_digest(review), event)?;
+        let next = lifecycle::append(previous.as_deref().unwrap_or(&[]), &digest, event)?;
         let mut options = private_options();
         options.append(true);
         if previous.is_none() { options.create_new(true); }
@@ -279,6 +317,35 @@ impl Journal {
     }
     /// Historical metadata only. Never feed into admission or authorize
     /// a new process. Expired account snapshots remain recoverable.
+    /// Called by the selected principal before constructing the dispatcher.
+    /// The binding is written with the reservation before any physical spawn.
+    pub(super) fn bind_local_session(&mut self,local:LocalSession,epoch:EpochId,
+        account:AccountKey,scope:Scope)->Result<(),Error>{
+        if self.selection.is_some()||self.owned.is_some()||self.pending()?{return Err(Error::Pending);}
+        if local.account_epoch!=1||account.owner!=scope.owner||account.provider.as_str()!="claude"
+            ||scope.project.is_none(){return Err(Error::Correlation);}
+        self.selection=Some(SelectionBinding{local,epoch,account,scope});
+        Ok(())
+    }
+    /// Historical logical correlation only; legacy records lack this field.
+    pub fn saved_local_session(&self)->Result<Option<LocalSession>,Error>{
+        match self.read_marker()? {
+            Some(bytes) if bytes.starts_with(record::MAGIC)=>Ok(record::decode_bound(&bytes)?.1),
+            Some(_)=>Err(Error::Legacy),
+            None=>Ok(None),
+        }
+    }
+    fn bound_digest(&self,review:&Review)->Result<[u8;32],Error>{
+        let bytes=self.read_marker()?.ok_or(Error::Correlation)?;
+        let digest=marker_digest(&bytes,review)?;
+        if let Some(binding)=&self.selection {
+            if !binding.matches(review)||!bytes.starts_with(record::MAGIC)
+                ||record::decode_bound(&bytes)?.1.as_ref()!=Some(&binding.local){
+                return Err(Error::Correlation);
+            }
+        }
+        Ok(digest)
+    }
     pub fn saved_review(&self) -> Result<Option<Review>, Error> {
         match self.read_marker()? {
             Some(bytes) if bytes.starts_with(record::MAGIC) => Ok(Some(record::decode(&bytes)?)),
@@ -288,7 +355,11 @@ impl Journal {
     }
     pub fn matches_review(&self, review: &Review) -> Result<bool, Error> {
         match self.read_marker()? {
-            Some(bytes) if bytes.starts_with(record::MAGIC) => Ok(record::decode(&bytes)? == *review),
+            Some(bytes) if bytes.starts_with(record::MAGIC) => {
+                let (saved,local)=record::decode_bound(&bytes)?;
+                Ok(saved==*review&&self.selection.as_ref().is_none_or(|b|
+                    b.matches(review)&&local.as_ref()==Some(&b.local)))
+            },
             Some(bytes) => Ok(bytes == encode(review_digest(review))),
             None => Ok(false),
         }
@@ -298,14 +369,19 @@ impl Journal {
     /// uncertain: caller must not launch or remove the marker automatically.
     pub fn reserve(&mut self, review: &Review) -> Result<(), Error> {
         if self.owned.is_some() || self.pending()? { return Err(Error::Pending); }
-        let digest = review_digest(review);
-        let bytes = record::encode(review)?;
+        let bytes=match &self.selection {
+            Some(binding) if binding.matches(review)=>record::encode_bound(review,Some(&binding.local))?,
+            Some(_)=>return Err(Error::Correlation),
+            None=>record::encode(review)?,
+        };
+        let digest=marker_digest(&bytes,review)?;
         let mut f = private_options().write(true).create_new(true).open(&self.marker)
             .map_err(|_| Error::Io)?;
         checked_open(&f,&self.marker)?;self.check_root()?;
         f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
         checked_open(&f,&self.marker)?;self.check_root()?;
         self.sync_parent()?;
+        if self.read_marker()?.as_deref()!=Some(bytes.as_slice()){return Err(Error::Reconciliation);}
         self.owned = Some(digest);
         Ok(())
     }
@@ -319,7 +395,7 @@ impl Journal {
             (End::ProcessTreeReleased, Some(p)) if p.pid != 0 && p.start_identity != 0 => {},
             _ => return Err(Error::Correlation),
         }
-        let digest = review_digest(&proof.review);
+        let digest = self.bound_digest(&proof.review)?;
         if self.owned != Some(digest) && proof.reconciliation.is_none() {
             return Err(Error::Reconciliation);
         }
@@ -362,7 +438,7 @@ pub struct CustodyJournal<'a> {
 }
 impl<'a> CustodyJournal<'a> {
     pub(super) fn new(journal: &'a mut Journal, review: &'a Review) -> Result<Self, Error> {
-        if journal.owned != Some(review_digest(review)) || !journal.matches_review(review)? {
+        if journal.owned != Some(journal.bound_digest(review)?) {
             return Err(Error::Correlation);
         }
         Ok(Self { journal, review })

@@ -88,8 +88,9 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
             .map_err(Error::Catalog)?;
-        let selection=claude_accounts::select_registered(&instance,uid,session,credentials,selection,
+        let mut selection=claude_accounts::select_registered(&instance,uid,session,credentials,selection,
             ||platform.now_ms()).await.map_err(Error::Canonical)?;
+        selection.bind_local_session(session.clone(),request.epoch.clone()).map_err(Error::Catalog)?;
         Self::finish_open(dir.as_path(),instance,request.epoch,selection,platform,observer,broker,admission)
     }
     fn finish_open(dir:&Path,instance:Instance,epoch:EpochId,selection:catalog::Selection<A>,
