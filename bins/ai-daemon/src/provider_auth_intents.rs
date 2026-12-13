@@ -107,6 +107,9 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
         self.queue.observe(now)?;Ok(self.queue.pending.clone())
     }
     pub fn epoch(&self)->Option<&ai_persistence::ProviderAccountKey>{self.login.epoch()}
+    pub fn activated_receipt(&mut self,now:u64)->Result<EvidenceId,Error>{
+        self.login.activated_receipt(now).map_err(Error::Controller)
+    }
     fn allowed(&self)->Vec<wire::Step>{
         STEPS.into_iter().filter(|s|local(*s).is_some_and(|s|self.login.allowed(s))).collect()
     }

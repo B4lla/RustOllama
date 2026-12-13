@@ -83,7 +83,7 @@ pub enum DriveOutcome{Paused,Published(ProviderAccountKey),Aborted}
 /// label or the F18 deny-list; no default implementation fabricates proof.
 pub trait RegistrationAuthority{
     fn stage(&mut self,registration:&Registration,now:u64)->Result<EvidenceId,process::Error>;
-    fn selection(&mut self,account:&AccountKey,scope:&Scope,now:u64)->Result<SelectionReview,process::Error>;
+    fn selection(&mut self,account:&AccountKey,scope:&Scope,staged:&EvidenceId,now:u64)->Result<SelectionReview,process::Error>;
 }
 fn effect_allowed(step:Step,confirmed:bool,broker_live:bool)->bool{
     confirmed&&(broker_live||matches!(step,Step::Cancel|Step::Abort))
@@ -177,7 +177,9 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
         let mut approved=effect_allowed(intent.step(),human,live);
         let mut selection=None;
         if approved&&intent.step()==Step::PublishAccount{
-            match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),clock()){
+            let observed=clock();
+            let staged=self.endpoint.activated_receipt(observed)?;
+            match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),&staged,observed){
                 Ok(r)=>selection=Some(r),Err(_)=>approved=false,
             }
         }
