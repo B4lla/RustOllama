@@ -178,3 +178,13 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
 ```
+
+## Canonical F01 APIs and saved provider recovery state
+- Synced #30 at `a1a1cff` via `c9b609e`: 23 changed base paths, one divergent persistence export file reconciled. Includes canonical context/retrieval, CAS, revision, provider session and scheduler APIs. No product mutation or migration executed.
+- Providers uses the canonical saved session inspector for every session on the bounded page and for parent sessions in turn/receipt views. Exact owner, account ID/epoch, provider, session, capability revision and binding timestamp checked. One local wall-clock observation per request. Seven distinct states (saved, closed, revoked, expired, changed, not yet observed, unavailable) rendered in both locales. Opaque thread reference stays inside persistence. Historical state only, not a successful login or permission to resume, reconnect or dispatch.
+- Regression sources extend revoked epoch/parent and redaction checks; all seven bilingual labels distinct. Not compiled or executed.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::provider_history
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db provider_recovery_tests
+```

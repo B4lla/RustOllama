@@ -278,10 +278,24 @@ fn account_lines(a:&providers::Account,l:Locale,selected:bool)->Vec<String>{
     else{rows.push(tr(l,"No capability revision recorded","Sin revisión de capacidades registrada").into());}
     rows
 }
+fn provider_recovery_label(state:ai_persistence::ProviderSessionState,l:Locale)->&'static str{
+    use ai_persistence::ProviderSessionState::*;
+    match state{
+        Saved=>tr(l,"Saved binding","Vinculación guardada"),
+        SessionClosed=>tr(l,"Session closed","Sesión cerrada"),
+        AccountRevoked=>tr(l,"Account revoked","Cuenta revocada"),
+        CapabilityExpired=>tr(l,"Capability expired","Capacidad caducada"),
+        CapabilityChanged=>tr(l,"Capability changed","Capacidad modificada"),
+        NotYetObserved=>tr(l,"Not yet observed","Aún no observada"),
+        Unavailable=>tr(l,"Unavailable","No disponible"),
+    }
+}
 fn provider_session_lines(s:&providers::Session,l:Locale,selected:bool)->Vec<String>{
     vec![format!("{}{} · {}: {}",if selected{"▸ "}else{""},s.id.as_str(),tr(l,"Conversation","Conversación"),s.chat.as_str()),
         format!("{}: {} ms · {}: {} · {}",tr(l,"Bound","Vinculada"),s.bound_ms,tr(l,"Capability revision","Revisión de capacidades"),s.capability_revision,
-            s.closed_ms.map_or_else(||tr(l,"Logically open","Abierta lógicamente").into(),|t|format!("{}: {t} ms",tr(l,"Closed","Cerrada"))))]
+            s.closed_ms.map_or_else(||tr(l,"Logically open","Abierta lógicamente").into(),|t|format!("{}: {t} ms",tr(l,"Closed","Cerrada")))),
+        format!("{}: {} · {}: {} ms",tr(l,"Saved recovery state (not authenticated)","Estado guardado de recuperación (no autenticado)"),
+            provider_recovery_label(s.recovery_state,l),tr(l,"Local observation (epoch)","Observación local (epoch)"),s.observed_ms)]
 }
 fn provider_lines(v:&providers::View,l:Locale,selected:Option<usize>)->Vec<String>{
     use providers::View;
@@ -406,5 +420,20 @@ mod tests{
         let (p,short)=preview("a\n\u{202e}\u{1b}");
         assert!(!short);assert!(!p.chars().any(char::is_control));assert!(p.contains("\\n"));assert!(p.contains("\\u{202e}"));
         let (p,short)=preview(&"é".repeat(200));assert!(short);assert!(p.len()<=256);assert!(p.ends_with('}'));
+    }
+}
+
+#[cfg(test)]
+mod provider_recovery_tests{
+    use super::*;
+    use ai_persistence::ProviderSessionState::*;
+    #[test]
+    fn recovery_labels_distinguish_all_states_without_claiming_login(){
+        let states=[Saved,SessionClosed,AccountRevoked,CapabilityExpired,CapabilityChanged,NotYetObserved,Unavailable];
+        for locale in [Locale::En,Locale::Es]{
+            let labels:std::collections::BTreeSet<_>=states.iter().map(|s|provider_recovery_label(*s,locale)).collect();
+            assert_eq!(labels.len(),states.len());
+            assert!(labels.iter().all(|l|!l.contains("logged in")&&!l.contains("sesión iniciada")));
+        }
     }
 }

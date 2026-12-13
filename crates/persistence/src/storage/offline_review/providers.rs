@@ -1,6 +1,6 @@
 //! F01 v22 provider history projection, not vault or provider authority.
 //! Omit credential, thread, turn and evidence references and capability hashes.
-use crate::{Instance,Result,StoreError};
+use crate::{Instance,ProviderSessionState,Result,StoreError};
 use ai_domain::{ConversationId,SessionId,RunId};
 const PAGE:usize=15;
 #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -31,7 +31,7 @@ pub struct Capability{pub revision:u64,pub adapter:String,pub observed_ms:u64,pu
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Account{pub key:AccountKey,pub provider:Provider,pub billing:Billing,pub bound_ms:u64,pub revoked_ms:Option<u64>,pub latest:Option<Capability>}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Session{pub id:SessionId,pub chat:ConversationId,pub bound_ms:u64,pub closed_ms:Option<u64>,pub capability_revision:u64}
+pub struct Session{pub id:SessionId,pub chat:ConversationId,pub bound_ms:u64,pub closed_ms:Option<u64>,pub capability_revision:u64,pub recovery_state:ProviderSessionState,pub observed_ms:u64}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Run{pub id:RunId,pub bound_ms:u64,pub receipts:u64}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -73,9 +73,15 @@ fn account(r:ARow)->Result<Account>{
     if a.key.epoch==0||a.revoked_ms.is_some_and(|v|v<a.bound_ms)||(a.provider==Provider::Local)!=(a.billing==Billing::Local){return Err(StoreError::Integrity);}
     Ok(a)
 }
-fn session(r:SRow,a:&Account)->Result<Session>{
+async fn session(db:&Instance,uid:u32,r:SRow,a:&Account,now:u64)->Result<Session>{
     let (s,c,b,closed,rev)=r;
-    let s=Session{id:SessionId::parse(&s).map_err(|_|StoreError::Integrity)?,chat:ConversationId::parse(&c).map_err(|_|StoreError::Integrity)?,bound_ms:n(b)?,closed_ms:closed.map(n).transpose()?,capability_revision:n(rev)?};
+    let id=SessionId::parse(&s).map_err(|_|StoreError::Integrity)?;
+    let saved=db.inspect_provider_session(uid,&id,now).await?.ok_or(StoreError::Integrity)?;
+    if saved.session!=id||saved.binding.account.id!=a.key.id||saved.binding.account.epoch!=a.key.epoch
+        ||saved.provider.as_str()!=a.provider.as_str()||saved.binding.capability_revision!=n(rev)?
+        ||saved.binding.created_ms!=n(b)?{return Err(StoreError::Integrity);}
+    // Project only the state; never expose the opaque provider thread reference.
+    let s=Session{id,chat:ConversationId::parse(&c).map_err(|_|StoreError::Integrity)?,bound_ms:n(b)?,closed_ms:closed.map(n).transpose()?,capability_revision:n(rev)?,recovery_state:saved.state,observed_ms:now};
     if a.billing==Billing::Api||s.bound_ms<a.bound_ms||a.revoked_ms.is_some_and(|v|s.bound_ms>v)
         ||s.capability_revision==0||a.latest.as_ref().is_none_or(|v|s.capability_revision>v.revision){return Err(StoreError::Integrity);}
     Ok(s)
@@ -106,10 +112,10 @@ async fn get_account(db:&Instance,uid:i64,k:&AccountKey)->Result<Account>{
     let r:ARow=sqlx::query_as(&sql).bind(uid).bind(&k.id).bind(key(k)?).fetch_optional(&db.pool).await?.ok_or(StoreError::CatalogUnavailable)?;
     account(r)
 }
-async fn get_session(db:&Instance,uid:i64,a:&Account,s:&SessionId)->Result<Session>{
+async fn get_session(db:&Instance,uid:i64,a:&Account,s:&SessionId,now:u64)->Result<Session>{
     let sql=format!("{S} AND p.session_id=?4");
     let r:SRow=sqlx::query_as(&sql).bind(uid).bind(&a.key.id).bind(key(&a.key)?).bind(s.as_str()).fetch_optional(&db.pool).await?.ok_or(StoreError::HistoryUnavailable)?;
-    session(r,a)
+    session(db,u32::try_from(uid).map_err(|_|StoreError::Integrity)?,r,a,now).await
 }
 async fn get_run(db:&Instance,uid:i64,a:&Account,s:&Session,r:&RunId)->Result<Run>{
     let sql=format!("{R} AND t.run_id=?5");
@@ -117,6 +123,9 @@ async fn get_run(db:&Instance,uid:i64,a:&Account,s:&Session,r:&RunId)->Result<Ru
     run(raw,a,s)
 }
 pub(super) async fn read(db:&Instance,uid:u32,query:Query)->Result<View>{
+    // One wall-clock observation for the entire page, not a provider heartbeat.
+    let now=u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_|StoreError::Integrity)?.as_millis()).map_err(|_|StoreError::IntegerRange)?;
     let uid=i64::from(uid);
     let bad:i64=sqlx::query_scalar(include_str!("../../../queries/provider_metadata_integrity.sql")).fetch_one(&db.pool).await?;
     if bad!=0{return Err(StoreError::Integrity);}
@@ -132,12 +141,14 @@ pub(super) async fn read(db:&Instance,uid:u32,query:Query)->Result<View>{
             let account=get_account(db,uid,&k).await?;
             let sql=format!("{S} AND p.session_id>?4 ORDER BY p.session_id LIMIT 16");
             let raw:Vec<SRow>=sqlx::query_as(&sql).bind(uid).bind(&k.id).bind(key(&k)?).bind(after.as_ref().map_or("",SessionId::as_str)).fetch_all(&db.pool).await?;
-            let(rows,next)=page(raw.into_iter().map(|r|session(r,&account)).collect::<Result<Vec<_>>>()?,|r|r.id.as_str().to_owned(),after.as_ref().map(|a|a.as_str().to_owned()))?;
+            let mut decoded=Vec::with_capacity(raw.len());
+            for r in raw{decoded.push(session(db,u32::try_from(uid).map_err(|_|StoreError::Integrity)?,r,&account,now).await?);}
+            let(rows,next)=page(decoded,|r|r.id.as_str().to_owned(),after.as_ref().map(|a|a.as_str().to_owned()))?;
             let next=next.map(|s|SessionId::parse(&s).map_err(|_|StoreError::Integrity)).transpose()?;
             Ok(View::Sessions{account,rows,next})
         }
         Query::Runs{account:k,session:s,after}=>{
-            let account=get_account(db,uid,&k).await?;let session=get_session(db,uid,&account,&s).await?;
+            let account=get_account(db,uid,&k).await?;let session=get_session(db,uid,&account,&s,now).await?;
             let sql=format!("{R} AND t.run_id>?5 ORDER BY t.run_id LIMIT 16");
             let raw:Vec<RRow>=sqlx::query_as(&sql).bind(uid).bind(&k.id).bind(key(&k)?).bind(s.as_str()).bind(after.as_ref().map_or("",RunId::as_str)).fetch_all(&db.pool).await?;
             let(rows,next)=page(raw.into_iter().map(|r|run(r,&account,&session)).collect::<Result<Vec<_>>>()?,|r|r.id.as_str().to_owned(),after.as_ref().map(|a|a.as_str().to_owned()))?;
@@ -145,7 +156,7 @@ pub(super) async fn read(db:&Instance,uid:u32,query:Query)->Result<View>{
             Ok(View::Runs{account,session,rows,next})
         }
         Query::Usage{account:k,session:s,run:r,after}=>{
-            let account=get_account(db,uid,&k).await?;let session=get_session(db,uid,&account,&s).await?;let run=get_run(db,uid,&account,&session,&r).await?;
+            let account=get_account(db,uid,&k).await?;let session=get_session(db,uid,&account,&s,now).await?;let run=get_run(db,uid,&account,&session,&r).await?;
             if after>run.receipts{return Err(StoreError::InvalidCatalogPage);}
             let raw:Vec<(i64,String,Option<i64>,String,i64)>=sqlx::query_as("SELECT u.seq,u.metric,u.value,u.observation,u.recorded_ms FROM provider_usage_receipt u JOIN local_owner l USING(owner_id) WHERE l.singleton=1 AND l.linux_uid=? AND u.run_id=? AND u.seq>? ORDER BY u.seq LIMIT 16")
                 .bind(uid).bind(r.as_str()).bind(int(after)?).fetch_all(&db.pool).await?;

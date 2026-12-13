@@ -345,10 +345,14 @@ mod tests{
         let OfflineSnapshot::Providers{view:View::Sessions{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Sessions{account:old.clone(),after:None}}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(rows[0].id,s);
+        assert_eq!(rows[0].recovery_state,crate::ProviderSessionState::AccountRevoked);
+        assert!(rows[0].observed_ms>=30);
+        assert!(!format!("{rows:?}").contains("private-thread"));
         assert!(matches!(review_existing(dir.path(),OfflineRequest::Providers{query:Query::Runs{account:new.clone(),session:s.clone(),after:None}}).await,Err(StoreError::HistoryUnavailable)));
-        let OfflineSnapshot::Providers{view:View::Runs{rows,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Runs{account:old.clone(),session:s.clone(),after:None}}).await?
+        let OfflineSnapshot::Providers{view:View::Runs{rows,session,..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Runs{account:old.clone(),session:s.clone(),after:None}}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(rows[0].id,run);assert_eq!(rows[0].receipts,17);
+        assert_eq!(session.recovery_state,crate::ProviderSessionState::AccountRevoked);
         let OfflineSnapshot::Providers{view:View::Usage{rows,next:Some(next),..}}=review_existing(dir.path(),OfflineRequest::Providers{query:Query::Usage{account:old.clone(),session:s.clone(),run:run.clone(),after:0}}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(rows.len(),15);assert_eq!(next,15);
