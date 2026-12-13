@@ -37,7 +37,7 @@ impl Terminal{
         if !file.is_terminal(){return Err(Error::Denied);}
         Ok(Self{fd:AsyncFd::new(file)?})
     }
-    async fn challenge(&mut self,description:&str,deadline:Duration)->Result<bool,Error>{
+    pub(crate) async fn challenge(&mut self,description:&str,deadline:Duration)->Result<bool,Error>{
         if deadline.is_zero(){return Ok(false);}
         let nonce=random_hex()?;
         let prompt=format!("\nRustOllama local authentication review\n{description}\nType {nonce} then Enter to approve; anything else denies.\n");
