@@ -29,3 +29,24 @@ No changes to SQL schema and no validation executed. Commands:
 cargo test -p ai-daemon --features codex-provider-service --lib
 cargo test -p ai-context-engine --features export-lab --lib
 cargo test -p ai-provider-gateway --lib
+
+## Explicit maintenance of a retained Codex conversation
+
+The gateway exposes a read-only parked checkpoint review after the
+physical child/group and published retained claim are checked.
+The daemon creates a 60-second-or-shorter confirmation tied to that
+checkpoint, native thread, account epoch, worker, model/capability and
+an already registered distinct maintenance run in the same live F01
+session/project. Occupied context is intentionally unknown in the preview.
+The consumed confirmation rechecks canonical scope and the retained
+route, then delegates to the existing exclusive manual compaction
+Gate/Book and pinned wire implementation. The independently supplied
+host review must verify context, idle status and native effects.
+The approval expiry can only be shortened. After the operation the
+new retained checkpoint and canonical session are rechecked. Results
+distinguish completion with/without measurement and no reduction;
+no cumulative token count is relabelled as context. No automatic retry,
+new thread, provider session/turn receipt, or terminal record is
+fabricated. The principal must still drive the actual maintenance
+owner, record its canonical run terminal and connect the UI control.
+No execution or validation was performed.

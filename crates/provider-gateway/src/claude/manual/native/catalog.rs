@@ -538,8 +538,10 @@ mod tests{
         let v=observed(&root);let scope=v.verified.account.scope.clone();
         let pin=Pin::new(v.clone(),2).unwrap();
         let mut next=v.clone();next.generation+=1;
+        assert_ne!(pin.native_account_proof().unwrap(),Pin::new(next.clone(),2).unwrap().native_account_proof().unwrap());
         assert_ne!(pin.registration_ref(),Pin::new(next,2).unwrap().registration_ref());
         let mut next=v.clone();next.login_binding=ai_domain::EvidenceId::parse("different-login").unwrap();
+        assert_ne!(pin.native_account_proof().unwrap(),Pin::new(next.clone(),2).unwrap().native_account_proof().unwrap());
         assert_ne!(pin.registration_ref(),Pin::new(next,2).unwrap().registration_ref());
         let mut selected=c.select(&key("first"),&scope,Source{observation:v,calls:0,drift:false},||Ok(2)).unwrap();
         assert_eq!(selected.registration_ref(),pin.registration_ref());
