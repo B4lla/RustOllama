@@ -118,3 +118,21 @@ async fn provider_session_receipt_recovers_without_rebinding() -> TestResult {
     Instance::check(dir.path()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn exact_account_and_registration_readback() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let draft=provider("new-account",BillingKind::Subscription);
+    let account=db.record_provider_account(UID,&draft,0,105).await?;
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.key,account);
+    assert!(db.matches_provider_registration(UID,&account,&draft,105).await?);
+    assert!(!db.matches_provider_registration(UID,&account,&draft,106).await?);
+    let mut different=draft.clone();different.vault_ref=Some("other-ref".into());
+    assert!(!db.matches_provider_registration(UID,&account,&different,105).await?);
+    assert!(db.provider_account(UID+1,&account).await.is_err());
+    assert!(db.matches_provider_registration(UID+1,&account,&draft,105).await.is_err());
+    db.revoke_provider_account(UID,&account,110).await?;
+    assert!(!db.matches_provider_registration(UID,&account,&draft,105).await?);
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(110));
+    db.close().await;Ok(())
+}

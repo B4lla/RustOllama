@@ -68,6 +68,29 @@ impl Instance {
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())
     }
+    /// Exact owner/account/epoch lookup; never exposes the credential reference.
+    pub async fn provider_account(&self,uid:u32,k:&ProviderAccountKey)->Result<Option<ProviderAccountSummary>> {
+        if !valid_key(k) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let row:Option<(String,String,i64,Option<i64>)>=sqlx::query_as("SELECT provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=?")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).fetch_optional(&mut *tx).await?;
+        let record=row.map(|(p,b,t,r)|{
+            if r.is_some_and(|x|x<t) {return Err(StoreError::Integrity);}
+            Ok(ProviderAccountSummary{key:k.clone(),provider:ProviderKind::parse(&p)?,billing:BillingKind::parse(&b)?,bound_ms:uint(t)?,revoked_ms:r.map(uint).transpose()?})
+        }).transpose()?;
+        tx.commit().await?;Ok(record)
+    }
+    /// Confirm the exact immutable registration staged by a trusted host.
+    /// No retrieval of the opaque vault reference; no login or grant.
+    pub async fn matches_provider_registration(&self,uid:u32,k:&ProviderAccountKey,d:&ProviderAccountDraft,bound_ms:u64)->Result<bool> {
+        if !valid_key(k)||k.id!=d.id||d.vault_ref.as_deref().is_some_and(|r|!valid_id(r)) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=? AND provider=? AND billing_kind=? AND credential_ref IS ? AND bound_ms=? AND revoked_ms IS NULL)")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(d.provider.as_str()).bind(d.billing.as_str()).bind(d.vault_ref.as_deref()).bind(int(bound_ms)?).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
+    }
     pub async fn list_provider_accounts(&self,uid:u32,after:Option<&ProviderAccountKey>,limit:u32)->Result<ProviderAccountPage> {
         if !(1..=64).contains(&limit)||after.is_some_and(|k|!valid_key(k)) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
