@@ -178,12 +178,14 @@ async fn turn_receipt_exact_scope_account_and_capability() -> TestResult {
 async fn reviewed_history_batch_is_atomic_scoped_and_exactly_replayable() -> TestResult {
     use ai_domain::{MessageId,ProjectId};
     let (_dir,mut db)=fixture().await?;
-    let chat=ConversationId::parse("chat")?;
+    let chat=ConversationId::parse("import-chat")?;
     let workspace=WorkspaceId::parse("w")?;
     let project=ProjectId::parse("p")?;
     db.create_project(UID,&project,&workspace).await?;
+    db.create_conversation(UID,&chat,103).await?;
     db.bind_conversation_project(UID,&chat,&project).await?;
-    let session=SessionId::parse("s")?;
+    let session=SessionId::parse("import-session")?;
+    db.create_session(UID,&session,&chat,104).await?;
     let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
     db.append_provider_capability(UID,&k,0,&capability(),106).await?;
     db.bind_provider_session(UID,&session,&k,1,"native",107).await?;

@@ -274,15 +274,16 @@ pub async fn poll_recorded<A: Authority, S: AnchorStore>(
     Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence })
 }
 
-/// Copy only the complete independently reviewed native history revision.
-    /// No raw reasoning/tool output, no provider replay, no implicit import
-    /// or transfer to a different account. Preserve deterministic message IDs.
+/// Metadata receipt for an explicitly reviewed local history copy.
 #[derive(Debug, Serialize)]
 pub struct ImportedHistory {
     pub messages: usize,
     pub omitted: usize,
     pub last_sequence: Option<u64>,
 }
+/// Copy only the complete independently reviewed native history revision.
+/// No raw reasoning/tool output, provider replay or implicit transfer.
+/// Preserve deterministic message IDs.
 pub async fn import_reviewed_history<A: Authority, S: AnchorStore>(
     db: &mut Instance, uid: u32, expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
