@@ -1946,6 +1946,40 @@
         Ok(())
     }
 
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
+    fn history_targets_park_drafts_and_fence_old_composer_tokens()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        m.service_review.configure_history_ipc(config)?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("first")));
+        let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(||invalid("route"))?;
+        assert!(m.dispatch(route));
+        let old=m.composer_token().ok_or_else(||invalid("composer"))?;
+        let next=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"");
+        assert!(!m.compose_key(old,Key::Insert("stale")));
+        assert!(m.any_composer_draft());assert!(!m.request_window_close());
+        let close=m.close_confirm_action().ok_or_else(||invalid("close"))?;
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("second")));
+        assert_ne!(m.close_confirm_action(),Some(close));
+        let previous=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatPrevious).ok_or_else(||invalid("previous"))?;
+        assert!(m.dispatch(previous));assert_eq!(m.composer.body_text(),"first");assert_eq!(m.composer.route(),Route::Local);
+        assert!(!m.dispatch(next));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Undo));assert_eq!(m.composer.body_text(),"");
+        let next=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"second");
+        let child=m.fork_window()?;assert!(!child.any_composer_draft());Ok(())
+    }
+
     #[test]
     fn chat_reuse_edit_and_quote_do_not_change_original_history()->io::Result<()>{
         let temp=tempfile::tempdir()?;

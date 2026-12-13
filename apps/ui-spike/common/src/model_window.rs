@@ -70,7 +70,7 @@ impl Model {
         let dirty = tabs.iter().filter(|(token,dirty)| *dirty && matches(token)).count();
         if !window && (targets.is_empty() || (matches!(scope, CloseScope::Discard(_)) && dirty == 0)) { return None; }
         Some(CloseSnapshot { panel:self.display.panel, active, tabs, targets, dirty,
-            composer:window.then(|| (self.composer.revision(), self.composer.has_draft())),
+            composer:window.then(|| (self.composer.revision(), self.any_composer_draft())),
             studio:window.then(|| (self.studio.revision, self.studio.any_dirty())),
             workspace:window.then(||self.workspace_view.dirty_state()) })
     }

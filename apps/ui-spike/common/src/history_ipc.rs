@@ -154,6 +154,10 @@ impl Outbox{
     pub(crate) fn reset_idle_target(&mut self){
         if self.idle(){self.last_saved=None;self.journal_error=false;}
     }
+    pub(crate) fn saved_revision(&self)->Option<u64>{self.last_saved.map(|t|t.revision)}
+    pub(crate) fn restore_saved_revision(&mut self,generation:u64,revision:Option<u64>){
+        if self.idle(){self.last_saved=revision.map(|revision|ComposerToken{chat_generation:generation,revision});}
+    }
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
@@ -229,6 +233,10 @@ mod outbox_tests{
         assert_eq!(f.request,req);
         let (tx,rx)=mpsc::sync_channel(1);tx.send(Ok(7)).map_err(|_|io::Error::other("channel"))?;
         o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge(&config));
-        assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));Ok(())
+        assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));
+        let saved=o.saved_revision();o.reset_idle_target();
+        assert!(o.can_stage(token));o.restore_saved_revision(4,saved);
+        assert!(!o.can_stage(ComposerToken{chat_generation:4,revision:2}));
+        assert!(o.can_stage(ComposerToken{chat_generation:4,revision:3}));Ok(())
     }
 }

@@ -684,6 +684,16 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
         {let _=c;false}
     }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_selected_chat(&self)->Option<&str>{
+        self.history_ipc.as_ref().map(|c|c.chat().as_str())
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn restore_history_saved_revision(&mut self,generation:u64,revision:Option<u64>){
+        self.history_outbox.restore_saved_revision(generation,revision);
+    }
     fn history_switch_available(&self,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {
@@ -1336,7 +1346,7 @@ impl View{
             }
         }}}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        if p==Panel::Chat{if let Some(c)=&self.history_ipc{rows.push(c.scope_line(l));rows.push(tr(l,"Clear composer draft and finish pending writes before changing IPC destination.","Limpia el borrador y termina las escrituras pendientes antes de cambiar de destino IPC.").into());rows.extend(self.history_admin.lines(c,l));}rows.extend(self.history_outbox.lines(l));}
+        if p==Panel::Chat{if let Some(c)=&self.history_ipc{rows.push(c.scope_line(l));rows.push(tr(l,"Drafts stay in memory per destination; finish pending writes or reviews before switching.","Los borradores quedan en memoria por destino; termina las escrituras o revisiones pendientes antes de cambiar.").into());rows.extend(self.history_admin.lines(c,l));}rows.extend(self.history_outbox.lines(l));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if p==Panel::Settings{if let Some(c)=&self.preferences_ipc{rows.extend(self.preferences_view.lines(c,l));}}
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
