@@ -1,6 +1,6 @@
 //! Trusted local composition of native provider journals and F01 account
 //! epochs. No caller-supplied IPC identity, password, token or fallback API.
-use ai_domain::{EvidenceId,SessionId};
+use ai_domain::EvidenceId;
 use ai_persistence::{Instance,StoreError,ProviderKind,ProviderAccountKey,ProviderSessionState};
 use ai_provider_gateway::{AccountKey,Scope,AccountState,Billing,
     codex::{profile_journal::{Journal,AnchorStore,Status,View,SelectionReview},checkpoint::RestoreReview,wire_v2},
@@ -162,14 +162,14 @@ pub async fn register_claude(db:&mut Instance,key:&AccountKey,requested_scope:&S
 /// Fresh native Claude observation and canonical account epoch are both
 /// required before admission/reconnect. This does not start the native UI.
 pub async fn review_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
-    epoch:&ProviderAccountKey,now:u64)->Result<Pin>{
+    epoch:&ProviderAccountKey,now:u64)->Result<(Pin,AccountObservation)>{
     let uid=scope(db,key,requested_scope).await?;
     if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
     let o=authority.current(key,requested_scope)?;
     if &o.verified.account.key!=key||&o.verified.account.scope!=requested_scope{return Err(Error::Mismatch);}
     let pin=Pin::new(o.clone(),now)?;
     let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(&o)?).await?.ok_or(Error::Mismatch)?;
-    if a.revoked_ms.is_some()||a.bound_ms>now{return Err(Error::Mismatch);}Ok(pin)
+    if a.revoked_ms.is_some()||a.bound_ms>now{return Err(Error::Mismatch);}Ok((pin,o))
 }
 /// A previously reviewed native observation identifies the exact epoch even
 /// when login has expired. Local fence only: supervisor stop and native
@@ -181,4 +181,25 @@ pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&
     let a=db.match_native_provider_account(uid,epoch,ProviderKind::Claude,claude_proof(previous)?).await?.ok_or(Error::Mismatch)?;
     if a.bound_ms>now||a.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
     if a.revoked_ms.is_none(){db.revoke_provider_account(uid,epoch,now).await?;}Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ai_domain::OwnerId;
+    use ai_provider_gateway::{ProviderId,AccountId};
+    #[test]
+    fn native_proof_is_account_generation_and_provider_specific()->std::result::Result<(),Box<dyn std::error::Error>>{
+        let key=AccountKey{owner:OwnerId::parse("owner")?,provider:ProviderId::parse("codex")?,account:AccountId::parse("a")?};
+        let view=View{profile:[1;32],release:[2;32],schema:[3;32],policy:[4;32],
+            identity:Some([5;32]),generation:1,status:Status::Ready,held:false};
+        let p=codex_proof(&key,&view,1)?;
+        assert_ne!(p,codex_proof(&key,&view,2)?);
+        let mut other=key.clone();other.account=AccountId::parse("b")?;
+        assert_ne!(p,codex_proof(&other,&view,1)?);
+        other.provider=ProviderId::parse("claude")?;
+        assert!(codex_proof(&other,&view,1).is_err());
+        assert!(codex_proof(&key,&view,0).is_err());
+        Ok(())
+    }
 }

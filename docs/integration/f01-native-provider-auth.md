@@ -13,3 +13,11 @@ Linux opt-in canonical-provider-host composes the existing published Codex profi
 ```sh
 cargo test -p ai-daemon --features canonical-provider-host --lib
 ```
+
+## Claude physical service entrypoint
+
+With both canonical-provider-host and claude-session-lab, CanonicalService::open uses the original native dispatcher/IPC service only after the canonical epoch and fresh independent native login are checked under the same retained F01 lease. The authority is pinned across repeat observations; changed generation or login evidence cannot be swapped at catalog selection. revoke_and_stop first fences the exact canonical account, then closes native admission, also on uncertain storage failure. Existing explicit laboratory entrypoint remains unchanged. Drain and native logout still require independent cleanup; no credentials deleted. Added one proof identity regression, not executed.
+
+```sh
+cargo test -p ai-daemon --features canonical-provider-host,claude-session-lab --lib
+```

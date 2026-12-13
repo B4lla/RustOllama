@@ -46,6 +46,10 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|Error::Directory)?;
         let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
         let instance=Instance::open(&dir).await.map_err(Error::Store)?;
+        Self::open_instance(dir.as_path(),uid,instance,request,platform,authority,observer,broker,admission).await
+    }
+    async fn open_instance(dir:&Path,uid:u32,instance:Instance,request:Request,platform:P,authority:A,
+        observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,Error>{
         let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
         if owner!=request.scope.owner{return Err(Error::Owner);}
         // F01 is the canonical live project/conversation catalog. Never
@@ -59,7 +63,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         }
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
             account:request.account};
-        let journal=Journal::open(&dir).map_err(Error::Journal)?;
+        let journal=Journal::open(dir).map_err(Error::Journal)?;
         let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
         // Selection takes the same lease into the dispatcher. It rejects
         // pending reservations; never select a new account during recovery.
@@ -74,7 +78,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let worker=Worker::new(control,broker);
         // Bind only after account, storage and control are ready. Failed bind
         // cannot leave an externally reachable half-configured service.
-        let listener=Listener::bind(&dir).map_err(Error::Endpoint)?;
+        let listener=Listener::bind(dir).map_err(Error::Endpoint)?;
         let endpoint=Endpoint::new(listener,worker,admission);
         Ok(Self{endpoint,instance,stopping:false})
     }
@@ -272,5 +276,65 @@ pub mod pinned {
         let denied=revoke.revoke().map_err(Error::Broker);
         let stopped=service.stop_admission();
         stopped.and(denied)
+    }
+}
+
+/// Explicit canonical account mode. The same F01 lease is retained through
+/// catalog selection, endpoint activation, stop and credential revocation.
+#[cfg(feature="canonical-provider-host")]
+pub mod canonical {
+    use super::*;
+    use crate::canonical_auth;
+    use ai_persistence::ProviderAccountKey;
+    use authorization::{AccountObservation,Pin};
+    #[derive(Debug)]
+    pub enum CanonicalError{Service(Error),Auth(canonical_auth::Error)}
+    /// Every native authority read must match the initial canonical pin.
+    /// The existing AuthorizedHost additionally checks the actual platform clock.
+    pub struct PinnedAuthority<A>{inner:A,pin:Pin}
+    impl<A:authorization::Authority> authorization::Authority for PinnedAuthority<A>{
+        fn current(&mut self,account:&AccountKey,scope:&Scope)->Result<AccountObservation,authorization::Error>{
+            let current=self.inner.current(account,scope)?;
+            self.pin.matches(&current,current.observed_at_ms)?;
+            Ok(current)
+        }
+    }
+    pub struct CanonicalService<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>{
+        service:Service<P,PinnedAuthority<A>,B,C>,
+        epoch:ProviderAccountKey,
+        previous:AccountObservation,
+    }
+    impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> CanonicalService<P,A,B,C>{
+        pub async fn open(dir:&Path,request:Request,epoch:ProviderAccountKey,platform:P,mut authority:A,
+            observer:Box<dyn config_review::Observer>,broker:B,admission:C)->Result<Self,CanonicalError>{
+            let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|CanonicalError::Service(Error::Directory))?;
+            let uid=ai_ipc::linux::local_uid().map_err(|_|CanonicalError::Service(Error::Owner))?;
+            let instance=Instance::open(&dir).await.map_err(|e|CanonicalError::Service(Error::Store(e)))?;
+            let key=AccountKey{owner:request.scope.owner.clone(),
+                provider:ProviderId::parse("claude").map_err(|_|CanonicalError::Service(Error::Owner))?,
+                account:request.account.clone()};
+            let (pin,previous)=canonical_auth::review_claude(&instance,&key,&request.scope,&mut authority,&epoch,platform.now_ms())
+                .await.map_err(CanonicalError::Auth)?;
+            let service=Service::open_instance(dir.as_path(),uid,instance,request,platform,
+                PinnedAuthority{inner:authority,pin},observer,broker,admission).await.map_err(CanonicalError::Service)?;
+            Ok(Self{service,epoch,previous})
+        }
+        /// Trusted caller drives the original bounded service lifecycle.
+        pub fn service_mut(&mut self)->&mut Service<P,PinnedAuthority<A>,B,C>{&mut self.service}
+        /// Stop admission even if storage returns an uncertain error. Never
+        /// report physical sign-out: drain/exit/native logout are separate.
+        pub async fn revoke_and_stop(&mut self,now:u64,confirmed:bool)->Result<(),CanonicalError>{
+            if !confirmed{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            let revoked=canonical_auth::revoke_claude(&mut self.service.instance,&self.epoch,&self.previous,now,true).await;
+            let stopped=self.service.stop_admission();
+            revoked.map_err(CanonicalError::Auth)?;
+            stopped.map_err(CanonicalError::Service)
+        }
+        pub async fn close(self)->Result<(),Self>{
+            let Self{service,epoch,previous}=self;
+            match service.close().await{
+                Ok(())=>Ok(()),Err(service)=>Err(Self{service,epoch,previous})
+            }
+        }
     }
 }
