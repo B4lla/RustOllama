@@ -236,3 +236,15 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db
 cargo test -p ai-persistence sync_review_redacts_roots_and_preserves_exact_workspace
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db sync_and_inventory_controls_preserve_scope_and_cursor
 ```
+
+
+## Canonical context ledger and compaction policy
+- Reconciled #30 at `62e0aa6` via `9a35985`: 23 upstream paths, one divergent exports file reconciled; includes managed delegation, physical context, workspace sync/testing and node authority APIs.
+- Context selects an open logical session from the owner catalog, reads canonical sealed revisions, displays stored token observation, input capacity, occupancy, parent/change, and members/pins with 15-entry pages. Exact revision retained across pagination even if a newer revision appears; explicitly load latest or parent. No content or receipt hashes in projection.
+- Reads current compaction policy, provider-bound declaration, threshold/cooldown/attempt limits, and conservative assessment only for latest revision. Always passes idle=false and manual=false; no execution or provider capability inferred. Historical ledger and F07 checkpoint remain separate. Provider action match explicitly rejects other panels.
+- Existing diagnostic IPC remains limited to Ping/Status/OwnerSummary/ReplayNext; no product mutation or credentials through it. Written regression sources; no build, migration, tests or CI run.
+
+```sh
+cargo test -p ai-persistence context_review_preserves_revision_and_never_assumes_idle
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db context_controls_keep_exact_session_and_revision
+```

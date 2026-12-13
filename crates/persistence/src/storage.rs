@@ -1193,5 +1193,7 @@ pub use offline_review::authority as offline_authority;
 pub use offline_review::providers as offline_providers;
 #[cfg(target_os = "linux")]
 pub use offline_review::distributed as offline_distributed;
+#[cfg(target_os = "linux")]
+pub use offline_review::context as offline_context;
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use offline_review::OfflineProjectReview;

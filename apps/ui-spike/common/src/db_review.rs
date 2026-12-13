@@ -17,7 +17,7 @@ impl Config{
         _=>None
     }}
 }
-pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Cluster|Panel::Agents)}
+pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Cluster|Panel::Agents|Panel::Context)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -91,6 +91,7 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::PatchBundles{workspace,page}=>Some(OfflineRequest::PatchBundles{workspace:workspace.clone(),after:Some(page.next.clone()?)}),
     OfflineSnapshot::SavedAttachments{scope,page}=>Some(OfflineRequest::SavedAttachments{scope:scope.clone(),after:Some(page.next.clone()?)}),
     OfflineSnapshot::InstalledModels{page}=>Some(OfflineRequest::InstalledModels{after:Some(page.next.clone()?)}),
+    OfflineSnapshot::Context{view}=>{let r=view.revision.as_ref()?;Some(OfflineRequest::Context{session:view.session.clone(),revision:Some(r.revision),offset:r.next?})},
     OfflineSnapshot::ProjectMemory{project,consent:Some(c),next:Some(after),..} if c.enabled=>Some(OfflineRequest::ProjectMemory{project:project.clone(),consent:Some(c.revision),after:Some(after.clone())}),
     _=>None,
 }}
@@ -328,6 +329,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             if page.records.is_empty(){rows.push(tr(l,"No saved attachments in exact scope","Sin adjuntos guardados en el ámbito exacto").into());}
             rows.push(tr(l,"No payload access, export, retrieval or injection.","Sin acceso a contenido, exportación, recuperación ni inyección.").into());
         }
+        OfflineSnapshot::Context{view}=>rows.extend(context_lines(view,l)),
         OfflineSnapshot::InstalledModels{page}=>{
             rows.push(tr(l,"Saved model revisions (not verified on disk)","Revisiones de modelos guardadas (sin verificar en disco)").into());
             for m in &page.records{rows.push(format!("{} · r{} · {} B · {} ms",m.key.id,m.key.revision,m.weights_bytes,m.bound_ms));}
@@ -626,4 +628,51 @@ fn delegation_lines(chat:&ConversationId,view:&ai_persistence::offline_distribut
         }
     }
     rows.push(tr(l,"Stored state and budgets only, not live execution, usage, or dispatch authority.","Solo estado y presupuestos guardados; sin ejecución viva, consumo ni autorización de despacho.").into());rows
+}
+
+fn context_lines(view:&ai_persistence::offline_context::View,l:Locale)->Vec<String>{
+    use ai_persistence::{TokenObservation,CompactionMode,CompactionReadiness,ContextChangeKind};
+    let tokens=|v:TokenObservation|match v{
+        TokenObservation::Unknown=>tr(l,"Unknown","Desconocido").to_owned(),
+        TokenObservation::Estimated(n)=>format!("{n} ({})",tr(l,"estimated","estimados")),
+        TokenObservation::Measured(n)=>format!("{n} ({})",tr(l,"recorded measured","medidos en registro")),
+    };
+    let mut rows=vec![format!("{}: {} · {} ms",tr(l,"Saved context for session","Contexto guardado de sesión"),view.session.as_str(),view.observed_ms)];
+    if let Some(r)=&view.revision{
+        let change=match r.change{Some(ContextChangeKind::Compact)=>tr(l,"Recorded compaction","Compactación registrada"),Some(ContextChangeKind::Undo)=>tr(l,"Recorded undo","Reversión registrada"),None=>tr(l,"Revision","Revisión")};
+        rows.push(format!("r{} · {} · {change} · {}: {} · {} ms",r.revision,if r.latest{tr(l,"Latest saved","Última guardada")}else{tr(l,"Historical","Histórica")},
+            tr(l,"Parent","Anterior"),r.parent.map_or_else(||"—".into(),|n|n.to_string()),r.sealed_ms));
+        rows.push(format!("{}: {} / {} · {}: {}",tr(l,"Input tokens","Tokens de entrada"),tokens(r.total_tokens),r.available_tokens,tr(l,"Members","Elementos"),r.member_count));
+        if let TokenObservation::Estimated(n)|TokenObservation::Measured(n)=r.total_tokens{
+            // Widen before division; do not cap at 100%, as over-budget is meaningful.
+            let tenth=u128::from(n)*1000/u128::from(r.available_tokens.max(1));
+            rows.push(format!("{}: {}.{}% · {}",tr(l,"Recorded input occupancy","Ocupación de entrada registrada"),tenth/10,tenth%10,
+                if matches!(r.total_tokens,TokenObservation::Estimated(_)){tr(l,"estimated","estimada")}else{tr(l,"recorded measured","medida en registro")}));
+        }
+        for (i,m) in r.members.iter().enumerate(){rows.push(format!("#{} {} · {}: {} · {}",r.offset+i+1,m.id,tr(l,"Tokens","Tokens"),tokens(m.tokens),
+            if m.pinned{tr(l,"Pinned","Fijado")}else{tr(l,"Not pinned","Sin fijar")}));}
+    }else{rows.push(tr(l,"No sealed context revision recorded","Sin revisión de contexto sellada registrada").into());}
+    if let Some(p)=&view.policy{
+        let mode=match p.mode{CompactionMode::Native=>tr(l,"Native","Nativa").into(),CompactionMode::Manual=>tr(l,"Manual","Manual").into(),
+            CompactionMode::Absolute(n)=>format!("{n} tokens"),CompactionMode::Percent(n)=>format!("{n}%")};
+        rows.push(format!("{} r{} · {mode} · {}",tr(l,"Current recorded compaction policy","Política de compactación registrada actual"),p.revision,
+            if p.provider_bound{tr(l,"Provider-bound declaration","Declaración vinculada a proveedor")}else{tr(l,"Local declaration","Declaración local")}));
+        rows.push(format!("{}: {} ms · {}: {}% · {}: {}",tr(l,"Cooldown","Espera entre intentos"),p.cooldown_ms,tr(l,"Minimum reduction","Reducción mínima"),p.min_reduction_percent,
+            tr(l,"Maximum attempts","Máximo de intentos"),p.max_attempts));
+    }else{rows.push(tr(l,"No compaction policy recorded","Sin política de compactación registrada").into());}
+    if let Some(a)=&view.assessment{
+        let status=match a.readiness{
+            CompactionReadiness::Ready=>tr(l,"Policy conditions met (not authorized)","Condiciones de política satisfechas (sin autorización)"),
+            CompactionReadiness::NoPolicy=>tr(l,"No policy","Sin política"),CompactionReadiness::Stale=>tr(l,"Stale binding","Vinculación obsoleta"),
+            CompactionReadiness::NativeOnly=>tr(l,"Native only","Solo nativa"),CompactionReadiness::ExternalNotIntegrated=>tr(l,"External not integrated","Externa no integrada"),
+            CompactionReadiness::UnknownCount=>tr(l,"Unknown count","Recuento desconocido"),CompactionReadiness::ManualOnly=>tr(l,"Manual only","Solo manual"),
+            CompactionReadiness::BelowThreshold=>tr(l,"Below threshold","Por debajo del umbral"),CompactionReadiness::InvalidThreshold=>tr(l,"Invalid threshold","Umbral inválido"),
+            CompactionReadiness::Pending=>tr(l,"Pending attempt","Intento pendiente"),CompactionReadiness::AlreadyAttempted=>tr(l,"Already attempted","Ya intentada"),
+            CompactionReadiness::Cooldown=>tr(l,"Cooldown","Espera"),CompactionReadiness::Exhausted=>tr(l,"Attempts exhausted","Intentos agotados"),
+            CompactionReadiness::Clock=>tr(l,"Clock inconsistent","Reloj incoherente"),CompactionReadiness::Busy=>tr(l,"Idleness not established","Reposo no acreditado"),
+        };
+        rows.push(format!("{}: {status} · {}: {}",tr(l,"Offline assessment","Evaluación offline"),tr(l,"Threshold","Umbral"),a.requested_threshold.map_or_else(||"—".into(),|v|v.to_string())));
+    }
+    rows.push(tr(l,"Metadata only; no live context, payload, tokenization, idleness or compaction authority.","Solo metadatos; sin contexto vivo, contenido, tokenización, reposo ni autorización para compactar.").into());
+    rows
 }

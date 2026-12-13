@@ -8,6 +8,7 @@ use std::{path::Path,collections::BTreeMap};
 pub mod authority;
 pub mod providers;
 pub mod distributed;
+pub mod context;
 
 /// Inspect only an explicitly chosen standalone cache snapshot. The owner
 /// digest identifies the cache namespace; it is not F01 authentication.
@@ -63,6 +64,7 @@ pub enum OfflineRequest {
     PatchBundles{workspace:WorkspaceId,after:Option<String>},
     SavedAttachments{scope:PreferenceScope,after:Option<String>},
     InstalledModels{after:Option<crate::InstalledModelCursor>},
+    Context{session:SessionId,revision:Option<u64>,offset:usize},
     ProjectMemory{project:ProjectId,consent:Option<u64>,after:Option<String>},
     Preferences{scope:PreferenceScope},
 }
@@ -92,6 +94,7 @@ pub enum OfflineSnapshot {
     PatchBundles{workspace:WorkspaceId,page:crate::PatchPage},
     SavedAttachments{scope:PreferenceScope,page:SavedAttachmentPage},
     InstalledModels{page:InstalledModelPage},
+    Context{view:context::View},
     ProjectMemory{project:ProjectId,consent:Option<crate::MemoryConsent>,observed_ms:u64,records:Vec<OfflineMemoryRow>,next:Option<String>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
@@ -238,6 +241,7 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let page=db.list_saved_attachment_references(uid,&scope,after.as_deref(),15).await?;
                 Ok(OfflineSnapshot::SavedAttachments{scope,page})
             }
+            OfflineRequest::Context{session,revision,offset}=>Ok(OfflineSnapshot::Context{view:context::read(&db,uid,session,revision,offset).await?}),
             OfflineRequest::InstalledModels{after}=>{
                 let page=db.list_installed_model_references(uid,after.as_ref(),15).await?;
                 Ok(OfflineSnapshot::InstalledModels{page})
@@ -350,6 +354,48 @@ mod tests{
         fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
+    #[tokio::test]
+    async fn context_review_preserves_revision_and_never_assumes_idle()->Result<()>{
+        use crate::{ContextRevisionDraft,TokenObservation,CompactionPolicyDraft,CompactionMode,ContextRenderBinding,CompactionReadiness,ContextItemDraft,ContextMember,ContextCategory,ContextConfidentiality,BlobMetadata,CasObject,CasNamespace,ScheduleArtifact};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let chat=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        let session=SessionId::parse("s").map_err(|_|StoreError::Integrity)?;
+        let other=SessionId::parse("other").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.create_conversation(uid,&chat,100).await?;
+        db.create_session(uid,&session,&chat,101).await?;db.create_session(uid,&other,&chat,101).await?;
+        let h=[7;32];let scope=PreferenceScope::Session(session.clone());let mut members=Vec::new();
+        for i in 0..17{
+            let id=format!("item-{i:02}");
+            db.record_cas_reference(uid,&scope,&CasObject{namespace:CasNamespace::Artifact,id:id.clone()},BlobMetadata{hash:h,bytes:10,committed_ms:102},102,false).await?;
+            db.record_context_item(uid,&session,&ContextItemDraft{id:id.clone(),origin_ref:"private-origin".into(),category:ContextCategory::History,
+                content:ScheduleArtifact{id:id.clone(),hash:h},bytes:10,confidentiality:ContextConfidentiality::LocalOnly,critical:false,summary_sources:vec![]},103).await?;
+            members.push(ContextMember{id,pinned:false,tokens:TokenObservation::Unknown});
+        }
+        let draft=ContextRevisionDraft{snapshot_hash:h,model_hash:h,tokenizer_hash:h,template_tools_hash:h,window_tokens:1000,output_reserve:100,margin:10,
+            members,prompt_hash:h,total_tokens:TokenObservation::Measured(800),evidence_ref:"private-evidence".into()};
+        db.append_context_revision(uid,&session,0,&draft,None,104).await?;
+        db.record_compaction_policy(uid,&session,0,&CompactionPolicyDraft{binding:ContextRenderBinding{model_hash:h,tokenizer_hash:h,template_tools_hash:h},
+            account:None,mode:CompactionMode::Percent(75),cooldown_ms:10,min_reduction_percent:15,max_attempts:2},105).await?;
+        db.close().await;
+        let OfflineSnapshot::Context{view}=review_existing(dir.path(),OfflineRequest::Context{session:session.clone(),revision:None,offset:0}).await?
+            else{return Err(StoreError::Integrity);};
+        let r=view.revision.ok_or(StoreError::Integrity)?;
+        assert_eq!(r.revision,1);assert!(r.latest);assert_eq!(r.available_tokens,890);assert_eq!(r.total_tokens,TokenObservation::Measured(800));
+        assert_eq!(r.members.len(),15);assert_eq!(r.next,Some(15));assert_eq!(r.member_count,17);
+        assert_eq!(view.assessment.ok_or(StoreError::Integrity)?.readiness,CompactionReadiness::Busy);
+        let mut db=Instance::open(dir.path()).await?;db.append_context_revision(uid,&session,1,&draft,None,106).await?;db.close().await;
+        let OfflineSnapshot::Context{view}=review_existing(dir.path(),OfflineRequest::Context{session:session.clone(),revision:Some(1),offset:15}).await?
+            else{return Err(StoreError::Integrity);};
+        let r=view.revision.ok_or(StoreError::Integrity)?;assert_eq!(r.revision,1);assert!(!r.latest);assert_eq!(r.members.len(),2);assert!(r.next.is_none());
+        assert!(view.assessment.is_none());assert!(!format!("{r:?}").contains("private-origin"));
+        let OfflineSnapshot::Context{view}=review_existing(dir.path(),OfflineRequest::Context{session:other.clone(),revision:None,offset:0}).await?
+            else{return Err(StoreError::Integrity);};
+        assert!(view.revision.is_none());assert!(view.policy.is_none());
+        assert!(review_existing(dir.path(),OfflineRequest::Context{session:other,revision:Some(1),offset:0}).await.is_err());
+        assert!(review_existing(dir.path(),OfflineRequest::Context{session,revision:None,offset:15}).await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn sync_review_redacts_roots_and_preserves_exact_workspace()->Result<()>{
         use crate::RootDraft;

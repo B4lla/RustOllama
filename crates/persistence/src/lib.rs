@@ -135,6 +135,8 @@ pub use storage::offline_authority;
 pub use storage::offline_providers;
 #[cfg(target_os = "linux")]
 pub use storage::offline_distributed;
+#[cfg(target_os = "linux")]
+pub use storage::offline_context;
 #[cfg(all(target_os = "linux", feature = "tool-scope"))]
 pub use storage::OfflineProjectReview;
 pub use structured_history::{
