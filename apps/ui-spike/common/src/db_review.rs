@@ -67,7 +67,14 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
     match snapshot{
         OfflineSnapshot::Chat{chat,after,conversations,messages}=>{
             rows.push(format!("{}: {}",tr(l,"Conversation list, first page","Lista de conversaciones, primera página"),conversations.len()));
-            for c in conversations{rows.push(format!("{} · {} ms",c.id.as_str(),c.created_ms));}
+            for c in conversations{
+                let title=c.title.as_deref().map(preview);
+                if let Some((title,short))=title {
+                    rows.push(format!("{title}{} · {} · {} ms",if short{"…"}else{""},c.id.as_str(),c.created_ms));
+                } else {
+                    rows.push(format!("{} · {} ms",c.id.as_str(),c.created_ms));
+                }
+            }
             rows.push(format!("{}: {} · {}: {}",tr(l,"Selected conversation","Conversación seleccionada"),chat.as_str(),
                 tr(l,"After sequence","Después de secuencia"),after));
             for m in messages{
@@ -84,7 +91,15 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));
             for w in workspaces{rows.push(format!("{} · {}",w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(format!("{}: {} ({})",tr(l,"Projects in selected workspace","Proyectos del espacio seleccionado"),workspace.as_str(),projects.len()));
-            for p in projects{rows.push(format!("{} · {}",p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            for p in projects{
+                let state=if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")};
+                if p.display_name==p.id.as_str(){
+                    rows.push(format!("{} · {state}",p.id.as_str()));
+                } else {
+                    let (name,short)=preview(&p.display_name);
+                    rows.push(format!("{name}{} · {} · {state}",if short{"…"}else{""},p.id.as_str()));
+                }
+            }
             rows.push(tr(l,"Up to 16 per list; no creation, binding or retirement.","Hasta 16 por lista; sin creación, vinculación ni retiro.").into());
         }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
@@ -110,6 +125,21 @@ mod tests{
         assert!(c.request(Panel::Providers).is_none());
         let mut bad=args;bad[5]="9223372036854775808".into();assert!(split_startup_args(bad).is_err());
         assert!(!dir.path().join("instance.lock").exists());Ok(())
+    }
+    #[test]fn project_and_chat_titles_are_inert_in_offline_review()->Result<(),Box<dyn std::error::Error>>{
+        let chat=ConversationId::parse("c")?;
+        let w=WorkspaceId::parse("w")?;
+        let c=OfflineSnapshot::Chat{chat:chat.clone(),after:0,conversations:vec![ai_persistence::ConversationSummary{
+            id:chat,created_ms:1,title:Some("Title\u{202e}".into())
+        }],messages:vec![]};
+        let lines=lines(&c,Locale::En);
+        assert!(lines.iter().any(|line|line.contains("Title\\u{202e}")));
+        assert!(lines.iter().all(|line|!line.contains('\u{202e}')));
+        let library=OfflineSnapshot::Library{workspace:w.clone(),workspaces:vec![],projects:vec![ai_persistence::ProjectRecord{
+            id:ai_domain::ProjectId::parse("p")?,workspace:w,retired:false,display_name:"Custom name".into()
+        }]};
+        assert!(super::lines(&library,Locale::En).iter().any(|line|line.contains("Custom name · p")));
+        Ok(())
     }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");

@@ -95,17 +95,18 @@ mod tests{
         let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
         db.bind_local_owner(uid,&owner).await?;
         db.create_workspace(uid,&w).await?;db.create_project(uid,&p,&w).await?;
-        db.create_conversation(uid,&c,1).await?;
+        db.rename_project(uid,&p,"Real project").await?;
+        db.create_named_conversation(uid,&c,"Real chat",1).await?;
         let id=MessageId::parse("m").map_err(|_|StoreError::Integrity)?;
         db.append_message(uid,&c,&id,MessageRole::User,"actual\nmessage",2).await?;
         db.set_owner_preference(uid,&PreferenceScope::Global,Setting::Theme(Theme::Dark)).await?;
         db.close().await;
         let OfflineSnapshot::Chat{conversations,messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
             else{return Err(StoreError::Integrity);};
-        assert_eq!(conversations.len(),1);assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
+        assert_eq!(conversations.len(),1);assert_eq!(conversations[0].title.as_deref(),Some("Real chat"));assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
         let OfflineSnapshot::Library{projects,..}=review_existing(dir.path(),OfflineRequest::Library{workspace:w.clone()}).await?
             else{return Err(StoreError::Integrity);};
-        assert_eq!(projects[0].id,p);
+        assert_eq!(projects[0].id,p);assert_eq!(projects[0].display_name,"Real project");
         let OfflineSnapshot::Preferences{theme,language,..}=review_existing(dir.path(),OfflineRequest::Preferences{scope:PreferenceScope::Workspace(w)}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(theme.map(|r|(r.value,r.source)),Some((Setting::Theme(Theme::Dark),PreferenceScope::Global)));assert!(language.is_none());

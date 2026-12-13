@@ -1,7 +1,7 @@
 //! Offline catalog commands. No paths or external effects.
 use crate::parse_id;
 use ai_domain::{Conversation, Project, ProjectId, Session, Workspace, WorkspaceId};
-use ai_persistence::{Instance, StoreError};
+use ai_persistence::{Instance, MAX_PROJECT_NAME_BYTES, StoreError};
 use std::{ffi::OsString, path::Path};
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
@@ -15,6 +15,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         (command, rest),
         ("lab-create-workspace", [_])
             | ("lab-create-project", [_, _])
+            | ("lab-rename-project", [_])
+            | ("lab-list-named-projects", [_] | [_, _])
             | ("lab-bind-project", [_, _])
             | ("lab-retire-workspace", [_, _])
             | ("lab-retire-project", [_, _])
@@ -25,6 +27,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     ) {
         return Ok(false);
     }
+    let name = if command == "lab-rename-project" {
+        Some(crate::history::read_label(MAX_PROJECT_NAME_BYTES, StoreError::InvalidProjectName)?)
+    } else { None };
     let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
     let uid = ai_ipc::linux::local_uid()?;
     let mut db = Instance::open(&dir).await?;
@@ -41,6 +46,10 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                     &parse_id::<Workspace>(workspace)?,
                 )
                 .await?
+            }
+            ("lab-rename-project", [id]) => {
+                db.rename_project(uid, &parse_id::<Project>(id)?, name.as_deref().ok_or(StoreError::InvalidProjectName)?).await?;
+                println!("renamed");
             }
             ("lab-bind-project", [chat, project]) => {
                 db.bind_conversation_project(
@@ -63,18 +72,19 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                     println!("workspace={} retired={}", row.id.as_str(), row.retired);
                 }
             }
-            ("lab-list-projects", [workspace] | [workspace, _]) => {
+            ("lab-list-projects" | "lab-list-named-projects", [workspace] | [workspace, _]) => {
                 let after: Option<ProjectId> = rest.get(1).map(parse_id).transpose()?;
                 for row in db
                     .list_projects(uid, &parse_id::<Workspace>(workspace)?, after.as_ref(), 16)
                     .await?
                 {
-                    println!(
-                        "project={} workspace={} retired={}",
-                        row.id.as_str(),
-                        row.workspace.as_str(),
-                        row.retired
-                    );
+                    if command == "lab-list-named-projects" {
+                        println!("project={} workspace={} retired={} display_name={}",
+                            row.id.as_str(), row.workspace.as_str(), row.retired, row.display_name.escape_default());
+                    } else {
+                        println!("project={} workspace={} retired={}",
+                            row.id.as_str(), row.workspace.as_str(), row.retired);
+                    }
                 }
             }
             ("lab-chat-project" | "lab-session-project", [id]) => {
