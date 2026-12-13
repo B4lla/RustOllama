@@ -65,7 +65,9 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
     }
     pub fn state(&self)->State{self.state}
     pub fn account_id(&self)->&str{self.account.account.as_str()}
-    pub fn epoch(&self)->Option<&ProviderAccountKey>{self.epoch.as_ref()}
+    pub fn epoch(&self)->Option<&ProviderAccountKey>{
+        if self.state==State::Published{self.epoch.as_ref()}else{None}
+    }
     pub fn allowed(&self,step:Step)->bool{allows(self.state,self.native.initialized(),step)}
     fn require(&self,step:Step)->Result<()>{if self.allowed(step){Ok(())}else{Err(Error::State)}}
     fn update<T>(&mut self,result:std::result::Result<T,process::Error>)->Result<T>{
@@ -105,18 +107,22 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
         let staged_broker=&mut *broker;
         // The native owner bounds and revalidates the callback; a fresh
         // registry review is checked before any account becomes visible.
-        self.native.finish_async(timeout,&mut clock,async move |registration,now|{
+        // Both the native owner and the asynchronous stage sample the same
+        // monotonic clock. No borrow of the clock is retained across await.
+        let clock=std::cell::RefCell::new(clock);
+        let shared=&clock;
+        self.native.finish_async(timeout,|| (shared.borrow_mut())(),async move |registration,now|{
             let review=register(registration,now).await?;
-            // Use the receipt timestamp; the native owner independently
-            // checks the actual clock again before committing activation.
-            codex_accounts::stage(db,uid,staged_broker,registration,&review,||now)
+            codex_accounts::stage(db,uid,staged_broker,registration,&review,|| (shared.borrow_mut())())
                 .await.map_err(|_|process::Error::Review)
         }).await?;
-        self.check_broker(broker,clock()).await?;
+        let now=(clock.borrow_mut())();
+        self.check_broker(broker,now).await?;
         self.state=State::Activated;Ok(())
     }
     /// Explicit second publication with fresh independent subscription review.
-    /// On DB failure remain Activated; retry the same exact epoch only.
+    /// An uncertain DB write is reconciliation; never advertise an epoch
+    /// unless the published native view and broker have both passed.
     pub async fn publish<V:OsStore>(&mut self,review:&SelectionReview,broker:&mut host::Service<V>,
         mut clock:impl FnMut()->u64)->Result<ProviderAccountKey>{
         self.require(Step::PublishAccount)?;
@@ -126,6 +132,9 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
         let now=clock();
         if now<before||now>=review.expires_ms{return Err(Error::State);}
         let view=self.native.activated_view(now)?;
+        // A cancelled or ambiguous SQL future leaves reconciliation, never
+        // a published status. A clean rejection requires independent review.
+        self.state=State::Reconcile;
         let key=canonical_auth::register_codex_view(self.db,&view,review,0,now).await?;
         let after=clock();
         self.epoch=Some(key.clone());

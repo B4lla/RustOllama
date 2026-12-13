@@ -134,7 +134,10 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
         if !matches!(intent.step,wire::Step::Abort|wire::Step::Cancel){
             self.login.check_broker(broker,clock()).await.map_err(Error::Controller)?;
         }
-        if clock()>=intent.expires_ms{return Err(Error::Rejected);}
+        let at=clock();
+        if at<now||at>=intent.expires_ms{return Err(Error::Rejected);}
+        let timeout=timeout.min(intent.expires_ms-at);
+        if timeout==0{return Err(Error::Rejected);}
         let result=match intent.step{
             wire::Step::Initialize=>self.login.initialize(timeout,&mut clock).await,
             wire::Step::CheckAccount=>self.login.read_account(timeout,&mut clock).await,

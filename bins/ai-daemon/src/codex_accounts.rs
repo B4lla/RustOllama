@@ -49,6 +49,7 @@ fn check(registration:&Registration,review:&RegistryReview,owner:&OwnerId,now:u6
         && receipt.verified_ms()<=review.observed_ms && review.observed_ms<=now
         && now<review.expires_ms && review.expires_ms.saturating_sub(review.observed_ms)<=60_000
         && !review.registry_ref.is_empty() && review.registry_ref.len()<=128
+        && !review.registry_ref.starts_with("native-")
         && review.registry_ref.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b))
 }
 fn field(h:&mut Sha256,b:&[u8]) {h.update((b.len() as u64).to_le_bytes());h.update(b);}
