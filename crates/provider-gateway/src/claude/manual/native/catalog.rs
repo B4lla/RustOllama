@@ -358,6 +358,8 @@ impl<A:Authority> Selection<A>{
     pub fn account(&self)->&AccountKey{&self.pin.verified().account.key}
     pub fn scope(&self)->&Scope{&self.pin.verified().account.scope}
     pub fn registration_ref(&self)->String{self.pin.registration_ref()}
+    /// Immutable host observation, not a credential or dispatch grant.
+    pub fn observation_pin(&self)->Pin{self.pin.clone()}
     /// Configure the durable reservation before constructing the dispatcher.
     /// The host must already have checked the canonical F01 session.
     pub fn bind_local_session(&mut self,session:ai_domain::SessionId,epoch:EpochId)->Result<(),Error>{

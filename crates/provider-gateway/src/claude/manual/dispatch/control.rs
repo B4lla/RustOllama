@@ -243,6 +243,14 @@ impl<H:Host> Control<H>{
             can_resume:active&&stage==Stage::Suspended&&s.awaiting_resume,can_stop:review||stoppable,
             disconnected:self.session.as_ref().is_some_and(|s|s.disconnected)})
     }
+    /// Correlation only for the currently interactive human attempt.
+    pub(super) fn owner_attempt(&self)->Option<&AttemptId>{
+        let s=self.session.as_ref()?;
+        if self.fault||s.disconnected||!s.confirmed||self.stage(self.dispatcher.status())!=Stage::Interactive{
+            return None;
+        }
+        Some(s.ticket.attempt())
+    }
     pub(super) fn owner_status(&self)->OwnerStatus{
         let status=self.dispatcher.status();
         OwnerStatus{stage:self.stage(status),sampled_at_ms:self.last_now,

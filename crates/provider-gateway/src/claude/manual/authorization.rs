@@ -66,6 +66,8 @@ impl Pin {
         observation.check(now)?;Ok(Self{original:observation})
     }
     pub fn verified(&self)->&Verified{&self.original.verified}
+    pub fn expires_ms(&self)->u64{self.original.valid_until_ms}
+    pub fn distinct_evidence(&self,evidence:&EvidenceId)->bool{self.separate(evidence)}
     /// Stable opaque registry reference for this independently observed native
     /// login generation. Never derived from a token, username or config file.
     /// This is a correlation value, not authorization or a vault slot.

@@ -5,7 +5,7 @@ use ai_persistence::{BillingKind,Instance,ProviderAccountKey,ProviderKind,StoreE
 use serde::Serialize;
 use ai_domain::SessionId;
 use ai_provider_gateway::{credential_broker::host as credentials,credential_vault::OsStore};
-use crate::claude_accounts;
+use crate::{claude_accounts,claude_observations};
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::{
     EpochId,authorization::{self,AuthorizedHost},config_review,
     dispatch::{self,control::{self,Control,wire::{self,worker::{self,Worker,
@@ -31,7 +31,7 @@ type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 pub enum Error{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
     Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
-    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,Canonical(claude_accounts::Error),AuthorityTimeout,
+    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,Canonical(claude_accounts::Error),AuthorityTimeout,Observation(claude_observations::Error),
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
@@ -255,6 +255,33 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let after=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
         if !within_review_budget(before,after,start.elapsed()){return Err(Error::AuthorityTimeout);}
         Ok(())
+    }
+    /// Explicit local metadata refresh. No provider command, process
+    /// mutation, background polling or terminal scraping. The trusted
+    /// observer must independently establish native login and attribution.
+    pub async fn observe(&mut self,source:&mut impl claude_observations::Observer)
+        ->Result<claude_observations::View,Error>{
+        if self.stopping(){return Err(Error::Unresolved);}
+        let start=Instant::now();
+        let shared=Arc::clone(&self.credentials);
+        let mut broker=match tokio::time::timeout(AUTHORITY_BUDGET,shared.lock()).await{
+            Ok(b)=>b,Err(_)=>return Err(self.denied(Error::AuthorityTimeout)),
+        };
+        if let Err(e)=self.review(&mut *broker,start).await{
+            drop(broker);return Err(self.denied(e));
+        }
+        let before=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        let attempt=self.inner.endpoint.owner_attempt().cloned();
+        let pin=self.binding.pin();
+        let request=claude_observations::Request{session:self.binding.session(),pin,
+            attempt:attempt.as_ref()};
+        let batch=source.current(&request).map_err(Error::Observation)?;
+        let after=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        if !within_review_budget(before,after,start.elapsed())
+            ||self.inner.endpoint.owner_attempt()!=attempt.as_ref(){
+            return Err(Error::AuthorityTimeout);
+        }
+        claude_observations::project(&request,batch,after).map_err(Error::Observation)
     }
     pub async fn tick(&mut self)->Result<worker::Progress,Error>{
         // Cleanup is intentionally independent of live credentials.

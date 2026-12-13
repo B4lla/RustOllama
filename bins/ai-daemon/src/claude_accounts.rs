@@ -40,8 +40,11 @@ pub(crate) struct RegisteredBinding{
     scope:Scope,
     draft:ProviderAccountDraft,
     bound_ms:u64,
+    pin:ai_provider_gateway::claude::manual::authorization::Pin,
 }
 impl RegisteredBinding{
+    pub(crate) fn pin(&self)->&ai_provider_gateway::claude::manual::authorization::Pin{&self.pin}
+    pub(crate) fn session(&self)->&SessionId{&self.session}
     pub(crate) async fn verify<B:OsStore>(&self,db:&Instance,
         broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
         scoped(db,self.uid,&self.session,&self.scope).await?;
@@ -137,7 +140,7 @@ pub(crate) async fn registered_binding<A:Authority>(db:&Instance,uid:u32,session
         return Err(Error::Review);
     }
     Ok(RegisteredBinding{uid,session:session.clone(),account,scope:selection.scope().clone(),draft,
-        bound_ms:saved.bound_ms})
+        bound_ms:saved.bound_ms,pin:selection.observation_pin()})
 }
 
 /// Explicit reviewed revocation of a registered, idle native profile.
