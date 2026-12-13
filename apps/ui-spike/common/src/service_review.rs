@@ -768,6 +768,7 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn configure_provider_auth_ipc(&mut self,c:crate::provider_auth_ipc::Config){self.provider_auth_ipc=Some(c);}
+    pub(crate) fn auth_panel(&self,p:Panel)->bool{self.provider_auth_panel(p)}
     fn provider_auth_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {p==Panel::Providers&&self.provider_auth_ipc.is_some()}

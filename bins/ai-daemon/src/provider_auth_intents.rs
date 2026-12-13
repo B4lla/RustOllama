@@ -6,7 +6,6 @@ use ai_provider_gateway::{codex::{wire_v2::auth::Phase as NativePhase,profile_jo
     lifecycle::process::{self,onboarding::{Host,Registration}}};
 use ai_domain::{EvidenceId,JobId};
 use crate::canonical_onboarding::{Login,State,Step};
-use std::path::Path;
 const TTL_MS:u64=30_000;
 const STEPS:[wire::Step;9]=[wire::Step::Initialize,wire::Step::CheckAccount,wire::Step::StartLogin,
     wire::Step::OpenBrowser,wire::Step::Poll,wire::Step::Cancel,wire::Step::FinishNative,wire::Step::PublishAccount,wire::Step::Abort];
@@ -101,6 +100,8 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
         Ok(Self{login,queue})
     }
     pub fn pending(&self)->Option<&Intent>{self.queue.pending.as_ref()}
+    pub fn state(&self)->State{self.login.state()}
+    pub fn epoch(&self)->Option<&ai_persistence::ProviderAccountKey>{self.login.epoch()}
     fn allowed(&self)->Vec<wire::Step>{
         STEPS.into_iter().filter(|s|local(*s).is_some_and(|s|self.login.allowed(s))).collect()
     }
@@ -128,6 +129,8 @@ impl<'a,H:Host,S:AnchorStore> Endpoint<'a,H,S>{
         review:Option<&SelectionReview>)->Result<(),Error>{
         let allowed=self.allowed();let now=clock();
         self.queue.consume(intent,now,&allowed,authority)?;
+        let after=clock();
+        if after<now||after>=intent.expires_ms{return Err(Error::Rejected);}
         let result=match intent.step{
             wire::Step::Initialize=>self.login.initialize(timeout,&mut clock).await,
             wire::Step::CheckAccount=>self.login.read_account(timeout,&mut clock).await,

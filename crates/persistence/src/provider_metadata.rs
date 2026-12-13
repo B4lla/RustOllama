@@ -152,6 +152,16 @@ impl Instance {
         })).transpose()?;
         tx.commit().await?;Ok(result)
     }
+    /// Principal-wide effects may target only the newest exact epoch, even
+    /// if that epoch is already revoked. Historical receipts remain readable.
+    pub async fn is_latest_provider_epoch(&self,uid:u32,k:&ProviderAccountKey)->Result<bool>{
+        if !valid_key(k){return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let latest:Option<i64>=sqlx::query_scalar("SELECT max(epoch) FROM provider_account_epoch WHERE owner_id=? AND account_id=?")
+            .bind(&owner).bind(&k.id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(latest==Some(int(k.epoch)?))
+    }
     pub async fn current_provider_capability(&self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<Option<CapabilityRecord>> {
         if !valid_key(k) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;

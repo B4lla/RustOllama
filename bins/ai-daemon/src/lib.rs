@@ -37,3 +37,6 @@ pub mod canonical_onboarding;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod provider_auth_intents;
+
+#[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
+pub mod provider_auth_launcher;
