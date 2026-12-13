@@ -2,7 +2,7 @@
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
-    Result,SettingKey,StoreError,WorkspaceRecord,SessionSummary,MAX_MESSAGE_BYTES};
+    Result,SettingKey,StoreError,WorkspaceRecord,SessionSummary,MAX_MESSAGE_BYTES,InstalledModelPage,SavedAttachmentPage};
 use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
 use std::{path::Path,collections::BTreeMap};
 pub mod authority;
@@ -72,7 +72,7 @@ pub enum OfflineSnapshot {
     Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,titles:BTreeMap<String,String>,messages:Vec<HistoryMessage>,next:Option<u64>},
     Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,titles:BTreeMap<String,String>,next:Option<ConversationId>},
     ProjectConversations{project:ProjectId,workspace:WorkspaceId,records:Vec<ConversationSummary>,titles:BTreeMap<String,String>,next:Option<ConversationId>},
-    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,names:BTreeMap<String,String>},
+    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,names:BTreeMap<String,String>,models:InstalledModelPage,attachments:SavedAttachmentPage},
     Workspaces{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>,next:Option<WorkspaceId>},
     Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,names:BTreeMap<String,String>,next:Option<ProjectId>},
     Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
@@ -162,7 +162,9 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let projects=db.list_projects(uid,&workspace,None,16).await?;
                 if projects.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
                 let names=names(&projects);
-                Ok(OfflineSnapshot::Library{workspace,workspaces,projects,names})
+                let models=db.list_installed_model_references(uid,None,16).await?;
+                let attachments=db.list_saved_attachment_references(uid,&PreferenceScope::Workspace(workspace.clone()),None,16).await?;
+                Ok(OfflineSnapshot::Library{workspace,workspaces,projects,names,models,attachments})
             }
             OfflineRequest::Workspaces{after}=>{
                 let mut records=db.list_workspaces(uid,after.as_ref(),16).await?;

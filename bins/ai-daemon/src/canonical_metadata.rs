@@ -1,10 +1,10 @@
 //! Read-only canonical F01 metadata, not physical CAS or scheduler authority.
 use ai_domain::{JobId,RunId,SessionId};
-use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey,NodeKey};
+use ai_persistence::{CasNamespace,Instance,PreferenceScope,StoreError,ProviderAccountKey,TokenObservation,BillingKind,UsageMetric,ConnectorAccountKey,NodeKey,InstalledModelCursor};
 use serde_json::{json,Value};
 use std::{ffi::OsString,path::Path};
 
-const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>\nlab-canonical-metadata <data> global global node-inventory <node> <epoch> <observed-ms>\nlab-canonical-metadata <data> global global resource-reservations <node> <after|-> <limit>\nlab-canonical-metadata <data> session <id> delegated-tasks <run> <after-ordinal> <limit>\nlab-canonical-metadata <data> project <id> memory-consent\nlab-canonical-metadata <data> project <id> memory-records <consent> <observed-ms> <after|-> <limit>\nlab-canonical-metadata <data> project <id> project-roots <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> snapshot-leases <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> patch-bundles <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-jobs <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-result <job>";
+const HELP:&str="lab-canonical-metadata <data> <global|workspace|project|session> <scope-id> cas <model|attachment|revision|artifact> <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> schedules <after-job|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> occurrences <job> <after-ms|-> <limit>\nlab-canonical-metadata <data> workspace <id> workspace-head\nlab-canonical-metadata <data> global global model-revisions <model> <after-revision> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> attachments <after|-> <limit>\nlab-canonical-metadata <data> session <id> context <revision|->\nlab-canonical-metadata <data> global global provider-accounts <after-id|-> <epoch|-> <limit>\nlab-canonical-metadata <data> global global provider-sessions <after|-> <limit> <observed-ms>\nlab-canonical-metadata <data> session <id> provider-usage <run> <after-sequence> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> extensions <after|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> connector-catalog <installation> <account> <epoch> <observed-ms>\nlab-canonical-metadata <data> session <id> questions <after|-> <limit>\nlab-canonical-metadata <data> session <id> question-answers <question> <after-version> <limit>\nlab-canonical-metadata <data> session <id> tool-intents <after|-> <limit>\nlab-canonical-metadata <data> session <id> tool-audit <call>\nlab-canonical-metadata <data> <scope-kind> <scope-id> tool-policies <after-revision> <limit>\nlab-canonical-metadata <data> global global node-inventory <node> <epoch> <observed-ms>\nlab-canonical-metadata <data> global global resource-reservations <node> <after|-> <limit>\nlab-canonical-metadata <data> session <id> delegated-tasks <run> <after-ordinal> <limit>\nlab-canonical-metadata <data> project <id> memory-consent\nlab-canonical-metadata <data> project <id> memory-records <consent> <observed-ms> <after|-> <limit>\nlab-canonical-metadata <data> project <id> project-roots <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> snapshot-leases <after|-> <limit>\nlab-canonical-metadata <data> workspace <id> patch-bundles <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-jobs <after|-> <limit>\nlab-canonical-metadata <data> project <id> test-result <job>\nlab-canonical-metadata <data> global global installed-models <after-id|-> <after-revision|-> <limit>\nlab-canonical-metadata <data> <scope-kind> <scope-id> saved-attachments <after|-> <limit>";
 fn arg(raw:&OsString)->Result<&str,StoreError>{raw.to_str().ok_or(StoreError::InvalidScope)}
 fn limit(raw:&OsString)->Result<u32,StoreError>{
     let n=crate::parse_number::<u32>(raw)?;
@@ -274,6 +274,26 @@ async fn inspect(db:&Instance,uid:u32,scope:&PreferenceScope,query:&[OsString])-
                 "exit_code":r.exit_code,"duration_ms":r.duration_ms,"recorded_ms":r.recorded_ms
             }));
             Ok(json!({"kind":"test-result","record":record,"execution_authorized":false}))
+        }
+        [cmd,after,revision,size] if cmd=="installed-models" && matches!(scope,PreferenceScope::Global)=>{
+            let cursor=match (optional(after)?,optional(revision)?){
+                (None,None)=>None,
+                (Some(id),Some(rev))=>Some(InstalledModelCursor{id:id.into(),revision:rev.parse().map_err(|_|StoreError::InvalidScope)?}),
+                _=>return Err(StoreError::InvalidScope),
+            };
+            let page=db.list_installed_model_references(uid,cursor.as_ref(),limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.key.id,"revision":r.key.revision,"weights_bytes":r.weights_bytes,"bound_ms":r.bound_ms
+            })).collect();
+            let next=page.next.map(|c|json!({"id":c.id,"revision":c.revision}));
+            Ok(json!({"kind":"installed-models","records":records,"next":next,"inference_authorized":false}))
+        }
+        [cmd,after,size] if cmd=="saved-attachments"=>{
+            let page=db.list_saved_attachment_references(uid,scope,optional(after)?,limit(size)?).await?;
+            let records:Vec<_>=page.records.into_iter().map(|r|json!({
+                "id":r.id,"media":r.media.as_str(),"bytes":r.bytes,"created_ms":r.created_ms,"revoked_ms":r.revoked_ms
+            })).collect();
+            Ok(json!({"kind":"saved-attachments","records":records,"next":page.next,"payload_access_authorized":false}))
         }
         _=>Err(StoreError::InvalidScope),
     }
