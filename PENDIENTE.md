@@ -574,3 +574,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 creación de lease Activations F19 dentro del owner, vinculada a Session/ruta/medición/F20 exactos, admisión síncrona y distinción entre lease local no expuesta y consumo durable incierto. Pendiente alta de rutas y medición independiente en F01.
 
 - [x] F23 lane de Stop remoto y recibo de ausencia durante servicio activo, presupuesto acotado y conservación de Reports concurrentes. Pendiente coordinación de dial y reintentos F01.
+
+- [x] F23 avisos locales post-bind de Ready/Stop/Absence con propósito y plazo absoluto; pendiente entrega remota autenticada F01.

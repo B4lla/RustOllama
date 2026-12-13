@@ -80,6 +80,22 @@ pub struct PulsePlan {
     pub participant: Participant,
     pub plan: sockets::Plan,
 }
+#[derive(Clone, Copy)]
+pub enum PairPurpose { Ready, Stop, Absence }
+pub struct PairNotice {
+    pub participant: Participant,
+    pub plan: PairPlan,
+    pub purpose: PairPurpose,
+    deadline: sockets::Deadline,
+}
+impl PairNotice {
+    pub fn remaining_ms(&self) -> Result<u64, Error> {
+        self.deadline.remaining().map_err(Error::Sockets)
+    }
+}
+pub fn pair_notice_lane() -> (mpsc::Sender<PairNotice>, mpsc::Receiver<PairNotice>) {
+    mpsc::channel(MAX_BATCH_RELAYS)
+}
 pub struct PulseNotice {
     pub participant: Participant,
     pub plan: sockets::Plan,
@@ -185,6 +201,7 @@ pub struct Service<L: StopAdapter> {
     clock: Clock,
     period: Duration,
     max_age_ms: u64,
+    pair_notices: Option<mpsc::Sender<PairNotice>>,
 }
 impl<L: StopAdapter> Service<L> {
     pub fn new(transport: DaemonTransport, registry: Registry, remote: RemoteStops,
@@ -195,11 +212,27 @@ impl<L: StopAdapter> Service<L> {
             || transport.status().map_err(Error::Transport)?.sealed
         { return Err(Error::Config); }
         Ok(Self { transport, registry, remote, local, collector, clock,
-            period: Duration::from_millis(period_ms), max_age_ms })
+            period: Duration::from_millis(period_ms), max_age_ms, pair_notices: None })
     }
     /// Register a journal already durably created by the F20 owner.
     pub fn add_journal(&mut self, journal: ai_runtime_llamacpp::rpc_journal::Journal) -> Result<(), Error> {
         self.transport.add_journal(journal).map_err(Error::Transport)
+    }
+
+    /// Install a bounded local producer before entering the foreground loop.
+    /// Notices are emitted only after both reviewed ports are bound.
+    pub fn set_pair_notices(&mut self, notices: mpsc::Sender<PairNotice>) {
+        self.pair_notices = Some(notices);
+    }
+
+    fn notify_pair(&self, participant: Participant, plan: PairPlan, purpose: PairPurpose,
+        deadline: sockets::Deadline) -> Result<(), Error> {
+        if let Some(notices) = &self.pair_notices {
+            deadline.remaining().map_err(Error::Sockets)?;
+            notices.try_send(PairNotice { participant, plan, purpose, deadline })
+                .map_err(|_| Error::Capacity)?;
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> Result<ServiceStatus, Error> {
@@ -308,17 +341,21 @@ impl<L: StopAdapter> Service<L> {
         plan: PairPlan, timeout_ms: u64) -> Result<(), Error> {
         let now = self.now()?;
         self.transport.require_stopping(participant, now).map_err(Error::Transport)?;
+        let deadline = sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
         let listener = plan.bind().map_err(Error::Sockets)?;
+        self.notify_pair(participant, plan, PairPurpose::Stop, deadline)?;
         self.remote.accept_live_stop(&self.registry, participant, server, listener,
-            timeout_ms, &self.clock, &mut self.transport).await.map_err(Error::Remote)
+            deadline.remaining().map_err(Error::Sockets)?, &self.clock, &mut self.transport).await.map_err(Error::Remote)
     }
     pub async fn collect_absence(&mut self, participant: Participant, server: &Server,
         plan: PairPlan, timeout_ms: u64) -> Result<AbsenceProgress, Error> {
         let now = self.now()?;
         self.transport.require_stopping(participant, now).map_err(Error::Transport)?;
+        let deadline = sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
         let listener = plan.bind().map_err(Error::Sockets)?;
+        self.notify_pair(participant, plan, PairPurpose::Absence, deadline)?;
         self.remote.accept_live_absence(&self.registry, participant, server, listener,
-            timeout_ms, &self.clock, &mut self.transport).await.map_err(Error::Remote)
+            deadline.remaining().map_err(Error::Sockets)?, &self.clock, &mut self.transport).await.map_err(Error::Remote)
     }
 
     /// Bounded batch of independent F20 runs, with distinct workers and grants.
@@ -373,6 +410,7 @@ impl<L: StopAdapter> Service<L> {
         input.tunnel.reviewed_coordinator_channel(input.participant, session.peer).map_err(Error::Tunnel)?;
         self.transport.require_starting(input.participant, now).map_err(Error::Transport)?;
         let listener = input.ready_plan.bind().map_err(Error::Sockets)?;
+        self.notify_pair(input.participant, input.ready_plan, PairPurpose::Ready, deadline)?;
         self.remote.accept_live_ready(&self.registry, input.participant, server, listener,
             deadline.remaining().map_err(Error::Sockets)?.min(1000), &self.clock,
             &mut self.transport, Some(&mut input.tunnel)).await.map_err(Error::Remote)?;

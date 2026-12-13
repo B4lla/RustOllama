@@ -430,3 +430,5 @@ AdmissionInput ahora recibe Session, no DataLease fabricado externamente. Daemon
 ## Cleanup remoto durante servicio activo
 
 Control::StopRemote y CollectAbsence permiten al productor local ejecutar intercambios autenticados de cleanup sin detener el owner foreground. Presupuesto de cola absoluto, máximo 1s por intercambio, F20 Stopping exigido por métodos existentes. Pumps concurrentes conservan Report si interrumpen cleanup; error devuelve al productor para reintento con nuevo challenge, no afirma ausencia ni libera reserva. Coordinación remota de dial todavía externa. Sin compilación ni ejecución.
+
+Avisos PairNotice locales acotados para Ready dinámico, Stop y Absence, emitidos sólo tras bind de ambos puertos, con participante exacto, propósito y Deadline monotónico. Fallo de lane impide intercambio; no se envía challenge por canal local ni se interpreta aviso como autorización. Productor F01 debe transportar orden autenticada al worker y coordinar dial. Sin ejecución.
