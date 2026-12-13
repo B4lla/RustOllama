@@ -47,7 +47,7 @@ fn next_revision(high:u64)->Result<u64,Error>{
 }
 pub struct HostedRuntime<'a>{
     listener:Listener,controller:Controller<'a>,expected:ExpectedBinding,
-    reconcile:bool,published_terminal:bool,
+    reconcile:bool,published_terminal:bool,closed:bool,
 }
 impl<'a> HostedRuntime<'a>{
     /// Bind under the existing instance lease, not an arbitrary supplied
@@ -58,9 +58,10 @@ impl<'a> HostedRuntime<'a>{
         let seed=(u64::from_le_bytes(bytes)>>1).max(1);
         let controller=Controller::Active(controls::Endpoint::new_seeded(expected.clone(),now,seed)?);
         let listener=Listener::bind_provider_runtime(db.instance_directory())?;
-        Ok(Self{listener,controller,expected,reconcile:false,published_terminal:false})
+        Ok(Self{listener,controller,expected,reconcile:false,published_terminal:false,closed:false})
     }
     pub fn reconciliation_required(&self)->bool{self.reconcile}
+    pub fn closed(&self)->bool{self.closed}
     pub fn terminal_published(&self)->bool{self.published_terminal}
     fn seal(&mut self){
         self.reconcile=true;
@@ -92,7 +93,7 @@ impl<'a> HostedRuntime<'a>{
     pub async fn enter_maintenance<A:Authority,S:AnchorStore>(&mut self,db:&Instance,
         maintenance_run:RunId,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],
         clock:impl FnMut()->u64)->Result<(),HostError>{
-        if self.reconcile||self.mode()!=Mode::Active||self.controller.pending(){return Err(Error::Busy.into());}
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Active||self.controller.pending(){return Err(Error::Busy.into());}
         let seed=next_revision(self.controller.high_water())?;
         let next=maintenance::Endpoint::prepare(db,&self.expected,maintenance_run,run,decoder,nonce,seed,clock).await?;
         self.controller=Controller::Maintenance(next);Ok(())
@@ -113,7 +114,7 @@ impl<'a> HostedRuntime<'a>{
     pub async fn enter_active<A:Authority,S:AnchorStore>(&mut self,db:&mut Instance,
         expected:ExpectedBinding,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,discard_confirmed:bool,
         mut clock:impl FnMut()->u64)->Result<(),HostError>{
-        if self.reconcile||self.controller.pending()||expected.session!=self.expected.session||expected.account!=self.expected.account
+        if self.closed||self.reconcile||self.controller.pending()||expected.session!=self.expected.session||expected.account!=self.expected.account
             ||self.published_terminal&&expected.run==self.expected.run{
             return Err(Error::Binding.into());
         }
@@ -136,7 +137,7 @@ impl<'a> HostedRuntime<'a>{
         &mut self,db:&mut Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
         confirmation:&mut impl controls::Confirmation,mut clock:impl FnMut()->u64,
     )->Result<ActiveTick,HostError>{
-        if self.reconcile||self.mode()!=Mode::Active{return Err(Error::Busy.into());}
+        if self.closed||self.reconcile||self.mode()!=Mode::Active{return Err(Error::Busy.into());}
         if self.published_terminal{return Ok(ActiveTick::TerminalPublished);}
         let uid=linux::local_uid()?;
         let live=resolve(db,uid,&self.expected,run,decoder,&mut clock,true).await;
@@ -178,7 +179,7 @@ impl<'a> HostedRuntime<'a>{
         &mut self,db:&mut Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
         expected_sequence:u64,store_text:bool,clock:impl FnMut()->u64,
     )->Result<TerminalPlan,HostError>{
-        if self.reconcile||self.published_terminal||self.mode()!=Mode::Active||self.controller.pending(){
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Active||self.controller.pending(){
             return Err(Error::Busy.into());
         }
         let uid=linux::local_uid()?;
@@ -200,10 +201,98 @@ impl<'a> HostedRuntime<'a>{
         self.reconcile=false;
         Ok(result)
     }
+    /// Retain the completed child only after the canonical terminal has
+    /// committed. Physical checkpoint evidence remains host-supplied.
+    pub fn park_completed<A:Authority,S:AnchorStore>(&mut self,run:&mut ActiveRun<'_,A,S>,
+        observation:pg::lifecycle::Observation,checkpoint:pg::lifecycle::sessions::Checkpoint,
+        decoder:&Decoder,mut clock:impl FnMut()->u64)->Result<(),HostError>{
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Active
+            ||self.controller.pending()||run.lease().run!=self.expected.run
+            ||run.segment().generation!=self.expected.runtime_generation{return Err(Error::Binding.into());}
+        let now=clock();
+        let live=run.review_live_usage(now,decoder).map_err(Error::from)?;
+        if live.receipt().is_none_or(|r|r.terminal().is_none())
+            ||live.route().profile()!=self.expected.profile_root
+            ||live.route().binding().selection().account.account.as_str()!=self.expected.account.id{
+            return Err(Error::Binding.into());
+        }
+        // Seal cached IPC before moving the physical transport. On error
+        // the owner remains in reconciliation, not a second park attempt.
+        self.seal();
+        run.park(now,observation,checkpoint,decoder).map_err(Error::from)?;
+        let retained=run.review_retained_route(clock(),decoder).map_err(Error::from)?;
+        if retained.retention.previous.run!=self.expected.run||retained.native!=*live.route().native()
+            ||retained.mapping.profile!=self.expected.profile_root{return Err(Error::ReconciliationRequired.into());}
+        self.expected.runtime_generation=retained.retention.segment.generation;
+        self.reconcile=false;Ok(())
+    }
+    /// Execute the retained maintenance intent and publish its distinct
+    /// canonical terminal. No fake chat turn or token receipt is written.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_maintenance<A:Authority+pg::lifecycle::process::compact::Host,S:AnchorStore>(
+        &mut self,db:&Instance,intent:&maintenance::Intent,confirmation:&mut impl maintenance::Confirmation,
+        run:&mut ActiveRun<'_,A,S>,gate:&mut pg::compaction::Gate,
+        access:pg::lifecycle::AccessReview,resume:pg::lifecycle::sessions::ResumeReview,
+        decoder:&Decoder,expected_sequence:u64,timeout_ms:u64,mut clock:impl FnMut()->u64,
+        review:impl FnOnce(&pg::lifecycle::process::reuse::Retention,&pg::lifecycle::Lease)
+            ->Result<(pg::lifecycle::process::reuse::Review,pg::compaction::Live,pg::compaction::Review),
+                pg::lifecycle::process::Error>,
+    )->Result<CompactResult,HostError>{
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Maintenance
+            ||intent.session()!=&self.expected.session||intent.previous_run()!=&self.expected.run{
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let at=clock();
+        let route=run.review_retained_route(at,decoder).map_err(Error::from)?;
+        retained_binding(db,uid,&self.expected,&route,intent.maintenance_run(),at).await?;
+        let binding=ai_persistence::ProviderMaintenance{session:&self.expected.session,
+            account:&self.expected.account,capability_revision:self.expected.capability_revision,
+            native:route.native.as_str(),previous:&self.expected.run,run:intent.maintenance_run(),expected_sequence};
+        db.review_provider_maintenance(uid,&binding,at).await.map_err(Error::from)?;
+        // Seal before native maintenance. Only a fully verified result
+        // and canonical transaction can reopen transitions.
+        self.reconcile=true;
+        let mut result=match &mut self.controller{
+            Controller::Maintenance(e)=>e.execute(intent,confirmation,db,run,gate,access,resume,
+                decoder,timeout_ms,&mut clock,review).await?,
+            _=>return Err(Error::Binding.into()),
+        };
+        let now=clock();
+        let retained=run.review_retained_route(now,decoder).map_err(Error::from)?;
+        if !matches!(result.outcome,"completed"|"completed_unmeasured"|"no_reduction")
+            ||retained.retention.previous.run!=*intent.maintenance_run()||retained.native!=route.native
+            ||retained.mapping.checkpoint==route.mapping.checkpoint||now>=intent.expires_ms(){
+            return Err(Error::ReconciliationRequired.into());
+        }
+        db.complete_provider_maintenance(uid,&binding,result.completed_ms,intent.expires_ms(),&mut clock)
+            .await.map_err(|_|Error::ReconciliationRequired)?;
+        if clock()>=intent.expires_ms(){return Err(Error::ReconciliationRequired.into());}
+        self.expected.run=intent.maintenance_run().clone();
+        self.expected.runtime_generation=retained.retention.segment.generation;
+        result.requires_terminal_record=false;
+        self.reconcile=false;Ok(result)
+    }
+    /// Clean retained release is separate from the canonical run
+    /// terminal. Even when the child exits, an unpublished hold requires
+    /// reconciliation. No logout or automatic re-launch is implied.
+    pub async fn close_retained<A:Authority+pg::lifecycle::process::retirement::RetainedExitAuthority,S:AnchorStore>(
+        &mut self,run:&mut ActiveRun<'_,A,S>,confirmed:bool,clock:impl FnMut()->u64,
+    )->Result<pg::lifecycle::process::retirement::CloseReport,HostError>{
+        if self.closed||!confirmed||self.controller.pending()||run.lease().run!=self.expected.run
+            ||run.segment().thread.binding().selection().account.account.as_str()!=self.expected.account.id
+            ||!run.retained(){return Err(Error::Binding.into());}
+        self.seal();
+        let report=run.close_retained(clock).await.map_err(Error::from)?;
+        self.closed=report.publication.is_ok();
+        // Keep all IPC sealed after shutdown, even on a clean release.
+        self.reconcile=!self.closed;
+        Ok(report)
+    }
     /// Bounded exchange. The caller must sample/revalidate the selected
     /// mode and drive physical polling between calls; no effect in IPC.
     pub async fn serve_one(&mut self,wait_ms:u64,mut clock:impl FnMut()->u64)->Result<bool,HostError>{
-        if self.reconcile||wait_ms==0||wait_ms>20{return Err(Error::Binding.into());}
+        if self.closed||self.reconcile||wait_ms==0||wait_ms>20{return Err(Error::Binding.into());}
         let peer=match tokio::time::timeout(Duration::from_millis(wait_ms),self.listener.accept()).await{
             Err(_)=>return Ok(false),Ok(Ok(p))=>p,Ok(Err(e))=>return Err(e.into())};
         let controller=&mut self.controller;

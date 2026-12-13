@@ -15,6 +15,13 @@ pub struct ProviderTerminalDraft{
     pub native_observed_ms:u64,
     pub expires_ms:u64,
 }
+/// The local maintenance run is not a chat turn. A reviewed completed
+/// checkpoint is required by the daemon; storage checks only metadata.
+pub struct ProviderMaintenance<'a>{
+    pub session:&'a SessionId,pub account:&'a ProviderAccountKey,
+    pub capability_revision:u64,pub native:&'a str,
+    pub previous:&'a RunId,pub run:&'a RunId,pub expected_sequence:u64,
+}
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
 fn valid_title(title: &str) -> bool {
@@ -287,6 +294,31 @@ impl Instance {
         Ok(sequences)
     }
 
+    /// Preflight the exact separate maintenance run. No new run or
+    /// synthetic turn is created and no provider effect is authorized.
+    pub async fn review_provider_maintenance(&self,uid:u32,m:&ProviderMaintenance<'_>,now:u64)->Result<()>{
+        let mut tx=self.pool.begin().await?;
+        maintenance_event(&mut tx,uid,m,now).await?;
+        tx.commit().await?;Ok(())
+    }
+    /// Publish a completed maintenance run only after independent native
+    /// completion/checkpoint verification. The clock is sampled inside
+    /// the same transaction as the predecessor and binding checks.
+    pub async fn complete_provider_maintenance(&self,uid:u32,m:&ProviderMaintenance<'_>,
+        observed_ms:u64,expires_ms:u64,mut clock:impl FnMut()->u64)->Result<()>{
+        let mut tx=self.pool.begin().await?;
+        let now=crate::events::guarded_clock_in_tx(&mut tx,||Ok(clock())).await?;
+        if observed_ms>now||now>=expires_ms||expires_ms-now>120_000{return Err(StoreError::InvalidEvent);}
+        let event=maintenance_event(&mut tx,uid,m,now).await?;
+        let at=clock();
+        if at<now||at>=expires_ms{return Err(StoreError::InvalidEvent);}
+        Instance::append_event_in_transaction(&mut tx,&event,None,
+            Some((m.expected_sequence,RunState::Model))).await?;
+        let at2=clock();
+        if at2<at||at2>=expires_ms{return Err(StoreError::InvalidEvent);}
+        tx.commit().await?;Ok(())
+    }
+
     pub async fn list_conversations(
         &self,
         uid: u32,
@@ -388,4 +420,34 @@ impl Instance {
         }
         Ok(())
     }
+}
+
+async fn maintenance_event(tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>,uid:u32,
+    m:&ProviderMaintenance<'_>,now:u64)->Result<RunEvent>{
+    if m.previous==m.run||m.expected_sequence==0{return Err(StoreError::InvalidEvent);}
+    let scope:Option<(String,String,String,String)>=sqlx::query_as(
+        include_str!("../queries/browser_session_scope.sql"))
+        .bind(i64::from(uid)).bind(m.session.as_str()).fetch_optional(&mut **tx).await?;
+    let (owner,_,_,_)=scope.ok_or(StoreError::InvalidScope)?;
+    let saved=crate::provider_sessions::inspect_on(tx,uid,m.session,now).await?
+        .ok_or(StoreError::ProviderTransition)?;
+    if saved.state!=ProviderSessionState::Saved||saved.provider!=ProviderKind::Codex
+        ||&saved.binding.account!=m.account||saved.binding.capability_revision!=m.capability_revision
+        ||saved.binding.thread_ref!=m.native{return Err(StoreError::ProviderTransition);}
+    let previous:Option<String>=sqlx::query_scalar(
+        "SELECT r.state FROM run r JOIN run_session b USING(owner_id,run_id) WHERE r.owner_id=? AND r.run_id=? AND b.session_id=?")
+        .bind(&owner).bind(m.previous.as_str()).bind(m.session.as_str()).fetch_optional(&mut **tx).await?;
+    if !matches!(previous.as_deref(),Some("completed"|"failed"|"cancelled")){
+        return Err(StoreError::InvalidEvent);
+    }
+    let row:Option<(String,i64,i64,String)>=sqlx::query_as(
+        "SELECT r.correlation_id,r.created_ms,r.last_seq,r.state FROM run r JOIN run_session b USING(owner_id,run_id) WHERE r.owner_id=? AND r.run_id=? AND b.session_id=? AND NOT EXISTS(SELECT 1 FROM provider_turn_binding t WHERE t.owner_id=r.owner_id AND t.run_id=r.run_id)")
+        .bind(&owner).bind(m.run.as_str()).bind(m.session.as_str()).fetch_optional(&mut **tx).await?;
+    let (correlation,created,seq,state)=row.ok_or(StoreError::InvalidEvent)?;
+    if state!="model"||unsigned(seq)?!=m.expected_sequence{return Err(StoreError::InvalidEvent);}
+    RunEvent::new(RunEventInput{owner:OwnerId::parse(&owner).map_err(|_|StoreError::Integrity)?,
+        run:m.run.clone(),correlation:CorrelationId::parse(&correlation).map_err(|_|StoreError::Integrity)?,
+        version:Version::V1,sequence:m.expected_sequence.checked_add(1).ok_or(StoreError::IntegerRange)?,
+        created_ms:unsigned(created)?,timestamp_ms:now,origin:Origin::ExternalProvider,
+        state:RunState::Completed}).map_err(|_|StoreError::InvalidEvent)
 }

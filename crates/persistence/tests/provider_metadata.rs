@@ -256,6 +256,25 @@ async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
     assert_eq!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||116).await?,vec![2]);
     assert!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||117).await.is_err());
     assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
+    let maintenance=RunId::parse("maintenance")?;
+    let start=RunEvent::new(RunEventInput{owner:OwnerId::parse("alice")?,run:maintenance.clone(),
+        correlation:CorrelationId::parse("maintenance-corr")?,version:Version::V1,sequence:1,
+        created_ms:118,timestamp_ms:118,origin:Origin::Local,state:RunState::Queued})?;
+    db.append_session_start(UID,&session,&start).await?;
+    db.append_event_if_current(&RunEvent::new(RunEventInput{owner:OwnerId::parse("alice")?,
+        run:maintenance.clone(),correlation:CorrelationId::parse("maintenance-corr")?,
+        version:Version::V1,sequence:2,created_ms:118,timestamp_ms:119,
+        origin:Origin::Local,state:RunState::Model})?,1,RunState::Queued).await?;
+    let mut m=ProviderMaintenance{session:&session,account:&k,capability_revision:1,
+        native:"native",previous:&run,run:&maintenance,expected_sequence:1};
+    assert!(db.review_provider_maintenance(UID,&m,120).await.is_err());
+    m.expected_sequence=2;
+    db.review_provider_maintenance(UID,&m,120).await?;
+    assert!(db.complete_provider_maintenance(UID,&m,120,121,||121).await.is_err());
+    db.complete_provider_maintenance(UID,&m,120,130,||122).await?;
+    assert!(db.complete_provider_maintenance(UID,&m,120,130,||123).await.is_err());
+    assert_eq!(db.events_after(&OwnerId::parse("alice")?,&maintenance,2,1).await?[0].event.state(),RunState::Completed);
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
     db.close().await;Ok(())
 }
 
