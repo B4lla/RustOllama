@@ -62,7 +62,7 @@ pub async fn record_capability(db:&mut Instance,uid:u32,r:&Review<'_>,expected:u
         expires_ms:Some(r.profile.valid_until_ms.min(r.negotiated.valid_until_ms))};
     Ok(db.append_provider_capability(uid,r.account,expected,&draft,now).await?)
 }
-async fn current(db:&Instance,uid:u32,r:&Review<'_>,revision:u64,now:u64)->Result<()>{
+pub(super) async fn current(db:&Instance,uid:u32,r:&Review<'_>,revision:u64,now:u64)->Result<()>{
     checked(db,uid,r,now).await?;
     let c=db.current_provider_capability(uid,r.account,now).await?.ok_or(Error::Mismatch)?;
     if c.revision!=revision||c.hash!=negotiation_digest(r.negotiated)
