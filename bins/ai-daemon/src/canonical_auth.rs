@@ -156,6 +156,8 @@ pub async fn revoke_codex_with_broker<B:ai_provider_gateway::credential_vault::O
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
     let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
     let stops=broker.revoke_account(now,key).await;
+    let delivery=broker.deliver_registered_stops();
+    let stops=match (stops,delivery){(Ok(s),Ok(()))=>Ok(s),(Err(e),_)|(_,Err(e))=>Err(e)};
     let native=if already{Ok(())}else{journal.commit_revoke(store,now,key,generation,true,evidence).map(|_|())};
     match (stops,native){
         (Ok(stops),Ok(()))=>Ok(stops),
@@ -194,6 +196,7 @@ pub async fn reconcile_uncertain_codex<B:ai_provider_gateway::credential_vault::
         None=>{if db.provider_account(uid,&first).await?.is_some(){return Err(Error::Mismatch);}}
     }
     let stops=broker.revoke_account(now,key).await.map_err(Error::Broker)?;
+    broker.deliver_registered_stops().map_err(Error::Broker)?;
     // Stop signals are not proof of process exit. Do not discard them and
     // reconcile in the same call; supervisor must resolve them first.
     if !stops.is_empty(){return Err(Error::Mismatch);}
@@ -291,7 +294,9 @@ pub async fn revoke_claude_with_broker<B:ai_provider_gateway::credential_vault::
     epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
     revoke_claude(db,epoch,previous,now,confirmed).await?;
-    broker.revoke_account(now,&previous.verified.account.key).await.map_err(Error::Broker)
+    let stops=broker.revoke_account(now,&previous.verified.account.key).await.map_err(Error::Broker)?;
+    broker.deliver_registered_stops().map_err(Error::Broker)?;
+    Ok(stops)
 }
 #[cfg(test)]
 mod tests{

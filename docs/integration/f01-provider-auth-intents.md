@@ -51,3 +51,7 @@ The product host can explicitly recover either RegistrationPending or Ready unde
 ## Stop-only uncertain recovery
 
 Explicit local recovery fences the exact canonical epoch (or requires no first epoch for unpublished onboarding), revokes the principal broker, and refuses reconciliation while stop signals remain. An independent source must verify exit, effects and registry revocation against the exact published anchor and generation. Only Revoked or LoggedOut can result; never Ready. Supervisor stop delivery and physical review remain external prerequisites. No runtime validation performed.
+
+## Immediate registered supervisor stop delivery
+
+Native account revocation and uncertain recovery now deliver pending stop requests through the actual broker-owned StopRegistry, using the existing one-request-per-grant policy and fail-closed behavior. Delivery is not exit evidence; reconciliation still requires independent terminal review and no durable dispatch hold. No new registry or automatic retry is created.

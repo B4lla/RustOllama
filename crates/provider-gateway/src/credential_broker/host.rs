@@ -698,6 +698,12 @@ impl<B: OsStore> Service<B> {
         stops.retain(|grant| !self.requested.contains(grant));
         stops
     }
+    /// Deliver pending stop requests through this service's actual supervisor
+    /// registry. Delivery is not terminal evidence; durable holds remain.
+    pub fn deliver_registered_stops(&mut self) -> Result<(), Error> {
+        let mut registry = self.stop_registry();
+        self.send_stops(&mut registry)
+    }
     fn send_stops(&mut self, stopper: &mut impl Stopper) -> Result<(), Error> {
         let mut failed = false;
         for grant in self.pending_stops() {
