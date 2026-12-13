@@ -160,7 +160,7 @@ pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{CURRENT_SCHEMA_VERSION, Instance, Status, restore_new, FixtureSnapshotReceipt, LabBundleReceipt, review_fixture_snapshot, restore_reviewed_fixture, seal_reviewed_fixture_file, seal_versioned_fixture_file, review_sealed_fixture_file, review_versioned_fixture_file, restore_sealed_fixture_file, restore_versioned_fixture_file, export_versioned_fixture_bundle, review_versioned_fixture_bundle, restore_versioned_fixture_bundle};
 #[cfg(target_os = "linux")]
-pub use storage::{OfflineRequest, OfflineSnapshot, review_existing};
+pub use storage::{OfflineRequest, OfflineSnapshot, OfflineProviderSession, review_existing};
 pub use structured_history::{
     MAX_STRUCTURED_ARCHIVE_BYTES, StructuredArchive, StructuredArchiveKey,
 };

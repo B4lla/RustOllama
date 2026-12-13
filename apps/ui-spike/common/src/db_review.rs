@@ -10,11 +10,12 @@ impl Config{
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
+        Panel::Providers=>Some(OfflineRequest::Providers),
         Panel::Settings=>Some(OfflineRequest::Preferences{scope:PreferenceScope::Workspace(self.workspace.clone())}),
         _=>None
     }}
 }
-pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings)}
+pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings|Panel::Providers)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -113,6 +114,36 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             if attachments.next.is_some(){rows.push(tr(l,"More saved attachments exist","Hay más adjuntos guardados").into());}
             rows.push(tr(l,"Up to 16 per list; no creation, binding, payload access or runtime activation.","Hasta 16 por lista; sin creación, vinculación, acceso a contenido ni activación de modelos.").into());
         }
+        OfflineSnapshot::Providers{accounts,sessions,more_sessions,observed_ms}=>{
+            rows.push(format!("{}: {}",tr(l,"Saved provider accounts","Cuentas de proveedor guardadas"),accounts.records.len()));
+            for a in &accounts.records{
+                let state=if a.revoked_ms.is_some(){tr(l,"Revoked","Revocada")}else{tr(l,"Registered, not authenticated","Registrada, sin autenticar")};
+                let billing=match a.billing{
+                    ai_persistence::BillingKind::Subscription=>tr(l,"Subscription","Suscripción"),
+                    ai_persistence::BillingKind::Local=>tr(l,"Local","Local"),
+                    ai_persistence::BillingKind::Api=>tr(l,"API","API"),
+                };
+                rows.push(format!("{} · {} · epoch {} · {billing} · {state}",a.key.id,a.provider.as_str(),a.key.epoch));
+            }
+            if accounts.next.is_some(){rows.push(tr(l,"More saved accounts exist","Hay más cuentas guardadas").into());}
+            rows.push(format!("{}: {}",tr(l,"Saved sessions","Sesiones guardadas"),sessions.len()));
+            for s in sessions{
+                use ai_persistence::ProviderSessionState::*;
+                let status=match s.state{
+                    Saved=>tr(l,"Saved","Guardada"),SessionClosed=>tr(l,"Closed","Cerrada"),
+                    AccountRevoked=>tr(l,"Account revoked","Cuenta revocada"),
+                    CapabilityExpired=>tr(l,"Capability expired","Capacidad caducada"),
+                    CapabilityChanged=>tr(l,"Capability changed","Capacidad modificada"),
+                    NotYetObserved=>tr(l,"Not yet observed","Aún sin observar"),
+                    Unavailable=>tr(l,"Unavailable","No disponible"),
+                };
+                rows.push(format!("{} · {} · {} · epoch {} · r{} · {status}",s.session.as_str(),s.provider.as_str(),s.account.id,s.account.epoch,s.capability_revision));
+            }
+            if *more_sessions{rows.push(tr(l,"More saved sessions exist","Hay más sesiones guardadas").into());}
+            rows.push(format!("{}: {observed_ms} ms",tr(l,"Local observation time","Hora local de observación")));
+            rows.push(tr(l,"First page only; no credential reads, live login, usage refresh, reconnect or provider turn.",
+                "Solo primera página; sin lectura de credenciales, inicio de sesión, actualización de uso, reconexión ni turnos de proveedor.").into());
+        }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));
@@ -133,7 +164,7 @@ mod tests{
         let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"7".into()];
         let (_,Some(c))=split_startup_args(args.clone())?else{panic!("missing configuration");};
         assert!(matches!(c.request(Panel::Chat),Some(OfflineRequest::Chat{after:7,..})));
-        assert!(c.request(Panel::Providers).is_none());
+        assert!(matches!(c.request(Panel::Providers),Some(OfflineRequest::Providers)));
         let mut bad=args;bad[5]="9223372036854775808".into();assert!(split_startup_args(bad).is_err());
         assert!(!dir.path().join("instance.lock").exists());Ok(())
     }
