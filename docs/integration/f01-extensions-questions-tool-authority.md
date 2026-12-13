@@ -8,3 +8,7 @@ Imported metadata regression sources, with effective-policy tests feature-gated 
 cargo test -p ai-persistence --test extension_metadata --test question_broker --test tool_authority
 cargo test -p ai-persistence --features tool-scope --test effective_tool_policy
 ```
+
+## Daemon projections
+
+Seven explicit metadata-only read queries: extensions, connector-catalog, questions, question-answers, tool-intents, tool-audit and tool-policies. Scoped through the existing kernel UID and lease; no raw args, payload, vault references, approval actor or evidence references exported. Outputs declare execution/resume authorization false. Regression sources cover empty pages and rejection of wrong scope, missing identities and oversized pages. UI and live writers remain pending.

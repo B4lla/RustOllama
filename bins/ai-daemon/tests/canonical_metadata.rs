@@ -67,3 +67,37 @@ fn context_attachments_and_provider_metadata_do_not_leak_secrets_or_authorize_re
     }
     Ok(())
 }
+
+#[test]
+fn extension_question_and_tool_projections_are_not_execution_grants()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-chat",d,"chat"])?;
+    success(&["lab-create-session",d,"s","chat"])?;
+    for (scope,id,query) in [
+        ("global","global",vec!["extensions","-","16"]),
+        ("session","s",vec!["questions","-","16"]),
+        ("session","s",vec!["tool-intents","-","16"]),
+        ("global","global",vec!["tool-policies","0","16"]),
+    ]{
+        let mut args=vec!["lab-canonical-metadata",d,scope,id];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["dispatch_authorized"],false);
+        if v["result"]["kind"]=="questions"{assert_eq!(v["result"]["resume_authorized"],false);}
+        else{assert_eq!(v["result"]["execution_authorized"],false);}
+        assert_eq!(v["result"]["records"],serde_json::json!([]));
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"global","global","questions","-","16"],
+        vec!["lab-canonical-metadata",d,"session","s","tool-intents","-","65"],
+        vec!["lab-canonical-metadata",d,"session","s","tool-audit","missing"],
+        vec!["lab-canonical-metadata",d,"session","s","question-answers","missing","0","16"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    Ok(())
+}
