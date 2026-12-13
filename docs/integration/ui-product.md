@@ -316,3 +316,9 @@ cargo test -p ai-daemon admin_grant_fences_tombstone_and_stale_review
 ### Native lifecycle review controls
 - Both UI candidates share Chat controls to explicitly describe the daemon-granted chat, stage create/rename using the composer text as title (clearly labelled), or stage logical deletion. The admin grant is validated by the daemon; local observation is not permission. Freeze exact expected state and title; confirm separately, never auto-retry. Pending saves block lifecycle writes and vice versa; state persists across panel navigation, but not process restart. After an uncertain response, describe again rather than infer success. Requires a usable composer for title input, one fixed chat grant, and the Linux feature. No dedicated title form, multi-chat admin, persistent preferences or Windows transport yet.
 - Regression written (not executed): `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc admin_stages_only_observed_state_and_freezes_title`.
+
+
+### Scoped appearance IPC
+- Merged #30 `c3b73ec` via `ea7c7bb`: six disjoint paths, native provider auth reconciliation and persistence fences (not a live login).
+- Linux opt-in `lab-serve-preferences <dir> <global|workspace|project|session> <id> --confirm-scope`, separate private socket and exact grant, same exclusive canonical Instance lease, so cannot serve history concurrently in the same store yet. Only theme/language read/set/clear. Receipt verifies scope/key/value/source. Explicit confirmation and prior resolved value/source comparison under serialized host; clear removes exact override, not inherited parent. No automatic replay, credentials or arbitrary settings. Same-UID laboratory only.
+- Written wire and daemon regressions; no builds/tests/migrations/CI executed.
