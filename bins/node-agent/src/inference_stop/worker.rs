@@ -90,19 +90,19 @@ pub struct StopExchange {
     pub offer_route: Route,
     pub stop_socket: TcpStream,
     pub stop_route: Route,
-    pub timeout_ms: u64,
+    deadline: super::sockets::Deadline,
 }
 
 impl StopExchange {
     /// Dial the pre-reviewed pair from the worker's bound source IP.
-    /// The caller must enqueue immediately; acquisition consumes the budget.
+    /// The deadline continues ticking while queued; dequeue cannot refresh it.
     pub async fn connect(participant: Participant, plan: super::sockets::PairPlan,
         timeout_ms: u64) -> Result<Self, Error> {
         let budget = super::sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
         let pair = plan.connect(budget.remaining().map_err(Error::Sockets)?).await.map_err(Error::Sockets)?;
         Ok(Self { participant, offer_socket: pair.offer.stream, offer_route: pair.offer.route,
             stop_socket: pair.operation.stream, stop_route: pair.operation.route,
-            timeout_ms: budget.remaining().map_err(Error::Sockets)? })
+            deadline: budget })
     }
 }
 
@@ -116,9 +116,8 @@ async fn stop_during_relay(
     mut incoming: mpsc::Receiver<StopExchange>, signal: oneshot::Sender<()>,
 ) -> Result<(), Error> {
     let exchange = incoming.recv().await.ok_or(Error::RelayStopped)?;
-    if exchange.participant != participant || exchange.timeout_ms == 0 || exchange.timeout_ms > 10_000 {
-        return Err(Error::Binding);
-    }
+    if exchange.participant != participant { return Err(Error::Binding); }
+    let timeout_ms = exchange.deadline.remaining().map_err(Error::Sockets)?;
     let started = time::Instant::now();
     let target = OfferTarget { coordinator_pin: identity.coordinator, worker_pin: identity.worker,
         node: identity.node, epoch: participant.fence.peer_epoch,
@@ -126,13 +125,13 @@ async fn stop_during_relay(
         purpose: OfferPurpose::Stop };
     let mut failure = None;
     let offered = client.receive_inference_offer(exchange.offer_socket, exchange.offer_route,
-        target, exchange.timeout_ms, |offer| {
+        target, timeout_ms, |offer| {
             store.remember_stop_challenge(offer.scope(), participant)
                 .map_err(|error| { failure = Some(error); WireError::Scope })
         }).await;
     if let Some(error) = failure { return Err(Error::Store(error)); }
     let offer = offered.map_err(|e| Error::Stop(super::Error::Wire(e)))?;
-    let until = started + Duration::from_millis(offer.ttl_ms.min(exchange.timeout_ms));
+    let until = started + Duration::from_millis(offer.ttl_ms.min(timeout_ms));
     let remaining = u64::try_from(until.saturating_duration_since(time::Instant::now()).as_millis())
         .map_err(|_| Error::Clock)?;
     if remaining == 0 { return Err(Error::Binding); }

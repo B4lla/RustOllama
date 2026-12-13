@@ -382,3 +382,5 @@ Módulo sockets Linux: Plan revisado fija IP/puerto coordinador e IP fuente work
 ## Dispatcher explícito por operación
 
 RemoteStops::accept_live_ready/stop/absence aceptan PairListener prebound, comprueban estado F20 antes de accept y ejecutan oferta/operación correspondiente; Worker::connect_probed_ready/stop/absence abre PairPlan, autentica oferta, ejecuta probe/stop/recibo y mantiene plazo monotónico común. StopExchange::connect prepara lane concurrente. Deadline consume tiempo de adquisición y fases; no reinicio automático de timeout, salvo cola externa StopExchange que debe entregarse inmediatamente y conserva TTL negociado. No selección por payload remoto ni listener general. Sigue pendiente servicio F01 que coordine cuándo abrir puertos/operaciones y monitor de coordinador durante pump. Sin ejecución ni compilación.
+
+La lane StopExchange ahora transporta Deadline privado en vez de milisegundos relativos: el tiempo transcurrido en cola consume el mismo presupuesto, incluso antes de la oferta autenticada. Regresión de deadline expirado escrita, no ejecutada.

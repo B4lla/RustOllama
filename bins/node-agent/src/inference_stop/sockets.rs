@@ -157,6 +157,13 @@ impl PairListener {
 mod tests {
     use super::*;
     #[test]
+    fn expired_budget_cannot_be_refreshed() {
+        let expired = Deadline(Instant::now());
+        assert!(expired.remaining().is_err());
+        assert!(Deadline::new(0).is_err());
+        assert!(Deadline::new(10_001).is_err());
+    }
+    #[test]
     fn rejects_wildcard_mixed_loopback_and_reused_port() {
         let local = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let plan = Plan::reviewed(SocketAddr::new(local, 50051), local)
