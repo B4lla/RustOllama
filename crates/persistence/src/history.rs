@@ -64,7 +64,20 @@ fn page(limit: u32) -> Result<i64> {
     }
     Ok(i64::from(limit))
 }
+#[derive(Clone,PartialEq,Eq)]
+pub enum ChatDescription{Absent,Live{title:Option<String>,last_sequence:u64},Deleted}
 impl Instance {
+    /// Exact state including tombstone, without listing other chats or returning body text.
+    pub async fn describe_conversation(&self,uid:u32,chat:&ConversationId)->Result<ChatDescription>{
+        let row:Option<(Option<String>,Option<i64>,Option<String>,i64)>=sqlx::query_as(
+            "SELECT c.conversation_id,c.deleted_ms,t.title,coalesce((SELECT max(m.seq) FROM conversation_message m WHERE m.owner_id=c.owner_id AND m.conversation_id=c.conversation_id),0) FROM local_owner l LEFT JOIN conversation c ON c.owner_id=l.owner_id AND c.conversation_id=?2 LEFT JOIN conversation_title t ON t.owner_id=c.owner_id AND t.conversation_id=c.conversation_id WHERE l.singleton=1 AND l.linux_uid=?1")
+            .bind(i64::from(uid)).bind(chat.as_str()).fetch_optional(&self.pool).await?;
+        let (id,deleted,title,last)=row.ok_or(StoreError::HistoryUnavailable)?;
+        if id.is_none(){return Ok(ChatDescription::Absent);}
+        if deleted.is_some(){return Ok(ChatDescription::Deleted);}
+        if title.as_deref().is_some_and(|t|!valid_title(t)){return Err(StoreError::Integrity);}
+        Ok(ChatDescription::Live{title,last_sequence:unsigned(last)?})
+    }
     /// Explicit local owner and live conversation fence, including empty chats.
     pub async fn history_available(&self,uid:u32,chat:&ConversationId)->Result<bool>{
         let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN conversation c ON c.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=? AND c.conversation_id=? AND c.deleted_ms IS NULL)")

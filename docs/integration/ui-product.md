@@ -296,3 +296,18 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ip
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_reopens_exact_request_and_blocks_wrong_chat_or_concurrent_client
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc journal_rejects_staging_and_corrupt_record
 ```
+
+
+### Explicit history lifecycle grant
+- Merged #30 `46c8491` through `bd8ca72`: seven disjoint files, canonical provider host, usage batches and session fences. No actual provider transport invoked.
+- New optional one-chat admin grant `--confirm-chat-admin` on history daemon. Existing `--confirm-local-owner` cannot describe/create/rename/delete; no caller UID or cross-chat grant. Describe exposes only exact state (absent/live/deleted), title and last message sequence. Create named only from absent (never resurrect tombstone); rename/delete require explicit confirmation and exact observed title/state/last sequence, checked by serialized daemon under Instance lease. Logical deletion only. On reply loss describe again; no automatic replay. CLI wired, native management controls still pending. Same-UID laboratory, not hostile-process isolation.
+- Written wire/daemon regressions; no builds/tests/migrations/CI executed.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-history /absolute/private/data new-chat --confirm-chat-admin
+cargo run -p ai-daemon -- lab-history-describe /absolute/private/data new-chat
+printf 'First' | cargo run -p ai-daemon -- lab-history-create /absolute/private/data new-chat --confirm
+printf 'Second' | cargo run -p ai-daemon -- lab-history-rename /absolute/private/data new-chat First 0 --confirm
+cargo test -p ai-ipc admin_requires_explicit_review_and_rejects_wrong_receipt
+cargo test -p ai-daemon admin_grant_fences_tombstone_and_stale_review
+```

@@ -7,11 +7,12 @@ use tokio::io::{AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt};
 
 pub const VERSION:u32=1;
 pub const MAX_BODY:usize=65_536;
+pub const MAX_TITLE:usize=256;
 pub const PAGE_SIZE:u32=4;
 pub const MAX_FRAME:usize=300*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2}
+pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2,Describe=3,Create=4,Rename=5,Delete=6}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
@@ -23,6 +24,26 @@ pub struct Request{
     #[prost(uint64,tag="4")] pub after:u64,
     #[prost(string,tag="5")] pub message_id:String,
     #[prost(string,tag="6")] pub body:String,
+    #[prost(string,optional,tag="7")] pub title:Option<String>,
+    #[prost(message,optional,tag="8")] pub expected:Option<ChatInfo>,
+    #[prost(bool,tag="9")] pub confirm:bool,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum ChatState{Unknown=0,Absent=1,Live=2,Deleted=3}
+#[derive(Clone,PartialEq,Message)]
+pub struct ChatInfo{
+    #[prost(enumeration="ChatState",tag="1")] pub state:i32,
+    #[prost(string,optional,tag="2")] pub title:Option<String>,
+    #[prost(uint64,tag="3")] pub last_sequence:u64,
+}
+fn valid_title(t:&str)->bool{!t.is_empty()&&t.len()<=MAX_TITLE&&t.trim()==t&&!t.chars().any(char::is_control)}
+fn valid_info(i:&ChatInfo)->bool{
+    match ChatState::try_from(i.state){
+        Ok(ChatState::Live)=>i.last_sequence<=i64::MAX as u64&&i.title.as_deref().is_none_or(valid_title),
+        Ok(ChatState::Absent|ChatState::Deleted)=>i.last_sequence==0&&i.title.is_none(),
+        _=>false,
+    }
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct Entry{
@@ -43,14 +64,27 @@ pub struct Reply{
     #[prost(uint64,optional,tag="7")] pub next:Option<u64>,
     #[prost(string,tag="8")] pub message_id:String,
     #[prost(uint64,tag="9")] pub committed_sequence:u64,
+    #[prost(message,optional,tag="10")] pub chat_info:Option<ChatInfo>,
 }
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION{return Err(ControlError::Incompatible);}
     ConversationId::parse(&r.chat).map_err(|_|ControlError::Invalid)?;
     let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
+    let admin_fields=r.title.is_some()||r.expected.is_some()||r.confirm;
+    let no_message=r.after==0&&r.body.is_empty()&&r.message_id.is_empty();
     match op{
-        Operation::ReadPage if r.after<=i64::MAX as u64&&r.body.is_empty()&&r.message_id.is_empty()=>Ok(op),
-        Operation::AppendUser if r.after==0&&!r.body.trim().is_empty()&&r.body.len()<=MAX_BODY=>{
+        Operation::Describe if no_message&&!admin_fields=>Ok(op),
+        Operation::Create|Operation::Rename|Operation::Delete if no_message&&r.confirm=>{
+            let i=r.expected.as_ref().filter(|i|valid_info(i)).ok_or(ControlError::Invalid)?;
+            match op{
+                Operation::Create if i.state==ChatState::Absent as i32&&r.title.as_deref().is_some_and(valid_title)=>Ok(op),
+                Operation::Rename if i.state==ChatState::Live as i32&&r.title.as_deref().is_some_and(valid_title)=>Ok(op),
+                Operation::Delete if i.state==ChatState::Live as i32&&r.title.is_none()=>Ok(op),
+                _=>Err(ControlError::Invalid),
+            }
+        }
+        Operation::ReadPage if !admin_fields&&r.after<=i64::MAX as u64&&r.body.is_empty()&&r.message_id.is_empty()=>Ok(op),
+        Operation::AppendUser if !admin_fields&&r.after==0&&!r.body.trim().is_empty()&&r.body.len()<=MAX_BODY=>{
             MessageId::parse(&r.message_id).map_err(|_|ControlError::Invalid)?;Ok(op)
         }
         Operation::Unspecified=>Err(ControlError::Unsupported),
@@ -64,12 +98,22 @@ pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
     }
     let code=Code::try_from(r.code).map_err(|_|ControlError::Invalid)?;
     if code==Code::Unavailable{
-        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0{Ok(())}else{Err(ControlError::Invalid)};
+        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none(){Ok(())}else{Err(ControlError::Invalid)};
     }
     if code!=Code::Ok{return Err(ControlError::Invalid);}
     match op{
-        Operation::AppendUser if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence>0&&r.committed_sequence<=i64::MAX as u64=>Ok(()),
-        Operation::ReadPage if r.committed_sequence==0&&r.entries.len()<=PAGE_SIZE as usize=>{
+        Operation::Describe|Operation::Create|Operation::Rename|Operation::Delete if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0=>{
+            let i=r.chat_info.as_ref().filter(|i|valid_info(i)).ok_or(ControlError::Invalid)?;
+            match op{
+                Operation::Describe=>Ok(()),
+                Operation::Create if i.state==ChatState::Live as i32&&i.title==request.title&&i.last_sequence==0=>Ok(()),
+                Operation::Rename if i.state==ChatState::Live as i32&&i.title==request.title&&request.expected.as_ref().is_some_and(|e|e.last_sequence==i.last_sequence)=>Ok(()),
+                Operation::Delete if i.state==ChatState::Deleted as i32=>Ok(()),
+                _=>Err(ControlError::Invalid),
+            }
+        }
+        Operation::AppendUser if r.chat_info.is_none()&&r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence>0&&r.committed_sequence<=i64::MAX as u64=>Ok(()),
+        Operation::ReadPage if r.chat_info.is_none()&&r.committed_sequence==0&&r.entries.len()<=PAGE_SIZE as usize=>{
             let mut last=request.after;
             for e in &r.entries{
                 if e.sequence<=last||e.sequence>i64::MAX as u64||e.created_ms>i64::MAX as u64||e.body.is_empty()||e.body.len()>MAX_BODY||
@@ -104,6 +148,16 @@ mod tests{
         validate_reply(&req,&reply)?;reply.chat="other".into();assert!(validate_reply(&req,&reply).is_err());
         reply.chat=req.chat.clone();reply.committed_sequence=0;assert!(validate_reply(&req,&reply).is_err());
         req.after=1;assert!(validate_request(&req).is_err());req.after=0;req.body="x".repeat(MAX_BODY+1);assert!(validate_request(&req).is_err());Ok(())
+    }
+    #[test]fn admin_requires_explicit_review_and_rejects_wrong_receipt()->Result<(),ControlError>{
+        let mut r=Request{version:VERSION,operation:Operation::Rename as i32,chat:"chat".into(),title:Some("New".into()),
+            expected:Some(ChatInfo{state:ChatState::Live as i32,title:Some("Old".into()),last_sequence:3}),..Default::default()};
+        assert!(validate_request(&r).is_err());r.confirm=true;assert_eq!(validate_request(&r)?,Operation::Rename);
+        let mut reply=Reply{version:VERSION,operation:r.operation,chat:r.chat.clone(),code:Code::Ok as i32,
+            chat_info:Some(ChatInfo{state:ChatState::Live as i32,title:r.title.clone(),last_sequence:3}),..Default::default()};
+        validate_reply(&r,&reply)?;
+        if let Some(i)=&mut reply.chat_info{i.last_sequence=4;}
+        assert!(validate_reply(&r,&reply).is_err());r.operation=Operation::ReadPage as i32;assert!(validate_request(&r).is_err());Ok(())
     }
     #[tokio::test]async fn frame_rejects_oversized_length()->Result<(),ControlError>{
         let (mut client,mut server)=tokio::io::duplex(16);
