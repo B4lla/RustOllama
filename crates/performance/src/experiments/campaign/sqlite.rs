@@ -170,6 +170,25 @@ impl Journal {
             registry: Some(registry),
         })
     }
+    /// Open for an explicit result registration during a live session.
+    /// Unlike startup open(), never commit staged Lost events or expose
+    /// a journal containing unresolved admissions. Recovery is separate.
+    pub async fn open_quiescent(pool: SqlitePool, scope: Digest) -> Result<Self, Error> {
+        if !super::present(scope) {
+            return Err(Error::Scope);
+        }
+        let staging = read_journal(&pool, scope).await?;
+        let mut registry = registry::Registry::open(staging)?;
+        let staged = registry.store_mut();
+        if staged.committed != staged.events.len()
+            || registry.entries()?.iter().any(|entry| matches!(entry.state,
+                super::State::Admitted | super::State::Stopping | super::State::Unknown))
+        {
+            return Err(Error::ReloadRequired);
+        }
+        Ok(Self { pool, scope, registry: Some(registry) })
+    }
+
     pub(super) fn scope(&self) -> Digest {
         self.scope
     }

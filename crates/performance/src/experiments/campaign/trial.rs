@@ -773,6 +773,9 @@ impl<A: Adapter> Supervisor<A> {
             let now = clock();
             if now < last { return Err(F::Expired); }
             self.live(&fresh.catalog, &fresh.settings, fresh.manifest, now, collection.max_age)?;
+            if fresh.catalog.capability(fresh.manifest.key) != Some(bundle.support) {
+                return Err(F::Binding);
+            }
             if !authority.global_ready(self.journal.boot, self.pool_snapshot) {
                 return Err(F::Trial(Error::Unauthorized));
             }
@@ -799,7 +802,8 @@ impl<A: Adapter> Supervisor<A> {
         // A synchronous verifier may still observe a changed host state.
         // Assess using the latest clock and recheck freshness in the evaluator.
         let now = boundary(authority)?;
-        evidence::Finalized::assess(sealed, collected, assessment, now)
+        evidence::Finalized::assess(sealed, collected, assessment, now,
+            self.campaign.spec(), self.journal.boot, self.pool_snapshot, collection.max_age)
     }
 
     fn ticket(r: &Record) -> Result<adapter::Ticket, Error> {

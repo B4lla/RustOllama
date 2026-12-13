@@ -145,6 +145,11 @@ pub struct Finalized {
     campaign: Digest,
     root: Digest,
     assessed_at: u64,
+    spec: super::runner::Spec,
+    boot: Digest,
+    pool_snapshot: Digest,
+    max_age: u64,
+    support: super::super::Capability,
     outcome: Outcome,
 }
 impl Finalized {
@@ -152,7 +157,14 @@ impl Finalized {
         bundle: super::super::collector::Bundle,
         collected: super::super::collector::Collected,
         assessment: Assessment<'_>, now: u64,
+        spec: super::runner::Spec, boot: Digest, pool_snapshot: Digest, max_age: u64,
     ) -> Result<Self, FinalizeError> {
+        if bundle.campaign != spec.campaign || bundle.manifest != spec.manifest
+            || boot == [0; 32] || pool_snapshot == [0; 32] || max_age == 0
+            || now >= spec.deadline
+        {
+            return Err(FinalizeError::Binding);
+        }
         let outcome = match assessment {
             Assessment::Speed { budget, policy } => Outcome::Speed(
                 collected.assess_speed(budget, policy, now).map_err(FinalizeError::Collection)?),
@@ -160,7 +172,8 @@ impl Finalized {
                 collected.assess_capacity(shortfall, quality, limits, domains, now)
                     .map_err(FinalizeError::Collection)?),
         };
-        Ok(Self { campaign: bundle.campaign, root: bundle.evidence, assessed_at: now, outcome })
+        Ok(Self { campaign: bundle.campaign, root: bundle.evidence, assessed_at: now,
+            spec, boot, pool_snapshot, max_age, support: bundle.support, outcome })
     }
     pub fn campaign(&self) -> Digest { self.campaign }
     pub fn root(&self) -> Digest { self.root }
@@ -177,14 +190,46 @@ impl Finalized {
         }
     }
 
-    /// Explicit registry write, using the existing open journal. No implicit
-    /// startup/quarantine, no admission, and no retry after an uncertain SQL
-    /// commit. The host still owns the live permission and instance lease.
-    pub async fn register(self, journal: &mut super::super::sqlite::Journal, now: u64)
-        -> Result<(), FinalizeError>
-    {
-        if journal.scope() != self.manifest().key.scope { return Err(FinalizeError::Binding); }
-        if now < self.assessed_at || now > self.valid_until() { return Err(FinalizeError::Expired); }
+    /// Same boot, pool snapshot and exact live catalog/settings as the
+    /// assessment. An old result is not a permission to register or launch.
+    /// No implicit startup/quarantine and no retry after ambiguous SQL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register(
+        self, journal: &mut super::super::sqlite::Journal, boot: Digest,
+        authority: &mut impl super::Authority,
+        clock: &mut impl FnMut() -> u64,
+        refresh: &mut impl FnMut() -> Option<super::PollSnapshot>,
+    ) -> Result<(), FinalizeError> {
+        if journal.scope() != self.manifest().key.scope || boot != self.boot {
+            return Err(FinalizeError::Binding);
+        }
+        if journal.entries().map_err(FinalizeError::Registry)?.iter().any(|entry|
+            matches!(entry.state, super::super::State::Admitted |
+                super::super::State::Stopping | super::super::State::Unknown))
+        {
+            return Err(FinalizeError::Trial(Error::RecoveryRequired));
+        }
+        let fresh = refresh().ok_or(FinalizeError::Trial(Error::Unauthorized))?;
+        let now = clock();
+        if now < self.assessed_at || now > self.valid_until() || now >= self.spec.deadline {
+            return Err(FinalizeError::Expired);
+        }
+        if fresh.manifest != self.spec.manifest
+            || fresh.catalog.revision() != self.spec.catalog_revision
+            || fresh.settings.revision() != self.spec.settings_revision
+            || fresh.catalog.capability(fresh.manifest.key) != Some(self.support)
+        {
+            return Err(FinalizeError::Binding);
+        }
+        if fresh.settings.effective(fresh.manifest.key, &fresh.catalog, now, self.max_age)
+            == super::super::integration::Mode::Off
+            || !authority.global_ready(self.boot, self.pool_snapshot)
+        {
+            return Err(FinalizeError::Trial(Error::Unauthorized));
+        }
+        // This is a historical decision only, not a launch permit. A change
+        // during SQL commit cannot activate the strategy; future admission
+        // must independently revalidate the current permissions.
         match self.outcome {
             Outcome::Speed(e) => journal.register_speed(self.campaign, e).await,
             Outcome::Capacity(e) => journal.register_capacity(self.campaign, e).await,

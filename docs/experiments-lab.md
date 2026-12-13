@@ -244,3 +244,7 @@ Las rutas legacy Scheduler y Driver no admiten hybrid/tensor: requieren Coordina
 ### Cierre y evaluación de evidencia persistida
 
 `Supervisor::finalize_stored` exige campaña Complete, historial SQL y recibos RAW exactos recuperados desde CAS, root canónico con SHA-256, readback y procedencia autenticada por autoridad independiente. Relee snapshot y reloj antes/después de I/O y tras verificar procedencia; el host puede revocar o cancelar. `Assessment` selecciona speed o capacity sin confundir los objetivos. `Finalized::register` es una operación explícita sobre Journal ya abierto, ligada a campaña/scope/vigencia, sin reserva, permiso de lanzamiento ni activación. `Evidence` de F03 usa refs `f24-root-<digest>` y cuotas existentes; integración aislada hasta #5. Regresiones escritas, no ejecutadas; falta host productivo.
+
+### Registro explícito desde el host
+
+Tras `LayerTrials::finalize_campaign`, soltar el handle prestado y llamar a `Project::register_finalized`. El resultado queda ligado al boot, pool, manifest, revisiones y capability exacta; se exige reloj y snapshot actuales, global gate, scope live y ausencia de trials/admisiones inciertos. `Journal::open_quiescent` no persiste eventos de recuperación ni sustituye el arranque. `finalize_campaign` tiene wall budget explícito y muestrea cancelación entre I/O; no interrumpe escrituras. El registro no es activación ni permiso de launch. La invocación por daemon/host físico sigue pendiente. Regresiones escritas, no ejecutadas.

@@ -1416,6 +1416,34 @@ mod sqlite_tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn result_registration_open_does_not_quarantine_live_admission() -> Result<(), String> {
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let mut live = db::Journal::open(p.clone(), m.key.scope)
+            .await.map_err(|e| format!("{e:?}"))?;
+        live.register_speed(d(60), speed(m).map_err(|e| format!("{e:?}"))?)
+            .await.map_err(|e| format!("{e:?}"))?;
+        live.admit(review(m, 60, 61), m, support(m), d(62), true, 100)
+            .await.map_err(|e| format!("{e:?}"))?;
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM f24_journal_events")
+            .fetch_one(&p).await.map_err(|e| e.to_string())?;
+        assert!(matches!(db::Journal::open_quiescent(p.clone(), m.key.scope).await,
+            Err(db::Error::ReloadRequired)));
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM f24_journal_events")
+            .fetch_one(&p).await.map_err(|e| e.to_string())?;
+        assert_eq!(before, after);
+        assert_eq!(live.entries().map_err(|e| format!("{e:?}"))?[0].state, State::Admitted);
+        drop(live);
+        let recovered = db::Journal::open(p.clone(), m.key.scope)
+            .await.map_err(|e| format!("{e:?}"))?;
+        assert_eq!(recovered.entries().map_err(|e| format!("{e:?}"))?[0].state, State::Unknown);
+        assert!(matches!(db::Journal::open_quiescent(p, m.key.scope).await,
+            Err(db::Error::ReloadRequired)));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn sqlite_conflict_poison_and_scope_isolation() -> Result<(), String> {
         let p = pool().await?;
@@ -3573,7 +3601,7 @@ mod trial_supervisor_tests {
             let bytes = provenance::encode_raw(r).map_err(|e| format!("{e:?}"))?;
             Ok::<_, String>((cod::hash(&bytes), bytes))
         }).collect::<Result<_, _>>()?;
-        for scenario in 0..5 {
+        for scenario in 0..8 {
             let mut cas = Cas { raw: raw.clone(), root: None, corrupt_root: scenario == 1 };
             if scenario == 0 { cas.raw.clear(); }
             let reads = Cell::new(0);
@@ -3597,11 +3625,30 @@ mod trial_supervisor_tests {
                     let finalized = result.map_err(|e| format!("{e:?}"))?;
                     assert_eq!(finalized.campaign(), d(90));
                     assert_eq!(cas.root.as_ref().map(|(id, _)| *id), Some(finalized.root()));
-                    let mut journal = sqlite::Journal::open(p.clone(), m.key.scope)
+                    let mut journal = sqlite::Journal::open_quiescent(p.clone(), m.key.scope)
                         .await.map_err(|e| format!("{e:?}"))?;
                     assert!(journal.entries().map_err(|e| format!("{e:?}"))?.is_empty());
-                    finalized.register(&mut journal, 102).await.map_err(|e| format!("{e:?}"))?;
+                    let boot = if scenario == 4 { d(141) } else { d(140) };
+                    let at = if scenario == 5 { 115 } else { 102 };
+                    let mut registration_snapshot = || {
+                        if scenario == 6 { return None; }
+                        let catalog = catalog(m).ok()?;
+                        let settings = settings(m, &catalog, i::Mode::TrialOnly).ok()?;
+                        Some(tr::PollSnapshot { catalog, settings, manifest: m })
+                    };
+                    let registered = finalized.register(&mut journal, boot, &mut a,
+                        &mut || at, &mut registration_snapshot).await;
                     let entries = journal.entries().map_err(|e| format!("{e:?}"))?;
+                    if scenario < 7 {
+                        assert!(entries.is_empty());
+                        assert_eq!(registered, Err(match scenario {
+                            4 => ev::FinalizeError::Binding,
+                            5 => ev::FinalizeError::Expired,
+                            _ => ev::FinalizeError::Trial(tr::Error::Unauthorized),
+                        }));
+                        continue;
+                    }
+                    registered.map_err(|e| format!("{e:?}"))?;
                     assert_eq!(entries.len(), 1);
                     assert_eq!(entries[0].attempt, d(90));
                     assert!(matches!(entries[0].decision, r::Decision::Speed { .. }));

@@ -28,6 +28,7 @@ pub enum Cause {
     Deadline,
     Snapshot,
     CampaignFailed,
+    Finalize(trial::evidence::FinalizeError),
 }
 #[derive(Debug)]
 pub struct Failure {
@@ -201,6 +202,37 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
             return Err(Cause::Binding.into());
         }
         Ok(plans.len())
+    }
+
+    /// Close a completed campaign under an explicit independent finalization
+    /// wall budget. Cancel signals are sampled at safe I/O boundaries.
+    /// Drop this handle before Project::register_finalized; no admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_campaign(
+        &self, bundle: ai_performance::experiments::campaign::collector::Bundle,
+        provenance: Digest, store: &mut impl trial::evidence::RootStore,
+        authority: &mut impl trial::Authority,
+        verifier: impl ai_performance::experiments::campaign::codec::Authority,
+        collection: ai_performance::experiments::campaign::collector::CollectionPolicy,
+        assessment: trial::evidence::Assessment<'_>,
+        snapshot: &mut impl FnMut() -> Option<Snapshot>,
+        clock: &mut impl FnMut() -> u64,
+        wall_budget: Duration, cancel: &watch::Receiver<bool>,
+    ) -> Result<trial::evidence::Finalized, Cause> {
+        if wall_budget.is_zero() || wall_budget > Duration::from_secs(7200) {
+            return Err(Cause::Binding);
+        }
+        let wall = Instant::now() + wall_budget;
+        let deadline = self.supervisor.campaign().spec().deadline;
+        check_time(cancel, wall, clock(), deadline)?;
+        let mut refresh = || {
+            if cancelled(cancel) || Instant::now() >= wall { return None; }
+            let fresh = snapshot()?;
+            if cancelled(cancel) || Instant::now() >= wall { return None; }
+            Some(fresh)
+        };
+        self.supervisor.finalize_stored(bundle, provenance, store, authority, verifier,
+            collection, assessment, clock, &mut refresh).await.map_err(Cause::Finalize)
     }
 
     /// Drive exactly one already started experimental candidate. No implicit

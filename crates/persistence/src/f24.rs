@@ -34,6 +34,7 @@ pub enum Error {
     Admission(sqlite::Error),
     Trial(trial::Error),
     Backend(backend::Error),
+    Finalize(trial::evidence::FinalizeError),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -310,6 +311,8 @@ impl Instance {
             instance: self,
             scope,
             boot,
+            uid,
+            project: project.clone(),
         })
     }
     /// Read-only history for an owned project, including retired projects.
@@ -385,6 +388,8 @@ pub struct Project<'a> {
     instance: &'a mut Instance,
     scope: Digest,
     boot: Digest,
+    uid: u32,
+    project: ProjectId,
 }
 /// Keep an exclusive borrow of the leased Instance while a coordinator or
 /// supervisor uses its internal pool. No raw pool or owned inner extraction.
@@ -422,6 +427,35 @@ impl Project<'_> {
         }
         Ok(sqlite::save_settings(&self.instance.pool, self.scope, expected, doc).await?)
     }
+    /// Register a completed live-session assessment after dropping the
+    /// trial handle. Re-resolve the project owner and retirement state after
+    /// opening the quiescent registry; never expose the raw pool or re-run
+    /// startup recovery as a side effect of registration.
+    pub async fn register_finalized(
+        &mut self, result: trial::evidence::Finalized,
+        authority: &mut impl trial::Authority,
+        clock: &mut impl FnMut() -> u64,
+        refresh: &mut impl FnMut() -> Option<trial::PollSnapshot>,
+    ) -> Result<(), Error> {
+        if result.manifest().key.scope != self.scope {
+            return Err(Error::Scope);
+        }
+        self.instance.f24_schema().await?;
+        if self.instance.f24_scope(self.uid, &self.project, true).await? != self.scope {
+            return Err(Error::Scope);
+        }
+        let mut journal = sqlite::Journal::open_quiescent(self.instance.pool.clone(), self.scope).await?;
+        if self.instance.f24_scope(self.uid, &self.project, true).await? != self.scope {
+            return Err(Error::Scope);
+        }
+        let trials = trial::Journal::new(self.instance.pool.clone(), self.scope, self.boot)?;
+        if !trials.unresolved().await?.is_empty() {
+            return Err(Error::Trial(trial::Error::RecoveryRequired));
+        }
+        result.register(&mut journal, self.boot, authority, clock, refresh)
+            .await.map_err(Error::Finalize)
+    }
+
     pub async fn admissions(
         &mut self,
         snapshot: Digest,
