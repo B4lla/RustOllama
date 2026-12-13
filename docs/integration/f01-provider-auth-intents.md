@@ -99,3 +99,7 @@ Each validated page presents broker suspension/recovery state, exact account ID/
 ### Live review admission hardening
 
 Startup rejects either live provider socket mode together with `--offline-db` before model construction or filesystem I/O. This deliberately keeps the exclusive offline lease separate from the retained daemon, even if a different directory was provided. Both live modes use the same presentation gate: synthetic provider rows, controls and action admission are suppressed. The inventory cursor is available only for suspended/recovery replies with the current protocol version, nonzero sequence and a full page; refresh starts at the beginning and pages are independent live reads, not a transactionally frozen snapshot. Added startup and model regressions and extended cursor regression; none executed. The live inventory still grants no account activation, login or dispatch.
+
+### Credential service shutdown and cursor hardening
+
+Early termination, initial maintenance failure and socket bind failure now share the shutdown fence; the listener is dropped before suspension. Registered stop delivery is attempted even when the shutdown clock fails; the original failure is preserved. Recovery remains independently reviewed. The UI also revalidates page structure before deriving a cursor, including ordering and billing values. Cursor regressions extended, not executed. This does not enable provider dispatch or prove physical process termination.
