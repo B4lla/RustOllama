@@ -158,6 +158,23 @@ impl Instance {
             })
             .collect()
     }
+    /// A named, bounded page restricted to one active project of this owner.
+    /// No conversation binding, path access or runtime permission is granted.
+    pub async fn list_project_conversations(&self,uid:u32,project:&ai_domain::ProjectId,
+        after:Option<&ConversationId>,limit:u32)->Result<Vec<ConversationSummary>>{
+        let limit=page(limit)?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN owner_project p USING(owner_id)
+            JOIN owner_workspace w USING(owner_id,workspace_id) WHERE l.singleton=1 AND l.linux_uid=? AND p.project_id=? AND p.retired=0 AND w.retired=0)")
+            .bind(i64::from(uid)).bind(project.as_str()).fetch_one(&self.pool).await?;
+        if exists!=1{return Err(StoreError::CatalogUnavailable);}
+        let rows:Vec<(String,i64,Option<String>)>=sqlx::query_as(include_str!("../queries/list_project_conversations.sql"))
+            .bind(i64::from(uid)).bind(project.as_str()).bind(after.map_or("",ConversationId::as_str)).bind(limit)
+            .fetch_all(&self.pool).await?;
+        rows.into_iter().map(|(id,created,title)|{
+            if title.as_deref().is_some_and(|t|!valid_title(t)){return Err(StoreError::Integrity);}
+            Ok(ConversationSummary{id:ConversationId::parse(&id).map_err(|_|StoreError::Integrity)?,created_ms:unsigned(created)?,title})
+        }).collect()
+    }
     pub async fn read_messages(
         &self,
         uid: u32,

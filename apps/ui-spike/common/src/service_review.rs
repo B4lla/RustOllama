@@ -220,7 +220,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -340,6 +340,11 @@ impl View{
             Command::DbAuthorityDetail if p==Panel::Chat=>crate::db_review::authority_detail(self.db_snapshot(p)?,self.db_selected?),
             Command::DbOpenChat if p==Panel::Chat=>Some(OfflineRequest::Chat{chat:crate::db_review::conversation_at(self.db_snapshot(p)?,self.db_selected?)?.clone(),after:0}),
             Command::DbWorkspaces if p==Panel::Library=>Some(OfflineRequest::Workspaces{after:None}),
+            Command::DbProjectChats if p==Panel::Library=>Some(OfflineRequest::ProjectConversations{project:crate::db_review::project_at(self.db_snapshot(p)?,self.db_selected?)?.id.clone(),after:None}),
+            Command::DbProjectChatsParent if p==Panel::Library=>{
+                let ai_persistence::OfflineSnapshot::ProjectConversations{workspace,..}=self.db_snapshot(p)? else{return None;};
+                Some(OfflineRequest::Projects{workspace:workspace.clone(),after:None})
+            }
             Command::DbOpenWorkspace if p==Panel::Library=>Some(OfflineRequest::Projects{workspace:crate::db_review::workspace_at(self.db_snapshot(p)?,self.db_selected?)?.id.clone(),after:None}),
             Command::DbSelectedPreferences if p==Panel::Library=>Some(OfflineRequest::Preferences{scope:crate::db_review::selected_scope(self.db_snapshot(p)?,self.db_selected?)?}),
             Command::DbGlobalPreferences if p==Panel::Settings=>Some(OfflineRequest::Preferences{scope:ai_persistence::PreferenceScope::Global}),
@@ -368,6 +373,7 @@ impl View{
             Command::DbSelectPrevious=>self.db_selected.is_some_and(|i|i>0&&self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,i-1))),
             Command::DbSelectNext=>self.db_snapshot(p).is_some_and(|s|crate::db_review::selectable(s,self.db_selected.map_or(0,|i|i.saturating_add(1)))),
             Command::DbApplyAppearance=>self.db_appearance(p).is_some(),
+            Command::DbOpenProjectChat=>p==Panel::Library&&self.db_snapshot(p).and_then(|s|crate::db_review::project_chat_at(s,self.db_selected?)).is_some(),
             _=>self.db_request(p,c).is_some(),
         } }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
@@ -550,6 +556,7 @@ impl View{
             Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelSelectPrevious|Command::ModelSelectNext|Command::ModelVerify=>self.model_panel(p)&&self.pending.is_none()&&self.model_available(c),
             Command::ScheduleNext|Command::ScheduleSelectPrevious|Command::ScheduleSelectNext|Command::ScheduleOccurrences|Command::ScheduleHistory=>self.schedule_panel(p)&&self.pending.is_none()&&self.schedule_available(c),
             Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent if p==Panel::Providers=>self.sessions_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
+            Command::DbProjectChats|Command::DbProjectChatsParent|Command::DbOpenProjectChat=>p==Panel::Library&&self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail=>p==Panel::Chat&&self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::DbCatalog|Command::DbNext|Command::DbSelectPrevious|Command::DbSelectNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbApplyAppearance=>self.database_panel(p)&&self.pending.is_none()&&self.db_available(p,c),
             Command::Poll=>self.pending.is_some(),
@@ -648,6 +655,9 @@ impl View{
             ("service-db-select-previous",Text::DbSelectPreviousItem,Command::DbSelectPrevious,false),
             ("service-db-select-next",Text::DbSelectNextItem,Command::DbSelectNext,false),
             ("service-db-open-workspace",Text::DbOpenWorkspace,Command::DbOpenWorkspace,false),
+            ("service-db-project-chats",Text::DbProjectChats,Command::DbProjectChats,false),
+            ("service-db-project-chats-parent",Text::DbProjectChatsParent,Command::DbProjectChatsParent,false),
+            ("service-db-open-project-chat",Text::DbOpenProjectChat,Command::DbOpenProjectChat,false),
             ("service-db-selected-preferences",Text::DbSelectedPreferences,Command::DbSelectedPreferences,false),
         ]);}
         if self.sessions_panel(p){
@@ -771,10 +781,21 @@ impl View{
         self.manager.as_mut().ok_or(Failure::Invalid)?.uninstall(id).map_err(|_|Failure::Invalid)?;
         self.previous.remove(id);self.result=None;Ok(())
     }
+    pub(crate) fn take_project_chat(&mut self,p:Panel,revision:u64)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if self.action(p,Command::DbOpenProjectChat)!=Some(Action::ServiceReview{panel:p,revision,command:Command::DbOpenProjectChat}){return false;}
+            let Some(chat)=self.db_snapshot(p).and_then(|s|crate::db_review::project_chat_at(s,self.db_selected?)).cloned()else{return false;};
+            if !self.advance(){return false;}
+            let Some(config)=self.db.as_mut()else{return false;};config.select_chat(chat);true
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,revision);false}
+    }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
-        if c==Command::DbApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if matches!(c,Command::DbApplyAppearance|Command::DbOpenProjectChat)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::DbProjectChats|Command::DbProjectChatsParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
             Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
             Command::MarketPrevious|Command::MarketNext=>{
                 #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -796,7 +817,7 @@ impl View{
             },
             Command::ModelSelectPrevious=>{self.model_selected=self.model_selected.and_then(|i|i.checked_sub(1));None},
             Command::ModelSelectNext=>{self.model_selected=Some(self.model_selected.map_or(0,|i|i.saturating_add(1)));None},
-            Command::DbApplyAppearance=>return (false,None),
+            Command::DbApplyAppearance|Command::DbOpenProjectChat=>return (false,None),
             Command::DbSelectPrevious=>{self.db_selected=self.db_selected.and_then(|i|i.checked_sub(1));None},
             Command::DbSelectNext=>{self.db_selected=Some(self.db_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::ScheduleSelectPrevious=>{self.schedule_selected=self.schedule_selected.and_then(|i|i.checked_sub(1));None},
@@ -986,7 +1007,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>13,Panel::Library=>11,Panel::Settings=>5,_=>3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),match p{Panel::Chat=>13,Panel::Library=>14,Panel::Settings=>5,_=>3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));

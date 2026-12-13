@@ -8,6 +8,7 @@ pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:Conversati
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    pub(crate) fn select_chat(&mut self,chat:ConversationId){self.chat=chat;self.after=0;}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
@@ -72,6 +73,7 @@ fn preview(body:&str)->(String,bool){
 pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snapshot{
     OfflineSnapshot::Chat{chat,next:Some(after),..}=>Some(OfflineRequest::Chat{chat:chat.clone(),after:*after}),
     OfflineSnapshot::Conversations{next:Some(after),..}=>Some(OfflineRequest::Conversations{after:Some(after.clone())}),
+    OfflineSnapshot::ProjectConversations{project,next:Some(after),..}=>Some(OfflineRequest::ProjectConversations{project:project.clone(),after:Some(after.clone())}),
     OfflineSnapshot::Workspaces{next:Some(after),..}=>Some(OfflineRequest::Workspaces{after:Some(after.clone())}),
     OfflineSnapshot::Projects{workspace,next:Some(after),..}=>Some(OfflineRequest::Projects{workspace:workspace.clone(),after:Some(after.clone())}),
     OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
@@ -136,7 +138,7 @@ pub(crate) fn authority_detail(snapshot:&OfflineSnapshot,index:usize)->Option<Of
 pub(crate) fn conversation_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
     match snapshot{
         OfflineSnapshot::Chat{conversations,..}=>conversations.get(index).map(|c|&c.id),
-        OfflineSnapshot::Conversations{records,..}=>records.get(index).map(|c|&c.id),
+        OfflineSnapshot::Conversations{records,..}|OfflineSnapshot::ProjectConversations{records,..}=>records.get(index).map(|c|&c.id),
         _=>None,
     }
 }
@@ -146,6 +148,12 @@ pub(crate) fn workspace_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ai_pe
         OfflineSnapshot::Library{workspaces,..}=>workspaces.get(index),
         _=>None,
     }
+}
+pub(crate) fn project_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ai_persistence::ProjectRecord>{
+    match snapshot{OfflineSnapshot::Projects{records,..}=>records.get(index).filter(|r|!r.retired),_=>None}
+}
+pub(crate) fn project_chat_at(snapshot:&OfflineSnapshot,index:usize)->Option<&ConversationId>{
+    match snapshot{OfflineSnapshot::ProjectConversations{records,..}=>records.get(index).map(|r|&r.id),_=>None}
 }
 pub(crate) fn selectable(snapshot:&OfflineSnapshot,index:usize)->bool{
     conversation_at(snapshot,index).is_some()||workspace_at(snapshot,index).is_some()
@@ -207,6 +215,12 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             for (i,c) in records.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},display_label(titles,c.id.as_str()),c.created_ms));}
             if records.is_empty(){rows.push(tr(l,"No conversations on this page","No hay conversaciones en esta página").into());}
             rows.push(tr(l,"Select a conversation explicitly to read its history.","Selecciona una conversación explícitamente para consultar su historial.").into());
+        }
+        OfflineSnapshot::ProjectConversations{project,workspace,records,titles,..}=>{
+            rows.push(format!("{}: {} / {} · {}: {}",tr(l,"Project conversations","Conversaciones del proyecto"),workspace.as_str(),project.as_str(),tr(l,"Records","Registros"),records.len()));
+            for(i,c)in records.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},display_label(titles,c.id.as_str()),c.created_ms));}
+            if records.is_empty(){rows.push(tr(l,"No conversations in this page","Sin conversaciones en esta página").into());}
+            rows.push(tr(l,"Select a conversation to open its saved history in Chat.","Selecciona una conversación para abrir su historial guardado en Chat.").into());
         }
         OfflineSnapshot::Library{workspace,workspaces,projects,names}=>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));

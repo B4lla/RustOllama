@@ -46,6 +46,7 @@ pub async fn review_marketplace_cache(path:&Path,owner:[u8;32],kind:crate::marke
 pub enum OfflineRequest {
     Chat{chat:ConversationId,after:u64},
     Conversations{after:Option<ConversationId>},
+    ProjectConversations{project:ProjectId,after:Option<ConversationId>},
     Library{workspace:WorkspaceId},
     Workspaces{after:Option<WorkspaceId>},
     Projects{workspace:WorkspaceId,after:Option<ProjectId>},
@@ -58,6 +59,7 @@ pub enum OfflineRequest {
 pub enum OfflineSnapshot {
     Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,titles:BTreeMap<String,String>,messages:Vec<HistoryMessage>,next:Option<u64>},
     Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,titles:BTreeMap<String,String>,next:Option<ConversationId>},
+    ProjectConversations{project:ProjectId,workspace:WorkspaceId,records:Vec<ConversationSummary>,titles:BTreeMap<String,String>,next:Option<ConversationId>},
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,names:BTreeMap<String,String>},
     Workspaces{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>,next:Option<WorkspaceId>},
     Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,names:BTreeMap<String,String>,next:Option<ProjectId>},
@@ -122,6 +124,18 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
                 let titles=page_titles(&records);
                 Ok(OfflineSnapshot::Conversations{after,records,titles,next})
+            }
+            OfflineRequest::ProjectConversations{project,after}=>{
+                let workspace:String=sqlx::query_scalar("SELECT p.workspace_id FROM local_owner l JOIN owner_project p USING(owner_id)
+                    JOIN owner_workspace w USING(owner_id,workspace_id) WHERE l.singleton=1 AND l.linux_uid=? AND p.project_id=? AND p.retired=0 AND w.retired=0")
+                    .bind(i64::from(uid)).bind(project.as_str()).fetch_optional(&db.pool).await?.ok_or(StoreError::CatalogUnavailable)?;
+                let workspace=WorkspaceId::parse(&workspace).map_err(|_|StoreError::Integrity)?;
+                let mut records=db.list_project_conversations(uid,&project,after.as_ref(),16).await?;
+                if records.len()>16||records.windows(2).any(|p|p[0].id.as_str()>=p[1].id.as_str())
+                    ||records.first().is_some_and(|r|after.as_ref().is_some_and(|a|r.id.as_str()<=a.as_str())){return Err(StoreError::Integrity);}
+                let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
+                let titles=page_titles(&records);
+                Ok(OfflineSnapshot::ProjectConversations{project,workspace,records,titles,next})
             }
             OfflineRequest::Library{workspace}=>{
                 let workspaces=db.list_workspaces(uid,None,16).await?;

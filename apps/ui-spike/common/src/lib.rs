@@ -652,6 +652,16 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if command==ServiceReviewCommand::DbOpenProjectChat{
+                    if !self.service_review.take_project_chat(panel,revision){return false;}
+                    self.update_display(Panel::Chat,0,true);
+                    // The newly selected canonical chat is used by the normal
+                    // read worker. No separate history path or write authority.
+                    if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::Read){
+                        let _=self.dispatch_inner(action);
+                    }
+                    return true;
+                }
                 if command==ServiceReviewCommand::DbApplyAppearance{
                     let Some((theme,locale))=self.service_review.take_db_appearance(panel,revision)else{return false;};
                     if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
