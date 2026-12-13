@@ -286,15 +286,31 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     /// connection, account, model, history, policy and auto-compaction mode.
     /// The caller still owns the content authorization; no retry or fallback.
     pub async fn send_reviewed_text(&mut self, route: &TextRoute, text: &str,
-        decoder: &wire_v2::Decoder, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
-        if &self.review_text_route(clock(), decoder)? != route {
+        self.send_reviewed_text_until(route,text,u64::MAX,decoder,timeout_ms,clock).await
+    }
+
+    /// The content-review deadline follows the request into the physical
+    /// transport, including the auto-compaction route. It may only narrow
+    /// the pre-existing lease and auto-compaction deadlines.
+    pub async fn send_reviewed_text_until(&mut self, route:&TextRoute, text:&str,
+        review_expires_ms:u64,decoder:&wire_v2::Decoder,timeout_ms:u64,mut clock:impl FnMut()->u64,
+    )->Result<codex::Ticket,Error>{
+        let now=clock();
+        if now>=review_expires_ms||&self.review_text_route(now,decoder)?!=route{
             return Err(Error::State);
         }
-        if route.auto_compaction() {
-            self.send_text_auto(text, decoder, timeout_ms, clock).await
-        } else {
-            self.send_text(text, decoder, timeout_ms, clock).await
+        let process=self.process.as_mut().ok_or(Error::State)?;
+        let transport=self.transport.as_mut().ok_or(Error::State)?;
+        if route.auto_compaction(){
+            Ok(process.send_text_auto_pinned_until(self.pool,transport,text,&self.account,
+                &self.negotiated,self.segment.policy_revision,review_expires_ms,decoder,
+                &mut self.host,timeout_ms,clock).await?)
+        }else{
+            Ok(process.send_text_pinned_until(self.pool,transport,text,&self.account,
+                &self.negotiated,self.segment.policy_revision,review_expires_ms,decoder,
+                &mut self.host,timeout_ms,clock).await?)
         }
     }
 

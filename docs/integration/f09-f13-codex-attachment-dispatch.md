@@ -32,3 +32,11 @@ retrievable; therefore the preview explicitly reports transport unavailable
 and cannot issue an upload/turn or grant. A future adapter must verify the
 wire schema and acquire separate network approval. No raw image, path,
 base64 placeholder or silent OCR conversion is sent.
+
+Both text routes now pass the exact content-review expiry into the
+existing staged write, not just a relative timeout. That deadline can
+only narrow the lease or auto-compaction window and is checked before
+staging, before the physical write and on completion. Regression tests
+cover exact digest confirmation and expiry, explicit image downscaling,
+encoded byte limits, format, digest, revocation and revision changes.
+They were written, not executed.

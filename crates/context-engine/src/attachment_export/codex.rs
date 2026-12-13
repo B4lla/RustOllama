@@ -186,7 +186,7 @@ impl<'a> CodexPlan<'a> {
             }
         }
         if clock() >= expires { return Err(Error::Expired); }
-        Ok(run.send_reviewed_text(&fresh, &self.outgoing, decoder, timeout_ms, clock).await?)
+        Ok(run.send_reviewed_text_until(&fresh, &self.outgoing, expires, decoder, timeout_ms, clock).await?)
     }
 }
 

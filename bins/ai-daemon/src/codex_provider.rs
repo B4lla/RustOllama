@@ -250,7 +250,11 @@ fn prompt_digest(expected:&ExpectedBinding,route:&TextRoute,id:&MessageId,sequen
     h.update(expected.capability_hash);h.update(expected.profile_root);h.update(route.release());
     h.update(route.segment().policy_revision);h.update(route.segment().workspace_revision);
     h.update(route.segment().history);h.update([u8::from(route.auto_compaction())]);
+    h.update(route.lease().worker.epoch);h.update(route.lease().worker.id.to_le_bytes());
     h.update(nonce);h.finalize().into()
+}
+fn prompt_confirmation_valid(digest:[u8;32],created:u64,expires:u64,now:u64,c:&PromptConfirmation)->bool{
+    c.confirmed&&c.digest==digest&&created<=c.reviewed_ms&&c.reviewed_ms<=now&&now<expires
 }
 fn prompt_allowed(usage:&LiveUsage)->bool{
     usage.phase==Phase::ThreadReady&&usage.receipt().is_none()
@@ -292,8 +296,7 @@ pub async fn send_saved_prompt<A:Authority,S:AnchorStore>(
     run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,timeout_ms:u64,mut clock:impl FnMut()->u64,
 )->Result<Ticket,Error>{
     let now=clock();
-    if !confirmation.confirmed||confirmation.digest!=plan.digest
-        ||confirmation.reviewed_ms<plan.created_ms||confirmation.reviewed_ms>now||now>=plan.expires_ms{
+    if !prompt_confirmation_valid(plan.digest,plan.created_ms,plan.expires_ms,now,&confirmation){
         return Err(Error::Binding);
     }
     let usage=resolve(db,uid,&plan.expected,run,decoder,&mut clock,true).await?;
@@ -310,7 +313,7 @@ pub async fn send_saved_prompt<A:Authority,S:AnchorStore>(
         ||run.review_text_route(now,decoder)?!=plan.route{return Err(Error::Binding);}
     let budget=timeout_ms.min(plan.expires_ms-now);
     if budget==0{return Err(Error::Binding);}
-    run.send_reviewed_text(&plan.route,&plan.body,decoder,budget,clock).await
+    run.send_reviewed_text_until(&plan.route,&plan.body,plan.expires_ms,decoder,budget,clock).await
         .map_err(|_|Error::ReconciliationRequired)
 }
 
@@ -544,6 +547,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use ai_domain::EvidenceId;
+    #[test]
+    fn exact_saved_prompt_confirmation_cannot_replay_after_expiry(){
+        let mut c=PromptConfirmation{digest:[1;32],confirmed:true,reviewed_ms:11};
+        assert!(prompt_confirmation_valid([1;32],10,20,11,&c));
+        assert!(!prompt_confirmation_valid([1;32],10,20,20,&c));
+        assert!(!prompt_confirmation_valid([2;32],10,20,11,&c));
+        assert!(!prompt_confirmation_valid([1;32],10,20,10,&c));
+        c.reviewed_ms=9;
+        assert!(!prompt_confirmation_valid([1;32],10,20,11,&c));
+        c.reviewed_ms=11;c.confirmed=false;
+        assert!(!prompt_confirmation_valid([1;32],10,20,11,&c));
+    }
     #[test]
     fn capability_revision_digest_and_time_are_all_required() {
         let c = CapabilityRecord {

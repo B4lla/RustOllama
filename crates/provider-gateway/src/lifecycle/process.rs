@@ -583,12 +583,22 @@ impl Process {
     pub async fn send_text_auto_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
         text: &str, account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
         decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        self.send_text_auto_pinned_until(pool, transport, text, account, negotiated, policy,
+            u64::MAX, decoder, host, timeout_ms, clock).await
+    }
+
+    pub(crate) async fn send_text_auto_pinned_until(&mut self, pool: &mut Pool, transport: &mut Transport,
+        text: &str, account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        review_expires_ms: u64,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
         timeout_ms: u64, mut clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let expires = transport.auto_compaction().ok_or(Error::Review)?.expires_ms();
-        let deadline = transport.lease().deadline_ms.min(expires);
+        let deadline = transport.lease().deadline_ms.min(expires).min(review_expires_ms);
         Self::budget(deadline, now, timeout_ms)?;
         let mut bytes = Vec::new();
         let ticket = match transport.send_auto_text(pool, now, text, account, negotiated, policy,
@@ -619,6 +629,17 @@ impl Process {
         text: &str, account: &AccountSnapshot, negotiated: &Negotiated,
         policy: Digest,
         decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        self.send_text_pinned_until(pool, transport, text, account, negotiated, policy,
+            u64::MAX, decoder, host, timeout_ms, clock).await
+    }
+
+    pub(crate) async fn send_text_pinned_until(&mut self, pool: &mut Pool, transport: &mut Transport,
+        text: &str, account: &AccountSnapshot, negotiated: &Negotiated,
+        policy: Digest,
+        review_expires_ms: u64,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
         timeout_ms: u64, mut clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
@@ -626,7 +647,7 @@ impl Process {
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
         if !transport.history_ready() { return Err(Error::Review); }
         let params = codex::wire_v2::requests::start_text(proof.wire_id(), text)?;
-        let deadline = transport.lease().deadline_ms;
+        let deadline = transport.lease().deadline_ms.min(review_expires_ms);
         self.send_reviewed_pinned(pool, transport, codex::Operation::StartTurn, account, negotiated, policy,
             params, deadline, decoder, host, timeout_ms, clock).await
     }
