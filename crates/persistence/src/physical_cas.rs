@@ -135,6 +135,99 @@ fn verify_path(path:&Path,expected:VerifiedBlob,output:impl Write)->Result<()> {
     if source_stamp(&input.metadata()?)?!=before||source_stamp(&fs::symlink_metadata(path)?)?!=before{return Err(StoreError::SourceChanged);}
     Ok(())
 }
+/// Materialize only authenticated, digest-addressed fixture bytes in a
+/// newly owned private staging directory. Never accept names from a payload.
+pub(super) fn stage_fixture_bundle_objects(
+    dir: &Path,
+    archive: &crate::OpenedLabBackup,
+) -> Result<()> {
+    let layout = layout(dir, true)?.ok_or(StoreError::Integrity)?;
+    for (hash, bytes) in archive.blobs() {
+        let path = layout.blobs.join(name(hash));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        verify_path(
+            &path,
+            VerifiedBlob { hash: *hash, bytes: bytes.len() as u64 },
+            io::sink(),
+        )?;
+    }
+    sync_published_parent(&layout.blobs)
+}
+
+/// Reserve the CAS root with exclusive creation, so a pre-existing store
+/// cannot be replaced. The caller holds the instance lease throughout.
+/// Only this newly created root receives the two verified directories.
+pub(super) fn publish_fixture_bundle_objects(stage: &Path, dir: &Path) -> Result<()> {
+    let original = layout(stage, false)?.ok_or(StoreError::Integrity)?;
+    let root = dir.join(ROOT);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&root)?;
+    private_directory(&root)?;
+    fs::rename(original.staging, root.join("staging"))?;
+    fs::rename(original.blobs, root.join("blobs"))?;
+    sync_published_parent(&root)?;
+    sync_published_parent(dir)
+}
+
+/// Reuse exact size/hash and path checks without exposing or copying bytes.
+pub(super) fn verify_backup_candidates(
+    dir: &Path,
+    blobs: &[VerifiedBlob],
+) -> Result<(usize, usize, usize)> {
+    let Some(layout) = layout(dir, false)? else {
+        return Ok((0, blobs.len(), 0));
+    };
+    if fs::read_dir(&layout.staging)?.next().transpose()?.is_some() {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    let (mut verified, mut missing, mut corrupt) = (0, 0, 0);
+    for &blob in blobs {
+        match verify_path(&layout.blobs.join(name(&blob.hash)), blob, io::sink()) {
+            Ok(()) => verified += 1,
+            Err(StoreError::CasBlobMissing) => missing += 1,
+            Err(StoreError::CasContentMismatch) => corrupt += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((verified, missing, corrupt))
+}
+/// Read only the bounded, listed candidates; reject rather than skip any
+/// missing/corrupt object. The caller holds the instance lease and sums sizes.
+pub(super) fn read_backup_candidates(
+    dir: &Path,
+    blobs: &[VerifiedBlob],
+) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>> {
+    let layout = layout(dir, false)?.ok_or(StoreError::CasBlobMissing)?;
+    if fs::read_dir(&layout.staging)?.next().transpose()?.is_some() {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    let mut result = Vec::with_capacity(blobs.len());
+    for &blob in blobs {
+        let size = usize::try_from(blob.bytes).map_err(|_| StoreError::CasLimit)?;
+        let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
+        verify_path(&layout.blobs.join(name(&blob.hash)), blob, &mut bytes[..])?;
+        result.push(bytes);
+    }
+    Ok(result)
+}
+/// Publish bytes and register scoped metadata in a caller-owned transaction.
+/// Rollback may leave a physical orphan; never unlink it on failure.
 pub(super) async fn put_physical_ref_on<R:Read,F:FnMut(u64)->bool,T,I:FnOnce(&Path)->Result<T>>(
     directory:&Path,tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>,owner:&str,scope:&PreferenceScope,o:&CasObject,
     expected:VerifiedBlob,now:u64,pinned:bool,limits:CasPhysicalLimits,input:R,progress:F,inspect:I,
