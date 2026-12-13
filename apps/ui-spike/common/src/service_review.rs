@@ -205,10 +205,12 @@ fn manager()->Result<ConnectorManager,Failure>{
 enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview),Browser(crate::browser_review::Snapshot),
     #[cfg(all(target_os="linux",feature="offline-db"))]
     Database(ai_persistence::OfflineSnapshot),
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    Auth(ai_ipc::provider_auth::Reply),
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext,AuthPropose(u8),AuthWithdraw(u8)}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -216,6 +218,8 @@ pub(crate) struct View{
     config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    auth:Option<PathBuf>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,provider_selected:Option<usize>,
 }
@@ -228,13 +232,30 @@ impl View{
     pub(crate) fn configure_browser(&mut self,c:crate::browser_review::Config){self.browser=Some(c);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub(crate) fn configure_auth(&mut self,dir:PathBuf){self.auth=Some(dir);}
+    pub(crate) fn auth_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {p==Panel::Providers&&self.auth.is_some()}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=p;false}
+    }
+    fn auth_command(&self,p:Panel,step:u8,withdraw:bool)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.auth_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Auth(r))) ) if crate::provider_auth_view::command(r,step,withdraw).is_some())}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=(p,step,withdraw);false}
+    }
     fn database_panel(&self,p:Panel)->bool{
+        if self.auth_panel(p){return false;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         { let _=p;false }
     }
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        Panel::Providers if self.auth.is_some()=>self.auth.as_ref(),
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -265,6 +286,8 @@ impl View{
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
+            Command::AuthPropose(step)=>self.auth_command(p,step,false),
+            Command::AuthWithdraw(step)=>self.auth_command(p,step,true),
             Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
             Command::ProviderNext=>p==Panel::Providers&&self.pending.is_none()&&self.provider_count()>0&&self.provider_selected.is_none_or(|i|i.checked_add(1).is_some_and(|n|n<self.provider_count())),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
@@ -278,10 +301,17 @@ impl View{
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
         if !self.visible(p){return Vec::new();}
         let mut controls=vec![
-            ("service-review-read",if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
+            ("service-review-read",if self.auth_panel(p){Text::AuthStatus}else if self.database_panel(p){Text::OfflineDbRead}else{Text::ServiceReviewRead},Command::Read,false),
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.auth_panel(p){
+            for (id,label,step) in crate::provider_auth_view::STEPS{
+                if self.auth_command(p,step,false){controls.push((id,label,Command::AuthPropose(step),false));}
+                if self.auth_command(p,step,true){controls.push(("auth-withdraw",Text::AuthWithdraw,Command::AuthWithdraw(step),false));}
+            }
+        }
         if p==Panel::Providers&&self.provider_count()>0{
             controls.extend([
                 ("provider-account-previous",Text::Previous,Command::ProviderPrevious,false),
@@ -303,6 +333,8 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.auth_panel(p){return self.auth_send(crate::provider_auth_view::status());}
         let path=self.path(p)?.clone();self.result=None;self.provider_selected=None;
         let browser_review=if p==Panel::Browser{self.browser.clone()}else{None};
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -330,6 +362,27 @@ impl View{
         });
         if worker.is_err(){self.result=Some((p,Err(Failure::Io)));return Some(Notice::Failed);}
         self.pending=Some(Pending{panel:p,cancel,rx});None
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn auth_send(&mut self,request:ai_ipc::provider_auth::Request)->Option<Notice>{
+        let dir=self.auth.clone()?;self.result=None;self.provider_selected=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
+        let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-auth-intent".into()).spawn(move||{
+            let _=tx.send(crate::provider_auth_view::run(&dir,request,&flag).map(Review::Auth));
+        });
+        if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
+        self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
+    }
+    fn auth_action(&mut self,step:u8,withdraw:bool)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {
+            let Some((Panel::Providers,Ok(Review::Auth(r))))=&self.result else{return Some(Notice::Failed);};
+            let Some(request)=crate::provider_auth_view::command(r,step,withdraw)else{return Some(Notice::Failed);};
+            self.auth_send(request)
+        }
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=(step,withdraw);Some(Notice::Failed)}
     }
     fn poll(&mut self,p:Panel)->Option<Notice>{
         let pending=self.pending.as_ref()?;
@@ -365,6 +418,7 @@ impl View{
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
             Command::Read=>self.read(p),Command::Poll=>self.poll(p),
+            Command::AuthPropose(step)=>self.auth_action(step,false),Command::AuthWithdraw(step)=>self.auth_action(step,true),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;None},
             Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
             Command::ProviderNext=>{self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
@@ -378,7 +432,9 @@ impl View{
     }
     pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
         if !self.visible(p){return Vec::new();}
-        let mut rows=vec![if self.database_panel(p){
+        let mut rows=vec![if self.auth_panel(p){
+            tr(l,"Live local authentication requests · host confirmation required","Solicitudes locales de autenticación · requieren confirmación del host")
+        }else if self.database_panel(p){
             tr(l,"Offline SQLite · direct local owner read","SQLite offline · lectura directa del propietario local")
         }else if p==Panel::Browser{
             tr(l,"Reviewed browser capture · inert source, no network or model grant","Captura web revisada · fuente inerte, sin red ni permiso para el modelo")
@@ -398,6 +454,7 @@ impl View{
             rows.push(tr(l,"Local metadata only; zero effective tools, no endpoints, execution, connection or persistence.",
                 "Solo metadatos locales; cero herramientas efectivas, sin endpoints, ejecución, conexión ni persistencia.").into());
         }
+        if self.auth_panel(p){rows.push(tr(l,"Cancelling a local read does not withdraw a submitted intent. Refresh status to withdraw explicitly.","Cancelar una lectura local no retira una solicitud enviada. Actualiza el estado para retirarla explícitamente.").into());}
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
                 else if self.database_panel(p){tr(l,"Reading existing database; poll for result.","Consultando base de datos existente; consulta el resultado.")}
@@ -417,6 +474,8 @@ impl View{
                 rows.extend(crate::db_review::lines(r,l));
                 if p==Panel::Providers{rows.extend(crate::db_review::selected_provider_lines(r,self.provider_selected,l));}
             },
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            Ok(Review::Auth(r))=>rows.extend(crate::provider_auth_view::lines(r,l)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),

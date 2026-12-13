@@ -5,3 +5,7 @@ Separate provider-auth-v1 socket, same UID/private directory, bounded 4096-byte 
 ## Controller dispatch
 
 Endpoint wraps the actual canonical_onboarding::Login, exposes redacted phases and permitted steps, keeps at most one exact account/attempt/revision intent for 30 seconds, rejects wrong UID/stale revisions/expired intents, and consumes before trusted execution. Independent Confirmation is mandatory for every step; finish/publish still require the real central registry callback/selection review. Socket cannot carry those inputs. Cancel/abort do not claim logout or release. Local launcher must generate a fresh attempt ID and bind the endpoint in the existing leased directory. UI client and concrete human gesture/central authority implementation remain pending. Added queue regression, not executed.
+
+## Native UI client
+
+Shared GPUI/Floem diagnostic-ipc feature, explicit final startup argument --provider-auth-dir <absolute instance directory>. Providers panel suppresses fixture controls in this mode. Request status then propose only the exact allowed step or withdraw the pending step. Each call uses a bounded background read worker, no automatic retry. Cancel local read is not withdraw; refresh status after ambiguity. Phase and pending confirmation are shown in EN/ES; publication is not a live session grant. No credentials, direct approvals, or browser URLs in UI. One client correlation regression added, not run. Host launcher and independent confirmation implementation remain required.
