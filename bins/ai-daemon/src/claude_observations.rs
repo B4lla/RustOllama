@@ -116,23 +116,27 @@ pub(crate) fn project(request:&Request<'_>,batch:Batch,now:u64)->Result<View,Err
     }
     let verified=request.pin.verified();
     if batch.observed_ms<batch.login.observed_at_ms||
-        !valid_time(batch.observed_ms,batch.expires_ms,now,request.pin.expires_ms().min(verified.valid_until_ms)){
+        !valid_time(batch.observed_ms,batch.expires_ms,now,request.pin.expires_ms().min(verified.valid_until_ms).min(batch.login.valid_until_ms)){
         return Err(Error::Expired);
     }
-    if batch.capabilities.len()>Feature::ALL.len()||batch.windows.len()>8{
+    if batch.capabilities.len()>Feature::ALL.len()||batch.windows.len()>4{
         return Err(Error::Invalid);
     }
     let mut caps=cap::Catalog::new(verified.clone(),now).map_err(Error::Capability)?;
     let mut seen=Vec::new();
+    let mut evidence=Vec::new();
     let mut expires=batch.expires_ms;
     for observation in batch.capabilities{
         if seen.contains(&observation.feature)||observation.evidence==batch.evidence
             ||!request.pin.distinct_evidence(&observation.evidence)
+            ||evidence.contains(&observation.evidence)
+            ||observation.observed_at_ms>batch.observed_ms
             ||observation.observed_at_ms<batch.login.observed_at_ms
             ||observation.valid_until_ms>batch.expires_ms{
             return Err(Error::Invalid);
         }
         seen.push(observation.feature);
+        evidence.push(observation.evidence.clone());
         expires=expires.min(observation.valid_until_ms);
         caps.record(observation,now).map_err(Error::Capability)?;
     }
@@ -239,6 +243,17 @@ mod tests{
         source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
         assert!(source.replace(&req,batch(login,&session,&attempt),30).is_err());
         assert!(matches!(source.current(&req),Err(Error::Unavailable)));
+    }
+    #[test]
+    fn batch_cannot_outlive_login_or_contain_future_capability(){
+        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        let mut b=batch(login.clone(),&session,&attempt);
+        b.capabilities[0].observed_at_ms=5;
+        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
+        let mut b=batch(login,&session,&attempt);b.expires_ms=81;
+        assert!(matches!(project(&req,b,5),Err(Error::Expired)));
     }
     #[test]
     fn observations_are_bounded_and_expire(){

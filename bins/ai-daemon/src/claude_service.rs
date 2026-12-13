@@ -280,6 +280,17 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         if !within_review_budget(before,after,start.elapsed()){return Err(Error::AuthorityTimeout);}
         Ok(())
     }
+    /// Accept a typed batch only from the trusted local reviewer, then
+    /// apply the same live broker and attempt checks as other observations.
+    pub async fn observe_reviewed(&mut self,batch:claude_observations::Batch)
+        ->Result<claude_observations::View,Error>{
+        let now=self.runtime_now()?;
+        let mut source=claude_observations::ReviewedObserver::default();
+        let request=claude_observations::Request{session:self.binding.session(),
+            pin:self.binding.pin(),attempt:self.runtime_attempt()};
+        source.replace(&request,batch,now).map_err(Error::Observation)?;
+        self.observe(&mut source).await
+    }
     /// Explicit local metadata refresh. No provider command, process
     /// mutation, background polling or terminal scraping. The trusted
     /// observer must independently establish native login and attribution.

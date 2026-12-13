@@ -109,7 +109,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     /// Refresh only from the same authorized owner. Unknown observations
     /// are omitted, never synthesized. Cleanup does not require credentials.
     pub async fn sample(&mut self,source:Option<&mut impl claude_observations::Observer>)->Result<(),Error>{
-        let mut observation=if self.owner.stopping(){None}else{
+        let observation=if self.owner.stopping(){None}else{
             if let Err(e)=self.owner.review_metadata().await{self.queue.clear()?;return Err(e.into());}
             match source{
                 Some(s)=>match self.owner.observe(s).await{
@@ -117,12 +117,15 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
                 None=>None,
             }
         };
-        let now=self.owner.runtime_now()?;
+        self.publish_sample(observation,true)
+    }
+    fn publish_sample(&mut self,mut observation:Option<protocol::Observation>,retain:bool)->Result<(),Error>{
+        let now=match self.owner.runtime_now(){Ok(v)=>v,Err(e)=>{self.queue.clear()?;return Err(e.into());}};
         let view=self.owner.lifecycle_view();
         let stage=stage(&view);
         // Status and ReadObservation are separate exchanges. Retain the
         // reviewed sample between them only under the same live identity.
-        if observation.is_none()&&!view.stopping {
+        if retain&&observation.is_none()&&!view.stopping {
             observation=self.queue.sample.as_ref().filter(|s|now>=self.queue.last_now
                 &&now<self.queue.expires&&s.stage==stage&&s.recovery==view.recovery_required
                 &&s.quiescent==view.quiescent&&s.reselect==view.can_reselect
@@ -137,6 +140,14 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         self.queue.update(Sample{stage,stopping:view.stopping,recovery:view.recovery_required,
             quiescent:view.quiescent,reselect:view.can_reselect,observation,
             attempt:self.owner.runtime_attempt().cloned()},now,expires)
+    }
+    /// Trusted local review entry point. Never exposed as an IPC mutation.
+    /// Failed review removes the old snapshot and pending stop intent.
+    pub async fn publish_reviewed(&mut self,batch:claude_observations::Batch)->Result<(),Error>{
+        let observation=match self.owner.observe_reviewed(batch).await{
+            Ok(v)=>project(v),Err(e)=>{self.queue.clear()?;return Err(e.into());}
+        };
+        self.publish_sample(Some(observation),false)
     }
     /// Drive one bounded host cycle; no provider action is performed by IPC.
     /// Refresh lifecycle metadata even when no native observation is available.
