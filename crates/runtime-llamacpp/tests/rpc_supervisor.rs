@@ -715,6 +715,27 @@ mod durable_host {
     }
 
     #[test]
+    fn execution_window_follows_exact_pulse_and_stops_after_cancel() {
+        let dir = private();
+        let mut j = Journal::begin(dir.path(), spec(), 10).unwrap();
+        let p = participant(2);
+        assert!(j.execution_heartbeat_window(p).is_err());
+        j.poll(11).unwrap();
+        assert_eq!(j.execution_heartbeat_window(p).unwrap(), (36, 61));
+        j.event(Event::Ready(ready(2)), 12).unwrap();
+        assert_eq!(j.execution_heartbeat_window(p).unwrap(), (37, 62));
+        let changed = Participant { reservation: [91;32], ..p };
+        assert!(j.execution_heartbeat_window(changed).is_err());
+        j.event(Event::Heartbeat(Pulse { fence: p.fence, sequence: 1 }), 30).unwrap();
+        assert_eq!(j.execution_heartbeat_window(p).unwrap(), (55, 80));
+        j.event(Event::Cancel, 31).unwrap();
+        assert!(j.execution_heartbeat_window(p).is_err());
+        drop(j);
+        let j = Journal::recover(dir.path(), 32).unwrap();
+        assert!(j.execution_heartbeat_window(p).is_err());
+    }
+
+    #[test]
     fn rejected_placement_moves_to_durable_cleanup_and_never_resumes_generation() {
         let dir = private();
         let mut j = Journal::begin(dir.path(), spec(), 10).unwrap();

@@ -515,6 +515,14 @@ impl DaemonTransport {
     }
 
     #[cfg(feature = "credential-result-host")]
+    pub(crate) fn participant_active(&self, participant: Participant) -> Result<bool, Error> {
+        if self.host.is_sealed() { return Ok(false); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let view = self.journals[index].view().map_err(Error::Journal)?;
+        Ok(active_participant(&view, participant))
+    }
+
+    #[cfg(feature = "credential-result-host")]
     pub(crate) fn execution_heartbeat_window(&self, participant: Participant) -> Result<(u64,u64), Error> {
         if self.host.is_sealed() { return Err(Error::Binding); }
         let index = journal_index(&self.journals, participant.fence.run)?;

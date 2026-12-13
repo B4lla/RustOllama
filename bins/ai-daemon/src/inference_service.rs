@@ -58,7 +58,15 @@ pub struct PulsePlan {
 pub struct PulseNotice {
     pub participant: Participant,
     pub plan: sockets::Plan,
-    pub timeout_ms: u64,
+    deadline: sockets::Deadline,
+}
+impl PulseNotice {
+    /// Local monotonic budget, including time already spent in the queue.
+    /// A remote host still needs its own bounded exchange; Instants are
+    /// never serialized or interpreted across machines.
+    pub fn remaining_ms(&self) -> Result<u64, Error> {
+        self.deadline.remaining().map_err(Error::Sockets)
+    }
 }
 pub fn pulse_notice_lane() -> (mpsc::Sender<PulseNotice>, mpsc::Receiver<PulseNotice>) {
     mpsc::channel(MAX_BATCH_RELAYS)
@@ -70,12 +78,17 @@ struct PulseSchedule {
 impl PulseSchedule {
     fn next<L: StopAdapter>(&self, service: &Service<L>, pumps: &[ActivePump])
         -> Result<Option<(PulsePlan, u64, u64)>, Error> {
-        let mut next = None;
+        let mut next: Option<(PulsePlan, u64, u64)> = None;
+        let now = service.now()?;
         for plan in &self.plans {
             if !pumps.iter().any(|p| p.participant == plan.participant) { continue; }
             let (due, until) = service.transport.execution_heartbeat_window(plan.participant)
                 .map_err(Error::Transport)?;
-            if next.as_ref().is_none_or(|(_, _, old_until)| until < *old_until) {
+            // Earliest due window first; once multiple are due, prefer
+            // the earliest deadline. A later due time cannot hide a due peer.
+            let priority = (due.max(now), until);
+            if next.as_ref().is_none_or(|(_, old_due, old_until)|
+                priority < ((*old_due).max(now), *old_until)) {
                 next = Some((*plan, due, until));
             }
         }
@@ -265,7 +278,7 @@ impl<L: StopAdapter> Service<L> {
         self.transport.next_execution_pulse(plan.participant, now).map_err(Error::Transport)?;
         let listener = sockets::Listener::bind(plan.plan).map_err(Error::Sockets)?;
         notices.try_send(PulseNotice { participant: plan.participant, plan: plan.plan,
-            timeout_ms: budget.remaining().map_err(Error::Sockets)? }).map_err(|_| Error::Cancelled)?;
+            deadline: budget }).map_err(|_| Error::Cancelled)?;
         let socket = listener.accept(budget.remaining().map_err(Error::Sockets)?)
             .await.map_err(Error::Sockets)?;
         self.remote.receive_live_pulse(&self.registry, plan.participant, server, socket.stream,
@@ -322,6 +335,20 @@ impl<L: StopAdapter> Service<L> {
             let mut ticks = time::interval(service.period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             while !pumps.is_empty() {
+                // A monitor or prior receipt may already have moved a run
+                // to Stopping. Retire only that run's pumps before asking
+                // for another live heartbeat window.
+                let mut inactive = Vec::new();
+                for pump in &pumps {
+                    if !service.transport.participant_active(pump.participant).map_err(Error::Transport)?
+                        && !inactive.contains(&pump.participant.fence.run)
+                    { inactive.push(pump.participant.fence.run); }
+                }
+                for id in inactive {
+                    service.cancel(id)?;
+                    pumps.retain(|p| p.participant.fence.run != id);
+                }
+                if pumps.is_empty() { break; }
                 let mut cancel_after = None;
                 let mut completed_during_pulse = None;
                 let next_pulse = match &schedule {

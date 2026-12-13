@@ -59,6 +59,7 @@ impl Plan {
 }
 /// Monotonic end-to-end budget shared by socket acquisition and the
 /// authenticated exchanges. Never refresh the timeout between phases.
+#[derive(Clone, Copy)]
 pub struct Deadline(Instant);
 impl Deadline {
     pub fn new(ms: u64) -> Result<Self, Error> { Ok(Self(until(ms)?)) }
