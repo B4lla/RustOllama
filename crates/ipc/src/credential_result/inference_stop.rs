@@ -606,8 +606,127 @@ impl Client {
     }
 }
 
+/// Separate execution pulse, not a pairing heartbeat, lease renewal,
+/// health metric or evidence of inference progress. A new random challenge
+/// and exact next sequence are chosen by the trusted coordinator.
+const PULSE_ALPN: &[u8] = b"rustollama-inference-pulse/1";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PulseTarget {
+    pub coordinator_pin: Hash,
+    pub worker_pin: Hash,
+    pub node: Hash,
+    pub epoch: u64,
+    pub attempt: Hash,
+}
+impl PulseTarget {
+    fn scope(self, challenge: Hash) -> Scope {
+        Scope { coordinator_pin: self.coordinator_pin, worker_pin: self.worker_pin,
+            node: self.node, epoch: self.epoch, attempt: self.attempt, challenge }
+    }
+}
+fn pulse_frame(scope: Scope, sequence: u64, direction: u8, evidence: Hash)
+    -> Result<[u8; FRAME], Error> {
+    if sequence == 0 || (direction == 13 && evidence == [0;32]) { return Err(Error::Scope); }
+    let mut frame = scope.frame(direction)?;
+    let mut h = Sha256::new();
+    h.update(b"rustollama.inference.execution-pulse.v1");
+    h.update(frame);
+    h.update(sequence.to_be_bytes());
+    h.update(evidence);
+    frame[9..].copy_from_slice(&h.finalize());
+    Ok(frame)
+}
+fn check_pulse(version: Option<ProtocolVersion>, alpn: Option<&[u8]>,
+    chain: Option<&[rustls::pki_types::CertificateDer<'static>]>, pin: Hash) -> Result<(), Error> {
+    if version != Some(ProtocolVersion::TLSv1_3) || alpn != Some(PULSE_ALPN) {
+        return Err(Error::Protocol);
+    }
+    if checked_chain(chain.ok_or(Error::Certificate)?)? != pin { return Err(Error::Pin); }
+    Ok(())
+}
+impl Server {
+    /// Fresh TLS challenge plus exact sequence. No durable acknowledgement;
+    /// loss of a response is uncertainty, not permission to replay.
+    pub async fn receive_execution_pulse(&self, socket: TcpStream, route: Route, scope: Scope,
+        sequence: u64, timeout_ms: u64) -> Result<Hash, Error> {
+        let request = pulse_frame(scope, sequence, 12, [0;32])?;
+        route.check(&socket)?;
+        if self.pin != scope.coordinator_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![PULSE_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_pulse(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), scope.worker_pin)?;
+            stream.write_all(&scope.challenge).await.map_err(|_| Error::Io)?;
+            stream.write_all(&sequence.to_be_bytes()).await.map_err(|_| Error::Io)?;
+            stream.write_all(&request).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)?;
+            let mut evidence = [0;32];
+            stream.read_exact(&mut evidence).await.map_err(|_| Error::Io)?;
+            let mut frame = [0;FRAME];
+            stream.read_exact(&mut frame).await.map_err(|_| Error::Io)?;
+            if frame != pulse_frame(scope, sequence, 13, evidence)? { return Err(Error::Scope); }
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            Ok(evidence)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+impl Client {
+    /// Expected identity/attempt comes from the local owner. Callback must
+    /// consume the sequence and positively observe the exact live child.
+    pub async fn answer_execution_pulse(&self, socket: TcpStream, route: Route, target: PulseTarget,
+        timeout_ms: u64, observe: impl FnOnce(u64) -> Result<Hash, Error>) -> Result<(), Error> {
+        route.check(&socket)?;
+        if self.pin != target.worker_pin { return Err(Error::Pin); }
+        let until = deadline(timeout_ms)?;
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![PULSE_ALPN.to_vec()];
+        time::timeout_at(until, async {
+            let mut stream = TlsConnector::from(Arc::new(config)).connect(self.name.clone(), socket)
+                .await.map_err(|_| Error::Certificate)?;
+            let conn = stream.get_ref().1;
+            check_pulse(conn.protocol_version(), conn.alpn_protocol(), conn.peer_certificates(), target.coordinator_pin)?;
+            let mut challenge = [0;32];
+            stream.read_exact(&mut challenge).await.map_err(|_| Error::Io)?;
+            let mut bytes = [0;8];
+            stream.read_exact(&mut bytes).await.map_err(|_| Error::Io)?;
+            let sequence = u64::from_be_bytes(bytes);
+            let scope = target.scope(challenge);
+            let mut frame = [0;FRAME];
+            stream.read_exact(&mut frame).await.map_err(|_| Error::Io)?;
+            if frame != pulse_frame(scope, sequence, 12, [0;32])? { return Err(Error::Scope); }
+            let mut extra = [0;1];
+            if stream.read(&mut extra).await.map_err(|_| Error::Io)? != 0 { return Err(Error::Protocol); }
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            let evidence = observe(sequence)?;
+            let response = pulse_frame(scope, sequence, 13, evidence)?;
+            if time::Instant::now() >= until { return Err(Error::Expired); }
+            stream.write_all(&evidence).await.map_err(|_| Error::Io)?;
+            stream.write_all(&response).await.map_err(|_| Error::Io)?;
+            stream.flush().await.map_err(|_| Error::Io)?;
+            stream.shutdown().await.map_err(|_| Error::Io)
+        }).await.map_err(|_| Error::Expired)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn execution_pulse_binds_sequence_and_evidence() {
+        let s = Scope { coordinator_pin: [1;32], worker_pin: [2;32], node: [3;32],
+            epoch: 1, attempt: [4;32], challenge: [5;32] };
+        assert!(pulse_frame(s, 0, 12, [0;32]).is_err());
+        assert!(pulse_frame(s, 1, 13, [0;32]).is_err());
+        assert_ne!(pulse_frame(s, 1, 13, [6;32]), pulse_frame(s, 2, 13, [6;32]));
+        assert_ne!(pulse_frame(s, 1, 13, [6;32]), pulse_frame(s, 1, 13, [7;32]));
+        assert_ne!(pulse_frame(s, 1, 12, [0;32]), s.frame(1));
+    }
     #[test]
     fn offer_is_bound_to_attempt_purpose_ttl_and_challenge() {
         let target = OfferTarget { coordinator_pin: [1;32], worker_pin: [2;32], node: [3;32],

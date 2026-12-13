@@ -48,6 +48,7 @@ struct Active {
     child: Option<Child>,
     runtime: Option<RuntimeIdentity>,
     published_channel: Option<(Hash, SocketAddr, Hash)>,
+    pulse_sequence: u64,
 }
 impl Active {
     fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
@@ -68,6 +69,34 @@ impl Active {
         self.group.seal(true).map_err(Error::Cleanup)?;
         self.group.request_kill().map_err(Error::Cleanup)
     }
+}
+
+fn observe_pulse(active: &mut Active, participant: Participant, sequence: u64, now: u64)
+    -> Result<Hash, Error> {
+    if active.participant != participant || now >= participant.expires_at
+        || !matches!(active.phase, Phase::AwaitingReadiness | Phase::Running)
+        || active.pulse_sequence.checked_add(1) != Some(sequence)
+    { return Err(Error::Binding); }
+    active.group.verify().map_err(Error::Cleanup)?;
+    let runtime = active.runtime.ok_or(Error::Binding)?;
+    let child = active.child.as_mut().ok_or(Error::Recovery)?;
+    if child.try_wait().map_err(Error::Child)?.is_some() { return Err(Error::RelayStopped); }
+    let pid = child.id().ok_or(Error::Recovery)?;
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    readiness::verify_process(&proc, runtime, &active.group.identity()).map_err(Error::Readiness)?;
+    if child.try_wait().map_err(Error::Child)?.is_some() { return Err(Error::RelayStopped); }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"rustollama.f23.owned-child-pulse.v1");
+    h.update(super::attempt(stop_intent(participant)).map_err(|e| Error::Stop(super::Error::Wire(e)))?);
+    h.update(runtime.sha256);
+    h.update(pid.to_be_bytes());
+    h.update(sequence.to_be_bytes());
+    h.update(now.to_be_bytes());
+    // Advance before the wire response; loss is uncertain and cannot
+    // be replayed. Restart is stop-only, never a new active sequence.
+    active.pulse_sequence = sequence;
+    Ok(h.finalize().into())
 }
 
 /// If the relay future is dropped, its owned tunnel drops with it and
@@ -228,7 +257,7 @@ impl Worker {
         // Install uncertain ownership BEFORE invoking the host callback.
         // If it panics or reports uncertainty, the reservation is retained.
         self.active = Some(Active { participant, group, phase: Phase::LaunchUncertain,
-            launch_fenced: false, closed: None, child: None, runtime: None, published_channel: None });
+            launch_fenced: false, closed: None, child: None, runtime: None, published_channel: None, pulse_sequence: 0 });
         Ok(())
     }
 
@@ -386,7 +415,7 @@ impl Worker {
         let identity = self.store.unresolved_group(participant).map_err(Error::Store)?
             .ok_or(Error::Recovery)?;
         let group = OwnedGroup::reopen_for_cleanup(identity, prior_launch_fenced).map_err(Error::Cleanup)?;
-        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None, runtime: None, published_channel: None });
+        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None, runtime: None, published_channel: None, pulse_sequence: 0 });
         Ok(())
     }
 
@@ -782,6 +811,34 @@ impl Worker {
     }
 
     /// Re-present only an immutable local absence receipt on a new scope.
+    /// Respond only from the actual owned live Child, with exact sequence
+    /// and current process/cgroup identity. This is a liveness observation,
+    /// not a device readiness, payload progress or resource release proof.
+    pub async fn answer_execution_pulse(&mut self, participant: Participant, client: &Client,
+        socket: TcpStream, route: Route, clock: &Clock, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let now = clock.now().map_err(|_| Error::Clock)?;
+        self.tick(now)?;
+        let identity = self.identity;
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        if active.participant != participant || !matches!(active.phase, Phase::AwaitingReadiness | Phase::Running) {
+            return Err(Error::Binding);
+        }
+        let target = ai_ipc::credential_result::inference_stop::PulseTarget {
+            coordinator_pin: identity.coordinator, worker_pin: identity.worker, node: identity.node,
+            epoch: participant.fence.peer_epoch,
+            attempt: super::attempt(stop_intent(participant)).map_err(|e| Error::Stop(super::Error::Wire(e)))?,
+        };
+        let remaining = participant.expires_at.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        let result = client.answer_execution_pulse(socket, route, target, timeout_ms.min(remaining), |sequence| {
+            let now = clock.now().map_err(|_| WireError::Expired)?;
+            observe_pulse(active, participant, sequence, now).map_err(|_| WireError::Scope)
+        }).await.map_err(|e| Error::Stop(super::Error::Wire(e)));
+        if result.is_err() { let _ = active.request_stop(stop_intent(participant)); }
+        result
+    }
+
     pub async fn connect_absence(
         &mut self, participant: Participant, plan: super::sockets::PairPlan,
         client: &Client, clock: &Clock, timeout_ms: u64,

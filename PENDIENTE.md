@@ -554,3 +554,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 lane local de preparación/consumo de heartbeat y suspensión exacta durante relay coordinador, correlación Report/fence/exporter. Pendiente generación y transporte de Pulse F20 independiente, productor F01 y validación.
 
 - [x] F23 batch foreground acotado de relays del mismo run, prebind de Ready, confirmaciones seriales con deadline común, pumps concurrentes y Report exacto, cierre conjunto fail-closed. Pendiente arranque real F20/F01 y validación multiworker.
+
+- [x] F23 Pulse de ejecución independiente mTLS y secuencia F20 durable, comprobación local de Child/cgroup, separado de heartbeat pairing; pendiente loop concurrente de Pulse y scheduler, validación.

@@ -92,7 +92,7 @@ fn owns_socket(proc: &Path, inode: u64) -> Result<(), Error> {
     if found { Ok(()) } else { Err(Error::NotReady) }
 }
 
-fn verify_process(proc: &Path, runtime: RuntimeIdentity, group: &GroupIdentity) -> Result<(), Error> {
+pub(super) fn verify_process(proc: &Path, runtime: RuntimeIdentity, group: &GroupIdentity) -> Result<(), Error> {
     let exe = fs::metadata(proc.join("exe"))?;
     let net = fs::metadata(proc.join("ns/net"))?;
     let ours = fs::metadata("/proc/self/ns/net")?;

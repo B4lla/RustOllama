@@ -514,6 +514,30 @@ impl DaemonTransport {
         }))
     }
 
+    /// Get the next execution sequence from the durable F20 state, not
+    /// the pairing heartbeat counter. Expired execution cannot revive.
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn next_execution_pulse(&mut self, participant: Participant, now: u64) -> Result<u64, Error> {
+        if self.host.is_sealed() { return Err(Error::Binding); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.tick(now).map_err(Error::Journal)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        if !active_participant(&view, participant) { return Err(Error::Binding); }
+        let node = view.nodes.iter().find(|n| n.participant == participant).ok_or(Error::Binding)?;
+        node.sequence.checked_add(1).ok_or(Error::Binding)
+    }
+
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn record_execution_pulse(&mut self, participant: Participant, sequence: u64, now: u64)
+        -> Result<(), Error> {
+        if self.next_execution_pulse(participant, now)? != sequence { return Err(Error::Binding); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        self.journals[index].event(Event::Heartbeat(ai_runtime_llamacpp::rpc_supervisor::Pulse {
+            fence: participant.fence, sequence
+        }), now).map_err(Error::Journal)
+    }
+
     /// Only a live durable Stopping journal can authorize the managed
     /// two-socket Stop/Absence exchange. A queued adapter intent alone is
     /// insufficient. Recovery uses its separate stop-only owner.

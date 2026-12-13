@@ -177,7 +177,7 @@ impl OwnedGroup {
             ino: identity.ino, boot: identity.boot.clone(), sealed: true, retired: false })
     }
 
-    fn verify(&self) -> Result<(), Error> {
+    pub(super) fn verify(&self) -> Result<(), Error> {
         if self.retired || boot_id()? != self.boot { return Err(Error::Unverified); }
         let metadata = checked_group(&self.path)?;
         if (metadata.dev(), metadata.ino()) != (self.dev, self.ino) {

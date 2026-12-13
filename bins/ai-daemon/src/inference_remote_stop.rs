@@ -416,6 +416,33 @@ impl RemoteStops {
         recovery.absent(absence, now).map_err(Error::Lifecycle)
     }
 
+    /// Execution heartbeat uses its own authenticated challenge and the
+    /// journal's next sequence. It is not a pairing heartbeat, nor does
+    /// it extend the participant lease. No retries on uncertain response.
+    pub async fn receive_live_pulse(&mut self, registry: &Registry, participant: Participant,
+        server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
+        clock: &Clock, transport: &mut DaemonTransport,
+    ) -> Result<Hash, Error> {
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        let sequence = transport.next_execution_pulse(participant, now).map_err(Error::Lifecycle)?;
+        let challenge = mappings::fresh_challenge().map_err(Error::Storage)?;
+        let scope = self.ready_scope(registry, participant, challenge, now)?;
+        let session = Session { peer: scope.worker_pin, epoch: scope.epoch };
+        let until = registry.verified_deadline(scope.node, session, now).map_err(Error::Pairing)?
+            .min(participant.expires_at);
+        let remaining = until.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
+        if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
+        // Per-pulse replay is fenced by a fresh TLS challenge plus the
+        // persisted F20 sequence. Recovery is stop-only; do not exhaust the
+        // append-only Stop/Ready/Absence challenge store on periodic pulses.
+        let evidence = server.receive_execution_pulse(socket, route, scope, sequence,
+            timeout_ms.min(remaining)).await.map_err(Error::Wire)?;
+        let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
+        registry.verified_deadline(scope.node, session, now).map_err(Error::Pairing)?;
+        transport.record_execution_pulse(participant, sequence, now).map_err(Error::Lifecycle)?;
+        Ok(evidence)
+    }
+
     /// Accept a locally prebound pair, offer Ready and commit only against
     /// the exact managed tunnel. Listener, offer and operation consume
     /// the same monotonic budget. No incoming command selects an action.
