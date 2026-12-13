@@ -85,6 +85,16 @@ impl TextRoute {
     pub fn auto_compaction(&self) -> bool { self.auto }
 }
 
+/// A read-only parked checkpoint snapshot, not a maintenance lease.
+#[derive(Clone,PartialEq,Eq)]
+pub struct RetainedRoute {
+    pub retention:super::reuse::Retention,
+    pub native:codex::NativeThreadRef,
+    pub mapping:crate::lifecycle::sessions::NativeRef,
+    pub account:AccountSnapshot,
+    pub negotiated:Negotiated,
+    pub release:Digest,
+}
 /// Point-in-time observations from the current authenticated native run.
 /// The route is host-side only; project a redacted view before crossing IPC.
 pub struct LiveUsage {
@@ -189,6 +199,27 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         owner_status(self.process.is_some(), self.release_published, active, retained)
     }
     pub fn retained(&self) -> bool { self.status() == OwnerStatus::Retained }
+    /// Require the actual retained process and published checkpoint claim.
+    pub fn review_retained_route(&mut self,now:u64,decoder:&wire_v2::Decoder)
+        ->Result<RetainedRoute,Error>{
+        if !self.retained(){return Err(Error::State);}
+        self.pool.advance(now).map_err(ProcessError::from)?;
+        if !self.retained(){return Err(Error::State);}
+        let process=self.process.as_mut().ok_or(Error::State)?;
+        process.check_group()?;
+        let parked=process.parked.as_ref().ok_or(Error::State)?;
+        if process.closed||process.interrupted_io
+            ||process.connection.as_ref()!=Some(parked.session.connection())
+            ||decoder.release()!=process.start.release||parked.segment!=self.segment
+            ||parked.previous!=self.lease||!matches!(process.child.try_wait(),Ok(None)){
+            return Err(Error::State);
+        }
+        let retention=parked.retention();
+        self.host.verify_retained(&retention)?;
+        Ok(RetainedRoute{retention,native:parked.session.native_thread().ok_or(Error::State)?.clone(),
+            mapping:parked.mapping.clone(),account:self.account.clone(),negotiated:self.negotiated.clone(),
+            release:process.start.release})
+    }
 
     pub async fn open_thread(&mut self, review: wire_v2::threads::Review,
         decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
