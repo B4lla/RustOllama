@@ -290,7 +290,7 @@ pub mod canonical {
     use crate::canonical_auth;
     use ai_persistence::ProviderAccountKey;
     use authorization::{AccountObservation,Pin};
-    use ai_provider_gateway::{credential_broker::host::{Clock,SystemClock,Service as CredentialService},credential_vault::OsStore};
+    use ai_provider_gateway::{credential_broker::host::{Clock,SystemClock,Service as CredentialService,StopRegistry},credential_vault::OsStore};
     #[derive(Debug)]
     pub enum CanonicalError{Service(Error),Auth(canonical_auth::Error)}
     /// Every native authority read must match the initial canonical pin.
@@ -307,7 +307,7 @@ pub mod canonical {
         service:Service<P,PinnedAuthority<A>,B,C>,
         epoch:ProviderAccountKey,
         previous:AccountObservation,
-        shared:bool,
+        credential_registry:Option<StopRegistry>,
         last_storage_ms:u64,
     }
     impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> CanonicalService<P,A,B,C>{
@@ -316,7 +316,7 @@ pub mod canonical {
             let dir=ai_ipc::linux::checked_directory(dir).map_err(|_|CanonicalError::Service(Error::Directory))?;
             let uid=ai_ipc::linux::local_uid().map_err(|_|CanonicalError::Service(Error::Owner))?;
             let instance=Instance::open(&dir).await.map_err(|e|CanonicalError::Service(Error::Store(e)))?;
-            Self::open_leased(dir.as_path(),uid,Arc::new(instance),request,epoch,platform,authority,observer,broker,admission,false).await
+            Self::open_leased(dir.as_path(),uid,Arc::new(instance),request,epoch,platform,authority,observer,broker,admission,None).await
         }
         /// Product composition on the SAME retained instance returned by
         /// attach_credential_host. The trusted caller must pass its broker,
@@ -330,10 +330,10 @@ pub mod canonical {
                 account:request.account.clone()};
             canonical_auth::scope(&instance,&key,&request.scope).await.map_err(CanonicalError::Auth)?;
             canonical_auth::check_native_broker(credentials,&key,Self::storage_now()?).await.map_err(CanonicalError::Auth)?;
-            Self::open_leased(dir.as_path(),uid,instance,request,epoch,platform,authority,observer,broker,admission,true).await
+            Self::open_leased(dir.as_path(),uid,instance,request,epoch,platform,authority,observer,broker,admission,Some(credentials.stop_registry())).await
         }
         async fn open_leased(dir:&Path,uid:u32,instance:Arc<Instance>,request:Request,epoch:ProviderAccountKey,platform:P,mut authority:A,
-            observer:Box<dyn config_review::Observer>,broker:B,admission:C,shared:bool)->Result<Self,CanonicalError>{
+            observer:Box<dyn config_review::Observer>,broker:B,admission:C,credential_registry:Option<StopRegistry>)->Result<Self,CanonicalError>{
             let key=AccountKey{owner:request.scope.owner.clone(),
                 provider:ProviderId::parse("claude").map_err(|_|CanonicalError::Service(Error::Owner))?,
                 account:request.account.clone()};
@@ -342,7 +342,7 @@ pub mod canonical {
                 .await.map_err(CanonicalError::Auth)?;
             let service=Service::open_instance(dir,uid,instance,request,platform,
                 PinnedAuthority{inner:authority,pin},observer,broker,admission).await.map_err(CanonicalError::Service)?;
-            Ok(Self{service,epoch,previous,shared,last_storage_ms:now})
+            Ok(Self{service,epoch,previous,credential_registry,last_storage_ms:now})
         }
         fn storage_now()->Result<u64,CanonicalError>{
             SystemClock.now_ms().map_err(|_|CanonicalError::Service(Error::Clock))
@@ -363,12 +363,15 @@ pub mod canonical {
             Err(error)
         }
         async fn guard_local(&mut self)->Result<(),CanonicalError>{
-            if self.shared{return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if self.credential_registry.is_some(){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
             if let Err(e)=self.check_epoch().await{return self.deny(e);}
             Ok(())
         }
+        fn matches_broker<V:OsStore>(&self,credentials:&CredentialService<V>)->bool{
+            self.credential_registry.as_ref().is_some_and(|registry|registry.same_instance(&credentials.stop_registry()))
+        }
         async fn guard_shared<V:OsStore>(&mut self,credentials:&mut CredentialService<V>)->Result<(),CanonicalError>{
-            if !self.shared{return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if !self.matches_broker(credentials){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
             if let Err(e)=self.check_epoch().await{return self.deny(e);}
             let now=match Self::storage_now(){Ok(now) if now>=self.last_storage_ms=>now,
                 _=>return self.deny(CanonicalError::Service(Error::Clock))};
@@ -407,7 +410,7 @@ pub mod canonical {
         pub async fn drain(&mut self)->Result<(),CanonicalError>{self.service.drain().await.map_err(CanonicalError::Service)}
         /// Local-only fence; product mode must also revoke the broker.
         pub async fn revoke_and_stop(&mut self,now:u64,confirmed:bool)->Result<(),CanonicalError>{
-            if !confirmed||self.shared{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if !confirmed||self.credential_registry.is_some(){return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
             let stopped=self.service.stop_admission();
             let revoked=canonical_auth::revoke_claude(&self.service.instance,&self.epoch,&self.previous,now,true).await;
             revoked.map_err(CanonicalError::Auth)?;
@@ -417,7 +420,8 @@ pub mod canonical {
         /// fences even if stopping fails; retain ownership until drain/close.
         pub async fn revoke_and_stop_with_broker<V:OsStore>(&mut self,credentials:&mut CredentialService<V>,confirmed:bool)
             ->Result<(),CanonicalError>{
-            if !confirmed||!self.shared{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if !confirmed{return Err(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
+            if !self.matches_broker(credentials){return self.deny(CanonicalError::Auth(canonical_auth::Error::Mismatch));}
             let stopped=self.service.stop_admission();
             let now=Self::storage_now()?;
             if now<self.last_storage_ms{return Err(CanonicalError::Service(Error::Clock));}
@@ -426,9 +430,9 @@ pub mod canonical {
             stopped.map_err(CanonicalError::Service)
         }
         pub async fn close(self)->Result<(),Self>{
-            let Self{service,epoch,previous,shared,last_storage_ms}=self;
+            let Self{service,epoch,previous,credential_registry,last_storage_ms}=self;
             match service.close().await{
-                Ok(())=>Ok(()),Err(service)=>Err(Self{service,epoch,previous,shared,last_storage_ms})
+                Ok(())=>Ok(()),Err(service)=>Err(Self{service,epoch,previous,credential_registry,last_storage_ms})
             }
         }
     }
