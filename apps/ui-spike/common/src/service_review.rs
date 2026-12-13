@@ -246,6 +246,7 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {let _=p;false}
     }
+    pub(crate) fn live_provider_panel(&self,p:Panel)->bool{self.auth_panel(p)||self.credentials_panel(p)}
     fn credentials_next(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {self.credentials_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(r)))) if crate::product_credentials_view::next(r).is_some())}
