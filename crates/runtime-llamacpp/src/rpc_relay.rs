@@ -245,6 +245,17 @@ pub struct Permit {
     _session: Option<crate::rpc_sessions::SessionLease>,
 }
 impl Permit {
+    /// Non-payload liveness gate for the owned tunnel. A delivered or
+    /// closed revocation channel is terminal, even if observed before pump.
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn check_live(&mut self) -> Result<(), Error> {
+        if Instant::now() >= self.deadline { return Err(Error::Expired); }
+        match self.revocation.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+            _ => Err(Error::Binding),
+        }
+    }
+
     pub fn review(
         participant: Participant,
         binding: Binding,

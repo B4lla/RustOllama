@@ -712,6 +712,9 @@ pub struct Tunnel<T = TcpStream> {
     stream: TlsStream<T>,
     permit: Permit,
     evidence: Digest,
+    participant: Participant,
+    binding: Binding,
+    managed: bool,
 }
 impl Admission {
     pub fn trust_review(&self) -> Option<TrustReview> {
@@ -845,6 +848,7 @@ impl Admission {
             isolation_evidence: r.isolation_evidence,
             side,
         };
+        let managed = self.session.is_some() && self.trust.is_some();
         let permit = Permit::review(
             r.participant,
             r.binding,
@@ -864,6 +868,9 @@ impl Admission {
             stream,
             permit,
             evidence,
+            participant: r.participant,
+            binding: r.binding,
+            managed,
         })
     }
     /// Coordinator opens TLS only on the already connected reviewed route.
@@ -883,6 +890,19 @@ impl Tunnel {
     pub fn channel_evidence(&self) -> Digest {
         self.evidence
     }
+    /// A positive authenticated channel observation, not proof of payload
+    /// delivery or runtime correctness. Only a managed worker admission
+    /// with the exact participant, coordinator and local endpoint qualifies.
+    /// The caller retains the tunnel during readiness publication.
+    pub fn reviewed_worker_channel(&mut self, participant: Participant, coordinator_pin: Digest,
+        local: SocketAddr) -> Result<Digest, Error> {
+        if !self.managed || self.participant != participant || self.binding.side != Side::Worker
+            || self.binding.peer != coordinator_pin || self.binding.local != local
+        { return Err(Error::Binding); }
+        self.permit.check_live().map_err(Error::Relay)?;
+        Ok(self.evidence)
+    }
+
     pub async fn worker(self) -> Result<Report, Error> {
         Ok(self.permit.worker(self.stream).await?)
     }

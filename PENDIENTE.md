@@ -522,3 +522,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 Ready remoto mTLS separado, evidencia tipada y correlación exacta, publicación Worker y persistencia F20 con comprobación de pairing/Starting y fencing al abortar. Pendiente probe real de protocolo/data plane y control F01, validación.
 
 - [x] F23 probe real HELLO/DEVICE_COUNT del upstream fijado 11.0.0 TCP LE64, timeout/tamaños fijos, listener exacto antes/después, publicación Ready con recibo reciente. Pendiente ligar revisión binaria y evidencia de canal de datos, servicio F01 y validación física.
+
+- [x] F23 publicación Ready de perfil fijado ligada al Tunnel gestionado real, scope/endpoint/peer/deadline/revocación exactos antes y después; pendiente prueba física de payload, digest binario y F01.

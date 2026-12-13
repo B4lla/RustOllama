@@ -22,6 +22,7 @@ pub enum Error {
     Store(absence_store::Error), Cleanup(cleanup::Error), Stop(super::Error),
     Launch(linux_launch::Error), Child(std::io::Error), Readiness(readiness::Error),
     Probe(super::rpc_probe::Error),
+    Tunnel(ai_runtime_llamacpp::rpc_mtls::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,14 +403,35 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_probed_ready(
         &mut self, scope: Scope, participant: Participant, receipt: super::rpc_probe::ProbeReceipt,
-        now: u64, runtime_revision: Hash, data_ready_evidence: Option<Hash>,
+        now: u64, runtime_revision: Hash,
+        tunnel: Option<&mut ai_runtime_llamacpp::rpc_mtls::Tunnel>,
         client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
         let current = self.observe_rpc_listener(participant, receipt.endpoint(), now)?;
         if !receipt.matches(participant, &current, now) { return Err(Error::Binding); }
-        self.publish_ready(scope, participant, receipt.endpoint(), now, runtime_revision,
+        // Obtain data evidence from the actual managed tunnel, never a
+        // caller-supplied digest in this pinned-profile path. Retain the
+        // mutable borrow across publication; payload starts separately.
+        let mut tunnel = tunnel;
+        let local = std::net::SocketAddr::V4(receipt.endpoint());
+        let data_ready_evidence = match (participant.data, tunnel.as_deref_mut()) {
+            (Some(_), Some(t)) => Some(t.reviewed_worker_channel(participant, scope.coordinator_pin, local)
+                .map_err(Error::Tunnel)?),
+            (None, None) => None,
+            _ => return Err(Error::Binding),
+        };
+        let result = self.publish_ready(scope, participant, receipt.endpoint(), now, runtime_revision,
             super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence,
-            client, socket, route, timeout_ms).await
+            client, socket, route, timeout_ms).await;
+        // A send may already have reached the coordinator. Report loss as
+        // uncertain and fence the local execution, not as remote rollback.
+        if let Some(t) = tunnel {
+            if let Err(error) = t.reviewed_worker_channel(participant, scope.coordinator_pin, local) {
+                let _ = self.request_stop(stop_intent(participant));
+                return Err(Error::Tunnel(error));
+            }
+        }
+        result
     }
 
     pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,
