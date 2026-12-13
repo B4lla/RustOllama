@@ -143,7 +143,7 @@ pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingRe
 pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
-pub use history::{ConversationSummary, HistoryDraft, HistoryMessage, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole};
+pub use history::{ConversationSummary, HistoryDraft, HistoryMessage, ProviderTerminalDraft, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
     CHECK_BATCH_LIMIT, CheckAdmission, CheckCancelReason, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent,

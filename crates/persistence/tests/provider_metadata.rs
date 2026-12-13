@@ -236,6 +236,26 @@ async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
     assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,111).await?,vec![1]);
     assert_eq!(db.append_provider_turn_text(UID,&session,&chat,&k,1,"native",&run,"turn",&response,112).await?,vec![1]);
     assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    db.append_event_if_current(&RunEvent::new(RunEventInput{
+        owner:OwnerId::parse("alice")?,run:run.clone(),correlation:CorrelationId::parse("corr")?,
+        version:Version::V1,sequence:2,created_ms:105,timestamp_ms:113,origin:Origin::Local,state:RunState::Model
+    })?,1,RunState::Queued).await?;
+    let final_id=MessageId::parse("final-response")?;
+    let final_text=[HistoryDraft{id:&final_id,role:MessageRole::Assistant,body:"Final"}];
+    let mut terminal=ProviderTerminalDraft{expected_sequence:1,state:RunState::Completed,native_observed_ms:114,expires_ms:130};
+    assert!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||115).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    terminal.expected_sequence=2;
+    assert!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"foreign",&final_text,terminal,||115).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    let mut samples=0;
+    assert!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||{
+        samples+=1;if samples>=3{130}else{115}
+    }).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
+    assert_eq!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||116).await?,vec![2]);
+    assert!(db.append_provider_terminal(UID,&session,&chat,&k,1,"native",&run,"turn",&final_text,terminal,||117).await.is_err());
+    assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),2);
     db.close().await;Ok(())
 }
 

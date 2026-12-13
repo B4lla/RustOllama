@@ -1,10 +1,20 @@
 //! Offline fixture history. UID must come from the trusted local caller, not a model
 //! or wire request. No provider, IPC, or secret storage is authorized here.
 use crate::{Instance, Result, StoreError};
-use ai_domain::{ConversationId, MessageId, RunId, SessionId};
+use ai_domain::{ConversationId, MessageId, RunId, SessionId, OwnerId, CorrelationId, Origin, RunEvent, RunEventInput, RunState, Version};
 use crate::{ProviderAccountKey, ProviderKind, ProviderSessionState};
 use std::collections::BTreeSet;
 
+/// Metadata of an independently verified native terminal. No provider
+/// authority is granted here. Native interruption maps to Cancelled;
+/// Interrupted remains exclusively the startup recovery classification.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ProviderTerminalDraft{
+    pub expected_sequence:u64,
+    pub state:RunState,
+    pub native_observed_ms:u64,
+    pub expires_ms:u64,
+}
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
 fn valid_title(title: &str) -> bool {
@@ -157,7 +167,7 @@ impl Instance {
         account: &ProviderAccountKey, revision: u64, native: &str,
         entries: &[HistoryDraft<'_>], now: u64,
     ) -> Result<Vec<u64>> {
-        self.append_provider_messages(uid, session, chat, account, revision, native, None, entries, now).await
+        self.append_provider_messages(uid, session, chat, account, revision, native, None, entries, now, None, ||now).await
     }
 
     /// The caller has reviewed completed assistant items and the exact native
@@ -171,13 +181,37 @@ impl Instance {
         if entries.len() > 128 || entries.iter().any(|e| e.role != MessageRole::Assistant) {
             return Err(StoreError::InvalidHistory);
         }
-        self.append_provider_messages(uid, session, chat, account, revision, native, Some((run, turn)), entries, now).await
+        self.append_provider_messages(uid, session, chat, account, revision, native, Some((run, turn)), entries, now, None, ||now).await
+    }
+
+    /// Persist the exact reviewed assistant items and a fenced terminal
+    /// event in ONE transaction. No recovery/unknown outcome, replay,
+    /// partial response or arbitrary client state. The principal must
+    /// already own the run and its actual verified native terminal.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_provider_terminal(
+        &mut self,uid:u32,session:&SessionId,chat:&ConversationId,
+        account:&ProviderAccountKey,revision:u64,native:&str,run:&RunId,turn:&str,
+        entries:&[HistoryDraft<'_>],terminal:ProviderTerminalDraft,
+        mut clock:impl FnMut()->u64,
+    )->Result<Vec<u64>>{
+        let now=clock();
+        if terminal.expected_sequence==0||terminal.native_observed_ms>now
+            ||now>=terminal.expires_ms||terminal.expires_ms-now>120_000
+            ||!matches!(terminal.state,RunState::Completed|RunState::Failed|RunState::Cancelled)
+            ||terminal.state!=RunState::Completed&&!entries.is_empty()
+            ||entries.len()>128||entries.iter().any(|e|e.role!=MessageRole::Assistant){
+            return Err(StoreError::InvalidEvent);
+        }
+        self.append_provider_messages(uid,session,chat,account,revision,native,Some((run,turn)),
+            entries,now,Some(terminal),clock).await
     }
 
     async fn append_provider_messages(
         &mut self, uid: u32, session: &SessionId, chat: &ConversationId,
         account: &ProviderAccountKey, revision: u64, native: &str,
         turn: Option<(&RunId, &str)>, entries: &[HistoryDraft<'_>], now: u64,
+        terminal:Option<ProviderTerminalDraft>,mut clock:impl FnMut()->u64,
     ) -> Result<Vec<u64>> {
         if entries.len() > 1024 { return Err(StoreError::InvalidHistory); }
         let mut ids = BTreeSet::new();
@@ -210,6 +244,28 @@ impl Instance {
                 .fetch_one(&mut *tx).await?;
             if yes != 1 { return Err(StoreError::ProviderTransition); }
         }
+        let mut event=None;
+        let now=if let Some(finish)=terminal{
+            let (run,_)=turn.ok_or(StoreError::InvalidEvent)?;
+            let (owner,_,_,_)=scope.as_ref().ok_or(StoreError::InvalidScope)?;
+            let row:Option<(String,i64,i64,String)>=sqlx::query_as(
+                "SELECT correlation_id,created_ms,last_seq,state FROM run WHERE owner_id=? AND run_id=?")
+                .bind(owner).bind(run.as_str()).fetch_optional(&mut *tx).await?;
+            let (correlation,created,seq,state)=row.ok_or(StoreError::InvalidEvent)?;
+            // This bridge handles the model-owned terminal only. An
+            // unresolved tool/approval requires the owning state machine.
+            if state!="model"||unsigned(seq)?!=finish.expected_sequence{return Err(StoreError::InvalidEvent);}
+            let at=crate::events::guarded_clock_in_tx(&mut tx,||Ok(clock())).await?;
+            if at<now||at<finish.native_observed_ms||at>=finish.expires_ms{return Err(StoreError::InvalidEvent);}
+            let seq=finish.expected_sequence.checked_add(1).ok_or(StoreError::IntegerRange)?;
+            event=Some(RunEvent::new(RunEventInput{
+                owner:OwnerId::parse(owner).map_err(|_|StoreError::Integrity)?,
+                run:run.clone(),correlation:CorrelationId::parse(&correlation).map_err(|_|StoreError::Integrity)?,
+                version:Version::V1,sequence:seq,created_ms:unsigned(created)?,timestamp_ms:at,
+                origin:Origin::ExternalProvider,state:finish.state,
+            }).map_err(|_|StoreError::InvalidEvent)?);
+            at
+        }else{now};
         let mut sequences = Vec::with_capacity(entries.len());
         for entry in entries {
             let seq = append_on(&mut tx, uid, chat, entry.id, entry.role, entry.body, now).await?;
@@ -217,6 +273,15 @@ impl Instance {
                 return Err(StoreError::InvalidHistory);
             }
             sequences.push(seq);
+        }
+        if let Some(event)=event.as_ref(){
+            let finish=terminal.ok_or(StoreError::InvalidEvent)?;
+            let at=clock();
+            if at<now||at>=finish.expires_ms{return Err(StoreError::InvalidEvent);}
+            Instance::append_event_in_transaction(&mut tx,event,None,
+                Some((finish.expected_sequence,RunState::Model))).await?;
+            let after=clock();
+            if after<at||after>=finish.expires_ms{return Err(StoreError::InvalidEvent);}
         }
         tx.commit().await?;
         Ok(sequences)

@@ -368,7 +368,7 @@ impl Instance {
         Ok(())
     }
 
-    async fn append_event_in_transaction(
+    pub(crate) async fn append_event_in_transaction(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         event: &RunEvent,
         binding: Option<(u32, &SessionId)>,

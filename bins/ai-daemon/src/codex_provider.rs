@@ -1,8 +1,8 @@
 //! F01/F13 host service for live Codex observations and explicit quota refresh.
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
-use ai_domain::{EvidenceId, MessageId, Observation, RunId, SessionId};
-use ai_persistence::{BillingKind, CapabilityRecord, HistoryDraft, Instance, MessageRole, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
+use ai_domain::{EvidenceId, MessageId, Observation, RunId, RunState, SessionId};
+use ai_persistence::{BillingKind, CapabilityRecord, HistoryDraft, Instance, MessageRole, ProviderAccountKey, ProviderKind, ProviderSessionState, ProviderTerminalDraft, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
 use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage, TextRoute, RetainedRoute}};
@@ -488,6 +488,105 @@ pub async fn persist_completed_text<A: Authority, S: AnchorStore>(
     if final_now < at || final_now >= review.expires_ms { return Err(Error::ReconciliationRequired); }
     Ok(ImportedHistory { messages: sequences.len(), omitted: fresh.omitted_public_text(),
         last_sequence: sequences.last().copied() })
+}
+
+/// Frozen metadata/response review of the exact native terminal. The
+/// trusted host chooses whether to retain final reviewed text. A failure
+/// or cancellation never stores partial previews as completed messages.
+pub struct TerminalPlan{
+    expected:ExpectedBinding,route:TextRoute,turn:pg::codex::NativeTurnRef,
+    state:RunState,observed_ms:u64,expected_sequence:u64,
+    store_text:bool,text_digest:Option<[u8;32]>,digest:[u8;32],created_ms:u64,expires_ms:u64,
+}
+impl TerminalPlan{
+    pub fn digest(&self)->[u8;32]{self.digest}
+    pub fn expires_ms(&self)->u64{self.expires_ms}
+    pub fn state(&self)->RunState{self.state}
+    pub fn stores_text(&self)->bool{self.store_text}
+}
+fn terminal_state(outcome:pg::codex::Outcome)->Result<RunState,Error>{
+    match outcome{
+        pg::codex::Outcome::Completed=>Ok(RunState::Completed),
+        pg::codex::Outcome::Failed=>Ok(RunState::Failed),
+        pg::codex::Outcome::Interrupted=>Ok(RunState::Cancelled),
+        pg::codex::Outcome::Unknown=>Err(Error::ReconciliationRequired),
+    }
+}
+/// Review the actual decoded terminal and bind the local storage choice.
+pub async fn prepare_terminal<A:Authority,S:AnchorStore>(
+    db:&mut Instance,uid:u32,expected:&ExpectedBinding,run:&mut ActiveRun<'_,A,S>,
+    decoder:&Decoder,expected_sequence:u64,store_text:bool,nonce:[u8;32],
+    mut clock:impl FnMut()->u64,
+)->Result<TerminalPlan,Error>{
+    if expected_sequence==0||nonce==[0;32]{return Err(Error::Binding);}
+    let live=resolve(db,uid,expected,run,decoder,&mut clock,true).await?;
+    let receipt=live.receipt().ok_or(Error::Busy)?;
+    let (outcome,observed_ms)=receipt.terminal().ok_or(Error::Busy)?;
+    let state=terminal_state(outcome)?;
+    if store_text&&state!=RunState::Completed{return Err(Error::Binding);}
+    let text_digest=if store_text{Some(completed_digest(&live)?)}else{None};
+    let now=clock();
+    let route=live.route().clone();
+    let expires_ms=now.checked_add(60_000).ok_or(Error::Binding)?
+        .min(route.lease().deadline_ms).min(route.account().valid_until_ms)
+        .min(route.negotiated().valid_until_ms);
+    if observed_ms>now||now>=expires_ms{return Err(Error::Binding);}
+    let mut h=Sha256::new();h.update(b"rustollama/f01/native-terminal/v1");h.update(nonce);
+    for id in [expected.session.as_str(),expected.run.as_str(),expected.account.id.as_str(),
+        route.native().as_str(),receipt.turn().as_str(),route.connection().as_str()]{
+        h.update((id.len() as u64).to_le_bytes());h.update(id.as_bytes());
+    }
+    for n in [expected.account.epoch,expected_sequence,expected.capability_revision,
+        expected.runtime_generation,observed_ms,now,expires_ms]{h.update(n.to_le_bytes());}
+    h.update(expected.capability_hash);h.update(expected.profile_root);
+    h.update(route.lease().worker.epoch);h.update(route.lease().worker.id.to_le_bytes());
+    h.update([match state{RunState::Completed=>1,RunState::Failed=>2,RunState::Cancelled=>3,_=>0},
+        u8::from(store_text)]);
+    if let Some(d)=text_digest{h.update(d);}
+    Ok(TerminalPlan{expected:expected.clone(),route,turn:receipt.turn().clone(),state,
+        observed_ms,expected_sequence,store_text,text_digest,digest:h.finalize().into(),
+        created_ms:now,expires_ms})
+}
+/// Single transaction for completed text and canonical terminal, after
+/// exact native receipt persistence. Uncertain writes require reconciliation.
+pub async fn persist_terminal<A:Authority,S:AnchorStore>(
+    db:&mut Instance,uid:u32,plan:TerminalPlan,confirmation:PromptConfirmation,
+    run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,mut clock:impl FnMut()->u64,
+)->Result<ImportedHistory,Error>{
+    let now=clock();
+    if !prompt_confirmation_valid(plan.digest,plan.created_ms,plan.expires_ms,now,&confirmation){
+        return Err(Error::Binding);
+    }
+    let live=resolve(db,uid,&plan.expected,run,decoder,&mut clock,true).await?;
+    let matches=|l:&LiveUsage|->Result<bool,Error>{
+        let r=l.receipt().ok_or(Error::Binding)?;
+        let (o,at)=r.terminal().ok_or(Error::Binding)?;
+        Ok(l.route()==&plan.route&&r.turn()==&plan.turn&&at==plan.observed_ms
+            &&terminal_state(o)?==plan.state
+            &&(!plan.store_text||Some(completed_digest(l)?)==plan.text_digest))
+    };
+    if !matches(&live)?{return Err(Error::Binding);}
+    persist_receipt(db,uid,&plan.expected,run,decoder,&live,&mut clock).await
+        .map_err(|_|Error::ReconciliationRequired)?;
+    let at=clock();
+    let fresh=run.review_live_usage(at,decoder)?;
+    if at<now||at>=plan.expires_ms||!matches(&fresh)?{return Err(Error::Binding);}
+    let entries:Vec<_>=if plan.store_text{
+        fresh.public_text().iter().map(|m|HistoryDraft{id:m.id(),role:MessageRole::Assistant,body:m.body()}).collect()
+    }else{Vec::new()};
+    let terminal=ProviderTerminalDraft{expected_sequence:plan.expected_sequence,state:plan.state,
+        native_observed_ms:plan.observed_ms,expires_ms:plan.expires_ms};
+    let sequences=tokio::time::timeout(std::time::Duration::from_millis(plan.expires_ms-at),
+        db.append_provider_terminal(uid,&plan.expected.session,
+            &plan.route.binding().selection().scope.conversation,&plan.expected.account,
+            plan.expected.capability_revision,plan.route.native().as_str(),&plan.expected.run,
+            plan.turn.as_str(),&entries,terminal,&mut clock)).await
+        .map_err(|_|Error::ReconciliationRequired)?
+        .map_err(|_|Error::ReconciliationRequired)?;
+    let after=clock();
+    if after<at||after>=plan.expires_ms{return Err(Error::ReconciliationRequired);}
+    Ok(ImportedHistory{messages:sequences.len(),omitted:fresh.omitted_public_text(),
+        last_sequence:sequences.last().copied()})
 }
 
 /// Metadata receipt for an explicitly reviewed local history copy.
