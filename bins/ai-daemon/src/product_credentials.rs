@@ -144,9 +144,9 @@ fn configuration_valid(installation:Hash,witness:&str,vault:&str,confirmed:bool)
     confirmed&&installation!=[0;32]&&!witness.trim().is_empty()&&!vault.trim().is_empty()&&witness!=vault
 }
 /// Explicit daemon entrypoint. Startup commands change startup journals.
-    /// Serve retains the same lease and exposes only read-only metadata.
-    /// Never accept credentials or provider secrets here.
-pub const CLI_HELP:&str="\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+/// Serve retains the same lease and exposes only read-only metadata.
+/// Never accept credentials or provider secrets here.
+pub const CLI_HELP:&str="\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum StartupAction{Reopen,Provision,Serve}
 fn installation_hex(raw:&str)->Option<Hash>{
@@ -166,6 +166,18 @@ fn cli_error()->std::io::Error{std::io::Error::other("product credential startup
 pub async fn run_cli(args:&[std::ffi::OsString])->Result<bool,std::io::Error>{
     if !args.first().is_some_and(|a|a=="product-credentials"){return Ok(false);}
     if args.len()==2&&args[1]=="--help"{print!("{CLI_HELP}");return Ok(true);}
+    if args.get(1).is_some_and(|a|a=="recover-socket"){
+        let [_,_,dir,confirm]=args else{return Err(cli_error());};
+        if confirm!="--confirm"{return Err(cli_error());}
+        let dir=linux::checked_directory(Path::new(dir)).map_err(|_|cli_error())?;
+        let instance=Instance::open(&dir).await.map_err(|_|cli_error())?;
+        let uid=linux::local_uid().map_err(|_|cli_error())?;
+        if instance.local_owner_id(uid).await.map_err(|_|cli_error())?.is_none(){return Err(cli_error());}
+        let removed=linux::remove_abandoned_product_credentials_socket(&dir).await.map_err(|_|cli_error())?;
+        instance.close().await;
+        println!("credential_inventory_socket_removed={removed}");
+        return Ok(true);
+    }
     if args.get(1).is_some_and(|a|a=="status"||a=="accounts"){
         return inventory_cli(args).await;
     }
