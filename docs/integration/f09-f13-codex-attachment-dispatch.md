@@ -9,3 +9,26 @@ Source: integration/product-f24-f20 at 931e1c106d6a22ace6717e2dc1125fc11e754b31.
 Remaining development: wire trusted destination/ACL resolution to the actual F01/F18 authority in daemon, hold authority across physical dispatch, native UI full-preview confirmation and attachment picker, durable receipts, raw image modalities, Claude SDK/terminal separation. The bridge is a library integration, not yet reachable from the graphical composer. No actual provider call was made.
 
 Validation (not run): cargo test -p ai-context-engine --features export-lab --lib; cargo test -p ai-provider-gateway --lib; cargo check -p ai-context-engine --features export-lab. Existing integration lockfile/SHA256SUMS reconciliation remains pending.
+
+## Canonical composer and multimedia preparation
+
+The daemon now prepares an exact persisted user-message receipt using the
+canonical selected-message reader. The frozen preview binds the account
+epoch, capability, runtime generation, route, prompt, message ID/sequence
+and short deadline. Only explicit confirmation of that digest, a fresh
+canonical session and exact unchanged message/route can reach the existing
+pinned text turn; no auto-send on storage and no retry on uncertainty.
+Known quota denial blocks; absent quota or context is not treated as zero.
+No IPC/UI connection, tokenizer or occupied-context inference is introduced.
+
+The image-lab/export-lab combination adds a metadata-free PNG candidate
+from an authorized decoded image (max edge 512, explicit downscale consent,
+128 KiB). The ordered preview supports up to four images and 128 KiB
+total, with exact source/derivative bytes, original lease, prompt, model
+and destination binding. It requires verified image capability and native
+subscription routing. A changed image, grant, route or expired review
+invalidates it. The exact pinned upstream image input schema was not
+retrievable; therefore the preview explicitly reports transport unavailable
+and cannot issue an upload/turn or grant. A future adapter must verify the
+wire schema and acquire separate network approval. No raw image, path,
+base64 placeholder or silent OCR conversion is sent.

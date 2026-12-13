@@ -1,11 +1,11 @@
 //! F01/F13 host service for live Codex observations and explicit quota refresh.
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
-use ai_domain::{EvidenceId, Observation, RunId, SessionId};
+use ai_domain::{EvidenceId, MessageId, Observation, RunId, SessionId};
 use ai_persistence::{BillingKind, CapabilityRecord, HistoryDraft, Instance, MessageRole, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
-use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage}};
+use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage, TextRoute}};
 use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ impl From<RunError> for Error {
 /// Must originate from the trusted owner that established the canonical
 /// session/run mapping and broker account epoch, not from an IPC request.
 /// The account name alone cannot prove a particular credential epoch.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExpectedBinding {
     pub session: SessionId,
     pub run: RunId,
@@ -208,6 +209,109 @@ pub async fn bind_session<A: Authority, S: AnchorStore>(
     db.bind_provider_session(uid, &expected.session, &expected.account,
         expected.capability_revision, route.native().as_str(), now).await?;
     Ok(())
+}
+
+/// Frozen exact text already written by the canonical composer. No
+/// implicit sending on history append, and no retry on uncertain I/O.
+pub struct SavedPrompt {
+    expected: ExpectedBinding,
+    route: TextRoute,
+    id: MessageId,
+    sequence: u64,
+    body: String,
+    digest: [u8;32],
+    created_ms: u64,
+    expires_ms: u64,
+}
+impl SavedPrompt {
+    pub fn preview(&self)->&str{&self.body}
+    pub fn message_id(&self)->&MessageId{&self.id}
+    pub fn sequence(&self)->u64{self.sequence}
+    pub fn digest(&self)->[u8;32]{self.digest}
+    pub fn expires_ms(&self)->u64{self.expires_ms}
+}
+/// A host-generated confirmation after displaying the full text and
+/// destination. No IPC deserializer, token, or generic execution grant.
+pub struct PromptConfirmation{
+    pub digest:[u8;32],
+    pub confirmed:bool,
+    pub reviewed_ms:u64,
+}
+fn prompt_digest(expected:&ExpectedBinding,route:&TextRoute,id:&MessageId,sequence:u64,
+    text:&str,created:u64,expires:u64,nonce:[u8;32])->[u8;32]{
+    let mut h=Sha256::new();
+    h.update(b"rustollama/f01/saved-codex-prompt/v1");
+    fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
+    for s in [expected.session.as_str(),expected.run.as_str(),expected.account.id.as_str(),
+        route.connection().as_str(),route.native().as_str(),route.binding().selection().model.as_str(),
+        expected.negotiation.as_str(),id.as_str(),text]{field(&mut h,s.as_bytes());}
+    for v in [sequence,expected.account.epoch,expected.capability_revision,expected.runtime_generation,
+        route.lease().deadline_ms,created,expires]{h.update(v.to_le_bytes());}
+    h.update(expected.capability_hash);h.update(expected.profile_root);h.update(route.release());
+    h.update(route.segment().policy_revision);h.update(route.segment().workspace_revision);
+    h.update(route.segment().history);h.update([u8::from(route.auto_compaction())]);
+    h.update(nonce);h.finalize().into()
+}
+fn prompt_allowed(usage:&LiveUsage)->bool{
+    usage.phase==Phase::ThreadReady&&usage.receipt().is_none()
+        &&!usage.quota.as_ref().is_some_and(|q|q.ordinary_usage_allowed==Some(false))
+}
+/// Select a canonical user-message receipt, not a raw client body. Quota
+/// denial is respected; unknown quota/context never becomes a token estimate.
+pub async fn prepare_saved_prompt<A:Authority,S:AnchorStore>(
+    db:&mut Instance,uid:u32,expected:&ExpectedBinding,run:&mut ActiveRun<'_,A,S>,
+    decoder:&Decoder,id:&MessageId,sequence:u64,nonce:[u8;32],mut clock:impl FnMut()->u64,
+)->Result<SavedPrompt,Error>{
+    if nonce==[0;32]{return Err(Error::Binding);}
+    let usage=resolve(db,uid,expected,run,decoder,&mut clock,true).await?;
+    if !prompt_allowed(&usage){return Err(Error::Busy);}
+    let route=run.review_text_route(clock(),decoder)?;
+    if &route!=usage.route(){return Err(Error::Binding);}
+    let max=pg::codex::wire_v2::requests::MAX_TEXT_BYTES;
+    let chat=&route.binding().selection().scope.conversation;
+    let saved=db.read_selected_message(uid,chat,sequence,max).await?;
+    let now=clock();
+    let fresh=resolve(db,uid,expected,run,decoder,&mut clock,true).await?;
+    if fresh.route()!=&route||!prompt_allowed(&fresh)||saved.id!=*id
+        ||saved.sequence!=sequence||saved.role!=MessageRole::User||saved.created_ms>now{
+        return Err(Error::Binding);
+    }
+    pg::codex::wire_v2::requests::validate_text(&saved.body).map_err(|_|Error::Binding)?;
+    let expires=now.checked_add(120_000).ok_or(Error::Binding)?
+        .min(route.lease().deadline_ms).min(route.account().valid_until_ms)
+        .min(route.negotiated().valid_until_ms);
+    if clock()>=expires{return Err(Error::Binding);}
+    let digest=prompt_digest(expected,&route,id,sequence,&saved.body,now,expires,nonce);
+    Ok(SavedPrompt{expected:expected.clone(),route,id:id.clone(),sequence,body:saved.body,
+        digest,created_ms:now,expires_ms:expires})
+}
+/// Consume the frozen review, re-read the exact receipt and revalidate the
+/// physical route immediately before the single pinned turn write.
+pub async fn send_saved_prompt<A:Authority,S:AnchorStore>(
+    db:&mut Instance,uid:u32,plan:SavedPrompt,confirmation:PromptConfirmation,
+    run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,timeout_ms:u64,mut clock:impl FnMut()->u64,
+)->Result<Ticket,Error>{
+    let now=clock();
+    if !confirmation.confirmed||confirmation.digest!=plan.digest
+        ||confirmation.reviewed_ms<plan.created_ms||confirmation.reviewed_ms>now||now>=plan.expires_ms{
+        return Err(Error::Binding);
+    }
+    let usage=resolve(db,uid,&plan.expected,run,decoder,&mut clock,true).await?;
+    if usage.route()!=&plan.route||!prompt_allowed(&usage){return Err(Error::Binding);}
+    let chat=&plan.route.binding().selection().scope.conversation;
+    let saved=db.read_selected_message(uid,chat,plan.sequence,
+        pg::codex::wire_v2::requests::MAX_TEXT_BYTES).await?;
+    if saved.id!=plan.id||saved.role!=MessageRole::User||saved.body!=plan.body{
+        return Err(Error::Binding);
+    }
+    let fresh=resolve(db,uid,&plan.expected,run,decoder,&mut clock,true).await?;
+    let now=clock();
+    if now>=plan.expires_ms||fresh.route()!=&plan.route||!prompt_allowed(&fresh)
+        ||run.review_text_route(now,decoder)?!=plan.route{return Err(Error::Binding);}
+    let budget=timeout_ms.min(plan.expires_ms-now);
+    if budget==0{return Err(Error::Binding);}
+    run.send_reviewed_text(&plan.route,&plan.body,decoder,budget,clock).await
+        .map_err(|_|Error::ReconciliationRequired)
 }
 
 /// Persist an acknowledged turn from the pinned decoder. Receipt survives
