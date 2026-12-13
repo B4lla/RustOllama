@@ -238,3 +238,42 @@ async fn completed_assistant_text_requires_exact_turn_receipt() -> TestResult {
     assert_eq!(db.read_messages(UID,&chat,0,16).await?.len(),1);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn stale_session_capability_cannot_admit_new_turn_even_with_latest_revision()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    assert_eq!(db.provider_account(UID,&k).await?.ok_or(StoreError::Integrity)?.provider,ProviderKind::Codex);
+    assert!(db.provider_account(UID,&ProviderAccountKey{id:k.id.clone(),epoch:2}).await?.is_none());
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&s,&k,1,"thread",107).await?;
+    db.append_provider_capability(UID,&k,1,&capability(),108).await?;
+    assert!(db.bind_provider_turn(UID,&s,&r,&k,1,"turn",109).await.is_err());
+    assert!(db.bind_provider_turn(UID,&s,&r,&k,2,"turn",109).await.is_err());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn usage_batch_is_atomic_exactly_replayable_and_not_aggregated()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&s,&k,1,"thread",107).await?;
+    db.bind_provider_turn(UID,&s,&r,&k,1,"turn",108).await?;
+    let batch=[UsageDraft{metric:UsageMetric::Input,observation:TokenObservation::Measured(0),evidence_ref:"one".into()},
+        UsageDraft{metric:UsageMetric::Output,observation:TokenObservation::Unknown,evidence_ref:"one".into()}];
+    let mut invalid=batch.clone();invalid[1].observation=TokenObservation::Measured(u64::MAX);
+    assert!(db.append_provider_usage_batch(UID,&s,&r,0,&invalid,109).await.is_err());
+    assert!(db.list_provider_usage(UID,&s,&r,0,16).await?.records.is_empty());
+    assert_eq!(db.append_provider_usage_batch(UID,&s,&r,0,&batch,109).await?,2);
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.append_provider_usage_batch(UID,&s,&r,0,&batch,109).await?,2);
+    assert!(db.append_provider_usage_batch(UID,&s,&r,2,&batch,110).await.is_err());
+    assert!(db.append_provider_usage_batch(UID,&s,&r,0,&batch,110).await.is_err());
+    assert!(db.append_provider_usage_batch(UID,&SessionId::parse("other")?,&r,0,&batch,109).await.is_err());
+    let rows=db.list_provider_usage(UID,&s,&r,0,16).await?.records;
+    assert_eq!(rows.len(),2);assert_eq!(rows[0].observation,TokenObservation::Measured(0));
+    assert_eq!(rows[1].observation,TokenObservation::Unknown);
+    db.close().await;Ok(())
+}
