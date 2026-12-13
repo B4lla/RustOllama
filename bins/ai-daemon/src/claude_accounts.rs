@@ -31,6 +31,23 @@ async fn broker_check<B:OsStore>(broker:&mut host::Service<B>,account:&AccountKe
     if inventory.revoked||!inventory.available||broker.dispatch_held(){return Err(Error::Review);}
     Ok(())
 }
+/// Keep the original format pinned for pre-existing registrations. New
+/// registrations use the shared native proof. No upgrade or fallback after
+/// the service captures one format.
+enum Registration{Native([u8;32]),Legacy(ProviderAccountDraft)}
+async fn registration<A:Authority>(db:&Instance,uid:u32,selection:&Selection<A>,
+    saved:&ai_persistence::ProviderAccountSummary)->Result<Registration,Error>{
+    if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
+        ||saved.revoked_ms.is_some(){return Err(Error::Review);}
+    let proof=selection.observation_pin().native_account_proof().map_err(|_|Error::Review)?;
+    if db.match_native_provider_account(uid,&saved.key,ProviderKind::Claude,proof).await?
+        .as_ref()==Some(saved){return Ok(Registration::Native(proof));}
+    let d=draft(selection);
+    if db.matches_provider_registration(uid,&saved.key,&d,saved.bound_ms).await?{
+        return Ok(Registration::Legacy(d));
+    }
+    Err(Error::Review)
+}
 /// Pinned canonical metadata for a single registered service. All fields
 /// are private; no client-supplied account/registration substitution.
 pub(crate) struct RegisteredBinding{
@@ -38,20 +55,52 @@ pub(crate) struct RegisteredBinding{
     session:SessionId,
     account:AccountKey,
     scope:Scope,
-    draft:ProviderAccountDraft,
+    registration:Registration,
     bound_ms:u64,
     pin:ai_provider_gateway::claude::manual::authorization::Pin,
 }
 impl RegisteredBinding{
     pub(crate) fn pin(&self)->&ai_provider_gateway::claude::manual::authorization::Pin{&self.pin}
     pub(crate) fn session(&self)->&SessionId{&self.session}
+    /// Active revocation uses the already pinned account, never an arbitrary
+    /// requested ID. Caller has closed admission before this operation.
+    pub(crate) async fn revoke<B:OsStore>(&self,db:&mut Instance,
+        broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
+        let k=key(&self.account);
+        let saved=db.provider_account(self.uid,&k).await?.ok_or(Error::Review)?;
+        if saved.bound_ms!=self.bound_ms||saved.bound_ms>now||saved.provider!=ProviderKind::Claude
+            ||saved.billing!=BillingKind::Subscription{return Err(Error::Review);}
+        let matches=match &self.registration{
+            Registration::Native(proof)=>db.match_native_provider_account(self.uid,&k,ProviderKind::Claude,*proof).await?
+                .as_ref()==Some(&saved),
+            Registration::Legacy(d)=>saved.revoked_ms.is_none()
+                &&db.matches_provider_registration(self.uid,&k,d,self.bound_ms).await?,
+        };
+        if !matches{return Err(Error::ReconciliationRequired);}
+        if saved.revoked_ms.is_none(){
+            db.revoke_provider_account(self.uid,&k,now).await.map_err(|_|Error::ReconciliationRequired)?;
+        }
+        let inventory=broker.account_inventory(now,&self.account,0).await.map_err(|_|Error::ReconciliationRequired)?;
+        if !inventory.revoked{
+            // The stop requests belong to the central broker owner. A
+            // nonempty set is unresolved, never silently acknowledged here.
+            let stops=broker.revoke_account(now,&self.account).await.map_err(|_|Error::ReconciliationRequired)?;
+            if !stops.is_empty(){return Err(Error::ReconciliationRequired);}
+        }
+        let after=broker.account_inventory(now,&self.account,0).await.map_err(|_|Error::ReconciliationRequired)?;
+        if !after.revoked||!after.available||broker.dispatch_held(){return Err(Error::ReconciliationRequired);}
+        Ok(())
+    }
     pub(crate) async fn verify<B:OsStore>(&self,db:&Instance,
         broker:&mut host::Service<B>,now:u64)->Result<(),Error>{
         scoped(db,self.uid,&self.session,&self.scope).await?;
-        if self.bound_ms>now || !db.matches_provider_registration(self.uid,&key(&self.account),
-            &self.draft,self.bound_ms).await?{
-            return Err(Error::Review);
-        }
+        let account=key(&self.account);
+        let matches=match &self.registration{
+            Registration::Native(proof)=>db.match_native_provider_account(self.uid,&account,ProviderKind::Claude,*proof).await?
+                .is_some_and(|s|s.bound_ms==self.bound_ms&&s.revoked_ms.is_none()),
+            Registration::Legacy(d)=>db.matches_provider_registration(self.uid,&account,d,self.bound_ms).await?,
+        };
+        if self.bound_ms>now||!matches{return Err(Error::Review);}
         broker_check(broker,&self.account,now).await
     }
 }
@@ -99,9 +148,11 @@ pub async fn register<A:Authority,B:OsStore>(
     let before=selection.revalidate(||Ok(clock()))?;
     broker_check(broker,selection.account(),before).await?;
     let now=selection.revalidate(||Ok(clock()))?;
-    let d=draft(selection);
-    let account=db.record_provider_account(uid,&d,0,now).await?;
-    if account.epoch!=1||!db.matches_provider_registration(uid,&account,&d,now).await?{
+    let proof=selection.observation_pin().native_account_proof().map_err(|_|Error::Review)?;
+    let account=db.record_native_provider_account(uid,selection.account().account.as_str(),
+        ProviderKind::Claude,0,proof,now).await?;
+    if account.epoch!=1||db.match_native_provider_account(uid,&account,ProviderKind::Claude,proof).await?
+        .is_none_or(|s|s.revoked_ms.is_some()||s.bound_ms>now){
         return Err(Error::ReconciliationRequired);
     }
     if selection.revalidate(||Ok(clock())).is_err(){return Err(Error::ReconciliationRequired);}
@@ -120,8 +171,7 @@ pub async fn select_registered<A:Authority,B:OsStore>(
     let saved=db.provider_account(uid,&account).await?.ok_or(Error::Review)?;
     if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
         ||saved.revoked_ms.is_some()||saved.bound_ms>before{return Err(Error::Review);}
-    let d=draft(&selection);
-    if !db.matches_provider_registration(uid,&account,&d,saved.bound_ms).await?{return Err(Error::Review);}
+    registration(db,uid,&selection,&saved).await?;
     broker_check(broker,selection.account(),before).await?;
     selection.revalidate(||Ok(clock()))?;
     Ok(selection)
@@ -133,13 +183,8 @@ pub(crate) async fn registered_binding<A:Authority>(db:&Instance,uid:u32,session
     scoped(db,uid,session,selection.scope()).await?;
     let account=selection.account().clone();
     let saved=db.provider_account(uid,&key(&account)).await?.ok_or(Error::Review)?;
-    let draft=draft(selection);
-    if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
-        ||saved.revoked_ms.is_some()||!db.matches_provider_registration(uid,&key(&account),
-            &draft,saved.bound_ms).await?{
-        return Err(Error::Review);
-    }
-    Ok(RegisteredBinding{uid,session:session.clone(),account,scope:selection.scope().clone(),draft,
+    let registration=registration(db,uid,selection,&saved).await?;
+    Ok(RegisteredBinding{uid,session:session.clone(),account,scope:selection.scope().clone(),registration,
         bound_ms:saved.bound_ms,pin:selection.observation_pin()})
 }
 

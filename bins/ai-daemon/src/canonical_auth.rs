@@ -43,9 +43,7 @@ fn codex_proof(key:&AccountKey,v:&View,generation:u64)->Result<[u8;32]>{
     Ok(h.finalize().into())
 }
 fn claude_proof(o:&AccountObservation)->Result<[u8;32]>{
-    let mut h=account_digest(&o.verified.account.key,"claude",o.generation)?;
-    field(&mut h,o.login_binding.as_str().as_bytes());
-    Ok(h.finalize().into())
+    Ok(ai_provider_gateway::claude::manual::authorization::native_account_proof(o)?)
 }
 async fn owner(db:&Instance,key:&AccountKey)->Result<u32>{
     let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Mismatch)?;

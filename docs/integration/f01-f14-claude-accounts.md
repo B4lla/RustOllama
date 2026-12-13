@@ -123,3 +123,18 @@ rechecked; this is a read-only settings projection, not an entitlement
 or execution grant. No usage receipt is fabricated in F01: reviewed
 native account windows/context do not represent measured run-level
 tokens in schema v22. Tests are written but not executed.
+
+## Unified canonical registration and service
+
+New Claude registrations use the same domain-separated native proof
+as canonical_auth in #30. Existing exact legacy declarations can be
+read without rewriting them; the service pins one format and never
+falls back during execution. The canonical service now delegates to
+RegisteredService, requires the logical session and shared F18 broker,
+and no longer exposes a mutable unguarded Service. Its source API
+changes accordingly. The legacy laboratory open remains explicitly
+separate. Active revocation closes admission before fencing the
+pinned F01/F18 account; uncertain writes or outstanding stop requests
+retain the owner for reconciliation. The local-account epoch remains
+one until permanent-ID revocation policy is redesigned. Codex staged
+registration still needs a separate activation reconciliation.
