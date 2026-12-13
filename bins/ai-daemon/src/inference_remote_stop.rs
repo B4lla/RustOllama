@@ -105,6 +105,24 @@ impl RemoteStops {
         Ok(())
     }
 
+    fn challenge_used(&self, challenge: Hash) -> Result<bool, Error> {
+        if self.receipt_challenges.contains(&challenge) { return Ok(true); }
+        match &self.store {
+            Some(store) => store.challenge_used(challenge).map_err(Error::Storage),
+            None => Ok(false),
+        }
+    }
+
+    fn consume_challenge(&mut self, challenge: Hash) -> Result<(), Error> {
+        if challenge == [0;32] || self.challenge_used(challenge)? { return Err(Error::Binding); }
+        if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
+        if let Some(store) = &mut self.store {
+            store.remember_challenge(challenge).map_err(Error::Storage)?;
+        }
+        self.receipt_challenges.insert(challenge);
+        Ok(())
+    }
+
     fn owns_fence(&self, intent: Intent) -> bool {
         let Intent::Stop { fence, .. } = intent else { return false; };
         self.entries.iter().any(|e| matches!(e.intent, Intent::Stop { fence: expected, .. } if expected == fence))
@@ -128,7 +146,7 @@ impl RemoteStops {
         // but never on a different epoch or a fully revoked identity.
         if identity.pin != entry.pin || identity.epoch != fence.peer_epoch
             || !matches!(identity.state, State::Active | State::Suspended | State::Revoking)
-            || challenge == [0; 32]
+            || challenge == [0; 32] || self.challenge_used(challenge)?
         {
             return Err(Error::Binding);
         }
@@ -142,7 +160,7 @@ impl RemoteStops {
     /// participant on a currently verified active pairing epoch.
     pub fn ready_scope(&self, registry: &Registry, participant: Participant, challenge: Hash, now: u64)
         -> Result<Scope, Error> {
-        if now >= participant.expires_at || challenge == [0;32] || self.receipt_challenges.contains(&challenge)
+        if now >= participant.expires_at || challenge == [0;32] || self.challenge_used(challenge)?
             || self.store.as_ref().is_none_or(|s| !s.matches(registry.installation(), registry.coordinator_pin()))
         { return Err(Error::Binding); }
         let intent = stop_intent(participant);
@@ -174,7 +192,7 @@ impl RemoteStops {
             .map_err(Error::Pairing)?.min(participant.expires_at);
         let remaining = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Binding)?;
         if timeout_ms == 0 || timeout_ms > 10_000 { return Err(Error::Binding); }
-        self.receipt_challenges.insert(challenge);
+        self.consume_challenge(challenge)?;
         let evidence = server.receive_inference_ready(socket, route, scope, timeout_ms.min(remaining))
             .await.map_err(Error::Wire)?;
         let now = clock.now().map_err(|e| Error::Lifecycle(inference_transport::Error::Monitor(e)))?;
@@ -213,7 +231,7 @@ impl RemoteStops {
             (None, None) => None,
             _ => return Err(Error::Binding),
         };
-        self.receipt_challenges.insert(challenge);
+        self.consume_challenge(challenge)?;
         let mut failure = None;
         let result = server.commit_inference_ready(socket, route, scope, timeout_ms.min(remaining), |evidence| {
             let commit = (|| -> Result<(), Error> {
@@ -261,7 +279,7 @@ impl RemoteStops {
         let Intent::Stop { fence, .. } = intent else { return Err(Error::Binding); };
         if identity.pin != entry.pin || identity.epoch != fence.peer_epoch
             || !matches!(identity.state, State::Active | State::Suspended | State::Revoking)
-            || challenge == [0; 32] || self.receipt_challenges.contains(&challenge)
+            || challenge == [0; 32] || self.challenge_used(challenge)?
         {
             return Err(Error::Binding);
         }
@@ -276,7 +294,7 @@ impl RemoteStops {
         let scope = self.absence_scope(registry, intent, challenge)?;
         if self.receipt_challenges.len() >= MAX_RECEIPT_CHALLENGES { return Err(Error::Capacity); }
         // Consume before await; never reuse an ambiguous network attempt.
-        self.receipt_challenges.insert(challenge);
+        self.consume_challenge(challenge)?;
         let evidence = server.receive_inference_absence(socket, route, scope, timeout_ms)
             .await.map_err(Error::Wire)?;
         ai_node_agent::inference_stop::absence_from_evidence(intent, evidence).map_err(Error::Wire)
@@ -315,6 +333,7 @@ impl RemoteStops {
         server: &Server, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
         let scope = self.scope(registry, intent, challenge)?;
+        self.consume_challenge(challenge)?;
         server.send_inference_stop(socket, route, scope, timeout_ms).await.map_err(Error::Wire)?;
         let entry = self.entries.iter_mut().find(|e| e.intent == intent).ok_or(Error::Binding)?;
         entry.acknowledged = true;

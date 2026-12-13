@@ -29,7 +29,7 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase { LaunchUncertain, AwaitingReadiness, Running, Stopping, ProcessClosed }
+pub enum Phase { LaunchUncertain, AwaitingReadiness, AwaitingCommit, Running, Stopping, ProcessClosed }
 
 /// A trusted launch adapter may claim Started only when containment was
 /// established BEFORE execution and no asynchronous launch remains pending.
@@ -298,7 +298,7 @@ impl Worker {
                 None => false,
             };
             if child_exited || now >= active.participant.expires_at || self.sealed
-                || matches!(active.phase, Phase::Stopping | Phase::LaunchUncertain) {
+                || matches!(active.phase, Phase::Stopping | Phase::LaunchUncertain | Phase::AwaitingCommit) {
                 active.request_stop(stop_intent(active.participant))?;
             }
         }
@@ -451,12 +451,16 @@ impl Worker {
             runtime_revision: ready.runtime_revision, protocol_revision: ready.protocol_revision,
             process_evidence: ready.process_evidence, data_ready_evidence: ready.data_ready_evidence,
         };
+        // A dropped publication future leaves AwaitingCommit, which the
+        // next tick treats as uncertain and stops. It cannot grant relay.
+        self.active.as_mut().ok_or(Error::Binding)?.phase = Phase::AwaitingCommit;
         let result = client.publish_committed_inference_ready(socket, route, scope, evidence, timeout_ms.min(remaining))
             .await.map_err(|e| Error::Stop(super::Error::Wire(e)));
         if result.is_err() {
             let _ = self.request_stop(stop_intent(participant));
             return result;
         }
+        self.active.as_mut().ok_or(Error::Binding)?.phase = Phase::Running;
         // A send may already have reached the coordinator. Report loss as
         // uncertain and fence the local execution, not as remote rollback.
         if let Some(t) = tunnel {

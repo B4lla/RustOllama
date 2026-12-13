@@ -354,3 +354,7 @@ Worker conserva identidad de canal publicada correctamente (pin/endpoint/evidenc
 ## Confirmación Ready post-commit autenticada
 
 Nuevo ALPN rustollama-inference-ready-commit/1, frames 7/8/9: ACK deriva del scope/challenge y payload Ready completo. Coordinador exige Tunnel gestionado real para DataGrant, compara exporter de ambos extremos, verifica pairing y F20 Starting, persiste Ready y revalida journal/pairing/canal antes de emitir ACK; ausencia de ACK no revierte commit. Worker sólo instala binding privado one-shot tras ACK exacto/EOF, deja de aceptar booleano externo para pump; fallo solicita stop. Ready legacy no autoriza este relay. Sin entrega automática de scopes/servicio F01; timeout de escritura sync no es preemptible, fallo posterior a commit requiere cleanup. Regresión de binding ACK ampliada, sin ejecutar.
+
+## Challenges durables en coordinador
+
+Store de mappings conserva tombstones compartidos de Stop/Ready/ausencia (campo opcional legacy, máximo 4096, envelope 2 MiB). RemoteStops comprueba y persiste antes de I/O en modo durable; recovery no rearma expectativas, no permite reutilizar challenge entre operaciones. Modo lab sin store sigue sólo en memoria. Worker AwaitingCommit se trata como incierto al siguiente tick si el future de publicación se cancela antes del ACK. No compaction/rollback protection. Regresión de recuperación de tombstone ampliada; no ejecutada.

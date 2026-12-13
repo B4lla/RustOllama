@@ -14,7 +14,8 @@ use std::{
 
 const NAME: &str = "inference-stop-mappings.v1.json";
 const LOCK: &str = "inference-stop-mappings.lock";
-const MAX_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHALLENGES: usize = 4096;
 const MAX_ENTRIES: usize = 384;
 
 #[derive(Debug)]
@@ -47,6 +48,8 @@ struct Saved {
     coordinator: Hash,
     max: usize,
     entries: Vec<Mapping>,
+    #[serde(default)]
+    challenges: Vec<Hash>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +62,10 @@ fn validate(saved: &Saved) -> Result<(), Error> {
     {
         return Err(Error::Integrity);
     }
+    let mut challenges = std::collections::BTreeSet::new();
+    if saved.challenges.len() > MAX_CHALLENGES || saved.challenges.iter().any(|c| {
+        *c == [0;32] || !challenges.insert(*c)
+    }) { return Err(Error::Integrity); }
     for (i, entry) in saved.entries.iter().enumerate() {
         let p = entry.participant;
         if entry.node == [0; 32] || entry.pin == [0; 32] || entry.pin == saved.coordinator
@@ -122,7 +129,7 @@ impl Store {
         max: usize, confirmed: bool) -> Result<Self, Error> {
         if !confirmed { return Err(Error::Binding); }
         let (root, uid) = durable::directory(root).map_err(Error::Directory)?;
-        let saved = Saved { version: 1, revision: 1, installation, coordinator, max, entries: Vec::new() };
+        let saved = Saved { version: 1, revision: 1, installation, coordinator, max, entries: Vec::new(), challenges: Vec::new() };
         validate(&saved)?;
         if fs::symlink_metadata(root.join(NAME)).is_ok() { return Err(Error::Recovery); }
         let lease = durable::lease_named(&root, uid, true, LOCK).map_err(Error::Directory)?;
@@ -151,13 +158,23 @@ impl Store {
         Ok(&self.saved.entries)
     }
 
-    /// Append before the participant is exposed to launch. Never remove
-    /// tombstones or interpret the mapping as permission to send a Stop.
-    pub fn append(&mut self, mapping: Mapping) -> Result<(), Error> {
+    pub fn challenge_used(&self, challenge: Hash) -> Result<bool, Error> {
         if self.poisoned { return Err(Error::Recovery); }
-        if self.saved.entries.len() >= self.saved.max { return Err(Error::Capacity); }
+        Ok(self.saved.challenges.contains(&challenge))
+    }
+
+    /// Shared tombstones across Stop, Ready and absence. Reserve before
+    /// any network await. A failed send or restart never makes it reusable.
+    pub fn remember_challenge(&mut self, challenge: Hash) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Recovery); }
+        if challenge == [0;32] || self.saved.challenges.contains(&challenge) { return Err(Error::Binding); }
+        if self.saved.challenges.len() >= MAX_CHALLENGES { return Err(Error::Capacity); }
         let mut next = self.saved.clone();
-        next.entries.push(mapping);
+        next.challenges.push(challenge);
+        self.commit(next)
+    }
+
+    fn commit(&mut self, mut next: Saved) -> Result<(), Error> {
         next.revision = next.revision.checked_add(1).ok_or(Error::Capacity)?;
         validate(&next)?;
         if let Err(error) = write(&self.root, self.uid, &next, false) {
@@ -166,6 +183,16 @@ impl Store {
         }
         self.saved = next;
         Ok(())
+    }
+
+    /// Append before the participant is exposed to launch. Never remove
+    /// tombstones or interpret the mapping as permission to send a Stop.
+    pub fn append(&mut self, mapping: Mapping) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Recovery); }
+        if self.saved.entries.len() >= self.saved.max { return Err(Error::Capacity); }
+        let mut next = self.saved.clone();
+        next.entries.push(mapping);
+        self.commit(next)
     }
 }
 
@@ -191,11 +218,17 @@ mod tests {
             .unwrap_or_else(|_| panic!("provision"));
         assert!(store.append(m).is_ok());
         assert!(store.append(m).is_err());
+        assert!(store.remember_challenge([7;32]).is_ok());
+        assert!(store.remember_challenge([7;32]).is_err());
+        assert!(store.remember_challenge([0;32]).is_err());
         assert!(Store::recover(root.path(), [1; 32], [2; 32]).is_err());
         drop(store);
         assert!(Store::recover(root.path(), [9; 32], [2; 32]).is_err());
-        let store = Store::recover(root.path(), [1; 32], [2; 32])
+        let mut store = Store::recover(root.path(), [1; 32], [2; 32])
             .unwrap_or_else(|_| panic!("recover"));
         assert_eq!(store.entries().ok(), Some([m].as_slice()));
+        assert_eq!(store.challenge_used([7;32]).ok(), Some(true));
+        assert!(store.remember_challenge([7;32]).is_err());
+        assert!(store.remember_challenge([8;32]).is_ok());
     }
 }
