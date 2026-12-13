@@ -93,9 +93,12 @@ pub struct LiveUsage {
     pub tokens: Option<crate::telemetry::TokenSnapshot>,
     pub quota: Option<wire_v2::quota::Snapshot>,
     pub refresh_available: bool,
+    native_turn: Option<codex::NativeTurnRef>,
 }
 impl LiveUsage {
     pub fn route(&self) -> &TextRoute { &self.route }
+    /// A confirmed active turn only; absent before ACK or after completion.
+    pub fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.native_turn.as_ref() }
 }
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
@@ -212,7 +215,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         let process = self.process.as_mut().ok_or(Error::State)?;
         let transport = self.transport.as_mut().ok_or(Error::State)?;
         process.revalidate_pinned_auth(self.pool, transport, now, decoder, &mut self.host)?;
-        if !matches!(transport.phase(), codex::Phase::ThreadReady | codex::Phase::Running) {
+        if !transport.native_bound() || !matches!(transport.phase(), codex::Phase::ThreadReady | codex::Phase::Running) {
             return Err(Error::State);
         }
         let proof = transport.verified_native(self.pool, now, &self.account,
@@ -254,6 +257,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             tokens: transport.telemetry().tokens().filter(|t| t.observed_ms <= now).cloned(),
             quota: transport.codex_quota(now).cloned(),
             refresh_available,
+            native_turn: transport.native_turn().cloned(),
         })
     }
 

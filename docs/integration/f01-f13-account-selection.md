@@ -20,3 +20,16 @@ No API billing fallback or automatic account switching.
 Validation later: cargo test -p ai-persistence --test provider_metadata;
 cargo test -p ai-daemon --features codex-provider-service --lib;
 cargo test -p ai-provider-gateway --lib.
+
+## Native session and active-turn receipts
+
+The daemon can now persist the verified native thread after the pinned
+decoder and Book binding agree; a quiet thread is required. The session
+receipt is immutable. A subsequent accepted active native turn may be
+recorded using the exact current run, account and capability mapping.
+Exact receipt readback is idempotent, and mismatches are rejected.
+This does not capture turns which finish inside the same transport poll:
+event-time persistence/reconciliation is still required. The caller must
+invoke bind_session before dispatch and bind_active_turn on accepted ACK;
+no product dispatcher/IPC is enabled by these adapters. Regression tests
+were written for scope, revision and exact turn readback, not executed.

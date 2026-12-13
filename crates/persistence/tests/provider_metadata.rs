@@ -155,3 +155,21 @@ async fn switch_target_must_be_unused_and_owner_scoped() -> TestResult {
     assert!(matches!(db.unused_provider_session(UID,&closed).await,Ok(false)|Err(StoreError::InvalidScope)));
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn turn_receipt_exact_scope_account_and_capability() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let session=SessionId::parse("s")?;
+    let run=RunId::parse("run")?;
+    let k=db.record_provider_account(UID,&provider("sub",BillingKind::Subscription),0,105).await?;
+    db.append_provider_capability(UID,&k,0,&capability(),106).await?;
+    db.bind_provider_session(UID,&session,&k,1,"native",107).await?;
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,1,"turn").await?);
+    db.bind_provider_turn(UID,&session,&run,&k,1,"turn",108).await?;
+    assert!(db.matches_provider_turn(UID,&session,&run,&k,1,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,1,"other-turn").await?);
+    assert!(!db.matches_provider_turn(UID,&session,&run,&k,2,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&SessionId::parse("other")?,&run,&k,1,"turn").await?);
+    assert!(db.matches_provider_turn(UID+1,&session,&run,&k,1,"turn").await.is_err());
+    db.close().await;Ok(())
+}

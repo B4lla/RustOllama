@@ -59,6 +59,7 @@ impl CodexDispatch {
     }
 
     pub fn phase(&self) -> codex::Phase { self.session.phase() }
+    pub(crate) fn native_bound(&self) -> bool { self.native_bound }
     pub fn pending(&self) -> Option<&codex::Ticket> { self.session.pending() }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.terminal }
     fn active(&self, pool: &mut Pool, now: u64) -> Result<(), Error> {

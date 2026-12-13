@@ -168,6 +168,16 @@ impl Instance {
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())
     }
+    /// Verify the immutable turn receipt without exposing provider IDs.
+    /// Exact match only, with the original session and owner.
+    pub async fn matches_provider_turn(&self,uid:u32,session:&SessionId,run:&RunId,k:&ProviderAccountKey,capability:u64,turn:&str)->Result<bool> {
+        if !valid_key(k)||capability==0||!valid_id(turn) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN provider_session_binding s USING(owner_id,session_id) WHERE t.owner_id=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=? AND s.account_id=? AND s.epoch=? AND s.capability_revision=?)")
+            .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(turn).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).fetch_one(&mut *tx).await?;
+        tx.commit().await?;Ok(yes==1)
+    }
     /// Historical binding metadata; not proof of a currently connected session.
     pub async fn read_provider_binding(&self,uid:u32,session:&SessionId)->Result<Option<ProviderBinding>> {
         let mut tx=self.pool.begin().await?;

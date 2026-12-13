@@ -2,7 +2,7 @@
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
 use ai_domain::{Observation, RunId, SessionId};
-use ai_persistence::{CapabilityRecord, Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
+use ai_persistence::{BillingKind, CapabilityRecord, Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
 use pg::lifecycle::process::managed::{ActiveRun, Error as RunError, LiveUsage};
@@ -140,7 +140,7 @@ fn project(usage: &LiveUsage, expected: &ExpectedBinding) -> UsageView {
 async fn resolve<A: Authority, S: AnchorStore>(
     db: &mut Instance, uid: u32, expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>, decoder: &Decoder,
-    clock: &mut impl FnMut() -> u64,
+    clock: &mut impl FnMut() -> u64, require_saved: bool,
 ) -> Result<LiveUsage, Error> {
     let scope = db.browser_session_scope(uid, &expected.session).await?.ok_or(Error::Scope)?;
     let link = db.run_session(uid, &expected.run).await?.ok_or(Error::Scope)?;
@@ -148,15 +148,21 @@ async fn resolve<A: Authority, S: AnchorStore>(
         || link.project.as_ref().is_none_or(|p| p.workspace != scope.workspace || p.project != scope.project) {
         return Err(Error::Scope);
     }
-    let saved = db.inspect_provider_session(uid, &expected.session, clock()).await?.ok_or(Error::Binding)?;
-    if saved.state != ProviderSessionState::Saved || saved.provider != ProviderKind::Codex
-        || saved.binding.account != expected.account || saved.binding.capability_revision != expected.capability_revision {
+    let saved = db.inspect_provider_session(uid, &expected.session, clock()).await?;
+    if require_saved && saved.is_none() { return Err(Error::Binding); }
+    if saved.as_ref().is_some_and(|s| s.state != ProviderSessionState::Saved || s.provider != ProviderKind::Codex
+        || s.binding.account != expected.account || s.binding.capability_revision != expected.capability_revision) {
+        return Err(Error::Binding);
+    }
+    let account = db.provider_account(uid, &expected.account).await?.ok_or(Error::Binding)?;
+    if expected.account.epoch != 1 || account.provider != ProviderKind::Codex
+        || account.billing != BillingKind::Subscription || account.revoked_ms.is_some() {
         return Err(Error::Binding);
     }
     let capability = db.current_provider_capability(uid, &expected.account, clock()).await?.ok_or(Error::Binding)?;
     let now = clock();
     if !capability_matches(&capability, expected.capability_revision, expected.capability_hash, now)
-        || saved.binding.created_ms > now || expected.profile_root == [0; 32] {
+        || saved.as_ref().is_some_and(|s| s.binding.created_ms > now) || expected.profile_root == [0; 32] {
         return Err(Error::Binding);
     }
     let usage = run.review_live_usage(now, decoder)?;
@@ -167,7 +173,7 @@ async fn resolve<A: Authority, S: AnchorStore>(
         || selection.scope.conversation != scope.conversation
         || selection.account.owner != scope.owner || selection.account.provider.as_str() != "codex"
         || selection.account.account.as_str() != expected.account.id.as_str()
-        || route.native().as_str() != saved.binding.thread_ref.as_str()
+        || saved.as_ref().is_some_and(|s| route.native().as_str() != s.binding.thread_ref.as_str())
         || route.binding().revision() != &expected.negotiation
         || route.segment().generation != expected.runtime_generation
         || route.profile() != expected.profile_root
@@ -180,12 +186,52 @@ async fn resolve<A: Authority, S: AnchorStore>(
     Ok(usage)
 }
 
+/// Establish the canonical binding only after the actual pinned native
+/// thread and independently reviewed Book mapping exist. The owner must
+/// invoke this before sending the first turn. This is not a new native RPC.
+pub async fn bind_session<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<(), Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, false).await?;
+    let now = clock();
+    // Require a quiet reviewed thread, not an already running first turn.
+    let route = run.review_text_route(now, decoder)?;
+    if &route != usage.route() { return Err(Error::Binding); }
+    db.bind_provider_session(uid, &expected.session, &expected.account,
+        expected.capability_revision, route.native().as_str(), now).await?;
+    Ok(())
+}
+
+/// Persist a confirmed active native turn reference from the pinned
+/// decoder, never from a model/client supplied turn ID. Exact receipt
+/// readback is idempotent. A terminal event in the same poll may make
+/// the active reference unavailable; the owner must reconcile, not replay.
+pub async fn bind_active_turn<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<(), Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    let turn = usage.native_turn().ok_or(Error::Busy)?;
+    if usage.phase != Phase::Running { return Err(Error::Busy); }
+    if db.matches_provider_turn(uid, &expected.session, &expected.run,
+        &expected.account, expected.capability_revision, turn.as_str()).await? { return Ok(()); }
+    let now = clock();
+    let fresh = run.review_live_usage(now, decoder)?;
+    if fresh.route() != usage.route() || fresh.native_turn() != Some(turn) || fresh.phase != Phase::Running {
+        return Err(Error::Binding);
+    }
+    db.bind_provider_turn(uid, &expected.session, &expected.run, &expected.account,
+        expected.capability_revision, turn.as_str(), now).await?;
+    Ok(())
+}
+
 /// Returns redacted observations without network traffic or secret references.
 pub async fn read<A: Authority, S: AnchorStore>(
     db: &mut Instance, uid: u32, expected: &ExpectedBinding,
     run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
 ) -> Result<UsageView, Error> {
-    let usage = resolve(db, uid, expected, run, decoder, &mut clock).await?;
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
     Ok(project(&usage, expected))
 }
 
@@ -197,7 +243,7 @@ pub async fn refresh<A: Authority, S: AnchorStore>(
     run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, timeout_ms: u64,
     mut clock: impl FnMut() -> u64,
 ) -> Result<Ticket, Error> {
-    let usage = resolve(db, uid, expected, run, decoder, &mut clock).await?;
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
     if !usage.refresh_available { return Err(Error::Busy); }
     Ok(run.refresh_reviewed_quota(usage.route(), decoder, timeout_ms, clock).await?)
 }
