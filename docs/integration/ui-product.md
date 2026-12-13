@@ -311,3 +311,8 @@ printf 'Second' | cargo run -p ai-daemon -- lab-history-rename /absolute/private
 cargo test -p ai-ipc admin_requires_explicit_review_and_rejects_wrong_receipt
 cargo test -p ai-daemon admin_grant_fences_tombstone_and_stale_review
 ```
+
+
+### Native lifecycle review controls
+- Both UI candidates share Chat controls to explicitly describe the daemon-granted chat, stage create/rename using the composer text as title (clearly labelled), or stage logical deletion. The admin grant is validated by the daemon; local observation is not permission. Freeze exact expected state and title; confirm separately, never auto-retry. Pending saves block lifecycle writes and vice versa; state persists across panel navigation, but not process restart. After an uncertain response, describe again rather than infer success. Requires a usable composer for title input, one fixed chat grant, and the Linux feature. No dedicated title form, multi-chat admin, persistent preferences or Windows transport yet.
+- Regression written (not executed): `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc admin_stages_only_observed_state_and_freezes_title`.

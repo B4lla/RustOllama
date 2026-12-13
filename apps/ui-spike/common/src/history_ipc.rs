@@ -1,5 +1,6 @@
 //! Native consumer of the dedicated history RPC. Never opens SQLite.
 mod journal;
+pub(crate) mod admin;
 use std::sync::Arc;
 //! No fallback to a fixture, offline database, provider or different conversation.
 use crate::{Locale,catalog_capture::{self,Failure}};
@@ -112,6 +113,7 @@ impl Outbox{
         let Ok(request)=config.append_request(&id,body)else{return false;};
         self.phase=Phase::Review(Frozen{token:Some(token),request});true
     }
+    pub(crate) fn idle(&self)->bool{matches!(self.phase,Phase::Idle)}
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}

@@ -541,6 +541,9 @@ impl Model {
                 if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcStage(token)){
                     controls.push(ControlSpec{id:"service-history-save-stage",label:Text::HistoryIpcStage,action:Some(action),selected:false});
                 }
+                for (id,label,command) in [("service-history-admin-create",Text::HistoryAdminCreate,ServiceReviewCommand::HistoryAdminCreate(token)),("service-history-admin-rename",Text::HistoryAdminRename,ServiceReviewCommand::HistoryAdminRename(token))]{
+                    if let Some(action)=self.service_review.action(Panel::Chat,command){controls.push(ControlSpec{id,label,action:Some(action),selected:false});}
+                }
             }
         }
         controls
@@ -663,6 +666,13 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if let ServiceReviewCommand::HistoryAdminCreate(token)|ServiceReviewCommand::HistoryAdminRename(token)=command{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}
+                        return self.service_review.stage_history_admin(panel,revision,command,self.composer.body_text());}
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {let _=token;return false;}
+                }
                 if let ServiceReviewCommand::HistoryIpcStage(token)=command{
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
                     {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}
