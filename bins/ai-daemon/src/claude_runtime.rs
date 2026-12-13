@@ -4,11 +4,22 @@ use crate::{claude_service::{RegisteredService,LifecycleView,Error as ServiceErr
 use ai_provider_gateway::{credential_vault::OsStore,claude::manual::{host::Platform,
     authorization,dispatch::control::wire::{self,worker::linux::Admission}}};
 use ai_ipc::{claude_runtime as protocol,linux::{self,Listener},control::ControlError};
-use std::time::Duration;
+use std::{future::Future,time::Duration};
 #[derive(Debug)]
 pub enum Error{Service(ServiceError),Control(ControlError),Denied}
 impl From<ServiceError> for Error{fn from(e:ServiceError)->Self{Self::Service(e)}}
 impl From<ControlError> for Error{fn from(e:ControlError)->Self{Self::Control(e)}}
+/// Preserve both the original fault and failed cleanup; the borrowed host
+/// remains owned by the caller until physical release is independently proved.
+#[derive(Debug)]
+pub struct RunFailure{pub cause:Option<Error>,pub cleanup:Option<Error>}
+pub struct NoObservation;
+impl claude_observations::Observer for NoObservation{
+    fn current(&mut self,_:&claude_observations::Request<'_>)
+        ->Result<claude_observations::Batch,claude_observations::Error>{
+        Err(claude_observations::Error::Unavailable)
+    }
+}
 #[derive(Clone,PartialEq,Eq)]
 pub struct StopIntent{session:String,account:String,revision:u64,expires_ms:u64}
 impl StopIntent{
@@ -161,6 +172,29 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         self.sample(source).await?;
         self.serve_one(wait_ms).await
     }
+    pub fn stopping(&self)->bool{self.owner.stopping()}
+    pub fn quiescent(&self)->bool{self.owner.quiescent()}
+    /// Foreground loop for an explicitly selected registered native owner.
+    /// Shutdown is observed between bounded cycles; do not cancel a tick
+    /// or authority review in progress to race a shutdown future.
+    /// IPC stop intents still require a separate trusted human confirmation.
+    pub async fn run_until(&mut self,source:&mut impl claude_observations::Observer,
+        stop:impl Future<Output=()>)->Result<(),RunFailure>{
+        tokio::pin!(stop);
+        let mut ticks=tokio::time::interval(Duration::from_millis(20));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let cause=loop{
+            if self.stopping(){break None;}
+            tokio::select!{
+                biased;
+                _=&mut stop=>break None,
+                _=ticks.tick()=>{}
+            }
+            if let Err(e)=self.drive_cycle(Some(&mut *source),20).await{break Some(e);}
+        };
+        let cleanup=self.drain().await.err();
+        if cause.is_some()||cleanup.is_some(){Err(RunFailure{cause,cleanup})}else{Ok(())}
+    }
     /// One short bounded exchange; call tick between exchanges. Never
     /// execute terminal input or a provider action within the socket stack.
     pub async fn serve_one(&mut self,wait_ms:u64)->Result<bool,Error>{
@@ -181,7 +215,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
                 Ok(r)=>r,Err(_)=>protocol::Reply{version:protocol::VERSION,sequence:seq,
                     code:protocol::Code::Unavailable as i32,..Default::default()},
             }
-        })).await{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
+        })).await{Ok(Ok(()))=>Ok(true),Ok(Err(_))|Err(_)=>Ok(false)}
     }
     async fn serve_catalog(&mut self,peer:linux::AuthenticatedPeer)->Result<bool,Error>{
         // Bound both the transport and authority work; no native effect in
@@ -204,7 +238,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
                             subscription:row.subscription,revoked:row.revoked}).collect(),
                     next:page.next,observed_ms:now,expires_ms}
             })).await;
-        match result{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
+        match result{Ok(Ok(()))=>Ok(true),Ok(Err(_))|Err(_)=>Ok(false)}
     }
     /// Trusted local host API, not an IPC discovery request. No mutable
     /// access to the owner or other account credentials is exposed.
@@ -256,8 +290,26 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
     pub async fn revoke_and_stop(&mut self,confirmed:bool)->Result<(),Error>{
         self.queue.clear()?;self.owner.revoke_and_stop(confirmed).await?;Ok(())
     }
+    pub fn stop_admission(&mut self)->Result<(),Error>{
+        // Queue revision exhaustion must not prevent physical shutdown.
+        let retired=self.queue.clear();
+        let stopped=self.owner.stop_admission().map_err(Error::from);
+        retired.and(stopped)
+    }
     pub async fn drain(&mut self)->Result<(),Error>{
-        self.queue.clear()?;self.owner.stop_admission()?;self.owner.drain().await?;Ok(())
+        let stopped=self.stop_admission();
+        let drained=self.owner.drain().await.map_err(Error::from);
+        stopped.and(drained)
+    }
+    pub fn recover(&mut self)->Result<(),Error>{
+        let retired=self.queue.clear();
+        let recovered=self.owner.recover().map_err(Error::from);
+        retired.and(recovered)
+    }
+    /// Drop both read-only sockets before releasing the native/database
+    /// owner. On refusal return the retained owner, never fake release.
+    pub async fn close(self)->Result<(),RegisteredService<P,A,B,C,V>>{
+        self.into_owner().close().await
     }
     pub fn into_owner(self)->RegisteredService<P,A,B,C,V>{
         let Self{listener,catalog_listener,owner,..}=self;drop(listener);drop(catalog_listener);owner
@@ -273,6 +325,14 @@ mod tests{
     fn request(op:protocol::Operation,revision:u64)->protocol::Request{
         protocol::Request{version:protocol::VERSION,sequence:1,session:"s".into(),account:"a".into(),
             epoch:1,operation:op as i32,revision}
+    }
+    #[test]
+    fn queue_exhaustion_still_retires_observation_and_intent(){
+        let mut q=Queue{uid:7,session:"s".into(),account:"a".into(),revision:u64::MAX,last_now:1,
+            sample:Some(sample()),expires:50,pending:Some(StopIntent{session:"s".into(),account:"a".into(),
+                revision:u64::MAX,expires_ms:50})};
+        assert!(q.clear().is_err());
+        assert!(q.sample.is_none());assert!(q.pending.is_none());
     }
     #[test]
     fn stable_sample_preserves_revision_and_changed_sample_retires_stop(){

@@ -48,19 +48,20 @@ pub struct Batch{
 /// No IPC input, terminal scraping or provider commands. A new review replaces
 /// the previous one; account/attempt mismatches discard it rather than replay.
 #[derive(Default)]
-pub struct ReviewedObserver{pending:Option<Batch>}
+pub struct ReviewedObserver{pending:Option<(Batch,Option<AttemptId>)>}
 impl ReviewedObserver{
     pub fn replace(&mut self,request:&Request<'_>,batch:Batch,now:u64)->Result<(),Error>{
         self.pending=None;
         project(request,batch.clone(),now)?;
-        self.pending=Some(batch);Ok(())
+        self.pending=Some((batch,request.attempt.cloned()));Ok(())
     }
     pub fn clear(&mut self){self.pending=None;}
 }
 impl Observer for ReviewedObserver{
     fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>{
-        let batch=self.pending.take().ok_or(Error::Unavailable)?;
-        if &batch.session!=request.session||batch.context.as_ref().is_some_and(|c|request.attempt!=Some(&c.attempt)){
+        let (batch,attempt)=self.pending.take().ok_or(Error::Unavailable)?;
+        if &batch.session!=request.session||attempt.as_ref()!=request.attempt
+            ||batch.context.as_ref().is_some_and(|c|request.attempt!=Some(&c.attempt)){
             return Err(Error::Identity);
         }
         Ok(batch)
@@ -242,6 +243,17 @@ mod tests{
         assert!(matches!(source.current(&req),Err(Error::Unavailable)));
         source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
         assert!(source.replace(&req,batch(login,&session,&attempt),30).is_err());
+        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
+    }
+    #[test]
+    fn context_free_review_cannot_cross_attempt_change(){
+        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        let mut b=batch(login,&session,&attempt);b.context=None;
+        let mut source=ReviewedObserver::default();source.replace(&req,b,5).unwrap();
+        let changed=Request{session:&session,pin:&pin,attempt:None};
+        assert!(matches!(source.current(&changed),Err(Error::Identity)));
         assert!(matches!(source.current(&req),Err(Error::Unavailable)));
     }
     #[test]

@@ -574,6 +574,40 @@ pub mod pinned {
             platform,authority,observer,broker,admit).await?;
         Ok((service,revoke))
     }
+    pub type HostedPinnedService<L,V,A,U,S> = crate::claude_runtime::HostedClaude<
+        LinuxPlatform<L,SessionClock,V>,A,Broker<SessionClock,U>,Admit<SessionClock,U>,S>;
+    /// If either metadata listener fails, return the native owner and
+    /// revocation handle so the application can stop, drain and reconcile.
+    pub enum HostedOpenError<T,R>{Open(Error),Bind{owner:T,revocation:R,error:crate::claude_runtime::Error}}
+    pub async fn open_hosted<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
+        dir:&Path,request:NativeRequest,account:&ProviderAccountKey,session:&SessionId,
+        credentials:SharedCredentials<S>,clock:SessionClock,launcher:L,painter:V,
+        authority:A,observer:Box<dyn config_review::Observer>,ui:U,revision:u64)
+        ->Result<(HostedPinnedService<L,V,A,U,S>,Revocation<SessionClock,U>),
+            HostedOpenError<RegisteredPinnedService<L,V,A,U,S>,Revocation<SessionClock,U>>>{
+        if account.epoch!=1||account.id!=request.session.account.as_str()||revision==0||revision==u64::MAX{
+            return Err(HostedOpenError::Open(Error::Canonical(claude_accounts::Error::Review)));
+        }
+        let (owner,revocation)=open_registered(dir,request,session,credentials,clock,launcher,
+            painter,authority,observer,ui).await.map_err(HostedOpenError::Open)?;
+        match crate::claude_runtime::HostedClaude::new(owner,revision){
+            Ok(host)=>Ok((host,revocation)),
+            Err((mut owner,error))=>{
+                let _=revocation.revoke();
+                let _=owner.stop_admission();
+                Err(HostedOpenError::Bind{owner,revocation,error})
+            }
+        }
+    }
+    /// Local UI owner loss is not provider logout. Stop even if revoking
+    /// the UI handle fails, and leave the caller responsible for close.
+    pub async fn revoke_hosted_and_drain<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
+        service:&mut HostedPinnedService<L,V,A,U,S>,revoke:&Revocation<SessionClock,U>)
+        ->Result<(),crate::claude_runtime::RunFailure>{
+        let cause=revoke.revoke().err().map(|e|crate::claude_runtime::Error::Service(Error::Broker(e)));
+        let cleanup=service.drain().await.err();
+        if cause.is_some()||cleanup.is_some(){Err(crate::claude_runtime::RunFailure{cause,cleanup})}else{Ok(())}
+    }
     pub fn revoke_registered_and_stop<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi,S:OsStore>(
         service:&mut RegisteredPinnedService<L,V,A,U,S>,revoke:&Revocation<SessionClock,U>)->Result<(),Error>{
         let denied=revoke.revoke().map_err(Error::Broker);

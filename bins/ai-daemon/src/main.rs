@@ -10,6 +10,8 @@ mod canonical_storage;
 mod browser_serve;
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 mod claude_profiles;
+#[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+mod claude_read;
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
@@ -125,6 +127,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
     if claude_profiles::run(args).await? { return Ok(true); }
     #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+    if claude_read::run(args).await? { return Ok(true); }
+    #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
     if let [cmd, dir, confirm] = args {
         if cmd == "lab-claude-recover-socket" && confirm == "--confirm" {
             let removed = ai_daemon::claude_service::remove_stale_socket(Path::new(dir)).await
@@ -199,6 +203,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             print!("{}", claude_profiles::HELP);
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
             println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
+            #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
+            print!("{}",claude_read::HELP);
         },
         [cmd] if cmd == "--version" => println!("ai-daemon {}", env!("CARGO_PKG_VERSION")),
         [cmd, dir] if cmd == "init" => {
