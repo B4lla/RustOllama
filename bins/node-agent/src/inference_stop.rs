@@ -14,6 +14,8 @@ pub mod absence_store;
 pub mod worker;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod linux_launch;
+#[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
+pub mod readiness;
 #[cfg(target_os = "linux")]
 pub mod cleanup;
 

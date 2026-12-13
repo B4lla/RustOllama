@@ -5,6 +5,7 @@ use super::{
     absence_store::{self, Identity, PoolBytes, ReservationPolicy, ReservationStatus, Store},
     cleanup::{self, OwnedGroup, ProcessClosed},
     linux_launch::{self, LaunchSpec},
+    readiness::{self, ListenerObservation, RuntimeIdentity},
     stop_intent, StopBook,
 };
 use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route};
@@ -19,11 +20,11 @@ use tokio::{net::TcpStream, process::Child};
 pub enum Error {
     Binding, Busy, Clock, Recovery, LaunchUncertain,
     Store(absence_store::Error), Cleanup(cleanup::Error), Stop(super::Error),
-    Launch(linux_launch::Error), Child(std::io::Error),
+    Launch(linux_launch::Error), Child(std::io::Error), Readiness(readiness::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase { LaunchUncertain, Running, Stopping, ProcessClosed }
+pub enum Phase { LaunchUncertain, AwaitingReadiness, Running, Stopping, ProcessClosed }
 
 /// A trusted launch adapter may claim Started only when containment was
 /// established BEFORE execution and no asynchronous launch remains pending.
@@ -39,6 +40,7 @@ struct Active {
     launch_fenced: bool,
     closed: Option<ProcessClosed>,
     child: Option<Child>,
+    runtime: Option<RuntimeIdentity>,
 }
 impl Active {
     fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
@@ -144,7 +146,7 @@ impl Worker {
         // Install uncertain ownership BEFORE invoking the host callback.
         // If it panics or reports uncertainty, the reservation is retained.
         self.active = Some(Active { participant, group, phase: Phase::LaunchUncertain,
-            launch_fenced: false, closed: None, child: None });
+            launch_fenced: false, closed: None, child: None, runtime: None });
         Ok(())
     }
 
@@ -174,9 +176,11 @@ impl Worker {
         group_path: &Path, containment_reviewed: bool, now: u64, spec: &LaunchSpec,
     ) -> Result<LaunchOutcome, Error> {
         self.prepare_launch(participant, allocation, host_memory_pool, group_path, containment_reviewed, now)?;
+        let runtime = spec.runtime_identity().map_err(Error::Launch)?;
         let child = spec.spawn(group_path).map_err(Error::Launch)?;
         let active = self.active.as_mut().ok_or(Error::Recovery)?;
         active.child = Some(child);
+        active.runtime = Some(runtime);
         let child = active.child.as_mut().ok_or(Error::Recovery)?;
         if let Err(error) = linux_launch::joined(child).await {
             let _ = child.start_kill();
@@ -185,7 +189,46 @@ impl Worker {
         }
         // No subsequent runtime code can start outside this group under
         // the reviewed root-owned containment contract.
-        self.finish_launch(LaunchOutcome::Started)
+        active.launch_fenced = true;
+        active.phase = Phase::AwaitingReadiness;
+        Ok(LaunchOutcome::Started)
+    }
+
+    /// Positive kernel observation of the exact owned runtime executable,
+    /// unprivileged process, cgroup and IPv4 loopback listener. No network
+    /// probe or protocol/version claim is inferred from a listening socket.
+    pub fn observe_rpc_listener(&mut self, participant: Participant, endpoint: std::net::SocketAddrV4,
+        now: u64) -> Result<ListenerObservation, Error> {
+        self.tick(now)?;
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        if active.participant != participant || !matches!(active.phase, Phase::AwaitingReadiness | Phase::Running)
+            || now >= participant.expires_at
+        { return Err(Error::Binding); }
+        let child = active.child.as_mut().ok_or(Error::Binding)?;
+        let runtime = active.runtime.ok_or(Error::Binding)?;
+        let observation = readiness::observe(participant, child, runtime, &active.group.identity(), endpoint, now)
+            .map_err(Error::Readiness)?;
+        Ok(observation)
+    }
+
+    /// A trusted local protocol adapter must independently verify the
+    /// exact RPC revision and readiness of the data plane. It must not
+    /// use a TLS handshake or listener observation as the protocol proof.
+    /// Reobserve ownership rather than trusting a previously cached token.
+    pub fn confirm_rpc_ready(&mut self, participant: Participant, endpoint: std::net::SocketAddrV4,
+        now: u64, runtime_revision: Hash, protocol_revision: Hash,
+        protocol_evidence: Hash, data_ready_evidence: Option<Hash>,
+    ) -> Result<ai_runtime_llamacpp::rpc_supervisor::Ready, Error> {
+        if [runtime_revision, protocol_revision, protocol_evidence].contains(&[0; 32])
+            || data_ready_evidence == Some([0; 32])
+            || data_ready_evidence.is_some() != participant.data.is_some()
+        { return Err(Error::Binding); }
+        let observed = self.observe_rpc_listener(participant, endpoint, now)?;
+        let ready = observed.reviewed_ready(runtime_revision, protocol_revision, protocol_evidence, data_ready_evidence)
+            .map_err(Error::Readiness)?;
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        active.phase = Phase::Running;
+        Ok(ready)
     }
 
     /// Stop the exact owned execution. The acknowledgement covers the
@@ -199,7 +242,7 @@ impl Worker {
     pub fn confirm_launch_fenced(&mut self, participant: Participant, confirmed: bool)
         -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::Binding)?;
-        if !confirmed || active.participant != participant || active.phase == Phase::Running {
+        if !confirmed || active.participant != participant || matches!(active.phase, Phase::AwaitingReadiness | Phase::Running) {
             return Err(Error::Binding);
         }
         if let Some(child) = &mut active.child {
@@ -243,7 +286,7 @@ impl Worker {
         let identity = self.store.unresolved_group(participant).map_err(Error::Store)?
             .ok_or(Error::Recovery)?;
         let group = OwnedGroup::reopen_for_cleanup(identity, prior_launch_fenced).map_err(Error::Cleanup)?;
-        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None });
+        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None, child: None, runtime: None });
         Ok(())
     }
 

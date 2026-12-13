@@ -104,6 +104,14 @@ impl LaunchSpec {
         Ok(Self { helper, runtime, cwd, uid, gid, args })
     }
 
+    pub(super) fn runtime_identity(&self) -> Result<super::readiness::RuntimeIdentity, Error> {
+        trusted_path(&self.runtime, false)?;
+        let metadata = fs::metadata(&self.runtime)?;
+        Ok(super::readiness::RuntimeIdentity {
+            dev: metadata.dev(), ino: metadata.ino(), uid: self.uid, gid: self.gid,
+        })
+    }
+
     pub(super) fn spawn(&self, group: &Path) -> Result<Child, Error> {
         root_identity()?;
         group_path(group)?;
