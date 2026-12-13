@@ -514,6 +514,13 @@ impl DaemonTransport {
         }))
     }
 
+    #[cfg(feature = "credential-result-host")]
+    pub(crate) fn execution_heartbeat_window(&self, participant: Participant) -> Result<(u64,u64), Error> {
+        if self.host.is_sealed() { return Err(Error::Binding); }
+        let index = journal_index(&self.journals, participant.fence.run)?;
+        self.journals[index].execution_heartbeat_window(participant).map_err(Error::Journal)
+    }
+
     /// Get the next execution sequence from the durable F20 state, not
     /// the pairing heartbeat counter. Expired execution cannot revive.
     #[cfg(feature = "credential-result-host")]

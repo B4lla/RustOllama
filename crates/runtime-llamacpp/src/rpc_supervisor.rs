@@ -336,6 +336,22 @@ impl Supervisor {
             completion_evidence: self.completion,
         }
     }
+    /// Read-only execution heartbeat schedule from the exact live node.
+    /// No new lease or heartbeat is granted by inspecting this window.
+    #[cfg(feature = "rpc-journal")]
+    pub(crate) fn execution_heartbeat_window(&self, participant: Participant) -> Result<(u64, u64), Error> {
+        let n = self.node(participant.fence)?;
+        if n.participant != participant || !matches!(n.state, NodeState::Starting | NodeState::Ready)
+            || matches!(self.phase, Phase::Preparing | Phase::Stopping | Phase::Terminal)
+        { return Err(Error::State); }
+        let mut until = n.last_pulse.checked_add(self.spec.policy.heartbeat_ttl)
+            .ok_or(Error::Clock)?.min(participant.expires_at).min(self.spec.policy.run_deadline);
+        if self.phase != Phase::Running { until = until.min(self.spec.policy.start_deadline); }
+        let due = n.last_pulse.checked_add(self.spec.policy.heartbeat_ttl / 2)
+            .ok_or(Error::Clock)?.min(until.saturating_sub(1));
+        Ok((due, until))
+    }
+
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             inner: self.clone(),

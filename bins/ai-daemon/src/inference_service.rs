@@ -48,6 +48,41 @@ pub fn control_lane() -> (mpsc::Sender<Control>, mpsc::Receiver<Control>) {
 
 const MAX_BATCH_RELAYS: usize = 8;
 
+/// Reviewed per-worker pulse endpoint, supplied by the local F01 owner.
+/// The notification producer must coordinate dialing on the remote host.
+#[derive(Clone, Copy)]
+pub struct PulsePlan {
+    pub participant: Participant,
+    pub plan: sockets::Plan,
+}
+pub struct PulseNotice {
+    pub participant: Participant,
+    pub plan: sockets::Plan,
+    pub timeout_ms: u64,
+}
+pub fn pulse_notice_lane() -> (mpsc::Sender<PulseNotice>, mpsc::Receiver<PulseNotice>) {
+    mpsc::channel(MAX_BATCH_RELAYS)
+}
+struct PulseSchedule {
+    plans: Vec<PulsePlan>,
+    notices: mpsc::Sender<PulseNotice>,
+}
+impl PulseSchedule {
+    fn next<L: StopAdapter>(&self, service: &Service<L>, pumps: &[ActivePump])
+        -> Result<Option<(PulsePlan, u64, u64)>, Error> {
+        let mut next = None;
+        for plan in &self.plans {
+            if !pumps.iter().any(|p| p.participant == plan.participant) { continue; }
+            let (due, until) = service.transport.execution_heartbeat_window(plan.participant)
+                .map_err(Error::Transport)?;
+            if next.as_ref().is_none_or(|(_, _, old_until)| until < *old_until) {
+                next = Some((*plan, due, until));
+            }
+        }
+        Ok(next)
+    }
+}
+
 /// Locally reviewed inputs, never constructed from a remote command.
 /// All listeners are prebound before the first Ready exchange.
 pub struct RelayInput {
@@ -201,7 +236,45 @@ impl<L: StopAdapter> Service<L> {
     /// This deliberately does not start the F20 coordinator or synthesize
     /// placement. Local sockets must have been supplied by its owner.
     pub async fn run_relays(&mut self, server: &Server, inputs: Vec<RelayInput>,
-        ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>,
+        ready_timeout_ms: u64, incoming: mpsc::Receiver<Control>,
+    ) -> Result<Vec<Report>, Error> {
+        self.run_relays_inner(server, inputs, ready_timeout_ms, incoming, None).await
+    }
+
+    /// Automatically schedule execution pulses from F20 last_pulse and TTL.
+    /// The bounded notification lane only tells a trusted local producer
+    /// that a listener is bound; that producer owns remote dial coordination.
+    pub async fn run_relays_scheduled(&mut self, server: &Server, inputs: Vec<RelayInput>,
+        ready_timeout_ms: u64, incoming: mpsc::Receiver<Control>, plans: Vec<PulsePlan>,
+        notices: mpsc::Sender<PulseNotice>,
+    ) -> Result<Vec<Report>, Error> {
+        if plans.len() != inputs.len() || plans.iter().enumerate().any(|(i, plan)| {
+            !inputs.iter().any(|input| input.participant == plan.participant)
+                || plans[..i].iter().any(|old| old.participant == plan.participant
+                    || old.plan.coordinator() == plan.plan.coordinator())
+        }) { return Err(Error::Config); }
+        self.run_relays_inner(server, inputs, ready_timeout_ms, incoming,
+            Some(PulseSchedule { plans, notices })).await
+    }
+
+    async fn scheduled_pulse(&mut self, server: &Server, plan: PulsePlan, until: u64,
+        notices: &mpsc::Sender<PulseNotice>) -> Result<Hash, Error> {
+        let now = self.now()?;
+        let timeout_ms = until.checked_sub(now).filter(|n| *n > 1).ok_or(Error::Cancelled)?.min(1000);
+        let budget = sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?;
+        self.transport.next_execution_pulse(plan.participant, now).map_err(Error::Transport)?;
+        let listener = sockets::Listener::bind(plan.plan).map_err(Error::Sockets)?;
+        notices.try_send(PulseNotice { participant: plan.participant, plan: plan.plan,
+            timeout_ms: budget.remaining().map_err(Error::Sockets)? }).map_err(|_| Error::Cancelled)?;
+        let socket = listener.accept(budget.remaining().map_err(Error::Sockets)?)
+            .await.map_err(Error::Sockets)?;
+        self.remote.receive_live_pulse(&self.registry, plan.participant, server, socket.stream,
+            socket.route, budget.remaining().map_err(Error::Sockets)?, &self.clock,
+            &mut self.transport).await.map_err(Error::Remote)
+    }
+
+    async fn run_relays_inner(&mut self, server: &Server, inputs: Vec<RelayInput>,
+        ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>, schedule: Option<PulseSchedule>,
     ) -> Result<Vec<Report>, Error> {
         if inputs.is_empty() || inputs.len() > MAX_BATCH_RELAYS { return Err(Error::Config); }
         for (i, input) in inputs.iter().enumerate() {
@@ -251,7 +324,32 @@ impl<L: StopAdapter> Service<L> {
             while !pumps.is_empty() {
                 let mut cancel_after = None;
                 let mut completed_during_pulse = None;
+                let next_pulse = match &schedule {
+                    Some(schedule) => schedule.next(service, &pumps)?,
+                    None => None,
+                };
+                let now = service.now()?;
                 let completed = tokio::select! {
+                    _ = async {
+                        match next_pulse {
+                            Some((_, due, _)) => time::sleep(Duration::from_millis(due.saturating_sub(now))).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let (plan, _, until) = next_pulse.ok_or(Error::Config)?;
+                        let notices = &schedule.as_ref().ok_or(Error::Config)?.notices;
+                        let (result, finished) = {
+                            let pulse = service.scheduled_pulse(server, plan, until, notices);
+                            tokio::pin!(pulse);
+                            tokio::select! {
+                                biased;
+                                result = &mut pulse => (result, None),
+                                report = next_report(&mut pumps) => (Err(Error::Cancelled), Some(report)),
+                            }
+                        };
+                        if result.is_err() { cancel_after = Some(plan.participant.fence.run); }
+                        finished
+                    }
                     message = incoming.recv() => {
                         match message {
                             Some(Control::PrepareHeartbeat { node, session, reply }) => {

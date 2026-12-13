@@ -172,6 +172,13 @@ impl Journal {
         Ok(self.supervisor.view())
     }
 
+    /// Read only the live F20 execution window for a trusted scheduler.
+    pub fn execution_heartbeat_window(&self, participant: rpc_supervisor::Participant)
+        -> Result<(u64, u64), Error> {
+        self.ensure_live()?;
+        self.supervisor.execution_heartbeat_window(participant).map_err(Error::Supervisor)
+    }
+
     /// Persist deadline and heartbeat transitions without issuing Start/Stop.
     pub fn tick(&mut self, now: u64) -> Result<(), Error> {
         self.ensure_live()?;

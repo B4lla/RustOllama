@@ -406,3 +406,7 @@ Worker añade lane PulseExchange capacidad uno y deadline absoluto <=1 s, run_pu
 ## Relays de ejecuciones independientes
 
 Service::run_relays admite hasta ocho participantes de distintos runs, sin compartir nodo físico, fence ni grant. Durante pump, Cancel, suspensión de peer, error Pulse, caducidad de pairing o fallo de relay afectan al run correspondiente y descartan sólo sus pumps; Report completado durante Pulse se conserva y no se repollean futures completados. Errores de infraestructura/monitor/journal, cierre de lane y fallo en preparación Ready siguen sellando el servicio entero. Reports devueltos son observaciones parciales, no resultado de todos los runs; F20 conserva estado y reservas. No admisión dinámica de nuevas ejecuciones ni validación física.
+
+## Planificación automática de Pulse F20
+
+Supervisor/Journal exponen ventana read-only de ejecución exacta: objetivo last_pulse+TTL/2, deadline mínimo de TTL, lease y plazos de run/start. Service::run_relays_scheduled exige un PulsePlan distinto por participante, elige ventana más urgente y abre listener one-shot automáticamente, notifica por lane local acotada sólo tras bind, acota intercambio a <=1 s y deadline F20; pollea pumps durante intercambio, error cancela run correspondiente. Notificación no prueba autorización ni llega a remoto por sí sola; productor F01 debe coordinar dial del worker. No sintetiza heartbeat F18, no renueva lease. Configuración de puertos y repetición física siguen pendientes, sin ejecución ni compilación.

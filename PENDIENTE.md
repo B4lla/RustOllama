@@ -560,3 +560,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 lanes concurrentes de Pulse/Stop y datos, plazo absoluto <=1 s, dispatcher Pulse en Service y persistencia F20. Pendiente scheduler F01, arranque/cleanup y pruebas físicas.
 
 - [x] F23 batch de relays de runs independientes con cancelación por run durante pump, conservación de Report concurrente y fencing global ante fallo compartido. Pendiente admisión dinámica y validación física.
+
+- [x] F23 scheduler de Pulse automático desde ventana TTL/lease/start/run durable F20, planes por participante y aviso local post-bind, presupuesto y cancelación por run. Pendiente productor remoto de avisos y heartbeat F18, validación física.
