@@ -64,10 +64,13 @@ impl Instance {
         tx.commit().await?;Ok(ProviderAccountKey{id:d.id.clone(),epoch:uint(epoch)?})
     }
     /// Persist an independently reviewed native subscription account identity.
+    /// A shared leased Instance is sufficient: the exact successor check and
+    /// insertion are in one SQLite transaction. Conflicting writes fail closed.
+    /// The authenticated host must still serialize account lifecycle effects.
     /// The digest is an opaque non-secret host binding, not a credential.
     /// An exact retry is allowed only at the expected successor epoch, and
     /// a previously revoked native identity cannot be silently reactivated.
-    pub async fn record_native_provider_account(&mut self,uid:u32,id:&str,provider:ProviderKind,
+    pub async fn record_native_provider_account(&self,uid:u32,id:&str,provider:ProviderKind,
         expected_epoch:u64,proof:[u8;32],now:u64)->Result<ProviderAccountKey>{
         if !valid_id(id)||!matches!(provider,ProviderKind::Codex|ProviderKind::Claude){
             return Err(StoreError::ProviderTransition);
@@ -104,7 +107,7 @@ impl Instance {
         let result=row.map(|(bound,revoked)|Ok::<_,StoreError>(ProviderAccountSummary{key:k.clone(),provider,billing:BillingKind::Subscription,bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?})).transpose()?;
         tx.commit().await?;Ok(result)
     }
-    pub async fn revoke_provider_account(&mut self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<()> {
+    pub async fn revoke_provider_account(&self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<()> {
         if !valid_key(k) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;

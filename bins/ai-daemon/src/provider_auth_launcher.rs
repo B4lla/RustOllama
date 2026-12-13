@@ -84,7 +84,7 @@ impl<'a,H:Host,S:AnchorStore> HostedLogin<'a,H,S>{
     /// executables, account attestations or authority from the client.
     /// Bind the socket under the existing exclusive instance lease before
     /// launching the native child. Failure drops only our own listener.
-    pub async fn launch(db:&'a mut Instance,prepared:Prepared,scope:Scope,
+    pub async fn launch(db:&'a Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
         group:cgroup::Group,terminal:&mut Terminal,mut clock:impl FnMut()->u64)->Result<Self,Error>{
         let dir=linux::checked_directory(db.instance_directory())?;

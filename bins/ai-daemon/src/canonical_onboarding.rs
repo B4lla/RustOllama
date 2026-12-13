@@ -1,4 +1,4 @@
-//! Local human-driven Codex OAuth controller. Retains the unique mutable
+//! Local human-driven Codex OAuth controller. Retains the existing leased
 //! F01 instance and the native journal/anchor/authority borrows. No RPC from
 //! the UI, URLs, tokens, arbitrary command or automatic browser launch.
 use ai_domain::EvidenceId;
@@ -35,14 +35,14 @@ pub fn allows(state:State,initialized:bool,step:Step)->bool{
     }
 }
 pub struct Login<'a,H:Host,S:AnchorStore>{
-    db:&'a mut Instance,native:JournalLogin<'a,H,S>,account:AccountKey,scope:Scope,
+    db:&'a Instance,native:JournalLogin<'a,H,S>,account:AccountKey,scope:Scope,
     state:State,epoch:Option<ProviderAccountKey>,
 }
 impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
     /// Fresh native slot only, preflight before claiming or spawning.
     /// Application must supply independently authenticated host and gated
     /// cgroup prepared for this exact login fingerprint.
-    pub async fn launch(db:&'a mut Instance,prepared:Prepared,scope:Scope,
+    pub async fn launch(db:&'a Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
         group:cgroup::Group,confirmed:bool,mut clock:impl FnMut()->u64)->Result<Self>{
         if !confirmed{return Err(Error::State);}
