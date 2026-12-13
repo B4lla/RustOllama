@@ -353,3 +353,24 @@ fn lease_expiry_precedes_fresh_heartbeat_and_measurement() {
     assert_eq!(c.confirmed_stopped(lease), Ok(()));
     assert!(c.grant_data(s, r, Objective::Model, 7).is_ok());
 }
+
+#[test]
+fn reviewed_activation_grant_checks_exact_local_measurement_and_exclusivity() {
+    let mut c = coordinator();
+    let s = online(&mut c);
+    let m = link(10, 100, 200);
+    let r = route(&mut c, s, 2, m);
+    assert_eq!(c.reviewed_route(s, r), Ok((endpoint(2), 0, m)));
+    assert_eq!(c.grant_reviewed_activations(s, r, endpoint(3), 0, m, 15), Err(Error::Denied));
+    assert_eq!(c.grant_reviewed_activations(s, r, endpoint(2), 1, m, 15), Err(Error::Denied));
+    assert_eq!(c.grant_reviewed_activations(s, r, endpoint(2), 0, link(10, 101, 200), 15), Err(Error::Denied));
+    let lease = c.grant_reviewed_activations(s, r, endpoint(2), 0, m, 15)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(lease.objective, Objective::Activations);
+    assert_eq!(c.reviewed_route(s, r), Err(Error::Busy));
+    assert_eq!(c.mark_uncertain(lease), Ok(()));
+    assert_eq!(c.reviewed_route(s, r), Err(Error::Busy));
+    assert_eq!(c.confirmed_stopped(lease), Ok(()));
+    assert_eq!(c.tick(8), Ok(()));
+    assert!(c.reviewed_route(s, r).is_err());
+}

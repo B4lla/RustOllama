@@ -16,7 +16,7 @@ use std::{path::{Path, PathBuf}, time::Duration};
 use tokio::sync::oneshot;
 
 #[cfg(feature = "credential-result-host")]
-use ai_node_agent::{control::DataLease, credential_pairing::{self, Registry}};
+use ai_node_agent::{control::{DataLease, Session, Endpoint}, credential_pairing::{self, Registry}};
 #[cfg(feature = "credential-result-host")]
 use ai_runtime_llamacpp::{
     distributed::Digest,
@@ -451,6 +451,56 @@ impl DaemonTransport {
             &self.control, lease, request, routes, policy, selected, rate,
             reviewed, latest, max_age, trust,
         ).map_err(Error::Host)
+    }
+
+    /// Acquire F19 and F23 in the same synchronous owner boundary. A
+    /// rejected admission that never consumed a durable grant may undo
+    /// its *unexposed local lease* only; it cannot establish worker absence.
+    #[cfg(feature = "credential-result-host")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grant_and_admit_authenticated(
+        &mut self, registry: &Registry, node: Digest, session: Session,
+        request: Request, routes: &[Candidate], policy: Policy, selected: Candidate,
+        rate: RateLimits, reviewed: &Observation, latest: &Observation,
+        max_age: u64, trust: TrustReview, now: u64,
+    ) -> Result<Admission, Error> {
+        let participant = request.participant;
+        self.require_starting(participant, now)?;
+        if self.host.tracks(participant) || request.now_ms != now || policy.now != now
+            || participant.data.is_none_or(|d| d.link != selected.id || d.route_evidence != selected.review)
+            || session.peer != selected.peer || session.peer != request.binding.peer
+            || session.epoch != participant.fence.peer_epoch
+            || selected.source != request.route.local.ip()
+            || selected.destination != request.route.peer.ip()
+        { return Err(Error::Binding); }
+        registry.verified_deadline(node, session, now).map_err(Error::Pairing)?;
+        self.control.tick(now).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        self.control.credential_session_deadline(session)
+            .map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        // Obtain the existing measured link, not metrics synthesized from
+        // a peer or a candidate. Exact candidate fields must match it.
+        let (endpoint, at, metrics) = self.control.reviewed_route(session, selected.id)
+            .map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        if endpoint != (Endpoint { interface: selected.interface, source: selected.source,
+            destination: request.route.peer }) || at != selected.observed_at
+            || metrics.outbound_bps != selected.outbound_bps
+            || metrics.inbound_bps != selected.inbound_bps || metrics.rtt_micros != selected.rtt_micros
+        { return Err(Error::Binding); }
+        let lease = self.control.grant_reviewed_activations(session, selected.id, endpoint, at,
+            metrics, participant.expires_at).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        let result = self.admit_authenticated(registry, node, lease, request, routes, policy, selected,
+            rate, reviewed, latest, max_age, trust, now);
+        if result.is_err() {
+            if self.host.tracks(participant) {
+                self.control.mark_uncertain(lease).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+            } else {
+                // No admission escaped this synchronous call; the host
+                // tracks even ambiguous durable writes. Only local unused
+                // F19 lease is undone, never F20 reservation/remote state.
+                self.control.confirmed_stopped(lease).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+            }
+        }
+        result
     }
 
     /// Recheck the durable pairing registry, including independent verified

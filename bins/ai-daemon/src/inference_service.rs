@@ -6,7 +6,7 @@ use crate::{
     inference_transport::{self, DaemonTransport, StopAdapter, StopProgress, ServiceStatus, AbsenceProgress},
 };
 use ai_node_agent::{
-    control::{Session, DataLease},
+    control::Session,
     credential_pairing::{self, Registry, Pending},
     inference_stop::sockets::{self, PairPlan},
     transport_monitor::{Clock, LinuxCollector},
@@ -119,12 +119,12 @@ impl PulseSchedule {
     }
 }
 
-/// Local F01 admission input. Lease, topology, observed route and trust
-/// are reviewed independently; this service does not invent measurements,
-/// issue credentials, select devices or acquire a new F19 lease.
+/// Local F01 admission input. Session, topology, observed route and trust
+/// are reviewed independently; the service acquires the exact F19 lease.
+/// It does not invent measurements, issue credentials or select devices.
 pub struct AdmissionInput {
     pub node: Hash,
-    pub lease: DataLease,
+    pub session: Session,
     pub request: Request,
     pub routes: Vec<Candidate>,
     pub policy: Policy,
@@ -246,13 +246,13 @@ impl<L: StopAdapter> Service<L> {
         { return Err(Error::Config); }
         self.transport.require_starting(participant, now).map_err(Error::Transport)?;
         let identity = self.registry.identity(input.node).map_err(Error::Pairing)?;
-        if input.lease.session.peer != identity.pin || input.lease.session.epoch != participant.fence.peer_epoch
+        if input.session.peer != identity.pin || input.session.epoch != participant.fence.peer_epoch
             || input.request.binding.peer != identity.pin
         { return Err(Error::Config); }
         self.remote.register(&self.registry, input.node, participant, now).map_err(Error::Remote)?;
         input.request.now_ms = now;
         input.policy.now = now;
-        let result = self.transport.admit_authenticated(&self.registry, input.node, input.lease,
+        let result = self.transport.grant_and_admit_authenticated(&self.registry, input.node, input.session,
             input.request, &input.routes, input.policy, input.selected, input.rate,
             &input.reviewed, &input.latest, input.max_age_ms, input.trust, now)
             .map_err(Error::Transport);

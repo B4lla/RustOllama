@@ -539,6 +539,34 @@ impl Coordinator {
     }
 
     /// Separate data-plane approval receipt, not a grant from control-plane authentication.
+    /// Read a currently eligible, idle manual route with its actual local
+    /// measurement. This is not a lease and has no network side effects.
+    pub fn reviewed_route(&self, session: Session, route: RouteId)
+        -> Result<(Endpoint, u64, LinkMetrics), Error> {
+        let choice = self.choose_route(session, Objective::Activations, RoutePolicy::Manual(route))?;
+        let p = self.online(session)?;
+        let r = p.routes.get(&route).ok_or(Error::Unknown)?;
+        let (at, metrics) = r.measurement.ok_or(Error::Stale)?;
+        Ok((choice.endpoint, at, metrics))
+    }
+
+    /// Grant only the exact independently reviewed activation route. No
+    /// selection fallback, no caller-created lease, and no refresh of the
+    /// measurement timestamp. The transport owner still checks custody,
+    /// F20, route inventory and TLS before exposing any admission.
+    pub fn grant_reviewed_activations(
+        &mut self, session: Session, route: RouteId, endpoint: Endpoint,
+        observed_at: u64, metrics: LinkMetrics, expires_at: u64,
+    ) -> Result<DataLease, Error> {
+        let choice = self.choose_route(session, Objective::Activations, RoutePolicy::Manual(route))?;
+        let p = self.online(session)?;
+        let r = p.routes.get(&route).ok_or(Error::Unknown)?;
+        if choice.endpoint != endpoint || choice.measured_at != observed_at
+            || r.measurement != Some((observed_at, metrics))
+        { return Err(Error::Denied); }
+        self.grant_data(session, route, Objective::Activations, expires_at)
+    }
+
     pub fn grant_data(
         &mut self,
         session: Session,
