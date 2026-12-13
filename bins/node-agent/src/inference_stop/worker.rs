@@ -14,7 +14,7 @@ use ai_runtime_llamacpp::{
     rpc_supervisor::{Absence, Intent, Participant},
 };
 use std::path::Path;
-use tokio::{net::TcpStream, process::Child, sync::oneshot, time::{self, MissedTickBehavior}};
+use tokio::{net::TcpStream, process::Child, sync::{oneshot, mpsc}, time::{self, MissedTickBehavior}};
 use crate::transport_monitor::Clock;
 use std::{net::SocketAddr, time::Duration};
 
@@ -78,6 +78,51 @@ impl Drop for RelayGuard<'_> {
     fn drop(&mut self) {
         let _ = self.active.request_stop(stop_intent(self.active.participant));
     }
+}
+
+/// Two connected, independently reviewed control sockets from the local
+/// control service. Neither is chosen by a remote request. The bounded
+/// queue delivers these only when the exact participant needs stopping.
+pub struct StopExchange {
+    pub participant: Participant,
+    pub offer_socket: TcpStream,
+    pub offer_route: Route,
+    pub stop_socket: TcpStream,
+    pub stop_route: Route,
+    pub timeout_ms: u64,
+}
+
+async fn stop_during_relay(
+    store: &mut Store, identity: Identity, participant: Participant, client: &Client,
+    mut incoming: mpsc::Receiver<StopExchange>, signal: oneshot::Sender<()>,
+) -> Result<(), Error> {
+    let exchange = incoming.recv().await.ok_or(Error::RelayStopped)?;
+    if exchange.participant != participant || exchange.timeout_ms == 0 || exchange.timeout_ms > 10_000 {
+        return Err(Error::Binding);
+    }
+    let started = time::Instant::now();
+    let target = OfferTarget { coordinator_pin: identity.coordinator, worker_pin: identity.worker,
+        node: identity.node, epoch: participant.fence.peer_epoch,
+        attempt: super::attempt(stop_intent(participant)).map_err(|e| Error::Stop(super::Error::Wire(e)))?,
+        purpose: OfferPurpose::Stop };
+    let mut failure = None;
+    let offered = client.receive_inference_offer(exchange.offer_socket, exchange.offer_route,
+        target, exchange.timeout_ms, |offer| {
+            store.remember_stop_challenge(offer.scope(), participant)
+                .map_err(|error| { failure = Some(error); WireError::Scope })
+        }).await;
+    if let Some(error) = failure { return Err(Error::Store(error)); }
+    let offer = offered.map_err(|e| Error::Stop(super::Error::Wire(e)))?;
+    let until = started + Duration::from_millis(offer.ttl_ms.min(exchange.timeout_ms));
+    let remaining = u64::try_from(until.saturating_duration_since(time::Instant::now()).as_millis())
+        .map_err(|_| Error::Clock)?;
+    if remaining == 0 { return Err(Error::Binding); }
+    // Durable challenge has already been burned. No expectation can be
+    // recovered or reused. Signal only after exact Stop authentication.
+    // The ACK means the owning relay accepted a stop signal, not absence.
+    client.receive_inference_stop(exchange.stop_socket, exchange.stop_route, offer.scope(), remaining,
+        || signal.send(()).map_err(|_| WireError::Scope))
+        .await.map_err(|e| Error::Stop(super::Error::Wire(e)))
 }
 
 /// One owned runtime at a time; durable policy may allow more, but this
@@ -571,9 +616,29 @@ impl Worker {
     /// The sender closing is also cancellation.
     pub async fn run_published_relay(
         &mut self, participant: Participant,
-        mut tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
+        tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
         clock: &Clock,
-        mut stop: oneshot::Receiver<()>,
+        stop: oneshot::Receiver<()>,
+    ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
+        self.run_relay_inner(participant, tunnel, clock, stop, None).await
+    }
+
+    /// Keep a bounded, independently supplied Stop control lane alive
+    /// concurrently with the data pump. The local owner must supply the
+    /// sockets (capacity one is sufficient) and revoke on pairing/route loss.
+    /// No background task, mutex over Worker, or second runtime owner.
+    pub async fn run_published_relay_with_stop(
+        &mut self, participant: Participant, tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
+        clock: &Clock, stop: oneshot::Receiver<()>, client: &Client,
+        incoming: mpsc::Receiver<StopExchange>,
+    ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
+        self.run_relay_inner(participant, tunnel, clock, stop, Some((client, incoming))).await
+    }
+
+    async fn run_relay_inner(
+        &mut self, participant: Participant, mut tunnel: ai_runtime_llamacpp::rpc_mtls::Tunnel,
+        clock: &Clock, mut stop: oneshot::Receiver<()>,
+        control: Option<(&Client, mpsc::Receiver<StopExchange>)>,
     ) -> Result<ai_runtime_llamacpp::rpc_relay::Report, Error> {
         let now = clock.now().map_err(|_| Error::Clock)?;
         self.tick(now)?;
@@ -591,26 +656,61 @@ impl Worker {
         let mut interval = time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut floor = now;
-        let relay = tunnel.worker();
-        tokio::pin!(relay);
-        let result = loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => break Err(Error::RelayStopped),
-                _ = interval.tick() => {
-                    let at = clock.now().map_err(|_| Error::Clock)?;
-                    if at < floor { break Err(Error::Clock); }
-                    floor = at;
-                    let child = guard.active.child.as_mut().ok_or(Error::Recovery)?;
-                    if at >= participant.expires_at || child.try_wait().map_err(Error::Child)?.is_some() {
-                        break Err(Error::RelayStopped);
-                    }
-                }
-                report = &mut relay => break report.map_err(Error::Tunnel),
+        let (signal_tx, mut signal_rx) = oneshot::channel();
+        let identity = self.identity;
+        let has_control = control.is_some();
+        let control_future = async {
+            match control {
+                Some((client, incoming)) => stop_during_relay(&mut self.store, identity, participant,
+                    client, incoming, signal_tx).await,
+                None => std::future::pending::<Result<(), Error>>().await,
             }
         };
-        // Drop of guard requests process stop on every result including
-        // normal relay EOF; capacity remains held until positive cleanup.
+        tokio::pin!(control_future);
+        let mut finish_ack = false;
+        let result = {
+            let relay = tunnel.worker();
+            tokio::pin!(relay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break Err(Error::RelayStopped),
+                    signal = &mut signal_rx, if has_control => {
+                        // Dropping the data future closes its sockets and
+                        // releases its local session lease before ACK drain.
+                        finish_ack = signal.is_ok();
+                        break Err(Error::RelayStopped);
+                    }
+                    result = &mut control_future, if has_control => {
+                        // A completed or failed control exchange ends the
+                        // relay conservatively. Never restart this tunnel.
+                        break result.and(Err(Error::RelayStopped));
+                    }
+                    _ = interval.tick() => {
+                        let at = clock.now().map_err(|_| Error::Clock)?;
+                        if at < floor { break Err(Error::Clock); }
+                        floor = at;
+                        let child = guard.active.child.as_mut().ok_or(Error::Recovery)?;
+                        if at >= participant.expires_at || child.try_wait().map_err(Error::Child)?.is_some() {
+                            break Err(Error::RelayStopped);
+                        }
+                    }
+                    report = &mut relay => break report.map_err(Error::Tunnel),
+                }
+            }
+        };
+        // Payload is closed before the process stop and any remaining ACK.
+        // On cancellation the guard still requests stop. No release occurs.
+        let stopped = guard.active.request_stop(stop_intent(participant));
+        if finish_ack {
+            // The control exchange is already bounded by the original offer
+            // deadline. Preserve a lost ACK as uncertainty, never as rollback.
+            let ack = control_future.await;
+            stopped?;
+            ack?;
+        } else {
+            stopped?;
+        }
         self.now = floor;
         result
     }

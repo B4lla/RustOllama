@@ -538,3 +538,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 generación CSPRNG y oferta autenticada con tombstones previos a I/O/ACK en coordinador y worker; permisos volátiles one-shot por propósito/TTL para Stop/Ready/Absence. Pendiente loop/listener F01 y validación física.
 
 - [x] F23 prioridad de Stop sobre oferta Ready pendiente, consumo antes de promoción Ready y regresión de permiso one-shot/caducidad.
+
+- [x] F23 Stop autenticado concurrente al pump con lane acotada local de sockets, persistencia previa, cancelación priorizada, cierre del relay y parada del grupo antes de drenaje ACK; pendiente servicio F01 que entregue sockets y monitor paralelo.
