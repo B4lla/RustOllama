@@ -162,14 +162,25 @@ impl ReadUi {
         let generation=request.generation();
         let delivery_scope=self.scope.create_child();
         let notify=create_ext_action(delivery_scope,move|completion|{
-            self.model.update(|m|{let _=m.complete_claude_runtime(completion);});
+            let accepted=self.model.try_update(|m|m.complete_claude_runtime(completion)).unwrap_or(false);
             delivery_scope.dispose();
+            if accepted{self.arm_claude_runtime();}
         });
         if std::thread::Builder::new().name("claude-runtime-read".into())
             .spawn(move||notify(request.run_local())).is_err(){
             delivery_scope.dispose();
             self.model.update(|m|m.claude_runtime_view().start_failed(generation));
+            self.arm_claude_runtime();
         }
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn arm_claude_runtime(self){
+        let Some(Some(wake))=self.model.try_update(Model::arm_claude_runtime)else{return;};
+        let _=floem::action::exec_after(wake.delay(),move |_|{
+            if self.model.try_update(|m|m.wake_claude_runtime(wake))==Some(true){
+                self.pump_claude_runtime();
+            }
+        });
     }
     fn pump_diagnostic(self) {
         if !self.model.with(Model::diagnostic_ready) { return; }

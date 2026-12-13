@@ -27,9 +27,15 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,failed:bool}
+    snapshot:Option<(Presentation,Instant)>,failed:bool,wake:Option<u64>}
 pub struct Request{generation:u64,selection:Selection}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>}
+/// A one-shot UI wake, fenced by the same generation as its observation.
+#[derive(Clone,Copy)]
+pub struct Wake{generation:u64,delay:Duration}
+impl Wake{pub fn delay(self)->Duration{self.delay}}
+const REFRESH_INTERVAL:Duration=Duration::from_secs(5);
+const FAILURE_BACKOFF:Duration=Duration::from_secs(10);
 impl Request{
     pub fn generation(&self)->u64{self.generation}
     /// Out-of-process read-only refresh. Anchor the daemon's remaining TTL
@@ -86,10 +92,12 @@ impl Request{
 }
 impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
-    pub fn disconnect(&mut self){
-        self.selection=None;self.snapshot=None;self.busy=false;self.failed=false;
+    /// Retire in-flight results and timer callbacks without changing selection.
+    pub fn suspend(&mut self){
+        self.snapshot=None;self.busy=false;self.failed=false;self.wake=None;
         self.generation=self.generation.saturating_add(1);
     }
+    pub fn disconnect(&mut self){self.suspend();self.selection=None;}
     pub fn select(&mut self,dir:&Path,session:String,account:String)->Result<(),ControlError>{
         self.disconnect();
         ClientSnapshot::new(session.clone(),account.clone())?;
@@ -100,7 +108,7 @@ impl View{
         if self.busy{return None;}
         let selection=self.selection.clone()?;
         self.generation=self.generation.checked_add(1)?;
-        self.busy=true;self.failed=false;
+        self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;
         Some(Request{generation:self.generation,selection})
     }
     pub fn complete(&mut self,c:Completion)->bool{
@@ -117,7 +125,22 @@ impl View{
         true
     }
     pub fn start_failed(&mut self,generation:u64){if self.busy&&generation==self.generation{self.snapshot=None;self.busy=false;self.failed=true;}}
-    pub fn ready(&self)->bool{self.configured()&&!self.busy}
+    pub fn ready(&self)->bool{self.configured()&&!self.busy&&self.generation<u64::MAX}
+    pub fn arm(&mut self)->Option<Wake>{
+        if !self.ready()||self.wake.is_some(){return None;}
+        let delay=if self.failed{FAILURE_BACKOFF}else{
+            self.snapshot.as_ref().map_or(REFRESH_INTERVAL,|(_,end)|
+                end.saturating_duration_since(Instant::now()).min(REFRESH_INTERVAL))
+        };
+        self.wake=Some(self.generation);
+        Some(Wake{generation:self.generation,delay})
+    }
+    /// Clear the old sample before starting another exchange. Even a slow
+    /// worker cannot leave an expired value visible on a static screen.
+    pub fn wake(&mut self,wake:Wake)->bool{
+        if self.wake!=Some(wake.generation)||self.generation!=wake.generation||!self.ready(){return false;}
+        self.wake=None;self.snapshot=None;true
+    }
     pub fn presentation(&self)->Option<&Presentation>{
         self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
     }
@@ -156,6 +179,19 @@ mod tests{
         assert!(split_args(args).is_ok());
         let args=vec!["fixture","--claude-runtime","relative","s","a"].into_iter().map(OsString::from).collect();
         assert!(split_args(args).is_err());
+    }
+    #[test]fn wake_is_one_shot_and_navigation_retires_it(){
+        let mut v=View::default();
+        assert!(v.select(Path::new("/fixture"),"s".into(),"a".into()).is_ok());
+        let Some(w)=v.arm()else{panic!("wake");};
+        assert!(v.arm().is_none());
+        assert!(v.wake(w));assert!(!v.wake(w));
+        let Some(w)=v.arm()else{panic!("second wake");};
+        v.suspend();
+        assert!(!v.wake(w));assert!(v.configured());assert!(v.presentation().is_none());
+        let Some(r)=v.begin()else{panic!("request");};
+        assert!(v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid)}));
+        assert_eq!(v.arm().map(Wake::delay),Some(FAILURE_BACKOFF));
     }
     #[test]fn selection_change_retires_pending_completion(){
         let mut v=View::default();

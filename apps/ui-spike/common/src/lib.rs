@@ -531,7 +531,18 @@ impl Model {
         self.claude_runtime.begin()
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    pub fn complete_claude_runtime(&mut self,c:claude_runtime_view::Completion)->bool{self.claude_runtime.complete(c)}
+    pub fn complete_claude_runtime(&mut self,c:claude_runtime_view::Completion)->bool{
+        self.display.panel==Panel::Providers&&self.claude_runtime.complete(c)
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn arm_claude_runtime(&mut self)->Option<claude_runtime_view::Wake>{
+        if self.display.panel!=Panel::Providers{return None;}
+        self.claude_runtime.arm()
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn wake_claude_runtime(&mut self,w:claude_runtime_view::Wake)->bool{
+        self.display.panel==Panel::Providers&&self.claude_runtime.wake(w)
+    }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
@@ -1074,6 +1085,8 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.claude_runtime.suspend();}
         self.diagnostic.navigate(self.display.panel,panel);
         self.service_review.navigate(self.display.panel,panel);
         #[cfg(feature="manual-pty")]

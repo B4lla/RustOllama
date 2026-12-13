@@ -103,7 +103,18 @@ impl Shell {
         cx.spawn(async move|entity,cx|{
             let completion=work.await;
             let _=entity.update(cx,|this,cx|{
-                if this.model.complete_claude_runtime(completion){cx.notify();}
+                if this.model.complete_claude_runtime(completion){cx.notify();this.arm_claude_runtime(cx);}
+            });
+        }).detach();
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn arm_claude_runtime(&mut self,cx:&mut Context<Self>){
+        let Some(wake)=self.model.arm_claude_runtime()else{return;};
+        let timer=cx.background_executor().timer(wake.delay());
+        cx.spawn(async move|entity,cx|{
+            timer.await;
+            let _=entity.update(cx,|this,cx|{
+                if this.model.wake_claude_runtime(wake){this.pump_claude_runtime(cx);cx.notify();}
             });
         }).detach();
     }
