@@ -168,3 +168,32 @@ fn saved_inventory_is_not_physical_verification_or_payload_access()->TestResult{
     }
     Ok(())
 }
+
+#[test]
+fn compaction_queries_do_not_attest_idleness_or_authorize_execution()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-chat",d,"chat"])?;
+    success(&["lab-create-session",d,"s","chat"])?;
+    for query in [vec!["compaction-policy"],vec!["compaction-assessment","1","100","manual"],vec!["compaction-attempt","a"]]{
+        let mut args=vec!["lab-canonical-metadata",d,"session","s"];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["result"]["execution_authorized"],false);
+        if v["result"]["kind"]=="compaction-assessment"{
+            assert_eq!(v["result"]["runtime_idle_verified"],false);
+            assert_eq!(v["result"]["readiness"],"NoPolicy");
+            assert_eq!(v["result"]["count"]["kind"],"unknown");
+        }else{assert!(v["result"]["record"].is_null());}
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"global","global","compaction-policy"],
+        vec!["lab-canonical-metadata",d,"session","s","compaction-assessment","1","100","force"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    Ok(())
+}
