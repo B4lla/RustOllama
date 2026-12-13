@@ -265,6 +265,12 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 pub enum Action {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeTarget{revision:u64,next:bool},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeCatalogPage{generation:u64,next:bool},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeCatalogFocus{generation:u64,index:usize,next:bool},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeCatalogOpen{generation:u64,index:usize},
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
     DiagnosticRefresh(u64), DiagnosticCancel(u64), HistoryCaptureRead(u64), PreferencesCaptureRead(u64), PreferencesCaptureApply(u64), OperationsRead { revision: u64, panel: Panel }, ModelInventoryRead(u64), CatalogPage { revision: u64, next: bool },
     #[cfg(feature="manual-pty")]
@@ -660,6 +666,13 @@ impl Model {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if let Action::ClaudeTarget{revision,next}=action{
             return self.display.panel==Panel::Providers&&self.claude_runtime.switch(revision,next);
+        }
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        match action{
+            Action::ClaudeCatalogPage{generation,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.catalog_page(generation,next),
+            Action::ClaudeCatalogFocus{generation,index,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.focus_account(generation,index,next),
+            Action::ClaudeCatalogOpen{generation,index}=>return self.display.panel==Panel::Providers&&self.claude_runtime.open_account(generation,index),
+            _=>{}
         }
         if let Action::Notifications{revision,command}=action{
             // Presentation-only: no navigation, pointer/composition changes or I/O.

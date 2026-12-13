@@ -56,7 +56,7 @@ impl ReadUi {
         self.pump();
         self.pump_diagnostic();
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}){self.pump_claude_runtime();}
+        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}){self.pump_claude_runtime();}
         self.pump_git_capture();
         self.pump_workspace();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){

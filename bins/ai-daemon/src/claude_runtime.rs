@@ -115,7 +115,9 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
             if let Err(e)=self.owner.review_metadata().await{self.queue.clear()?;return Err(e.into());}
             match source{
                 Some(s)=>match self.owner.observe(s).await{
-                    Ok(v)=>Some(project(v)),Err(e)=>{self.queue.clear()?;return Err(e.into());}},
+                    Ok(v)=>Some(project(v)),
+                    Err(ServiceError::Observation(claude_observations::Error::Unavailable))=>None,
+                    Err(e)=>{self.queue.clear()?;return Err(e.into());}},
                 None=>None,
             }
         };
@@ -233,8 +235,8 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         let now=self.owner.runtime_now()?;
         let view=self.owner.lifecycle_view();
         if now<self.queue.last_now{self.queue.clear()?;return Err(Error::Denied);}
-        if self.owner.stopping(){self.queue.clear()?;}
-        else if self.queue.sample.as_ref().is_some_and(|s|now>=self.queue.expires
+        if self.queue.sample.as_ref().is_some_and(|s|now>=self.queue.expires
+            ||s.stopping!=view.stopping
             ||s.stage!=stage(&view)||s.recovery!=view.recovery_required
             ||s.quiescent!=view.quiescent||s.reselect!=view.can_reselect
             ||s.attempt.as_ref()!=self.owner.runtime_attempt()){

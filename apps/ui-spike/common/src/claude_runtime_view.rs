@@ -5,6 +5,7 @@ use ai_ipc::{claude_runtime::{ClientSnapshot,Presentation},control::ControlError
 use std::{path::{Path,PathBuf},time::{Duration,Instant},ffi::OsString,io};
 use ai_ipc::claude_runtime::{self as wire,Operation,Reply,Code,Stage};
 const MAX_TARGETS:usize=16;
+const MAX_CATALOG_PAGES:usize=64;
 pub(crate) type Target=(PathBuf,String,String);
 pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<Target>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime"||a=="--claude-runtimes").then_some(i)).collect();
@@ -36,8 +37,8 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,failed:bool,wake:Option<u64>}
-pub struct Request{generation:u64,selection:Selection}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>}
+pub struct Request{generation:u64,selection:Selection,after:Option<String>}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>}
 /// A one-shot UI wake, fenced by the same generation as its observation.
 #[derive(Clone,Copy)]
@@ -61,7 +62,7 @@ impl Request{
     }
     async fn read_catalog(&self)->Result<(wire::CatalogReply,Instant),ControlError>{
         let q=wire::CatalogRequest{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
-            account:self.selection.account.clone(),epoch:1,after:None,limit:wire::CATALOG_LIMIT};
+            account:self.selection.account.clone(),epoch:1,after:self.after.clone(),limit:wire::CATALOG_LIMIT};
         let anchor=Instant::now();
         let reply=ai_ipc::linux::claude_catalog_request(&self.selection.dir,q.clone()).await?;
         wire::validate_catalog_exchange(&q,&reply)?;
@@ -118,7 +119,7 @@ impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
     /// Retire in-flight results and timer callbacks without changing selection.
     pub fn suspend(&mut self){
-        self.snapshot=None;self.catalog=None;self.busy=false;self.failed=false;self.wake=None;
+        self.snapshot=None;self.catalog=None;self.cursors.clear();self.catalog_focus=0;self.busy=false;self.failed=false;self.wake=None;
         self.generation=self.generation.saturating_add(1);
     }
     pub fn disconnect(&mut self){self.suspend();self.selection=None;self.targets.clear();self.active=0;self.selection_revision=self.selection_revision.saturating_add(1);}
@@ -145,25 +146,88 @@ impl View{
         if self.selection_revision!=revision||self.selection_revision==u64::MAX||self.generation==u64::MAX{return false;}
         let Some(index)=self.target_index(next)else{return false;};
         let Some(selection)=self.targets.get(index).cloned()else{return false;};
+        self.activate(index,selection)
+    }
+    fn activate(&mut self,index:usize,selection:Selection)->bool{
+        if index==self.active||self.selection_revision==u64::MAX||self.generation==u64::MAX{return false;}
         self.suspend();self.active=index;self.selection=Some(selection);
         self.selection_revision+=1;true
+    }
+    fn current_catalog(&self)->Option<&wire::CatalogReply>{
+        if self.busy||self.presentation().is_none(){return None;}
+        self.catalog.as_ref().filter(|(page,end)|Instant::now()<*end
+            &&page.after.as_ref()==self.cursors.last()).map(|(page,_)|page)
+    }
+    pub fn catalog_page(&mut self,generation:u64,next:bool)->bool{
+        if generation!=self.generation||!self.ready(){return false;}
+        if next{
+            let Some(cursor)=self.current_catalog().and_then(|p|p.next.clone())else{return false;};
+            if self.cursors.len()+1>=MAX_CATALOG_PAGES||self.cursors.contains(&cursor){return false;}
+            self.cursors.push(cursor);
+        }else if self.cursors.pop().is_none(){return false;}
+        self.snapshot=None;self.catalog=None;self.catalog_focus=0;self.wake=None;true
+    }
+    fn focus_index(&self,next:bool)->Option<usize>{
+        let len=self.current_catalog()?.accounts.len();
+        if next{self.catalog_focus.checked_add(1).filter(|i|*i<len)}
+        else{self.catalog_focus.checked_sub(1).filter(|i|*i<len)}
+    }
+    pub fn focus_account(&mut self,generation:u64,index:usize,next:bool)->bool{
+        if generation!=self.generation||index!=self.catalog_focus{return false;}
+        let Some(index)=self.focus_index(next)else{return false;};
+        self.catalog_focus=index;true
+    }
+    fn matching_target(&self)->Option<usize>{
+        let row=self.current_catalog()?.accounts.get(self.catalog_focus)?;
+        if row.revoked||!row.subscription||row.epoch!=1{return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.account==row.account);
+        let (index,_)=matches.next()?;
+        if matches.next().is_some()||index==self.active{return None;}
+        Some(index)
+    }
+    /// Explicit diagnostic navigation only. The destination independently
+    /// checks its own live account/session, never trusts the catalog row.
+    pub fn open_account(&mut self,generation:u64,index:usize)->bool{
+        if generation!=self.generation||index!=self.catalog_focus{return false;}
+        let Some(target)=self.matching_target()else{return false;};
+        let Some(selection)=self.targets.get(target).cloned()else{return false;};
+        self.activate(target,selection)
     }
     fn target_index(&self,next:bool)->Option<usize>{
         if next{self.active.checked_add(1).filter(|i|*i<self.targets.len())}else{self.active.checked_sub(1)}
     }
     pub fn controls(&self)->Vec<crate::ControlSpec>{
-        if self.targets.len()<2{return Vec::new();}
-        [("claude-target-prev",crate::Text::ClaudePreviousTarget,false),("claude-target-next",crate::Text::ClaudeNextTarget,true)]
-            .into_iter().map(|(id,label,next)|crate::ControlSpec{id,label,selected:false,
-                action:self.target_index(next).filter(|_|self.selection_revision<u64::MAX&&self.generation<u64::MAX)
-                    .map(|_|crate::Action::ClaudeTarget{revision:self.selection_revision,next})}).collect()
+        if !self.configured(){return Vec::new();}
+        use crate::{Action,ControlSpec,Text};
+        let mut controls=Vec::new();
+        if self.targets.len()>1{
+            controls.extend([("claude-target-prev",Text::ClaudePreviousTarget,false),("claude-target-next",Text::ClaudeNextTarget,true)]
+                .into_iter().map(|(id,label,next)|ControlSpec{id,label,selected:false,
+                    action:self.target_index(next).filter(|_|self.selection_revision<u64::MAX&&self.generation<u64::MAX)
+                        .map(|_|Action::ClaudeTarget{revision:self.selection_revision,next})}));
+        }
+        let generation=self.generation;
+        for (id,label,next) in [("claude-page-prev",Text::ClaudePreviousPage,false),("claude-page-next",Text::ClaudeNextPage,true)]{
+            let allowed=self.ready()&&if next{self.cursors.len()+1<MAX_CATALOG_PAGES
+                &&self.current_catalog().and_then(|p|p.next.as_ref()).is_some_and(|c|!self.cursors.contains(c))}
+                else{!self.cursors.is_empty()};
+            controls.push(ControlSpec{id,label,selected:false,action:allowed.then_some(Action::ClaudeCatalogPage{generation,next})});
+        }
+        for (id,label,next) in [("claude-row-prev",Text::ClaudePreviousAccount,false),("claude-row-next",Text::ClaudeNextAccount,true)]{
+            controls.push(ControlSpec{id,label,selected:false,action:self.focus_index(next)
+                .map(|_|Action::ClaudeCatalogFocus{generation,index:self.catalog_focus,next})});
+        }
+        controls.push(ControlSpec{id:"claude-row-open",label:Text::ClaudeOpenTarget,selected:false,
+            action:self.matching_target().filter(|_|self.selection_revision<u64::MAX&&self.generation<u64::MAX)
+                .map(|_|Action::ClaudeCatalogOpen{generation,index:self.catalog_focus})});
+        controls
     }
     pub fn begin(&mut self)->Option<Request>{
         if self.busy{return None;}
         let selection=self.selection.clone()?;
         self.generation=self.generation.checked_add(1)?;
         self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;self.catalog=None;
-        Some(Request{generation:self.generation,selection})
+        Some(Request{generation:self.generation,selection,after:self.cursors.last().cloned()})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
@@ -174,7 +238,8 @@ impl View{
                 &&self.selection.as_ref().is_some_and(|s|s.session==v.session&&s.account==v.account)
                 &&self.snapshot.as_ref().is_none_or(|(old,_)|old.revision<=v.revision)=>{
                 self.catalog=c.catalog.filter(|(page,end)|Instant::now()<*end
-                    &&page.session==v.session&&page.account==v.account&&!v.stopping);
+                    &&page.session==v.session&&page.account==v.account&&page.after.as_ref()==self.cursors.last()&&!v.stopping);
+                self.catalog_focus=0;
                 self.snapshot=Some((v,deadline));self.failed=false;
             }
             _=>{self.snapshot=None;self.failed=true;}
@@ -186,8 +251,10 @@ impl View{
     pub fn arm(&mut self)->Option<Wake>{
         if !self.ready()||self.wake.is_some(){return None;}
         let delay=if self.failed{FAILURE_BACKOFF}else{
-            self.snapshot.as_ref().map_or(REFRESH_INTERVAL,|(_,end)|
-                end.saturating_duration_since(Instant::now()).min(REFRESH_INTERVAL))
+            let now=Instant::now();
+            let status=self.snapshot.as_ref().map_or(REFRESH_INTERVAL,|(_,end)|
+                end.saturating_duration_since(now).min(REFRESH_INTERVAL));
+            self.catalog.as_ref().map_or(status,|(_,end)|status.min(end.saturating_duration_since(now)))
         };
         self.wake=Some(self.generation);
         Some(Wake{generation:self.generation,delay})
@@ -219,15 +286,30 @@ impl View{
         if v.recovery_required{lines.push(tr("Recovery required","Requiere recuperación"));}
         if v.stop_pending{lines.push(tr("Stop requested; independent confirmation required","Parada solicitada; requiere confirmación independiente"));}
         lines.push(tr("Registered accounts (metadata only)","Cuentas registradas (solo metadatos)"));
-        if let Some((page,_))=self.catalog.as_ref().filter(|(_,end)|Instant::now()<*end){
-            for row in &page.accounts{
+        if let Some(page)=self.current_catalog(){
+            lines.push(format!("{} {}",tr("Page","Página"),self.cursors.len()+1));
+            for (index,row) in page.accounts.iter().enumerate(){
                 let state=if row.revoked{tr("Revoked","Revocada")}else if !row.subscription||row.epoch!=1{
                     tr("Unsupported registration","Registro no compatible")
                 }else{tr("Login unverified","Login no verificado")};
-                lines.push(format!("{} · epoch {} · {state}",row.account,row.epoch));
+                lines.push(format!("{} {} · epoch {} · {state}",if index==self.catalog_focus{"●"}else{"○"},row.account,row.epoch));
             }
             if page.accounts.is_empty(){lines.push(tr("No registered accounts","Sin cuentas registradas"));}
-            if page.next.is_some(){lines.push(tr("First page only; more accounts exist","Solo primera página; hay más cuentas"));}
+            if page.next.is_some(){lines.push(if self.cursors.len()+1>=MAX_CATALOG_PAGES{
+                tr("Page limit reached; restart from first page","Límite de páginas alcanzado; vuelve a la primera")
+            }else{tr("More registered accounts","Hay más cuentas registradas")});}
+            if let Some(row)=page.accounts.get(self.catalog_focus){
+                let count=self.targets.iter().filter(|t|t.account==row.account).count();
+                if row.revoked||!row.subscription||row.epoch!=1{
+                    lines.push(tr("Selected record cannot open a target","El registro seleccionado no permite abrir un destino"));
+                }else if count==0{
+                    lines.push(tr("No configured host for this account ID","Sin host configurado para este ID de cuenta"));
+                }else if count>1{
+                    lines.push(tr("Multiple configured sessions; use target selector","Varias sesiones configuradas; usa el selector de destinos"));
+                }else{
+                    lines.push(tr("Matching configured ID only; not a login grant","Solo coincide el ID configurado; no autoriza login"));
+                }
+            }
         }else{lines.push(tr("Catalog unavailable","Catálogo no disponible"));}
         let Some(o)=v.observation.as_ref()else{lines.push(tr("Usage and context unknown","Consumo y contexto desconocidos"));return lines;};
         lines.push(format!("{}: {}",tr("Native release","Versión nativa"),o.release));
@@ -252,6 +334,34 @@ mod tests{
         assert!(split_args(args).is_ok());
         let args=vec!["fixture","--claude-runtime","relative","s","a"].into_iter().map(OsString::from).collect();
         assert!(split_args(args).is_err());
+    }
+    #[test]fn catalog_page_and_row_actions_bind_current_generation(){
+        let mut v=View::default();
+        assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),
+            (PathBuf::from("/two"),"s".into(),"b".into())]).is_ok());
+        let Some(r)=v.begin()else{panic!("request");};
+        let generation=r.generation;
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let status=Presentation{session:"s".into(),account:"a".into(),revision:1,stage:Stage::Idle,
+            expires_ms:10,stopping:false,recovery_required:false,can_reselect:false,
+            can_stop:true,stop_pending:false,observation:None};
+        let page=wire::CatalogReply{session:"s".into(),account:"a".into(),
+            accounts:vec![wire::CatalogAccount{account:"b".into(),epoch:1,subscription:true,revoked:false}],
+            next:Some("b".into()),..Default::default()};
+        assert!(v.complete(Completion{generation,result:Ok((status.clone(),deadline)),catalog:Some((page.clone(),deadline))}));
+        assert!(!v.catalog_page(generation+1,true));
+        assert!(v.catalog_page(generation,true));
+        let Some(next)=v.begin()else{panic!("next");};
+        assert_eq!(next.after.as_deref(),Some("b"));
+        assert!(!v.open_account(generation,0));
+        assert!(v.complete(Completion{generation:next.generation,result:Ok((status.clone(),deadline)),catalog:None}));
+        assert!(v.catalog_page(next.generation,false));
+        let Some(first)=v.begin()else{panic!("first");};
+        assert!(first.after.is_none());
+        assert!(v.complete(Completion{generation:first.generation,result:Ok((status,deadline)),catalog:Some((page,deadline))}));
+        assert!(v.open_account(first.generation,0));
+        assert!(v.presentation().is_none());assert!(v.cursors.is_empty());
+        assert_eq!(v.active,1);
     }
     #[test]fn explicit_targets_switch_and_retire_old_controls(){
         let mut v=View::default();

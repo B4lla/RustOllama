@@ -162,7 +162,7 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
     if r.code!=Code::Ok as i32||r.session!=q.session||r.account!=q.account||r.epoch!=q.epoch
         ||r.revision==0||r.expires_ms<=r.observed_ms||r.expires_ms-r.observed_ms>15_000
         ||stage==Stage::Unknown||r.can_stop&&(r.stopping||r.stop_pending)
-        ||r.stop_pending&&r.stopping||r.can_reselect&&(!r.stopping||!r.quiescent||r.recovery_required){
+        ||r.stopping&&(r.stop_pending||r.observation_available)||r.can_reselect&&(!r.stopping||!r.quiescent||r.recovery_required){
         return Err(ControlError::Invalid);
     }
     match op{
