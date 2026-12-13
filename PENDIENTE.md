@@ -568,3 +568,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 loop foreground persistente idle/activo, admisión dinámica de relay ya autorizado del mismo owner, capacidad 8, deadline de cola, sink de Report acotado, cancelación por run. Pendiente preparación dinámica de journal/lease/túnel y arranque F01, validación.
 
 - [x] F23 alta dinámica de Journal y preparación de Admission desde propietario durable único, scope/pin/epoch/route/trust revisados, capacidad y plazo de cola; pendiente productor de lease, credenciales y arranque F20/F01.
+
+- [x] F23 caducidad de Admission emitida sin Tunnel, protección de duplicados pendientes y cancelación del run ante entrega perdida, sin liberar reservas por tiempo.

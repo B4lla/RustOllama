@@ -145,6 +145,13 @@ pub struct RelayInput {
     pub tunnel: Tunnel,
     pub local_socket: TcpStream,
 }
+/// An issued Admission must be returned as an authenticated Tunnel
+/// before this owner-local deadline. The grant remains consumed on loss.
+struct PendingRelay {
+    participant: Participant,
+    node: Hash,
+    deadline: sockets::Deadline,
+}
 type Pump = Pin<Box<dyn Future<Output = Result<Report, rpc_mtls::Error>>>>;
 struct ActivePump {
     participant: Participant,
@@ -438,7 +445,20 @@ impl<L: StopAdapter> Service<L> {
             }
             let mut ticks = time::interval(service.period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut pending = Vec::<PendingRelay>::new();
             while !pumps.is_empty() || report_sink.is_some() {
+                let mut abandoned = Vec::new();
+                for entry in &pending {
+                    if (entry.deadline.remaining().is_err()
+                        || !service.transport.participant_active(entry.participant).map_err(Error::Transport)?)
+                        && !abandoned.contains(&entry.participant.fence.run)
+                    { abandoned.push(entry.participant.fence.run); }
+                }
+                for id in abandoned {
+                    service.cancel(id)?;
+                    pending.retain(|p| p.participant.fence.run != id);
+                    pumps.retain(|p| p.participant.fence.run != id);
+                }
                 // A monitor or prior receipt may already have moved a run
                 // to Stopping. Retire only that run's pumps before asking
                 // for another live heartbeat window.
@@ -531,7 +551,10 @@ impl<L: StopAdapter> Service<L> {
                                 let participant = input.request.participant;
                                 let busy = pumps.iter().any(|old| old.node == input.node
                                     || old.participant.fence == participant.fence
-                                    || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant));
+                                    || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant))
+                                    || pending.iter().any(|old| old.node == input.node
+                                        || old.participant.fence == participant.fence
+                                        || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant));
                                 let status = service.status()?;
                                 if report_sink.is_none() || busy || status.sealed {
                                     let _ = reply.send(Err(Error::Config));
@@ -540,15 +563,29 @@ impl<L: StopAdapter> Service<L> {
                                 } else if deadline.remaining().is_err() || reply.is_closed() {
                                     let _ = reply.send(Err(Error::Cancelled));
                                 } else {
-                                    let result = service.prepare_admission(*input);
-                                    let issued = result.is_ok();
-                                    if reply.send(result).is_err() && issued {
-                                        cancel_after = Some(participant.fence.run);
+                                    let node = input.node;
+                                    let now = service.now()?;
+                                    let delivery_ms = input.request.handshake_ms.saturating_add(1000)
+                                        .min(10_000).min(participant.expires_at.saturating_sub(now));
+                                    if delivery_ms == 0 {
+                                        let _ = reply.send(Err(Error::Cancelled));
+                                    } else {
+                                        let delivery = sockets::Deadline::new(delivery_ms).map_err(Error::Sockets)?;
+                                        let result = service.prepare_admission(*input);
+                                        let issued = result.is_ok();
+                                        if reply.send(result).is_err() && issued {
+                                            cancel_after = Some(participant.fence.run);
+                                        } else if issued {
+                                            pending.push(PendingRelay { participant, node, deadline: delivery });
+                                        }
                                     }
                                 }
                             }
                             Some(Control::AdmitRelay { input, pulse, deadline, reply }) => {
                                 let participant = input.participant;
+                                let issued = pending.iter().position(|old| old.participant == participant && old.node == input.node);
+                                // For a fresh dynamic admission, any invalid delivery consumes
+                                // the already issued tunnel. Never leave it eligible for replay.
                                 let conflict = pumps.iter().any(|old| {
                                     old.node == input.node || old.participant.fence == participant.fence
                                         || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant)
@@ -557,12 +594,22 @@ impl<L: StopAdapter> Service<L> {
                                 if report_sink.is_none() || schedule.is_none() || participant.data.is_none()
                                     || pulse.participant != participant || conflict
                                 {
+                                    if issued.is_some() { cancel_after = Some(participant.fence.run); }
                                     let _ = reply.send(Err(Error::Config));
                                 } else if pumps.len() >= MAX_BATCH_RELAYS {
+                                    if issued.is_some() { cancel_after = Some(participant.fence.run); }
                                     let _ = reply.send(Err(Error::Capacity));
-                                } else if deadline.remaining().is_err() || reply.is_closed() {
+                                } else if deadline.remaining().is_err() || reply.is_closed()
+                                    || issued.is_some_and(|i| pending[i].deadline.remaining().is_err()) {
+                                    if issued.is_some() { cancel_after = Some(participant.fence.run); }
                                     let _ = reply.send(Err(Error::Cancelled));
                                 } else {
+                                    let deadline = if let Some(i) = issued {
+                                        let entry = pending.swap_remove(i);
+                                        let remaining = deadline.remaining().map_err(Error::Sockets)?
+                                            .min(entry.deadline.remaining().map_err(Error::Sockets)?);
+                                        sockets::Deadline::new(remaining).map_err(Error::Sockets)?
+                                    } else { deadline };
                                     let (result, finished) = {
                                         let ready = service.prepare_dynamic_relay(server, input, deadline);
                                         tokio::pin!(ready);
@@ -657,6 +704,7 @@ impl<L: StopAdapter> Service<L> {
                 }
                 if let Some(id) = cancel_after {
                     service.cancel(id)?;
+                    pending.retain(|p| p.participant.fence.run != id);
                     pumps.retain(|p| p.participant.fence.run != id);
                 }
             }
