@@ -232,3 +232,7 @@ Las rutas legacy Scheduler y Driver no admiten hybrid/tensor: requieren Coordina
 ### Autorización posterior a escritura CAS
 
 `Supervisor::poll_stored_refreshed` recibe un snapshot inicial y exige al host un snapshot fresco tras persistir evidencia; `LayerTrials` reevalúa cancelación y límite wall antes y después de leerlo. Una revocación, snapshot ausente o cambio de manifest impide `Finished`, solicita stop, conserva `Unknown` durable y no devuelve créditos F21. No se cancela una escritura CAS en curso. `poll_stored` se conserva sólo para hosts con snapshots inmutables. Falta la autoridad productiva y la llamada del daemon; regresión escrita, sin ejecución.
+
+### Inicio con autorización viva
+
+`start_refreshed` y `start_placement_refreshed` comprueban snapshot y reloj fresco en los tres límites SQL; el plan placement sigue ligado a topología revisada. Antes de reservar, revocación/expiry no consume créditos; tras Intent, Unknown durable impide dispatch; tras ACK, stop exacto y Unknown retienen créditos. `LayerTrials::start_step` es el punto explícito para un host autorizado, con cancelación y wall budget. No ejecuta el siguiente paso ni activa el daemon. Prueba de cinco escenarios escrita y no ejecutada.

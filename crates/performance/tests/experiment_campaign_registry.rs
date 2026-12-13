@@ -3346,6 +3346,89 @@ mod trial_supervisor_tests {
         Ok(())
     }
 
+
+    #[tokio::test]
+    async fn refreshed_start_fences_preflight_intent_and_ack_boundaries() -> Result<(), String> {
+        use std::{cell::Cell, rc::Rc};
+        struct Tracked {
+            started: Rc<Cell<bool>>,
+            stopped: Rc<Cell<bool>>,
+        }
+        impl ad::Adapter for Tracked {
+            fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
+                self.started.set(true);
+                Ok(ad::Ticket { step, reservation, execution: d(151) })
+            }
+            fn poll(&mut self, _: ad::Ticket) -> ad::Poll { ad::Poll::Pending }
+            fn request_stop(&mut self, _: ad::Ticket) { self.stopped.set(true); }
+        }
+        // Reject after preflight, after intent, after Running ACK, clock
+        // expiry after intent, and a fully authorized start.
+        for scenario in 0..5 {
+            let p = pool().await?;
+            let m = manifest(Goal::Speed);
+            let c = catalog(m)?;
+            let s = settings(m, &c, i::Mode::TrialOnly)?;
+            let run = campaign(m, &c, &s)?;
+            let plan = plan(&run);
+            let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
+                .map_err(|e| format!("{e:?}"))?;
+            let started = Rc::new(Cell::new(false));
+            let stopped = Rc::new(Cell::new(false));
+            let mut sup = tr::Supervisor::new(j, run, Tracked {
+                started: Rc::clone(&started), stopped: Rc::clone(&stopped),
+            }, d(92), d(141)).map_err(|e| format!("{e:?}"))?;
+            let mut l = ledger()?;
+            let mut auth = Authority(true);
+            let initial = tr::PollSnapshot { catalog: c, settings: s, manifest: m };
+            let phase = Cell::new(0);
+            let mut refresh = || {
+                let next = phase.get() + 1;
+                phase.set(next);
+                if scenario < 3 && next == scenario + 1 { return None; }
+                let catalog = catalog(m).ok()?;
+                let settings = settings(m, &catalog, i::Mode::TrialOnly).ok()?;
+                Some(tr::PollSnapshot { catalog, settings, manifest: m })
+            };
+            let mut clock = || if scenario == 3 && phase.get() >= 2 { 114 } else { 100 };
+            let result = sup.start_refreshed(&mut l, &initial, plan, &mut auth,
+                &mut clock, 20, &mut refresh).await;
+            let inspect = tr::Journal::new(p, m.key.scope, d(140))
+                .map_err(|e| format!("{e:?}"))?;
+            let rows = inspect.unresolved().await.map_err(|e| format!("{e:?}"))?;
+            match scenario {
+                0 => {
+                    assert_eq!(result, Err(tr::Error::Unauthorized));
+                    assert!(rows.is_empty());
+                    assert_eq!(l.available(1), Ok(80));
+                }
+                1 | 3 => {
+                    assert_eq!(result, Err(if scenario == 3 { tr::Error::Expired } else { tr::Error::Unauthorized }));
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].state, tr::State::Unknown);
+                    assert_eq!(rows[0].execution, None);
+                    assert_eq!(l.available(1), Ok(30));
+                }
+                2 => {
+                    assert_eq!(result, Err(tr::Error::Unauthorized));
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].state, tr::State::Unknown);
+                    assert_eq!(rows[0].execution, Some(d(151)));
+                    assert_eq!(l.available(1), Ok(30));
+                }
+                _ => {
+                    assert!(result.is_ok());
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].state, tr::State::Running);
+                    assert_eq!(l.available(1), Ok(30));
+                }
+            }
+            assert_eq!(started.get(), scenario == 2 || scenario == 4);
+            assert_eq!(stopped.get(), scenario == 2);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn trial_supervisor_unknown_start_keeps_reservation() -> Result<(), String> {
         let p = pool().await?;

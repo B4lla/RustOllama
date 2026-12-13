@@ -738,8 +738,33 @@ impl<A: Adapter> Supervisor<A> {
         }
         self.start_inner(
             ledger, catalog, settings, current, plan, authority, now, max_age,
+            &mut || now, None::<&mut fn() -> Option<PollSnapshot>>,
         )
         .await
+    }
+
+    /// Live host launch path. Refresh after SQL preflight, durable intent and
+    /// durable acknowledgement; no physical start under a stale permit.
+    /// The compatibility start API is only for immutable input/clock fixtures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_refreshed(
+        &mut self,
+        ledger: &mut planning::Ledger,
+        initial: &PollSnapshot,
+        plan: Plan,
+        authority: &mut impl Authority,
+        clock: &mut impl FnMut() -> u64,
+        max_age: u64,
+        refresh: &mut impl FnMut() -> Option<PollSnapshot>,
+    ) -> Result<adapter::Ticket, Error> {
+        if plan.placement.is_some()
+            || matches!(plan.route()?, Route::Experimental(Kind::HybridPlacement | Kind::Tensor))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let now = clock();
+        self.start_inner(ledger, &initial.catalog, &initial.settings, initial.manifest,
+            plan, authority, now, max_age, clock, Some(refresh)).await
     }
 
     /// The topology digest becomes part of the durable trial reservation and
@@ -758,6 +783,43 @@ impl<A: Adapter> Supervisor<A> {
         now: u64,
         max_age: u64,
     ) -> Result<adapter::Ticket, Error> {
+        self.check_placement(catalog, settings, current, &plan, placement,
+            placement_authority, now, max_age)?;
+        self.start_inner(
+            ledger, catalog, settings, current, plan, authority, now, max_age,
+            &mut || now, None::<&mut fn() -> Option<PollSnapshot>>,
+        )
+        .await
+    }
+
+    /// Placement variant of the live launch path. The exact reviewed topology
+    /// remains mandatory and its validity bounds the reservation deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_placement_refreshed(
+        &mut self,
+        ledger: &mut planning::Ledger,
+        initial: &PollSnapshot,
+        plan: Plan,
+        placement: placement::Placement,
+        placement_authority: &mut impl placement::Authority,
+        authority: &mut impl Authority,
+        clock: &mut impl FnMut() -> u64,
+        max_age: u64,
+        refresh: &mut impl FnMut() -> Option<PollSnapshot>,
+    ) -> Result<adapter::Ticket, Error> {
+        let now = clock();
+        self.check_placement(&initial.catalog, &initial.settings, initial.manifest,
+            &plan, placement, placement_authority, now, max_age)?;
+        self.start_inner(ledger, &initial.catalog, &initial.settings, initial.manifest,
+            plan, authority, now, max_age, clock, Some(refresh)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_placement(
+        &self, catalog: &Catalog, settings: &Settings, current: Manifest,
+        plan: &Plan, placement: placement::Placement,
+        placement_authority: &mut impl placement::Authority, now: u64, max_age: u64,
+    ) -> Result<(), Error> {
         if self.uncertain {
             return Err(Error::RecoveryRequired);
         }
@@ -796,14 +858,30 @@ impl<A: Adapter> Supervisor<A> {
         {
             return Err(Error::Drift);
         }
-        self.start_inner(
-            ledger, catalog, settings, current, plan, authority, now, max_age,
-        )
-        .await
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn start_inner(
+    fn start_boundary<F: FnMut() -> Option<PollSnapshot>>(
+        &self, catalog: &Catalog, settings: &Settings, current: Manifest,
+        plan: &Plan, previous: u64, max_age: u64,
+        clock: &mut impl FnMut() -> u64, refresh: &mut Option<&mut F>,
+    ) -> Result<(u64, Option<PollSnapshot>), Error> {
+        let snapshot = match refresh.as_mut() {
+            Some(read) => Some(read().ok_or(Error::Unauthorized)?),
+            None => None,
+        };
+        let now = clock();
+        if now < previous || now >= plan.deadline { return Err(Error::Expired); }
+        match snapshot.as_ref() {
+            Some(s) => self.live(&s.catalog, &s.settings, s.manifest, now, max_age)?,
+            None => self.live(catalog, settings, current, now, max_age)?,
+        }
+        Ok((now, snapshot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner<F: FnMut() -> Option<PollSnapshot>>(
         &mut self,
         ledger: &mut planning::Ledger,
         catalog: &Catalog,
@@ -811,8 +889,10 @@ impl<A: Adapter> Supervisor<A> {
         current: Manifest,
         plan: Plan,
         authority: &mut impl Authority,
-        now: u64,
+        mut now: u64,
         max_age: u64,
+        clock: &mut impl FnMut() -> u64,
+        mut refresh: Option<&mut F>,
     ) -> Result<adapter::Ticket, Error> {
         if self.uncertain {
             return Err(Error::RecoveryRequired);
@@ -847,15 +927,24 @@ impl<A: Adapter> Supervisor<A> {
         self.journal
             .preflight(&self.campaign, &self.raw, &plan)
             .await?;
-        if !authority.authorize(&plan, route, reservation) {
+        let (after, fresh) = self.start_boundary(catalog, settings, current, &plan,
+            now, max_age, clock, &mut refresh)?;
+        now = after;
+        if !authority.global_ready(self.journal.boot, self.pool_snapshot)
+            || !authority.authorize(&plan, route, reservation)
+        {
             return Err(Error::Unauthorized);
         }
+        let (dispatch_catalog, dispatch_settings, dispatch_manifest) = match fresh.as_ref() {
+            Some(s) => (&s.catalog, &s.settings, s.manifest),
+            None => (catalog, settings, current),
+        };
         ledger
             .reserve(plan.job, &plan.ledger_demands())
             .map_err(Error::Ledger)?;
         if let Err(e) = self
             .campaign
-            .dispatch(catalog, settings, current, now, max_age)
+            .dispatch(dispatch_catalog, dispatch_settings, dispatch_manifest, now, max_age)
         {
             ledger.release(plan.job, true).map_err(Error::Ledger)?;
             return Err(Error::Runner(e));
@@ -871,17 +960,25 @@ impl<A: Adapter> Supervisor<A> {
         self.active = Some(r.clone());
         self.uncertain = true;
         self.journal.insert(&r).await?;
-        // Recheck the live host authority after the durable intent await.
-        // Revocation here must not dispatch even if preflight was authorized.
-        if !authority.global_ready(self.journal.boot, self.pool_snapshot)
+        // No physical dispatch until the durable intent and a new live
+        // snapshot/clock agree. Even a confirmed local no-dispatch is kept
+        // Unknown until the independent cleanup authority reconciles it.
+        let launch = self.start_boundary(catalog, settings, current, &r.plan,
+            now, max_age, clock, &mut refresh).and_then(|(at, _)| {
+            self.campaign.observe_poll(at).map_err(Error::Runner)?;
+            Ok(at)
+        });
+        if launch.is_err()
+            || !authority.global_ready(self.journal.boot, self.pool_snapshot)
             || !authority.authorize(&r.plan, route, reservation)
         {
             self.campaign.cancel().map_err(Error::Runner)?;
             let next = r.transition(State::Unknown, None, None, None)?;
             self.journal.replace(&r, &next).await?;
             self.active = Some(next);
-            return Err(Error::Unauthorized);
+            return Err(launch.err().unwrap_or(Error::Unauthorized));
         }
+        now = launch?;
         let start = match ledger.active_allocation(r.plan.job, &r.plan.ledger_demands()) {
             Ok(allocation) => self.adapter.start_reserved(
                 r.plan.step, reservation, &allocation, r.plan.deadline,
@@ -906,6 +1003,19 @@ impl<A: Adapter> Supervisor<A> {
                 }
                 self.seen.insert(t.execution);
                 self.uncertain = false;
+                // The Running acknowledgement itself awaited durable SQL.
+                // Do not hand out a live ticket after cancellation/expiry.
+                let ack = self.start_boundary(catalog, settings, current, &r.plan,
+                    now, max_age, clock, &mut refresh).and_then(|(at, _)| {
+                    self.campaign.observe_poll(at).map_err(Error::Runner)
+                });
+                if ack.is_err()
+                    || !authority.global_ready(self.journal.boot, self.pool_snapshot)
+                    || !authority.authorize(&r.plan, route, reservation)
+                {
+                    self.stop().await?;
+                    return Err(ack.err().unwrap_or(Error::Unauthorized));
+                }
                 Ok(t)
             }
             Ok(t)

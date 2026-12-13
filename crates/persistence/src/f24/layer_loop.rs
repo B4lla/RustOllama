@@ -127,6 +127,30 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
     pub fn supervisor(&self) -> &trial::Supervisor<Runtime<S, B>> { &self.supervisor }
     pub fn supervisor_mut(&mut self) -> &mut trial::Supervisor<Runtime<S, B>> { &mut self.supervisor }
 
+    /// Explicit start of one reviewed baseline/Layer step with fresh host
+    /// snapshots across SQL boundaries. No implicit next-step scheduling.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_step(
+        &mut self, ledger: &mut planning::Ledger, plan: trial::Plan,
+        authority: &mut impl trial::Authority,
+        snapshot: &mut impl FnMut() -> Option<Snapshot>,
+        clock: &mut impl FnMut() -> u64, timing: Timing, cancel: &watch::Receiver<bool>,
+    ) -> Result<Ticket, Cause> {
+        if !timing.valid() { return Err(Cause::Binding); }
+        let wall = Instant::now() + timing.wall_budget;
+        check_time(cancel, wall, clock(), plan.deadline)?;
+        let initial = snapshot().ok_or(Cause::Snapshot)?;
+        check_time(cancel, wall, clock(), plan.deadline)?;
+        let mut refresh = || {
+            if cancelled(cancel) || Instant::now() >= wall { return None; }
+            let fresh = snapshot()?;
+            if cancelled(cancel) || Instant::now() >= wall { return None; }
+            Some(fresh)
+        };
+        self.supervisor.start_refreshed(ledger, &initial, plan, authority,
+            clock, timing.max_age, &mut refresh).await.map_err(Cause::Trial)
+    }
+
     /// Drive exactly one already started experimental candidate. No implicit
     /// start or next step. Keep normal polling while one HTTP future awaits.
     /// Never select/drop a SQL or CAS write in response to cancellation:
@@ -141,7 +165,12 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
         let record = self.supervisor.active().ok_or(Cause::Binding)?;
         let ticket = running_ticket(record)?;
         let deadline = record.plan.deadline;
-        if !timing.valid() { return Err(Cause::Binding.into()); }
+        if !timing.valid() {
+            // A correctly identified running trial must not be left live
+            // merely because the caller supplied invalid polling limits.
+            let stop_error = self.supervisor.stop().await.err();
+            return Err(Failure { cause: Cause::Binding, stop_error });
+        }
         let wall = Instant::now() + timing.wall_budget;
         let mut ticks = tokio::time::interval(timing.poll);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
