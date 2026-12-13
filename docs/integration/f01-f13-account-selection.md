@@ -33,3 +33,14 @@ event-time persistence/reconciliation is still required. The caller must
 invoke bind_session before dispatch and bind_active_turn on accepted ACK;
 no product dispatcher/IPC is enabled by these adapters. Regression tests
 were written for scope, revision and exact turn readback, not executed.
+
+## Accepted turn across a single poll
+
+A single dispatch now retains its one accepted native turn receipt across
+terminal, separately from the active protocol turn. A bounded daemon poll
+collects validated evidence references and records the exact turn before
+returning progress. The canonical run must not be finalized first. Failed
+I/O or persistence requires reconciliation, not automatic replay. Quota
+refresh is unavailable after terminal. Receipts are in memory until the
+canonical write succeeds; a crash before that write still needs recovery.
+No text stream or durable terminal event producer is connected here.

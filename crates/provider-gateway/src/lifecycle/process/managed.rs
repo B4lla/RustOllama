@@ -94,11 +94,14 @@ pub struct LiveUsage {
     pub quota: Option<wire_v2::quota::Snapshot>,
     pub refresh_available: bool,
     native_turn: Option<codex::NativeTurnRef>,
+    receipt: Option<crate::lifecycle::dispatch::TurnReceipt>,
 }
 impl LiveUsage {
     pub fn route(&self) -> &TextRoute { &self.route }
     /// A confirmed active turn only; absent before ACK or after completion.
     pub fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.native_turn.as_ref() }
+    /// Acknowledged turn, including terminal in the same read. Host-only.
+    pub fn receipt(&self) -> Option<&crate::lifecycle::dispatch::TurnReceipt> { self.receipt.as_ref() }
 }
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
@@ -251,6 +254,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         let phase = transport.phase();
         let refresh_available = phase == codex::Phase::ThreadReady
             && transport.pending().is_none() && !transport.approval_unresolved()
+            && transport.terminal().is_none()
             && route.binding().capabilities().rate_windows == ai_domain::Support::Supported;
         Ok(LiveUsage {
             route, phase,
@@ -258,6 +262,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             quota: transport.codex_quota(now).cloned(),
             refresh_available,
             native_turn: transport.native_turn().cloned(),
+            receipt: transport.turn_receipt().cloned(),
         })
     }
 

@@ -1,15 +1,16 @@
 //! F01/F13 host service for live Codex observations and explicit quota refresh.
 //! Call only from the principal supervisor with its authenticated OS UID and
 //! canonical runtime binding. No IPC endpoint or provider process is started.
-use ai_domain::{Observation, RunId, SessionId};
+use ai_domain::{EvidenceId, Observation, RunId, SessionId};
 use ai_persistence::{BillingKind, CapabilityRecord, Instance, ProviderAccountKey, ProviderKind, ProviderSessionState, StoreError};
 use ai_provider_gateway as pg;
 use pg::codex::{Phase, Ticket, profile_journal::AnchorStore, wire_v2::{Decoder, journal_host::Authority}};
-use pg::lifecycle::process::managed::{ActiveRun, Error as RunError, LiveUsage};
+use pg::lifecycle::process::{ReadProgress, managed::{ActiveRun, Error as RunError, LiveUsage}};
+use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 
 #[derive(Debug)]
-pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy }
+pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy, ReconciliationRequired }
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Self { Self::Persistence(e) }
 }
@@ -98,6 +99,7 @@ pub struct UsageView {
     pub run: String,
     pub model: String,
     pub phase: &'static str,
+    pub turn_outcome: Option<&'static str>,
     pub tokens: Option<TokenView>,
     /// None means missing or stale, not unlimited or zero.
     pub quota: Option<QuotaView>,
@@ -130,6 +132,10 @@ fn project(usage: &LiveUsage, expected: &ExpectedBinding) -> UsageView {
         session: expected.session.as_str().to_owned(), run: expected.run.as_str().to_owned(),
         model: selection.model.as_str().to_owned(),
         phase: match usage.phase { Phase::ThreadReady => "thread_ready", Phase::Running => "running", _ => "unavailable" },
+        turn_outcome: usage.receipt().and_then(|r| r.terminal()).map(|(outcome, _)| match outcome {
+            pg::codex::Outcome::Completed => "completed", pg::codex::Outcome::Interrupted => "interrupted",
+            pg::codex::Outcome::Failed => "failed", pg::codex::Outcome::Unknown => "unknown",
+        }),
         tokens, quota, refresh_available: usage.refresh_available,
     }
 }
@@ -203,27 +209,69 @@ pub async fn bind_session<A: Authority, S: AnchorStore>(
     Ok(())
 }
 
-/// Persist a confirmed active native turn reference from the pinned
-/// decoder, never from a model/client supplied turn ID. Exact receipt
-/// readback is idempotent. A terminal event in the same poll may make
-/// the active reference unavailable; the owner must reconcile, not replay.
-pub async fn bind_active_turn<A: Authority, S: AnchorStore>(
+/// Persist an acknowledged turn from the pinned decoder. Receipt survives
+/// terminal in the same read; a fresh route is still required. The canonical
+/// run must remain nonterminal until this write succeeds.
+async fn persist_receipt<A: Authority, S: AnchorStore>(
     db: &mut Instance, uid: u32, expected: &ExpectedBinding,
-    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, usage: &LiveUsage,
+    clock: &mut impl FnMut() -> u64,
 ) -> Result<(), Error> {
-    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
-    let turn = usage.native_turn().ok_or(Error::Busy)?;
-    if usage.phase != Phase::Running { return Err(Error::Busy); }
+    let receipt = usage.receipt().ok_or(Error::Busy)?;
+    let turn = receipt.turn();
     if db.matches_provider_turn(uid, &expected.session, &expected.run,
         &expected.account, expected.capability_revision, turn.as_str()).await? { return Ok(()); }
     let now = clock();
     let fresh = run.review_live_usage(now, decoder)?;
-    if fresh.route() != usage.route() || fresh.native_turn() != Some(turn) || fresh.phase != Phase::Running {
+    if fresh.route() != usage.route() || fresh.receipt() != Some(receipt)
+        || receipt.accepted_ms() > now || receipt.terminal().is_some_and(|(_, at)| at > now) {
         return Err(Error::Binding);
     }
     db.bind_provider_turn(uid, &expected.session, &expected.run, &expected.account,
         expected.capability_revision, turn.as_str(), now).await?;
     Ok(())
+}
+
+pub async fn bind_active_turn<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &Decoder, mut clock: impl FnMut() -> u64,
+) -> Result<(), Error> {
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    persist_receipt(db, uid, expected, run, decoder, &usage, &mut clock).await
+}
+
+/// Accepted evidence references are returned only after successful native
+/// receipt persistence. No raw text, reasoning or unverified delta is copied.
+pub struct RecordedPoll {
+    pub progress: ReadProgress,
+    pub usage: UsageView,
+    pub evidence: Vec<EvidenceId>,
+}
+
+/// One bounded poll for an already bound session, before the owner applies
+/// a canonical terminal event. If anything after I/O fails, reconcile;
+/// never automatically re-read/replay or finalize the run as successful.
+pub async fn poll_recorded<A: Authority, S: AnchorStore>(
+    db: &mut Instance, uid: u32, expected: &ExpectedBinding,
+    run: &mut ActiveRun<'_, A, S>, decoder: &mut Decoder,
+    timeout_ms: u64, mut clock: impl FnMut() -> u64,
+) -> Result<RecordedPoll, Error> {
+    resolve(db, uid, expected, run, decoder, &mut clock, true).await?;
+    let mut evidence = Vec::new();
+    let progress = run.poll(decoder, timeout_ms, &mut clock, |id| {
+        if evidence.len() >= 1024 { return Err(WireError::Limit); }
+        evidence.push(id);
+        Ok(())
+    }).await.map_err(|_| Error::ReconciliationRequired)?;
+    let usage = resolve(db, uid, expected, run, decoder, &mut clock, true).await
+        .map_err(|_| Error::ReconciliationRequired)?;
+    if usage.receipt().is_some() {
+        persist_receipt(db, uid, expected, run, decoder, &usage, &mut clock).await
+            .map_err(|_| Error::ReconciliationRequired)?;
+    } else if !evidence.is_empty() {
+        return Err(Error::ReconciliationRequired);
+    }
+    Ok(RecordedPoll { progress, usage: project(&usage, expected), evidence })
 }
 
 /// Returns redacted observations without network traffic or secret references.

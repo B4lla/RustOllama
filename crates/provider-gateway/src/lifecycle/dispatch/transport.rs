@@ -626,7 +626,8 @@ impl Transport {
     pub(crate) fn history_ready(&self) -> bool {
         self.verified_thread.as_ref().is_some_and(|p| !p.resumed() || self.history().is_some())
     }
-    pub(crate) fn native_bound(&self) -> bool { self.dispatch.native_bound }
+    pub(crate) fn native_bound(&self) -> bool { self.dispatch.native_bound() }
+    pub(crate) fn turn_receipt(&self) -> Option<&super::TurnReceipt> { self.dispatch.receipt() }
     pub(crate) fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.dispatch.session.native_turn() }
 
     /// Pinned projection for a deliberately narrow set of v2 messages.
