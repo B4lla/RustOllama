@@ -6,15 +6,17 @@ use crate::{
     inference_transport::{self, DaemonTransport, StopAdapter, StopProgress, ServiceStatus, AbsenceProgress},
 };
 use ai_node_agent::{
-    control::Session,
+    control::{Session, DataLease},
     credential_pairing::{self, Registry, Pending},
     inference_stop::sockets::{self, PairPlan},
     transport_monitor::{Clock, LinuxCollector},
 };
 use ai_ipc::credential_result::{control::Proof, Hash, Server};
 use ai_runtime_llamacpp::{
-    rpc_mtls::{self, Tunnel},
-    rpc_relay::{Report, End},
+    rpc_mtls::{self, Tunnel, Admission, Request, TrustReview},
+    rpc_inventory::Observation,
+    rpc_route_policy::{Candidate, Policy},
+    rpc_relay::{Report, End, RateLimits, Side},
     rpc_supervisor::{Participant, RunId, Intent},
 };
 use std::{future::{Future, poll_fn}, pin::Pin, task::Poll, time::Duration};
@@ -40,10 +42,19 @@ pub enum Control {
     ExecutionPulse { participant: Participant, plan: sockets::Plan, timeout_ms: u64, reply: oneshot::Sender<Result<Hash, Error>> },
     Suspend { node: Hash, session: Session },
     Cancel(RunId),
+    AddJournal { journal: ai_runtime_llamacpp::rpc_journal::Journal, reply: oneshot::Sender<Result<(), Error>> },
+    PrepareAdmission { input: Box<AdmissionInput>, deadline: sockets::Deadline, reply: oneshot::Sender<Result<Admission, Error>> },
     AdmitRelay { input: RelayInput, pulse: PulsePlan, deadline: sockets::Deadline, reply: oneshot::Sender<Result<(), Error>> },
     Shutdown,
 }
 impl Control {
+    pub fn prepare_admission(input: AdmissionInput, timeout_ms: u64,
+        reply: oneshot::Sender<Result<Admission, Error>>) -> Result<Self, Error> {
+        if timeout_ms == 0 || timeout_ms > 1000 { return Err(Error::Config); }
+        Ok(Self::PrepareAdmission { input: Box::new(input),
+            deadline: sockets::Deadline::new(timeout_ms).map_err(Error::Sockets)?, reply })
+    }
+
     /// Queue time is charged to the admission budget. This accepts only
     /// an already authorized managed tunnel, never a remote Start command.
     pub fn admit_relay(input: RelayInput, pulse: PulsePlan, timeout_ms: u64,
@@ -106,6 +117,23 @@ impl PulseSchedule {
         }
         Ok(next)
     }
+}
+
+/// Local F01 admission input. Lease, topology, observed route and trust
+/// are reviewed independently; this service does not invent measurements,
+/// issue credentials, select devices or acquire a new F19 lease.
+pub struct AdmissionInput {
+    pub node: Hash,
+    pub lease: DataLease,
+    pub request: Request,
+    pub routes: Vec<Candidate>,
+    pub policy: Policy,
+    pub selected: Candidate,
+    pub rate: RateLimits,
+    pub reviewed: Observation,
+    pub latest: Observation,
+    pub max_age_ms: u64,
+    pub trust: TrustReview,
 }
 
 /// Locally reviewed inputs, never constructed from a remote command.
@@ -196,6 +224,33 @@ impl<L: StopAdapter> Service<L> {
         disconnected?;
         fenced?;
         Ok(())
+    }
+
+    /// Persist the exact remote mapping before consuming the F19/F23
+    /// admission. Use the owner's current monotonic time only for the
+    /// evaluation; the timestamps of independent observations stay intact.
+    pub fn prepare_admission(&mut self, mut input: AdmissionInput) -> Result<Admission, Error> {
+        let now = self.now()?;
+        let participant = input.request.participant;
+        if input.request.binding.side != Side::Coordinator || participant.data.is_none()
+            || self.transport.tracks_participant(participant) || input.routes.is_empty()
+            || input.routes.len() > 128 || input.max_age_ms == 0
+            || input.max_age_ms > self.max_age_ms
+        { return Err(Error::Config); }
+        self.transport.require_starting(participant, now).map_err(Error::Transport)?;
+        let identity = self.registry.identity(input.node).map_err(Error::Pairing)?;
+        if input.lease.session.peer != identity.pin || input.lease.session.epoch != participant.fence.peer_epoch
+            || input.request.binding.peer != identity.pin
+        { return Err(Error::Config); }
+        self.remote.register(&self.registry, input.node, participant, now).map_err(Error::Remote)?;
+        input.request.now_ms = now;
+        input.policy.now = now;
+        let result = self.transport.admit_authenticated(&self.registry, input.node, input.lease,
+            input.request, &input.routes, input.policy, input.selected, input.rate,
+            &input.reviewed, &input.latest, input.max_age_ms, input.trust, now)
+            .map_err(Error::Transport);
+        if result.is_err() { self.cancel(participant.fence.run)?; }
+        result
     }
 
     pub fn register_remote(&mut self, node: Hash, participant: Participant) -> Result<(), Error> {
@@ -466,6 +521,32 @@ impl<L: StopAdapter> Service<L> {
                                 }
                             }
                             Some(Control::Cancel(id)) => { cancel_after = Some(id); }
+                            Some(Control::AddJournal { journal, reply }) => {
+                                let result = if report_sink.is_none() || reply.is_closed() {
+                                    Err(Error::Config)
+                                } else { service.add_journal(journal) };
+                                let _ = reply.send(result);
+                            }
+                            Some(Control::PrepareAdmission { input, deadline, reply }) => {
+                                let participant = input.request.participant;
+                                let busy = pumps.iter().any(|old| old.node == input.node
+                                    || old.participant.fence == participant.fence
+                                    || old.participant.data.zip(participant.data).is_some_and(|(a,b)| a.grant == b.grant));
+                                let status = service.status()?;
+                                if report_sink.is_none() || busy || status.sealed {
+                                    let _ = reply.send(Err(Error::Config));
+                                } else if status.transport.tracked >= MAX_BATCH_RELAYS {
+                                    let _ = reply.send(Err(Error::Capacity));
+                                } else if deadline.remaining().is_err() || reply.is_closed() {
+                                    let _ = reply.send(Err(Error::Cancelled));
+                                } else {
+                                    let result = service.prepare_admission(*input);
+                                    let issued = result.is_ok();
+                                    if reply.send(result).is_err() && issued {
+                                        cancel_after = Some(participant.fence.run);
+                                    }
+                                }
+                            }
                             Some(Control::AdmitRelay { input, pulse, deadline, reply }) => {
                                 let participant = input.participant;
                                 let conflict = pumps.iter().any(|old| {
@@ -512,6 +593,7 @@ impl<L: StopAdapter> Service<L> {
                             Some(Control::Shutdown) | None => {
                                 // Explicit shutdown of a foreground server seals all
                                 // admissions and retains pending cleanup in the owner.
+                                if report_sink.is_none() { return Err(Error::Cancelled); }
                                 service.shutdown_step()?;
                                 break;
                             }
@@ -648,6 +730,8 @@ impl<L: StopAdapter> Service<L> {
                                 service.cancel(run)?;
                                 if run == participant.fence.run { break Err(Error::Cancelled); }
                             }
+                            Some(Control::AddJournal { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
+                            Some(Control::PrepareAdmission { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::AdmitRelay { reply, .. }) => { let _ = reply.send(Err(Error::Config)); }
                             Some(Control::Shutdown) | None => break Err(Error::Cancelled),
                         }
