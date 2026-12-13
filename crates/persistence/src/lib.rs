@@ -4,6 +4,16 @@ mod backup_inventory;
 mod backup_manifest;
 mod backup_rotation;
 mod catalog;
+mod cas_metadata;
+mod context_metadata;
+mod context_compaction;
+mod retrieval_metadata;
+mod provider_metadata;
+mod provider_sessions;
+mod revision_metadata;
+mod scheduled_jobs;
+mod scheduled_recovery;
+mod scheduled_review;
 mod cursors;
 mod events;
 mod harness_history;
@@ -29,6 +39,15 @@ pub use backup_rotation::{
     MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
     RotationError, RotationPreview, preview_lab_rotation,
 };
+pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemDraft, TokenObservation, ContextMember, ContextRevisionDraft, ContextChangeKind, ContextChange, ContextRevisionRecord};
+pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
+pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
+pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
+pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
+pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
+pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
+pub use scheduled_recovery::{AttemptRecord, AttemptState, ScheduleRecoveryReport};
+pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingReview, ScheduleMissedClosure};
 pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
@@ -71,6 +90,12 @@ pub enum StoreError {
     MissingDatabase,
     UnsupportedSchema(i64),
     InvalidScope,
+    CasTransition,
+    ContextTransition,
+    RetrievalTransition,
+    ProviderTransition,
+    RevisionTransition,
+    ScheduleTransition,
     CatalogUnavailable,
     InvalidCatalogPage,
     InvalidProjectName,
@@ -114,6 +139,7 @@ impl fmt::Display for StoreError {
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::InvalidConversationTitle => f.write_str("invalid conversation title"),
+            Self::InvalidProjectName => f.write_str("invalid project display name"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
             Self::SourceChanged => f.write_str("restore source changed; candidate not published"),
             Self::PublicationDurabilityUnknown(_) => f.write_str("file published; directory sync failed, durability unknown; inspect before retry"),
@@ -127,8 +153,13 @@ impl fmt::Display for StoreError {
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
-            Self::InvalidProjectName => f.write_str("invalid project display name"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
+            Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
+            Self::ContextTransition => f.write_str("context metadata transition unavailable"),
+            Self::RetrievalTransition => f.write_str("retrieval metadata transition unavailable"),
+            Self::ProviderTransition => f.write_str("provider metadata transition unavailable"),
+            Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
+            Self::ScheduleTransition => f.write_str("scheduled draft transition unavailable"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),
             Self::IntegerRange => f.write_str("integer outside SQLite range"),
             Self::Integrity => f.write_str("database integrity or schema check failed"),
