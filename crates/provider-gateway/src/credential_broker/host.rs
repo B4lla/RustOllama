@@ -779,7 +779,10 @@ pub struct StopRegistry {
     active: Arc<std::sync::Mutex<Option<StopSignal>>>,
 }
 impl StopRegistry {
-    fn same_instance(&self, other: &Self) -> bool {
+    /// Process-local identity of the actual broker-owned supervisor registry.
+    /// A clone matches; an independently created registry never matches.
+    /// This is not a persisted installation or principal identity.
+    pub fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.active, &other.active)
     }
 
@@ -1184,5 +1187,16 @@ pub async fn maintain<B: OsStore>(
             _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
             _ = shutdown.changed() => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::StopRegistry;
+    #[test]
+    fn registry_identity_requires_the_same_live_service() {
+        let registry=StopRegistry::default();
+        assert!(registry.same_instance(&registry.clone()));
+        assert!(!registry.same_instance(&StopRegistry::default()));
     }
 }
