@@ -222,7 +222,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -233,6 +233,10 @@ pub(crate) struct View{
     history_outbox:crate::history_ipc::Outbox,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     history_admin:crate::history_ipc::admin::Admin,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    preferences_ipc:Option<crate::preferences_ipc::Config>,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    preferences_view:crate::preferences_ipc::View,
     config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,model_catalog:Option<PathBuf>,model_selected:Option<usize>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
@@ -682,7 +686,52 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
         {let _=c;false}
     }
-    fn has_source(&self,p:Panel)->bool{self.history_ipc_panel(p)||Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn configure_preferences_ipc(&mut self,c:crate::preferences_ipc::Config){self.preferences_ipc=Some(c);}
+    fn preferences_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {p==Panel::Settings&&self.preferences_ipc.is_some()}
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn preference_edit(c:Command)->Option<crate::preferences_ipc::Edit>{
+        use crate::preferences_ipc::Edit;
+        Some(match c{Command::PrefSystem=>Edit::System,Command::PrefLight=>Edit::Light,Command::PrefDark=>Edit::Dark,
+            Command::PrefEnglish=>Edit::English,Command::PrefSpanish=>Edit::Spanish,Command::PrefClear=>Edit::Clear,_=>return None})
+    }
+    fn preference_available(&self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            let Some(config)=self.preferences_ipc.as_ref()else{return false;};
+            match c{
+                Command::PrefReadTheme|Command::PrefReadLanguage=>self.preferences_view.can_read(),
+                Command::PrefClear=>self.preferences_view.can_clear(config),
+                Command::PrefConfirm|Command::PrefCancel=>self.preferences_view.reviewing(),
+                Command::PrefPoll=>self.preferences_view.running(),
+                _=>Self::preference_edit(c).is_some_and(|e|self.preferences_view.can_stage(e)),
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=c;false}
+    }
+    fn preference_command(&mut self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            let Some(config)=self.preferences_ipc.as_ref()else{return false;};
+            match c{
+                Command::PrefReadTheme=>self.preferences_view.read(config,"theme"),
+                Command::PrefReadLanguage=>self.preferences_view.read(config,"language"),
+                Command::PrefConfirm=>self.preferences_view.confirm(config),
+                Command::PrefCancel=>self.preferences_view.cancel(),
+                Command::PrefPoll=>self.preferences_view.poll(),
+                _=>Self::preference_edit(c).is_some_and(|e|self.preferences_view.stage(config,e)),
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=c;false}
+    }
+    fn has_source(&self,p:Panel)->bool{self.preferences_panel(p)||self.history_ipc_panel(p)||Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -701,6 +750,7 @@ impl View{
         };}
         match c{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
+            Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll=>self.preferences_panel(p)&&self.pending.is_none()&&self.preference_available(c),
             Command::HistoryIpcRead|Command::HistoryIpcNext=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
             Command::HistoryAdminDescribe|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>
                 self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_admin_available(c),
@@ -738,6 +788,20 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.preferences_panel(p){
+            controls.extend([("service-pref-read-theme",Text::PrefReadTheme,Command::PrefReadTheme,false),
+                ("service-pref-read-language",Text::PrefReadLanguage,Command::PrefReadLanguage,false),
+                ("service-pref-system",Text::PrefSystem,Command::PrefSystem,false),
+                ("service-pref-light",Text::PrefLight,Command::PrefLight,false),
+                ("service-pref-dark",Text::PrefDark,Command::PrefDark,false),
+                ("service-pref-english",Text::PrefEnglish,Command::PrefEnglish,false),
+                ("service-pref-spanish",Text::PrefSpanish,Command::PrefSpanish,false),
+                ("service-pref-clear",Text::PrefClear,Command::PrefClear,false),
+                ("service-pref-confirm",Text::PrefConfirm,Command::PrefConfirm,false),
+                ("service-pref-cancel",Text::PrefCancel,Command::PrefCancel,false),
+                ("service-pref-poll",Text::PrefPoll,Command::PrefPoll,false)]);
+            if self.path(p).is_none()&&!self.database_panel(p){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+        }
         if self.history_ipc_panel(p){
             controls.extend([("service-history-ipc-read",Text::HistoryIpcRead,Command::HistoryIpcRead,false),("service-history-ipc-next",Text::HistoryIpcNext,Command::HistoryIpcNext,false),
                 ("service-history-save-confirm",Text::HistoryIpcConfirmSave,Command::HistoryIpcConfirmSave,false),
@@ -1019,6 +1083,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if matches!(c,Command::DbApplyAppearance|Command::DbOpenProjectChat|Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_))||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
+            Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll=>return (self.preference_command(c),None),
             Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave|Command::HistoryIpcPollSave|Command::HistoryIpcCancelReview|Command::HistoryIpcAckSave=>return (self.history_save_command(c),None),
             Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)=>return (false,None),
             Command::HistoryAdminDescribe|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>return (self.history_admin_command(c),None),
@@ -1063,6 +1128,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.preferences_panel(p){
+            tr(l,"Scoped appearance preferences · daemon IPC","Preferencias de apariencia por ámbito · IPC del daemon")
         }else if self.history_ipc_panel(p){
             tr(l,"Explicit daemon history · independent of offline or captured history","Historial explícito del daemon · independiente de historial offline o capturado")
         }else if p==Panel::Context&&self.database_panel(p){
@@ -1165,6 +1232,8 @@ impl View{
         }}}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if p==Panel::Chat{rows.extend(self.history_outbox.lines(l));if let Some(c)=&self.history_ipc{rows.extend(self.history_admin.lines(c,l));}}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if p==Panel::Settings{if let Some(c)=&self.preferences_ipc{rows.extend(self.preferences_view.lines(c,l));}}
         rows
     }
 }

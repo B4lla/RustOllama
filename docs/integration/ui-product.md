@@ -322,3 +322,14 @@ cargo test -p ai-daemon admin_grant_fences_tombstone_and_stale_review
 - Merged #30 `c3b73ec` via `ea7c7bb`: six disjoint paths, native provider auth reconciliation and persistence fences (not a live login).
 - Linux opt-in `lab-serve-preferences <dir> <global|workspace|project|session> <id> --confirm-scope`, separate private socket and exact grant, same exclusive canonical Instance lease, so cannot serve history concurrently in the same store yet. Only theme/language read/set/clear. Receipt verifies scope/key/value/source. Explicit confirmation and prior resolved value/source comparison under serialized host; clear removes exact override, not inherited parent. No automatic replay, credentials or arbitrary settings. Same-UID laboratory only.
 - Written wire and daemon regressions; no builds/tests/migrations/CI executed.
+
+### Native preference controls
+- Shared GPUI/Floem feature `history-ipc`: append `--preferences-ipc /absolute/private/data workspace w` (or global/global, project, session) as final startup arguments. Explicit Settings controls inspect theme or language, stage typed overrides or clear an own override, confirm/cancel separately and poll receipt. Inherited source and effective value remain visible; clearing inherited parent values is disabled. A failed response requires a fresh read. Navigation does not cancel the separate worker. No automatic application to current window; no other settings, account secrets, multi-service host or Windows transport added.
+- Written regressions, not executed:
+
+```sh
+cargo run -p ai-daemon -- lab-serve-preferences /absolute/private/data workspace w --confirm-scope
+cargo test -p ai-ipc preference_wire_fences_scope_and_confirmation
+cargo test -p ai-daemon preferences_grant_preserves_inheritance_and_rejects_stale_review
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
+```
