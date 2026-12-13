@@ -525,6 +525,13 @@ impl Model {
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn claude_runtime_view(&mut self)->&mut claude_runtime_view::View{&mut self.claude_runtime}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn take_claude_runtime(&mut self)->Option<claude_runtime_view::Request>{
+        if self.display.panel!=Panel::Providers{return None;}
+        self.claude_runtime.begin()
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn complete_claude_runtime(&mut self,c:claude_runtime_view::Completion)->bool{self.claude_runtime.complete(c)}
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
@@ -1326,6 +1333,8 @@ pub fn model_from_args() -> io::Result<Model> {
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args,claude_runtime)=claude_runtime_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, provider_auth_dir) = provider_auth_view::split_args(args)?;
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
@@ -1345,6 +1354,10 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some((dir,session,account))=claude_runtime{
+        model.claude_runtime.select(&dir,session,account).map_err(|_|invalid("invalid Claude runtime selection"))?;
+    }
     if let Some(dir)=dir{
         model.enable_background_reads();
         model.attach_session_slot(&dir,slot)?;

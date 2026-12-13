@@ -2,7 +2,27 @@
 //! invented usage. The frontend schedules Request::run off its UI thread.
 use crate::Locale;
 use ai_ipc::{claude_runtime::{ClientSnapshot,Presentation},control::ControlError,linux::ClaudeRuntimeClient};
-use std::{path::{Path,PathBuf},time::{Duration,Instant}};
+use std::{path::{Path,PathBuf},time::{Duration,Instant},ffi::OsString,io};
+use ai_ipc::claude_runtime::{self as wire,Operation,Reply,Code,Stage};
+pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<(PathBuf,String,String)>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--claude-runtime DIR SESSION ACCOUNT must be final");
+    let i=positions[0];
+    if positions.len()!=1||i==0||i.checked_add(4)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);
+    let dir=PathBuf::from(&tail[1]);
+    let session=tail[2].to_str().ok_or_else(invalid)?.to_owned();
+    let account=tail[3].to_str().ok_or_else(invalid)?.to_owned();
+    if !dir.is_absolute()||ClientSnapshot::new(session.clone(),account.clone()).is_err(){return Err(invalid());}
+    Ok((args,Some((dir,session,account))))
+}
+fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
+    let ttl=r.expires_ms.checked_sub(r.observed_ms).filter(|v|*v>0&&*v<=15_000).ok_or(ControlError::Invalid)?;
+    let end=anchor.checked_add(Duration::from_millis(ttl)).ok_or(ControlError::Invalid)?;
+    if Instant::now()>=end{return Err(ControlError::Invalid);}
+    Ok(end)
+}
 #[derive(Clone)]
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
@@ -11,6 +31,43 @@ pub struct View{selection:Option<Selection>,generation:u64,busy:bool,
 pub struct Request{generation:u64,selection:Selection}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>}
 impl Request{
+    pub fn generation(&self)->u64{self.generation}
+    /// Out-of-process read-only refresh. Anchor the daemon's remaining TTL
+    /// at request start rather than assuming both processes share an epoch.
+    pub fn run_local(self)->Completion{
+        let generation=self.generation;
+        let result=match tokio::runtime::Builder::new_current_thread().enable_all().build(){
+            Ok(rt)=>rt.block_on(self.read_local()),Err(_)=>Err(ControlError::Invalid),
+        };
+        Completion{generation,result}
+    }
+    async fn read_local(self)->Result<(Presentation,Instant),ControlError>{
+        let q=wire::Request{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
+            account:self.selection.account.clone(),epoch:1,operation:Operation::Status as i32,revision:0};
+        let anchor=Instant::now();
+        let r=ai_ipc::linux::claude_runtime_request(&self.selection.dir,q.clone()).await?;
+        wire::validate_exchange(&q,&r)?;
+        if r.code!=Code::Ok as i32{return Err(ControlError::Invalid);}
+        let mut deadline=relative_deadline(anchor,&r)?;
+        let mut observation=None;
+        if r.observation_available&&!r.stopping{
+            let read=wire::Request{sequence:2,operation:Operation::ReadObservation as i32,revision:r.revision,..q};
+            let anchor=Instant::now();
+            let reply=ai_ipc::linux::claude_runtime_request(&self.selection.dir,read.clone()).await?;
+            wire::validate_exchange(&read,&reply)?;
+            if reply.code!=Code::Ok as i32||reply.stage!=r.stage||reply.stopping!=r.stopping
+                ||reply.recovery_required!=r.recovery_required||reply.can_reselect!=r.can_reselect
+                ||reply.can_stop!=r.can_stop||reply.stop_pending!=r.stop_pending
+                ||reply.observed_ms<r.observed_ms{return Err(ControlError::Invalid);}
+            deadline=deadline.min(relative_deadline(anchor,&reply)?);
+            observation=reply.observation;
+        }
+        if Instant::now()>=deadline{return Err(ControlError::Invalid);}
+        Ok((Presentation{session:r.session,account:r.account,revision:r.revision,
+            stage:Stage::try_from(r.stage).map_err(|_|ControlError::Invalid)?,expires_ms:r.expires_ms,
+            stopping:r.stopping,recovery_required:r.recovery_required,can_reselect:r.can_reselect,
+            can_stop:r.can_stop,stop_pending:r.stop_pending,observation},deadline))
+    }
     /// Run on a worker, with the authenticated daemon's clock domain.
     pub async fn run(self,mut clock:impl FnMut()->u64)->Completion{
         let result=async{
@@ -59,7 +116,8 @@ impl View{
         }
         true
     }
-    pub fn start_failed(&mut self){self.snapshot=None;self.busy=false;self.failed=true;}
+    pub fn start_failed(&mut self,generation:u64){if self.busy&&generation==self.generation{self.snapshot=None;self.busy=false;self.failed=true;}}
+    pub fn ready(&self)->bool{self.configured()&&!self.busy}
     pub fn presentation(&self)->Option<&Presentation>{
         self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
     }
@@ -93,6 +151,12 @@ impl View{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn startup_requires_exact_final_selection(){
+        let args=vec!["fixture","--claude-runtime","/tmp/instance","session","account"].into_iter().map(OsString::from).collect();
+        assert!(split_args(args).is_ok());
+        let args=vec!["fixture","--claude-runtime","relative","s","a"].into_iter().map(OsString::from).collect();
+        assert!(split_args(args).is_err());
+    }
     #[test]fn selection_change_retires_pending_completion(){
         let mut v=View::default();
         assert!(v.select(Path::new("/fixture"),"s".into(),"a".into()).is_ok());

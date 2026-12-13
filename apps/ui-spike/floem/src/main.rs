@@ -55,6 +55,8 @@ impl ReadUi {
         self.model.update(|m| { handled=m.dispatch(action); });
         self.pump();
         self.pump_diagnostic();
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh){self.pump_claude_runtime();}
         self.pump_git_capture();
         self.pump_workspace();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
@@ -150,6 +152,23 @@ impl ReadUi {
             .spawn(move || notify(request.run())).is_err() {
             delivery_scope.dispose();
             self.model.update(|m| { let _ = m.git_capture_start_failed(revision); });
+        }
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn pump_claude_runtime(self){
+        let mut request=None;
+        self.model.update(|m|request=m.take_claude_runtime());
+        let Some(request)=request else{return;};
+        let generation=request.generation();
+        let delivery_scope=self.scope.create_child();
+        let notify=create_ext_action(delivery_scope,move|completion|{
+            self.model.update(|m|{let _=m.complete_claude_runtime(completion);});
+            delivery_scope.dispose();
+        });
+        if std::thread::Builder::new().name("claude-runtime-read".into())
+            .spawn(move||notify(request.run_local())).is_err(){
+            delivery_scope.dispose();
+            self.model.update(|m|m.claude_runtime_view().start_failed(generation));
         }
     }
     fn pump_diagnostic(self) {
