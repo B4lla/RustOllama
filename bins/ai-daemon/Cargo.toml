@@ -11,6 +11,7 @@ license.workspace = true
 browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker", "dep:serde_json"]
 rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-transport-host", "ai-runtime-llamacpp/rpc-mtls"]
 credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
+canonical-provider-host = ["dep:ai-provider-gateway"]
 claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
 claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]

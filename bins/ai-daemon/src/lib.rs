@@ -25,3 +25,6 @@ pub mod browser_rpc;
 mod browser_operations;
 #[cfg(all(windows, feature = "browser-session-lab"))]
 pub mod browser_owned;
+
+#[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
+pub mod canonical_provider;
