@@ -40,3 +40,18 @@ staging, before the physical write and on completion. Regression tests
 cover exact digest confirmation and expiry, explicit image downscaling,
 encoded byte limits, format, digest, revocation and revision changes.
 They were written, not executed.
+
+## Canonical saved message and attachment service
+
+The optional codex-attachment-service combines the exact canonical
+F01 saved user message with the existing ordered F09 text export plan.
+The host supplies already prepared derivatives, live leases, destination
+and ACL review. The one-use confirmation binds the saved message receipt,
+physical route, full composed plaintext, exact destination, ordered
+source/derivative identities and provenance. The daemon re-reads the
+message and live binding, obtains every F09 approval, rechecks all current
+derivatives and passes the earliest deadline through the pinned text
+write. No implicit attachment selection, raw path, image/PDF upload or
+fallback to sending the prompt alone. This is the service-side bridge;
+a UI picker/registry owner and IPC intent for that prepared batch remain
+separate. No execution/validation performed.

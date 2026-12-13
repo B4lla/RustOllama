@@ -102,6 +102,9 @@ pub struct CodexPlan<'a> {
 }
 /// All per-fragment approvals belong to the same exact ordered preview.
 pub struct CodexReview(Vec<Review>);
+impl CodexReview {
+    pub fn expires_ms(&self)->Option<u64>{self.0.iter().map(|r|r.expires).min()}
+}
 
 impl<'a> CodexPlan<'a> {
     /// The host must resolve the effective destination from the reviewed

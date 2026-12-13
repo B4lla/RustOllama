@@ -10,6 +10,8 @@ use pg::lifecycle::dispatch::transport::Error as WireError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 pub mod controls;
+#[cfg(feature="codex-attachment-service")]
+pub mod attachments;
 
 #[derive(Debug)]
 pub enum Error { Persistence(StoreError), Run(RunError), Scope, Binding, Busy, ReconciliationRequired }
