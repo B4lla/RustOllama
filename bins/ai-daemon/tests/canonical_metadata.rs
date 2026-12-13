@@ -101,3 +101,41 @@ fn extension_question_and_tool_projections_are_not_execution_grants()->TestResul
     }
     Ok(())
 }
+
+#[test]
+fn distributed_metadata_queries_are_scoped_and_do_not_grant_runtime_authority()->TestResult{
+    let dir=tempfile::tempdir()?;
+    fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+    let d=dir.path().to_str().ok_or("invalid path")?;
+    success(&["init",d])?;
+    success(&["bind-local-owner",d,"alice"])?;
+    success(&["lab-create-workspace",d,"w"])?;
+    success(&["lab-create-project",d,"p","w"])?;
+    for (scope,id,query,flag) in [
+        ("project","p",vec!["memory-consent"],"export_authorized"),
+        ("project","p",vec!["project-roots","-","16"],"filesystem_authorized"),
+        ("workspace","w",vec!["snapshot-leases","-","16"],"transfer_authorized"),
+        ("workspace","w",vec!["patch-bundles","-","16"],"apply_authorized"),
+        ("project","p",vec!["test-jobs","-","16"],"execution_authorized"),
+    ]{
+        let mut args=vec!["lab-canonical-metadata",d,scope,id];args.extend(query);
+        let out=cli(&args)?;assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let v:serde_json::Value=serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["dispatch_authorized"],false);
+        assert_eq!(v["physical_verified"],false);
+        assert_eq!(v["result"][flag],false);
+        if v["result"]["kind"]=="memory-consent"{assert!(v["result"]["record"].is_null());}
+        else{assert_eq!(v["result"]["records"],serde_json::json!([]));}
+    }
+    for args in [
+        vec!["lab-canonical-metadata",d,"project","p","node-inventory","node","1","100"],
+        vec!["lab-canonical-metadata",d,"workspace","w","memory-consent"],
+        vec!["lab-canonical-metadata",d,"project","p","snapshot-leases","-","16"],
+        vec!["lab-canonical-metadata",d,"project","p","test-jobs","-","65"],
+    ]{
+        let out=cli(&args)?;assert!(!out.status.success());assert!(out.stdout.is_empty());
+    }
+    success(&["lab-retire-project",d,"p","--confirm"])?;
+    assert!(!cli(&["lab-canonical-metadata",d,"project","p","test-jobs","-","16"])?.status.success());
+    Ok(())
+}
