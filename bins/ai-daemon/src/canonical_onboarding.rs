@@ -55,6 +55,8 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
     }
     pub fn state(&self)->State{self.state}
     pub fn account_id(&self)->&str{self.account.account.as_str()}
+    pub fn account_key(&self)->&AccountKey{&self.account}
+    pub fn scope(&self)->&Scope{&self.scope}
     pub fn epoch(&self)->Option<&ProviderAccountKey>{self.epoch.as_ref()}
     pub fn allowed(&self,step:Step)->bool{allows(self.state,self.native.initialized(),step)}
     fn require(&self,step:Step)->Result<()>{if self.allowed(step){Ok(())}else{Err(Error::State)}}
