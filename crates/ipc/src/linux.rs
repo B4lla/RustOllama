@@ -409,3 +409,47 @@ pub async fn claude_runtime_request(dir:&Path,request:crate::claude_runtime::Req
         crate::claude_runtime::validate_exchange(&request,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }
+
+/// Selection-bound Linux transport for the graphical client. Clock values
+/// must come from the daemon's monotonic time domain, not wall time.
+pub struct ClaudeRuntimeClient{
+    directory:std::path::PathBuf,
+    snapshot:crate::claude_runtime::ClientSnapshot,
+}
+impl ClaudeRuntimeClient{
+    pub fn new(dir:&Path,session:String,account:String)->Result<Self,ControlError>{
+        Ok(Self{directory:checked_directory(dir)?,
+            snapshot:crate::claude_runtime::ClientSnapshot::new(session,account)?})
+    }
+    pub fn select(&mut self,session:String,account:String)->Result<(),ControlError>{
+        self.snapshot.clear();
+        self.snapshot=crate::claude_runtime::ClientSnapshot::new(session,account)?;
+        Ok(())
+    }
+    pub fn disconnect(&mut self){self.snapshot.clear();}
+    pub fn status(&mut self,now:u64)->Option<&crate::claude_runtime::Reply>{self.snapshot.status(now)}
+    pub fn observation(&mut self,now:u64)->Option<&crate::claude_runtime::Observation>{self.snapshot.observation(now)}
+    async fn exchange(&mut self,op:crate::claude_runtime::Operation,clock:&mut impl FnMut()->u64)
+        ->Result<(),ControlError>{
+        let q=self.snapshot.request(op,clock())?;
+        let r=match claude_runtime_request(&self.directory,q.clone()).await{
+            Ok(r)=>r,Err(e)=>{self.snapshot.clear();return Err(e);}
+        };
+        self.snapshot.accept(&q,r,clock())
+    }
+    /// At most two exchanges; no background loop or provider action.
+    pub async fn refresh(&mut self,mut clock:impl FnMut()->u64)->Result<(),ControlError>{
+        use crate::claude_runtime::Operation;
+        self.exchange(Operation::Status,&mut clock).await?;
+        if self.snapshot.status(clock()).is_some_and(|r|r.observation_available){
+            self.exchange(Operation::ReadObservation,&mut clock).await?;
+        }
+        Ok(())
+    }
+    pub async fn propose_stop(&mut self,mut clock:impl FnMut()->u64)->Result<(),ControlError>{
+        self.exchange(crate::claude_runtime::Operation::ProposeStop,&mut clock).await
+    }
+    pub async fn withdraw_stop(&mut self,mut clock:impl FnMut()->u64)->Result<(),ControlError>{
+        self.exchange(crate::claude_runtime::Operation::WithdrawStop,&mut clock).await
+    }
+}

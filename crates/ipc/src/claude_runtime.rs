@@ -110,6 +110,7 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
     }
     if let Some(o)=&r.observation{
         if o.observed_ms>r.observed_ms||o.expires_ms<=r.observed_ms||o.expires_ms<r.expires_ms
+            ||o.expires_ms-o.observed_ms>120_000
             ||o.release.is_empty()||o.release.len()>128||o.release.chars().any(char::is_control)
             ||o.capabilities.len()>16||o.windows.len()>4||o.context.is_some()&&stage!=Stage::Interactive{
             return Err(ControlError::Invalid);
@@ -135,15 +136,15 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
 /// No cached observation survives a failed exchange or selection change.
 pub struct ClientSnapshot{
     session:String,account:String,next_sequence:u64,last_now:u64,
-    status:Option<Reply>,observation:Option<Observation>,
+    status:Option<Reply>,observation:Option<Observation>,pending:Option<Request>,
 }
 impl ClientSnapshot{
     pub fn new(session:String,account:String)->Result<Self,ControlError>{
         SessionId::parse(&session).map_err(|_|ControlError::Invalid)?;
         JobId::parse(&account).map_err(|_|ControlError::Invalid)?;
-        Ok(Self{session,account,next_sequence:1,last_now:0,status:None,observation:None})
+        Ok(Self{session,account,next_sequence:1,last_now:0,status:None,observation:None,pending:None})
     }
-    pub fn clear(&mut self){self.status=None;self.observation=None;}
+    pub fn clear(&mut self){self.status=None;self.observation=None;self.pending=None;}
     pub fn expire(&mut self,now:u64){
         if now<self.last_now||self.status.as_ref().is_some_and(|r|now>=r.expires_ms){self.clear();}
         if self.observation.as_ref().is_some_and(|o|now>=o.expires_ms){self.observation=None;}
@@ -168,11 +169,13 @@ impl ClientSnapshot{
             account:self.account.clone(),epoch:1,operation:op as i32,revision};
         validate_request(&q)?;
         self.next_sequence=self.next_sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        self.pending=Some(q.clone());
         Ok(q)
     }
     pub fn accept(&mut self,q:&Request,mut r:Reply,now:u64)->Result<(),ControlError>{
+        let pending=self.pending.take();
         self.expire(now);
-        if now<self.last_now||q.session!=self.session||q.account!=self.account
+        if pending.as_ref()!=Some(q)||now<self.last_now||q.session!=self.session||q.account!=self.account
             ||q.sequence.checked_add(1)!=Some(self.next_sequence)
             ||validate_exchange(q,&r).is_err()||r.code!=Code::Ok as i32
             ||r.observed_ms>now||now>=r.expires_ms
