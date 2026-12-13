@@ -39,3 +39,6 @@ pub mod browser_owned;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod canonical_provider;
+
+#[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
+pub mod canonical_auth;

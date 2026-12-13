@@ -277,3 +277,23 @@ async fn usage_batch_is_atomic_exactly_replayable_and_not_aggregated()->TestResu
     assert_eq!(rows[1].observation,TokenObservation::Unknown);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn native_account_binding_replays_exactly_but_cannot_resurrect()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let proof=[9;32];let k=db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,0,proof,105).await?;
+    assert_eq!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,0,proof,106).await?,k);
+    assert!(db.match_native_provider_account(UID,&k,ProviderKind::Claude,proof).await?.is_none());
+    assert!(db.match_native_provider_account(UID,&k,ProviderKind::Codex,[8;32]).await?.is_none());
+    assert!(db.record_native_provider_account(UID,"other",ProviderKind::Codex,0,proof,106).await.is_err());
+    let mut generic=provider("manual",BillingKind::Subscription);generic.vault_ref=Some(format!("native-{}","09".repeat(32)));
+    assert!(db.record_provider_account(UID,&generic,0,106).await.is_err());
+    db.revoke_provider_account(UID,&k,107).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.match_native_provider_account(UID,&k,ProviderKind::Codex,proof).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(107));
+    assert!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,0,proof,108).await.is_err());
+    assert!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,1,proof,108).await.is_err());
+    assert!(db.record_native_provider_account(UID,"codex-a",ProviderKind::Claude,1,[8;32],108).await.is_err());
+    let next=db.record_native_provider_account(UID,"codex-a",ProviderKind::Codex,1,[8;32],108).await?;
+    assert_eq!(next.epoch,2);db.close().await;Ok(())
+}
