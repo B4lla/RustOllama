@@ -47,3 +47,7 @@ Explicit recovery of an anchored RegistrationPending record now reads the exact 
 ## Resumable recovery composition
 
 The product host can explicitly recover either RegistrationPending or Ready under the same lease and live scope. Activation and F01 publication remain separate durable commits. A new selection review is obtained after activation, with clock and exact account/scope checks; other statuses are refused. Expanded journal regression covers stale anchors, missing accounts and consumed pending receipts. No concrete physical authority is implied.
+
+## Stop-only uncertain recovery
+
+Explicit local recovery fences the exact canonical epoch (or requires no first epoch for unpublished onboarding), revokes the principal broker, and refuses reconciliation while stop signals remain. An independent source must verify exit, effects and registry revocation against the exact published anchor and generation. Only Revoked or LoggedOut can result; never Ready. Supervisor stop delivery and physical review remain external prerequisites. No runtime validation performed.

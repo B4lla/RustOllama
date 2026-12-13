@@ -162,6 +162,51 @@ pub async fn revoke_codex_with_broker<B:ai_provider_gateway::credential_vault::O
         (b,n)=>Err(Error::PartialRevocation{broker_fenced:b.is_ok(),journal_fenced:n.is_ok()})
     }
 }
+/// Stop-only recovery of an uncertain native slot. No path to Ready.
+/// The independent source must verify worker exit and resolved effects
+/// after the principal-wide broker fence, not before it.
+pub trait UncertainRecoverySource {
+    fn review(&mut self,key:&AccountKey,generation:u64,
+        anchor:ai_provider_gateway::codex::checkpoint::Anchor,now:u64)
+        ->Result<ai_provider_gateway::codex::profile_journal::ReconcileReview>;
+}
+pub async fn reconcile_uncertain_codex<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    key:&AccountKey,epoch:Option<&ProviderAccountKey>,source:&mut impl UncertainRecoverySource,
+    confirmed:bool,mut clock:impl FnMut()->u64)->Result<()>{
+    if !confirmed||key.provider.as_str()!="codex"{return Err(Error::Mismatch);}
+    let uid=owner(db,key).await?;
+    let anchor=journal.require_published(store)?;
+    let v=journal.view(key)?.ok_or(Error::Mismatch)?;
+    if v.status!=Status::Uncertain{return Err(Error::Mismatch);}
+    let now=clock();
+    // Fresh onboarding slots may not yet have a canonical epoch. Never
+    // silently treat an existing account as an unpublished onboarding.
+    let first=ProviderAccountKey{id:key.account.as_str().into(),epoch:1};
+    match epoch{
+        Some(e)=>{
+            if e.id!=first.id||!db.is_latest_provider_epoch(uid,e).await?{return Err(Error::Mismatch);}
+            let row=match_codex(db,uid,key,e,&v,v.generation).await?;
+            if row.bound_ms>now||row.revoked_ms.is_some_and(|at|at>now){return Err(Error::Mismatch);}
+            if row.revoked_ms.is_none(){db.revoke_provider_account(uid,e,now).await?;}
+        }
+        None=>{if db.provider_account(uid,&first).await?.is_some(){return Err(Error::Mismatch);}}
+    }
+    let stops=broker.revoke_account(now,key).await.map_err(Error::Broker)?;
+    // Stop signals are not proof of process exit. Do not discard them and
+    // reconcile in the same call; supervisor must resolve them first.
+    if !stops.is_empty(){return Err(Error::Mismatch);}
+    let before=clock();if before<now{return Err(Error::Mismatch);}
+    let inventory=broker.account_inventory(before,key,0).await.map_err(Error::Broker)?;
+    if inventory.account!=*key||!inventory.revoked||broker.dispatch_held(){return Err(Error::Mismatch);}
+    let review=source.review(key,v.generation,anchor,before)?;
+    let after=clock();
+    if after<before||after-before>=30_000||review.account!=*key||review.generation!=v.generation
+        ||journal.require_published(store)?!=anchor{return Err(Error::Mismatch);}
+    journal.commit_reconcile(store,after,&review)?;
+    Ok(())
+}
 /// Read actual anchored central authority without accessing secret bytes.
 /// An allowed result is only a deny-list/availability gate, not evidence
 /// of subscription entitlement or a fresh native login.
