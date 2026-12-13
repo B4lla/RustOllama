@@ -16,7 +16,9 @@ pub(crate) fn first()->Request{
     Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
 }
 pub(crate) fn next(page:&Reply)->Option<Request>{
-    if !page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
+    if page.version!=wire::VERSION||page.sequence==0
+        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
+        ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
     let last=page.accounts.last()?;
     let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
     wire::validate_request(&request).ok()?;Some(request)
@@ -47,7 +49,9 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
         rows.push(format!("{}: {}",tr(l,"Registered at Unix ms","Registrada en Unix ms"),a.bound_ms));
         if let Some(at)=a.revoked_ms{rows.push(format!("{}: {at}",tr(l,"Revoked at Unix ms","Revocada en Unix ms")));}
     }
-    if page.more{rows.push(tr(l,"More account records available","Hay más registros de cuentas").into());}
+    if page.more{rows.push(tr(l,"More account records available; Next loads the next page.","Hay más registros; Siguiente carga la próxima página.").into());}
+    rows.push(tr(l,"Read restarts at the first page. Pages are independent live reads, not a frozen snapshot.",
+        "Leer vuelve a la primera página. Las páginas son lecturas vivas independientes, no una captura fija.").into());
     rows.push(tr(l,"Metadata only. No account activation, provider login, usage or dispatch permission.",
         "Solo metadatos. Sin activación, login de proveedor, uso ni permiso de ejecución.").into());
     rows
@@ -60,6 +64,10 @@ mod tests{
         for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
         let Some(q)=next(&page)else{panic!("missing next page");};
         assert_eq!(q.after_id,"codex");assert_eq!(q.after_epoch,u64::from(wire::PAGE_LIMIT));
-        page.more=false;assert!(next(&page).is_none());
+        page.state=State::Unavailable as i32;assert!(next(&page).is_none());
+        page.state=State::Recovery as i32;assert!(next(&page).is_some());
+        page.version=wire::VERSION+1;assert!(next(&page).is_none());
+        page.version=wire::VERSION;page.sequence=0;assert!(next(&page).is_none());
+        page.sequence=1;page.more=false;assert!(next(&page).is_none());
     }
 }
