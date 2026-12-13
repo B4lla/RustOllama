@@ -137,3 +137,28 @@ The owner still has to park/release the physical process, resolve
 approval/tool state if outstanding, publish maintenance results, and
 connect this driver to the actual product entrypoint. No provider request,
 test, compilation or CI was run.
+
+## Completed maintenance and retained process cleanup
+
+A hosted runtime now pins the exact worker (including runtime epoch) after
+a fresh canonical/native review. After canonical terminal publication,
+park_completed seals the IPC cache, calls the existing reviewed physical
+park path and re-reads the published retained checkpoint. It may enter
+maintenance only after the previous run's canonical terminal. The
+maintenance bridge preflights the distinct F01 run, executes the consumed
+manual intent on that retained worker, checks the new checkpoint and
+publishes the maintenance terminal with the expected Model predecessor
+and local guarded clock. It does not create a chat turn or store context
+measurements as token receipts. Unknown/failed native effects and
+uncertain publication seal the host, with no automatic replay.
+A successful maintenance run becomes the new retained run identity.
+
+close_retained uses the existing independently reviewed native release;
+only a published journal release is treated as clean closure. stop_owned
+is the explicit physical cleanup path for the exact pinned worker when
+effects or holds need reconciliation. It requires the existing independent
+process-tree/handles/callback exit review, but no current login authority.
+Direct exit does not clear a durable hold or prove logout. Closed or
+reconciliation-required hosts cannot serve new control effects. Actual
+launch, independent OS/registry reviews and GUI composition remain to
+be wired and validated.

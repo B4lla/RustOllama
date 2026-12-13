@@ -50,3 +50,19 @@ new thread, provider session/turn receipt, or terminal record is
 fabricated. The principal must still drive the actual maintenance
 owner, record its canonical run terminal and connect the UI control.
 No execution or validation was performed.
+
+## Canonical maintenance result
+
+The F01 maintenance-specific metadata operation requires the same live
+canonical project/session and saved provider account/capability/thread,
+a distinct previous terminal run, a separate current Model run with the
+expected sequence and no native chat-turn binding. The preflight is
+repeated inside the terminal transaction. The native driver only calls
+it after reviewed manual completion and a new retained checkpoint;
+unknown or failed effects are not converted into successful maintenance.
+The local guarded clock and approval expiry fence the transaction.
+Completed measured/unmeasured and no-reduction remain distinct in the
+returned CompactResult. The durable run event records completion only;
+before/after context values, exact compaction outcome and checkpoint
+evidence still need a dedicated durable schema. No tests or provider
+effects were executed.
