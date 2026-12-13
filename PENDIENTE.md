@@ -510,3 +510,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 persistencia de identidad de cgroup junto a reserva, recuperación exacta mismo boot tras fencing, memory.max host con readback, cgroup.kill acotado al grupo sellado. Pendiente propietario de launch aislado y control productivo/Windows.
 
 - [x] F23 Worker gestionado single-runtime: reserva previa, límites host, callback launch revisado, StopBook, expiración/shutdown, retiro y release durable, recovery stop-only. Falta adaptador real de launch atómico en cgroup, entrega de challenges y entrypoint F01, reconciliación externa tras reboot/rmdir y límites GPU/Windows.
+
+- [x] F23 tombstones durables de challenges Stop del Worker gestionado, compartidos con publicación de ausencia; expectativa activa no se restaura. Pruebas escritas, no ejecutadas.

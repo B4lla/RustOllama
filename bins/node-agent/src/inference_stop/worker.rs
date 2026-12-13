@@ -228,7 +228,11 @@ impl Worker {
     pub fn expect_stop(&mut self, scope: Scope, participant: Participant, expires_at: u64, now: u64)
         -> Result<(), Error> {
         self.advance(now)?;
-        if self.active.as_ref().is_none_or(|a| a.participant != participant) { return Err(Error::Binding); }
+        if self.active.as_ref().is_none_or(|a| a.participant != participant)
+            || scope.epoch != self.epoch
+            || !expires_at.checked_sub(now).is_some_and(|ttl| ttl > 0 && ttl <= 10_000)
+        { return Err(Error::Binding); }
+        self.store.remember_stop_challenge(scope, participant).map_err(Error::Store)?;
         self.stops.expect(scope, participant, expires_at, now).map_err(Error::Stop)
     }
 
@@ -246,5 +250,42 @@ impl Worker {
         client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
         self.store.publish(scope, participant, client, socket, route, timeout_ms).await.map_err(Error::Store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_runtime_llamacpp::rpc_supervisor::{Fence, RunId};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_rejects_wrong_epoch_and_recovery_launch_before_callback() {
+        let root = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture"));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|_| panic!("permissions"));
+        let identity = Identity { installation: [1;32], node: [2;32], coordinator: [3;32], worker: [4;32] };
+        let policy = ReservationPolicy { node: 1, max_active: 1,
+            pools: vec![PoolBytes { pool: 1, bytes: 100 }], review: [5;32] };
+        let p = Participant {
+            fence: Fence { run: RunId { incarnation: 1, job: 1 }, node: 1, peer_epoch: 2, generation: 1 },
+            reservation: [6;32], expires_at: 100, data: None,
+        };
+        let allocation = vec![PoolBytes { pool: 1, bytes: 50 }];
+        let mut worker = Worker::provision(root.path(), identity, policy.clone(), 3, 10, true)
+            .unwrap_or_else(|_| panic!("provision"));
+        assert!(matches!(worker.launch_reviewed(p, allocation.clone(), 1, Path::new("/invalid"), true, 11,
+            |_, _| panic!("must not launch")), Err(Error::Binding)));
+        assert!(worker.phase().is_none());
+        assert_eq!(worker.status().ok().map(|s| s.held), Some(0));
+        drop(worker);
+        let mut worker = Worker::recover(root.path(), identity, &policy, 2, 20)
+            .unwrap_or_else(|_| panic!("recover"));
+        assert!(matches!(worker.launch_reviewed(p, allocation, 1, Path::new("/invalid"), true, 21,
+            |_, _| panic!("must not launch")), Err(Error::Recovery)));
+        assert!(worker.enable_after_recovery(false).is_err());
+        assert!(worker.enable_after_recovery(true).is_ok());
+        assert!(worker.shutdown().is_ok());
+        assert!(worker.tick(19).is_err());
     }
 }

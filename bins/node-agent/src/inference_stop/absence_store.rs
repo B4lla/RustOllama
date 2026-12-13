@@ -425,6 +425,28 @@ impl Store {
         Ok(self.saved.entries.iter().find(|e| e.participant == participant).ok_or(Error::Binding)?.absence)
     }
 
+    /// Persist the reviewed Stop challenge before it is exposed to the
+    /// ephemeral expectation book. A crash cancels the expectation but
+    /// cannot make the same challenge reusable for Stop or absence.
+    pub(super) fn remember_stop_challenge(&mut self, scope: Scope, participant: Participant) -> Result<(), Error> {
+        self.healthy()?;
+        let identity = self.saved.identity;
+        if self.saved.policy.is_none() || scope.node != identity.node || scope.worker_pin != identity.worker
+            || scope.coordinator_pin != identity.coordinator || scope.epoch != participant.fence.peer_epoch
+            || scope.attempt != attempt(stop_intent(participant)).map_err(Error::Wire)?
+            || scope.challenge == [0; 32] || self.receipt(participant)?.is_some()
+        { return Err(Error::Binding); }
+        self.remember_challenge(scope.challenge)
+    }
+
+    fn remember_challenge(&mut self, challenge: Hash) -> Result<(), Error> {
+        if self.saved.challenges.contains(&challenge) { return Err(Error::Conflict); }
+        if self.saved.challenges.len() >= MAX_CHALLENGES { return Err(Error::Capacity); }
+        let mut next = self.saved.clone();
+        next.challenges.push(challenge);
+        self.commit(next)
+    }
+
     fn consume_challenge(&mut self, scope: Scope, participant: Participant) -> Result<Absence, Error> {
         let identity = self.saved.identity;
         if scope.node != identity.node || scope.worker_pin != identity.worker
@@ -433,11 +455,7 @@ impl Store {
             || scope.challenge == [0; 32]
         { return Err(Error::Binding); }
         let absence = self.receipt(participant)?.ok_or(Error::Recovery)?;
-        if self.saved.challenges.contains(&scope.challenge) { return Err(Error::Conflict); }
-        if self.saved.challenges.len() >= MAX_CHALLENGES { return Err(Error::Capacity); }
-        let mut next = self.saved.clone();
-        next.challenges.push(scope.challenge);
-        self.commit(next)?;
+        self.remember_challenge(scope.challenge)?;
         Ok(absence)
     }
 
@@ -486,6 +504,11 @@ mod tests {
             .unwrap_or_else(|_| panic!("provision"));
         assert!(store.register(p).is_err());
         assert!(store.reserve(p, allocation.clone(), 10).is_ok());
+        let stop_scope = Scope { node: identity.node, coordinator_pin: identity.coordinator, worker_pin: identity.worker,
+            epoch: p.fence.peer_epoch, attempt: attempt(stop_intent(p)).unwrap_or_else(|_| panic!("scope")),
+            challenge: [11; 32] };
+        assert!(store.remember_stop_challenge(stop_scope, p).is_ok());
+        assert!(matches!(store.remember_stop_challenge(stop_scope, p), Err(Error::Conflict)));
         assert!(store.reserve(q, allocation.clone(), 110).is_err());
         assert_eq!(store.reservation_status().ok(), Some(ReservationStatus { held: 1, pools: allocation.clone() }));
         let a = Absence { fence: p.fence, reservation: p.reservation, data: None,
@@ -495,12 +518,14 @@ mod tests {
         let mut store = Store::recover_managed(root.path(), identity, &policy)
             .unwrap_or_else(|_| panic!("recover"));
         assert!(store.enable_managed_after_recovery(true).is_err());
+        assert!(matches!(store.remember_stop_challenge(stop_scope, p), Err(Error::Conflict)));
         assert!(store.reserve(q, allocation.clone(), 110).is_err());
         let wrong = super::super::cleanup::fixture_process_closed(q);
         assert!(store.release_reserved(p, &wrong, None).is_err());
         let closed = super::super::cleanup::fixture_process_closed(p);
         let receipt = store.release_reserved(p, &closed, None).unwrap_or_else(|_| panic!("release"));
         assert_eq!(store.release_reserved(p, &closed, None).ok(), Some(receipt));
+        assert!(matches!(store.consume_challenge(stop_scope, p), Err(Error::Conflict)));
         assert_eq!(store.reservation_status().ok(), Some(ReservationStatus { held: 0, pools: vec![PoolBytes { pool: 1, bytes: 0 }] }));
         drop(store);
         let mut store = Store::recover_managed(root.path(), identity, &policy).unwrap_or_else(|_| panic!("recover"));
