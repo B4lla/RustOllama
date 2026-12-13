@@ -222,7 +222,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryChatPrevious,HistoryChatNext,HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::ComposerToken),HistoryAdminRename(crate::ComposerToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -237,6 +237,10 @@ pub(crate) struct View{
     preferences_ipc:Option<crate::preferences_ipc::Config>,
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     preferences_view:crate::preferences_ipc::View,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    provider_auth_ipc:Option<crate::provider_auth_ipc::Config>,
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    provider_auth_view:crate::provider_auth_ipc::View,
     config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,model_catalog:Option<PathBuf>,model_selected:Option<usize>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
@@ -762,7 +766,47 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
         {let _=c;false}
     }
-    fn has_source(&self,p:Panel)->bool{self.preferences_panel(p)||self.history_ipc_panel(p)||Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn configure_provider_auth_ipc(&mut self,c:crate::provider_auth_ipc::Config){self.provider_auth_ipc=Some(c);}
+    fn provider_auth_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {p==Panel::Providers&&self.provider_auth_ipc.is_some()}
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=p;false}
+    }
+    fn provider_auth_available(&self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            match c{
+                Command::AuthStatus=>self.provider_auth_view.can_status(),
+                Command::AuthPropose(step)=>self.provider_auth_view.can_propose(step),
+                Command::AuthWithdraw=>self.provider_auth_view.can_withdraw(),
+                Command::AuthConfirmIntent|Command::AuthCancelReview=>self.provider_auth_view.reviewing(),
+                Command::AuthPoll=>self.provider_auth_view.running(),
+                _=>false,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=c;false}
+    }
+    fn provider_auth_command(&mut self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            let Some(config)=self.provider_auth_ipc.as_ref()else{return false;};
+            match c{
+                Command::AuthStatus=>self.provider_auth_view.status(config),
+                Command::AuthPropose(step)=>self.provider_auth_view.propose(config,step),
+                Command::AuthWithdraw=>self.provider_auth_view.withdraw(config),
+                Command::AuthConfirmIntent=>self.provider_auth_view.confirm(config),
+                Command::AuthCancelReview=>self.provider_auth_view.cancel(),
+                Command::AuthPoll=>self.provider_auth_view.poll(),
+                _=>false,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=c;false}
+    }
+    fn has_source(&self,p:Panel)->bool{self.provider_auth_panel(p)||self.preferences_panel(p)||self.history_ipc_panel(p)||Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -783,6 +827,7 @@ impl View{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
             Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll|Command::PrefApplyAppearance=>self.preferences_panel(p)&&self.pending.is_none()&&self.preference_available(c),
             Command::HistoryChatPrevious|Command::HistoryChatNext=>self.history_ipc_panel(p)&&self.history_switch_available(c),
+            Command::AuthStatus|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>self.provider_auth_panel(p)&&self.provider_auth_available(c),
             Command::HistoryIpcRead|Command::HistoryIpcNext=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
             Command::HistoryAdminDescribe|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>
                 self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_admin_available(c),
@@ -820,6 +865,23 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.provider_auth_panel(p){
+            controls.extend([("service-auth-status",Text::AuthStatus,Command::AuthStatus,false),
+                ("service-auth-initialize",Text::AuthInitialize,Command::AuthPropose(1),false),
+                ("service-auth-check-account",Text::AuthCheckAccount,Command::AuthPropose(2),false),
+                ("service-auth-start-login",Text::AuthStartLogin,Command::AuthPropose(3),false),
+                ("service-auth-open-browser",Text::AuthOpenBrowser,Command::AuthPropose(4),false),
+                ("service-auth-native-poll",Text::AuthNativePoll,Command::AuthPropose(5),false),
+                ("service-auth-native-cancel",Text::AuthNativeCancel,Command::AuthPropose(6),false),
+                ("service-auth-finish-native",Text::AuthFinishNative,Command::AuthPropose(7),false),
+                ("service-auth-publish",Text::AuthPublish,Command::AuthPropose(8),false),
+                ("service-auth-abort",Text::AuthAbort,Command::AuthPropose(9),false),
+                ("service-auth-withdraw",Text::AuthWithdraw,Command::AuthWithdraw,false),
+                ("service-auth-confirm",Text::AuthConfirmIntent,Command::AuthConfirmIntent,false),
+                ("service-auth-cancel-review",Text::AuthCancelReview,Command::AuthCancelReview,false),
+                ("service-auth-poll",Text::AuthPoll,Command::AuthPoll,false)]);
+            if self.path(p).is_none()&&!self.database_panel(p){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+        }
         if self.preferences_panel(p){
             controls.extend([("service-pref-read-theme",Text::PrefReadTheme,Command::PrefReadTheme,false),
                 ("service-pref-read-language",Text::PrefReadLanguage,Command::PrefReadLanguage,false),
@@ -1116,6 +1178,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if matches!(c,Command::PrefApplyAppearance|Command::DbApplyAppearance|Command::DbOpenProjectChat|Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryChatPrevious|Command::HistoryChatNext)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
+            Command::AuthStatus|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>return (self.provider_auth_command(c),None),
             Command::PrefReadTheme|Command::PrefReadLanguage|Command::PrefSystem|Command::PrefLight|Command::PrefDark|Command::PrefEnglish|Command::PrefSpanish|Command::PrefClear|Command::PrefConfirm|Command::PrefCancel|Command::PrefPoll=>return (self.preference_command(c),None),
             Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave|Command::HistoryIpcPollSave|Command::HistoryIpcCancelReview|Command::HistoryIpcAckSave=>return (self.history_save_command(c),None),
             Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryChatPrevious|Command::HistoryChatNext=>return (false,None),
@@ -1161,6 +1224,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.provider_auth_panel(p){
+            tr(l,"Codex authentication intents · independent host authorization required","Intenciones de autenticación Codex · autorización independiente del host obligatoria")
         }else if self.preferences_panel(p){
             tr(l,"Scoped appearance preferences · daemon IPC","Preferencias de apariencia por ámbito · IPC del daemon")
         }else if self.history_ipc_panel(p){
@@ -1267,6 +1332,8 @@ impl View{
         if p==Panel::Chat{if let Some(c)=&self.history_ipc{rows.push(c.scope_line(l));rows.push(tr(l,"Clear composer draft and finish pending writes before changing IPC destination.","Limpia el borrador y termina las escrituras pendientes antes de cambiar de destino IPC.").into());rows.extend(self.history_admin.lines(c,l));}rows.extend(self.history_outbox.lines(l));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if p==Panel::Settings{if let Some(c)=&self.preferences_ipc{rows.extend(self.preferences_view.lines(c,l));}}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if p==Panel::Providers{if let Some(c)=&self.provider_auth_ipc{rows.extend(self.provider_auth_view.lines(c,l));}}
         rows
     }
 }

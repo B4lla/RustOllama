@@ -365,3 +365,9 @@ cargo test -p ai-daemon multiple_chat_grants_do_not_expose_unlisted_conversation
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc multi_chat_config_preserves_exact_target_and_blocks_journal_combo
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_switch_invalidates_old_revision_and_preserves_exact_destination
 ```
+
+
+### Native Codex authentication intent consumer
+- Merged #30 `9a5b110` via `b3a7a8f`: seven paths, two additive IPC overlaps reconciled. Includes redacted provider-auth-v1 and canonical onboarding dispatch/independent Confirmation contract, not a running launcher.
+- Both native UIs use `--provider-auth-ipc /absolute/private/data attempt-id account-id` as the final startup group (after history/preferences if configured). Providers explicitly reads exact pinned attempt/account, shows phase/revision/allowed steps/pending intent/published epoch, stages and submits proposal or withdrawal using exact observed revision. Reply correlation checks sequence, pinned identity and monotonic revision; unknown outcome requires fresh status, never retries automatically. Nine proposed actions are requests only, not login, logout, browser launch or approval. No secrets, URLs, credentials or selection authority exposed. Separate from saved account catalog and fixtures. Host launcher/independent human authorization and live transport still pending; Linux feature history-ipc.
+- Regression written, not executed: `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc auth_intents_require_exact_pin_review_and_fresh_receipt`.
