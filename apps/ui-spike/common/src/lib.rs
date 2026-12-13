@@ -1585,6 +1585,25 @@ mod integrated_startup_tests {
         assert!(!root.join("manifest").exists());
         Ok(())
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]
+    fn live_credentials_mode_suppresses_synthetic_provider_controls()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let instance=root.join("missing-instance");
+        let args=vec![root.as_os_str().to_owned(),OsString::from("--product-credentials-dir"),
+            instance.clone().into_os_string()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        model.rebuild_providers();
+        assert!(model.provider_controls().is_empty());
+        assert!(model.display.rows.is_empty());
+        assert!(model.diagnostic_visible());
+        assert!(!model.diagnostic_controls().is_empty());
+        assert!(!instance.exists());
+        Ok(())
+    }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
     #[test]
     fn live_provider_modes_reject_offline_database_before_io()->io::Result<()>{
