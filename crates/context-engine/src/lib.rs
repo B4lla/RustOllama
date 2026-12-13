@@ -16,8 +16,6 @@ pub mod attachment_lifecycle;
 pub mod browser_ledger;
 #[cfg(feature = "browser-context-lab")]
 pub mod browser_session;
-#[cfg(all(windows, feature = "browser-context-lab"))]
-pub mod native_browser_confirmation;
 pub mod diff_context;
 pub mod document_attachments;
 #[cfg(feature = "embedding-lab")]
@@ -29,6 +27,8 @@ pub mod image_attachments;
 pub mod index_reconcile;
 #[cfg(feature = "image-lab")]
 pub mod multimodal_context;
+#[cfg(all(windows, feature = "browser-context-lab"))]
+pub mod native_browser_confirmation;
 #[cfg(feature = "watcher-lab")]
 pub mod native_watcher;
 #[cfg(feature = "ocr-lab")]
@@ -471,29 +471,56 @@ impl Ledger {
     /// history/summary/pinned/critical items are never removed here.
     #[cfg(feature = "browser-context-lab")]
     pub(crate) fn remove_browser_results(
-        &mut self, expected: Hash, ids: &[String], activity: Activity,
+        &mut self,
+        expected: Hash,
+        ids: &[String],
+        activity: Activity,
     ) -> Result<(), Error> {
         idle(activity)?;
-        if expected != self.current.fingerprint { return Err(Error::Stale); }
-        if ids.is_empty() { return Err(Error::Invalid); }
+        if expected != self.current.fingerprint {
+            return Err(Error::Stale);
+        }
+        if ids.is_empty() {
+            return Err(Error::Invalid);
+        }
         let unique: BTreeSet<_> = ids.iter().collect();
-        if unique.len() != ids.len() { return Err(Error::Duplicate); }
+        if unique.len() != ids.len() {
+            return Err(Error::Duplicate);
+        }
         for id in ids {
             let item = self.items.get(id).ok_or(Error::Missing)?;
-            if item.category != Category::ToolResult || item.confidentiality != Confidentiality::LocalOnly
-                || item.pinned || item.critical || !self.current.active.contains(id)
+            if item.category != Category::ToolResult
+                || item.confidentiality != Confidentiality::LocalOnly
+                || item.pinned
+                || item.critical
+                || !self.current.active.contains(id)
                 || self.items.values().any(|other| other.sources.contains(id))
             {
                 return Err(Error::Protected);
             }
         }
-        let active = self.current.active.iter().filter(|id| !unique.contains(id)).cloned().collect();
-        let next = snapshot(&self.scope,self.binding,self.budget,self.next_revision()?,
-            active,&self.items,None)?;
-        for id in ids { self.items.remove(id); }
-        self.current=next;
-        self.receipt=None;
-        self.undo=None;
+        let active = self
+            .current
+            .active
+            .iter()
+            .filter(|id| !unique.contains(id))
+            .cloned()
+            .collect();
+        let next = snapshot(
+            &self.scope,
+            self.binding,
+            self.budget,
+            self.next_revision()?,
+            active,
+            &self.items,
+            None,
+        )?;
+        for id in ids {
+            self.items.remove(id);
+        }
+        self.current = next;
+        self.receipt = None;
+        self.undo = None;
         Ok(())
     }
 

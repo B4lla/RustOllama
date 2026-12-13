@@ -41,15 +41,20 @@ impl Tabs {
     }
 
     fn next_id(&self) -> io::Result<u64> {
-        self.next.checked_add(1).ok_or_else(|| failure("browser tab ids exhausted"))
+        self.next
+            .checked_add(1)
+            .ok_or_else(|| failure("browser tab ids exhausted"))
     }
 
     fn charged(&self) -> usize {
-        self.entries.values().map(|tab| {
-            tab.current.bytes
-                + tab.past.iter().map(|s| s.bytes).sum::<usize>()
-                + tab.future.iter().map(|s| s.bytes).sum::<usize>()
-        }).sum()
+        self.entries
+            .values()
+            .map(|tab| {
+                tab.current.bytes
+                    + tab.past.iter().map(|s| s.bytes).sum::<usize>()
+                    + tab.future.iter().map(|s| s.bytes).sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -63,7 +68,8 @@ impl Snapshot {
         mut panel: crate::web_policy::browser::local_view::Panel,
         origin: receipt::Origin,
     ) -> io::Result<Self> {
-        let path = origin.metadata()["path"].as_str()
+        let path = origin.metadata()["path"]
+            .as_str()
             .ok_or_else(|| failure("missing reviewed path"))?;
         let tab = panel.open(path).map_err(|e| failure(e.code()))?;
         Ok(Self::Page { panel, origin, tab })
@@ -118,24 +124,39 @@ impl Workbench {
     }
 
     fn budget(&self, retained: usize, added: usize) -> io::Result<()> {
-        if retained.checked_add(added).is_none_or(|n| n > MAX_HISTORY_RECEIPT_BYTES) {
+        if retained
+            .checked_add(added)
+            .is_none_or(|n| n > MAX_HISTORY_RECEIPT_BYTES)
+        {
             return Err(failure("browser history receipt budget exceeded"));
         }
         Ok(())
     }
 
-    pub(super) fn navigate_snapshot(&mut self, snapshot: Snapshot, bytes: usize) -> io::Result<u64> {
+    pub(super) fn navigate_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        bytes: usize,
+    ) -> io::Result<u64> {
         let next = self.next()?;
-        let tab = self.tabs.entries.get(&self.tabs.active)
+        let tab = self
+            .tabs
+            .entries
+            .get(&self.tabs.active)
             .ok_or_else(|| failure("missing active browser tab"))?;
         let old_charge = self.tabs.charged() + self.snapshot_bytes;
         let discarded: usize = tab.future.iter().map(|s| s.bytes).sum();
         let evicted = if self.snapshot.is_some() && tab.past.len() == MAX_TAB_HISTORY - 1 {
             tab.past.first().map_or(0, |s| s.bytes)
-        } else { 0 };
+        } else {
+            0
+        };
         self.budget(old_charge - discarded - evicted, bytes)?;
         let previous = self.take_current();
-        let tab = self.tabs.entries.get_mut(&self.tabs.active)
+        let tab = self
+            .tabs
+            .entries
+            .get_mut(&self.tabs.active)
             .ok_or_else(|| failure("missing active browser tab"))?;
         tab.future.clear();
         if previous.snapshot.is_some() {
@@ -144,18 +165,27 @@ impl Workbench {
             }
             tab.past.push(previous);
         }
-        self.set_current(Slot { snapshot: Some(snapshot), bytes });
+        self.set_current(Slot {
+            snapshot: Some(snapshot),
+            bytes,
+        });
         Ok(self.finish_navigation(next))
     }
 
     fn reload_snapshot(&mut self, snapshot: Snapshot, bytes: usize) -> io::Result<u64> {
         let next = self.next()?;
-        let current = self.snapshot.as_ref().ok_or_else(|| failure("no reviewed page to reload"))?;
+        let current = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| failure("no reviewed page to reload"))?;
         if current.identity() != snapshot.identity() {
             return Err(failure("reload source identity changed"));
         }
         self.budget(self.tabs.charged(), bytes)?;
-        self.set_current(Slot { snapshot: Some(snapshot), bytes });
+        self.set_current(Slot {
+            snapshot: Some(snapshot),
+            bytes,
+        });
         Ok(self.finish_navigation(next))
     }
 
@@ -172,15 +202,24 @@ impl Workbench {
 
     pub fn tabs_view(&self, scope: &Scope, revision: u64) -> io::Result<Value> {
         self.check(scope, revision)?;
-        let tabs: Vec<_> = self.tabs.entries.iter().map(|(id, tab)| {
-            let active = *id == self.tabs.active;
-            let snapshot = if active { self.snapshot.as_ref() } else { tab.current.snapshot.as_ref() };
-            json!({
-                "id":id,"active":active,"can_back":!tab.past.is_empty(),
-                "can_forward":!tab.future.is_empty(),
-                "source":snapshot.map(Snapshot::identity)
+        let tabs: Vec<_> = self
+            .tabs
+            .entries
+            .iter()
+            .map(|(id, tab)| {
+                let active = *id == self.tabs.active;
+                let snapshot = if active {
+                    self.snapshot.as_ref()
+                } else {
+                    tab.current.snapshot.as_ref()
+                };
+                json!({
+                    "id":id,"active":active,"can_back":!tab.past.is_empty(),
+                    "can_forward":!tab.future.is_empty(),
+                    "source":snapshot.map(Snapshot::identity)
+                })
             })
-        }).collect();
+            .collect();
         Ok(json!({
             "schema":1,"type":"reviewed_browser_tabs","revision":revision,
             "active_tab":self.tabs.active,"tabs":tabs,
@@ -198,7 +237,10 @@ impl Workbench {
         let next = self.next()?;
         let id = self.tabs.next_id()?;
         let current = self.take_current();
-        let old = self.tabs.entries.get_mut(&self.tabs.active)
+        let old = self
+            .tabs
+            .entries
+            .get_mut(&self.tabs.active)
             .ok_or_else(|| failure("missing active browser tab"))?;
         old.current = current;
         self.tabs.entries.insert(id, Tab::default());
@@ -217,10 +259,19 @@ impl Workbench {
         }
         let next = self.next()?;
         let current = self.take_current();
-        self.tabs.entries.get_mut(&self.tabs.active)
-            .ok_or_else(|| failure("missing active browser tab"))?.current = current;
-        let selected = std::mem::take(&mut self.tabs.entries.get_mut(&id)
-            .ok_or_else(|| failure("unknown browser tab"))?.current);
+        self.tabs
+            .entries
+            .get_mut(&self.tabs.active)
+            .ok_or_else(|| failure("missing active browser tab"))?
+            .current = current;
+        let selected = std::mem::take(
+            &mut self
+                .tabs
+                .entries
+                .get_mut(&id)
+                .ok_or_else(|| failure("unknown browser tab"))?
+                .current,
+        );
         self.tabs.active = id;
         self.set_current(selected);
         Ok(self.finish_navigation(next))
@@ -238,7 +289,11 @@ impl Workbench {
         self.tabs.entries.remove(&id);
         if id == self.tabs.active {
             let (selected, slot) = {
-                let (&selected, tab) = self.tabs.entries.iter_mut().next()
+                let (&selected, tab) = self
+                    .tabs
+                    .entries
+                    .iter_mut()
+                    .next()
                     .ok_or_else(|| failure("missing remaining browser tab"))?;
                 (selected, std::mem::take(&mut tab.current))
             };
@@ -259,13 +314,19 @@ impl Workbench {
     fn history_step(&mut self, scope: &Scope, revision: u64, forward: bool) -> io::Result<u64> {
         self.check(scope, revision)?;
         let next = self.next()?;
-        let tab = self.tabs.entries.get(&self.tabs.active)
+        let tab = self
+            .tabs
+            .entries
+            .get(&self.tabs.active)
             .ok_or_else(|| failure("missing active browser tab"))?;
         if (forward && tab.future.is_empty()) || (!forward && tab.past.is_empty()) {
             return Err(failure("browser history boundary"));
         }
         let current = self.take_current();
-        let tab = self.tabs.entries.get_mut(&self.tabs.active)
+        let tab = self
+            .tabs
+            .entries
+            .get_mut(&self.tabs.active)
             .ok_or_else(|| failure("missing active browser tab"))?;
         let selected = if forward {
             tab.past.push(current);
@@ -273,7 +334,8 @@ impl Workbench {
         } else {
             tab.future.push(current);
             tab.past.pop()
-        }.ok_or_else(|| failure("browser history boundary"))?;
+        }
+        .ok_or_else(|| failure("browser history boundary"))?;
         self.set_current(selected);
         Ok(self.finish_navigation(next))
     }
@@ -281,7 +343,12 @@ impl Workbench {
     /// Select a result and import its separately obtained reviewed receipt.
     /// Exact URL equality; never grants permission to fetch it.
     pub fn open_result_page(
-        &mut self, scope: &Scope, revision: u64, index: usize, bytes: &[u8], hash: &str,
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        index: usize,
+        bytes: &[u8],
+        hash: &str,
     ) -> io::Result<u64> {
         let selection = self.select_result(scope, revision, index)?;
         let snapshot = Snapshot::remote_page(bytes, hash)?;
@@ -291,18 +358,36 @@ impl Workbench {
         self.navigate_snapshot(snapshot, bytes.len())
     }
 
-    pub fn reload_page(&mut self, scope: &Scope, revision: u64, bytes: &[u8], hash: &str) -> io::Result<u64> {
+    pub fn reload_page(
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        bytes: &[u8],
+        hash: &str,
+    ) -> io::Result<u64> {
         self.check(scope, revision)?;
         self.reload_snapshot(Snapshot::remote_page(bytes, hash)?, bytes.len())
     }
 
-    pub fn reload_search(&mut self, scope: &Scope, revision: u64, bytes: &[u8], hash: &str) -> io::Result<u64> {
+    pub fn reload_search(
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        bytes: &[u8],
+        hash: &str,
+    ) -> io::Result<u64> {
         self.check(scope, revision)?;
         self.reload_snapshot(Snapshot::Search(search::parse(bytes, hash)?), bytes.len())
     }
 
     pub fn import_local(
-        &mut self, scope: &Scope, revision: u64, path: &str, kind: RenderKind, bytes: &[u8], hash: &str,
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        path: &str,
+        kind: RenderKind,
+        bytes: &[u8],
+        hash: &str,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
         self.navigate_snapshot(Snapshot::local_page(path, kind, bytes, hash)?, bytes.len())
@@ -310,9 +395,13 @@ impl Workbench {
 
     /// Import a bounded capture from the trusted host. No socket I/O here.
     pub fn import_loopback(
-        &mut self, scope: &Scope, revision: u64,
+        &mut self,
+        scope: &Scope,
+        revision: u64,
         panel: crate::web_policy::browser::local_view::Panel,
-        port: u16, pid: u32, started: u64,
+        port: u16,
+        pid: u32,
+        started: u64,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
         let (panel, origin, bytes) = receipt::loopback_source(panel, port, pid, started)?;
@@ -320,9 +409,13 @@ impl Workbench {
     }
 
     pub fn reload_loopback(
-        &mut self, scope: &Scope, revision: u64,
+        &mut self,
+        scope: &Scope,
+        revision: u64,
         panel: crate::web_policy::browser::local_view::Panel,
-        port: u16, pid: u32, started: u64,
+        port: u16,
+        pid: u32,
+        started: u64,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
         let (panel, origin, bytes) = receipt::loopback_source(panel, port, pid, started)?;
@@ -330,7 +423,13 @@ impl Workbench {
     }
 
     pub fn reload_local(
-        &mut self, scope: &Scope, revision: u64, path: &str, kind: RenderKind, bytes: &[u8], hash: &str,
+        &mut self,
+        scope: &Scope,
+        revision: u64,
+        path: &str,
+        kind: RenderKind,
+        bytes: &[u8],
+        hash: &str,
     ) -> io::Result<u64> {
         self.check(scope, revision)?;
         self.reload_snapshot(Snapshot::local_page(path, kind, bytes, hash)?, bytes.len())

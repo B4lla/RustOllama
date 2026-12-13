@@ -246,7 +246,10 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
 
 /// One authenticated browser request, with a separate bounded protocol.
 /// No approval, runtime controls, or external network operation in this API.
-pub async fn browser_session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
+pub async fn browser_session<F, Fut>(
+    peer: AuthenticatedPeer,
+    dispatch: F,
+) -> Result<(), ControlError>
 where
     F: FnOnce(u32, crate::browser::Request) -> Fut,
     Fut: Future<Output = crate::browser::Reply>,
@@ -259,10 +262,15 @@ where
         let reply = dispatch(uid, request).await;
         crate::browser::validate_reply(expected, &reply)?;
         crate::browser::send_reply(&mut stream, &reply).await
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
 
-pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Result<crate::browser::Reply, ControlError> {
+pub async fn browser_request(
+    dir: &Path,
+    request: crate::browser::Request,
+) -> Result<crate::browser::Reply, ControlError> {
     timeout(SESSION_DEADLINE, async {
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(BROWSER_SOCKET_NAME);
@@ -273,5 +281,7 @@ pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Re
         let reply = crate::browser::receive_reply(&mut stream).await?;
         crate::browser::validate_reply(request.sequence, &reply)?;
         Ok(reply)
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }

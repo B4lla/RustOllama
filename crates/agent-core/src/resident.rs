@@ -96,7 +96,6 @@ pub struct ResidentTurn {
     state: State,
 }
 
-
 impl ResidentTurn {
     pub fn enqueue<S: JournalSink>(
         driver: &mut Driver<S>,

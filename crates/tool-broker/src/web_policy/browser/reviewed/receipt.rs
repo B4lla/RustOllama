@@ -214,7 +214,6 @@ pub fn parse(bytes: &[u8], reviewed_hash: &str) -> io::Result<(Panel, Origin)> {
     ))
 }
 
-
 /// Import a caller-reviewed local source without reading a path or executing it.
 /// The host is responsible for obtaining the bytes from its authorized root.
 pub(super) fn local_source(
@@ -244,14 +243,19 @@ pub(super) fn local_source(
 /// Host-reported loopback capture. The actual TCP owner check is the host's
 /// responsibility; this metadata does not authenticate a process or grant I/O.
 pub(super) fn loopback_source(
-    panel: Panel, port: u16, pid: u32, started: u64,
+    panel: Panel,
+    port: u16,
+    pid: u32,
+    started: u64,
 ) -> io::Result<(Panel, Origin, usize)> {
-    if port < 1024 || pid == 0 || pid > i32::MAX as u32
-        || started == 0 || started > i64::MAX as u64 {
+    if port < 1024 || pid == 0 || pid > i32::MAX as u32 || started == 0 || started > i64::MAX as u64
+    {
         return Err(failure("invalid loopback source identity"));
     }
     let mut documents = panel.documents();
-    let doc = documents.next().ok_or_else(|| failure("missing loopback source"))?;
+    let doc = documents
+        .next()
+        .ok_or_else(|| failure("missing loopback source"))?;
     if documents.next().is_some() {
         return Err(failure("loopback capture must contain one source"));
     }
@@ -270,5 +274,12 @@ pub(super) fn loopback_source(
         "extraction_status":"not_applicable","fragment_count":0
     });
     drop(documents);
-    Ok((panel, Origin { metadata, fragments: Vec::new() }, bytes))
+    Ok((
+        panel,
+        Origin {
+            metadata,
+            fragments: Vec::new(),
+        },
+        bytes,
+    ))
 }

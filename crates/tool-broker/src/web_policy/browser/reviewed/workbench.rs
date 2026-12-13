@@ -153,13 +153,18 @@ impl Workbench {
         };
         let metadata = origin.metadata();
         if metadata["type"] != "imported_local_source"
-            && metadata["type"] != "imported_loopback_source" {
+            && metadata["type"] != "imported_loopback_source"
+        {
             return Err(failure("remote receipt is source only"));
         }
-        let path = metadata["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
-        let hash = metadata["document_sha256"].as_str()
+        let path = metadata["path"]
+            .as_str()
+            .ok_or_else(|| failure("missing reviewed path"))?;
+        let hash = metadata["document_sha256"]
+            .as_str()
             .ok_or_else(|| failure("missing source digest"))?;
-        let source = panel.static_source(*tab, path, super::sha(hash)?)
+        let source = panel
+            .static_source(*tab, path, super::sha(hash)?)
             .map_err(|e| failure(e.code()))?;
         let frame = json!({"schema":1,"type":"reviewed_static_html",
             "path":path,"sha256":hash,"source":source});
@@ -171,29 +176,43 @@ impl Workbench {
 
     /// Separate transport for a single reviewed HTML document staged inside
     /// an offline OS sandbox. Never pass this frame to the static renderer.
-    pub fn isolated_html_frame(&self,scope:&Scope,revision:u64)->io::Result<Value> {
-        self.check(scope,revision)?;
-        let Some(Snapshot::Page {panel,origin,tab})=&self.snapshot else {
+    pub fn isolated_html_frame(&self, scope: &Scope, revision: u64) -> io::Result<Value> {
+        self.check(scope, revision)?;
+        let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
             return Err(failure("no reviewed page"));
         };
-        let metadata=origin.metadata();
-        let kind=metadata["type"].as_str().ok_or_else(||failure("missing origin"))?;
+        let metadata = origin.metadata();
+        let kind = metadata["type"]
+            .as_str()
+            .ok_or_else(|| failure("missing origin"))?;
         match kind {
             "imported_local_source" | "imported_loopback_source" => {
-                if metadata["render_kind"]!="code_source" {return Err(failure("not reviewed HTML"));}
+                if metadata["render_kind"] != "code_source" {
+                    return Err(failure("not reviewed HTML"));
+                }
             }
             "imported_remote_receipt" => {
-                if metadata["media"]!="text/html" {return Err(failure("not reviewed HTML"));}
+                if metadata["media"] != "text/html" {
+                    return Err(failure("not reviewed HTML"));
+                }
             }
-            _=>return Err(failure("unsupported origin")),
+            _ => return Err(failure("unsupported origin")),
         }
-        let path=metadata["path"].as_str().ok_or_else(||failure("missing reviewed path"))?;
-        let hash=metadata["document_sha256"].as_str().ok_or_else(||failure("missing source digest"))?;
-        let source=panel.isolated_html_source(*tab,path,super::sha(hash)?).map_err(|e|failure(e.code()))?;
-        let frame=json!({"schema":1,"type":"reviewed_offline_html","revision":revision,
+        let path = metadata["path"]
+            .as_str()
+            .ok_or_else(|| failure("missing reviewed path"))?;
+        let hash = metadata["document_sha256"]
+            .as_str()
+            .ok_or_else(|| failure("missing source digest"))?;
+        let source = panel
+            .isolated_html_source(*tab, path, super::sha(hash)?)
+            .map_err(|e| failure(e.code()))?;
+        let frame = json!({"schema":1,"type":"reviewed_offline_html","revision":revision,
             "path":path,"sha256":hash,"source":source,"origin":metadata,
             "network_authorized":false,"host_execution_authorized":false});
-        if serde_json::to_vec(&frame)?.len()>512*1024 {return Err(failure("isolated HTML frame too large"));}
+        if serde_json::to_vec(&frame)?.len() > 512 * 1024 {
+            return Err(failure("isolated HTML frame too large"));
+        }
         Ok(frame)
     }
 
@@ -213,17 +232,27 @@ impl Workbench {
 
     /// Return original bytes with provenance, not clipped display lines.
     pub fn excerpt(
-        &self, scope: &Scope, revision: u64, start: usize, count: usize,
+        &self,
+        scope: &Scope,
+        revision: u64,
+        start: usize,
+        count: usize,
     ) -> io::Result<Value> {
         self.check(scope, revision)?;
         let Some(Snapshot::Page { panel, origin, tab }) = &self.snapshot else {
             return Err(failure("no reviewed page"));
         };
         let metadata = origin.metadata();
-        let path = metadata["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
-        let hash = super::sha(metadata["document_sha256"].as_str()
-            .ok_or_else(|| failure("missing source digest"))?)?;
-        let excerpt = panel.excerpt(*tab, path, hash, start, count)
+        let path = metadata["path"]
+            .as_str()
+            .ok_or_else(|| failure("missing reviewed path"))?;
+        let hash = super::sha(
+            metadata["document_sha256"]
+                .as_str()
+                .ok_or_else(|| failure("missing source digest"))?,
+        )?;
+        let excerpt = panel
+            .excerpt(*tab, path, hash, start, count)
             .map_err(|e| failure(e.code()))?;
         use std::fmt::Write as _;
         let mut digest = String::with_capacity(64);

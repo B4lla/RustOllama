@@ -1,9 +1,9 @@
 //! Foreground daemon and opt-in Linux diagnostic IPC. Offline maintenance
 //! commands require the same exclusive directory lease as serve.
-#[cfg(target_os = "linux")]
-mod catalog;
 #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
 mod browser_serve;
+#[cfg(target_os = "linux")]
+mod catalog;
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
@@ -93,21 +93,29 @@ fn print_queue(queue: &CheckQueueSnapshot) {
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "browser-session-lab"))]
-    if args.first().is_some_and(|cmd|cmd == "lab-browser-owned") {
+    if args.first().is_some_and(|cmd| cmd == "lab-browser-owned") {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
             return Err(std::io::Error::other("owned browser requires redirected pipes").into());
         }
-        let confirmation=match args {
-            [_]=>None,
-            [_,exe,hash]=>Some(ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe,hash)?),
-            _=>return Ok(false),
+        let confirmation = match args {
+            [_] => None,
+            [_, exe, hash] => Some(
+                ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe, hash)?,
+            ),
+            _ => return Ok(false),
         };
-        ai_daemon::browser_owned::run_with_confirmation(std::io::stdin().lock(),std::io::stdout().lock(),confirmation)?;
+        ai_daemon::browser_owned::run_with_confirmation(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            confirmation,
+        )?;
         return Ok(true);
     }
     #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
-    if browser_serve::run(args).await? { return Ok(true); }
+    if browser_serve::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(target_os = "linux")]
     if agent_catalog::run(args)? {
         return Ok(true);

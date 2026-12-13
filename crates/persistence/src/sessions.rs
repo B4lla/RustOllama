@@ -30,7 +30,9 @@ impl Instance {
     /// No client-provided owner/workspace/project or closed/deleted scope.
     /// UID must be obtained by the authenticated OS transport.
     pub async fn browser_session_scope(
-        &self, uid: u32, session: &SessionId,
+        &self,
+        uid: u32,
+        session: &SessionId,
     ) -> Result<Option<BrowserSessionScope>> {
         let row: Option<(String, String, String, String)> =
             sqlx::query_as(include_str!("../queries/browser_session_scope.sql"))
@@ -42,11 +44,13 @@ impl Instance {
             Ok(BrowserSessionScope {
                 owner: OwnerId::parse(&owner).map_err(|_| StoreError::Integrity)?,
                 session: session.clone(),
-                conversation: ConversationId::parse(&conversation).map_err(|_| StoreError::Integrity)?,
+                conversation: ConversationId::parse(&conversation)
+                    .map_err(|_| StoreError::Integrity)?,
                 workspace: WorkspaceId::parse(&workspace).map_err(|_| StoreError::Integrity)?,
                 project: ProjectId::parse(&project).map_err(|_| StoreError::Integrity)?,
             })
-        }).transpose()
+        })
+        .transpose()
     }
     pub async fn create_session(
         &mut self,

@@ -81,11 +81,27 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         }
         #[cfg(windows)]
         [command, sub, root, daemon, sha] if command == "browser" && sub == "owned-workbench" => {
-            browser_workbench::owned_session(root, daemon, sha, None, io::stdin().lock(), &mut out)?;
+            browser_workbench::owned_session(
+                root,
+                daemon,
+                sha,
+                None,
+                io::stdin().lock(),
+                &mut out,
+            )?;
         }
         #[cfg(windows)]
-        [command, sub, root, daemon, sha, helper, helper_sha] if command == "browser" && sub == "owned-workbench" => {
-            browser_workbench::owned_session(root, daemon, sha, Some((helper,helper_sha)), io::stdin().lock(), &mut out)?;
+        [command, sub, root, daemon, sha, helper, helper_sha]
+            if command == "browser" && sub == "owned-workbench" =>
+        {
+            browser_workbench::owned_session(
+                root,
+                daemon,
+                sha,
+                Some((helper, helper_sha)),
+                io::stdin().lock(),
+                &mut out,
+            )?;
         }
         [command, sub, root] if command == "browser" && sub == "reviewed-workbench" => {
             browser_workbench::session(root, io::stdin().lock(), &mut out)?;
