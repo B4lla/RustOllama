@@ -4,6 +4,11 @@ mod backup_inventory;
 mod backup_manifest;
 mod backup_rotation;
 mod catalog;
+mod cas_metadata;
+mod revision_metadata;
+mod scheduled_jobs;
+mod scheduled_recovery;
+mod scheduled_review;
 mod cursors;
 mod events;
 mod harness_history;
@@ -29,6 +34,11 @@ pub use backup_rotation::{
     MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
     RotationError, RotationPreview, preview_lab_rotation,
 };
+pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
+pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
+pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
+pub use scheduled_recovery::{AttemptRecord, AttemptState, ScheduleRecoveryReport};
+pub use scheduled_review::{ScheduleWindow, ScheduleWindowEntry, ScheduleTimingReview, ScheduleMissedClosure};
 pub use catalog::{MAX_PROJECT_NAME_BYTES, ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
@@ -65,6 +75,9 @@ pub enum StoreError {
     MissingDatabase,
     UnsupportedSchema(i64),
     InvalidScope,
+    CasTransition,
+    RevisionTransition,
+    ScheduleTransition,
     CatalogUnavailable,
     InvalidCatalogPage,
     InvalidProjectName,
@@ -123,6 +136,9 @@ impl fmt::Display for StoreError {
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
+            Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
+            Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
+            Self::ScheduleTransition => f.write_str("scheduled draft transition unavailable"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),
             Self::IntegerRange => f.write_str("integer outside SQLite range"),
             Self::Integrity => f.write_str("database integrity or schema check failed"),
