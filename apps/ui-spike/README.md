@@ -591,17 +591,50 @@ Run on Windows and Linux; diagnostic transport is Linux-only, and native executi
 
 ## Direct offline SQLite review (Linux, opt-in)
 
-Both candidates forward `offline-db` to common, on Linux only. Supply `--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence>` after optional planning review and before diagnostics. Explicit Read stopped local database / Poll / Cancel in Chat, Library and Settings; no automatic reads. The existing private instance must be trusted, already initialized, bound to the kernel UID and exclusively available (stop daemon first). Refuses missing lock/database, incompatible schema, wrong/unbound owner and busy lease; never creates a lock, initializes, migrates or issues logical writes. SQLite read-only mode can manage WAL/SHM sidecars; not a forensic immutable view. No same-UID attacker or Windows ACL guarantee. Reuses Instance list/read/resolve queries under a single exclusive lease, closes pool before releasing; cancellation discards completion and drains instead of aborting SQLite mid-query. Chat: first 16 summaries and up to four messages after explicit cursor, ASCII-escaped preview capped at 256 chars; Library: first 16 workspaces and 16 projects for chosen workspace; Settings: observed inherited theme/language and source, no apply. No completeness claim, dynamic pagination, CRUD, credentials, product authentication or IPC. Six tests written, none executed: `cargo test -p ai-persistence offline_review` and `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db`; candidate checks with same feature. Lockfiles pending.
+Both candidates forward `offline-db` to common, on Linux only. Supply `--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence>` after optional planning review and before diagnostics. Explicit Read stopped local database / Poll / Cancel in Chat, Library and Settings; no automatic reads. The existing private instance must be trusted, already initialized, bound to the kernel UID and exclusively available (stop daemon first). Refuses missing lock/database, incompatible schema, wrong/unbound owner and busy lease; never creates a lock, initializes, migrates or issues logical writes. SQLite read-only mode can manage WAL/SHM sidecars; not a forensic immutable view. No same-UID attacker or Windows ACL guarantee. Reuses Instance list/read/resolve queries under a single exclusive lease, closes pool before releasing; cancellation discards completion and drains instead of aborting SQLite mid-query. Chat: first 16 summaries and up to four messages after explicit cursor, ASCII-escaped preview capped at 256 chars; Library: first 16 workspaces and 16 projects for chosen workspace; Settings: observed inherited theme/language and source; see explicit window-local apply below. Conversation catalog and history pagination are now available in the follow-up below. No completeness claim across independent reads, CRUD, credentials, product authentication or IPC. Six tests written, none executed: `cargo test -p ai-persistence offline_review` and `cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db`; candidate checks with same feature. Lockfiles pending.
 
 
-## Integration branch: reviewed browser source
+### Integrated project scheduler (PR #31; Linux opt-in)
 
-Both candidates support an optional `--browser-review ABSOLUTE_RECEIPT SHA256`
-after planning/service review arguments and before offline DB/diagnostic
-arguments. Open Browser and explicitly choose Read, then Poll. This uses
-the same F11 parser as CLI, displays up to 16 inert lines and verified
-digest consistency, and never opens a URL or attaches model context.
-The offline DB read uses the existing instance lock without creating a
-missing database/lock; Models can inspect the existing local CAS.
-The workbench still contains synthetic panels; no product execution
-or automatic IPC connection is inferred.
+Both candidates expose the existing F16 job metadata on Jobs via the shared `project-scheduler` feature. Append `--project-scheduler <absolute-data> <absolute-scheduler> <project-id>` before the optional diagnostic suffix. Both private roots must already exist and be disjoint; stop the daemon and scheduler writer first. Read explicitly, poll, then use Next when offered. The F01 kernel-UID-derived live project scope is checked before and after the F16 read under the existing lease. Pages contain at most 16 jobs; independent observations, not live queue state. Select next/previous job, Read selected occurrences, and Read project history expose bounded paginated metadata. Read project schedules returns to the jobs list. No dispatch, editing or canonical root registry. See `docs/integration/ui-product.md` for pending work and commands. Not compiled or tested.
+
+### Offline conversation catalog and history pagination (PR #31)
+
+In Chat, Read conversation catalog opens the actual owner catalog independently of the startup chat (15 rows per page); Select next/previous conversation highlights a row, Read selected conversation reads its first message page, and Next database page follows the exact typed catalog or history cursor. Up to four escaped message previews are shown per history page. One lookahead determines whether Next is available. Poll explicitly after each read; changing panel clears the selection and discards late results. No sending, writes, live IPC or full message rendering. Linux only, no tests executed. See docs/integration/ui-product.md.
+
+### Offline workspace and project navigation (PR #31)
+
+In Library, Read workspace catalog, poll, select next/previous item, then Read selected workspace projects. Next database page follows the typed workspace/project cursor (15 entries with one lookahead); project pages cannot change workspace implicitly. Read selected preferences resolves the current active workspace or project using F01. In Settings, Read global preferences or use the startup workspace read. Apply observed appearance to this window is explicit and one-shot; light/dark and English/Spanish are applied through shared native appearance actions, while unset and system theme remain unchanged. No durable write, project activation, CRUD, live IPC or Windows product integration. Tests written, not executed.
+
+## Reviewed browser source (integrated F11)
+
+Both candidates support `--browser-review ABSOLUTE_RECEIPT SHA256` after planning/service review and before offline DB, project scheduler and diagnostic arguments. In Browser, explicitly Read and Poll. The existing F11 parser validates the digest, and the worker projects at most 16 inert source lines per page. Previous/next reread and verify the same receipt digest. No network request, model grant or authenticated origin is implied. The UI-specific F01/F16 integration remains in place.
+
+### Local host resources (PR #31)
+
+Enable `local-resources` in either native candidate. On Cluster or Performance, choose Measure this computer and Poll. The existing node contracts collect two observations approximately 250 ms apart. CPU busy and interface rates are aggregate host counters; memory limits are only visible cgroup limits. Unknown values remain unknown; Windows OS/architecture/logical parallelism and x86 CPU features are available through the existing inventory, while memory/network counters lack a Windows adapter. No active network probe, automatic refresh, remote registration, reservation, placement or execution. Results are separate from synthetic cluster examples. No compilation or tests performed.
+
+### Logical sessions and model reference catalog (PR #31)
+
+With the existing Linux `offline-db` option, Library and Providers can explicitly read the owner logical session catalog, paginated in sets of 15. Open/closed labels refer to persisted logical records, not provider authentication or a running process. Library allows explicit session preference resolution; Provider contract review remains independent.
+
+With `--model-store-view <absolute-existing-store-root>`, Models also exposes the F03 reference catalog, tagged/pinned filters, eight-record pages and selected blob verification (up to 32 GiB). Poll after each operation; the existing store lock is retained until completion or cooperative cancellation. Verification rechecks the reference head and exact manifest, then hashes the complete blob; it does not load the model, guarantee compatibility or authorize execution. The original size-only inventory remains available, including for stores without a reference journal. Tests written, not executed.
+
+### Saved delegation and context review (PR #31)
+
+Linux-only optional features `agent-status` and `context-checkpoint`. Use existing private F01 data and a project-bound chat. The suffix order is scheduler, agent status, context checkpoint, diagnostics. `--agent-status <absolute-data> <absolute-catalog> <chat-id>` reuses F15 read-only StatusQuery and existing journal lock. Agents: Read saved delegation runs / Poll, choose a run, read its tasks, page through them. No dispatch or live progress. `--context-checkpoint <absolute-data> <chat-id> <absolute-checkpoint> <revision> <sha256>` uses an existing F07 checkpoint byte file and independently supplied head, not an automatically discovered current context. Context: Read saved context checkpoint / Poll, choose items or events, page. Historical metadata only, no current measurement, restore or compact. Existing plan reviews remain independent. No tests run.
+
+### Saved downloads and marketplace catalogs (PR #31)
+
+Linux-only `download-review`: `--download-review <absolute-data> <absolute-cas> <project|chat> <id>`. Models reads the exact scoped existing CAS queue; Poll, then Next download page. Partial sizes are not verified bytes, recorded running claims are not live status. No writes or job controls. Linux-only `marketplace-cache`: `--marketplace-cache <absolute-cache-file> <cache-owner-sha256>`, after download review and before diagnostics. Studio and Models read their own kind of saved metadata, filter and page. Existing standalone cache, no WAL/SHM/journal; no new DB, no installation or authentication. Owner hash identifies selected cache namespace only. Expiry is preserved and checked at read time. Live owner mapping/refresh/installation and authorized download operations remain pending. Tests written, not executed.
+
+### Saved question and tool history
+With the existing Linux `offline-db` option, Chat offers question and tool-intent history, recorded-pending filters, selection and answer-version/event detail. All reads are scoped to the displayed conversation (open a selected chat first), with 15 rows per page. Recorded approvals and pending records are historical metadata, not current consent or actionable requests. No question/answer contents, actual answer submission, approval, execution, or resume. Tests written, not run.
+
+### Saved provider account and usage history
+With Linux `offline-db`, Providers can read all saved account epochs or those without recorded revocation, then select an account epoch, its visible bound session, and run to browse individual usage receipts. Parent and Next page controls retain exact keys. Values explicitly distinguish measured, estimated and unknown; no totals, cost or quota inferred. No login, account switching or provider calls. Tests written, not executed.
+
+F01 v42/v43 titles and project names are shown in Chat and Library where persisted, with IDs retained and fallback when absent. Existing owner-scoped read only; rename remains pending.
+
+### Project conversation navigation
+With Linux offline-db, Library → Read workspaces → Select workspace → Read selected workspace projects → Select active project → Read selected project's conversations → Select conversation → Open selected conversation in Chat. Poll after each read. Stable IDs drive navigation; names/titles are inert presentation metadata. Next page is exact project scope. Back returns to the parent workspace's first project page. The selected Chat history is loaded by the normal existing-only worker. No rename, create, send or other GUI mutation. Regression sources written, not executed.

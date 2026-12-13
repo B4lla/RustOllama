@@ -10,18 +10,35 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 
 mod diagnostic_view;
 mod diagnostic_queue;
+#[cfg(all(target_os="linux",feature="history-ipc"))]
+mod history_ipc;
+#[cfg(all(target_os="linux",feature="history-ipc"))]
+mod preferences_ipc;
+#[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+mod provider_auth_ipc;
 mod catalog_capture;
 mod history_capture;
 mod preferences_capture;
 mod operations_capture;
 mod model_inventory;
+mod model_catalog_review;
 mod service_review;
-#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-mod provider_auth_view;
-mod browser_review;
 mod planning_review;
+mod browser_review;
+#[cfg(feature="local-resources")]
+mod local_resources;
 #[cfg(all(target_os="linux",feature="offline-db"))]
 mod db_review;
+#[cfg(all(target_os="linux",feature="project-scheduler"))]
+mod schedule_review;
+#[cfg(all(target_os="linux",feature="agent-status"))]
+mod agent_status;
+#[cfg(all(target_os="linux",feature="context-checkpoint"))]
+mod context_checkpoint;
+#[cfg(all(target_os="linux",feature="download-review"))]
+mod download_review;
+#[cfg(all(target_os="linux",feature="marketplace-cache"))]
+mod marketplace_review;
 pub use service_review::Command as ServiceReviewCommand;
 #[cfg(feature="manual-pty")]
 mod manual_pty;
@@ -521,7 +538,29 @@ impl Model {
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
-        controls.extend(self.service_review.controls(self.display.panel));controls
+        controls.extend(self.service_review.controls(self.display.panel));
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat{
+            let clear=!self.composer.has_draft()&&!self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none()&&self.chat_generation<u64::MAX;
+            for (id,label,command) in [("service-history-chat-prev",Text::HistoryChatPrevious,ServiceReviewCommand::HistoryChatPrevious),
+                ("service-history-chat-next",Text::HistoryChatNext,ServiceReviewCommand::HistoryChatNext)]{
+                if let Some(action)=self.service_review.action(Panel::Chat,command){
+                    controls.push(ControlSpec{id,label,action:clear.then_some(action),selected:false});
+                }
+            }
+        }
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&!self.composer.confirming()&&!self.composer.body_text().trim().is_empty(){
+            if let Some(token)=self.composer_token(){
+                if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcStage(token)){
+                    controls.push(ControlSpec{id:"service-history-save-stage",label:Text::HistoryIpcStage,action:Some(action),selected:false});
+                }
+                for (id,label,command) in [("service-history-admin-create",Text::HistoryAdminCreate,ServiceReviewCommand::HistoryAdminCreate(token)),("service-history-admin-rename",Text::HistoryAdminRename,ServiceReviewCommand::HistoryAdminRename(token))]{
+                    if let Some(action)=self.service_review.action(Panel::Chat,command){controls.push(ControlSpec{id,label,action:Some(action),selected:false});}
+                }
+            }
+        }
+        controls
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
@@ -641,6 +680,56 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext){
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {
+                        if self.composer.has_draft()||self.composer.confirming()||self.composer.prepared()||self.composition.is_some(){return false;}
+                        let Some(generation)=self.chat_generation.checked_add(1)else{return false;};
+                        if !self.service_review.switch_history_chat(panel,revision,command){return false;}
+                        // Empty composer may still have undo history from the prior target.
+                        self.composer=Composer::default();self.chat_generation=generation;
+                        self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
+                        return true;
+                    }
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {return false;}
+                }
+                if let ServiceReviewCommand::HistoryAdminCreate(token)|ServiceReviewCommand::HistoryAdminRename(token)=command{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}
+                        return self.service_review.stage_history_admin(panel,revision,command,self.composer.body_text());}
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {let _=token;return false;}
+                }
+                if let ServiceReviewCommand::HistoryIpcStage(token)=command{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {if self.composer_token()!=Some(token)||self.composer.confirming(){return false;}
+                        return self.service_review.stage_history_save(panel,revision,token,self.composer.body_text());}
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {let _=token;return false;}
+                }
+                if command==ServiceReviewCommand::DbOpenProjectChat{
+                    if !self.service_review.take_project_chat(panel,revision){return false;}
+                    self.update_display(Panel::Chat,0,true);
+                    // The newly selected canonical chat is used by the normal
+                    // read worker. No separate history path or write authority.
+                    if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::Read){
+                        let _=self.dispatch_inner(action);
+                    }
+                    return true;
+                }
+                if command==ServiceReviewCommand::PrefApplyAppearance{
+                    let Some((theme,locale))=self.service_review.take_preference_appearance(panel,revision)else{return false;};
+                    if let Some(theme)=theme{return self.dispatch_inner(Action::SetTheme(theme));}
+                    if let Some(locale)=locale{return self.dispatch_inner(Action::SetLocale(locale));}
+                    return false;
+                }
+                if command==ServiceReviewCommand::DbApplyAppearance{
+                    let Some((theme,locale))=self.service_review.take_db_appearance(panel,revision)else{return false;};
+                    if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
+                    if let Some(locale)=locale{let _=self.dispatch_inner(Action::SetLocale(locale));}
+                    return true;
+                }
                 let (changed,notice)=self.service_review.apply(panel,revision,command);
                 if let Some(n)=notice{self.notify(panel,match n{
                     service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,
@@ -1288,7 +1377,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--browser-review <absolute-receipt> <sha256>] [--offline-db <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--project-scheduler <absolute-data> <absolute-scheduler> <project-id> (Linux project-scheduler feature)] [--agent-status <absolute-data> <absolute-catalog> <chat-id> (Linux agent-status feature)] [--context-checkpoint <absolute-data> <chat-id> <absolute-checkpoint> <revision> <sha256> (Linux context-checkpoint feature)] [--download-review <absolute-data> <absolute-cas> <project|chat> <id> (Linux download-review feature)] [--marketplace-cache <absolute-cache-file> <cache-owner-sha256> (Linux marketplace-cache feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1312,10 +1401,24 @@ pub fn model_from_args() -> io::Result<Model> {
     model_from_startup_args(std::env::args_os().skip(1).collect())
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    let (args, provider_auth_dir) = provider_auth_view::split_args(args)?;
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    let (args, preferences_ipc) = preferences_ipc::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    let (args, history_ipc) = history_ipc::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    let (args, marketplace_review) = marketplace_review::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="download-review"))]
+    let (args, download_review) = download_review::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    let (args, context_checkpoint) = context_checkpoint::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="agent-status"))]
+    let (args, agent_status) = agent_status::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    let (args, schedule) = schedule_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
     let (args, browser_review) = browser_review::split_startup_args(args)?;
@@ -1340,14 +1443,31 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(capture) = history { model.diagnostic.configure_history(capture); }
     if let Some(capture) = preferences_capture { model.diagnostic.configure_preferences(capture); }
     if let Some(capture) = operations { model.diagnostic.configure_operations(capture); }
-    if let Some(request) = inventory { model.diagnostic.configure_inventory(request); }
+    if let Some(request) = inventory {
+        model.service_review.configure_model_catalog(request.root().to_path_buf());
+        model.diagnostic.configure_inventory(request);
+    }
     if let Some(config)=service_review{model.service_review.configure(config);}
-    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if let Some(dir)=provider_auth_dir{model.service_review.configure_auth(dir);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if let Some(config)=offline_db{model.service_review.configure_db(config);}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config)?;}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    if let Some(config)=preferences_ipc{model.service_review.configure_preferences_ipc(config);}
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    if let Some(config)=provider_auth_ipc{model.service_review.configure_provider_auth_ipc(config);}
+    #[cfg(all(target_os="linux",feature="project-scheduler"))]
+    if let Some(config)=schedule{model.service_review.configure_schedule(config);}
+    #[cfg(all(target_os="linux",feature="agent-status"))]
+    if let Some(config)=agent_status{model.service_review.configure_agent_status(config);}
+    #[cfg(all(target_os="linux",feature="context-checkpoint"))]
+    if let Some(config)=context_checkpoint{model.service_review.configure_context_checkpoint(config);}
+    #[cfg(all(target_os="linux",feature="download-review"))]
+    if let Some(config)=download_review{model.service_review.configure_download(config);}
+    #[cfg(all(target_os="linux",feature="marketplace-cache"))]
+    if let Some(config)=marketplace_review{model.service_review.configure_marketplace(config);}
     #[cfg(feature="manual-pty")]
     if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {

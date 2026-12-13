@@ -64,7 +64,26 @@ fn page(limit: u32) -> Result<i64> {
     }
     Ok(i64::from(limit))
 }
+#[derive(Clone,PartialEq,Eq)]
+pub enum ChatDescription{Absent,Live{title:Option<String>,last_sequence:u64},Deleted}
 impl Instance {
+    /// Exact state including tombstone, without listing other chats or returning body text.
+    pub async fn describe_conversation(&self,uid:u32,chat:&ConversationId)->Result<ChatDescription>{
+        let row:Option<(Option<String>,Option<i64>,Option<String>,i64)>=sqlx::query_as(
+            "SELECT c.conversation_id,c.deleted_ms,t.title,coalesce((SELECT max(m.seq) FROM conversation_message m WHERE m.owner_id=c.owner_id AND m.conversation_id=c.conversation_id),0) FROM local_owner l LEFT JOIN conversation c ON c.owner_id=l.owner_id AND c.conversation_id=?2 LEFT JOIN conversation_title t ON t.owner_id=c.owner_id AND t.conversation_id=c.conversation_id WHERE l.singleton=1 AND l.linux_uid=?1")
+            .bind(i64::from(uid)).bind(chat.as_str()).fetch_optional(&self.pool).await?;
+        let (id,deleted,title,last)=row.ok_or(StoreError::HistoryUnavailable)?;
+        if id.is_none(){return Ok(ChatDescription::Absent);}
+        if deleted.is_some(){return Ok(ChatDescription::Deleted);}
+        if title.as_deref().is_some_and(|t|!valid_title(t)){return Err(StoreError::Integrity);}
+        Ok(ChatDescription::Live{title,last_sequence:unsigned(last)?})
+    }
+    /// Explicit local owner and live conversation fence, including empty chats.
+    pub async fn history_available(&self,uid:u32,chat:&ConversationId)->Result<bool>{
+        let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN conversation c ON c.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=? AND c.conversation_id=? AND c.deleted_ms IS NULL)")
+            .bind(i64::from(uid)).bind(chat.as_str()).fetch_one(&self.pool).await?;
+        Ok(n==1)
+    }
     pub async fn create_conversation(
         &mut self,
         uid: u32,
@@ -157,6 +176,23 @@ impl Instance {
                 })
             })
             .collect()
+    }
+    /// A named, bounded page restricted to one active project of this owner.
+    /// No conversation binding, path access or runtime permission is granted.
+    pub async fn list_project_conversations(&self,uid:u32,project:&ai_domain::ProjectId,
+        after:Option<&ConversationId>,limit:u32)->Result<Vec<ConversationSummary>>{
+        let limit=page(limit)?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN owner_project p USING(owner_id)
+            JOIN owner_workspace w USING(owner_id,workspace_id) WHERE l.singleton=1 AND l.linux_uid=? AND p.project_id=? AND p.retired=0 AND w.retired=0)")
+            .bind(i64::from(uid)).bind(project.as_str()).fetch_one(&self.pool).await?;
+        if exists!=1{return Err(StoreError::CatalogUnavailable);}
+        let rows:Vec<(String,i64,Option<String>)>=sqlx::query_as(include_str!("../queries/list_project_conversations.sql"))
+            .bind(i64::from(uid)).bind(project.as_str()).bind(after.map_or("",ConversationId::as_str)).bind(limit)
+            .fetch_all(&self.pool).await?;
+        rows.into_iter().map(|(id,created,title)|{
+            if title.as_deref().is_some_and(|t|!valid_title(t)){return Err(StoreError::Integrity);}
+            Ok(ConversationSummary{id:ConversationId::parse(&id).map_err(|_|StoreError::Integrity)?,created_ms:unsigned(created)?,title})
+        }).collect()
     }
     pub async fn read_messages(
         &self,

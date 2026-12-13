@@ -1,6 +1,8 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
 pub mod browser;
 pub mod control;
+pub mod history;
+pub mod preferences;
 pub mod provider_auth;
 pub mod delegation;
 pub mod frame;

@@ -53,7 +53,7 @@ pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};
 pub use replication::{NodeRegistry,NodeBinding,ReplicationPlan,ReplicationItem,ReplicationAction,RetirementReceipt,ReplicaObservation,ReplicaDestination};
-pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl};
+pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl,DownloadReview,DownloadStatus,DownloadStatusPage};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
 const APP:i64=1380143937;
@@ -124,10 +124,11 @@ pub struct Inventory{
     pub pending_retirements:Vec<Payload>,
 }
 pub struct SharedCas{conn:SqliteConnection,root:PathBuf,_lock:File}
-fn lock(root:&Path)->Result<(PathBuf,File)>{
+fn lock(root:&Path)->Result<(PathBuf,File)>{lock_with_create(root,true)}
+fn lock_with_create(root:&Path,create:bool)->Result<(PathBuf,File)>{
     private_dir(root)?;let root=root.canonicalize()?;
-    let p=root.join("shared-cas.lock");regular(&p)?;
-    let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+    let p=root.join("shared-cas.lock");if regular(&p)?.is_none()&&!create{return Err(Error::Missing);}
+    let mut opts=OpenOptions::new();opts.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
     let f=opts.open(p)?;
     match FileExt::try_lock_exclusive(&f){

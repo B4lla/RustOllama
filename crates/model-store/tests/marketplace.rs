@@ -67,3 +67,11 @@ fn offline_restore_preserves_expiry_and_exact_marks(){
     let page=reopened.page([1;32],r,&m::Filter{favorites_only:true,..Default::default()},None,1,202).unwrap();
     assert!(page.cards[0].expired);assert!(page.cards[0].favorite);assert_eq!(page.cards[0].availability,m::Availability::NotObserved);
 }
+
+#[test]
+fn inspect_cache_uses_the_same_validation_without_acquisition(){
+    let raw=m::encode(vec![entry("b",20),entry("a",10)]).unwrap();
+    let rows=m::inspect_cache(&raw,hash(&raw)).unwrap();
+    assert_eq!(rows.iter().map(|r|r.key.model.as_str()).collect::<Vec<_>>(),vec!["a","b"]);
+    assert_eq!(m::inspect_cache(&raw,[0;32]).err(),Some(m::Error::Stale));
+}

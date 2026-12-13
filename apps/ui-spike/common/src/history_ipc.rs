@@ -1,0 +1,219 @@
+//! Native consumer of the dedicated history RPC. Never opens SQLite.
+//! No fallback to a fixture, offline database, provider or different conversation.
+mod journal;
+pub(crate) mod admin;
+use std::sync::Arc;
+use crate::{Locale,catalog_capture::{self,Failure}};
+use ai_domain::ConversationId;
+use ai_ipc::{control::ControlError,history::{self,Code,Operation,Request,Reply},linux};
+use std::{ffi::OsString,io,path::PathBuf,sync::atomic::AtomicBool};
+#[derive(Clone)]
+pub(crate) struct Config{directory:PathBuf,chat:ConversationId,chats:Vec<ConversationId>,journal:Option<Arc<journal::Journal>>}
+impl Config{
+    pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    fn index(&self)->Option<usize>{self.chats.iter().position(|c|c==&self.chat)}
+    pub(crate) fn can_switch(&self,forward:bool)->bool{
+        if self.journal.is_some(){return false;}
+        self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
+    }
+    pub(crate) fn switch(&mut self,forward:bool)->bool{
+        if !self.can_switch(forward){return false;}
+        let Some(i)=self.index()else{return false;};
+        let next=if forward{i+1}else{i-1};
+        self.chat=self.chats[next].clone();true
+    }
+    pub(crate) fn scope_line(&self,l:Locale)->String{
+        let label=if l==Locale::Es{"Destino IPC seleccionado (lista local, permiso validado por daemon)"}else{"Selected IPC destination (local list, grant checked by daemon)"};
+        format!("{label}: {} ({}/{})",self.chat.as_str(),self.index().map_or(1,|i|i+1),self.chats.len().max(1))
+    }
+    pub(crate) fn append_request(&self,id:&str,body:&str)->Result<Request,Failure>{
+        let r=Request{version:history::VERSION,operation:Operation::AppendUser as i32,chat:self.chat.as_str().into(),
+            message_id:id.into(),body:body.into(),..Default::default()};
+        history::validate_request(&r).map_err(|_|Failure::Invalid)?;
+        Ok(r)
+    }
+    fn append(&self,request:Request)->Result<u64,Failure>{
+        if request.chat!=self.chat.as_str()||history::validate_request(&request).ok()!=Some(Operation::AppendUser){return Err(Failure::Invalid);}
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+        let reply=rt.block_on(linux::history_request(&self.directory,request)).map_err(|_|Failure::Io)?;
+        if reply.code!=Code::Ok as i32||reply.committed_sequence==0{return Err(Failure::Invalid);}
+        Ok(reply.committed_sequence)
+    }
+    pub(crate) fn request(&self,after:u64)->Request{
+        Request{version:history::VERSION,operation:Operation::ReadPage as i32,chat:self.chat.as_str().into(),after,..Default::default()}
+    }
+    pub(crate) fn run(&self,after:u64,cancel:&AtomicBool)->Result<Snapshot,Failure>{
+        catalog_capture::check(cancel)?;
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+        let reply=rt.block_on(linux::history_request(&self.directory,self.request(after))).map_err(|e|match e{
+            ControlError::Identity|ControlError::Path=>Failure::UnsafeFile,ControlError::Invalid|ControlError::Incompatible|ControlError::Unsupported=>Failure::Invalid,_=>Failure::Io
+        })?;
+        catalog_capture::check(cancel)?;
+        if reply.code!=Code::Ok as i32{return Err(Failure::Invalid);}
+        Ok(Snapshot{reply})
+    }
+}
+pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox for one chat");
+    let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
+    let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
+    let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
+    let chats=history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+    let chat=chats.first().ok_or_else(invalid)?.clone();
+    let journal=match extra{
+        []=>None,
+        [flag,root] if chats.len()==1&&flag=="--durable-outbox"&&PathBuf::from(root).is_absolute()=>Some(Arc::new(journal::Journal::open(&PathBuf::from(root),&directory)?)),
+        _=>return Err(invalid()),
+    };
+    Ok((args,Some(Config{directory,chat,chats,journal})))
+}
+pub(crate) struct Snapshot{reply:Reply}
+impl Snapshot{
+    pub(crate) fn matches(&self,config:&Config)->bool{self.reply.chat==config.chat.as_str()}
+    pub(crate) fn next(&self,config:&Config)->Option<u64>{
+        (self.reply.chat==config.chat.as_str()).then_some(self.reply.next).flatten()
+    }
+    pub(crate) fn lines(&self,l:Locale)->Vec<String>{
+        let tr=|en,es|if l==Locale::Es{es}else{en};
+        let mut rows=vec![format!("{}: {} · {}: {}",tr("Daemon conversation","Conversación del daemon"),self.reply.chat,tr("After sequence","Después de secuencia"),self.reply.after)];
+        for m in &self.reply.entries{
+            rows.push(format!("#{} · {} · {} · {} ms",m.sequence,m.id,m.role,m.created_ms));
+            let mut text=String::new();let mut truncated=false;
+            for c in m.body.chars(){let escaped=c.escape_default().to_string();if text.len()+escaped.len()>256{truncated=true;break;}text.push_str(&escaped);}
+            if truncated{text.push_str(" …");}
+            rows.push(text);
+        }
+        if self.reply.entries.is_empty(){rows.push(tr("No messages after cursor","Sin mensajes después del cursor").into());}
+        rows.push(tr("Saved history from the explicit local-owner daemon; no provider send or generation.","Historial guardado del daemon de propietario local explícito; sin envío a proveedor ni generación.").into());
+        rows
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn multi_chat_config_preserves_exact_target_and_blocks_journal_combo()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()];
+        let (_,Some(mut c))=split_startup_args(args.clone())?else{panic!("config")};
+        let first=c.request(3);assert_eq!(first.chat,"a");assert!(!c.can_switch(false));assert!(c.switch(true));
+        assert_eq!(c.request(0).chat,"b");assert_eq!(first.chat,"a");assert!(!c.switch(true));assert!(c.switch(false));
+        let mut bad=args;bad.extend(["--durable-outbox".into(),dir.path().as_os_str().to_owned()]);
+        assert!(split_startup_args(bad).is_err());Ok(())
+    }
+    #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
+        let req=config.request(4);assert_eq!(req.operation,Operation::ReadPage as i32);assert_eq!(req.chat,"chat");assert!(req.body.is_empty());
+        let reply=Reply{version:history::VERSION,operation:req.operation,code:Code::Ok as i32,chat:"chat".into(),after:4,next:Some(8),
+            entries:vec![history::Entry{sequence:5,id:"m".into(),role:"user".into(),body:"a\n\u{202e}".into(),created_ms:1}],..Default::default()};
+        let snapshot=Snapshot{reply};assert_eq!(snapshot.next(&config),Some(8));
+        assert!(snapshot.lines(Locale::En).iter().all(|l|!l.contains('\u{202e}')));
+        assert!(snapshot.lines(Locale::En).iter().any(|l|l.contains("\\n")));
+        let other=Config{directory:dir.path().into(),chat:ConversationId::parse("other").map_err(|_|io::Error::other("id"))?,chats:vec![],journal:None};
+        assert_eq!(snapshot.next(&other),None);Ok(())
+    }
+}
+
+// Frozen draft remains in memory across navigation; explicitly opted-in confirmed
+// requests also have an owner-private plaintext journal.
+use crate::ComposerToken;
+use std::sync::mpsc::{self,Receiver,TryRecvError};
+struct Frozen{token:Option<ComposerToken>,request:Request}
+enum Phase{Idle,Review(Frozen),Running(Frozen,Receiver<Result<u64,Failure>>),Uncertain(Frozen),Saved(Frozen,u64)}
+pub(crate) struct Outbox{phase:Phase,last_saved:Option<ComposerToken>,durable:bool,journal_error:bool}
+impl Default for Outbox{fn default()->Self{Self{phase:Phase::Idle,last_saved:None,durable:false,journal_error:false}}}
+impl Outbox{
+    pub(crate) fn recover(config:&Config)->io::Result<Self>{
+        let mut out=Self::default();out.durable=config.journal.is_some();
+        if let Some(j)=&config.journal{if let Some(f)=j.recover(config)?{out.phase=Phase::Uncertain(f);}}
+        Ok(out)
+    }
+    pub(crate) fn can_stage(&self,token:ComposerToken)->bool{matches!(self.phase,Phase::Idle)&&self.last_saved!=Some(token)}
+    pub(crate) fn stage(&mut self,config:&Config,token:ComposerToken,body:&str)->bool{
+        if !self.can_stage(token)||body.trim().is_empty()||body.len()>crate::MAX_DRAFT_BYTES{return false;}
+        let mut random=[0u8;16];if getrandom::fill(&mut random).is_err(){return false;}
+        let id=format!("ui-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
+        let Ok(request)=config.append_request(&id,body)else{return false;};
+        self.phase=Phase::Review(Frozen{token:Some(token),request});true
+    }
+    pub(crate) fn idle(&self)->bool{matches!(self.phase,Phase::Idle)}
+    pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
+    pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
+    pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
+    pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    pub(crate) fn discard_review(&mut self)->bool{
+        if !self.reviewing(){return false;}self.phase=Phase::Idle;self.journal_error=false;true
+    }
+    pub(crate) fn acknowledge(&mut self,config:&Config)->bool{
+        let Phase::Saved(f,_) = &self.phase else{return false;};
+        if let Some(j)=&config.journal{if j.acknowledge(&f.request).is_err(){self.journal_error=true;return false;}}
+        self.last_saved=f.token;self.phase=Phase::Idle;self.journal_error=false;true
+    }
+    pub(crate) fn start(&mut self,config:&Config,retry:bool)->bool{
+        if if retry{!self.uncertain()}else{!self.reviewing()}{return false;}
+        let old=std::mem::replace(&mut self.phase,Phase::Idle);
+        let frozen=match old{Phase::Review(f)|Phase::Uncertain(f)=>f,_=>return false};
+        if frozen.request.chat!=config.chat().as_str(){
+            self.phase=if retry{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};return false;
+        }
+        if let Some(j)=&config.journal{
+            if j.persist(&frozen.request).is_err(){
+                // It may already be durable (e.g. directory fsync failed).
+                // Never discard or change the request after attempting persistence.
+                self.phase=Phase::Uncertain(frozen);self.journal_error=true;return true;
+            }
+        }
+        self.journal_error=false;
+        let request=frozen.request.clone();let config=config.clone();let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-history-save".into()).spawn(move||{let _=tx.send(config.append(request));});
+        self.phase=if worker.is_ok(){Phase::Running(frozen,rx)}else if retry||self.durable{Phase::Uncertain(frozen)}else{Phase::Review(frozen)};
+        worker.is_ok()||self.durable
+    }
+    pub(crate) fn poll(&mut self)->bool{
+        let Phase::Running(_,rx)=&self.phase else{return false;};
+        let result=match rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return false,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+        let Phase::Running(f,_) = std::mem::replace(&mut self.phase,Phase::Idle) else{return false;};
+        self.phase=match result{Ok(seq) if seq>0=>Phase::Saved(f,seq),_=>Phase::Uncertain(f)};true
+    }
+    pub(crate) fn lines(&self,l:Locale)->Vec<String>{
+        let tr=|en,es|if l==Locale::Es{es}else{en};
+        let (f,status)=match &self.phase{
+            Phase::Idle=>return if self.durable{vec![tr("Durable local outbox enabled; confirmed text stored unencrypted in the selected private directory.","Buzón local durable activo; texto confirmado guardado sin cifrar en la carpeta privada seleccionada.").into()]}else{vec![]},
+            Phase::Review(f)=>(f,tr("Review frozen text before saving (not sending to model)","Revisa el texto fijado antes de guardar (sin enviar al modelo)")),
+            Phase::Running(f,..)=>(f,tr("Saving; navigation does not cancel the write","Guardando; navegar no cancela la escritura")),
+            Phase::Uncertain(f)=>(f,tr("Outcome unknown; retry uses the exact same ID and body. Do not create a new message.","Resultado incierto; reintentar usa el mismo ID y texto. No crear otro mensaje.")),
+            Phase::Saved(f,_) =>(f,tr("Durable receipt received; no model invoked","Recibo persistente recibido; no se invocó al modelo")),
+        };
+        let mut rows=vec![status.into(),format!("{}: {} · {} · {} B",tr("Destination","Destino"),f.request.chat,f.request.message_id,f.request.body.len())];
+        if let Phase::Saved(_,seq)=&self.phase{rows.push(format!("{}: {seq}",tr("Saved sequence","Secuencia guardada")));}
+        // Exact escaped text, bounded by the composer. Never interpreted as Markdown.
+        rows.push(f.request.body.chars().flat_map(char::escape_default).collect());
+        if self.durable{rows.push(tr("Confirmed requests are journaled locally without encryption; retry is manual after restart.","Las solicitudes confirmadas se guardan localmente sin cifrar; reintento manual tras reiniciar.").into());}
+        else if self.uncertain(){rows.push(tr("Pending request is held only in this process; closing loses retry state.","La solicitud pendiente se conserva solo en este proceso; cerrar pierde el estado de reintento.").into());}
+        if self.journal_error{rows.push(tr("Journal operation failed; no new message can be staged until resolved.","Falló la operación del journal; no se puede preparar otro mensaje hasta resolverlo.").into());}
+        rows
+    }
+}
+#[cfg(test)]
+mod outbox_tests{
+    use super::*;
+    #[test]fn frozen_outbox_preserves_identity_and_refuses_uncertain_discard()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let config=Config{directory:dir.path().into(),chat:ConversationId::parse("chat").map_err(|_|io::Error::other("chat"))?,chats:vec![],journal:None};
+        let token=ComposerToken{chat_generation:1,revision:2};let mut o=Outbox::default();
+        assert!(o.stage(&config,token,"original"));
+        let Phase::Review(f)=&o.phase else{panic!("review")};
+        let req=f.request.clone();assert_eq!(req.body,"original");assert_eq!(req.chat,"chat");
+        assert!(!o.stage(&config,token,"changed"));
+        let Phase::Review(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("review")};
+        o.phase=Phase::Uncertain(f);
+        assert!(!o.discard_review());assert!(!o.can_stage(token));
+        let Phase::Uncertain(f)=std::mem::replace(&mut o.phase,Phase::Idle) else{panic!("uncertain")};
+        assert_eq!(f.request,req);
+        let (tx,rx)=mpsc::sync_channel(1);tx.send(Ok(7)).map_err(|_|io::Error::other("channel"))?;
+        o.phase=Phase::Running(f,rx);assert!(o.poll());assert!(o.saved());assert!(o.acknowledge(&config));
+        assert!(!o.can_stage(token));assert!(o.can_stage(ComposerToken{chat_generation:1,revision:3}));Ok(())
+    }
+}

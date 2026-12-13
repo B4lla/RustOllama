@@ -1,0 +1,9 @@
+syntax = "proto3";
+package rust_ai.preferences.v1;
+enum Operation { OP_UNKNOWN=0; READ=1; SET=2; CLEAR=3; }
+enum Code { CODE_UNKNOWN=0; OK=1; UNAVAILABLE=2; }
+message Scope { string kind=1; string id=2; }
+message Resolved { string value=1; Scope source=2; }
+message Snapshot { Resolved resolved=1; }
+message Request { uint32 version=1; Operation operation=2; Scope scope=3; string key=4; optional string value=5; Snapshot expected=6; bool confirm=7; }
+message Reply { uint32 version=1; Operation operation=2; Scope scope=3; string key=4; Code code=5; Snapshot snapshot=6; }

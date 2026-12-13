@@ -3,7 +3,7 @@
 //! product dispatch authority, migration, IPC or worker is introduced.
 use ai_agent_core::scheduler_host::{ProjectScheduleQuery, project_schedule_page};
 use ai_domain::ProjectId;
-use ai_persistence::{Instance, StoreError};
+use ai_persistence::OfflineProjectReview;
 use std::{ffi::OsString, path::Path};
 
 const HELP: &str = "lab-project-scheduler <data> <scheduler-root> <project> jobs <after|-> <limit>\nlab-project-scheduler <data> <scheduler-root> <project> occurrences <job> <after-ms|-> <limit>\nlab-project-scheduler <data> <scheduler-root> <project> history <after-generation> <limit>";
@@ -51,7 +51,6 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     };
     let project = ProjectId::parse(arg(project)?).map_err(|_| "invalid project")?;
     let query = parse_query(query)?;
-    let uid = ai_ipc::linux::local_uid()?;
     let data = ai_ipc::linux::checked_directory(Path::new(data))?;
     let scheduler = ai_ipc::linux::checked_directory(Path::new(scheduler))?;
     if data.starts_with(&scheduler) || scheduler.starts_with(&data) {
@@ -60,15 +59,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     // Hold F01's cooperative instance lease throughout the scheduler read.
     // The F16 reader separately holds its existing editor lease. No waiting
     // on a busy writer and no lock acquired in reverse order here.
-    let db = Instance::open(&data).await?;
-    let result = async {
-        let scope = db.live_scheduler_scope(uid, &project).await?
-            .ok_or(StoreError::CatalogUnavailable)?;
-        let page = project_schedule_page(&scheduler, &scope, query).await?;
-        db.verify_live_scheduler_scope(uid, &scope).await?;
-        Ok::<_, Box<dyn std::error::Error>>(page)
-    }.await;
-    db.close().await;
+    let review = OfflineProjectReview::open(&data, &project).await?;
+    let result = project_schedule_page(&scheduler, review.scope(), query).await;
+    review.finish().await?;
     let page = result?;
     println!("{}", serde_json::to_string(&serde_json::json!({
         "version": 1,

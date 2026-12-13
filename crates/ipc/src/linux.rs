@@ -15,6 +15,8 @@ use tokio::{
 
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const BROWSER_SOCKET_NAME: &str = "browser-v1.sock";
+pub const HISTORY_SOCKET_NAME: &str = "history-v1.sock";
+pub const PREFERENCES_SOCKET_NAME: &str = "preferences-v1.sock";
 pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -139,6 +141,10 @@ impl Listener {
     pub fn bind_browser(dir: &Path) -> Result<Self, ControlError> {
         Self::bind_named(dir, BROWSER_SOCKET_NAME)
     }
+
+    /// Separate explicitly granted chat history endpoint. Host retains the DB lease.
+    pub fn bind_history(dir:&Path)->Result<Self,ControlError>{Self::bind_named(dir,HISTORY_SOCKET_NAME)}
+    pub fn bind_preferences(dir:&Path)->Result<Self,ControlError>{Self::bind_named(dir,PREFERENCES_SOCKET_NAME)}
 
     /// Separate endpoint; only inert intents and redacted status.
     pub fn bind_provider_auth(dir: &Path) -> Result<Self, ControlError> {
@@ -280,6 +286,48 @@ pub async fn browser_request(dir: &Path, request: crate::browser::Request) -> Re
         crate::browser::validate_reply(request.sequence, &reply)?;
         Ok(reply)
     }).await.map_err(|_| ControlError::Timeout)?
+}
+
+// Bound untrusted I/O separately from the durable operation. After admission,
+// drain dispatch even if the client disconnects; a missing reply is uncertain.
+pub async fn history_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
+where F:FnOnce(u32,crate::history::Request)->Fut,Fut:Future<Output=crate::history::Reply>{
+    let uid=peer.uid();let mut stream=peer.0;
+    let request:crate::history::Request=timeout(SESSION_DEADLINE,crate::history::receive(&mut stream)).await.map_err(|_|ControlError::Timeout)??;
+    crate::history::validate_request(&request)?;
+    let reply=dispatch(uid,request.clone()).await;
+    crate::history::validate_reply(&request,&reply)?;
+    timeout(SESSION_DEADLINE,crate::history::send(&mut stream,&reply)).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn history_request(dir:&Path,request:crate::history::Request)->Result<crate::history::Reply,ControlError>{
+    crate::history::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(HISTORY_SOCKET_NAME);
+        check_socket(&path,uid)?;let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        crate::history::send(&mut stream,&request).await?;
+        let reply=crate::history::receive(&mut stream).await?;
+        crate::history::validate_reply(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
+}
+
+pub async fn preferences_session<F,Fut>(peer:AuthenticatedPeer,dispatch:F)->Result<(),ControlError>
+where F:FnOnce(u32,crate::preferences::Request)->Fut,Fut:Future<Output=crate::preferences::Reply>{
+    let uid=peer.uid();let mut stream=peer.0;
+    let request:crate::preferences::Request=timeout(SESSION_DEADLINE,crate::history::receive(&mut stream)).await.map_err(|_|ControlError::Timeout)??;
+    crate::preferences::validate_request(&request)?;
+    let reply=dispatch(uid,request.clone()).await;
+    crate::preferences::validate_reply(&request,&reply)?;
+    timeout(SESSION_DEADLINE,crate::history::send(&mut stream,&reply)).await.map_err(|_|ControlError::Timeout)?
+}
+pub async fn preferences_request(dir:&Path,request:crate::preferences::Request)->Result<crate::preferences::Reply,ControlError>{
+    crate::preferences::validate_request(&request)?;
+    timeout(SESSION_DEADLINE,async{
+        let uid=local_uid()?;let path=checked_directory(dir)?.join(PREFERENCES_SOCKET_NAME);
+        check_socket(&path,uid)?;let mut stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+        crate::history::send(&mut stream,&request).await?;
+        let reply=crate::history::receive(&mut stream).await?;
+        crate::preferences::validate_reply(&request,&reply)?;Ok(reply)
+    }).await.map_err(|_|ControlError::Timeout)?
 }
 
 /// One authenticated, bounded intent/status exchange. Synchronous dispatch
