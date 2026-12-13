@@ -4,6 +4,11 @@ use crate::{Instance, Result, StoreError};
 use ai_domain::{ConversationId, MessageId};
 
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
+pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
+fn valid_title(title: &str) -> bool {
+    !title.is_empty() && title.len() <= MAX_CONVERSATION_TITLE_BYTES
+        && title.trim() == title && !title.chars().any(char::is_control)
+}
 const MAX_PAGE: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +35,7 @@ impl MessageRole {
 pub struct ConversationSummary {
     pub id: ConversationId,
     pub created_ms: u64,
+    pub title: Option<String>,
 }
 // No Debug derive: avoid accidental transcript output in diagnostic logs.
 #[derive(Clone, PartialEq, Eq)]
@@ -45,6 +51,12 @@ fn integer(value: u64) -> Result<i64> {
 }
 fn unsigned(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| StoreError::Integrity)
+}
+async fn persist_title(conn: &mut sqlx::SqliteConnection, uid: u32, chat: &ConversationId, title: &str) -> Result<()> {
+    let rows = sqlx::query(include_str!("../queries/rename_conversation.sql"))
+        .bind(i64::from(uid)).bind(chat.as_str()).bind(title)
+        .execute(conn).await?.rows_affected();
+    if rows == 1 { Ok(()) } else { Err(StoreError::HistoryUnavailable) }
 }
 fn page(limit: u32) -> Result<i64> {
     if limit == 0 || limit > MAX_PAGE {
@@ -71,6 +83,24 @@ impl Instance {
         }
         Ok(())
     }
+    /// Create a conversation and initial title in one transaction.
+    pub async fn create_named_conversation(&mut self, uid: u32, chat: &ConversationId, title: &str, now: u64) -> Result<()> {
+        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(include_str!("../queries/create_conversation.sql"))
+            .bind(i64::from(uid)).bind(chat.as_str()).bind(integer(now)?)
+            .execute(&mut *tx).await?.rows_affected();
+        if rows != 1 { return Err(StoreError::HistoryUnavailable); }
+        persist_title(&mut tx, uid, chat, title).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn rename_conversation(&mut self, uid: u32, chat: &ConversationId, title: &str) -> Result<()> {
+        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+        let mut conn = self.pool.acquire().await?;
+        persist_title(&mut conn, uid, chat, title).await
+    }
+    /// Exact retries return the original sequence; changed payloads are refused.
     pub async fn append_message(
         &mut self,
         uid: u32,
@@ -83,7 +113,8 @@ impl Instance {
         if body.is_empty() || body.len() > MAX_MESSAGE_BYTES {
             return Err(StoreError::InvalidHistory);
         }
-        let seq: Option<i64> =
+        let mut tx = self.pool.begin().await?;
+        let appended: Option<i64> =
             sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
                 .bind(i64::from(uid))
                 .bind(chat.as_str())
@@ -91,9 +122,17 @@ impl Instance {
                 .bind(role.as_str())
                 .bind(body)
                 .bind(integer(now)?)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
-        unsigned(seq.ok_or(StoreError::HistoryUnavailable)?)
+        let seq = match appended {
+            Some(seq) => seq,
+            None => sqlx::query_scalar(include_str!("../queries/replay_message_receipt.sql"))
+                .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body)
+                .fetch_optional(&mut *tx).await?.ok_or(StoreError::HistoryUnavailable)?,
+        };
+        let seq = unsigned(seq)?;
+        tx.commit().await?;
+        Ok(seq)
     }
     pub async fn list_conversations(
         &self,
@@ -101,18 +140,20 @@ impl Instance {
         after: Option<&ConversationId>,
         limit: u32,
     ) -> Result<Vec<ConversationSummary>> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as(include_str!("../queries/list_conversations.sql"))
+        let rows: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as(include_str!("../queries/list_named_conversations.sql"))
                 .bind(i64::from(uid))
                 .bind(after.map_or("", ConversationId::as_str))
                 .bind(page(limit)?)
                 .fetch_all(&self.pool)
                 .await?;
         rows.into_iter()
-            .map(|(id, created)| {
+            .map(|(id, created, title)| {
+                if title.as_deref().is_some_and(|text| !valid_title(text)) { return Err(StoreError::Integrity); }
                 Ok(ConversationSummary {
                     id: ConversationId::parse(&id).map_err(|_| StoreError::Integrity)?,
                     created_ms: unsigned(created)?,
+                    title,
                 })
             })
             .collect()

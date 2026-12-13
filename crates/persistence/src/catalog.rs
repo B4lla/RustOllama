@@ -12,6 +12,7 @@ pub struct ProjectRecord {
     pub id: ProjectId,
     pub workspace: WorkspaceId,
     pub retired: bool,
+    pub display_name: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRef {
@@ -24,6 +25,11 @@ fn changed(n: u64) -> Result<()> {
     } else {
         Err(StoreError::CatalogUnavailable)
     }
+}
+pub const MAX_PROJECT_NAME_BYTES: usize = 256;
+fn valid_display_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_PROJECT_NAME_BYTES
+        && name.trim() == name && !name.chars().any(char::is_control)
 }
 fn page(limit: u32) -> Result<i64> {
     if !(1..=16).contains(&limit) {
@@ -63,6 +69,15 @@ impl Instance {
                 .await?
                 .rows_affected(),
         )
+    }
+    /// Edit the presentation label without changing IDs, paths or permissions.
+    pub async fn rename_project(&mut self, uid: u32, id: &ProjectId, display_name: &str) -> Result<()> {
+        if !valid_display_name(display_name) {
+            return Err(StoreError::InvalidProjectName);
+        }
+        changed(sqlx::query(include_str!("../queries/rename_project.sql"))
+            .bind(i64::from(uid)).bind(id.as_str()).bind(display_name)
+            .execute(&self.pool).await?.rows_affected())
     }
     pub async fn bind_conversation_project(
         &mut self,
@@ -129,8 +144,8 @@ impl Instance {
         after: Option<&ProjectId>,
         limit: u32,
     ) -> Result<Vec<ProjectRecord>> {
-        let rows: Vec<(String, String, bool)> =
-            sqlx::query_as(include_str!("../queries/list_projects.sql"))
+        let rows: Vec<(String, String, bool, String)> =
+            sqlx::query_as(include_str!("../queries/list_named_projects.sql"))
                 .bind(i64::from(uid))
                 .bind(workspace.as_str())
                 .bind(after.map_or("", ProjectId::as_str))
@@ -138,11 +153,13 @@ impl Instance {
                 .fetch_all(&self.pool)
                 .await?;
         rows.into_iter()
-            .map(|(id, workspace, retired)| {
+            .map(|(id, workspace, retired, display_name)| {
+                if !valid_display_name(&display_name) { return Err(StoreError::Integrity); }
                 Ok(ProjectRecord {
                     id: ProjectId::parse(&id).map_err(|_| StoreError::Integrity)?,
                     workspace: WorkspaceId::parse(&workspace).map_err(|_| StoreError::Integrity)?,
                     retired,
+                    display_name,
                 })
             })
             .collect()
