@@ -1,11 +1,15 @@
 //! Local runtime intents for one exact Codex run. No prompt, credentials,
 //! native thread IDs, host evidence, approval flags or arbitrary RPC.
-use ai_domain::{RunId,SessionId,JobId};
+use ai_domain::{RunId,SessionId,JobId,MessageId};
+use prost::Message;
+pub const MAX_TEXT_CHUNK:usize=1024;
+pub const MAX_PUBLIC_MESSAGES:u32=128;
+pub const MAX_WINDOWS:u32=16;
 use crate::control::ControlError;
 pub const VERSION:u32=1;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation{Unknown=0,Status=1,Propose=2,Withdraw=3}
+pub enum Operation{Unknown=0,Status=1,Propose=2,Withdraw=3,ReadUsage=4,ReadResponse=5}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Action{Unknown=0,RefreshQuota=1,Interrupt=2}
@@ -24,6 +28,9 @@ pub struct Request{
     #[prost(string,tag="5")]pub run:String,
     #[prost(uint64,tag="6")]pub revision:u64,
     #[prost(enumeration="Action",tag="7")]pub action:i32,
+    #[prost(uint64,tag="8")]pub snapshot:u64,
+    #[prost(uint32,tag="9")]pub index:u32,
+    #[prost(uint32,tag="10")]pub offset:u32,
 }
 #[derive(Clone,PartialEq,prost::Message)]
 pub struct Reply{
@@ -40,6 +47,57 @@ pub struct Reply{
     #[prost(uint64,tag="11")]pub account_epoch:u64,
     #[prost(uint64,tag="12")]pub observed_ms:u64,
     #[prost(uint64,tag="13")]pub expires_ms:u64,
+    #[prost(uint64,tag="14")]pub snapshot:u64,
+    #[prost(uint32,tag="15")]pub message_count:u32,
+    #[prost(uint32,tag="16")]pub omitted_completed:u32,
+    #[prost(uint32,tag="17")]pub window_count:u32,
+    #[prost(message,optional,tag="18")]pub usage:Option<UsagePage>,
+    #[prost(message,optional,tag="19")]pub response:Option<ResponseChunk>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum CountState{Unknown=0,Reported=1,NotApplicable=2}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Count{
+    #[prost(enumeration="CountState",tag="1")]pub state:i32,
+    #[prost(uint64,optional,tag="2")]pub value:Option<u64>,
+}
+impl Count{
+    fn valid(&self)->bool{match CountState::try_from(self.state){
+        Ok(CountState::Reported)=>self.value.is_some(),
+        Ok(CountState::Unknown|CountState::NotApplicable)=>self.value.is_none(),_=>false}}
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct TokenPage{
+    #[prost(uint64,tag="1")]pub observed_ms:u64,
+    #[prost(message,repeated,tag="2")]pub counts:Vec<Count>,
+    // Exact order: thread input/output/total, last call input/output/total,
+    // thread cached input/reasoning output, model context maximum.
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct Window{
+    #[prost(string,tag="1")]pub bucket:String,
+    #[prost(message,repeated,tag="2")]pub counts:Vec<Count>,
+    // Reported used percentage, duration in minutes, Unix reset milliseconds.
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct UsagePage{
+    #[prost(uint32,tag="1")]pub index:u32,
+    #[prost(message,optional,tag="2")]pub tokens:Option<TokenPage>,
+    #[prost(uint64,optional,tag="3")]pub quota_observed_ms:Option<u64>,
+    #[prost(uint64,optional,tag="4")]pub quota_expires_ms:Option<u64>,
+    #[prost(bool,optional,tag="5")]pub ordinary_usage_allowed:Option<bool>,
+    #[prost(message,optional,tag="6")]pub window:Option<Window>,
+    #[prost(string,tag="7")]pub model:String,
+}
+#[derive(Clone,PartialEq,Eq,prost::Message)]
+pub struct ResponseChunk{
+    #[prost(uint32,tag="1")]pub index:u32,
+    #[prost(string,tag="2")]pub id:String,
+    #[prost(uint32,tag="3")]pub offset:u32,
+    #[prost(uint32,tag="4")]pub total_bytes:u32,
+    #[prost(string,tag="5")]pub text:String,
+    #[prost(bool,tag="6")]pub complete:bool,
 }
 fn action(a:i32)->bool{matches!(Action::try_from(a),Ok(Action::RefreshQuota|Action::Interrupt))}
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
@@ -47,18 +105,23 @@ pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
     RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
     match Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?{
-        Operation::Status if r.revision==0&&r.action==0=>Ok(Operation::Status),
-        op @ (Operation::Propose|Operation::Withdraw) if r.revision>0&&action(r.action)=>Ok(op),
+        Operation::Status if r.revision==0&&r.action==0&&r.snapshot==0&&r.index==0&&r.offset==0=>Ok(Operation::Status),
+        op @ (Operation::Propose|Operation::Withdraw) if r.revision>0&&action(r.action)
+            &&r.snapshot==0&&r.index==0&&r.offset==0=>Ok(op),
+        Operation::ReadUsage if r.revision==0&&r.action==0&&r.snapshot>0&&r.index<MAX_WINDOWS&&r.offset==0=>Ok(Operation::ReadUsage),
+        Operation::ReadResponse if r.revision==0&&r.action==0&&r.snapshot>0&&r.index<MAX_PUBLIC_MESSAGES
+            &&r.offset<=65536=>Ok(Operation::ReadResponse),
         _=>Err(ControlError::Invalid),
     }
 }
 pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
     let invalid=ControlError::Invalid;
-    if r.version!=VERSION||sequence==0||r.sequence!=sequence{return Err(invalid);}
+    if r.version!=VERSION||sequence==0||r.sequence!=sequence||r.encoded_len()>crate::control::MAX_DIAGNOSTIC_BYTES{return Err(invalid);}
     match Code::try_from(r.code).map_err(|_|ControlError::Invalid)?{
         Code::Unavailable if r.session.is_empty()&&r.run.is_empty()&&r.revision==0&&r.phase==0
             &&r.allowed.is_empty()&&r.pending==0&&r.account.is_empty()&&r.account_epoch==0
-            &&r.observed_ms==0&&r.expires_ms==0=>Ok(()),
+            &&r.observed_ms==0&&r.expires_ms==0&&r.snapshot==0&&r.message_count==0
+            &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()=>Ok(()),
         Code::Ok=>{
             SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
@@ -73,10 +136,49 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
                 if !fits(*a)||r.allowed[..i].contains(a){return Err(invalid);}
             }
             if r.pending!=0&&(!fits(r.pending)||!r.allowed.is_empty()){return Err(invalid);}
+            if r.snapshot==0||r.message_count>MAX_PUBLIC_MESSAGES||r.window_count>MAX_WINDOWS
+                ||r.usage.is_some()&&r.response.is_some(){return Err(invalid);}
+            if let Some(u)=&r.usage{
+                if u.model.is_empty()||u.model.len()>128||u.model.contains('\0')
+                    ||u.index>=r.window_count.max(1)||u.window.is_some()!=(r.window_count>0)
+                    ||u.tokens.as_ref().is_some_and(|t|t.observed_ms>r.observed_ms||t.counts.len()!=9
+                        ||t.counts.iter().any(|c|!c.valid())){return Err(invalid);}
+                match (u.quota_observed_ms,u.quota_expires_ms){
+                    (Some(a),Some(b)) if a<=r.observed_ms&&r.observed_ms<b&&r.expires_ms<=b=>{},
+                    (None,None) if u.window.is_none()&&u.ordinary_usage_allowed.is_none()=>{},
+                    _=>return Err(invalid),
+                }
+                if let Some(w)=&u.window{
+                    if w.bucket.is_empty()||w.bucket.len()>128||w.bucket.contains('\0')
+                        ||w.counts.len()!=3||w.counts.iter().any(|c|!c.valid()){return Err(invalid);}
+                }
+            }
+            if let Some(c)=&r.response{
+                MessageId::parse(&c.id).map_err(|_|invalid)?;
+                let len=u32::try_from(c.text.len()).map_err(|_|invalid)?;
+                if c.index>=r.message_count||c.total_bytes>65536||c.text.len()>MAX_TEXT_CHUNK
+                    ||c.text.contains('\0')||c.offset.checked_add(len).is_none_or(|end|end>c.total_bytes)
+                    ||len==0&&c.offset!=c.total_bytes{return Err(invalid);}
+            }
             Ok(())
         }
         _=>Err(invalid),
     }
+}
+/// Correlate each page with its exact request, not just the sequence.
+pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
+    let op=validate_request(q)?;
+    validate_reply(q.sequence,r)?;
+    if r.code==Code::Unavailable as i32{return Ok(());}
+    if r.session!=q.session||r.run!=q.run{return Err(ControlError::Invalid);}
+    let ok=match op{
+        Operation::ReadUsage=>r.snapshot==q.snapshot&&r.response.is_none()
+            &&r.usage.as_ref().is_some_and(|u|u.index==q.index),
+        Operation::ReadResponse=>r.snapshot==q.snapshot&&r.usage.is_none()
+            &&r.response.as_ref().is_some_and(|c|c.index==q.index&&c.offset==q.offset),
+        _=>r.usage.is_none()&&r.response.is_none(),
+    };
+    if !ok{return Err(ControlError::Invalid);}Ok(())
 }
 #[cfg(test)]
 mod tests{

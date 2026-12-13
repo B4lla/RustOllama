@@ -361,7 +361,7 @@ pub struct RecordedPoll {
 }
 
 /// Sanitized assistant text only. Deliberately no Debug.
-#[derive(Serialize)]
+#[derive(Serialize,PartialEq,Eq)]
 pub struct PublicMessage {
     pub id: String,
     pub text: String,
