@@ -13,3 +13,7 @@ Shared GPUI/Floem diagnostic-ipc feature, explicit final startup argument --prov
 ## Interruption and stale UI actions
 
 Native OAuth controller now enters Reconcile before each effectful await (including progress reads), restoring the actual phase only on a successful return. Dropping a future cannot expose the previous actionable phase. UI clears the previous snapshot before sending, suppresses direct synthetic actions in live mode, and offers status refresh rather than replay. Added one UI regression for stale actions and local cancellation, not executed.
+
+## Local launcher and independent human review
+
+HostedLogin binds the separate socket in the directory of the existing F01 lease, generates a random attempt ID, launches the existing prepared/cgroup-gated native login after exact terminal review, and exposes bounded serve/review ticks. Nonblocking /dev/tty via Tokio AsyncFd, fresh random challenge, bounded line, at most 20 seconds and the existing review/intent deadline. No redirected stdin, wire confirmation, automatic yes or arbitrary executable. Each request is confirmed independently, one use, and clock is rechecked after confirmation. The native authority must still provide real independent profile/account/registry verification and registration callbacks; this is a library host entrypoint, not a standalone CLI or an implemented central registry. No external process, authentication, build or tests executed. One exact challenge regression source added.

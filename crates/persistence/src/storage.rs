@@ -714,6 +714,8 @@ pub struct Instance {
     pub(super) directory: PathBuf,
 }
 impl Instance {
+    /// Directory of the existing exclusive instance lease, not a new grant.
+    pub fn instance_directory(&self) -> &Path { &self.directory }
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
