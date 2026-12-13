@@ -48,6 +48,12 @@ fn scope(s:&PreferenceScope)->String{match s{
     PreferenceScope::Global=>"global".into(),PreferenceScope::Workspace(i)=>format!("workspace/{}",i.as_str()),
     PreferenceScope::Project(i)=>format!("project/{}",i.as_str()),PreferenceScope::Session(i)=>format!("session/{}",i.as_str())
 }}
+fn display_label(map:&std::collections::BTreeMap<String,String>,id:&str)->String{
+    match map.get(id){
+        Some(label)=>{let (label,short)=preview(label);format!("{label}{} ({id})",if short{"…"}else{""})},
+        None=>id.to_owned(),
+    }
+}
 fn preference(v:&Option<ResolvedPreference>,l:Locale)->String{
     let Some(v)=v else{return tr(l,"Unset","Sin establecer").into();};
     let value=match &v.value{Setting::Theme(Theme::System)=>"system",Setting::Theme(Theme::Light)=>"light",
@@ -180,10 +186,10 @@ pub(crate) fn appearance(snapshot:&OfflineSnapshot)->Option<(Option<crate::Theme
 pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->Vec<String>{
     let mut rows=Vec::new();
     match snapshot{
-        OfflineSnapshot::Chat{chat,after,conversations,messages,..}=>{
+        OfflineSnapshot::Chat{chat,after,conversations,titles,messages,..}=>{
             rows.push(format!("{}: {}",tr(l,"Conversation list, first page","Lista de conversaciones, primera página"),conversations.len()));
-            for (i,c) in conversations.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},c.id.as_str(),c.created_ms));}
-            rows.push(format!("{}: {} · {}: {}",tr(l,"Selected conversation","Conversación seleccionada"),chat.as_str(),
+            for (i,c) in conversations.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},display_label(titles,c.id.as_str()),c.created_ms));}
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Selected conversation","Conversación seleccionada"),display_label(titles,chat.as_str()),
                 tr(l,"After sequence","Después de secuencia"),after));
             for m in messages{
                 let (body,short)=preview(&m.body);
@@ -195,18 +201,18 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             rows.push(tr(l,"Up to 16 conversations and 4 messages; escaped preview only, no send or mutation.",
                 "Hasta 16 conversaciones y 4 mensajes; vista previa escapada, sin envío ni modificación.").into());
         }
-        OfflineSnapshot::Conversations{after,records,..}=>{
+        OfflineSnapshot::Conversations{after,records,titles,..}=>{
             rows.push(format!("{}: {} · {}: {}",tr(l,"Owner conversation catalog","Catálogo de conversaciones del propietario"),records.len(),
                 tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",ConversationId::as_str)));
-            for (i,c) in records.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},c.id.as_str(),c.created_ms));}
+            for (i,c) in records.iter().enumerate(){rows.push(format!("{}{} · {} ms",if selected==Some(i){"▸ "}else{""},display_label(titles,c.id.as_str()),c.created_ms));}
             if records.is_empty(){rows.push(tr(l,"No conversations on this page","No hay conversaciones en esta página").into());}
             rows.push(tr(l,"Select a conversation explicitly to read its history.","Selecciona una conversación explícitamente para consultar su historial.").into());
         }
-        OfflineSnapshot::Library{workspace,workspaces,projects}=>{
+        OfflineSnapshot::Library{workspace,workspaces,projects,names}=>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));
             for (i,w) in workspaces.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(format!("{}: {} ({})",tr(l,"Projects in selected workspace","Proyectos del espacio seleccionado"),workspace.as_str(),projects.len()));
-            for p in projects{rows.push(format!("{} · {}",p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            for p in projects{rows.push(format!("{} · {}",display_label(names,p.id.as_str()),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(tr(l,"Up to 16 per list; no creation, binding or retirement.","Hasta 16 por lista; sin creación, vinculación ni retiro.").into());
         }
         OfflineSnapshot::Workspaces{after,records,..}=>{
@@ -215,10 +221,10 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
             for (i,w) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             if records.is_empty(){rows.push(tr(l,"No workspaces on this page","No hay espacios en esta página").into());}
         }
-        OfflineSnapshot::Projects{workspace,after,records,..}=>{
+        OfflineSnapshot::Projects{workspace,after,records,names,..}=>{
             rows.push(format!("{}: {} · {}: {}",tr(l,"Projects in workspace","Proyectos del espacio"),workspace.as_str(),
                 tr(l,"After ID","Después de ID"),after.as_ref().map_or("—",|p|p.as_str())));
-            for (i,p) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},p.id.as_str(),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
+            for (i,p) in records.iter().enumerate(){rows.push(format!("{}{} · {}",if selected==Some(i){"▸ "}else{""},display_label(names,p.id.as_str()),if p.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             if records.is_empty(){rows.push(tr(l,"No projects on this page","No hay proyectos en esta página").into());}
         }
         OfflineSnapshot::Sessions{after,records,..}=>{

@@ -4,7 +4,7 @@ use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_vers
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
     Result,SettingKey,StoreError,WorkspaceRecord,SessionSummary,MAX_MESSAGE_BYTES};
 use ai_domain::{ConversationId,WorkspaceId,ProjectId,SessionId};
-use std::path::Path;
+use std::{path::Path,collections::BTreeMap};
 pub mod authority;
 pub mod providers;
 
@@ -56,15 +56,33 @@ pub enum OfflineRequest {
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
-    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>,next:Option<u64>},
-    Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,next:Option<ConversationId>},
-    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
+    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,titles:BTreeMap<String,String>,messages:Vec<HistoryMessage>,next:Option<u64>},
+    Conversations{after:Option<ConversationId>,records:Vec<ConversationSummary>,titles:BTreeMap<String,String>,next:Option<ConversationId>},
+    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,names:BTreeMap<String,String>},
     Workspaces{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>,next:Option<WorkspaceId>},
-    Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,next:Option<ProjectId>},
+    Projects{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>,names:BTreeMap<String,String>,next:Option<ProjectId>},
     Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
     Authority{chat:ConversationId,view:authority::View},
     Providers{view:providers::View},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
+}
+// Only presentation metadata for IDs already resolved under this lease.
+fn valid_label(s:&str)->bool{!s.is_empty()&&s.len()<=256&&s.trim_matches(' ')==s&&!s.chars().any(char::is_control)}
+async fn titles<'a>(db:&Instance,uid:u32,ids:impl IntoIterator<Item=&'a str>)->Result<BTreeMap<String,String>>{
+    let mut result=BTreeMap::new();
+    for id in ids{
+        let row:Option<String>=sqlx::query_scalar("SELECT t.title FROM conversation_title t JOIN local_owner l USING(owner_id) JOIN conversation c USING(owner_id,conversation_id) WHERE l.singleton=1 AND l.linux_uid=? AND t.conversation_id=? AND c.deleted_ms IS NULL")
+            .bind(i64::from(uid)).bind(id).fetch_optional(&db.pool).await?;
+        if let Some(v)=row{if !valid_label(&v){return Err(StoreError::Integrity);}result.insert(id.to_owned(),v);}
+    }Ok(result)
+}
+async fn names<'a>(db:&Instance,uid:u32,w:&WorkspaceId,ids:impl IntoIterator<Item=&'a str>)->Result<BTreeMap<String,String>>{
+    let mut result=BTreeMap::new();
+    for id in ids{
+        let row:Option<String>=sqlx::query_scalar("SELECT n.display_name FROM owner_project_name n JOIN local_owner l USING(owner_id) JOIN owner_project p USING(owner_id,project_id) WHERE l.singleton=1 AND l.linux_uid=? AND p.workspace_id=? AND n.project_id=?")
+            .bind(i64::from(uid)).bind(w.as_str()).bind(id).fetch_optional(&db.pool).await?;
+        if let Some(v)=row{if !valid_label(&v){return Err(StoreError::Integrity);}result.insert(id.to_owned(),v);}
+    }Ok(result)
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
 /// or writable Instance returned. This is not app authentication.
@@ -92,7 +110,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 if messages.iter().any(|m|m.body.is_empty()||m.body.len()>MAX_MESSAGE_BYTES||m.sequence<=after)
                     ||messages.windows(2).any(|p|p[0].sequence>=p[1].sequence){return Err(StoreError::Integrity);}
                 let next=if messages.len()>4{messages.truncate(4);messages.last().map(|m|m.sequence)}else{None};
-                Ok(OfflineSnapshot::Chat{chat,after,conversations,messages,next})
+                let titles=titles(&db,uid,conversations.iter().map(|r|r.id.as_str()).chain(std::iter::once(chat.as_str()))).await?;
+                Ok(OfflineSnapshot::Chat{chat,after,conversations,titles,messages,next})
             }
             OfflineRequest::Conversations{after}=>{
                 let mut records=db.list_conversations(uid,after.as_ref(),16).await?;
@@ -102,7 +121,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 }
                 // Read one lookahead within the existing F01 limit of 16.
                 let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
-                Ok(OfflineSnapshot::Conversations{after,records,next})
+                let titles=titles(&db,uid,records.iter().map(|r|r.id.as_str())).await?;
+                Ok(OfflineSnapshot::Conversations{after,records,titles,next})
             }
             OfflineRequest::Library{workspace}=>{
                 let workspaces=db.list_workspaces(uid,None,16).await?;
@@ -111,7 +131,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 if exists!=1{return Err(StoreError::CatalogUnavailable);}
                 let projects=db.list_projects(uid,&workspace,None,16).await?;
                 if projects.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
-                Ok(OfflineSnapshot::Library{workspace,workspaces,projects})
+                let names=names(&db,uid,&workspace,projects.iter().map(|r|r.id.as_str())).await?;
+                Ok(OfflineSnapshot::Library{workspace,workspaces,projects,names})
             }
             OfflineRequest::Workspaces{after}=>{
                 let mut records=db.list_workspaces(uid,after.as_ref(),16).await?;
@@ -133,7 +154,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                     return Err(StoreError::Integrity);
                 }
                 let next=if records.len()>15{records.truncate(15);records.last().map(|r|r.id.clone())}else{None};
-                Ok(OfflineSnapshot::Projects{workspace,after,records,next})
+                let names=names(&db,uid,&workspace,records.iter().map(|r|r.id.as_str())).await?;
+                Ok(OfflineSnapshot::Projects{workspace,after,records,names,next})
             }
             OfflineRequest::Sessions{after}=>{
                 let mut records=db.list_sessions(uid,after.as_ref(),16).await?;
@@ -515,14 +537,16 @@ mod tests{
         db.create_conversation(uid,&c,1).await?;
         let id=MessageId::parse("m").map_err(|_|StoreError::Integrity)?;
         db.append_message(uid,&c,&id,MessageRole::User,"actual\nmessage",2).await?;
+        sqlx::query("INSERT INTO conversation_title VALUES('owner','chat','Conversation name')").execute(&db.pool).await?;
+        sqlx::query("INSERT INTO owner_project_name VALUES('owner','p','Project name')").execute(&db.pool).await?;
         db.set_owner_preference(uid,&PreferenceScope::Global,Setting::Theme(Theme::Dark)).await?;
         db.close().await;
-        let OfflineSnapshot::Chat{conversations,messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
+        let OfflineSnapshot::Chat{conversations,titles,messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
             else{return Err(StoreError::Integrity);};
-        assert_eq!(conversations.len(),1);assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
-        let OfflineSnapshot::Library{projects,..}=review_existing(dir.path(),OfflineRequest::Library{workspace:w.clone()}).await?
+        assert_eq!(conversations.len(),1);assert_eq!(titles.get("chat").map(String::as_str),Some("Conversation name"));assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
+        let OfflineSnapshot::Library{projects,names,..}=review_existing(dir.path(),OfflineRequest::Library{workspace:w.clone()}).await?
             else{return Err(StoreError::Integrity);};
-        assert_eq!(projects[0].id,p);
+        assert_eq!(projects[0].id,p);assert_eq!(names.get("p").map(String::as_str),Some("Project name"));
         let OfflineSnapshot::Preferences{theme,language,..}=review_existing(dir.path(),OfflineRequest::Preferences{scope:PreferenceScope::Workspace(w)}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(theme.map(|r|(r.value,r.source)),Some((Setting::Theme(Theme::Dark),PreferenceScope::Global)));assert!(language.is_none());
