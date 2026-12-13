@@ -150,6 +150,18 @@ fn check(value: Option<bool>) -> Result<(), StrategyRejection> {
     }
 }
 
+impl From<StrategyRejection> for Outcome {
+    fn from(rejection: StrategyRejection) -> Self {
+        match rejection {
+            StrategyRejection::MissingEvidence => Outcome::MissingEvidence,
+            StrategyRejection::InvalidEvidence => Outcome::InvalidEvidence,
+            StrategyRejection::NotComparable => Outcome::NotComparable,
+            StrategyRejection::Consistency => Outcome::RejectConsistency,
+            StrategyRejection::TargetTopology => Outcome::RejectTargetTopology,
+        }
+    }
+}
+
 fn strategy_gate(s: Strategy, w: Workload) -> Result<(), StrategyRejection> {
     match s {
         Strategy::DataParallel if w != Workload::IndependentJobs => {
@@ -317,13 +329,7 @@ pub fn evaluate(
         return Outcome::InvalidEvidence;
     }
     if let Err(rejection) = strategy_gate(experiment.strategy, candidate.workload) {
-        return match rejection {
-            StrategyRejection::MissingEvidence => Outcome::MissingEvidence,
-            StrategyRejection::InvalidEvidence => Outcome::InvalidEvidence,
-            StrategyRejection::NotComparable => Outcome::NotComparable,
-            StrategyRejection::Consistency => Outcome::RejectConsistency,
-            StrategyRejection::TargetTopology => Outcome::RejectTargetTopology,
-        };
+        return rejection.into();
     }
     match compare_trials(baseline.trial, candidate.trial, policy.comparison, now) {
         Ok(Decision::EligibleForReview) => (),

@@ -170,7 +170,8 @@ pub fn assess(
     {
         return Err(Error::WorkMismatch);
     }
-    crate::experiments::strategy_gate(candidate.strategy, m.workload).map_err(Error::Evaluation)?;
+    crate::experiments::strategy_gate(candidate.strategy, m.workload)
+        .map_err(|rejection| Error::Evaluation(rejection.into()))?;
     if limits.require_kv_transfer_gain
         && matches!(candidate.strategy,
         Strategy::DistributedKv { transfer_micros, rebuild_micros, .. }

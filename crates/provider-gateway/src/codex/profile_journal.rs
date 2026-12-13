@@ -1059,7 +1059,7 @@ impl Journal {
         if self.anchor()?!=anchor{return Err(Error::Stale);}
         let key=Key::from(account);
         let p=self.state.profiles.get(&key).ok_or(Error::State)?;
-        if p.status!=Status::Ready||p.hold.is_some()||self.scoped.contains_key(&key){return Err(Error::State);}
+        if p.status!=Status::Ready||p.hold.is_some()||self.state.scoped.contains_key(&key){return Err(Error::State);}
         let Some(saved)=self.state.checkpoints.get(&(key,thread.as_str().into())) else{return Ok(None);};
         if saved.profile_generation!=p.generation||saved.profile!=p.profile||Some(saved.identity)!=p.identity||saved.release!=p.release{return Err(Error::Stale);}
         Ok(Some(saved.view().ok_or(Error::Integrity)?))
@@ -1077,7 +1077,7 @@ impl Journal {
             ||review.expires_ms-review.observed_ms>MAX_TTL_MS||!review.confirmed||!review.ownership_verified
             ||!review.history_verified||!review.no_unresolved_effects||!review.no_live_workers||!review.registry_verified
             ||!review.current_segment_verified||!review.local_session_live||!review.read_only_profile_verified
-            ||p.status!=Status::Ready||p.hold.is_some()||self.scoped.contains_key(&key)||p.generation!=review.generation
+            ||p.status!=Status::Ready||p.hold.is_some()||self.state.scoped.contains_key(&key)||p.generation!=review.generation
             ||saved.profile_generation!=review.generation||saved.profile!=review.profile||saved.identity!=review.identity
             ||saved.release!=review.release||p.profile!=saved.profile||p.identity!=Some(saved.identity)||p.release!=saved.release
             ||saved.stamp!=stamp||saved.run!=review.last_run.as_str()||saved.checkpoint!=review.checkpoint
@@ -1246,7 +1246,7 @@ impl Journal {
             || slot.hold.as_deref() != Some(review.run.as_str())
             || !matches!(slot.status, Status::InUse | Status::Uncertain | Status::Revoked)
             || claim.stamp != stamp || !nonzero(review.history) || !nonzero(review.workspace)
-            || self.parked.contains_key(&key) {
+            || self.state.parked.contains_key(&key) {
             return Err(Error::Review);
         }
         let mut next_pool = pool.stage();
