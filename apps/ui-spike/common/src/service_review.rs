@@ -202,6 +202,8 @@ fn manager()->Result<ConnectorManager,Failure>{
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
 enum Review{
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    HistoryIpc(crate::history_ipc::Snapshot),
     #[cfg(all(target_os="linux",feature="marketplace-cache"))]
     Marketplace(crate::marketplace_review::Snapshot),
     #[cfg(all(target_os="linux",feature="download-review"))]
@@ -220,11 +222,13 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    history_ipc:Option<crate::history_ipc::Config>,
     config:Option<Config>,planning:Option<PlanningConfig>,browser:Option<crate::browser_review::Config>,model_catalog:Option<PathBuf>,model_selected:Option<usize>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
@@ -569,7 +573,28 @@ impl View{
         match c{Command::BrowserPrevious=>page.previous(),Command::BrowserNext=>page.next(),_=>None}
     }
     fn local_panel(p:Panel)->bool{cfg!(feature="local-resources")&&matches!(p,Panel::Cluster|Panel::Performance)}
-    fn has_source(&self,p:Panel)->bool{Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn configure_history_ipc(&mut self,c:crate::history_ipc::Config){self.history_ipc=Some(c);}
+    fn history_ipc_panel(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {p==Panel::Chat&&self.history_ipc.is_some()}
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn history_ipc_cursor(&self,c:Command)->Option<u64>{
+        let config=self.history_ipc.as_ref()?;
+        match c{Command::HistoryIpcRead=>Some(0),Command::HistoryIpcNext=>{
+            let Some((Panel::Chat,Ok(Review::HistoryIpc(s))))=&self.result else{return None;};s.next(config)
+        },_=>None}
+    }
+    fn history_ipc_available(&self,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {self.history_ipc_cursor(c).is_some()}
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {let _=c;false}
+    }
+    fn has_source(&self,p:Panel)->bool{self.history_ipc_panel(p)||Self::local_panel(p)||self.path(p).is_some()||self.database_panel(p)||self.sessions_panel(p)||self.agent_panel(p)||self.checkpoint_panel(p)||self.download_panel(p)||self.marketplace_panel(p)}
     pub(crate) fn visible(&self,p:Panel)->bool{self.has_source(p)||self.pending.is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
@@ -588,6 +613,7 @@ impl View{
         };}
         match c{
             Command::Read=>self.pending.is_none()&&(Self::local_panel(p)||self.path(p).is_some()),
+            Command::HistoryIpcRead|Command::HistoryIpcNext=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
             Command::MarketRead|Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB|Command::MarketPrevious|Command::MarketNext=>self.marketplace_panel(p)&&self.pending.is_none()&&self.market_available(p,c),
             Command::DownloadRead|Command::DownloadNext=>self.download_panel(p)&&self.pending.is_none()&&self.download_available(c),
             Command::CheckpointRead|Command::CheckpointItems|Command::CheckpointEvents|Command::CheckpointPrevious|Command::CheckpointNext=>self.checkpoint_panel(p)&&self.pending.is_none()&&self.checkpoint_available(c),
@@ -620,6 +646,10 @@ impl View{
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
         if !self.has_source(p){controls.retain(|(_,_,c,_)|matches!(c,Command::Poll|Command::Cancel));}
+        if self.history_ipc_panel(p){
+            controls.extend([("service-history-ipc-read",Text::HistoryIpcRead,Command::HistoryIpcRead,false),("service-history-ipc-next",Text::HistoryIpcNext,Command::HistoryIpcNext,false)]);
+            if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
+        }
         if self.marketplace_panel(p){
             if self.path(p).is_none(){controls.retain(|(_,_,c,_)|*c!=Command::Read);}
             controls.extend([
@@ -784,6 +814,8 @@ impl View{
     fn read(&mut self,p:Panel,command:Command)->Option<Notice>{
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        let history_ipc=if self.history_ipc_panel(p)&&matches!(command,Command::HistoryIpcRead|Command::HistoryIpcNext){Some((self.history_ipc.clone()?,self.history_ipc_cursor(command)?))}else{None};
         #[cfg(all(target_os="linux",feature="context-checkpoint"))]
         let checkpoint=if self.checkpoint_panel(p)&&command==Command::CheckpointRead{self.context_checkpoint.clone()}else{None};
         #[cfg(all(target_os="linux",feature="agent-status"))]
@@ -805,6 +837,8 @@ impl View{
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
+                #[cfg(all(target_os="linux",feature="history-ipc"))]
+                if let Some((config,after))=history_ipc{return config.run(after,&flag).map(Review::HistoryIpc);}
                 #[cfg(feature="local-resources")]
                 if Self::local_panel(p)&&command==Command::Read{return crate::local_resources::run(&flag).map(Review::Resources);}
                 if let Some((config,start))=browser_review{return config.run(start,&flag).map(Review::Browser);}
@@ -883,7 +917,7 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if matches!(c,Command::DbApplyAppearance|Command::DbOpenProjectChat)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbExtensionsGlobal|Command::DbExtensionsWorkspace|Command::DbExtensionsSelected|Command::DbProjectTests|Command::DbProjectMemory|Command::DbProjectRoots|Command::DbSnapshots|Command::DbPatches|Command::DbSavedAttachments|Command::DbInstalledModels|Command::DbContextOpen|Command::DbContextLatest|Command::DbContextParent|Command::DbNodes|Command::DbDelegation|Command::DbDistributedDetail|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::DbProjectChats|Command::DbProjectChatsParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::HistoryIpcRead|Command::HistoryIpcNext|Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbExtensionsGlobal|Command::DbExtensionsWorkspace|Command::DbExtensionsSelected|Command::DbProjectTests|Command::DbProjectMemory|Command::DbProjectRoots|Command::DbSnapshots|Command::DbPatches|Command::DbSavedAttachments|Command::DbInstalledModels|Command::DbContextOpen|Command::DbContextLatest|Command::DbContextParent|Command::DbNodes|Command::DbDelegation|Command::DbDistributedDetail|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::DbProjectChats|Command::DbProjectChatsParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
             Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
             Command::MarketPrevious|Command::MarketNext=>{
                 #[cfg(all(target_os="linux",feature="marketplace-cache"))]
@@ -924,6 +958,8 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
+        }else if self.history_ipc_panel(p){
+            tr(l,"Explicit daemon history · independent of offline or captured history","Historial explícito del daemon · independiente de historial offline o capturado")
         }else if p==Panel::Context&&self.database_panel(p){
             tr(l,"Canonical saved context and optional historical checkpoint · separate sources","Contexto canónico guardado y checkpoint histórico opcional · fuentes separadas")
         }else if self.checkpoint_panel(p){
@@ -987,6 +1023,8 @@ impl View{
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
             Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l,self.db_selected)),
+            #[cfg(all(target_os="linux",feature="history-ipc"))]
+            Ok(Review::HistoryIpc(r))=>rows.extend(r.lines(l)),
             #[cfg(all(target_os="linux",feature="project-scheduler"))]
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
@@ -1473,6 +1511,19 @@ mod tests{
         assert!(matches!(v.db_request(Panel::Context,Command::DbContextParent),Some(OfflineRequest::Context{session:s,revision:Some(1),offset:0}) if s==session));
         assert!(matches!(v.db_request(Panel::Context,Command::DbContextLatest),Some(OfflineRequest::Context{session:s,revision:None,offset:0}) if s==session));
         assert!(v.action(Panel::Context,Command::Apply).is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]fn history_ipc_controls_require_explicit_source_and_chat_panel()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let mut v=View::default();
+        assert!(v.action(Panel::Chat,Command::HistoryIpcRead).is_none());
+        let (_,Some(config))=crate::history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"chat".into()])?else{panic!("missing config")};
+        v.configure_history_ipc(config);
+        assert!(v.action(Panel::Chat,Command::HistoryIpcRead).is_some());
+        assert!(v.action(Panel::Chat,Command::HistoryIpcNext).is_none());
+        assert!(v.action(Panel::Library,Command::HistoryIpcRead).is_none());
+        assert!(v.action(Panel::Chat,Command::Read).is_none());
+        assert!(v.action(Panel::Chat,Command::Apply).is_none());
+        assert!(!dir.path().join(ai_ipc::linux::HISTORY_SOCKET_NAME).exists());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;

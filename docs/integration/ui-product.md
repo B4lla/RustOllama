@@ -264,3 +264,13 @@ cargo run -p ai-daemon -- lab-history-read /absolute/private/data chat 0
 cargo test -p ai-ipc history::tests
 cargo test -p ai-daemon exact_grant_and_idempotent_append
 ```
+
+
+### Native history IPC consumer
+- Both GPUI and Floem forward the opt-in Linux `history-ipc` feature. Append `--history-ipc /absolute/private/data chat` to normal UI startup arguments. Explicit Chat controls fetch first/next pages using the daemon, not a second DB lease. Cursor stays bound to configured chat; cancellation discards stale results; escaped bounded previews. No automatic fallback or composer write yet.
+- Written projection and controls regressions (not executed):
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_client_escapes_payload_and_fences_cursor
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc history_ipc_controls_require_explicit_source_and_chat_panel
+```

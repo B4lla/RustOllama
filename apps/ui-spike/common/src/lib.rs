@@ -10,6 +10,8 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 
 mod diagnostic_view;
 mod diagnostic_queue;
+#[cfg(all(target_os="linux",feature="history-ipc"))]
+mod history_ipc;
 mod catalog_capture;
 mod history_capture;
 mod preferences_capture;
@@ -1341,6 +1343,8 @@ pub fn model_from_args() -> io::Result<Model> {
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    let (args, history_ipc) = history_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="marketplace-cache"))]
     let (args, marketplace_review) = marketplace_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="download-review"))]
@@ -1384,6 +1388,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if let Some(config)=offline_db{model.service_review.configure_db(config);}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    if let Some(config)=history_ipc{model.service_review.configure_history_ipc(config);}
     #[cfg(all(target_os="linux",feature="project-scheduler"))]
     if let Some(config)=schedule{model.service_review.configure_schedule(config);}
     #[cfg(all(target_os="linux",feature="agent-status"))]
