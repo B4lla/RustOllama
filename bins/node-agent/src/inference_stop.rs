@@ -10,6 +10,8 @@ use tokio::net::TcpStream;
 pub mod mappings;
 #[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
 pub mod absence_store;
+#[cfg(all(target_os = "linux", feature = "credential-receipt-journal"))]
+pub mod worker;
 #[cfg(target_os = "linux")]
 pub mod cleanup;
 

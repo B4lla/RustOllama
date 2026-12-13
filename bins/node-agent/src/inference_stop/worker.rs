@@ -1,0 +1,250 @@
+//! Single-runtime worker owner. A trusted host supplies a synchronous
+//! contained launch adapter; this module never spawns an uncontained child,
+//! accepts arbitrary commands from the wire or replays an old launch.
+use super::{
+    absence_store::{self, Identity, PoolBytes, ReservationPolicy, ReservationStatus, Store},
+    cleanup::{self, OwnedGroup, ProcessClosed},
+    stop_intent, StopBook,
+};
+use ai_ipc::credential_result::{inference_stop::Scope, Client, Error as WireError, Hash, Route};
+use ai_runtime_llamacpp::{
+    rpc_route_ledger::LocalGrantClosed,
+    rpc_supervisor::{Absence, Intent, Participant},
+};
+use std::path::Path;
+use tokio::net::TcpStream;
+
+#[derive(Debug)]
+pub enum Error {
+    Binding, Busy, Clock, Recovery, LaunchUncertain,
+    Store(absence_store::Error), Cleanup(cleanup::Error), Stop(super::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase { LaunchUncertain, Running, Stopping, ProcessClosed }
+
+/// A trusted launch adapter may claim Started only when containment was
+/// established BEFORE execution and no asynchronous launch remains pending.
+/// Uncertain is mandatory for ambiguous results; cleanup then needs an
+/// explicit external launch fence, even if a process appears to have exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchOutcome { Started, NotStarted, Uncertain }
+
+struct Active {
+    participant: Participant,
+    group: OwnedGroup,
+    phase: Phase,
+    launch_fenced: bool,
+    closed: Option<ProcessClosed>,
+}
+impl Active {
+    fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
+        if stop_intent(self.participant) != intent { return Err(Error::Binding); }
+        if self.phase == Phase::ProcessClosed { return Ok(()); }
+        self.phase = Phase::Stopping;
+        if !self.launch_fenced { return Err(Error::Recovery); }
+        self.group.seal(true).map_err(Error::Cleanup)?;
+        self.group.request_kill().map_err(Error::Cleanup)
+    }
+}
+
+/// One owned runtime at a time; durable policy may allow more, but this
+/// owner intentionally does not advertise parallel launch support.
+pub struct Worker {
+    store: Store,
+    stops: StopBook,
+    active: Option<Active>,
+    epoch: u64,
+    now: u64,
+    recovering: bool,
+    sealed: bool,
+}
+impl Worker {
+    fn build(store: Store, identity: Identity, epoch: u64, now: u64, recovering: bool)
+        -> Result<Self, Error> {
+        let stops = StopBook::new(identity.node, identity.coordinator, identity.worker, epoch, now, 384)
+            .map_err(Error::Stop)?;
+        Ok(Self { store, stops, active: None, epoch, now, recovering, sealed: false })
+    }
+
+    pub fn provision(root: &Path, identity: Identity, policy: ReservationPolicy,
+        epoch: u64, now: u64, confirmed: bool) -> Result<Self, Error> {
+        if epoch == 0 { return Err(Error::Binding); }
+        let store = Store::provision_managed(root, identity, policy, confirmed).map_err(Error::Store)?;
+        Self::build(store, identity, epoch, now, false)
+    }
+
+    pub fn recover(root: &Path, identity: Identity, policy: &ReservationPolicy,
+        epoch: u64, now: u64) -> Result<Self, Error> {
+        let store = Store::recover_managed(root, identity, policy).map_err(Error::Store)?;
+        Self::build(store, identity, epoch, now, true)
+    }
+
+    fn advance(&mut self, now: u64) -> Result<(), Error> {
+        if now < self.now { return Err(Error::Clock); }
+        self.now = now;
+        Ok(())
+    }
+
+    pub fn phase(&self) -> Option<Phase> { self.active.as_ref().map(|a| a.phase) }
+
+    pub fn status(&self) -> Result<ReservationStatus, Error> {
+        self.store.reservation_status().map_err(Error::Store)
+    }
+
+    pub fn unresolved(&self) -> Result<Vec<Participant>, Error> {
+        self.store.unresolved().map_err(Error::Store)
+    }
+
+    /// The caller reviews the dedicated empty cgroup and the actual host
+    /// memory pool. The launch callback is invoked once, only after limit
+    /// readback AND durable reservation/group binding. The callback must
+    /// synchronously establish contained execution, not move a running
+    /// arbitrary PID into the group after launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_reviewed(
+        &mut self, participant: Participant, allocation: Vec<PoolBytes>, host_memory_pool: u64,
+        group_path: &Path, containment_reviewed: bool, now: u64,
+        launch: impl FnOnce(Participant, &Path) -> LaunchOutcome,
+    ) -> Result<LaunchOutcome, Error> {
+        self.advance(now)?;
+        if self.sealed || self.recovering { return Err(Error::Recovery); }
+        if self.active.is_some() { return Err(Error::Busy); }
+        if participant.fence.peer_epoch != self.epoch || participant.expires_at <= now {
+            return Err(Error::Binding);
+        }
+        let host_bytes = allocation.iter().find(|p| p.pool == host_memory_pool)
+            .map(|p| p.bytes).filter(|n| *n != 0).ok_or(Error::Binding)?;
+        let group = OwnedGroup::attach_reviewed(participant, group_path, containment_reviewed)
+            .map_err(Error::Cleanup)?;
+        group.limit_host_memory(host_bytes).map_err(Error::Cleanup)?;
+        self.store.reserve_group(participant, allocation, &group, now).map_err(Error::Store)?;
+        // Install uncertain ownership BEFORE invoking the host callback.
+        // If it panics or reports uncertainty, the reservation is retained.
+        self.active = Some(Active { participant, group, phase: Phase::LaunchUncertain,
+            launch_fenced: false, closed: None });
+        let result = launch(participant, group_path);
+        let active = self.active.as_mut().ok_or(Error::Recovery)?;
+        match result {
+            LaunchOutcome::Started => {
+                active.phase = Phase::Running;
+                active.launch_fenced = true;
+            }
+            LaunchOutcome::NotStarted => {
+                active.phase = Phase::Stopping;
+                active.launch_fenced = true;
+            }
+            LaunchOutcome::Uncertain => return Err(Error::LaunchUncertain),
+        }
+        Ok(result)
+    }
+
+    /// Stop the exact owned execution. The acknowledgement covers the
+    /// request, not the subsequent process retirement or capacity return.
+    pub fn request_stop(&mut self, intent: Intent) -> Result<(), Error> {
+        self.active.as_mut().ok_or(Error::Binding)?.request_stop(intent)
+    }
+
+    /// Independent host fencing of a formerly uncertain launch. No future
+    /// launch or migration may enter this group after this confirmation.
+    pub fn confirm_launch_fenced(&mut self, participant: Participant, confirmed: bool)
+        -> Result<(), Error> {
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        if !confirmed || active.participant != participant || active.phase == Phase::Running {
+            return Err(Error::Binding);
+        }
+        active.launch_fenced = true;
+        active.request_stop(stop_intent(participant))
+    }
+
+    pub fn tick(&mut self, now: u64) -> Result<(), Error> {
+        self.advance(now)?;
+        if let Some(active) = &mut self.active {
+            if now >= active.participant.expires_at || self.sealed || active.phase == Phase::Stopping {
+                active.request_stop(stop_intent(active.participant))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        self.sealed = true;
+        if let Some(active) = &mut self.active {
+            active.request_stop(stop_intent(active.participant))?;
+        }
+        Ok(())
+    }
+
+    /// Reopen only an unresolved exact durable cgroup for stop-only cleanup.
+    /// No missing-path proof, new launch or automatic reboot reconciliation.
+    pub fn recover_attempt(&mut self, participant: Participant, prior_launch_fenced: bool)
+        -> Result<(), Error> {
+        if !self.recovering || self.active.is_some() { return Err(Error::Recovery); }
+        let identity = self.store.unresolved_group(participant).map_err(Error::Store)?
+            .ok_or(Error::Recovery)?;
+        let group = OwnedGroup::reopen_for_cleanup(identity, prior_launch_fenced).map_err(Error::Cleanup)?;
+        self.active = Some(Active { participant, group, phase: Phase::Stopping, launch_fenced: true, closed: None });
+        Ok(())
+    }
+
+    pub fn enable_after_recovery(&mut self, prior_launch_fenced: bool) -> Result<(), Error> {
+        if self.active.is_some() || self.sealed { return Err(Error::Recovery); }
+        self.store.enable_managed_after_recovery(prior_launch_fenced).map_err(Error::Store)?;
+        self.recovering = false;
+        Ok(())
+    }
+
+    /// Poll an exact stopped group. A still populated or unverifiable group
+    /// produces no token. Retain the successful observation in memory until
+    /// the durable reservation receipt is committed.
+    pub fn retire_process(&mut self, participant: Participant) -> Result<(), Error> {
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        if active.participant != participant || !active.launch_fenced { return Err(Error::Binding); }
+        if active.phase == Phase::ProcessClosed { return Ok(()); }
+        if active.phase != Phase::Stopping { return Err(Error::Binding); }
+        active.request_stop(stop_intent(participant))?;
+        let closed = active.group.retire().map_err(Error::Cleanup)?;
+        active.closed = Some(closed);
+        active.phase = Phase::ProcessClosed;
+        Ok(())
+    }
+
+    /// Release only after process retirement AND an exact local data-plane
+    /// closure token when a grant exists. One durable write returns capacity
+    /// and records the receipt; errors preserve ownership.
+    pub fn release(&mut self, participant: Participant, grant: Option<&LocalGrantClosed>)
+        -> Result<Absence, Error> {
+        let active = self.active.as_ref().ok_or(Error::Binding)?;
+        if active.participant != participant || active.phase != Phase::ProcessClosed {
+            return Err(Error::Binding);
+        }
+        let process = active.closed.as_ref().ok_or(Error::Recovery)?;
+        let absence = self.store.release_reserved(participant, process, grant).map_err(Error::Store)?;
+        self.active = None;
+        Ok(absence)
+    }
+
+    /// Expected scope comes from independent authenticated local control.
+    pub fn expect_stop(&mut self, scope: Scope, participant: Participant, expires_at: u64, now: u64)
+        -> Result<(), Error> {
+        self.advance(now)?;
+        if self.active.as_ref().is_none_or(|a| a.participant != participant) { return Err(Error::Binding); }
+        self.stops.expect(scope, participant, expires_at, now).map_err(Error::Stop)
+    }
+
+    pub async fn receive_stop(&mut self, challenge: Hash, now: u64, client: &Client,
+        socket: TcpStream, route: Route,
+    ) -> Result<(), Error> {
+        self.advance(now)?;
+        let active = self.active.as_mut().ok_or(Error::Binding)?;
+        self.stops.receive(challenge, now, client, socket, route, |intent| {
+            active.request_stop(intent).map_err(|_| WireError::Scope)
+        }).await.map_err(Error::Stop)
+    }
+
+    pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,
+        client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        self.store.publish(scope, participant, client, socket, route, timeout_ms).await.map_err(Error::Store)
+    }
+}
