@@ -379,3 +379,28 @@ async fn native_registration_directory_blocks_fixture_backup_even_before_epoch_e
     assert!(Instance::backup_preflight(dir.path()).await?.fixture_blocked);
     Ok(())
 }
+
+#[tokio::test]
+async fn latest_provider_catalog_filters_after_resolving_epoch_and_pages() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let claude=|id:&str|ProviderAccountDraft{id:id.into(),provider:ProviderKind::Claude,
+        billing:BillingKind::Subscription,vault_ref:Some("legacy-ref".into())};
+    let old=db.record_provider_account(UID,&claude("a"),0,105).await?;
+    db.revoke_provider_account(UID,&old,106).await?;
+    let newest=db.record_provider_account(UID,&claude("a"),1,107).await?;
+    let retired=db.record_provider_account(UID,&claude("b"),0,108).await?;
+    db.revoke_provider_account(UID,&retired,109).await?;
+    let changed=db.record_provider_account(UID,&claude("c"),0,110).await?;
+    db.revoke_provider_account(UID,&changed,111).await?;
+    db.record_provider_account(UID,&provider("c",BillingKind::Subscription),1,112).await?;
+    let first=db.list_latest_provider_accounts(UID,ProviderKind::Claude,None,1).await?;
+    assert_eq!(first.records.len(),1);assert_eq!(first.records[0].key,newest);
+    let cursor=first.next.ok_or(StoreError::Integrity)?;
+    let next=db.list_latest_provider_accounts(UID,ProviderKind::Claude,Some(&cursor.id),1).await?;
+    assert_eq!(next.records.len(),1);assert_eq!(next.records[0].key,retired);
+    assert_eq!(next.records[0].revoked_ms,Some(109));assert!(next.next.is_none());
+    assert!(db.list_latest_provider_accounts(UID,ProviderKind::Claude,None,0).await.is_err());
+    assert!(db.list_latest_provider_accounts(UID,ProviderKind::Claude,Some("../bad"),1).await.is_err());
+    assert!(db.list_latest_provider_accounts(UID+1,ProviderKind::Claude,None,10).await.is_err());
+    db.close().await;Ok(())
+}

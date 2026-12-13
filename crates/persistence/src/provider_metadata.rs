@@ -150,6 +150,33 @@ impl Instance {
         let next=if records.len()>limit as usize {let _=records.pop();Some(records.last().ok_or(StoreError::Integrity)?.key.clone())}else{None};
         tx.commit().await?;Ok(ProviderAccountPage{records,next})
     }
+    /// Latest epoch per account, filtered by provider *after* resolving the
+    /// newest epoch across all providers. Revoked rows remain visible; no
+    /// historical epoch can reappear as a current selectable candidate.
+    /// The cursor is an account ID only because each ID appears once.
+    pub async fn list_latest_provider_accounts(&self,uid:u32,provider:ProviderKind,
+        after:Option<&str>,limit:u32)->Result<ProviderAccountPage>{
+        if !(1..=64).contains(&limit)||after.is_some_and(|id|!valid_id(id)){
+            return Err(StoreError::ProviderTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let rows:Vec<(String,i64,String,String,i64,Option<i64>)>=sqlx::query_as(
+            "SELECT a.account_id,a.epoch,a.provider,a.billing_kind,a.bound_ms,a.revoked_ms FROM provider_account_epoch a WHERE a.owner_id=?1 AND a.account_id>?2 AND a.provider=?3 AND a.epoch=(SELECT max(b.epoch) FROM provider_account_epoch b WHERE b.owner_id=a.owner_id AND b.account_id=a.account_id) ORDER BY a.account_id LIMIT ?4")
+            .bind(&owner).bind(after.unwrap_or("")).bind(provider.as_str()).bind(i64::from(limit)+1)
+            .fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();
+        for (id,epoch,p,b,bound,revoked) in rows{
+            if !valid_id(&id)||epoch<=0||revoked.is_some_and(|r|r<bound)||ProviderKind::parse(&p)?!=provider{
+                return Err(StoreError::Integrity);
+            }
+            records.push(ProviderAccountSummary{key:ProviderAccountKey{id,epoch:uint(epoch)?},
+                provider,billing:BillingKind::parse(&b)?,bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?});
+        }
+        let next=if records.len()>limit as usize{let _=records.pop();
+            Some(records.last().ok_or(StoreError::Integrity)?.key.clone())}else{None};
+        tx.commit().await?;Ok(ProviderAccountPage{records,next})
+    }
     pub async fn append_provider_capability(&mut self,uid:u32,k:&ProviderAccountKey,expected:u64,d:&CapabilityDraft,now:u64)->Result<u64> {
         if !valid_key(k)||!valid_id(&d.adapter_version)||!valid_hash(&d.hash)||d.expires_ms.is_some_and(|e|e<=now) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;

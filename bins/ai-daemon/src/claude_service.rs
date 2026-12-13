@@ -280,6 +280,21 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         if !within_review_budget(before,after,start.elapsed()){return Err(Error::AuthorityTimeout);}
         Ok(())
     }
+    /// Explicit principal-local metadata catalogue. Review the current
+    /// registered service before and after the paginated database read.
+    /// Other rows remain unverified; this never switches the live owner.
+    pub async fn registered_accounts(&mut self,after:Option<&str>,limit:u32)
+        ->Result<claude_accounts::RegisteredAccountPage,Error>{
+        self.review_metadata().await?;
+        let start=Instant::now();
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Owner)?;
+        let page=tokio::time::timeout(AUTHORITY_BUDGET,
+            claude_accounts::registered_catalog(&self.inner.instance,uid,after,limit))
+            .await.map_err(|_|Error::AuthorityTimeout)?.map_err(Error::Canonical)?;
+        if start.elapsed()>=AUTHORITY_BUDGET{return Err(Error::AuthorityTimeout);}
+        self.review_metadata().await?;
+        Ok(page)
+    }
     /// Accept a typed batch only from the trusted local reviewer, then
     /// apply the same live broker and attempt checks as other observations.
     pub async fn observe_reviewed(&mut self,batch:claude_observations::Batch)

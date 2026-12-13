@@ -172,6 +172,14 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
             }
         })).await{Ok(Ok(()))=>Ok(true),Ok(Err(e))=>Err(e.into()),Err(_)=>Ok(false)}
     }
+    /// Trusted local host API, not an IPC discovery request. No mutable
+    /// access to the owner or other account credentials is exposed.
+    pub async fn registered_accounts(&mut self,after:Option<&str>,limit:u32)
+        ->Result<crate::claude_accounts::RegisteredAccountPage,Error>{
+        match self.owner.registered_accounts(after,limit).await{
+            Ok(page)=>Ok(page),Err(e)=>{self.queue.clear()?;Err(e.into())}
+        }
+    }
     pub fn pending(&self)->Option<&StopIntent>{self.queue.pending.as_ref()}
     pub fn confirm_stop(&mut self,intent:&StopIntent,authority:&mut impl Confirmation)->Result<(),Error>{
         let now=self.owner.runtime_now()?;

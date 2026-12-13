@@ -28,7 +28,7 @@ async fn scoped(db:&Instance,uid:u32,session:&SessionId,scope:&Scope)->Result<()
 }
 async fn broker_check<B:OsStore>(broker:&mut host::Service<B>,account:&AccountKey,now:u64)->Result<(),Error>{
     let inventory=broker.account_inventory(now,account,0).await?;
-    if inventory.revoked||!inventory.available||broker.dispatch_held(){return Err(Error::Review);}
+    if &inventory.account!=account||inventory.revoked||!inventory.available||broker.dispatch_held(){return Err(Error::Review);}
     Ok(())
 }
 /// Keep the original format pinned for pre-existing registrations. New
@@ -37,7 +37,8 @@ async fn broker_check<B:OsStore>(broker:&mut host::Service<B>,account:&AccountKe
 enum Registration{Native([u8;32]),Legacy(ProviderAccountDraft)}
 async fn registration<A:Authority>(db:&Instance,uid:u32,selection:&Selection<A>,
     saved:&ai_persistence::ProviderAccountSummary)->Result<Registration,Error>{
-    if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
+    if saved.key!=key(selection.account())||!db.is_latest_provider_epoch(uid,&saved.key).await?
+        ||saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription
         ||saved.revoked_ms.is_some(){return Err(Error::Review);}
     let proof=selection.observation_pin().native_account_proof().map_err(|_|Error::Review)?;
     if db.match_native_provider_account(uid,&saved.key,ProviderKind::Claude,proof).await?
@@ -105,6 +106,27 @@ impl RegisteredBinding{
         if self.bound_ms>now||!matches{return Err(Error::Review);}
         broker_check(broker,&self.account,now).await
     }
+}
+/// Canonical metadata only. The current registered owner may list the
+/// principal's newest Claude account epochs without reopening the exclusive
+/// native profile journal. Never claims a physical login or grants dispatch.
+#[derive(Debug,Serialize)]
+pub struct RegisteredAccountView{
+    pub account:String,pub epoch:u64,pub subscription:bool,pub revoked:bool,
+    pub current_epoch_supported:bool,pub authorization:&'static str,
+}
+#[derive(Debug,Serialize)]
+pub struct RegisteredAccountPage{
+    pub accounts:Vec<RegisteredAccountView>,pub next:Option<String>,
+}
+pub(crate) async fn registered_catalog(db:&Instance,uid:u32,after:Option<&str>,limit:u32)
+    ->Result<RegisteredAccountPage,Error>{
+    let page=db.list_latest_provider_accounts(uid,ProviderKind::Claude,after,limit).await?;
+    Ok(RegisteredAccountPage{accounts:page.records.into_iter().map(|s|RegisteredAccountView{
+        account:s.key.id,epoch:s.key.epoch,subscription:s.billing==BillingKind::Subscription,
+        revoked:s.revoked_ms.is_some(),current_epoch_supported:s.key.epoch==1,
+        authorization:"unverified",
+    }).collect(),next:page.next.map(|k|k.id)})
 }
 /// A profile catalogue is not a login catalogue. This projection does not
 /// claim authorization, model access, quota, or ability to launch.
@@ -175,6 +197,16 @@ pub async fn select_registered<A:Authority,B:OsStore>(
         ||saved.revoked_ms.is_some()||saved.bound_ms>before{return Err(Error::Review);}
     registration(db,uid,&selection,&saved).await?;
     broker_check(broker,selection.account(),before).await?;
+    let after=selection.revalidate(||Ok(clock()))?;
+    // Re-read canonical registration and scope after broker/native review.
+    // A changed epoch, revoked account, or newly occupied session is denied.
+    scoped(db,uid,session,selection.scope()).await?;
+    if !db.unused_provider_session(uid,session).await?
+        ||db.provider_account(uid,&account).await?.as_ref()!=Some(&saved){
+        return Err(Error::Review);
+    }
+    registration(db,uid,&selection,&saved).await?;
+    broker_check(broker,selection.account(),after).await?;
     selection.revalidate(||Ok(clock()))?;
     Ok(selection)
 }
