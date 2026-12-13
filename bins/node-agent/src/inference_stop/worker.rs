@@ -403,12 +403,14 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_probed_ready(
         &mut self, scope: Scope, participant: Participant, receipt: super::rpc_probe::ProbeReceipt,
-        now: u64, runtime_revision: Hash,
+        now: u64,
         tunnel: Option<&mut ai_runtime_llamacpp::rpc_mtls::Tunnel>,
         client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
     ) -> Result<(), Error> {
         let current = self.observe_rpc_listener(participant, receipt.endpoint(), now)?;
         if !receipt.matches(participant, &current, now) { return Err(Error::Binding); }
+        let runtime_revision = self.active.as_ref().and_then(|a| a.runtime)
+            .ok_or(Error::Binding)?.revision;
         // Obtain data evidence from the actual managed tunnel, never a
         // caller-supplied digest in this pinned-profile path. Retain the
         // mutable borrow across publication; payload starts separately.

@@ -26,6 +26,7 @@ impl From<io::Error> for Error {
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeIdentity {
     pub dev: u64, pub ino: u64, pub uid: u32, pub gid: u32,
+    pub sha256: Hash, pub revision: Hash,
 }
 
 fn read(path: &Path) -> Result<String, Error> {
@@ -153,6 +154,11 @@ pub(super) fn observe(participant: Participant, child: &mut Child, runtime: Runt
     let pid = child.id().ok_or(Error::NotReady)?;
     let proc = PathBuf::from(format!("/proc/{pid}"));
     verify_process(&proc, runtime, group)?;
+    let (digest, dev, ino) = super::linux_launch::executable_digest(&proc.join("exe"))
+        .map_err(|_| Error::Unverified)?;
+    if digest != runtime.sha256 || (dev, ino) != (runtime.dev, runtime.ino) {
+        return Err(Error::Unverified);
+    }
     let inode = listener_inode(&read(&proc.join("net/tcp"))?, endpoint)?;
     no_ipv6_listener(&read(&proc.join("net/tcp6"))?, endpoint.port())?;
     owns_socket(&proc, inode)?;
@@ -170,6 +176,8 @@ pub(super) fn observe(participant: Participant, child: &mut Child, runtime: Runt
     h.update(pid.to_be_bytes());
     h.update(runtime.dev.to_be_bytes());
     h.update(runtime.ino.to_be_bytes());
+    h.update(runtime.sha256);
+    h.update(runtime.revision);
     h.update(inode.to_be_bytes());
     h.update(endpoint.ip().octets());
     h.update(endpoint.port().to_be_bytes());

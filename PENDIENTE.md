@@ -524,3 +524,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 probe real HELLO/DEVICE_COUNT del upstream fijado 11.0.0 TCP LE64, timeout/tamaños fijos, listener exacto antes/después, publicación Ready con recibo reciente. Pendiente ligar revisión binaria y evidencia de canal de datos, servicio F01 y validación física.
 
 - [x] F23 publicación Ready de perfil fijado ligada al Tunnel gestionado real, scope/endpoint/peer/deadline/revocación exactos antes y después; pendiente prueba física de payload, digest binario y F01.
+
+- [x] F23 SHA-256 de helper/runtime/setpriv revisados antes de spawn/exec, hash del ejecutable del Child al observar readiness, revisión lógica F20 ligada al launch. Pendiente política de build/manifest y librerías, validación.
