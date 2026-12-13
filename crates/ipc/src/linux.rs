@@ -427,11 +427,12 @@ impl ClaudeRuntimeClient{
         Ok(())
     }
     pub fn disconnect(&mut self){self.snapshot.clear();}
+    pub fn presentation(&mut self,now:u64)->Option<crate::claude_runtime::Presentation>{self.snapshot.presentation(now)}
     pub fn status(&mut self,now:u64)->Option<&crate::claude_runtime::Reply>{self.snapshot.status(now)}
     pub fn observation(&mut self,now:u64)->Option<&crate::claude_runtime::Observation>{self.snapshot.observation(now)}
     async fn exchange(&mut self,op:crate::claude_runtime::Operation,clock:&mut impl FnMut()->u64)
         ->Result<(),ControlError>{
-        let q=self.snapshot.request(op,clock())?;
+        let q=match self.snapshot.request(op,clock()){Ok(q)=>q,Err(e)=>{self.snapshot.clear();return Err(e);}};
         let r=match claude_runtime_request(&self.directory,q.clone()).await{
             Ok(r)=>r,Err(e)=>{self.snapshot.clear();return Err(e);}
         };

@@ -134,6 +134,12 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
 /// Client-side snapshot reducer for a single selected account/session.
 /// The caller supplies the same monotonic clock domain as the daemon.
 /// No cached observation survives a failed exchange or selection change.
+#[derive(Clone,Debug,PartialEq)]
+pub struct Presentation{
+    pub session:String,pub account:String,pub revision:u64,pub stage:Stage,pub expires_ms:u64,
+    pub stopping:bool,pub recovery_required:bool,pub can_reselect:bool,
+    pub can_stop:bool,pub stop_pending:bool,pub observation:Option<Observation>,
+}
 pub struct ClientSnapshot{
     session:String,account:String,next_sequence:u64,last_now:u64,
     status:Option<Reply>,observation:Option<Observation>,pending:Option<Request>,
@@ -149,6 +155,16 @@ impl ClientSnapshot{
         if now<self.last_now||self.status.as_ref().is_some_and(|r|now>=r.expires_ms){self.clear();}
         if self.observation.as_ref().is_some_and(|o|now>=o.expires_ms){self.observation=None;}
         self.last_now=self.last_now.max(now);
+    }
+    /// Atomic owned projection for rendering; no credentials or native IDs.
+    pub fn presentation(&mut self,now:u64)->Option<Presentation>{
+        self.expire(now);
+        let r=self.status.as_ref()?;
+        Some(Presentation{session:self.session.clone(),account:self.account.clone(),
+            revision:r.revision,stage:Stage::try_from(r.stage).ok()?,expires_ms:r.expires_ms,
+            stopping:r.stopping,recovery_required:r.recovery_required,can_reselect:r.can_reselect,
+            can_stop:r.can_stop,stop_pending:r.stop_pending,
+            observation:self.observation.clone()})
     }
     pub fn status(&mut self,now:u64)->Option<&Reply>{self.expire(now);self.status.as_ref()}
     pub fn observation(&mut self,now:u64)->Option<&Observation>{self.expire(now);self.observation.as_ref()}
@@ -199,7 +215,10 @@ mod tests{
             expires_ms:10,stage:Stage::Idle as i32,..Default::default()};
         assert!(client.accept(&q,r.clone(),2).is_ok());
         assert!(client.status(3).is_some());
+        let view=client.presentation(3).expect("presentation");
+        assert_eq!(view.account,"a");assert!(view.observation.is_none());
         assert!(client.status(10).is_none());
+        assert!(client.presentation(10).is_none());
         let q=client.request(Operation::Status,11).expect("status");
         let mut r=r;r.sequence=q.sequence;r.account="other".into();r.observed_ms=11;r.expires_ms=20;
         assert!(client.accept(&q,r,12).is_err());
