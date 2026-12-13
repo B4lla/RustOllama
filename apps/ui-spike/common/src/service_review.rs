@@ -237,6 +237,8 @@ impl View{
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         Panel::Chat|Panel::Library|Panel::Settings=>Some(self.db.as_ref()?.path()),
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        Panel::Providers if self.db.is_some()=>Some(self.db.as_ref()?.path()),
         Panel::Browser=>Some(self.browser.as_ref()?.path()),
         Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
         _=>self.config.as_ref()?.path(p)}}
@@ -493,7 +495,7 @@ mod tests{
         let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
-        for p in [Panel::Chat,Panel::Library,Panel::Settings]{
+        for p in [Panel::Chat,Panel::Library,Panel::Settings,Panel::Providers]{
             assert!(v.visible(p));assert_eq!(v.controls(p).len(),3);
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }

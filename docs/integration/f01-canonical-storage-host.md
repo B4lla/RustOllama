@@ -8,3 +8,7 @@ Added a daemon regression source exercising import, verify, audit, backup prefli
 cargo test -p ai-daemon --test canonical_storage
 cargo run -p ai-daemon -- lab-canonical-storage --help
 ```
+
+## Native provider review
+
+Shared offline GPUI/Floem provider panel reads the first page of canonical account epochs and saved sessions under the existing exclusive F01 lease and kernel owner binding. Opaque vault and thread references are excluded from the projection. Displays historical revocation, expired/changed capabilities and closed sessions in EN/ES; no inference, usage refresh, authentication or reconnection. Explicit database mode takes precedence over declared fixture review on this panel. Regression source verifies revoked account/session projection and read/poll/cancel-only service controls. Not executed.
