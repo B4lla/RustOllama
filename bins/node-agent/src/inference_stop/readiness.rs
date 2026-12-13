@@ -114,8 +114,14 @@ pub struct ListenerObservation {
     endpoint: SocketAddrV4,
     observed_at: u64,
     evidence: Hash,
+    listener_inode: u64,
+    pid: u32,
 }
 impl ListenerObservation {
+    pub(super) fn same_listener(&self, other: &Self) -> bool {
+        self.participant == other.participant && self.endpoint == other.endpoint
+            && self.listener_inode == other.listener_inode && self.pid == other.pid
+    }
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
     pub fn observed_at(&self) -> u64 { self.observed_at }
     pub fn evidence(&self) -> Hash { self.evidence }
@@ -168,7 +174,7 @@ pub(super) fn observe(participant: Participant, child: &mut Child, runtime: Runt
     h.update(endpoint.ip().octets());
     h.update(endpoint.port().to_be_bytes());
     h.update(now.to_be_bytes());
-    Ok(ListenerObservation { participant, endpoint, observed_at: now, evidence: h.finalize().into() })
+    Ok(ListenerObservation { participant, endpoint, observed_at: now, evidence: h.finalize().into(), listener_inode: inode, pid })
 }
 
 #[cfg(test)]

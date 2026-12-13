@@ -21,6 +21,7 @@ pub enum Error {
     Binding, Busy, Clock, Recovery, LaunchUncertain,
     Store(absence_store::Error), Cleanup(cleanup::Error), Stop(super::Error),
     Launch(linux_launch::Error), Child(std::io::Error), Readiness(readiness::Error),
+    Probe(super::rpc_probe::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +212,24 @@ impl Worker {
         Ok(observation)
     }
 
+    /// Probe the pinned RPC 11.0.0 profile using only HELLO and DEVICE_COUNT.
+    /// Must precede the one-shot inference relay: the upstream server serves
+    /// one connection at a time. No generic RPC command interface.
+    pub async fn probe_rpc(&mut self, participant: Participant, endpoint: std::net::SocketAddrV4,
+        now: u64, expected_devices: u32,
+    ) -> Result<super::rpc_probe::ProbeReceipt, Error> {
+        let start = tokio::time::Instant::now();
+        let before = self.observe_rpc_listener(participant, endpoint, now)?;
+        let remaining = participant.expires_at.checked_sub(now).ok_or(Error::Binding)?;
+        let reply = super::rpc_probe::probe(endpoint, remaining, expected_devices).await
+            .map_err(Error::Probe)?;
+        let elapsed = u64::try_from(start.elapsed().as_millis()).map_err(|_| Error::Clock)?;
+        let after_now = now.checked_add(elapsed).ok_or(Error::Clock)?;
+        let after = self.observe_rpc_listener(participant, endpoint, after_now)?;
+        if !before.same_listener(&after) { return Err(Error::Binding); }
+        Ok(super::rpc_probe::ProbeReceipt::new(participant, before, after, reply))
+    }
+
     /// A trusted local protocol adapter must independently verify the
     /// exact RPC revision and readiness of the data plane. It must not
     /// use a TLS handshake or listener observation as the protocol proof.
@@ -375,6 +394,22 @@ impl Worker {
         };
         client.send_inference_ready(socket, route, scope, evidence, timeout_ms.min(remaining))
             .await.map_err(|e| Error::Stop(super::Error::Wire(e)))
+    }
+
+    /// Readiness publication using a positive, recent pinned-profile probe.
+    /// Runtime revision and data-plane evidence still come from independent
+    /// reviewed build/transport authorities; device count is not placement.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_probed_ready(
+        &mut self, scope: Scope, participant: Participant, receipt: super::rpc_probe::ProbeReceipt,
+        now: u64, runtime_revision: Hash, data_ready_evidence: Option<Hash>,
+        client: &Client, socket: TcpStream, route: Route, timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let current = self.observe_rpc_listener(participant, receipt.endpoint(), now)?;
+        if !receipt.matches(participant, &current, now) { return Err(Error::Binding); }
+        self.publish_ready(scope, participant, receipt.endpoint(), now, runtime_revision,
+            super::rpc_probe::protocol_revision(), receipt.evidence(), data_ready_evidence,
+            client, socket, route, timeout_ms).await
     }
 
     pub async fn publish_absence(&mut self, scope: Scope, participant: Participant,
