@@ -201,7 +201,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         let transport = self.transport.as_mut().ok_or(Error::State)?;
         process.revalidate_pinned_auth(self.pool, transport, now, decoder, &mut self.host)?;
         if transport.phase() != codex::Phase::ThreadReady || !transport.history_ready()
-            || transport.approval_unresolved() || transport.terminal().is_some() {
+            || transport.pending().is_some() || transport.approval_unresolved() || transport.terminal().is_some() {
             return Err(Error::State);
         }
         let proof = transport.verified_native(self.pool, now, &self.account,
