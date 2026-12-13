@@ -5,6 +5,8 @@ mod backup_manifest;
 mod backup_rotation;
 mod catalog;
 mod cas_metadata;
+mod physical_cas;
+mod cas_retention;
 mod context_metadata;
 mod node_metadata;
 mod delegation_metadata;
@@ -67,6 +69,8 @@ pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemD
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
+pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
+pub use cas_retention::{CasQuotaDraft,CasVolumeQuota,CasQuotaStatus,CasRetirementCandidate,CasRetirementReceipt,CasOrphanCandidate,CasCleanupPreview,CasOrphanMark,CasOrphanState,CasOrphanStatus,CAS_ORPHAN_GRACE_MS};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
 pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
@@ -109,6 +113,11 @@ pub enum StoreError {
     UnsupportedSchema(i64),
     InvalidScope,
     CasTransition,
+    CasLimit,
+    CasCancelled,
+    CasContentMismatch,
+    CasBlobMissing,
+    CasMetadataCommitUnknown,
     ContextTransition,
     NodeTransition,
     DelegationTransition,
@@ -181,6 +190,11 @@ impl fmt::Display for StoreError {
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
+            Self::CasLimit => f.write_str("CAS byte or entry limit exceeded"),
+            Self::CasCancelled => f.write_str("CAS import cancelled"),
+            Self::CasContentMismatch => f.write_str("CAS content length or digest mismatch"),
+            Self::CasBlobMissing => f.write_str("CAS physical blob missing"),
+            Self::CasMetadataCommitUnknown => f.write_str("CAS bytes published; metadata commit not confirmed; inspect before retry"),
             Self::ContextTransition => f.write_str("context metadata transition unavailable"),
             Self::NodeTransition => f.write_str("node resource metadata transition unavailable"),
             Self::DelegationTransition => f.write_str("delegation metadata transition unavailable"),

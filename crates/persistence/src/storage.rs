@@ -128,7 +128,7 @@ fn check_linux_regular(meta: &fs::Metadata, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(super) fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     reject_link(&meta)?;
     if !meta.is_dir() {
@@ -155,7 +155,7 @@ fn private_staging(dir: &Path) -> Result<()> {
     }
     private_directory(dir)
 }
-fn regular_if_exists(path: &Path) -> Result<bool> {
+pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             reject_link(&meta)?;
@@ -239,13 +239,13 @@ fn require_no_companions(path: &Path) -> Result<()> {
 // guarantee against a malicious same-UID writer. Hash only the initial length;
 // a growing input cannot keep the reader alive indefinitely.
 #[derive(Debug, PartialEq, Eq)]
-struct SourceStamp {
+pub(super) struct SourceStamp {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
 }
-fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
+pub(super) fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
     reject_link(meta)?;
     if !meta.is_file() {
         return Err(StoreError::UnsafePath);
@@ -310,7 +310,7 @@ fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
 
 /// The file is already published at this point. Do not retry by replacing it
 /// or report that the operation was rolled back if the directory sync fails.
-fn sync_published_parent(parent: &Path) -> Result<()> {
+pub(super) fn sync_published_parent(parent: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     File::open(parent)
         .and_then(|directory| directory.sync_all())
@@ -321,6 +321,7 @@ fn sync_published_parent(parent: &Path) -> Result<()> {
 }
 
 fn ensure_new_db(dir: &Path) -> Result<()> {
+    if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
     if validate_db_files(dir)? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
@@ -704,7 +705,7 @@ pub struct Instance {
     // Drop the pool before releasing the process lease. Prefer explicit close().
     pub(crate) pool: SqlitePool,
     _lease: Lease,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
 }
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.
@@ -932,7 +933,8 @@ impl Instance {
             let version: i64 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&mut *tx)
                 .await?;
-            let report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            let mut report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            report.fixture_blocked |= crate::physical_cas::cas_layout_present(dir)?;
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(report)
@@ -953,6 +955,9 @@ impl Instance {
         // Use the same nonblocking lease in the destination directory: a
         // restore or another cooperating writer cannot race publication.
         let _destination_lease = lease(parent)?;
+        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(parent)? {
+            return Err(StoreError::HistorySnapshotBlocked);
+        }
         prepare_snapshot(&self.pool, destination, false)
             .await?
             .publish(destination)
@@ -1135,6 +1140,7 @@ pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
         return Err(StoreError::UnsafePath);
     }
     let _source_lease = lease(source_parent)?;
+    if crate::physical_cas::cas_layout_present(source_parent)? { return Err(StoreError::HistorySnapshotBlocked); }
     if !regular_if_exists(source)? {
         return Err(StoreError::MissingDatabase);
     }
