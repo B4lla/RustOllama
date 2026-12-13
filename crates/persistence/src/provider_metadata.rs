@@ -43,6 +43,10 @@ pub struct UsageDraft {pub metric:UsageMetric,pub observation:TokenObservation,p
 pub struct UsageRecord {pub sequence:u64,pub metric:UsageMetric,pub observation:TokenObservation,pub recorded_ms:u64}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct UsagePage {pub records:Vec<UsageRecord>,pub next:Option<u64>}
+fn native_reference(hash:[u8;32])->Result<String>{
+    if !valid_hash(&hash){return Err(StoreError::ProviderTransition);}
+    Ok(format!("native-{}",hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")))
+}
 fn valid_key(k:&ProviderAccountKey)->bool {valid_id(&k.id)&&k.epoch>0}
 fn next(current:i64,expected:u64)->Result<i64> {if current!=int(expected)? {return Err(StoreError::ProviderTransition);}current.checked_add(1).ok_or(StoreError::IntegerRange)}
 impl Instance {
@@ -50,7 +54,7 @@ impl Instance {
     /// Only opaque vault reference, never a secret; no provider contact.
     pub async fn record_provider_account(&mut self,uid:u32,d:&ProviderAccountDraft,expected_epoch:u64,now:u64)->Result<ProviderAccountKey> {
         let local=d.provider==ProviderKind::Local;
-        if !valid_id(&d.id)||local!=(d.billing==BillingKind::Local)||local!=d.vault_ref.is_none()||d.vault_ref.as_deref().is_some_and(|r|!valid_id(r)) {return Err(StoreError::ProviderTransition);}
+        if !valid_id(&d.id)||local!=(d.billing==BillingKind::Local)||local!=d.vault_ref.is_none()||d.vault_ref.as_deref().is_some_and(|r|!valid_id(r)||r.starts_with("native-")) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(epoch),0) FROM provider_account_epoch WHERE owner_id=? AND account_id=?").bind(&owner).bind(&d.id).fetch_one(&mut *tx).await?;
@@ -58,6 +62,47 @@ impl Instance {
         sqlx::query("INSERT INTO provider_account_epoch(owner_id,account_id,epoch,provider,billing_kind,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
             .bind(&owner).bind(&d.id).bind(epoch).bind(d.provider.as_str()).bind(d.billing.as_str()).bind(d.vault_ref.as_deref()).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;Ok(ProviderAccountKey{id:d.id.clone(),epoch:uint(epoch)?})
+    }
+    /// Persist an independently reviewed native subscription account identity.
+    /// The digest is an opaque non-secret host binding, not a credential.
+    /// An exact retry is allowed only at the expected successor epoch, and
+    /// a previously revoked native identity cannot be silently reactivated.
+    pub async fn record_native_provider_account(&mut self,uid:u32,id:&str,provider:ProviderKind,
+        expected_epoch:u64,proof:[u8;32],now:u64)->Result<ProviderAccountKey>{
+        if !valid_id(id)||!matches!(provider,ProviderKind::Codex|ProviderKind::Claude){
+            return Err(StoreError::ProviderTransition);
+        }
+        let reference=native_reference(proof)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(epoch),0) FROM provider_account_epoch WHERE owner_id=? AND account_id=?")
+            .bind(&owner).bind(id).fetch_one(&mut *tx).await?;
+        let target=expected_epoch.checked_add(1).ok_or(StoreError::IntegerRange)?;
+        if current==int(target)?{
+            let exact:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=? AND provider=? AND billing_kind='subscription' AND credential_ref=? AND revoked_ms IS NULL AND bound_ms<=?)")
+                .bind(&owner).bind(id).bind(current).bind(provider.as_str()).bind(&reference).bind(int(now)?).fetch_one(&mut *tx).await?;
+            if exact!=1{return Err(StoreError::ProviderTransition);}
+        }else{
+            let epoch=next(current,expected_epoch)?;
+            let reused:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch WHERE owner_id=? AND (credential_ref=? OR (account_id=? AND provider<>?)))")
+                .bind(&owner).bind(&reference).bind(id).bind(provider.as_str()).fetch_one(&mut *tx).await?;
+            if reused!=0{return Err(StoreError::ProviderTransition);}
+            sqlx::query("INSERT INTO provider_account_epoch(owner_id,account_id,epoch,provider,billing_kind,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
+                .bind(&owner).bind(id).bind(epoch).bind(provider.as_str()).bind("subscription").bind(&reference).bind(int(now)?).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;Ok(ProviderAccountKey{id:id.into(),epoch:target})
+    }
+    /// Exact match, including revoked historical epoch for safe logout
+    /// reconciliation. Never returns the stored reference or grants access.
+    pub async fn match_native_provider_account(&self,uid:u32,k:&ProviderAccountKey,provider:ProviderKind,proof:[u8;32])->Result<Option<ProviderAccountSummary>>{
+        if !valid_key(k)||!matches!(provider,ProviderKind::Codex|ProviderKind::Claude){return Err(StoreError::ProviderTransition);}
+        let reference=native_reference(proof)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let row:Option<(i64,Option<i64>)>=sqlx::query_as("SELECT bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=? AND account_id=? AND epoch=? AND provider=? AND billing_kind='subscription' AND credential_ref=?")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(provider.as_str()).bind(reference).fetch_optional(&mut *tx).await?;
+        let result=row.map(|(bound,revoked)|Ok::<_,StoreError>(ProviderAccountSummary{key:k.clone(),provider,billing:BillingKind::Subscription,bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?})).transpose()?;
+        tx.commit().await?;Ok(result)
     }
     pub async fn revoke_provider_account(&mut self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<()> {
         if !valid_key(k) {return Err(StoreError::ProviderTransition);}
