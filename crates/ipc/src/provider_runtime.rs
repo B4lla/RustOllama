@@ -19,6 +19,9 @@ pub enum Phase{Unknown=0,Ready=1,Running=2,Terminal=3}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
+#[repr(i32)]
+pub enum Outcome{Unknown=0,Completed=1,Interrupted=2,Failed=3,Uncertain=4}
 #[derive(Clone,PartialEq,prost::Message)]
 pub struct Request{
     #[prost(uint32,tag="1")]pub version:u32,
@@ -57,6 +60,7 @@ pub struct Reply{
     #[prost(message,optional,tag="19")]pub response:Option<ResponseChunk>,
     #[prost(string,tag="20")]pub pending_message_id:String,
     #[prost(uint64,tag="21")]pub pending_message_sequence:u64,
+    #[prost(enumeration="Outcome",tag="22")]pub outcome:i32,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
@@ -131,12 +135,14 @@ pub fn validate_reply(sequence:u64,r:&Reply)->Result<(),ControlError>{
             &&r.allowed.is_empty()&&r.pending==0&&r.account.is_empty()&&r.account_epoch==0
             &&r.observed_ms==0&&r.expires_ms==0&&r.snapshot==0&&r.message_count==0
             &&r.omitted_completed==0&&r.window_count==0&&r.usage.is_none()&&r.response.is_none()
-            &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0=>Ok(()),
+            &&r.pending_message_id.is_empty()&&r.pending_message_sequence==0&&r.outcome==0=>Ok(()),
         Code::Ok=>{
             SessionId::parse(&r.session).map_err(|_|ControlError::Invalid)?;
             RunId::parse(&r.run).map_err(|_|ControlError::Invalid)?;
             JobId::parse(&r.account).map_err(|_|ControlError::Invalid)?;
             let p=Phase::try_from(r.phase).map_err(|_|ControlError::Invalid)?;
+            let outcome=Outcome::try_from(r.outcome).map_err(|_|invalid)?;
+            if (p==Phase::Terminal)!=(outcome!=Outcome::Unknown){return Err(invalid);}
             if p==Phase::Unknown||r.revision==0||r.account_epoch==0||r.expires_ms<=r.observed_ms
                 ||r.allowed.len()>2{return Err(invalid);}
             let fits=|a:i32|match Action::try_from(a){
@@ -192,9 +198,88 @@ pub fn validate_exchange(q:&Request,r:&Reply)->Result<(),ControlError>{
             &&r.response.as_ref().is_some_and(|c|c.index==q.index&&c.offset==q.offset),
         Operation::Propose if q.action==Action::SendSavedText as i32=>r.usage.is_none()&&r.response.is_none()
             &&r.pending==q.action&&r.pending_message_id==q.message_id&&r.pending_message_sequence==q.message_sequence,
+        Operation::Propose=>r.usage.is_none()&&r.response.is_none()&&r.pending==q.action,
+        Operation::Withdraw=>r.usage.is_none()&&r.response.is_none()&&r.pending==0,
         _=>r.usage.is_none()&&r.response.is_none(),
     };
     if !ok{return Err(ControlError::Invalid);}Ok(())
+}
+/// Client-side immutable snapshot descriptor. Pages must share the exact
+/// logical identity, account epoch and content revision, including terminal
+/// outcome. Control revisions may change independently of content.
+#[derive(Clone,PartialEq,Eq)]
+pub struct Snapshot {
+    pub session:String,pub run:String,pub account:String,pub account_epoch:u64,
+    pub revision:u64,pub message_count:u32,pub omitted_completed:u32,
+    pub window_count:u32,pub phase:Phase,pub outcome:Outcome,
+}
+impl Snapshot{
+    pub fn from_status(r:&Reply)->Result<Self,ControlError>{
+        validate_reply(r.sequence,r)?;
+        if r.code!=Code::Ok as i32||r.usage.is_some()||r.response.is_some(){
+            return Err(ControlError::Invalid);
+        }
+        Self::from_reply(r)
+    }
+    fn from_reply(r:&Reply)->Result<Self,ControlError>{
+        if r.code!=Code::Ok as i32{return Err(ControlError::Invalid);}
+        Ok(Self{session:r.session.clone(),run:r.run.clone(),account:r.account.clone(),
+            account_epoch:r.account_epoch,revision:r.snapshot,message_count:r.message_count,
+            omitted_completed:r.omitted_completed,window_count:r.window_count,
+            phase:Phase::try_from(r.phase).map_err(|_|ControlError::Invalid)?,
+            outcome:Outcome::try_from(r.outcome).map_err(|_|ControlError::Invalid)?})
+    }
+    pub fn matches(&self,r:&Reply)->Result<(),ControlError>{
+        validate_reply(r.sequence,r)?;
+        if Self::from_reply(r)?!=*self{return Err(ControlError::Invalid);}Ok(())
+    }
+    pub fn usage_request(&self,sequence:u64,index:u32)->Request{
+        Request{version:VERSION,sequence,operation:Operation::ReadUsage as i32,
+            session:self.session.clone(),run:self.run.clone(),snapshot:self.revision,index,..Default::default()}
+    }
+    pub fn response_request(&self,sequence:u64,index:u32,offset:u32)->Request{
+        Request{version:VERSION,sequence,operation:Operation::ReadResponse as i32,
+            session:self.session.clone(),run:self.run.clone(),snapshot:self.revision,index,offset,..Default::default()}
+    }
+}
+/// Reconstruct one complete snapshot of an assistant item (which may
+/// itself be a progressive preview). No partial body is returned on drift.
+pub struct ResponseAssembler{
+    snapshot:Snapshot,index:u32,id:Option<String>,total:Option<u32>,
+    complete:bool,body:String,
+}
+pub struct ResponseItem{pub id:String,pub text:String,pub complete:bool}
+impl ResponseAssembler{
+    pub fn new(snapshot:Snapshot,index:u32)->Result<Self,ControlError>{
+        if index>=snapshot.message_count{return Err(ControlError::Invalid);}
+        Ok(Self{snapshot,index,id:None,total:None,complete:false,body:String::new()})
+    }
+    pub fn request(&self,sequence:u64)->Result<Request,ControlError>{
+        if self.total.is_some_and(|t|t as usize==self.body.len()){
+            return Err(ControlError::Invalid);
+        }
+        Ok(self.snapshot.response_request(sequence,self.index,self.body.len() as u32))
+    }
+    pub fn push(&mut self,request:&Request,reply:&Reply)->Result<bool,ControlError>{
+        validate_exchange(request,reply)?;
+        self.snapshot.matches(reply)?;
+        let c=reply.response.as_ref().ok_or(ControlError::Invalid)?;
+        if c.index!=self.index||c.offset as usize!=self.body.len(){return Err(ControlError::Invalid);}
+        if let Some(id)=&self.id{
+            if id!=&c.id||self.total!=Some(c.total_bytes)||self.complete!=c.complete
+                ||self.total.is_some_and(|t|t as usize==self.body.len()){
+                return Err(ControlError::Invalid);
+            }
+        }else{
+            self.id=Some(c.id.clone());self.total=Some(c.total_bytes);self.complete=c.complete;
+        }
+        self.body.push_str(&c.text);
+        Ok(self.body.len()==c.total_bytes as usize)
+    }
+    pub fn finish(self)->Result<ResponseItem,ControlError>{
+        if self.total.is_none_or(|t|t as usize!=self.body.len()){return Err(ControlError::Invalid);}
+        Ok(ResponseItem{id:self.id.ok_or(ControlError::Invalid)?,text:self.body,complete:self.complete})
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -206,5 +291,31 @@ mod tests{
         r.operation=Operation::Propose as i32;r.action=Action::Interrupt as i32;
         assert!(validate_request(&r).is_err());r.revision=1;assert!(validate_request(&r).is_ok());
         r.run.clear();assert!(validate_request(&r).is_err());
+    }
+    #[test]fn send_requires_a_saved_message_not_plaintext(){
+        let mut r=Request{version:VERSION,sequence:1,operation:Operation::Propose as i32,
+            session:"session".into(),run:"run".into(),revision:2,action:Action::SendSavedText as i32,
+            ..Default::default()};
+        assert!(validate_request(&r).is_err());r.message_id="message".into();r.message_sequence=3;
+        assert!(validate_request(&r).is_ok());r.operation=Operation::Withdraw as i32;
+        assert!(validate_request(&r).is_err());
+    }
+    #[test]fn response_pages_cannot_cross_snapshots_or_accounts()->Result<(),ControlError>{
+        let mut status=Reply{version:VERSION,sequence:1,code:Code::Ok as i32,session:"session".into(),
+            run:"run".into(),revision:2,phase:Phase::Running as i32,account:"account".into(),account_epoch:1,
+            observed_ms:10,expires_ms:20,snapshot:4,message_count:1,..Default::default()};
+        let snapshot=Snapshot::from_status(&status)?;
+        let mut assembly=ResponseAssembler::new(snapshot,0)?;
+        let request=assembly.request(2)?;
+        status.sequence=2;status.response=Some(ResponseChunk{index:0,id:"message".into(),
+            offset:0,total_bytes:3,text:"é".into(),complete:false});
+        assert!(!assembly.push(&request,&status)?);
+        let request=assembly.request(3)?;
+        status.sequence=3;status.response=Some(ResponseChunk{index:0,id:"message".into(),
+            offset:2,total_bytes:3,text:"x".into(),complete:false});
+        status.snapshot=5;assert!(assembly.push(&request,&status).is_err());
+        status.snapshot=4;status.account_epoch=2;assert!(assembly.push(&request,&status).is_err());
+        status.account_epoch=1;assert!(assembly.push(&request,&status)?);
+        let item=assembly.finish()?;assert_eq!(item.text,"éx");assert!(!item.complete);Ok(())
     }
 }

@@ -36,3 +36,37 @@ be requested after a broker denial. Publication uncertainty is latched
 as Reconcile, and the IPC status cannot advertise a published epoch
 until the controller reaches Published. The same anchored broker must
 be supplied by the owning host; this is not proof of actual OAuth.
+
+## Reviewed response and usage pages
+Runtime status includes a content snapshot revision separate from the
+control revision, response item count, omitted completed items, quota
+window count and native terminal outcome. Only the authenticated live
+owner samples it, and response publication requires exact F01 turn
+receipt persistence/readback. Each response page contains at most 1024
+UTF-8 bytes from one sanitized item, with exact ID, offset, total length
+and native item completion. Consumers replace the previous preview,
+not append raw deltas. Usage pages expose the existing reported/unknown/
+not-applicable counts (including measured zero), thread cumulative and
+last-call counters, model context maximum and one quota window per
+page; no occupied-context or billed-token estimate is inferred. The
+snapshot expires no later than its quota, lease and authorization.
+Client helpers reassemble one item or usage view, reject mixed snapshots,
+account epochs, duplicate windows, mismatched lengths and invalid
+UTF-8 offsets. They do not retry automatically. Existing 4 KiB frame
+limit is preserved.
+
+## Saved text intent
+SendSavedText proposes only an exact canonical message ID and sequence
+in the bound session/run. It is not a request carrying a raw prompt,
+attachment, arbitrary path or RPC. After independently approving the
+intent, the host prepares a fresh saved-message review and must display
+and separately confirm its exact full text and destination. The
+confirmation defaults to deny. The intent deadline also bounds the
+content review and physical write. Unknown quota is not zero, and known
+quota denial or unresolved native effects prevent sending. Attachments
+remain a separate explicit reviewed route.
+
+These are server/client building blocks. The actual graphical UI and
+physical owner launcher still need wiring. The wire is an unreleased
+development contract; existing consumers must be updated together. No
+socket, provider request, compilation or test execution was performed.

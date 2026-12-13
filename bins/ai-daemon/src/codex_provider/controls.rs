@@ -9,6 +9,7 @@ struct Stamp{
     route:TextRoute,
     turn:Option<pg::codex::NativeTurnRef>,
     phase:wire::Phase,
+    outcome:wire::Outcome,
     allowed:Vec<wire::Action>,
 }
 impl Stamp{
@@ -19,7 +20,14 @@ impl Stamp{
         if phase==wire::Phase::Ready&&live.refresh_available{allowed.push(wire::Action::RefreshQuota);}
         if phase==wire::Phase::Running&&live.interrupt_available{allowed.push(wire::Action::Interrupt);}
         if phase==wire::Phase::Ready&&prompt_allowed(live){allowed.push(wire::Action::SendSavedText);}
-        Self{route:live.route().clone(),turn:live.native_turn().cloned(),phase,allowed}
+        let outcome=match live.receipt().and_then(|r|r.terminal()).map(|(o,_)|o){
+            Some(pg::codex::Outcome::Completed)=>wire::Outcome::Completed,
+            Some(pg::codex::Outcome::Interrupted)=>wire::Outcome::Interrupted,
+            Some(pg::codex::Outcome::Failed)=>wire::Outcome::Failed,
+            Some(pg::codex::Outcome::Unknown)=>wire::Outcome::Uncertain,
+            None=>wire::Outcome::Unknown,
+        };
+        Self{route:live.route().clone(),turn:live.native_turn().cloned(),phase,outcome,allowed}
     }
 }
 #[derive(Clone,PartialEq,Eq)]
@@ -199,7 +207,8 @@ impl Endpoint{
             snapshot:self.snapshot,message_count:s.payload.messages.len() as u32,
             omitted_completed:s.payload.omitted,window_count:s.payload.windows.len() as u32,usage,response,
             pending_message_id:self.pending.as_ref().and_then(Intent::message).map_or_else(String::new,|(id,_)|id.as_str().into()),
-            pending_message_sequence:self.pending.as_ref().and_then(Intent::message).map_or(0,|(_,n)|n)})
+            pending_message_sequence:self.pending.as_ref().and_then(Intent::message).map_or(0,|(_,n)|n),
+            outcome:s.stamp.outcome as i32})
     }
     pub fn dispatch(&mut self,uid:u32,r:wire::Request,now:u64)->wire::Reply{
         match self.request(uid,&r,now){

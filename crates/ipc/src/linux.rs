@@ -338,3 +338,45 @@ pub async fn provider_runtime_request(dir:&Path,request:crate::provider_runtime:
         crate::provider_runtime::validate_exchange(&request,&reply)?;Ok(reply)
     }).await.map_err(|_|ControlError::Timeout)?
 }
+
+/// Fetch one immutable progressive response item, not an unbounded stream.
+/// The caller may refresh the status explicitly if this snapshot changes.
+/// All exchanges use the existing authenticated request path.
+pub async fn provider_runtime_response(dir:&Path,snapshot:crate::provider_runtime::Snapshot,
+    index:u32,sequence:&mut u64)->Result<crate::provider_runtime::ResponseItem,ControlError>{
+    let mut assembly=crate::provider_runtime::ResponseAssembler::new(snapshot,index)?;
+    // A 64 KiB item needs at most 65 UTF-8-aligned 1024-byte chunks.
+    for _ in 0..66{
+        *sequence=sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        let request=assembly.request(*sequence)?;
+        let reply=provider_runtime_request(dir,request.clone()).await?;
+        if assembly.push(&request,&reply)?{return assembly.finish();}
+    }
+    Err(ControlError::Invalid)
+}
+/// Fetch the token summary and up to sixteen windows from one snapshot.
+/// Refuse mixed payloads and duplicate buckets even if the server replies
+/// with a matching snapshot number.
+pub async fn provider_runtime_usage(dir:&Path,snapshot:&crate::provider_runtime::Snapshot,
+    sequence:&mut u64)->Result<Vec<crate::provider_runtime::UsagePage>,ControlError>{
+    let mut pages:Vec<crate::provider_runtime::UsagePage>=Vec::new();
+    if snapshot.window_count>crate::provider_runtime::MAX_WINDOWS{return Err(ControlError::Invalid);}
+    for index in 0..snapshot.window_count.max(1){
+        *sequence=sequence.checked_add(1).ok_or(ControlError::Invalid)?;
+        let reply=provider_runtime_request(dir,snapshot.usage_request(*sequence,index)).await?;
+        snapshot.matches(&reply)?;
+        let page=reply.usage.ok_or(ControlError::Invalid)?;
+        if let Some(first)=pages.first(){
+            if first.tokens!=page.tokens||first.model!=page.model
+                ||first.quota_observed_ms!=page.quota_observed_ms
+                ||first.quota_expires_ms!=page.quota_expires_ms
+                ||first.ordinary_usage_allowed!=page.ordinary_usage_allowed
+                ||pages.iter().any(|p|p.window.as_ref().zip(page.window.as_ref())
+                    .is_some_and(|(a,b)|a.bucket==b.bucket)){
+                return Err(ControlError::Invalid);
+            }
+        }
+        pages.push(page);
+    }
+    Ok(pages)
+}
