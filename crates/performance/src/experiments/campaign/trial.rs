@@ -16,6 +16,14 @@ use std::collections::BTreeSet;
 
 pub mod evidence;
 
+/// Fresh, independently authorized inputs for a stored poll. The host must
+/// reload these after asynchronous evidence I/O, not replay the prior snapshot.
+pub struct PollSnapshot {
+    pub catalog: Catalog,
+    pub settings: Settings,
+    pub manifest: Manifest,
+}
+
 const MAX_RECORD_BYTES: usize = 32 * 1024;
 const MAX_RECOVERY: usize = 512;
 /// Explicit per-scope history bound. Never automatically delete evidence.
@@ -958,12 +966,15 @@ impl<A: Adapter> Supervisor<A> {
         max_age: u64,
     ) -> Result<bool, Error> {
         self.poll_inner(ledger, catalog, settings, current, authority,
-            None::<&mut evidence::Legacy>, &mut || now, max_age).await
+            None::<&mut evidence::Legacy>, &mut || now, max_age,
+            None::<&mut fn() -> Option<PollSnapshot>>).await
     }
 
     /// Explicit asynchronous CAS path. Authority still authenticates physical
     /// completion/cleanup; the sink must persist and read back canonical bytes
     /// before the SQL Finished transition or accounting release.
+    /// This compatibility path is for immutable input snapshots only. Hosts
+    /// with revocable settings or cancellation must use poll_stored_refreshed.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_stored(
         &mut self,
@@ -977,11 +988,29 @@ impl<A: Adapter> Supervisor<A> {
         max_age: u64,
     ) -> Result<bool, Error> {
         self.poll_inner(ledger, catalog, settings, current, authority,
-            Some(store), clock, max_age).await
+            Some(store), clock, max_age, None::<&mut fn() -> Option<PollSnapshot>>).await
+    }
+
+    /// Stored poll with an explicit post-I/O authorization boundary.
+    /// The host supplies fresh catalog/settings/manifest (or None if revoked,
+    /// cancelled or unavailable). Never drops an in-flight durable CAS write.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_stored_refreshed(
+        &mut self,
+        ledger: &mut planning::Ledger,
+        initial: &PollSnapshot,
+        authority: &mut impl Authority,
+        store: &mut impl evidence::Store,
+        clock: &mut impl FnMut() -> u64,
+        max_age: u64,
+        refresh: &mut impl FnMut() -> Option<PollSnapshot>,
+    ) -> Result<bool, Error> {
+        self.poll_inner(ledger, &initial.catalog, &initial.settings, initial.manifest,
+            authority, Some(store), clock, max_age, Some(refresh)).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn poll_inner<S: evidence::Store>(
+    async fn poll_inner<S: evidence::Store, F: FnMut() -> Option<PollSnapshot>>(
         &mut self,
         ledger: &mut planning::Ledger,
         catalog: &Catalog,
@@ -991,6 +1020,7 @@ impl<A: Adapter> Supervisor<A> {
         store: Option<&mut S>,
         clock: &mut impl FnMut() -> u64,
         max_age: u64,
+        refresh: Option<&mut F>,
     ) -> Result<bool, Error> {
         let mut now = clock();
         if self.uncertain {
@@ -1088,9 +1118,26 @@ impl<A: Adapter> Supervisor<A> {
                     self.uncertain = true;
                     let stored = store.persist(&object).await;
                     self.uncertain = false;
+                    // Read a fresh host snapshot after the await. A removed
+                    // review, unavailable catalog or stop signal must not
+                    // publish Finished just because the bytes reached CAS.
+                    let refreshed = match refresh {
+                        Some(refresh) if stored => match refresh() {
+                            Some(snapshot) => Some(snapshot),
+                            None => {
+                                self.stop().await?;
+                                return Err(Error::Unauthorized);
+                            }
+                        },
+                        _ => None,
+                    };
                     let after = clock();
+                    let live = match refreshed.as_ref() {
+                        Some(s) => self.live(&s.catalog, &s.settings, s.manifest, after, max_age),
+                        None => self.live(catalog, settings, current, after, max_age),
+                    };
                     if !stored || after < now || after >= r.plan.deadline
-                        || self.live(catalog, settings, current, after, max_age).is_err()
+                        || live.is_err()
                         || !authority.global_ready(self.journal.boot, self.pool_snapshot)
                         || !authority.authorize(&r.plan, r.plan.route()?, r.reservation)
                         || authority.verify_finished_for_storage(&r, t, &raw, digest) != Some(cleanup)

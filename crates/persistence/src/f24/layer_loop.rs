@@ -1,8 +1,8 @@
 //! Instance-bound, explicit Linux trial orchestration for a trusted host.
 //! Owns the paired F24 supervisor/F20 recovery handle, never a new ledger.
  //! No task spawning, automatic startup, IPC, or physical authority.
-use super::{Bound, Project, trial, runner, integration, Digest};
-use ai_performance::{experiments::campaign::{Kind, Manifest, adapter::{Adapter, Ticket}}, planning};
+use super::{Bound, Project, trial, runner, Digest};
+use ai_performance::{experiments::campaign::{Kind, adapter::{Adapter, Ticket}}, planning};
 use ai_runtime_llamacpp::{
     f24_receipts::joint::{
         Error as JointError, adapter::{LayerAdapter, Recovery, store::{StoreHost,
@@ -54,11 +54,7 @@ impl Timing {
 
 /// Caller obtains a fresh authoritative catalog/settings/manifest snapshot
 /// on each tick. No persisted review is silently treated as a live permit.
-pub struct Snapshot {
-    pub catalog: integration::Catalog,
-    pub settings: integration::Settings,
-    pub manifest: Manifest,
-}
+pub type Snapshot = trial::PollSnapshot;
 
 pub struct LayerTrials<'a, S: Backend, B: Adapter> {
     supervisor: Bound<'a, trial::Supervisor<Runtime<S, B>>>,
@@ -109,13 +105,20 @@ async fn poll<A: Adapter>(
     supervisor: &mut trial::Supervisor<A>, ledger: &mut planning::Ledger,
     authority: &mut impl trial::Authority, evidence: &mut impl trial::evidence::Store,
     snapshot: &mut impl FnMut() -> Option<Snapshot>, clock: &mut impl FnMut() -> u64,
-    max_age: u64, ticket: Ticket,
+    max_age: u64, ticket: Ticket, wall: Instant, cancel: &watch::Receiver<bool>,
 ) -> Result<bool, Cause> {
     let record = supervisor.active().ok_or(Cause::Binding)?;
     if running_ticket(record)? != ticket { return Err(Cause::Binding); }
     let s = snapshot().ok_or(Cause::Snapshot)?;
-    supervisor.poll_stored(ledger, &s.catalog, &s.settings, s.manifest,
-        authority, evidence, clock, max_age).await.map_err(Cause::Trial)
+    check_time(cancel, wall, clock(), record.plan.deadline)?;
+    let mut refresh = || {
+        if cancelled(cancel) || Instant::now() >= wall { return None; }
+        let fresh = snapshot()?;
+        if cancelled(cancel) || Instant::now() >= wall { return None; }
+        Some(fresh)
+    };
+    supervisor.poll_stored_refreshed(ledger, &s, authority, evidence, clock,
+        max_age, &mut refresh).await.map_err(Cause::Trial)
 }
 
 impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
@@ -148,7 +151,7 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
             loop {
                 check_time(cancel, wall, clock(), deadline)?;
                 if poll(&mut *self.supervisor, ledger, authority, evidence,
-                    snapshot, clock, timing.max_age, ticket).await? { return Ok(()); }
+                    snapshot, clock, timing.max_age, ticket, wall, cancel).await? { return Ok(()); }
                 check_time(cancel, wall, clock(), deadline)?;
                 let work = self.recovery.drive_local_io_once(ticket);
                 tokio::pin!(work);
@@ -162,7 +165,7 @@ impl<S: Backend, B: Adapter> LayerTrials<'_, S, B> {
                         _ = ticks.tick() => {
                             check_time(cancel, wall, clock(), deadline)?;
                             if poll(&mut *self.supervisor, ledger, authority, evidence,
-                                snapshot, clock, timing.max_age, ticket).await? { return Ok(()); }
+                                snapshot, clock, timing.max_age, ticket, wall, cancel).await? { return Ok(()); }
                         }
                         result = &mut work => {
                             result.map_err(Cause::Runtime)?;
