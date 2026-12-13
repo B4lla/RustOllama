@@ -3510,6 +3510,109 @@ mod trial_supervisor_tests {
         Ok(())
     }
 
+
+    #[tokio::test]
+    async fn finalize_stored_requires_exact_raw_root_and_independent_authority() -> Result<(), String> {
+        use ai_performance::experiments::campaign::{trial::evidence as ev, provenance, sqlite};
+        use std::{cell::Cell, collections::BTreeMap};
+        struct Cas {
+            raw: BTreeMap<Digest, Vec<u8>>,
+            root: Option<(Digest, Vec<u8>)>,
+            corrupt_root: bool,
+        }
+        impl ev::Reader for Cas {
+            async fn read(&mut self, scope: Digest, digest: Digest, max: usize) -> Option<Vec<u8>> {
+                if scope != d(1) { return None; }
+                self.raw.get(&digest).filter(|v| v.len() <= max).cloned()
+            }
+        }
+        impl ev::RootStore for Cas {
+            async fn persist_root(&mut self, root: &ev::Root) -> bool {
+                if root.scope() != d(1) || root.campaign() != d(90) { return false; }
+                self.root = Some((root.digest(), root.bytes().to_vec()));
+                true
+            }
+            async fn read_root(&mut self, scope: Digest, digest: Digest, max: usize) -> Option<Vec<u8>> {
+                let (id, bytes) = self.root.as_ref()?;
+                if scope != d(1) || *id != digest || bytes.len() > max { return None; }
+                let mut bytes = bytes.clone();
+                if self.corrupt_root { bytes[0] ^= 1; }
+                Some(bytes)
+            }
+        }
+        let p = pool().await?;
+        let m = manifest(Goal::Speed);
+        let c = catalog(m)?;
+        let s = settings(m, &c, i::Mode::TrialOnly)?;
+        let run = campaign(m, &c, &s)?;
+        let template = plan(&run);
+        let plans: Vec<_> = run.steps().iter().map(|step| {
+            let mut item = template.clone();
+            item.step = *step;
+            item.job = u64::from(step.sequence);
+            item
+        }).collect();
+        let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
+            .map_err(|e| format!("{e:?}"))?;
+        let mut sup = tr::Supervisor::new(j, run, Runtime { unknown: false, stopped: false },
+            d(92), d(141)).map_err(|e| format!("{e:?}"))?;
+        let mut l = pl::Ledger::new(&[pl::Pool {
+            id: 1, node: 1, kind: pl::PoolKind::HostRam, budget: 100, os_reserve: 10, margin: 10,
+        }], pl::Limits { pools: 1, demands: 4, candidates: 4, jobs: 32 })
+            .map_err(|e| format!("{e:?}"))?;
+        let mut a = Authority(true);
+        for plan in plans {
+            sup.start(&mut l, &c, &s, m, plan, &mut a, 101, 20)
+                .await.map_err(|e| format!("{e:?}"))?;
+            assert!(sup.poll(&mut l, &c, &s, m, &mut a, 101, 20)
+                .await.map_err(|e| format!("{e:?}"))?);
+        }
+        assert_eq!(sup.campaign().state(), w::State::Complete);
+        assert_eq!(l.available(1), Ok(80));
+        let raw: BTreeMap<_, _> = sup.raw().iter().map(|r| {
+            let bytes = provenance::encode_raw(r).map_err(|e| format!("{e:?}"))?;
+            Ok::<_, String>((cod::hash(&bytes), bytes))
+        }).collect::<Result<_, _>>()?;
+        for scenario in 0..5 {
+            let mut cas = Cas { raw: raw.clone(), root: None, corrupt_root: scenario == 1 };
+            if scenario == 0 { cas.raw.clear(); }
+            let reads = Cell::new(0);
+            let mut refresh = || {
+                reads.set(reads.get() + 1);
+                if scenario == 3 && reads.get() == 3 { return None; }
+                let catalog = catalog(m).ok()?;
+                let settings = settings(m, &catalog, i::Mode::TrialOnly).ok()?;
+                Some(tr::PollSnapshot { catalog, settings, manifest: m })
+            };
+            let result = sup.finalize_stored(bundle(m), d(200), &mut cas, &mut a,
+                super::Authority(scenario != 2), collection_policy(),
+                ev::Assessment::Speed { budget: budget(), policy: speed_policy() },
+                &mut || 102, &mut refresh).await;
+            match scenario {
+                0 => { assert!(matches!(result, Err(ev::FinalizeError::Trial(tr::Error::Storage)))); assert!(cas.root.is_none()); }
+                1 => assert!(matches!(result, Err(ev::FinalizeError::Integrity))),
+                2 => assert!(matches!(result, Err(ev::FinalizeError::Collection(col::Error::Unauthenticated)))),
+                3 => assert!(matches!(result, Err(ev::FinalizeError::Trial(tr::Error::Unauthorized)))),
+                _ => {
+                    let finalized = result.map_err(|e| format!("{e:?}"))?;
+                    assert_eq!(finalized.campaign(), d(90));
+                    assert_eq!(cas.root.as_ref().map(|(id, _)| *id), Some(finalized.root()));
+                    let mut journal = sqlite::Journal::open(p.clone(), m.key.scope)
+                        .await.map_err(|e| format!("{e:?}"))?;
+                    assert!(journal.entries().map_err(|e| format!("{e:?}"))?.is_empty());
+                    finalized.register(&mut journal, 102).await.map_err(|e| format!("{e:?}"))?;
+                    let entries = journal.entries().map_err(|e| format!("{e:?}"))?;
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].attempt, d(90));
+                    assert!(matches!(entries[0].decision, r::Decision::Speed { .. }));
+                    assert!(entries[0].reservation.is_none());
+                    assert!(entries[0].launch.is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn trial_supervisor_unknown_start_keeps_reservation() -> Result<(), String> {
         let p = pool().await?;

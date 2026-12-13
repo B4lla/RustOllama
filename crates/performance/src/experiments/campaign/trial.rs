@@ -742,6 +742,66 @@ impl<A: Adapter> Supervisor<A> {
         }
         codec::seal_bundle(bundle, &self.raw).map_err(|_| Error::Invalid)
     }
+
+    /// Finish the explicit campaign using SQL history, actual scoped CAS
+    /// readback and independently authenticated provenance. No historical
+    /// archive is promoted and no strategy is enabled or admitted here.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_stored<T: Authority>(
+        &self, bundle: super::collector::Bundle, provenance_id: Digest,
+        store: &mut impl evidence::RootStore, authority: &mut T,
+        verifier: impl codec::Authority, collection: super::collector::CollectionPolicy,
+        assessment: evidence::Assessment<'_>, clock: &mut impl FnMut() -> u64,
+        refresh: &mut impl FnMut() -> Option<PollSnapshot>,
+    ) -> Result<evidence::Finalized, evidence::FinalizeError> {
+        use evidence::FinalizeError as F;
+        if self.uncertain || self.active.is_some() {
+            return Err(F::Trial(Error::RecoveryRequired));
+        }
+        if self.campaign.state() != runner::State::Complete
+            || assessment.goal() != self.campaign.spec().manifest.goal
+            || bundle.manifest != self.campaign.spec().manifest
+            || !super::present(provenance_id) || collection.max_age == 0
+        {
+            return Err(F::Binding);
+        }
+        let mut last = 0;
+        // The host can return None to signal revocation or cancellation.
+        // Each read is at a safe boundary, never interrupting a durable write.
+        let mut boundary = |authority: &mut T| -> Result<u64, F> {
+            let fresh = refresh().ok_or(F::Trial(Error::Unauthorized))?;
+            let now = clock();
+            if now < last { return Err(F::Expired); }
+            self.live(&fresh.catalog, &fresh.settings, fresh.manifest, now, collection.max_age)?;
+            if !authority.global_ready(self.journal.boot, self.pool_snapshot) {
+                return Err(F::Trial(Error::Unauthorized));
+            }
+            last = now;
+            Ok(now)
+        };
+        boundary(authority)?;
+        let (sealed, bytes) = self.seal(bundle).await?;
+        let archive = self.journal.archive_stored(self.campaign.review(), store).await?;
+        if archive.boot != self.journal.boot || archive.raw != self.raw {
+            return Err(F::Integrity);
+        }
+        boundary(authority)?;
+        let root = evidence::Root::new(sealed, bytes)?;
+        if !store.persist_root(&root).await { return Err(F::Storage); }
+        let stored = store.read_root(root.scope(), root.digest(), root.bytes().len())
+            .await.ok_or(F::Storage)?;
+        if stored != root.bytes() { return Err(F::Integrity); }
+        let now = boundary(authority)?;
+        let mut verified = codec::CasVerifier::new(root.scope(), root.digest(),
+            provenance_id, stored, verifier).map_err(F::Codec)?;
+        let collected = super::collector::collect(&self.campaign, sealed, &archive.raw,
+            collection, &mut verified, now).map_err(F::Collection)?;
+        // A synchronous verifier may still observe a changed host state.
+        // Assess using the latest clock and recheck freshness in the evaluator.
+        let now = boundary(authority)?;
+        evidence::Finalized::assess(sealed, collected, assessment, now)
+    }
+
     fn ticket(r: &Record) -> Result<adapter::Ticket, Error> {
         Ok(adapter::Ticket {
             step: r.plan.step,
