@@ -558,3 +558,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 Pulse de ejecución independiente mTLS y secuencia F20 durable, comprobación local de Child/cgroup, separado de heartbeat pairing; pendiente loop concurrente de Pulse y scheduler, validación.
 
 - [x] F23 lanes concurrentes de Pulse/Stop y datos, plazo absoluto <=1 s, dispatcher Pulse en Service y persistencia F20. Pendiente scheduler F01, arranque/cleanup y pruebas físicas.
+
+- [x] F23 batch de relays de runs independientes con cancelación por run durante pump, conservación de Report concurrente y fencing global ante fallo compartido. Pendiente admisión dinámica y validación física.

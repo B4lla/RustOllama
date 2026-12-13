@@ -402,3 +402,7 @@ ALPN rustollama-inference-pulse/1, challenge aleatorio y secuencia exacta, frame
 ## Pulse concurrente con datos y Stop
 
 Worker añade lane PulseExchange capacidad uno y deadline absoluto <=1 s, run_published_relay_with_control pollea Pulse con relay y Stop prioritario. Service acepta Control::ExecutionPulse para participante de pump activo, abre listener revisado, pollea datos mientras espera Pulse y devuelve evidencia al productor local. Si un pump acaba durante intercambio, se abandona Pulse y guard sella servicio: no se reintenta ni se inventa Report de finalización. Captura/otras operaciones control pueden esperar hasta 1 s más trabajo síncrono. Pendiente scheduling de pulsos y sincronización de apertura/dial en F01, validación física. Sin compilación ni ejecución.
+
+## Relays de ejecuciones independientes
+
+Service::run_relays admite hasta ocho participantes de distintos runs, sin compartir nodo físico, fence ni grant. Durante pump, Cancel, suspensión de peer, error Pulse, caducidad de pairing o fallo de relay afectan al run correspondiente y descartan sólo sus pumps; Report completado durante Pulse se conserva y no se repollean futures completados. Errores de infraestructura/monitor/journal, cierre de lane y fallo en preparación Ready siguen sellando el servicio entero. Reports devueltos son observaciones parciales, no resultado de todos los runs; F20 conserva estado y reservas. No admisión dinámica de nuevas ejecuciones ni validación física.

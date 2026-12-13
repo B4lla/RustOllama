@@ -192,19 +192,21 @@ impl<L: StopAdapter> Service<L> {
             timeout_ms, &self.clock, &mut self.transport).await.map_err(Error::Remote)
     }
 
-    /// Bounded batch for one F20 run, with distinct workers and grants.
+    /// Bounded batch of independent F20 runs, with distinct workers and grants.
     /// Prebind all listeners before the first Ready. Readiness is committed
     /// serially under one deadline; payload pumps then run concurrently.
+    /// Runtime/peer failures cancel only their run; shared journal/monitor
+    /// failure still seals the service. Returned reports are observations,
+    /// not a success verdict; canceled runs remain visible in F20.
     /// This deliberately does not start the F20 coordinator or synthesize
     /// placement. Local sockets must have been supplied by its owner.
     pub async fn run_relays(&mut self, server: &Server, inputs: Vec<RelayInput>,
         ready_timeout_ms: u64, mut incoming: mpsc::Receiver<Control>,
     ) -> Result<Vec<Report>, Error> {
         if inputs.is_empty() || inputs.len() > MAX_BATCH_RELAYS { return Err(Error::Config); }
-        let run = inputs[0].participant.fence.run;
         for (i, input) in inputs.iter().enumerate() {
             let p = input.participant;
-            if p.fence.run != run || p.data.is_none() || inputs[..i].iter().any(|old| {
+            if p.data.is_none() || inputs[..i].iter().any(|old| {
                 old.node == input.node || old.participant.fence == p.fence
                     || old.participant.data.zip(p.data).is_some_and(|(a,b)| a.grant == b.grant)
             }) { return Err(Error::Config); }
@@ -247,6 +249,8 @@ impl<L: StopAdapter> Service<L> {
             let mut ticks = time::interval(service.period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             while !pumps.is_empty() {
+                let mut cancel_after = None;
+                let mut completed_during_pulse = None;
                 let completed = tokio::select! {
                     message = incoming.recv() => {
                         match message {
@@ -255,34 +259,39 @@ impl<L: StopAdapter> Service<L> {
                             }
                             Some(Control::Heartbeat { pending, proof }) => service.apply_heartbeat(pending, proof)?,
                             Some(Control::ExecutionPulse { participant, plan, timeout_ms, reply }) => {
-                                if !pumps.iter().any(|p| p.participant == participant) { return Err(Error::Config); }
-                                let result = {
-                                    let pulse = service.collect_execution_pulse(participant, server, plan, timeout_ms);
-                                    tokio::pin!(pulse);
-                                    tokio::select! {
-                                        biased;
-                                        result = &mut pulse => result,
-                                        _ = next_report(&mut pumps) => Err(Error::Cancelled),
+                                if !pumps.iter().any(|p| p.participant == participant) {
+                                    let _ = reply.send(Err(Error::Config));
+                                } else {
+                                    let (result, finished) = {
+                                        let pulse = service.collect_execution_pulse(participant, server, plan, timeout_ms);
+                                        tokio::pin!(pulse);
+                                        tokio::select! {
+                                            biased;
+                                            result = &mut pulse => (result, None),
+                                            report = next_report(&mut pumps) => (Err(Error::Cancelled), Some(report)),
+                                        }
+                                    };
+                                    if result.is_err() { cancel_after = Some(participant.fence.run); }
+                                    let _ = reply.send(result);
+                                    // A completed Future must never be polled again. Preserve
+                                    // its report even if a different run's pulse was interrupted.
+                                    if let Some(report) = finished {
+                                        // Leave removal to the common report path below.
+                                        completed_during_pulse = Some(report);
                                     }
-                                };
-                                match result {
-                                    Ok(evidence) => { let _ = reply.send(Ok(evidence)); }
-                                    Err(error) => { let _ = reply.send(Err(error)); return Err(Error::Cancelled); }
                                 }
                             }
                             Some(Control::Suspend { node, session }) => {
                                 service.suspend(node, session)?;
-                                if pumps.iter().any(|p| p.node == node && p.session == session) {
-                                    return Err(Error::Cancelled);
+                                // A physical worker is admitted at most once in this batch.
+                                if let Some(p) = pumps.iter().find(|p| p.node == node && p.session == session) {
+                                    cancel_after = Some(p.participant.fence.run);
                                 }
                             }
-                            Some(Control::Cancel(id)) => {
-                                service.cancel(id)?;
-                                if id == run { return Err(Error::Cancelled); }
-                            }
+                            Some(Control::Cancel(id)) => { cancel_after = Some(id); }
                             Some(Control::Shutdown) | None => return Err(Error::Cancelled),
                         }
-                        None
+                        completed_during_pulse
                     }
                     report = next_report(&mut pumps) => Some(report),
                     _ = ticks.tick() => {
@@ -296,8 +305,15 @@ impl<L: StopAdapter> Service<L> {
                         };
                         if outcome.is_none() {
                             let now = service.now()?;
+                            let mut expired = Vec::new();
                             for p in &pumps {
-                                service.registry.verified_deadline(p.node, p.session, now).map_err(Error::Pairing)?;
+                                if service.registry.verified_deadline(p.node, p.session, now).is_err()
+                                    && !expired.contains(&p.participant.fence.run)
+                                { expired.push(p.participant.fence.run); }
+                            }
+                            for id in expired {
+                                service.cancel(id)?;
+                                pumps.retain(|p| p.participant.fence.run != id);
                             }
                         }
                         outcome
@@ -308,17 +324,29 @@ impl<L: StopAdapter> Service<L> {
                     let participant = pump.participant;
                     let channel = pump.channel;
                     drop(pump);
-                    let report = result.map_err(Error::Tunnel)?;
-                    if report.fence != participant.fence || report.channel_evidence != channel {
-                        return Err(Error::Config);
+                    let id = participant.fence.run;
+                    match result {
+                        Ok(report) => {
+                            if report.fence != participant.fence || report.channel_evidence != channel {
+                                return Err(Error::Config);
+                            }
+                            let now = service.now()?;
+                            service.transport.observe_relay(&report, now).map_err(Error::Transport)?;
+                            reports.push(report);
+                            if report.end != End::Complete {
+                                service.cancel(id)?;
+                                pumps.retain(|p| p.participant.fence.run != id);
+                            }
+                        }
+                        Err(_) => {
+                            service.cancel(id)?;
+                            pumps.retain(|p| p.participant.fence.run != id);
+                        }
                     }
-                    let now = service.now()?;
-                    service.transport.observe_relay(&report, now).map_err(Error::Transport)?;
-                    reports.push(report);
-                    if report.end != End::Complete {
-                        service.cancel(run)?;
-                        return Err(Error::Cancelled);
-                    }
+                }
+                if let Some(id) = cancel_after {
+                    service.cancel(id)?;
+                    pumps.retain(|p| p.participant.fence.run != id);
                 }
             }
         }
