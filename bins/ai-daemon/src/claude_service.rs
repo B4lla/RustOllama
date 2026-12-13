@@ -20,6 +20,10 @@ use tokio::time::{Instant,MissedTickBehavior,interval};
 const TICK:Duration=Duration::from_millis(20);
 const DRAIN_LIMIT:Duration=Duration::from_secs(10);
 const AUTHORITY_BUDGET:Duration=Duration::from_millis(250);
+fn within_review_budget(before:u64,after:u64,elapsed:Duration)->bool{
+    after.checked_sub(before).is_some_and(|delta|delta<AUTHORITY_BUDGET.as_millis() as u64)
+        &&elapsed<AUTHORITY_BUDGET
+}
 pub type SharedCredentials<V> = Arc<Mutex<credentials::Service<V>>>;
 type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 
@@ -249,8 +253,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission,V:OsSto
         tokio::time::timeout(remaining,self.binding.verify(&self.inner.instance,broker,before))
             .await.map_err(|_|Error::AuthorityTimeout)?.map_err(Error::Canonical)?;
         let after=self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
-        if after<before||after-before>=AUTHORITY_BUDGET.as_millis() as u64
-            ||start.elapsed()>=AUTHORITY_BUDGET{return Err(Error::AuthorityTimeout);}
+        if !within_review_budget(before,after,start.elapsed()){return Err(Error::AuthorityTimeout);}
         Ok(())
     }
     pub async fn tick(&mut self)->Result<worker::Progress,Error>{
@@ -493,5 +496,18 @@ pub mod pinned {
         let denied=revoke.revoke().map_err(Error::Broker);
         let stopped=service.stop_admission();
         stopped.and(denied)
+    }
+}
+
+#[cfg(test)]
+mod registered_review_tests{
+    use super::*;
+    #[test]
+    fn authority_budget_requires_monotonic_clock_and_elapsed_budget(){
+        assert!(within_review_budget(10,259,Duration::from_millis(249)));
+        assert!(!within_review_budget(10,260,Duration::from_millis(249)));
+        assert!(!within_review_budget(10,11,Duration::from_millis(250)));
+        assert!(!within_review_budget(10,9,Duration::ZERO));
+        assert!(!within_review_budget(0,u64::MAX,Duration::ZERO));
     }
 }

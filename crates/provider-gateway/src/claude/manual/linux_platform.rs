@@ -5,7 +5,7 @@
 use super::{End,Handoff,ProcessRef,ReleaseProof,Review,SpawnProof,Verified};
 use super::host::Platform;
 use super::journal::{CustodyJournal,Lifecycle};
-use super::linux_cgroup::{Custody,Population};
+use super::linux_cgroup::{Custody,ParentPin,Population};
 use super::live_surface::{Clock,Phase,WriteProgress,local_panel::{Key,Panel,Painter,LocalAction,LocalResult},
     linux_pty::{Master,Pair,Size,Slave}};
 use super::native::Prepared;
@@ -47,10 +47,11 @@ pub struct LinuxPlatform<L:AtomicLauncher,C:Clock+Clone,V:Painter>{
     launcher:L,clock:C,painter:V,parent:PathBuf,size:Size,
     active:Option<Active<C>>,absence:Option<terminal::Observation>,
     released:Option<ReleaseProof>,
+    parent_pin:Option<ParentPin>,
 }
 impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> LinuxPlatform<L,C,V>{
     pub fn new(launcher:L,clock:C,painter:V,parent:PathBuf,size:Size)->Self{
-        Self{launcher,clock,painter,parent,size,active:None,absence:None,released:None}
+        Self{launcher,clock,painter,parent,size,active:None,absence:None,released:None,parent_pin:None}
     }
     fn now(&self)->u64{self.clock.now_ms().unwrap_or(u64::MAX)}
     fn live(&self,review:&Review)->Result<&Active<C>,BackendError>{
@@ -92,7 +93,16 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
     fn now_ms(&self)->u64{self.now()}
     fn attest(&mut self,prepared:&Prepared,reviewed:&Verified)->Result<Isolation,BackendError>{
         reviewed.check(self.now()).map_err(|_|BackendError::Unavailable)?;
+        // Keep the first observed parent across preview/confirmation and
+        // physical creation; replacement of the pathname cannot silently
+        // change the delegation. Independent launcher attestation remains.
+        if self.parent_pin.is_none(){
+            self.parent_pin=Some(ParentPin::open(&self.parent).map_err(|_|BackendError::Unavailable)?);
+        }
+        let pin=self.parent_pin.as_ref().ok_or(BackendError::Unavailable)?;
+        pin.revalidate().map_err(|_|BackendError::Unavailable)?;
         let result=self.launcher.attest(prepared,reviewed,&self.parent)?;
+        pin.revalidate().map_err(|_|BackendError::Unavailable)?;
         if &result.verified!=reviewed||!result.valid(){return Err(BackendError::Unavailable);}
         if let Some(a)=&self.active{
             if &a.review.verified!=reviewed||a.stop_attempted{return Err(BackendError::Unavailable);}
@@ -121,7 +131,8 @@ impl<L:AtomicLauncher,C:Clock+Clone,V:Painter> Platform for LinuxPlatform<L,C,V>
         // does not expose a child. On later failure the master is dropped.
         let (master,slave)=Pair::allocate(self.clock.clone(),self.size)
             .map_err(|_|BackendError::Unavailable)?.split();
-        let group=Custody::create(&self.parent,review,journal).map_err(|_|BackendError::UnknownEffect)?;
+        let pin=self.parent_pin.as_ref().ok_or(BackendError::Unavailable)?;
+        let group=Custody::create_pinned(pin,review,journal).map_err(|_|BackendError::UnknownEffect)?;
         self.active=Some(Active{review:review.clone(),group,proof:None,binding:None,panel:None,
             resume_attempted:false,resume_acknowledged:false,stop_attempted:false});
         // Recheck after filesystem/receipt effects, before the one launch.

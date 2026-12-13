@@ -85,3 +85,15 @@ driving the owner and enforce native deadlines independently; this is
 not an autonomous or hard real-time revocation monitor. The concrete
 native authority remains mandatory. The Codex launch gate is not used as
 a substitute for the atomic Claude launcher.
+
+## Physical parent identity before launch
+
+The Linux platform pins the actual cgroup-v2 domain parent descriptor
+before confirmation, checks its boot/device/inode and current pathname
+before and after launcher attestation, and creates the fresh child from
+the retained descriptor only. It refuses root, non-cgroup and threaded
+parents and rechecks after the durable group intent and creation. No
+existing group is adopted. This does not prove exclusive delegation or
+supply clone/exec suspension, terminal ownership or a native launcher.
+Regression tests for invalid parent paths and review-time fencing were
+written, not executed.
