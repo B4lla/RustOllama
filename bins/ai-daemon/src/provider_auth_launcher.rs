@@ -7,7 +7,7 @@ use ai_provider_gateway::{credential_broker::host,credential_vault::OsStore};
 use crate::codex_accounts::RegistryReview;
 use ai_ipc::{control::ControlError,linux::{self,Listener},provider_auth::Step};
 use ai_persistence::{Instance,ProviderAccountKey};
-use ai_provider_gateway::{Scope,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
+use ai_provider_gateway::{AccountKey,Scope,codex::{profile_journal::{Journal,AnchorStore,SelectionReview},wire_v2},
     lifecycle::process::{self,cgroup,onboarding::{Host,Prepared,Registration}}};
 use crate::{canonical_onboarding::{Login,State},provider_auth_intents::{Endpoint,Intent,Confirmation}};
 const CONFIRM_MS:u64=20_000;
@@ -76,6 +76,13 @@ impl Confirmation for Approved{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Tick{Idle,RequestHandled,Denied,EffectCompleted}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum DriveOutcome{Paused,Published(ProviderAccountKey),Aborted}
+/// Independent native registry. The reviewed result is not a GUI reply.
+pub trait RegistrationAuthority{
+    async fn stage(&mut self,registration:&Registration,now:u64)->Result<RegistryReview,process::Error>;
+    fn selection(&mut self,account:&AccountKey,scope:&Scope,now:u64)->Result<SelectionReview,process::Error>;
+}
 pub struct HostedLogin<'a,H:Host,S:AnchorStore,V:OsStore>{
     // Drop listener first so no new requests while native state is released.
     listener:Listener,endpoint:Endpoint<'a,H,S>,broker:&'a mut host::Service<V>,
@@ -85,7 +92,7 @@ impl<'a,H:Host,S:AnchorStore,V:OsStore> HostedLogin<'a,H,S,V>{
     /// executables, account attestations or authority from the client.
     /// Bind the socket under the existing exclusive instance lease before
     /// launching the native child. Failure drops only our own listener.
-    pub async fn launch(db:&'a mut Instance,prepared:Prepared,scope:Scope,
+    pub async fn launch(db:&'a Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
         group:cgroup::Group,terminal:&mut Terminal,broker:&'a mut host::Service<V>,mut clock:impl FnMut()->u64)->Result<Self,Error>{
         let dir=linux::checked_directory(db.instance_directory())?;
@@ -135,6 +142,46 @@ impl<'a,H:Host,S:AnchorStore,V:OsStore> HostedLogin<'a,H,S,V>{
             Err(crate::provider_auth_intents::Error::Rejected) if !approved=>Ok(Tick::Denied),
             Err(e)=>Err(e.into())}
     }
+    /// Product driver retains the exact leased instance, native owner and
+    /// broker on pause or error. No automatic replay.
+    pub async fn drive_product(&mut self,terminal:&mut Terminal,
+        registry:&mut impl RegistrationAuthority,max_ticks:u32,mut clock:impl FnMut()->u64)->Result<DriveOutcome,Error>{
+        if !(1..=64).contains(&max_ticks){return Err(Error::Denied);}
+        for _ in 0..max_ticks{
+            match self.state(){
+                State::Published=>return Ok(DriveOutcome::Published(self.epoch().ok_or(Error::Denied)?.clone())),
+                State::Aborted=>return Ok(DriveOutcome::Aborted),_=>{}
+            }
+            let now=clock();
+            let Some(intent)=self.endpoint.pending_at(now)? else{
+                let _=self.serve(1_000,&mut clock).await?;continue;
+            };
+            let remaining=intent.expires_ms().saturating_sub(now);
+            if remaining==0{continue;}
+            let description=format!("Account: {}\nAttempt: {}\nRevision: {}\nRequested step: {:?}",
+                intent.account(),intent.attempt(),intent.revision(),intent.step());
+            let mut approved=terminal.challenge(&description,Duration::from_millis(remaining.min(CONFIRM_MS))).await?;
+            let at=clock();
+            if at<now||at>=intent.expires_ms(){let _=self.endpoint.pending_at(at)?;continue;}
+            let selection=if approved&&intent.step()==Step::PublishAccount{
+                match registry.selection(self.endpoint.account_key(),self.endpoint.scope(),at){
+                    Ok(r)=>Some(r),Err(_)=>{approved=false;None}
+                }
+            }else{None};
+            let mut confirmation=Approved(approved.then_some(intent.clone()));
+            match self.endpoint.execute(&intent,&mut confirmation,IO_MS,&mut clock,&mut *self.broker,
+                async |r,at|registry.stage(r,at).await,selection.as_ref()).await{
+                Ok(())=>{},
+                Err(crate::provider_auth_intents::Error::Rejected) if !approved=>{},
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        match self.state(){
+            State::Published=>Ok(DriveOutcome::Published(self.epoch().ok_or(Error::Denied)?.clone())),
+            State::Aborted=>Ok(DriveOutcome::Aborted),_=>Ok(DriveOutcome::Paused)
+        }
+    }
+
 }
 #[cfg(test)]
 mod tests{

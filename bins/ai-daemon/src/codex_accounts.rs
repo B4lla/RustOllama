@@ -72,7 +72,7 @@ fn evidence(r:&Registration,k:&ProviderAccountKey,registry_ref:&str,at:u64)->Res
 /// The host must independently read back the central record and anchor.
 /// F18 revocation is permanent for the internal ID; no epoch recycling.
 pub async fn stage<B:OsStore>(
-    db:&mut Instance,uid:u32,broker:&mut host::Service<B>,registration:&Registration,
+    db:&Instance,uid:u32,broker:&mut host::Service<B>,registration:&Registration,
     review:&RegistryReview,mut clock:impl FnMut()->u64,
 )->Result<EvidenceId,Error> {
     let owner=db.local_owner_id(uid).await?.ok_or(Error::Review)?;

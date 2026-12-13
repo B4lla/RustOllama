@@ -36,14 +36,14 @@ pub fn allows(state:State,initialized:bool,step:Step)->bool{
     }
 }
 pub struct Login<'a,H:Host,S:AnchorStore>{
-    db:&'a mut Instance,native:JournalLogin<'a,H,S>,account:AccountKey,scope:Scope,
+    db:&'a Instance,native:JournalLogin<'a,H,S>,account:AccountKey,scope:Scope,
     state:State,epoch:Option<ProviderAccountKey>,
 }
 impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
     /// Fresh native slot only, preflight before claiming or spawning.
     /// Application must supply independently authenticated host and gated
     /// cgroup prepared for this exact login fingerprint.
-    pub async fn launch<V:OsStore>(db:&'a mut Instance,prepared:Prepared,scope:Scope,
+    pub async fn launch<V:OsStore>(db:&'a Instance,prepared:Prepared,scope:Scope,
         journal:&'a mut Journal,store:&'a mut S,decoder:&wire_v2::Decoder,authority:&'a mut H,
         group:cgroup::Group,confirmed:bool,broker:&mut host::Service<V>,mut clock:impl FnMut()->u64)->Result<Self>{
         if !confirmed{return Err(Error::State);}
@@ -64,6 +64,8 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
         Ok(())
     }
     pub fn state(&self)->State{self.state}
+    pub fn account_key(&self)->&AccountKey{&self.account}
+    pub fn scope(&self)->&Scope{&self.scope}
     pub fn account_id(&self)->&str{self.account.account.as_str()}
     pub fn epoch(&self)->Option<&ProviderAccountKey>{
         if self.state==State::Published{self.epoch.as_ref()}else{None}
@@ -103,7 +105,7 @@ impl<'a,H:Host,S:AnchorStore> Login<'a,H,S>{
         self.check_broker(broker,clock()).await?;
         let uid=canonical_auth::scope(self.db,&self.account,&self.scope).await?;
         self.state=State::Reconcile;
-        let db=&mut *self.db;
+        let db=self.db;
         let staged_broker=&mut *broker;
         // The native owner bounds and revalidates the callback; a fresh
         // registry review is checked before any account becomes visible.

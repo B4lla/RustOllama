@@ -301,3 +301,20 @@ async fn native_account_binding_replays_exactly_but_cannot_resurrect()->TestResu
     assert!(!db.is_latest_provider_epoch(UID,&ProviderAccountKey{id:"missing".into(),epoch:1}).await?);
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn native_account_publication_uses_shared_instance_without_second_lease()->TestResult{
+    let (dir,db)=fixture().await?;
+    let db=std::sync::Arc::new(db);
+    let read=db.clone();
+    let proof=[17;32];
+    let account=db.record_native_provider_account(UID,"shared-native",ProviderKind::Codex,0,proof,105).await?;
+    let row=read.match_native_provider_account(UID,&account,ProviderKind::Codex,proof).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(row.revoked_ms,None);
+    assert!(Instance::open(dir.path()).await.is_err());
+    read.revoke_provider_account(UID,&account,106).await?;
+    assert_eq!(db.provider_account(UID,&account).await?.ok_or(StoreError::Integrity)?.revoked_ms,Some(106));
+    drop(read);
+    let db=std::sync::Arc::try_unwrap(db).map_err(|_|StoreError::Integrity)?;
+    db.close().await;Ok(())
+}

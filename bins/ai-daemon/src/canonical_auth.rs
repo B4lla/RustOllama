@@ -78,12 +78,12 @@ fn validate_codex_view(v:&View,r:&SelectionReview,now:u64)->Result<()>{
 }
 /// Call after the existing JournalLogin.finish and independent registry
 /// readback complete. Unpublished/staged/uncertain enrollment cannot bind F01.
-pub async fn register_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
+pub async fn register_codex(db:&Instance,journal:&Journal,store:&mut impl AnchorStore,
     review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
     let v=codex_review(journal,store,review,now)?;
     register_codex_view(db,&v,review,expected_epoch,now).await
 }
-pub(super) async fn register_codex_view(db:&mut Instance,v:&View,review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
+pub(super) async fn register_codex_view(db:&Instance,v:&View,review:&SelectionReview,expected_epoch:u64,now:u64)->Result<ProviderAccountKey>{
     validate_codex_view(v,review,now)?;
     let key=&review.snapshot.key;
     let uid=scope(db,key,&review.scope).await?;
@@ -120,7 +120,7 @@ pub async fn reconnect_codex(db:&Instance,journal:&Journal,store:&mut impl Ancho
 /// Fence canonical admission first, then the native journal. If the second
 /// publication fails the F01 epoch stays revoked. Exact review can reconcile
 /// a still-unpublished native fence, never restore the account to live.
-async fn fence_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorStore,
+async fn fence_codex(db:&Instance,journal:&Journal,store:&mut impl AnchorStore,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool)->Result<bool>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=owner(db,key).await?;
@@ -138,7 +138,7 @@ async fn fence_codex(db:&mut Instance,journal:&Journal,store:&mut impl AnchorSto
     Ok(already)
 }
 /// Local native journal fence, retained for the isolated laboratory host.
-pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+pub async fn revoke_codex(db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)->Result<()>{
     let already=fence_codex(db,journal,store,key,epoch,generation,now,confirmed).await?;
     if !already{journal.commit_revoke(store,now,key,generation,true,evidence)?;}
@@ -148,7 +148,7 @@ pub async fn revoke_codex(db:&mut Instance,journal:&mut Journal,store:&mut impl 
 /// attempt BOTH durable native/broker fences, including supervisor stops.
 /// No rollback to a live account if either publication is uncertain.
 pub async fn revoke_codex_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
-    db:&mut Instance,journal:&mut Journal,store:&mut impl AnchorStore,
+    db:&Instance,journal:&mut Journal,store:&mut impl AnchorStore,
     broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
     key:&AccountKey,epoch:&ProviderAccountKey,generation:u64,now:u64,confirmed:bool,evidence:&EvidenceId)
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
@@ -204,7 +204,7 @@ pub async fn logout_codex_with_broker<B:ai_provider_gateway::credential_vault::O
 /// Claude login is human-driven in its isolated native profile. The existing
 /// Authority must independently verify official login and no extra charge.
 /// Do not infer identity or entitlement from CLI text.
-pub async fn register_claude(db:&mut Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
+pub async fn register_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,authority:&mut impl Authority,
     expected_epoch:u64,now:u64,confirmed:bool)->Result<ProviderAccountKey>{
     if !confirmed{return Err(Error::Mismatch);}
     let uid=scope(db,key,requested_scope).await?;
@@ -228,7 +228,7 @@ pub async fn review_claude(db:&Instance,key:&AccountKey,requested_scope:&Scope,a
 /// A previously reviewed native observation identifies the exact epoch even
 /// when login has expired. Local fence only: supervisor stop and native
 /// logout still require independent confirmation and cleanup.
-pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)->Result<()>{
+pub async fn revoke_claude(db:&Instance,epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)->Result<()>{
     if !confirmed{return Err(Error::Mismatch);}
     let key=&previous.verified.account.key;let uid=owner(db,key).await?;
     if epoch.id!=key.account.as_str(){return Err(Error::Mismatch);}
@@ -240,7 +240,7 @@ pub async fn revoke_claude(db:&mut Instance,epoch:&ProviderAccountKey,previous:&
 /// Principal-wide Claude denial and stop signals, not native sign-out.
 /// Local epoch stays revoked if broker persistence fails.
 pub async fn revoke_claude_with_broker<B:ai_provider_gateway::credential_vault::OsStore>(
-    db:&mut Instance,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    db:&Instance,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
     epoch:&ProviderAccountKey,previous:&AccountObservation,now:u64,confirmed:bool)
     ->Result<Vec<ai_provider_gateway::credential_broker::Grant>>{
     revoke_claude(db,epoch,previous,now,confirmed).await?;
