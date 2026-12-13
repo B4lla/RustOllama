@@ -6,9 +6,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 const MAX_BINARY: u64 = 1024 * 1024 * 1024;
@@ -132,11 +132,17 @@ impl Control {
 
     pub(crate) fn check(&self) -> io::Result<Duration> {
         if *self.stop.borrow() || self.stop.has_changed().is_err() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "native stop requested"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "native stop requested",
+            ));
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "native deadline exceeded"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "native deadline exceeded",
+            ));
         }
         Ok(remaining)
     }
@@ -224,7 +230,8 @@ impl Helper {
         input: Option<&[u8]>,
         control: &mut Control,
     ) -> io::Result<Vec<u8>> {
-        self.capture_inner(args, stdout_cap, input, Some(control)).await
+        self.capture_inner(args, stdout_cap, input, Some(control))
+            .await
     }
 
     async fn capture_inner(
@@ -369,11 +376,17 @@ mod control_tests {
         let control = Control::new(receiver, Duration::from_secs(60)).unwrap();
         assert!(control.check().is_ok());
         sender.send_replace(true);
-        assert_eq!(control.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            control.check().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
         let (sender, receiver) = watch::channel(false);
         let control = Control::new(receiver, Duration::from_secs(60)).unwrap();
         drop(sender);
-        assert_eq!(control.check().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            control.check().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     #[test]

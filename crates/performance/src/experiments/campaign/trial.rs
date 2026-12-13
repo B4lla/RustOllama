@@ -858,9 +858,10 @@ impl<A: Adapter> Supervisor<A> {
             return Err(Error::Unauthorized);
         }
         let start = match ledger.active_allocation(r.plan.job, &r.plan.ledger_demands()) {
-            Ok(allocation) => self.adapter.start_reserved(
-                r.plan.step, reservation, &allocation, r.plan.deadline,
-            ),
+            Ok(allocation) => {
+                self.adapter
+                    .start_reserved(r.plan.step, reservation, &allocation, r.plan.deadline)
+            }
             Err(_) => Err(adapter::StartError::Unknown),
         };
         match start {
@@ -884,8 +885,10 @@ impl<A: Adapter> Supervisor<A> {
                 Ok(t)
             }
             Ok(t)
-                if t.step == r.plan.step && t.reservation == reservation
-                    && super::present(t.execution) && !self.seen.contains(&t.execution) =>
+                if t.step == r.plan.step
+                    && t.reservation == reservation
+                    && super::present(t.execution)
+                    && !self.seen.contains(&t.execution) =>
             {
                 // A correlated but unauthorized ACK may already have caused
                 // physical effects. Keep the actual ticket for reconciliation

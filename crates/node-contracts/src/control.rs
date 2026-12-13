@@ -710,7 +710,10 @@ impl Coordinator {
 
     /// Fence this exact data lease without asserting that its transfer stopped.
     pub fn mark_uncertain(&mut self, lease: DataLease) -> Result<(), Error> {
-        let peer = self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        let peer = self
+            .peers
+            .get_mut(&lease.session.peer)
+            .ok_or(Error::Unknown)?;
         if peer.uncertain == Some(lease) {
             return Ok(());
         }

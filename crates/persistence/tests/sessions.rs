@@ -93,7 +93,10 @@ async fn explicit_v6_upgrade_preserves_conversation() -> TestResult {
     ));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        db.status().await?.schema_version,
+        ai_persistence::CURRENT_SCHEMA_VERSION
+    );
     db.create_session(
         42,
         &SessionId::parse("session")?,
@@ -124,12 +127,28 @@ async fn browser_scope_is_authoritative_live_and_project_bound() -> TestResult {
     db.create_conversation(42, &unbound, 100).await?;
     db.bind_conversation_project(42, &chat, &project).await?;
     db.create_session(42, &session, &chat, 101).await?;
-    db.create_session(42, &unbound_session, &unbound, 101).await?;
-    let row = db.browser_session_scope(42, &session).await?.ok_or(StoreError::Integrity)?;
-    assert_eq!((row.owner,row.conversation,row.workspace,row.project,row.session),
-        (owner,chat,workspace,project,session.clone()));
+    db.create_session(42, &unbound_session, &unbound, 101)
+        .await?;
+    let row = db
+        .browser_session_scope(42, &session)
+        .await?
+        .ok_or(StoreError::Integrity)?;
+    assert_eq!(
+        (
+            row.owner,
+            row.conversation,
+            row.workspace,
+            row.project,
+            row.session
+        ),
+        (owner, chat, workspace, project, session.clone())
+    );
     assert!(db.browser_session_scope(43, &session).await?.is_none());
-    assert!(db.browser_session_scope(42, &unbound_session).await?.is_none());
+    assert!(
+        db.browser_session_scope(42, &unbound_session)
+            .await?
+            .is_none()
+    );
     db.close_session(42, &session, 102).await?;
     assert!(db.browser_session_scope(42, &session).await?.is_none());
     db.close().await;

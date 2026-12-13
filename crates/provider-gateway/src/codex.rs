@@ -1,11 +1,11 @@
 //! F13 offline lab. No native schemas, credentials, subprocess or authorization.
 //! Decoded references must be supplied by a trusted future host; never infer
 //! authorization from JSON, a response, or a provider notification.
-mod envelope;
-pub mod wire_v2;
-pub mod profile_journal;
-pub mod checkpoint;
 pub mod anchor_store;
+pub mod checkpoint;
+mod envelope;
+pub mod profile_journal;
+pub mod wire_v2;
 pub use envelope::{Incoming, Method, classify_line};
 
 use crate::{AccountSnapshot, Binding, Failure, Mode, Negotiated, ThreadBinding};
@@ -166,8 +166,12 @@ impl Session {
     pub fn phase(&self) -> Phase {
         self.phase
     }
-    pub fn thread(&self) -> &ThreadBinding { &self.thread }
-    pub fn connection(&self) -> &ConnectionId { &self.connection }
+    pub fn thread(&self) -> &ThreadBinding {
+        &self.thread
+    }
+    pub fn connection(&self) -> &ConnectionId {
+        &self.connection
+    }
     pub fn binding(&self) -> &Binding {
         self.thread.binding()
     }
@@ -217,7 +221,9 @@ impl Session {
             Operation::Models | Operation::Account | Operation::RateLimits => {
                 matches!(self.phase, Phase::Ready | Phase::ThreadReady)
             }
-            Operation::HistoryTurns | Operation::HistoryItems | Operation::CompactContext => self.phase == Phase::ThreadReady && self.native_thread.is_some(),
+            Operation::HistoryTurns | Operation::HistoryItems | Operation::CompactContext => {
+                self.phase == Phase::ThreadReady && self.native_thread.is_some()
+            }
             Operation::StartThread => self.phase == Phase::Ready && self.native_thread.is_none(),
             Operation::ResumeThread => self.phase == Phase::Ready && self.native_thread.is_some(),
             Operation::StartTurn => {
@@ -230,7 +236,8 @@ impl Session {
         }
         let capabilities = self.binding().capabilities();
         if (operation == Operation::CompactContext && capabilities.compaction != Support::Supported)
-            || (operation == Operation::RateLimits && capabilities.rate_windows != Support::Supported)
+            || (operation == Operation::RateLimits
+                && capabilities.rate_windows != Support::Supported)
             || (operation == Operation::ResumeThread && capabilities.resume != Support::Supported)
             || (operation == Operation::Interrupt
                 && capabilities.cancellation != Support::Supported)
@@ -289,7 +296,15 @@ impl Session {
         };
         match (ticket.operation, reply) {
             (Operation::Initialize, Reply::Initialized) => self.phase = Phase::AwaitInitialized,
-            (Operation::Models | Operation::Account | Operation::RateLimits | Operation::HistoryTurns | Operation::HistoryItems | Operation::CompactContext, Reply::Read) => {}
+            (
+                Operation::Models
+                | Operation::Account
+                | Operation::RateLimits
+                | Operation::HistoryTurns
+                | Operation::HistoryItems
+                | Operation::CompactContext,
+                Reply::Read,
+            ) => {}
             (Operation::StartThread, Reply::Thread(id)) => {
                 self.native_thread = Some(id);
                 self.phase = Phase::ThreadReady;
@@ -370,21 +385,33 @@ impl Session {
     /// A maintenance turn is not a user turn. Preserve the previous user
     /// outcome and reserve the native turn ID against later replay.
     pub(crate) fn record_compaction_turn(&mut self, turn: NativeTurnRef) -> Result<(), Error> {
-        if self.phase != Phase::ThreadReady || self.pending.is_some()
-            || self.native_turn.is_some() || self.seen_turns.len() >= MAX_TURNS {
+        if self.phase != Phase::ThreadReady
+            || self.pending.is_some()
+            || self.native_turn.is_some()
+            || self.seen_turns.len() >= MAX_TURNS
+        {
             return Err(Error::State);
         }
-        if !self.seen_turns.insert(turn) { return Err(Error::Correlation); }
+        if !self.seen_turns.insert(turn) {
+            return Err(Error::Correlation);
+        }
         Ok(())
     }
 
     /// Re-enter verified resume on the same connection. Never reset RPC IDs
     /// or previously seen turn IDs. Only the supervised reuse path calls this.
     pub(crate) fn prepare_resume(&mut self) -> Result<(), Error> {
-        if self.phase != Phase::ThreadReady || self.pending.is_some() || self.native_turn.is_some()
-            || self.native_thread.is_none() || self.interrupt_requested
-            || !matches!(self.last_outcome, Some(Outcome::Completed | Outcome::Interrupted | Outcome::Failed))
-            || self.binding().capabilities().resume != Support::Supported {
+        if self.phase != Phase::ThreadReady
+            || self.pending.is_some()
+            || self.native_turn.is_some()
+            || self.native_thread.is_none()
+            || self.interrupt_requested
+            || !matches!(
+                self.last_outcome,
+                Some(Outcome::Completed | Outcome::Interrupted | Outcome::Failed)
+            )
+            || self.binding().capabilities().resume != Support::Supported
+        {
             return Err(Error::State);
         }
         self.phase = Phase::Ready;

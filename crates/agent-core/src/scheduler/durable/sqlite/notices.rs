@@ -1,6 +1,8 @@
 //! Read-only, generation-bounded projection of committed notification events.
 //! This is not a delivery outbox, acknowledgement, or OS notification service.
-use super::{invalid, signed, unavailable, unsigned, verify_scope, SqliteCheckpointStore, StoreFailure};
+use super::{
+    SqliteCheckpointStore, StoreFailure, invalid, signed, unavailable, unsigned, verify_scope,
+};
 use crate::scheduler::presentation::Notice;
 use ai_tool_broker::Scope;
 use sqlx::Connection;
@@ -41,9 +43,11 @@ impl SqliteCheckpointStore<'_> {
         }
         let mut tx = self.conn.begin().await.map_err(unavailable)?;
         verify_scope(&mut tx, scope).await?;
-        let (first, last): (i64, i64) = sqlx::query_as(
-            "SELECT min(generation),max(generation) FROM scheduler_lab_generation",
-        ).fetch_one(&mut *tx).await.map_err(invalid)?;
+        let (first, last): (i64, i64) =
+            sqlx::query_as("SELECT min(generation),max(generation) FROM scheduler_lab_generation")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(invalid)?;
         let first = unsigned(first)?;
         let last = unsigned(last)?;
         if through < first || through > last || (after != 0 && after < first) {
@@ -73,8 +77,12 @@ impl SqliteCheckpointStore<'_> {
              WHERE previous IS NOT NULL AND previous<>state
                AND previous NOT IN ('Succeeded','Failed','Skipped','Expired','Cancelled')
              GROUP BY generation,state ORDER BY generation,state",
-        ).bind(signed(start)?).bind(signed(end)?)
-            .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        )
+        .bind(signed(start)?)
+        .bind(signed(end)?)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         let mut records = Vec::with_capacity(rows.len());
         for (generation, state, count) in rows {
             let notice = match state.as_str() {
@@ -91,20 +99,31 @@ impl SqliteCheckpointStore<'_> {
             if generation <= start || generation > end || count == 0 || count > 128 * 128 {
                 return Err(StoreFailure::Invalid);
             }
-            records.push(NoticeCount { generation, notice, count });
+            records.push(NoticeCount {
+                generation,
+                notice,
+                count,
+            });
         }
         if records.len() > (MAX_NOTICE_GENERATIONS as usize) * 6 {
             return Err(StoreFailure::Invalid);
         }
         tx.commit().await.map_err(unavailable)?;
-        Ok(NoticeBatch { through_generation: through, scanned_through: end, records })
+        Ok(NoticeBatch {
+            through_generation: through,
+            scanned_through: end,
+            records,
+        })
     }
 }
 
 impl SqliteCheckpointStore<'_> {
     /// Digest of an existing committed generation; no inferred identity.
-    pub(super) async fn notice_anchor(&mut self, scope: &Scope, at: Option<u64>)
-        -> Result<(u64, [u8; 32]), StoreFailure> {
+    pub(super) async fn notice_anchor(
+        &mut self,
+        scope: &Scope,
+        at: Option<u64>,
+    ) -> Result<(u64, [u8; 32]), StoreFailure> {
         let mut tx = self.conn.begin().await.map_err(unavailable)?;
         verify_scope(&mut tx, scope).await?;
         let row: (i64, Vec<u8>) = match at {
@@ -114,7 +133,10 @@ impl SqliteCheckpointStore<'_> {
             None => sqlx::query_as("SELECT generation,digest FROM scheduler_lab_generation ORDER BY generation DESC LIMIT 1")
                 .fetch_one(&mut *tx).await.map_err(unavailable)?,
         };
-        let result = (unsigned(row.0)?, row.1.try_into().map_err(|_| StoreFailure::Invalid)?);
+        let result = (
+            unsigned(row.0)?,
+            row.1.try_into().map_err(|_| StoreFailure::Invalid)?,
+        );
         tx.commit().await.map_err(unavailable)?;
         Ok(result)
     }

@@ -64,7 +64,9 @@ pub trait Host: HostAuthority {
         deadline: u64,
         accept: impl FnOnce(Ticket) -> bool,
     ) -> Result<JointLayer, StartError>
-    where Self: Sized {
+    where
+        Self: Sized,
+    {
         let p = self.prepare(manifest, step, reservation)?;
         if !accept(p.binding.ticket) || p.binding.deadline > deadline {
             return Err(StartError::NoEffect);
@@ -73,11 +75,7 @@ pub trait Host: HostAuthority {
         JointLayer::begin(&p.root, manifest, p.binding, p.spec, now, self)
             .map_err(|_| StartError::Unknown)
     }
-    fn dispatch(
-        &mut self,
-        binding: Binding,
-        intent: Intent,
-    ) -> Result<(), DispatchUnconfirmed>;
+    fn dispatch(&mut self, binding: Binding, intent: Intent) -> Result<(), DispatchUnconfirmed>;
     fn next_event(&mut self, binding: Binding) -> Result<Option<HostEvent>, DispatchUnconfirmed>;
     fn observation(
         &mut self,
@@ -131,19 +129,28 @@ impl<H: Host, B: Adapter> LayerAdapter<H, B> {
             executions: BTreeSet::new(),
             reservations: BTreeSet::new(),
         }));
-        Ok((Self { core: Arc::clone(&core) }, Recovery { core }))
+        Ok((
+            Self {
+                core: Arc::clone(&core),
+            },
+            Recovery { core },
+        ))
     }
 }
 
 impl<H: Host, B: Adapter> Core<H, B> {
     fn start(
-        &mut self, step: Step, reservation: Digest,
+        &mut self,
+        step: Step,
+        reservation: Digest,
         allocation: Option<(&ActiveAllocation<'_>, u64)>,
     ) -> Result<Ticket, StartError> {
         if self.blocked || self.active.is_some() {
             return Err(StartError::Unknown);
         }
-        if ![step.campaign, step.work, reservation].into_iter().all(present)
+        if ![step.campaign, step.work, reservation]
+            .into_iter()
+            .all(present)
             || step.sequence == 0
             || step.sequence as usize > 2 * MAX_REPEATS + 3
             || self.reservations.len() >= 2 * MAX_REPEATS + 3
@@ -152,7 +159,10 @@ impl<H: Host, B: Adapter> Core<H, B> {
         {
             return Err(StartError::NoEffect);
         }
-        let baseline = matches!(step.phase, StepPhase::WarmupBaseline | StepPhase::Baseline(_));
+        let baseline = matches!(
+            step.phase,
+            StepPhase::WarmupBaseline | StepPhase::Baseline(_)
+        );
         let expected = if baseline {
             if self.manifest.goal != Goal::Speed {
                 return Err(StartError::NoEffect);
@@ -182,11 +192,20 @@ impl<H: Host, B: Adapter> Core<H, B> {
         } else if let Some((allocation, deadline)) = allocation {
             let executions = &self.executions;
             let accept = |t: Ticket| {
-                t.step == step && t.reservation == reservation
-                    && present(t.execution) && t.execution != reservation
+                t.step == step
+                    && t.reservation == reservation
+                    && present(t.execution)
+                    && t.execution != reservation
                     && !executions.contains(&t.execution)
             };
-            match self.host.begin_reserved(self.manifest, step, reservation, allocation, deadline, accept) {
+            match self.host.begin_reserved(
+                self.manifest,
+                step,
+                reservation,
+                allocation,
+                deadline,
+                accept,
+            ) {
                 Ok(run) => Active::Joint(Box::new(run)),
                 Err(e) => {
                     self.blocked = e == StartError::Unknown;
@@ -206,7 +225,12 @@ impl<H: Host, B: Adapter> Core<H, B> {
             }
             let now = self.host.clock();
             match JointLayer::begin(
-                &p.root, self.manifest, p.binding, p.spec, now, &mut self.host,
+                &p.root,
+                self.manifest,
+                p.binding,
+                p.spec,
+                now,
+                &mut self.host,
             ) {
                 Ok(run) => Active::Joint(Box::new(run)),
                 // A failed journal write can be ambiguous. No restart or
@@ -263,11 +287,16 @@ impl<H: Host, B: Adapter> Core<H, B> {
         let binding = run.binding;
         // Re-use F20's commit-before-dispatch drive, not another scheduler.
         if run.gate(now, host).is_err()
-            || run.journal.drive(now, |intent| host.dispatch(binding, intent)).is_err()
+            || run
+                .journal
+                .drive(now, |intent| host.dispatch(binding, intent))
+                .is_err()
         {
             return Poll::Unknown;
         }
-        let Ok(view) = run.view() else { return Poll::Unknown };
+        let Ok(view) = run.view() else {
+            return Poll::Unknown;
+        };
         if view.phase != Phase::Terminal {
             match host.next_event(binding) {
                 Ok(Some(HostEvent::Lifecycle(event))) => {
@@ -284,7 +313,9 @@ impl<H: Host, B: Adapter> Core<H, B> {
                 Err(_) => return Poll::Unknown,
             }
         }
-        let Ok(view) = run.view() else { return Poll::Unknown };
+        let Ok(view) = run.view() else {
+            return Poll::Unknown;
+        };
         if view.phase != Phase::Terminal {
             return Poll::Pending;
         }
@@ -333,14 +364,23 @@ impl<H: Host, B: Adapter> Core<H, B> {
 
 impl<H: Host, B: Adapter> Adapter for LayerAdapter<H, B> {
     fn start(&mut self, step: Step, reservation: Digest) -> Result<Ticket, StartError> {
-        self.core.lock().map_err(|_| StartError::Unknown)?.start(step, reservation, None)
+        self.core
+            .lock()
+            .map_err(|_| StartError::Unknown)?
+            .start(step, reservation, None)
     }
     fn start_reserved(
-        &mut self, step: Step, reservation: Digest, allocation: &ActiveAllocation<'_>,
+        &mut self,
+        step: Step,
+        reservation: Digest,
+        allocation: &ActiveAllocation<'_>,
         deadline: u64,
     ) -> Result<Ticket, StartError> {
-        self.core.lock().map_err(|_| StartError::Unknown)?
-            .start(step, reservation, Some((allocation, deadline)))
+        self.core.lock().map_err(|_| StartError::Unknown)?.start(
+            step,
+            reservation,
+            Some((allocation, deadline)),
+        )
     }
     fn poll(&mut self, ticket: Ticket) -> Poll {
         match self.core.lock() {
@@ -354,9 +394,16 @@ impl<H: Host, B: Adapter> Adapter for LayerAdapter<H, B> {
             return;
         }
         c.blocked = true;
-        let Core { active, host, baseline, .. } = &mut *c;
+        let Core {
+            active,
+            host,
+            baseline,
+            ..
+        } = &mut *c;
         match active.as_mut() {
-            Some(Active::Joint(run)) => { let _ = Core::<H, B>::stop_joint(run, host); }
+            Some(Active::Joint(run)) => {
+                let _ = Core::<H, B>::stop_joint(run, host);
+            }
             Some(Active::Baseline(t)) => baseline.request_stop(*t),
             None => {}
         }

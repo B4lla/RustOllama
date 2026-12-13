@@ -4,6 +4,15 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 
 ## Desarrollo
 
+### Integración de la alfa interna
+
+- [ ] **Persistencia y scheduler · PR #1 y #5.** Conciliar migraciones y contratos de autoridad con F01, enlazar los productores con la cola durable y preservar cancelación, recuperación y recibos CAS. Aceptación: migración desde la última versión publicada, recuperación tras reinicio y pruebas de no replay.
+- [ ] **Escritorio y navegador · PR #3 y #16.** Conciliar los cambios exclusivos de ambas ramas con el workbench de la #31. Completar los recorridos de producto que dependan de fuentes reales, navegación y recuperación del ciclo de vida. Aceptación: arranque de UI nativa, recorrido de navegador y restauración después de cierre o fallo.
+- [ ] **Proveedores y seguridad · PR #11, #13, #18 y #24.** Comparar los cambios exclusivos contra #30–#32. Integrar los contratos faltantes de cuentas y sesiones, revisión de herramientas y broker de credenciales. Completar la composición del host de producto para Codex y Claude donde la integración siga limitada a laboratorio o a una vista de solo lectura. Aceptación: cuenta y sesión vinculadas al propietario, acción con consentimiento independiente y revocación que detiene la admisión y entrega la orden de parada.
+- [ ] **Sincronización, marketplace y ejecución · PR #14, #23 y #25.** Integrar los cambios que falten de sincronización y evidencias, adaptador de descargas con política explícita y optimizaciones del runtime. Aceptación: reintento verificable sin replay, descarga autorizada y medidas comparables de memoria y rendimiento.
+- [ ] **Transportes y aceleración · PR #29 y #27.** Actualizar la base de #29 tras #28 y la de #27 tras #29. Integrar los cambios exclusivos de relay RPC/mTLS y diagnóstico Intel Arc/NPU. Aceptación: transporte autenticado entre dos instalaciones y ejecución en hardware objetivo. El núcleo independiente de la alfa conserva su gate propio según PLAN.md.
+- [ ] **Integración #30–#32.** Mantener la resolución conjunta como candidato local. Al publicar, validar #30 contra `develop` y actualizar #31 y #32 en su orden de dependencia. Conservar los tres checklists y la evidencia de cada revisión. El candidato contiene parte del trabajo de otras ramas, cuyos cambios exclusivos todavía deben cotejarse antes de cerrarlas.
+
 - [x] PR-04: API de escritor live con muestra guardada y suelo combinado transaccional, sellado ante fallo y uso del suelo compartido para claim/finish/expiración de checks; integración de productores y scheduler externo todavía pendiente.
 - [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).
 - [x] F07 incremento local: agrupar configuración del runtime y límites; invalidar paginación ante cambios de recibo/capacidad sin nueva revisión. Ver `d0b4f7c`, `7197e02` y evidencia F07.
@@ -296,6 +305,11 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0
 - [ ] PR-09: conectar runtime/tokenizer, workspace F04, ejecución aislada F05, supervisor F01 y journal SQLite tras sus gates.
 
 ## Validación y bloqueos (no son funcionalidades implementadas)
+
+### Verificación de la alfa interna
+
+- [ ] Ejecutar Clippy estricto y la CI de cada revisión publicada. Comandos locales: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` y `cargo build --workspace --release --locked`.
+- [ ] Validación física y de producto pendiente: ciclo de vida completo de UI y navegador; autenticación, revocación y parada reales de Codex/Claude; restauración tras interrupción; transporte entre hosts; inferencia, GPU/NPU y mediciones. La compilación local y las pruebas focalizadas no constituyen aceptación de estas capacidades.
 
 - [ ] **PR-04, aceptación:** suspensión real de Windows/Linux, integración del scheduler y productores externos y fencing físico. Ver [procedimiento](docs/evidence/f01-maintenance-clock/closure.md).
 - [ ] PR-04 + PR-09: validar CI de la reconciliación, lockfile combinado, tests de historial y recuperación; no equivale a aceptación de producto.

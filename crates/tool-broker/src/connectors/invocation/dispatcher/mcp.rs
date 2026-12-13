@@ -4,8 +4,8 @@
 use super::{Invocation, Report, Transport, TransportError};
 pub use output::{FieldKind, FieldRule};
 mod output;
-use crate::{connectors::Binding, toolset::ToolKey};
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
+use crate::{connectors::Binding, toolset::ToolKey};
 use ai_domain::EvidenceId;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,19 +14,24 @@ const MAX_TOOLS: usize = 256;
 const MAX_CALLS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Invalid, Limit, Stale, Closed }
+pub enum Error {
+    Invalid,
+    Limit,
+    Stale,
+    Closed,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub binding: Binding,
     /// Host-generated unique connection incarnation, not the wire session id.
-    pub incarnation: [u8;32],
+    pub incarnation: [u8; 32],
     /// Exact host-reviewed negotiated revision; not selected by this module.
     pub protocol_revision: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tool {
     pub key: ToolKey,
-    pub schema_sha256: [u8;32],
+    pub schema_sha256: [u8; 32],
     /// Host-reviewed output schema, restricted to the supported subset.
     pub output_schema: Option<String>,
     /// Explicit host-reviewed disclosure allowlist. Empty is default deny.
@@ -36,7 +41,7 @@ pub struct Tool {
 /// and arguments, no resource callbacks, sampling, elicitation or task replay.
 pub struct Call<'a> {
     pub session: &'a Session,
-    pub request_id: [u8;32],
+    pub request_id: [u8; 32],
     pub name: &'a str,
     pub arguments: &'a str,
     pub deadline_ms: u64,
@@ -44,7 +49,9 @@ pub struct Call<'a> {
     checkpoint: &'a mut dyn FnMut() -> bool,
 }
 impl Call<'_> {
-    pub fn checkpoint(&mut self) -> bool { (self.checkpoint)() }
+    pub fn checkpoint(&mut self) -> bool {
+        (self.checkpoint)()
+    }
 }
 pub enum ReplyKind {
     /// isError is application-level failure, not proof of no side effect.
@@ -53,8 +60,8 @@ pub enum ReplyKind {
     Uncertain,
 }
 pub struct Reply {
-    pub incarnation: [u8;32],
-    pub request_id: [u8;32],
+    pub incarnation: [u8; 32],
+    pub request_id: [u8; 32],
     pub kind: ReplyKind,
     /// Trusted local evidence, never copied from server-provided identifiers.
     pub evidence: EvidenceId,
@@ -68,52 +75,96 @@ pub trait SdkSession {
     fn live(&self) -> Result<Session, Error>;
     fn call_once(&mut self, call: Call<'_>) -> Result<Reply, Error>;
     /// Best effort cancellation and quarantine/close; no guarantee of cleanup.
-    fn quarantine(&mut self, request_id: [u8;32]);
+    fn quarantine(&mut self, request_id: [u8; 32]);
 }
 pub struct McpTransport<S> {
     sdk: S,
     session: Session,
-    tools: BTreeMap<ToolKey,VerifiedTool>,
-    used: BTreeSet<[u8;32]>,
+    tools: BTreeMap<ToolKey, VerifiedTool>,
+    used: BTreeSet<[u8; 32]>,
     closed: bool,
 }
 struct VerifiedTool {
-    input: [u8;32],
+    input: [u8; 32],
     output: Option<crate::schema::Schema>,
     fields: Vec<FieldRule>,
 }
 fn valid_part(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s != "." && s != ".."
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 impl<S: SdkSession> McpTransport<S> {
     /// Catalog must be verified by the host from the negotiated SDK discovery.
     /// No implicit grant and no auto-exposure by discovery.
     pub fn new(sdk: S, expected: Session, tools: Vec<Tool>) -> Result<Self, Error> {
-        if expected.incarnation == [0;32] || !valid_part(&expected.protocol_revision)
-            || sdk.live()? != expected { return Err(Error::Stale); }
-        if tools.len() > MAX_TOOLS { return Err(Error::Limit); }
+        if expected.incarnation == [0; 32]
+            || !valid_part(&expected.protocol_revision)
+            || sdk.live()? != expected
+        {
+            return Err(Error::Stale);
+        }
+        if tools.len() > MAX_TOOLS {
+            return Err(Error::Limit);
+        }
         let mut verified = BTreeMap::new();
         let mut names = BTreeSet::new();
         for tool in tools {
             let k = &tool.key;
-            if k.connector != expected.binding.key.connector || k.account != expected.binding.key.account
-                || ![&k.connector,&k.account,&k.name,&k.version].iter().all(|v| valid_part(v))
-                || tool.schema_sha256 == [0;32] { return Err(Error::Invalid); }
-            if !names.insert(tool.key.name.clone()) { return Err(Error::Invalid); }
-            let output_schema = tool.output_schema.as_deref().map(crate::schema::Schema::parse)
-                .transpose().map_err(|_| Error::Invalid)?;
-            output::validate_fields(&tool.consumer_fields, output_schema.is_some()).map_err(|_| Error::Invalid)?;
-            if verified.insert(tool.key,VerifiedTool { input:tool.schema_sha256, output:output_schema,
-                fields:tool.consumer_fields }).is_some() { return Err(Error::Invalid); }
+            if k.connector != expected.binding.key.connector
+                || k.account != expected.binding.key.account
+                || ![&k.connector, &k.account, &k.name, &k.version]
+                    .iter()
+                    .all(|v| valid_part(v))
+                || tool.schema_sha256 == [0; 32]
+            {
+                return Err(Error::Invalid);
+            }
+            if !names.insert(tool.key.name.clone()) {
+                return Err(Error::Invalid);
+            }
+            let output_schema = tool
+                .output_schema
+                .as_deref()
+                .map(crate::schema::Schema::parse)
+                .transpose()
+                .map_err(|_| Error::Invalid)?;
+            output::validate_fields(&tool.consumer_fields, output_schema.is_some())
+                .map_err(|_| Error::Invalid)?;
+            if verified
+                .insert(
+                    tool.key,
+                    VerifiedTool {
+                        input: tool.schema_sha256,
+                        output: output_schema,
+                        fields: tool.consumer_fields,
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::Invalid);
+            }
         }
-        Ok(Self { sdk, session: expected, tools: verified, used: BTreeSet::new(), closed: false })
+        Ok(Self {
+            sdk,
+            session: expected,
+            tools: verified,
+            used: BTreeSet::new(),
+            closed: false,
+        })
     }
-    pub fn is_closed(&self) -> bool { self.closed }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
     /// Called by the host on discovery change, auth expiry or disconnect.
     /// Create a freshly negotiated instance to use a changed catalog.
-    pub fn invalidate(&mut self) { self.closed = true; }
-    fn fail(&mut self, id: [u8;32]) -> Result<Report, TransportError> {
+    pub fn invalidate(&mut self) {
+        self.closed = true;
+    }
+    fn fail(&mut self, id: [u8; 32]) -> Result<Report, TransportError> {
         self.closed = true;
         self.sdk.quarantine(id);
         Err(TransportError)
@@ -121,40 +172,82 @@ impl<S: SdkSession> McpTransport<S> {
 }
 impl<S: SdkSession> Transport for McpTransport<S> {
     fn invoke(&mut self, mut call: Invocation<'_>) -> Result<Report, TransportError> {
-        if self.closed { return Err(TransportError); }
+        if self.closed {
+            return Err(TransportError);
+        }
         let id = call.fingerprint();
-        if self.used.len() >= MAX_CALLS || id == [0;32] || self.used.contains(&id)
+        if self.used.len() >= MAX_CALLS
+            || id == [0; 32]
+            || self.used.contains(&id)
             || call.binding() != &self.session.binding
             || self.sdk.live().ok().as_ref() != Some(&self.session)
-            || self.tools.get(call.key()).is_none_or(|tool| tool.input != call.schema_sha256())
-            || <[u8;32]>::from(Sha256::digest(call.canonical_arguments().as_bytes())) != call.arguments_sha256()
-            || call.deadline_ms() == 0 {
+            || self
+                .tools
+                .get(call.key())
+                .is_none_or(|tool| tool.input != call.schema_sha256())
+            || <[u8; 32]>::from(Sha256::digest(call.canonical_arguments().as_bytes()))
+                != call.arguments_sha256()
+            || call.deadline_ms() == 0
+        {
             return self.fail(id);
         }
-        if !call.checkpoint() { return self.fail(id); }
+        if !call.checkpoint() {
+            return self.fail(id);
+        }
         self.used.insert(id);
-        let reply = self.sdk.call_once(Call { session: &self.session, request_id: id,
-            name: &call.key.name, arguments: call.canonical_arguments,
-            deadline_ms: call.deadline_ms, max_output_bytes: MAX_OUTPUT_BYTES,
-            checkpoint: &mut *call.checkpoint });
-        let Ok(reply) = reply else { return self.fail(id); };
-        if !call.checkpoint() || reply.request_id != id || reply.incarnation != self.session.incarnation
+        let reply = self.sdk.call_once(Call {
+            session: &self.session,
+            request_id: id,
+            name: &call.key.name,
+            arguments: call.canonical_arguments,
+            deadline_ms: call.deadline_ms,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+            checkpoint: &mut *call.checkpoint,
+        });
+        let Ok(reply) = reply else {
+            return self.fail(id);
+        };
+        if !call.checkpoint()
+            || reply.request_id != id
+            || reply.incarnation != self.session.incarnation
             || self.sdk.live().ok().as_ref() != Some(&self.session)
-            || !reply.effects_resolved { return self.fail(id); }
+            || !reply.effects_resolved
+        {
+            return self.fail(id);
+        }
         match reply.kind {
             ReplyKind::Result { is_error, output } if output.len() <= MAX_OUTPUT_BYTES => {
                 // A failed tool result alone never implies resolved effects.
                 // This branch requires the independent host cleanup observation above.
-                let Some(tool) = self.tools.get(call.key()) else { return self.fail(id); };
-                let Ok((metadata,result)) = output::project_with_fields(&output, is_error, tool.output.as_ref(), &tool.fields)
-                    else { return self.fail(id); };
-                Ok(Report { result, outcome: if is_error { Outcome::FailedClean } else { Outcome::Completed },
-                    output: metadata, evidence: reply.evidence, effects_resolved: true })
+                let Some(tool) = self.tools.get(call.key()) else {
+                    return self.fail(id);
+                };
+                let Ok((metadata, result)) = output::project_with_fields(
+                    &output,
+                    is_error,
+                    tool.output.as_ref(),
+                    &tool.fields,
+                ) else {
+                    return self.fail(id);
+                };
+                Ok(Report {
+                    result,
+                    outcome: if is_error {
+                        Outcome::FailedClean
+                    } else {
+                        Outcome::Completed
+                    },
+                    output: metadata,
+                    evidence: reply.evidence,
+                    effects_resolved: true,
+                })
             }
             _ => self.fail(id),
         }
     }
-    fn quarantine(&mut self, fingerprint: [u8;32]) {
-        if !self.closed { let _ = self.fail(fingerprint); }
+    fn quarantine(&mut self, fingerprint: [u8; 32]) {
+        if !self.closed {
+            let _ = self.fail(fingerprint);
+        }
     }
 }

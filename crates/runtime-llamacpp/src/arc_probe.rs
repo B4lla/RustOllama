@@ -699,10 +699,7 @@ mod tests {
     }
 
     #[cfg(feature = "arc-lab")]
-    fn review_capture(
-        raw: &[u8],
-        intel: &IntelReview,
-    ) -> Result<ReviewedInventory, Error> {
+    fn review_capture(raw: &[u8], intel: &IntelReview) -> Result<ReviewedInventory, Error> {
         use sha2::{Digest as Hash, Sha256};
         reviewed_inventory(
             raw,
@@ -743,7 +740,10 @@ mod tests {
         let intel = inventory_binding(Backend::Vulkan);
         let duplicate = GPU.replace("56756c6b616e30", "56756c6b616e31");
         let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{GPU}{duplicate}END\n");
-        assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Duplicate));
+        assert_eq!(
+            review_capture(raw.as_bytes(), &intel),
+            Err(Error::Duplicate)
+        );
         let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{duplicate}END\n");
         assert_eq!(review_capture(raw.as_bytes(), &intel), Err(Error::Device));
         let raw = format!("AGP1\t{REV}\tVULKAN\tINVENTORY\n{CPU}END\n");

@@ -6,7 +6,8 @@ use crate::{
     distributed::Digest,
     rpc_inventory::{self, Observation, Query},
     rpc_relay::{
-        self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel, Side,
+        self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel,
+        Side,
     },
     rpc_route_policy::{self, Candidate, Policy},
     rpc_sessions::{self, Registry, SessionLease},
@@ -161,7 +162,8 @@ impl TrustReview {
             || self.peer_pin != request.binding.peer
             || self.side != request.binding.side
             || ![self.evidence, self.ca_set, self.local_pin, self.peer_pin]
-                .into_iter().all(valid)
+                .into_iter()
+                .all(valid)
             || self.expires_at <= request.now_ms
         {
             return Err(Error::Trust);
@@ -193,8 +195,11 @@ fn laboratory_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 impl Client {
     pub fn from_review(
-        review: TrustReview, roots: Vec<Vec<u8>>, chain: Vec<Vec<u8>>,
-        pkcs8: &[u8], server_name: String,
+        review: TrustReview,
+        roots: Vec<Vec<u8>>,
+        chain: Vec<Vec<u8>>,
+        pkcs8: &[u8],
+        server_name: String,
     ) -> Result<Self, Error> {
         if review.side != Side::Coordinator || pkcs8.is_empty() || pkcs8.len() > 2560 {
             return Err(Error::Trust);
@@ -239,7 +244,10 @@ impl Client {
 }
 impl Server {
     pub fn from_review(
-        review: TrustReview, roots: Vec<Vec<u8>>, chain: Vec<Vec<u8>>, pkcs8: &[u8],
+        review: TrustReview,
+        roots: Vec<Vec<u8>>,
+        chain: Vec<Vec<u8>>,
+        pkcs8: &[u8],
     ) -> Result<Self, Error> {
         if review.side != Side::Worker || pkcs8.is_empty() || pkcs8.len() > 2560 {
             return Err(Error::Trust);
@@ -510,8 +518,8 @@ impl Issuer {
             .filter(|n| *n > 0)
             .ok_or(Error::Expired)?;
         // Calculate the absolute route deadline before consuming the grant.
-        let route_deadline = Instant::now()
-            + Duration::from_millis(remaining.min(request.limits.duration_ms));
+        let route_deadline =
+            Instant::now() + Duration::from_millis(remaining.min(request.limits.duration_ms));
         let lease = budget.reserve(request.limits)?;
         let mut admission = self.issue(request, revoke)?;
         admission.deadline = admission.deadline.min(route_deadline);
@@ -536,7 +544,8 @@ impl Issuer {
         let (lease, revoke) = registry
             .reserve(selected, request.binding.data.grant, request.limits, rate)
             .map_err(Error::Session)?;
-        let mut admission = self.issue_reviewed(request, revoke, routes, policy, selected, budget)?;
+        let mut admission =
+            self.issue_reviewed(request, revoke, routes, policy, selected, budget)?;
         admission.rate = Some(rate);
         admission.session = Some(lease);
         Ok(admission)
@@ -1417,7 +1426,15 @@ mod tests {
             tunnel_to_local_bps: 1000,
         };
         let admission = issuer
-            .issue_managed(request, &[candidate], policy, candidate, &budget, &registry, rate)
+            .issue_managed(
+                request,
+                &[candidate],
+                policy,
+                candidate,
+                &budget,
+                &registry,
+                rate,
+            )
             .unwrap();
         assert_eq!(registry.usage().unwrap().sessions, 1);
         assert_eq!(registry.revoke_peer(candidate.peer), Ok(1));
@@ -1467,14 +1484,30 @@ mod tests {
             max_sessions: 1,
             outbound_bytes_per_sec: 1000,
             inbound_bytes_per_sec: 1000,
-        }).unwrap();
+        })
+        .unwrap();
         let mut issuer = Issuer::new(4).unwrap();
-        let admission = issuer.issue_managed(
-            request, &[candidate], policy, candidate, &budget, &registry,
-            RateLimits { local_to_tunnel_bps: 1000, tunnel_to_local_bps: 1000 },
-        ).unwrap().with_trust_review(review).unwrap();
+        let admission = issuer
+            .issue_managed(
+                request,
+                &[candidate],
+                policy,
+                candidate,
+                &budget,
+                &registry,
+                RateLimits {
+                    local_to_tunnel_bps: 1000,
+                    tunnel_to_local_bps: 1000,
+                },
+            )
+            .unwrap()
+            .with_trust_review(review)
+            .unwrap();
         assert!(admission.deadline <= admission.issued + Duration::from_millis(299));
-        assert!(matches!(admission.connect_bound(&client).await, Err(Error::Trust)));
+        assert!(matches!(
+            admission.connect_bound(&client).await,
+            Err(Error::Trust)
+        ));
         assert_eq!(registry.usage().unwrap().sessions, 0);
     }
 

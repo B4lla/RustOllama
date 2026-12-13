@@ -158,7 +158,9 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
-    pub fn scope(&self) -> &Scope { &self.scope }
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
     pub fn installed(&self) -> impl Iterator<Item = &Manifest> {
         self.installed.values()
     }

@@ -19,8 +19,12 @@ pub struct Privacy {
 }
 impl Privacy {
     pub fn valid(&self) -> bool {
-        self.human_surface_only && self.no_raw_replay && self.no_capture_or_export &&
-            self.no_model_input_or_output && self.no_clipboard_bridge && self.no_automatic_input
+        self.human_surface_only
+            && self.no_raw_replay
+            && self.no_capture_or_export
+            && self.no_model_input_or_output
+            && self.no_clipboard_bridge
+            && self.no_automatic_input
     }
 }
 /// Opaque surface ID is scoped to an exact native process and review. It is
@@ -34,18 +38,31 @@ pub struct Binding {
 }
 impl Binding {
     pub(super) fn valid(&self, review: &Review, process: &ProcessRef) -> bool {
-        &self.review == review && &self.process == process &&
-            process.pid != 0 && process.start_identity != 0 && self.privacy.valid()
+        &self.review == review
+            && &self.process == process
+            && process.pid != 0
+            && process.start_identity != 0
+            && self.privacy.valid()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access { Sealed, HumanOnly { until_ms: u64 }, Closed }
+pub enum Access {
+    Sealed,
+    HumanOnly { until_ms: u64 },
+    Closed,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
-    Bound { binding: Binding, access: Access },
+    Bound {
+        binding: Binding,
+        access: Access,
+    },
     /// Native host independently verifies absence of surface, input routes
     /// and handles. Required on restart; not inferred from missing PID.
-    Absent { review: Review, evidence: EvidenceId },
+    Absent {
+        review: Review,
+        evidence: EvidenceId,
+    },
     Unknown,
 }
 impl Observation {
@@ -56,8 +73,12 @@ impl Observation {
         matches!(self, Self::Bound { binding, access: Access::HumanOnly { until_ms: observed } }
             if binding == expected && *observed == until_ms)
     }
-    pub(super) fn absent(&self, review: &Review, release: &EvidenceId,
-        reconciliation: Option<&EvidenceId>) -> bool {
+    pub(super) fn absent(
+        &self,
+        review: &Review,
+        release: &EvidenceId,
+        reconciliation: Option<&EvidenceId>,
+    ) -> bool {
         matches!(self, Self::Absent { review: r, evidence } if r == review &&
             evidence != release && Some(evidence) != reconciliation &&
             ![&review.verified.official_binary, &review.verified.permitted_interactive_use,

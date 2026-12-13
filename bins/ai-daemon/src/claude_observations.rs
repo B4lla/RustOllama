@@ -1,278 +1,506 @@
 //! Read-only native human observations; never a CLI/SDK invocation or
 //! provider permission. Unknown is not zero. No raw UI text is retained.
-use ai_domain::{EvidenceId,SessionId};
-use ai_provider_gateway::claude::manual::{AttemptId,authorization::{AccountObservation,Pin},
-    capability_policy::{self as cap,Feature,NativeObservation}};
+use ai_domain::{EvidenceId, SessionId};
+use ai_provider_gateway::claude::manual::{
+    AttemptId,
+    authorization::{AccountObservation, Pin},
+    capability_policy::{self as cap, Feature, NativeObservation},
+};
 use serde::Serialize;
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Unavailable,Identity,Expired,Invalid,Capability(cap::Error)}
-pub struct Request<'a>{
-    pub session:&'a SessionId,
-    pub pin:&'a Pin,
-    pub attempt:Option<&'a AttemptId>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Unavailable,
+    Identity,
+    Expired,
+    Invalid,
+    Capability(cap::Error),
+}
+pub struct Request<'a> {
+    pub session: &'a SessionId,
+    pub pin: &'a Pin,
+    pub attempt: Option<&'a AttemptId>,
 }
 /// Only a trusted local observer implementing official native account/UI
 /// review may supply these fields. No raw terminal strings or JSON decoder.
-pub trait Observer{
-    fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>;
+pub trait Observer {
+    fn current(&mut self, request: &Request<'_>) -> Result<Batch, Error>;
 }
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub enum WindowKind{Session,Weekly,ModelSpecific,Other}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    Session,
+    Weekly,
+    ModelSpecific,
+    Other,
+}
 #[derive(Clone)]
-pub struct Window{
-    pub kind:WindowKind,
+pub struct Window {
+    pub kind: WindowKind,
     /// Reported percentage in basis points; may exceed 100%.
-    pub used_basis_points:Option<u32>,
-    pub reset_unix_ms:Option<u64>,
+    pub used_basis_points: Option<u32>,
+    pub reset_unix_ms: Option<u64>,
 }
 #[derive(Clone)]
-pub struct Context{
-    pub attempt:AttemptId,
-    pub used_tokens:Option<u64>,
-    pub max_tokens:Option<u64>,
+pub struct Context {
+    pub attempt: AttemptId,
+    pub used_tokens: Option<u64>,
+    pub max_tokens: Option<u64>,
 }
 #[derive(Clone)]
-pub struct Batch{
-    pub session:SessionId,
-    pub login:AccountObservation,
-    pub evidence:EvidenceId,
-    pub observed_ms:u64,
-    pub expires_ms:u64,
-    pub capabilities:Vec<NativeObservation>,
-    pub windows:Vec<Window>,
-    pub context:Option<Context>,
+pub struct Batch {
+    pub session: SessionId,
+    pub login: AccountObservation,
+    pub evidence: EvidenceId,
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+    pub capabilities: Vec<NativeObservation>,
+    pub windows: Vec<Window>,
+    pub context: Option<Context>,
 }
 
 /// Bounded, single-session handoff from the trusted local native reviewer.
 /// No IPC input, terminal scraping or provider commands. A new review replaces
 /// the previous one; account/attempt mismatches discard it rather than replay.
 #[derive(Default)]
-pub struct ReviewedObserver{pending:Option<(Batch,Option<AttemptId>)>}
-impl ReviewedObserver{
-    pub fn replace(&mut self,request:&Request<'_>,batch:Batch,now:u64)->Result<(),Error>{
-        self.pending=None;
-        project(request,batch.clone(),now)?;
-        self.pending=Some((batch,request.attempt.cloned()));Ok(())
-    }
-    pub fn clear(&mut self){self.pending=None;}
+pub struct ReviewedObserver {
+    pending: Option<(Batch, Option<AttemptId>)>,
 }
-impl Observer for ReviewedObserver{
-    fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>{
-        let (batch,attempt)=self.pending.take().ok_or(Error::Unavailable)?;
-        if &batch.session!=request.session||attempt.as_ref()!=request.attempt
-            ||batch.context.as_ref().is_some_and(|c|request.attempt!=Some(&c.attempt)){
+impl ReviewedObserver {
+    pub fn replace(&mut self, request: &Request<'_>, batch: Batch, now: u64) -> Result<(), Error> {
+        self.pending = None;
+        project(request, batch.clone(), now)?;
+        self.pending = Some((batch, request.attempt.cloned()));
+        Ok(())
+    }
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+impl Observer for ReviewedObserver {
+    fn current(&mut self, request: &Request<'_>) -> Result<Batch, Error> {
+        let (batch, attempt) = self.pending.take().ok_or(Error::Unavailable)?;
+        if &batch.session != request.session
+            || attempt.as_ref() != request.attempt
+            || batch
+                .context
+                .as_ref()
+                .is_some_and(|c| request.attempt != Some(&c.attempt))
+        {
             return Err(Error::Identity);
         }
         Ok(batch)
     }
 }
 
-#[derive(Debug,Serialize)]
-pub struct CapabilityView{
-    pub feature:&'static str,pub availability:&'static str,
-    pub automation:bool,pub measured_telemetry:bool,
+#[derive(Debug, Serialize)]
+pub struct CapabilityView {
+    pub feature: &'static str,
+    pub availability: &'static str,
+    pub automation: bool,
+    pub measured_telemetry: bool,
 }
-#[derive(Debug,Serialize)]
-pub struct WindowView{
-    pub kind:&'static str,pub used_basis_points:Option<u32>,pub reset_unix_ms:Option<u64>,
+#[derive(Debug, Serialize)]
+pub struct WindowView {
+    pub kind: &'static str,
+    pub used_basis_points: Option<u32>,
+    pub reset_unix_ms: Option<u64>,
 }
-#[derive(Debug,Serialize)]
-pub struct ContextView{
-    pub used_tokens:Option<u64>,pub max_tokens:Option<u64>,
+#[derive(Debug, Serialize)]
+pub struct ContextView {
+    pub used_tokens: Option<u64>,
+    pub max_tokens: Option<u64>,
 }
-#[derive(Debug,Serialize)]
-pub struct View{
-    pub account:String,pub session:String,pub release:String,
-    pub observed_ms:u64,pub expires_ms:u64,
-    pub provenance:&'static str,
-    pub capabilities:Vec<CapabilityView>,
-    pub windows:Vec<WindowView>,pub context:Option<ContextView>,
-    pub run_input_tokens:Option<u64>,pub run_output_tokens:Option<u64>,
-    pub billed_tokens:Option<u64>,
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub account: String,
+    pub session: String,
+    pub release: String,
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+    pub provenance: &'static str,
+    pub capabilities: Vec<CapabilityView>,
+    pub windows: Vec<WindowView>,
+    pub context: Option<ContextView>,
+    pub run_input_tokens: Option<u64>,
+    pub run_output_tokens: Option<u64>,
+    pub billed_tokens: Option<u64>,
 }
-fn feature(f:Feature)->&'static str{
+fn feature(f: Feature) -> &'static str {
     use Feature::*;
-    match f{InteractiveCli=>"interactive_cli",Model=>"model",Effort=>"effort",Mcp=>"mcp",
-        Hooks=>"hooks",Plugins=>"plugins",Skills=>"skills",Subagents=>"subagents",
-        NativePermissions=>"native_permissions",Context=>"context",Compact=>"compact",
-        Usage=>"usage",SubscriptionLimits=>"subscription_limits",Resume=>"resume",
-        StructuredEvents=>"structured_events",Cancel=>"cancel"}
+    match f {
+        InteractiveCli => "interactive_cli",
+        Model => "model",
+        Effort => "effort",
+        Mcp => "mcp",
+        Hooks => "hooks",
+        Plugins => "plugins",
+        Skills => "skills",
+        Subagents => "subagents",
+        NativePermissions => "native_permissions",
+        Context => "context",
+        Compact => "compact",
+        Usage => "usage",
+        SubscriptionLimits => "subscription_limits",
+        Resume => "resume",
+        StructuredEvents => "structured_events",
+        Cancel => "cancel",
+    }
 }
-fn window(w:WindowKind)->&'static str{
-    match w{WindowKind::Session=>"session",WindowKind::Weekly=>"weekly",
-        WindowKind::ModelSpecific=>"model_specific",WindowKind::Other=>"other"}
+fn window(w: WindowKind) -> &'static str {
+    match w {
+        WindowKind::Session => "session",
+        WindowKind::Weekly => "weekly",
+        WindowKind::ModelSpecific => "model_specific",
+        WindowKind::Other => "other",
+    }
 }
-fn available(a:cap::Availability)->&'static str{
-    match a{cap::Availability::Unknown=>"unknown",cap::Availability::NativeHumanOnly=>"native_human_only",
-        cap::Availability::ProviderUnsupported=>"unsupported",cap::Availability::BlockedByPolicy=>"blocked"}
+fn available(a: cap::Availability) -> &'static str {
+    match a {
+        cap::Availability::Unknown => "unknown",
+        cap::Availability::NativeHumanOnly => "native_human_only",
+        cap::Availability::ProviderUnsupported => "unsupported",
+        cap::Availability::BlockedByPolicy => "blocked",
+    }
 }
-fn valid_time(observed:u64,expires:u64,now:u64,limit:u64)->bool{
-    observed<=now&&now<expires&&expires<=limit&&expires-observed<=120_000
+fn valid_time(observed: u64, expires: u64, now: u64, limit: u64) -> bool {
+    observed <= now && now < expires && expires <= limit && expires - observed <= 120_000
 }
-pub(crate) fn project(request:&Request<'_>,batch:Batch,now:u64)->Result<View,Error>{
-    request.pin.matches(&batch.login,now).map_err(|_|Error::Identity)?;
-    if &batch.session!=request.session||!request.pin.distinct_evidence(&batch.evidence){
+pub(crate) fn project(request: &Request<'_>, batch: Batch, now: u64) -> Result<View, Error> {
+    request
+        .pin
+        .matches(&batch.login, now)
+        .map_err(|_| Error::Identity)?;
+    if &batch.session != request.session || !request.pin.distinct_evidence(&batch.evidence) {
         return Err(Error::Identity);
     }
-    let verified=request.pin.verified();
-    if batch.observed_ms<batch.login.observed_at_ms||
-        !valid_time(batch.observed_ms,batch.expires_ms,now,request.pin.expires_ms().min(verified.valid_until_ms).min(batch.login.valid_until_ms)){
+    let verified = request.pin.verified();
+    if batch.observed_ms < batch.login.observed_at_ms
+        || !valid_time(
+            batch.observed_ms,
+            batch.expires_ms,
+            now,
+            request
+                .pin
+                .expires_ms()
+                .min(verified.valid_until_ms)
+                .min(batch.login.valid_until_ms),
+        )
+    {
         return Err(Error::Expired);
     }
-    if batch.capabilities.len()>Feature::ALL.len()||batch.windows.len()>4{
+    if batch.capabilities.len() > Feature::ALL.len() || batch.windows.len() > 4 {
         return Err(Error::Invalid);
     }
-    let mut caps=cap::Catalog::new(verified.clone(),now).map_err(Error::Capability)?;
-    let mut seen=Vec::new();
-    let mut evidence=Vec::new();
-    let mut expires=batch.expires_ms;
-    for observation in batch.capabilities{
-        if seen.contains(&observation.feature)||observation.evidence==batch.evidence
-            ||!request.pin.distinct_evidence(&observation.evidence)
-            ||evidence.contains(&observation.evidence)
-            ||observation.observed_at_ms>batch.observed_ms
-            ||observation.observed_at_ms<batch.login.observed_at_ms
-            ||observation.valid_until_ms>batch.expires_ms{
+    let mut caps = cap::Catalog::new(verified.clone(), now).map_err(Error::Capability)?;
+    let mut seen = Vec::new();
+    let mut evidence = Vec::new();
+    let mut expires = batch.expires_ms;
+    for observation in batch.capabilities {
+        if seen.contains(&observation.feature)
+            || observation.evidence == batch.evidence
+            || !request.pin.distinct_evidence(&observation.evidence)
+            || evidence.contains(&observation.evidence)
+            || observation.observed_at_ms > batch.observed_ms
+            || observation.observed_at_ms < batch.login.observed_at_ms
+            || observation.valid_until_ms > batch.expires_ms
+        {
             return Err(Error::Invalid);
         }
         seen.push(observation.feature);
         evidence.push(observation.evidence.clone());
-        expires=expires.min(observation.valid_until_ms);
-        caps.record(observation,now).map_err(Error::Capability)?;
+        expires = expires.min(observation.valid_until_ms);
+        caps.record(observation, now).map_err(Error::Capability)?;
     }
-    let capabilities=caps.rows(cap::Route::OfficialInteractiveCli,now).into_iter().map(|r|CapabilityView{
-        feature:feature(r.feature),availability:available(r.availability),automation:r.rustollama_automation,
-        measured_telemetry:r.measured_telemetry,
-    }).collect();
-    let mut windows=Vec::new();let mut kinds=Vec::new();
-    for w in batch.windows{
-        if kinds.contains(&w.kind)||w.used_basis_points.is_some_and(|p|p>1_000_000)
-            ||w.reset_unix_ms==Some(0)||(w.used_basis_points.is_none()&&w.reset_unix_ms.is_none()){
+    let capabilities = caps
+        .rows(cap::Route::OfficialInteractiveCli, now)
+        .into_iter()
+        .map(|r| CapabilityView {
+            feature: feature(r.feature),
+            availability: available(r.availability),
+            automation: r.rustollama_automation,
+            measured_telemetry: r.measured_telemetry,
+        })
+        .collect();
+    let mut windows = Vec::new();
+    let mut kinds = Vec::new();
+    for w in batch.windows {
+        if kinds.contains(&w.kind)
+            || w.used_basis_points.is_some_and(|p| p > 1_000_000)
+            || w.reset_unix_ms == Some(0)
+            || (w.used_basis_points.is_none() && w.reset_unix_ms.is_none())
+        {
             return Err(Error::Invalid);
         }
         kinds.push(w.kind);
-        windows.push(WindowView{kind:window(w.kind),used_basis_points:w.used_basis_points,reset_unix_ms:w.reset_unix_ms});
+        windows.push(WindowView {
+            kind: window(w.kind),
+            used_basis_points: w.used_basis_points,
+            reset_unix_ms: w.reset_unix_ms,
+        });
     }
-    let context=match batch.context{
-        None=>None,
-        Some(c)=>{
-            if request.attempt!=Some(&c.attempt)||c.max_tokens==Some(0)
-                ||c.used_tokens.zip(c.max_tokens).is_some_and(|(used,max)|used>max)
-                ||(c.used_tokens.is_none()&&c.max_tokens.is_none()){
+    let context = match batch.context {
+        None => None,
+        Some(c) => {
+            if request.attempt != Some(&c.attempt)
+                || c.max_tokens == Some(0)
+                || c.used_tokens
+                    .zip(c.max_tokens)
+                    .is_some_and(|(used, max)| used > max)
+                || (c.used_tokens.is_none() && c.max_tokens.is_none())
+            {
                 return Err(Error::Invalid);
             }
-            Some(ContextView{used_tokens:c.used_tokens,max_tokens:c.max_tokens})
+            Some(ContextView {
+                used_tokens: c.used_tokens,
+                max_tokens: c.max_tokens,
+            })
         }
     };
-    Ok(View{account:verified.account.key.account.as_str().into(),session:request.session.as_str().into(),
-        release:verified.target.release().into(),observed_ms:batch.observed_ms,expires_ms:expires,
-        provenance:"reviewed_native_observation",capabilities,windows,context,
-        run_input_tokens:None,run_output_tokens:None,billed_tokens:None})
+    Ok(View {
+        account: verified.account.key.account.as_str().into(),
+        session: request.session.as_str().into(),
+        release: verified.target.release().into(),
+        observed_ms: batch.observed_ms,
+        expires_ms: expires,
+        provenance: "reviewed_native_observation",
+        capabilities,
+        windows,
+        context,
+        run_input_tokens: None,
+        run_output_tokens: None,
+        billed_tokens: None,
+    })
 }
 #[cfg(test)]
-mod tests{
+mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use ai_domain::{ConversationId,OwnerId,ProjectId,Support,WorkspaceId};
-    use ai_provider_gateway::{AccountId,AccountKey,AccountSnapshot,AccountState,Billing,ProviderId,Scope};
-    use ai_provider_gateway::claude::manual::{Target,Verified,authorization::{Charge,NativeLogin}};
+    use ai_domain::{ConversationId, OwnerId, ProjectId, Support, WorkspaceId};
+    use ai_provider_gateway::claude::manual::{
+        Target, Verified,
+        authorization::{Charge, NativeLogin},
+    };
+    use ai_provider_gateway::{
+        AccountId, AccountKey, AccountSnapshot, AccountState, Billing, ProviderId, Scope,
+    };
     use std::path::PathBuf;
-    fn ev(s:&str)->EvidenceId{EvidenceId::parse(s).unwrap()}
-    fn login()->AccountObservation{
-        let owner=OwnerId::parse("owner").unwrap();
-        let base=PathBuf::from("/fixture");
-        let v=Verified{target:Target::new(base.join("claude"),base.join("project"),
-            "fixture".into(),[1;32],[2;32]).unwrap(),
-            account:AccountSnapshot{key:AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").unwrap(),
-                account:AccountId::parse("account").unwrap()},scope:Scope{owner,
-                workspace:WorkspaceId::parse("workspace").unwrap(),project:Some(ProjectId::parse("project").unwrap()),
-                conversation:ConversationId::parse("chat").unwrap()},billing:Billing::Subscription,
-                state:AccountState::Active,valid_until_ms:100},
-            official_binary:ev("binary"),permitted_interactive_use:ev("terms"),
-            subscription_no_extra_charge:ev("billing"),effective_config_review:ev("config"),
-            workspace_review:ev("workspace"),observed_at_ms:1,valid_until_ms:80};
-        AccountObservation{verified:v,generation:1,login_binding:ev("login"),isolation_evidence:ev("isolation"),
-            login:NativeLogin::OfficialIsolated,charge:Charge::VerifiedNoExtraCharge,observed_at_ms:1,valid_until_ms:80}
+    fn ev(s: &str) -> EvidenceId {
+        EvidenceId::parse(s).unwrap()
     }
-    fn batch(login:AccountObservation,session:&SessionId,attempt:&AttemptId)->Batch{
-        let v=&login.verified;
-        let capabilities=vec![NativeObservation{account:v.account.key.clone(),scope:v.account.scope.clone(),
-            release:v.target.release().into(),feature:Feature::Context,support:Support::Supported,
-            evidence:ev("cap"),observed_at_ms:3,valid_until_ms:20}];
-        Batch{session:session.clone(),login,evidence:ev("batch"),observed_ms:4,expires_ms:30,capabilities,
-            windows:vec![Window{kind:WindowKind::Weekly,used_basis_points:Some(0),reset_unix_ms:None}],
-            context:Some(Context{attempt:attempt.clone(),used_tokens:None,max_tokens:Some(1000)})}
+    fn login() -> AccountObservation {
+        let owner = OwnerId::parse("owner").unwrap();
+        let base = PathBuf::from("/fixture");
+        let v = Verified {
+            target: Target::new(
+                base.join("claude"),
+                base.join("project"),
+                "fixture".into(),
+                [1; 32],
+                [2; 32],
+            )
+            .unwrap(),
+            account: AccountSnapshot {
+                key: AccountKey {
+                    owner: owner.clone(),
+                    provider: ProviderId::parse("claude").unwrap(),
+                    account: AccountId::parse("account").unwrap(),
+                },
+                scope: Scope {
+                    owner,
+                    workspace: WorkspaceId::parse("workspace").unwrap(),
+                    project: Some(ProjectId::parse("project").unwrap()),
+                    conversation: ConversationId::parse("chat").unwrap(),
+                },
+                billing: Billing::Subscription,
+                state: AccountState::Active,
+                valid_until_ms: 100,
+            },
+            official_binary: ev("binary"),
+            permitted_interactive_use: ev("terms"),
+            subscription_no_extra_charge: ev("billing"),
+            effective_config_review: ev("config"),
+            workspace_review: ev("workspace"),
+            observed_at_ms: 1,
+            valid_until_ms: 80,
+        };
+        AccountObservation {
+            verified: v,
+            generation: 1,
+            login_binding: ev("login"),
+            isolation_evidence: ev("isolation"),
+            login: NativeLogin::OfficialIsolated,
+            charge: Charge::VerifiedNoExtraCharge,
+            observed_at_ms: 1,
+            valid_until_ms: 80,
+        }
+    }
+    fn batch(login: AccountObservation, session: &SessionId, attempt: &AttemptId) -> Batch {
+        let v = &login.verified;
+        let capabilities = vec![NativeObservation {
+            account: v.account.key.clone(),
+            scope: v.account.scope.clone(),
+            release: v.target.release().into(),
+            feature: Feature::Context,
+            support: Support::Supported,
+            evidence: ev("cap"),
+            observed_at_ms: 3,
+            valid_until_ms: 20,
+        }];
+        Batch {
+            session: session.clone(),
+            login,
+            evidence: ev("batch"),
+            observed_ms: 4,
+            expires_ms: 30,
+            capabilities,
+            windows: vec![Window {
+                kind: WindowKind::Weekly,
+                used_basis_points: Some(0),
+                reset_unix_ms: None,
+            }],
+            context: Some(Context {
+                attempt: attempt.clone(),
+                used_tokens: None,
+                max_tokens: Some(1000),
+            }),
+        }
     }
     #[test]
-    fn native_projection_preserves_unknown_and_earliest_expiry(){
-        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
-        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
-        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        let view=project(&req,batch(login,&session,&attempt),5).unwrap();
-        assert_eq!(view.expires_ms,20);assert_eq!(view.windows[0].used_basis_points,Some(0));
-        assert_eq!(view.context.unwrap().used_tokens,None);
-        assert!(view.capabilities.iter().all(|c|!c.automation&&!c.measured_telemetry));
-        assert!(view.capabilities.iter().any(|c|c.feature=="context"&&c.availability=="native_human_only"));
-        assert!(view.capabilities.iter().any(|c|c.feature=="structured_events"&&c.availability=="blocked"));
-        assert_eq!(view.billed_tokens,None);
+    fn native_projection_preserves_unknown_and_earliest_expiry() {
+        let login = login();
+        let pin = Pin::new(login.clone(), 2).unwrap();
+        let session = SessionId::parse("s").unwrap();
+        let attempt = AttemptId::parse("a").unwrap();
+        let req = Request {
+            session: &session,
+            pin: &pin,
+            attempt: Some(&attempt),
+        };
+        let view = project(&req, batch(login, &session, &attempt), 5).unwrap();
+        assert_eq!(view.expires_ms, 20);
+        assert_eq!(view.windows[0].used_basis_points, Some(0));
+        assert_eq!(view.context.unwrap().used_tokens, None);
+        assert!(
+            view.capabilities
+                .iter()
+                .all(|c| !c.automation && !c.measured_telemetry)
+        );
+        assert!(
+            view.capabilities
+                .iter()
+                .any(|c| c.feature == "context" && c.availability == "native_human_only")
+        );
+        assert!(
+            view.capabilities
+                .iter()
+                .any(|c| c.feature == "structured_events" && c.availability == "blocked")
+        );
+        assert_eq!(view.billed_tokens, None);
     }
     #[test]
-    fn rejects_other_attempt_account_and_invalid_context(){
-        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
-        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
-        let other=AttemptId::parse("b").unwrap();
-        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        assert!(matches!(project(&req,batch(login.clone(),&session,&other),5),Err(Error::Invalid)));
-        let mut b=batch(login.clone(),&session,&attempt);b.login.generation=2;
-        assert!(matches!(project(&req,b,5),Err(Error::Identity)));
-        let mut b=batch(login.clone(),&session,&attempt);b.context.as_mut().unwrap().used_tokens=Some(1001);
-        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
-        let mut b=batch(login,&session,&attempt);b.windows.push(Window{kind:WindowKind::Weekly,
-            used_basis_points:Some(5),reset_unix_ms:None});
-        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
+    fn rejects_other_attempt_account_and_invalid_context() {
+        let login = login();
+        let pin = Pin::new(login.clone(), 2).unwrap();
+        let session = SessionId::parse("s").unwrap();
+        let attempt = AttemptId::parse("a").unwrap();
+        let other = AttemptId::parse("b").unwrap();
+        let req = Request {
+            session: &session,
+            pin: &pin,
+            attempt: Some(&attempt),
+        };
+        assert!(matches!(
+            project(&req, batch(login.clone(), &session, &other), 5),
+            Err(Error::Invalid)
+        ));
+        let mut b = batch(login.clone(), &session, &attempt);
+        b.login.generation = 2;
+        assert!(matches!(project(&req, b, 5), Err(Error::Identity)));
+        let mut b = batch(login.clone(), &session, &attempt);
+        b.context.as_mut().unwrap().used_tokens = Some(1001);
+        assert!(matches!(project(&req, b, 5), Err(Error::Invalid)));
+        let mut b = batch(login, &session, &attempt);
+        b.windows.push(Window {
+            kind: WindowKind::Weekly,
+            used_basis_points: Some(5),
+            reset_unix_ms: None,
+        });
+        assert!(matches!(project(&req, b, 5), Err(Error::Invalid)));
     }
     #[test]
-    fn reviewed_handoff_is_single_use_and_replacement_fails_closed(){
-        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
-        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
-        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        let mut source=ReviewedObserver::default();
-        source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
+    fn reviewed_handoff_is_single_use_and_replacement_fails_closed() {
+        let login = login();
+        let pin = Pin::new(login.clone(), 2).unwrap();
+        let session = SessionId::parse("s").unwrap();
+        let attempt = AttemptId::parse("a").unwrap();
+        let req = Request {
+            session: &session,
+            pin: &pin,
+            attempt: Some(&attempt),
+        };
+        let mut source = ReviewedObserver::default();
+        source
+            .replace(&req, batch(login.clone(), &session, &attempt), 5)
+            .unwrap();
         assert!(source.current(&req).is_ok());
-        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
-        source.replace(&req,batch(login.clone(),&session,&attempt),5).unwrap();
-        assert!(source.replace(&req,batch(login,&session,&attempt),30).is_err());
-        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
+        assert!(matches!(source.current(&req), Err(Error::Unavailable)));
+        source
+            .replace(&req, batch(login.clone(), &session, &attempt), 5)
+            .unwrap();
+        assert!(
+            source
+                .replace(&req, batch(login, &session, &attempt), 30)
+                .is_err()
+        );
+        assert!(matches!(source.current(&req), Err(Error::Unavailable)));
     }
     #[test]
-    fn context_free_review_cannot_cross_attempt_change(){
-        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
-        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
-        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        let mut b=batch(login,&session,&attempt);b.context=None;
-        let mut source=ReviewedObserver::default();source.replace(&req,b,5).unwrap();
-        let changed=Request{session:&session,pin:&pin,attempt:None};
-        assert!(matches!(source.current(&changed),Err(Error::Identity)));
-        assert!(matches!(source.current(&req),Err(Error::Unavailable)));
+    fn context_free_review_cannot_cross_attempt_change() {
+        let login = login();
+        let pin = Pin::new(login.clone(), 2).unwrap();
+        let session = SessionId::parse("s").unwrap();
+        let attempt = AttemptId::parse("a").unwrap();
+        let req = Request {
+            session: &session,
+            pin: &pin,
+            attempt: Some(&attempt),
+        };
+        let mut b = batch(login, &session, &attempt);
+        b.context = None;
+        let mut source = ReviewedObserver::default();
+        source.replace(&req, b, 5).unwrap();
+        let changed = Request {
+            session: &session,
+            pin: &pin,
+            attempt: None,
+        };
+        assert!(matches!(source.current(&changed), Err(Error::Identity)));
+        assert!(matches!(source.current(&req), Err(Error::Unavailable)));
     }
     #[test]
-    fn batch_cannot_outlive_login_or_contain_future_capability(){
-        let login=login();let pin=Pin::new(login.clone(),2).unwrap();
-        let session=SessionId::parse("s").unwrap();let attempt=AttemptId::parse("a").unwrap();
-        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        let mut b=batch(login.clone(),&session,&attempt);
-        b.capabilities[0].observed_at_ms=5;
-        assert!(matches!(project(&req,b,5),Err(Error::Invalid)));
-        let mut b=batch(login,&session,&attempt);b.expires_ms=81;
-        assert!(matches!(project(&req,b,5),Err(Error::Expired)));
+    fn batch_cannot_outlive_login_or_contain_future_capability() {
+        let login = login();
+        let pin = Pin::new(login.clone(), 2).unwrap();
+        let session = SessionId::parse("s").unwrap();
+        let attempt = AttemptId::parse("a").unwrap();
+        let req = Request {
+            session: &session,
+            pin: &pin,
+            attempt: Some(&attempt),
+        };
+        let mut b = batch(login.clone(), &session, &attempt);
+        b.capabilities[0].observed_at_ms = 5;
+        assert!(matches!(project(&req, b, 5), Err(Error::Invalid)));
+        let mut b = batch(login, &session, &attempt);
+        b.expires_ms = 81;
+        assert!(matches!(project(&req, b, 5), Err(Error::Expired)));
     }
     #[test]
-    fn observations_are_bounded_and_expire(){
-        assert!(valid_time(10,20,10,20));
-        assert!(!valid_time(10,20,20,20));
-        assert!(!valid_time(11,20,10,20));
-        assert!(!valid_time(10,21,15,20));
-        assert!(!valid_time(0,120_001,10,120_001));
+    fn observations_are_bounded_and_expire() {
+        assert!(valid_time(10, 20, 10, 20));
+        assert!(!valid_time(10, 20, 20, 20));
+        assert!(!valid_time(11, 20, 10, 20));
+        assert!(!valid_time(10, 21, 15, 20));
+        assert!(!valid_time(0, 120_001, 10, 120_001));
     }
 }

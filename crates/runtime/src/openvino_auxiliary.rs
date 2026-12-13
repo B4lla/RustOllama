@@ -2,8 +2,8 @@
 //! A direct-child capture does not prove physical device identity or cleanup.
 use crate::accelerator::{Backend, CacheState, CompileCacheKey, Device, Digest, Format, Key};
 use crate::accelerator_session::{Fence, Launch, PoolCoordinator};
-use crate::auxiliary_dispatch::{self, Captured, CompletionReview, Ticket};
 use crate::artifact_cache::{self, Cache, Expected, Insert, Key as ArtifactKey, Space};
+use crate::auxiliary_dispatch::{self, Captured, CompletionReview, Ticket};
 use crate::auxiliary_task::{Output, Prepared};
 use crate::native_probe::{Control, Helper, err, reviewed_file};
 use crate::openvino_probe::{Family, device_family};
@@ -11,7 +11,10 @@ use sha2::{Digest as Hash, Sha256};
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -144,13 +147,7 @@ fn lower_hex(s: &str) -> bool {
         .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn decode(
-    raw: &[u8],
-    prepared: &Prepared,
-    key: Key,
-    device: &str,
-    build: &str,
-) -> io::Result<Run> {
+fn decode(raw: &[u8], prepared: &Prepared, key: Key, device: &str, build: &str) -> io::Result<Run> {
     use std::fmt::Write as _;
     if raw.len() > MAX_CAPTURE {
         return Err(err("auxiliary capture limit"));
@@ -161,7 +158,17 @@ fn decode(
     }
     let mut lines = text.lines();
     let fields: Vec<_> = lines.next().unwrap_or("").split('\t').collect();
-    let ["OVA1", version, effective, rows, width, read, compile, infer] = fields.as_slice() else {
+    let [
+        "OVA1",
+        version,
+        effective,
+        rows,
+        width,
+        read,
+        compile,
+        infer,
+    ] = fields.as_slice()
+    else {
         return Err(err("invalid auxiliary capture header"));
     };
     let mut expected_version = String::with_capacity(build.len() * 2);
@@ -178,7 +185,9 @@ fn decode(
     {
         return Err(err("auxiliary capture identity or shape mismatch"));
     }
-    let values = lines.next().ok_or_else(|| err("missing auxiliary values"))?;
+    let values = lines
+        .next()
+        .ok_or_else(|| err("missing auxiliary values"))?;
     if values.len() != expected_rows * expected_width * 8
         || !lower_hex(values)
         || lines.next() != Some("END")
@@ -258,7 +267,9 @@ struct DeliveryPermit(Arc<AtomicU8>);
 
 impl DeliveryPermit {
     fn seal(&self) -> bool {
-        self.0.compare_exchange(OPEN, SEALED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        self.0
+            .compare_exchange(OPEN, SEALED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -317,7 +328,10 @@ impl StopHandle {
         if fence != self.fence {
             return false;
         }
-        match self.gate.compare_exchange(OPEN, STOPPED, Ordering::AcqRel, Ordering::Acquire) {
+        match self
+            .gate
+            .compare_exchange(OPEN, STOPPED, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => {
                 self.sender.send_replace(true);
                 true
@@ -369,7 +383,9 @@ impl Invocation<'_> {
         mode: DispatchMode<'_>,
     ) -> Result<DispatchCapture, DispatchError> {
         let (handle, control) = stop_channel(launch);
-        let result = self.dispatch_controlled(pool, launch, now, mode, control).await;
+        let result = self
+            .dispatch_controlled(pool, launch, now, mode, control)
+            .await;
         drop(handle);
         result
     }
@@ -390,23 +406,33 @@ impl Invocation<'_> {
         if self.key != launch.key || attempt.launch != launch {
             return Err(DispatchError::Gate(auxiliary_dispatch::Error::Binding));
         }
-        let seconds = launch.deadline.checked_sub(now).ok_or(DispatchError::Deadline)?;
+        let seconds = launch
+            .deadline
+            .checked_sub(now)
+            .ok_or(DispatchError::Deadline)?;
         let limit = Duration::from_secs(seconds.min(600));
         let mut control = Control::new(attempt.receiver, limit).map_err(dispatch_error)?;
         let permit = attempt.permit;
         control.check().map_err(dispatch_error)?;
-        let ticket = Ticket::claim(pool, launch, self.prepared, now)
-            .map_err(DispatchError::Gate)?;
+        let ticket =
+            Ticket::claim(pool, launch, self.prepared, now).map_err(DispatchError::Gate)?;
         let cache_state = match &mode {
             DispatchMode::Fresh => CacheState::Cold,
             DispatchMode::ReviewedCache { .. } => CacheState::Warm,
         };
         let result = match mode {
-            DispatchMode::Fresh => self.fresh_packet_controlled(false, Some(&mut control))
+            DispatchMode::Fresh => self
+                .fresh_packet_controlled(false, Some(&mut control))
                 .await
                 .and_then(|raw| self.decode(&raw)),
-            DispatchMode::ReviewedCache { cache, compiler, review, max_age } => {
-                self.load_inner(cache, compiler, review, now, max_age, Some(&mut control)).await
+            DispatchMode::ReviewedCache {
+                cache,
+                compiler,
+                review,
+                max_age,
+            } => {
+                self.load_inner(cache, compiler, review, now, max_age, Some(&mut control))
+                    .await
             }
         };
         let run = match result.and_then(|run| control.check().map(|_| run)) {
@@ -494,8 +520,16 @@ impl Invocation<'_> {
         ];
         let cap = if export { MAX_PACKET } else { MAX_CAPTURE };
         let raw = match control {
-            Some(control) => self.helper.capture_controlled(&args, cap, Some(&input), control).await?,
-            None => self.helper.capture_with_input(&args, cap, Some(&input)).await?,
+            Some(control) => {
+                self.helper
+                    .capture_controlled(&args, cap, Some(&input), control)
+                    .await?
+            }
+            None => {
+                self.helper
+                    .capture_with_input(&args, cap, Some(&input))
+                    .await?
+            }
         };
         self.recheck()?;
         Ok(raw)
@@ -527,8 +561,16 @@ impl Invocation<'_> {
         self.recheck()?;
         let args = ["aux-ir-import", self.device];
         let raw = match control {
-            Some(control) => self.helper.capture_controlled(&args, MAX_CAPTURE, Some(&input), control).await?,
-            None => self.helper.capture_with_input(&args, MAX_CAPTURE, Some(&input)).await?,
+            Some(control) => {
+                self.helper
+                    .capture_controlled(&args, MAX_CAPTURE, Some(&input), control)
+                    .await?
+            }
+            None => {
+                self.helper
+                    .capture_with_input(&args, MAX_CAPTURE, Some(&input))
+                    .await?
+            }
         };
         self.recheck()?;
         let mut run = self.decode(&raw)?;
@@ -557,12 +599,7 @@ impl Invocation<'_> {
     /// Export and verify in a separate process before publishing bytes. The
     /// receipt is a local review candidate, not an authenticated attestation.
     /// The caller must enforce memory/cleanup gates for each native invocation.
-    pub async fn store(
-        &self,
-        cache: &mut Cache,
-        compiler: Digest,
-        now: u64,
-    ) -> io::Result<Stored> {
+    pub async fn store(&self, cache: &mut Cache, compiler: Digest, now: u64) -> io::Result<Stored> {
         if now == 0 {
             return Err(err("invalid auxiliary cache clock"));
         }
@@ -603,7 +640,8 @@ impl Invocation<'_> {
         now: u64,
         max_age: u64,
     ) -> io::Result<Run> {
-        self.load_inner(cache, compiler, review, now, max_age, None).await
+        self.load_inner(cache, compiler, review, now, max_age, None)
+            .await
     }
 
     async fn load_inner(
@@ -723,8 +761,8 @@ fn export_packet(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
         .take(128)
         .position(|&b| b == b'\n')
         .ok_or_else(|| err("invalid auxiliary export header"))?;
-    let header = std::str::from_utf8(&data[..end])
-        .map_err(|_| err("invalid auxiliary export header"))?;
+    let header =
+        std::str::from_utf8(&data[..end]).map_err(|_| err("invalid auxiliary export header"))?;
     let fields: Vec<_> = header.split('\t').collect();
     let ["OAX1", capture, blob] = fields.as_slice() else {
         return Err(err("invalid auxiliary export header"));
@@ -732,9 +770,7 @@ fn export_packet(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let capture = positive(capture)?;
     let blob = positive(blob)?;
     let body = &data[end + 1..];
-    if capture > MAX_CAPTURE as u64
-        || blob > MAX_BLOB as u64
-        || capture + blob != body.len() as u64
+    if capture > MAX_CAPTURE as u64 || blob > MAX_BLOB as u64 || capture + blob != body.len() as u64
     {
         return Err(err("invalid auxiliary export length"));
     }
@@ -782,14 +818,21 @@ mod tests {
     fn stop_handle_is_bound_to_attempt_and_cannot_reset() {
         let (_, key) = fixture();
         let launch = Launch {
-            fence: Fence { incarnation: 1, job: 1, attempt: 1 },
+            fence: Fence {
+                incarnation: 1,
+                job: 1,
+                attempt: 1,
+            },
             key,
             deadline: 100,
             pool: [11; 32],
             peak: 100,
         };
         let (handle, attempt) = stop_channel(launch);
-        let wrong = Fence { attempt: 2, ..launch.fence };
+        let wrong = Fence {
+            attempt: 2,
+            ..launch.fence
+        };
         assert!(!handle.request_stop(wrong));
         assert!(!*attempt.receiver.borrow());
         assert!(handle.clone().request_stop(launch.fence));
@@ -804,7 +847,11 @@ mod tests {
     fn stop_remains_live_after_receiver_drop_until_delivery_is_sealed() {
         let (_, key) = fixture();
         let launch = Launch {
-            fence: Fence { incarnation: 2, job: 1, attempt: 1 },
+            fence: Fence {
+                incarnation: 2,
+                job: 1,
+                attempt: 1,
+            },
             key,
             deadline: 100,
             pool: [11; 32],
@@ -828,7 +875,10 @@ mod tests {
         let (prepared, _) = fixture();
         let data = encode(&prepared).unwrap();
         assert_eq!(&data[..16], b"OVA1\0\0\0\x02\0\0\0\x02\0\0\0\x02");
-        assert_eq!(&data[16..32], &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0]);
+        assert_eq!(
+            &data[16..32],
+            &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0]
+        );
         assert_eq!(&data[32..], &[1, 1, 1, 0]);
     }
 
@@ -860,8 +910,14 @@ mod tests {
     fn cache_options_bind_shape_and_exact_alias() {
         let (prepared, key) = fixture();
         let other = Prepared::new(prepared.model_spec(), key, &[&[1], &[2]]).unwrap();
-        assert_ne!(cache_options(&prepared, "NPU"), cache_options(&other, "NPU"));
-        assert_ne!(cache_options(&prepared, "NPU"), cache_options(&prepared, "NPU.0"));
+        assert_ne!(
+            cache_options(&prepared, "NPU"),
+            cache_options(&other, "NPU")
+        );
+        assert_ne!(
+            cache_options(&prepared, "NPU"),
+            cache_options(&prepared, "NPU.0")
+        );
     }
 
     #[test]
@@ -874,9 +930,15 @@ mod tests {
             output_sha256: [4; 32],
         };
         let expected = review.expected().unwrap();
-        let other = CacheReview { workload: [5; 32], ..review };
+        let other = CacheReview {
+            workload: [5; 32],
+            ..review
+        };
         assert_ne!(other.expected().unwrap().provenance, expected.provenance);
-        let other = CacheReview { output_sha256: [5; 32], ..review };
+        let other = CacheReview {
+            output_sha256: [5; 32],
+            ..review
+        };
         assert_ne!(other.expected().unwrap().provenance, expected.provenance);
         let invalid = CacheReview { bytes: 0, ..review };
         assert!(invalid.expected().is_err());

@@ -2,8 +2,15 @@
 //! Provider notifications never prove identity, revocation or billing state.
 //! The principal owns the fresh credential/registry/broker review and durable
 //! fence; this module exposes only bounded metadata, not provider error text.
-use super::{body, checked_id, Host};
-use crate::{codex::{ConnectionId, Incoming, Method}, lifecycle::{Digest, Lease, dispatch::transport::{Decoded, Error}}, ThreadBinding};
+use super::{Host, body, checked_id};
+use crate::{
+    ThreadBinding,
+    codex::{ConnectionId, Incoming, Method},
+    lifecycle::{
+        Digest, Lease,
+        dispatch::transport::{Decoded, Error},
+    },
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -71,17 +78,29 @@ fn fault(value: &Value) -> Option<Fault> {
         Some("unauthorized") => return Some(Fault::Unauthorized),
         Some("rateLimitExceeded") => return Some(Fault::RateLimited),
         Some("usageLimitExceeded") => return Some(Fault::UsageLimit),
-        Some("sessionBudgetExceeded" | "apiKeySpendLimitExceeded" |
-            "projectSpendLimitExceeded" | "organizationSpendLimitExceeded") => return Some(Fault::BudgetLimit),
+        Some(
+            "sessionBudgetExceeded"
+            | "apiKeySpendLimitExceeded"
+            | "projectSpendLimitExceeded"
+            | "organizationSpendLimitExceeded",
+        ) => return Some(Fault::BudgetLimit),
         _ => {}
     }
     let object = value.as_object()?;
-    if object.len() != 1 { return None; }
-    for key in ["httpConnectionFailed", "responseStreamConnectionFailed",
-        "responseStreamDisconnected", "responseTooManyFailedAttempts"] {
+    if object.len() != 1 {
+        return None;
+    }
+    for key in [
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    ] {
         if let Some(detail) = object.get(key) {
             let detail = detail.as_object()?;
-            if detail.len() != 1 { return None; }
+            if detail.len() != 1 {
+                return None;
+            }
             return match detail.get("httpStatusCode")?.as_u64()? {
                 401 => Some(Fault::Unauthorized),
                 429 => Some(Fault::RateLimited),
@@ -96,8 +115,11 @@ fn from_error(error: &TurnError) -> Option<Fault> {
     fault(error.codex_error_info.as_ref()?)
 }
 
-pub(super) fn decode(incoming: Incoming, line: &str, host: &mut impl Host)
-    -> Result<Option<Decoded>, Error> {
+pub(super) fn decode(
+    incoming: Incoming,
+    line: &str,
+    host: &mut impl Host,
+) -> Result<Option<Decoded>, Error> {
     let (thread, turn, fault) = match incoming {
         Incoming::Notification(Method::AccountUpdated) => {
             let notice: Updated = body(line, true)?;
@@ -116,7 +138,9 @@ pub(super) fn decode(incoming: Incoming, line: &str, host: &mut impl Host)
         }
         Incoming::Notification(Method::TurnCompleted) => {
             let notice: Terminal = body(line, true)?;
-            let Some(fault) = notice.turn.error.as_ref().and_then(from_error) else { return Ok(None); };
+            let Some(fault) = notice.turn.error.as_ref().and_then(from_error) else {
+                return Ok(None);
+            };
             (notice.thread_id, notice.turn.id, fault)
         }
         _ => return Ok(None),
@@ -135,9 +159,12 @@ mod tests {
     use serde_json::json;
     #[test]
     fn exact_machine_codes_never_conflate_usage_rate_or_budget() {
-        for (code, expected) in [("unauthorized", Fault::Unauthorized),
-            ("rateLimitExceeded", Fault::RateLimited), ("usageLimitExceeded", Fault::UsageLimit),
-            ("apiKeySpendLimitExceeded", Fault::BudgetLimit)] {
+        for (code, expected) in [
+            ("unauthorized", Fault::Unauthorized),
+            ("rateLimitExceeded", Fault::RateLimited),
+            ("usageLimitExceeded", Fault::UsageLimit),
+            ("apiKeySpendLimitExceeded", Fault::BudgetLimit),
+        ] {
             assert_eq!(fault(&json!(code)), Some(expected));
         }
         assert_eq!(fault(&json!("401 Unauthorized")), None);
@@ -146,11 +173,23 @@ mod tests {
     }
     #[test]
     fn http_code_only_from_documented_variant() {
-        assert_eq!(fault(&json!({"responseStreamDisconnected":{"httpStatusCode":401}})), Some(Fault::Unauthorized));
-        assert_eq!(fault(&json!({"httpConnectionFailed":{"httpStatusCode":429}})), Some(Fault::RateLimited));
-        assert_eq!(fault(&json!({"responseStreamDisconnected":{"httpStatusCode":403}})), None);
+        assert_eq!(
+            fault(&json!({"responseStreamDisconnected":{"httpStatusCode":401}})),
+            Some(Fault::Unauthorized)
+        );
+        assert_eq!(
+            fault(&json!({"httpConnectionFailed":{"httpStatusCode":429}})),
+            Some(Fault::RateLimited)
+        );
+        assert_eq!(
+            fault(&json!({"responseStreamDisconnected":{"httpStatusCode":403}})),
+            None
+        );
         assert_eq!(fault(&json!({"newVariant":{"httpStatusCode":401}})), None);
-        assert_eq!(fault(&json!({"httpConnectionFailed":{"httpStatusCode":"401"}})), None);
+        assert_eq!(
+            fault(&json!({"httpConnectionFailed":{"httpStatusCode":"401"}})),
+            None
+        );
     }
     #[test]
     fn only_structured_error_counts_and_retry_flag_does_not_override() {
@@ -166,7 +205,10 @@ mod tests {
     fn terminal_error_has_same_projection_without_authorizing_terminal() {
         let line = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","error":{"message":"private","codexErrorInfo":"usageLimitExceeded"}}}}"#;
         let n: Terminal = body(line, true).unwrap();
-        assert_eq!(from_error(n.turn.error.as_ref().unwrap()), Some(Fault::UsageLimit));
+        assert_eq!(
+            from_error(n.turn.error.as_ref().unwrap()),
+            Some(Fault::UsageLimit)
+        );
         let n: Terminal = body(&line.replace("\"usageLimitExceeded\"", "\"other\""), true).unwrap();
         assert_eq!(n.turn.error.as_ref().and_then(from_error), None);
     }

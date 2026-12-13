@@ -111,8 +111,12 @@ impl ModelSpec {
             Format::OpenVinoIr => 2,
         }]);
         let tag = match self.output {
-            OutputSpec::Embedding { normalize: false, .. } => 1,
-            OutputSpec::Embedding { normalize: true, .. } => 2,
+            OutputSpec::Embedding {
+                normalize: false, ..
+            } => 1,
+            OutputSpec::Embedding {
+                normalize: true, ..
+            } => 2,
             OutputSpec::Classification { .. } => 3,
             OutputSpec::Reranking => 4,
         };
@@ -175,7 +179,11 @@ impl Prepared {
         if inputs.is_empty() || inputs.len() > MAX_BATCH {
             return Err(Error::Limit);
         }
-        let columns = inputs.iter().map(|row| row.len()).max().ok_or(Error::InvalidInput)?;
+        let columns = inputs
+            .iter()
+            .map(|row| row.len())
+            .max()
+            .ok_or(Error::InvalidInput)?;
         if columns == 0 || columns > spec.max_tokens as usize {
             return Err(Error::Limit);
         }

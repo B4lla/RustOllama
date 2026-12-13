@@ -5,9 +5,18 @@
 //! Kernel reference: https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
 use super::Error;
 use crate::lifecycle::Digest;
-use std::{fs::{self, File, OpenOptions}, io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt, path::{Path, PathBuf}, time::Duration};
-use tokio::{process::{Child, ChildStdin, ChildStdout}, io::{AsyncReadExt, AsyncWriteExt}, time::{Instant, sleep_until, timeout_at}};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdin, ChildStdout},
+    time::{Instant, sleep_until, timeout_at},
+};
 
 const MAX_CONTROL_BYTES: u64 = 256 * 1024;
 
@@ -24,8 +33,13 @@ pub struct Review {
 fn read(file: &mut File) -> Result<String, Error> {
     file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
     let mut text = String::new();
-    (&mut *file).take(MAX_CONTROL_BYTES+1).read_to_string(&mut text).map_err(|_| Error::Io)?;
-    if text.len() as u64 > MAX_CONTROL_BYTES { return Err(Error::Limit); }
+    (&mut *file)
+        .take(MAX_CONTROL_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Error::Io)?;
+    if text.len() as u64 > MAX_CONTROL_BYTES {
+        return Err(Error::Limit);
+    }
     Ok(text)
 }
 fn populated(text: &str) -> Result<bool, Error> {
@@ -34,20 +48,32 @@ fn populated(text: &str) -> Result<bool, Error> {
         let mut fields = line.split_ascii_whitespace();
         let name = fields.next().ok_or(Error::Review)?;
         let value = fields.next().ok_or(Error::Review)?;
-        if fields.next().is_some() { return Err(Error::Review); }
+        if fields.next().is_some() {
+            return Err(Error::Review);
+        }
         if name == "populated" {
-            if result.is_some() { return Err(Error::Review); }
-            result = Some(match value { "0" => false, "1" => true, _ => return Err(Error::Review) });
+            if result.is_some() {
+                return Err(Error::Review);
+            }
+            result = Some(match value {
+                "0" => false,
+                "1" => true,
+                _ => return Err(Error::Review),
+            });
         }
     }
     result.ok_or(Error::Review)
 }
 fn members(text: &str, pid: u32) -> Result<bool, Error> {
-    if pid == 0 { return Err(Error::Review); }
+    if pid == 0 {
+        return Err(Error::Review);
+    }
     let mut found = false;
     for line in text.lines() {
         let value = line.parse::<u32>().map_err(|_| Error::Review)?;
-        if value == 0 { return Err(Error::Review); }
+        if value == 0 {
+            return Err(Error::Review);
+        }
         found |= value == pid;
     }
     Ok(found)
@@ -55,16 +81,24 @@ fn members(text: &str, pid: u32) -> Result<bool, Error> {
 fn same_handle(path: &Path, file: &File, directory: bool) -> Result<(), Error> {
     let link = fs::symlink_metadata(path).map_err(|_| Error::Path)?;
     let handle = file.metadata().map_err(|_| Error::Io)?;
-    if link.file_type().is_symlink() || link.is_dir() != directory || handle.is_dir() != directory
+    if link.file_type().is_symlink()
+        || link.is_dir() != directory
+        || handle.is_dir() != directory
         || (!directory && (!link.is_file() || !handle.is_file()))
-        || link.dev() != handle.dev() || link.ino() != handle.ino() {
+        || link.dev() != handle.dev()
+        || link.ino() != handle.ino()
+    {
         return Err(Error::Path);
     }
     Ok(())
 }
 fn control(path: &Path, name: &str, read: bool, write: bool) -> Result<File, Error> {
     let p = path.join(name);
-    let file = OpenOptions::new().read(read).write(write).open(&p).map_err(|_| Error::Io)?;
+    let file = OpenOptions::new()
+        .read(read)
+        .write(write)
+        .open(&p)
+        .map_err(|_| Error::Io)?;
     same_handle(&p, &file, false)?;
     Ok(file)
 }
@@ -82,9 +116,16 @@ pub struct GateReview {
     pub release_verified: bool,
     pub immutable_paths_verified: bool,
 }
-struct Gate { executable: PathBuf, digest: Digest }
+struct Gate {
+    executable: PathBuf,
+    digest: Digest,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GateState { Waiting, Attempted, Released }
+enum GateState {
+    Waiting,
+    Attempted,
+    Released,
+}
 
 pub struct Group {
     path: PathBuf,
@@ -100,10 +141,17 @@ pub struct Group {
 impl Group {
     pub fn open(path: &Path, review: Review) -> Result<Self, Error> {
         let root = Path::new("/sys/fs/cgroup");
-        if !review.dedicated || !review.mount_verified || !review.migration_restricted
-            || !review.trusted_pre_attach_behavior || review.fingerprint == [0;32]
-            || path == root || !path.starts_with(root)
-            || fs::canonicalize(path).map_err(|_| Error::Path)? != path { return Err(Error::Review); }
+        if !review.dedicated
+            || !review.mount_verified
+            || !review.migration_restricted
+            || !review.trusted_pre_attach_behavior
+            || review.fingerprint == [0; 32]
+            || path == root
+            || !path.starts_with(root)
+            || fs::canonicalize(path).map_err(|_| Error::Path)? != path
+        {
+            return Err(Error::Review);
+        }
         let directory = File::open(path).map_err(|_| Error::Io)?;
         same_handle(path, &directory, true)?;
         // cgroup.kill is available only on supported non-root domain
@@ -111,32 +159,53 @@ impl Group {
         let events = control(path, "cgroup.events", true, false)?;
         let procs = control(path, "cgroup.procs", true, true)?;
         let kill_file = control(path, "cgroup.kill", false, true)?;
-        let mut group = Self { path: path.into(), directory, events, procs, kill_file,
-            fingerprint: review.fingerprint, armed: false, gate: None, gate_state: GateState::Waiting };
+        let mut group = Self {
+            path: path.into(),
+            directory,
+            events,
+            procs,
+            kill_file,
+            fingerprint: review.fingerprint,
+            armed: false,
+            gate: None,
+            gate_state: GateState::Waiting,
+        };
         group.require_empty()?;
         Ok(group)
     }
-    pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    pub fn fingerprint(&self) -> Digest {
+        self.fingerprint
+    }
     /// Opt in to the reviewed Linux pre-provider-exec gate. Only this
     /// launcher runs before attachment; it never forks or reads RPC input.
     pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
-        if review.fingerprint != self.fingerprint || review.digest == [0;32]
-            || !review.release_verified || !review.immutable_paths_verified
-            || self.armed || self.gate.is_some() {
+        if review.fingerprint != self.fingerprint
+            || review.digest == [0; 32]
+            || !review.release_verified
+            || !review.immutable_paths_verified
+            || self.armed
+            || self.gate.is_some()
+        {
             return Err(Error::Review);
         }
         let executable = super::canonical(&review.executable, true)?;
         if executable != review.executable || super::hash_file(&executable)? != review.digest {
             return Err(Error::ChangedExecutable);
         }
-        self.gate = Some(Gate { executable, digest: review.digest });
+        self.gate = Some(Gate {
+            executable,
+            digest: review.digest,
+        });
         Ok(self)
     }
-    pub(super) fn has_gate(&self) -> bool { self.gate.is_some() }
+    pub(super) fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
     pub(super) fn verify_gate(&self) -> Result<(), Error> {
         if let Some(gate) = &self.gate {
             if super::canonical(&gate.executable, true)? != gate.executable
-                || super::hash_file(&gate.executable)? != gate.digest {
+                || super::hash_file(&gate.executable)? != gate.digest
+            {
                 return Err(Error::ChangedExecutable);
             }
         }
@@ -144,49 +213,82 @@ impl Group {
     }
     /// Fixed argv only; caller applies the original cleared environment,
     /// cwd and stdio configuration. No RPC bytes are consumed by the gate.
-    pub(super) fn command(&self, executable: &Path, expected: Digest, profile: &Path, cwd: &Path)
-        -> Result<tokio::process::Command, Error> {
+    pub(super) fn command(
+        &self,
+        executable: &Path,
+        expected: Digest,
+        profile: &Path,
+        cwd: &Path,
+    ) -> Result<tokio::process::Command, Error> {
         let Some(gate) = &self.gate else {
             let mut command = tokio::process::Command::new(executable);
             command.arg("app-server");
             return Ok(command);
         };
-        if &gate.executable == executable || gate.executable.starts_with(profile)
-            || gate.executable.starts_with(cwd) {
+        if &gate.executable == executable
+            || gate.executable.starts_with(profile)
+            || gate.executable.starts_with(cwd)
+        {
             return Err(Error::Path);
         }
         self.check_handles()?;
         let meta = self.directory.metadata().map_err(|_| Error::Io)?;
         let mut command = tokio::process::Command::new(&gate.executable);
-        if expected == [0;32] { return Err(Error::Review); }
-        let digest: String = expected.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
-        command.arg(&self.path).arg(meta.dev().to_string()).arg(meta.ino().to_string())
-            .arg(executable).arg(digest)
-            .arg(self.fingerprint.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
+        if expected == [0; 32] {
+            return Err(Error::Review);
+        }
+        let digest: String = expected
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
+        command
+            .arg(&self.path)
+            .arg(meta.dev().to_string())
+            .arg(meta.ino().to_string())
+            .arg(executable)
+            .arg(digest)
+            .arg(
+                self.fingerprint
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(""),
+            );
         Ok(command)
     }
     /// Membership alone never releases the provider. The principal must
     /// pass the same fresh authorization boundary as Windows before RPC.
-    pub(super) async fn release_gate(&mut self, child: &mut Child,
-        input: &mut ChildStdin, output: &mut ChildStdout, wall: Instant) -> Result<(), Error> {
-        if self.gate.is_none() { return Ok(()); }
+    pub(super) async fn release_gate(
+        &mut self,
+        child: &mut Child,
+        input: &mut ChildStdin,
+        output: &mut ChildStdout,
+        wall: Instant,
+    ) -> Result<(), Error> {
+        if self.gate.is_none() {
+            return Ok(());
+        }
         if self.gate_state != GateState::Waiting || Instant::now() >= wall {
             return Err(Error::State);
         }
         self.check_member(child)?;
         self.gate_state = GateState::Attempted;
-        let mut frame = [0;40];
+        let mut frame = [0; 40];
         frame[..8].copy_from_slice(b"RACDX01!");
         frame[8..].copy_from_slice(&self.fingerprint);
-        let mut reply = [0;8];
+        let mut reply = [0; 8];
         let result = timeout_at(wall, async {
             input.write_all(&frame).await?;
             input.flush().await?;
             output.read_exact(&mut reply).await?;
             Ok::<(), std::io::Error>(())
-        }).await;
+        })
+        .await;
         let result = match result {
-            Ok(Ok(())) if &reply == b"RACDXOK!" && Instant::now() < wall => self.check_member(child),
+            Ok(Ok(())) if &reply == b"RACDXOK!" && Instant::now() < wall => {
+                self.check_member(child)
+            }
             Ok(Ok(())) => Err(Error::Review),
             Ok(Err(_)) => Err(Error::Io),
             Err(_) => Err(Error::Timeout),
@@ -213,21 +315,31 @@ impl Group {
         Ok(())
     }
     pub(super) fn attach(&mut self, child: &mut Child) -> Result<(), Error> {
-        if self.armed { return Err(Error::State); }
+        if self.armed {
+            return Err(Error::State);
+        }
         self.require_empty()?;
-        if child.try_wait().map_err(|_| Error::Io)?.is_some() { return Err(Error::Disconnected); }
+        if child.try_wait().map_err(|_| Error::Io)?.is_some() {
+            return Err(Error::Disconnected);
+        }
         let pid = child.id().filter(|n| *n != 0).ok_or(Error::Disconnected)?;
         // Only a directly owned, unreaped child; never accept an arbitrary
         // PID supplied over IPC. Host must prevent other group membership.
         self.armed = true;
         self.procs.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
-        self.procs.write_all(pid.to_string().as_bytes()).map_err(|_| Error::Io)?;
+        self.procs
+            .write_all(pid.to_string().as_bytes())
+            .map_err(|_| Error::Io)?;
         self.check_member(child)
     }
     pub(super) fn check_member(&mut self, child: &mut Child) -> Result<(), Error> {
-        if !self.armed { return Err(Error::State); }
+        if !self.armed {
+            return Err(Error::State);
+        }
         self.check_handles()?;
-        if child.try_wait().map_err(|_| Error::Io)?.is_some() { return Err(Error::Disconnected); }
+        if child.try_wait().map_err(|_| Error::Io)?.is_some() {
+            return Err(Error::Disconnected);
+        }
         let pid = child.id().ok_or(Error::Disconnected)?;
         if !members(&read(&mut self.procs)?, pid)? || !populated(&read(&mut self.events)?)? {
             return Err(Error::Review);
@@ -235,28 +347,38 @@ impl Group {
         Ok(())
     }
     pub(super) fn kill(&mut self) -> Result<(), Error> {
-        if !self.armed { return Err(Error::State); }
+        if !self.armed {
+            return Err(Error::State);
+        }
         self.check_handles()?;
-        self.kill_file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
+        self.kill_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| Error::Io)?;
         self.kill_file.write_all(b"1").map_err(|_| Error::Io)
     }
     pub(super) async fn wait_empty(&mut self, wall: Instant) -> Result<(), Error> {
-        if !self.armed { return Err(Error::State); }
+        if !self.armed {
+            return Err(Error::State);
+        }
         loop {
-            if Instant::now() >= wall { return Err(Error::Timeout); }
+            if Instant::now() >= wall {
+                return Err(Error::Timeout);
+            }
             self.check_handles()?;
             if !populated(&read(&mut self.events)?)? && read(&mut self.procs)?.trim().is_empty() {
                 // Keep armed: Drop is still best effort and the dedicated
                 // subtree may not be reassigned until the owner is dropped.
                 return Ok(());
             }
-            sleep_until(wall.min(Instant::now()+Duration::from_millis(20))).await;
+            sleep_until(wall.min(Instant::now() + Duration::from_millis(20))).await;
         }
     }
 }
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.armed { let _ = self.kill(); }
+        if self.armed {
+            let _ = self.kill();
+        }
     }
 }
 
@@ -267,7 +389,13 @@ mod tests {
     fn hierarchical_population_requires_exact_kernel_field() {
         assert_eq!(populated("populated 1\nfrozen 0\n"), Ok(true));
         assert_eq!(populated("populated 0\n"), Ok(false));
-        for s in ["", "frozen 0\n", "populated 2\n", "populated 0\npopulated 1\n", "populated 0 extra\n"] {
+        for s in [
+            "",
+            "frozen 0\n",
+            "populated 2\n",
+            "populated 0\npopulated 1\n",
+            "populated 0 extra\n",
+        ] {
             assert!(populated(s).is_err());
         }
     }
@@ -280,11 +408,21 @@ mod tests {
     }
     #[test]
     fn root_and_unreviewed_groups_are_rejected_without_writing() {
-        let review = Review { fingerprint: [1;32], dedicated: true, mount_verified: true,
-            migration_restricted: true, trusted_pre_attach_behavior: true };
+        let review = Review {
+            fingerprint: [1; 32],
+            dedicated: true,
+            mount_verified: true,
+            migration_restricted: true,
+            trusted_pre_attach_behavior: true,
+        };
         assert!(Group::open(Path::new("/sys/fs/cgroup"), review).is_err());
-        let review = Review { fingerprint: [1;32], dedicated: false, mount_verified: true,
-            migration_restricted: true, trusted_pre_attach_behavior: true };
+        let review = Review {
+            fingerprint: [1; 32],
+            dedicated: false,
+            mount_verified: true,
+            migration_restricted: true,
+            trusted_pre_attach_behavior: true,
+        };
         assert!(Group::open(Path::new("/sys/fs/cgroup/test"), review).is_err());
     }
 }

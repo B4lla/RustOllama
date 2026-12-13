@@ -2,14 +2,14 @@
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod acquisition;
 pub mod catalog;
-pub mod inventory;
 pub mod compatibility;
+pub mod inventory;
 pub mod marketplace;
-pub mod upstream;
 pub mod ollama;
 pub mod remote;
 #[cfg(feature = "shared-cas-lab")]
 pub mod shared;
+pub mod upstream;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -210,9 +210,14 @@ fn copy_hash(
     Ok((total, format!("{:x}", hash.finalize())))
 }
 fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
-    verify_file_with_progress(path,size,hash,|_|true)
+    verify_file_with_progress(path, size, hash, |_| true)
 }
-fn verify_file_with_progress(path: &Path, size: u64, hash: &str, progress: impl FnMut(u64)->bool) -> Result<()> {
+fn verify_file_with_progress(
+    path: &Path,
+    size: u64,
+    hash: &str,
+    progress: impl FnMut(u64) -> bool,
+) -> Result<()> {
     if existing(path)?.len() != size {
         return Err(Error::Integrity);
     }
@@ -303,7 +308,7 @@ impl Store {
         } else {
             match fs::symlink_metadata(&references) {
                 Ok(_) => private_dir(&references)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -460,16 +465,30 @@ impl Store {
 
     /// Bound work before opening the blob. No parser or runtime is launched.
     pub fn verify_bounded(&self, id: &str, max_bytes: u64) -> Result<Manifest> {
-        self.verify_bounded_with_progress(id,max_bytes,|_|true)
+        self.verify_bounded_with_progress(id, max_bytes, |_| true)
     }
 
     /// Same complete blob verification, with cooperative cancellation after
     /// each bounded read. No successful receipt until size and hash agree.
-    pub fn verify_bounded_with_progress(&self,id:&str,max_bytes:u64,mut progress:impl FnMut(u64)->bool)->Result<Manifest>{
-        if !progress(0){return Err(Error::Cancelled);}
-        let m=self.inspect(id)?;
-        if m.bytes==0||m.bytes>max_bytes{return Err(Error::Limit);}
-        verify_file_with_progress(&self.blob(&m.blob_sha256)?,m.bytes,&m.blob_sha256,progress)?;
+    pub fn verify_bounded_with_progress(
+        &self,
+        id: &str,
+        max_bytes: u64,
+        mut progress: impl FnMut(u64) -> bool,
+    ) -> Result<Manifest> {
+        if !progress(0) {
+            return Err(Error::Cancelled);
+        }
+        let m = self.inspect(id)?;
+        if m.bytes == 0 || m.bytes > max_bytes {
+            return Err(Error::Limit);
+        }
+        verify_file_with_progress(
+            &self.blob(&m.blob_sha256)?,
+            m.bytes,
+            &m.blob_sha256,
+            progress,
+        )?;
         Ok(m)
     }
     /// Return the recorded blob's local path under this store's lease.
@@ -487,22 +506,35 @@ impl Store {
     /// Create-only tag. Updating/deleting references waits for lease/GC design.
     pub fn tag(&self, tag: &str, id: &str) -> Result<()> {
         let path = self.tag_path(tag)?;
-        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() { return Err(Error::Exists); }
-        let summary=self.reference_summary()?;
+        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let summary = self.reference_summary()?;
         // Freeze the legacy baseline after the first event. A later tag
         // creation is a journal event, not an edit to the baseline.
-        if summary.head.generation!=0{
-            self.change_reference(&summary.head,catalog::Change::SetTag{tag:tag.into(),expected:None,manifest:id.into()})?;
+        if summary.head.generation != 0 {
+            self.change_reference(
+                &summary.head,
+                catalog::Change::SetTag {
+                    tag: tag.into(),
+                    expected: None,
+                    manifest: id.into(),
+                },
+            )?;
             return Ok(());
         }
-        if summary.tags>=catalog::MAX_INVENTORY{return Err(Error::Limit);}
+        if summary.tags >= catalog::MAX_INVENTORY {
+            return Err(Error::Limit);
+        }
         self.verify(id)?;
         let mut temp = NamedTempFile::new_in(self.root.join("staging"))?;
         temp.write_all(id.as_bytes())?;
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        self.catalog_tag(tag)?.and_then(|v|v.current).ok_or(Error::Missing)
+        self.catalog_tag(tag)?
+            .and_then(|v| v.current)
+            .ok_or(Error::Missing)
     }
     /// Enumerate at most `max` manifests, rejecting rather than returning an incomplete list.
     pub fn list(&self, max: usize) -> Result<Vec<String>> {

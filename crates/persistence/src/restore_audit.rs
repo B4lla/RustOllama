@@ -182,7 +182,9 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     let mut jobs = BTreeMap::new();
     let mut job_causes = BTreeMap::new();
     for (id, state, created, updated, started, cause) in job_rows {
-        if job_causes.insert(id.clone(), cause).is_some() { return Err(StoreError::Integrity); }
+        if job_causes.insert(id.clone(), cause).is_some() {
+            return Err(StoreError::Integrity);
+        }
         if ai_domain::JobId::parse(&id).is_err() {
             return Err(StoreError::Integrity);
         }
@@ -341,26 +343,39 @@ fn terminal(job: &CheckJob) -> bool {
 /// expected when the authority still records that exact pending projection.
 /// This is conservative metadata agreement, never proof of common lineage.
 fn quarantine_cause(old: &CheckJob, new: &CheckJob, cause: Option<&str>) -> bool {
-    matches!((old.state, new.state, cause),
-        (CheckJobState::Queued, CheckJobState::Cancelled, Some("restore_quarantine")) |
-        (CheckJobState::Running, CheckJobState::Unknown, None))
+    matches!(
+        (old.state, new.state, cause),
+        (
+            CheckJobState::Queued,
+            CheckJobState::Cancelled,
+            Some("restore_quarantine")
+        ) | (CheckJobState::Running, CheckJobState::Unknown, None)
+    )
 }
 fn job_terminal_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
     let ids: BTreeSet<_> = current.jobs.keys().chain(candidate.jobs.keys()).collect();
     ids.into_iter()
-        .filter(|id| match (current.jobs.get(*id), candidate.jobs.get(*id)) {
-            (Some(a), Some(b)) if terminal(a) => a != b || current.job_causes.get(*id) != candidate.job_causes.get(*id),
-            (Some(a), Some(b)) if terminal(b) => {
-                let expected = quarantine_cause(a, b, candidate.job_causes.get(*id).and_then(|v| v.as_deref()));
-                !expected
-                    || a.created_ms != b.created_ms
-                    || a.updated_ms != b.updated_ms
-                    || a.started_ms != b.started_ms
-            }
-            (Some(a), None) => terminal(a),
-            (None, Some(b)) => terminal(b),
-            _ => false,
-        })
+        .filter(
+            |id| match (current.jobs.get(*id), candidate.jobs.get(*id)) {
+                (Some(a), Some(b)) if terminal(a) => {
+                    a != b || current.job_causes.get(*id) != candidate.job_causes.get(*id)
+                }
+                (Some(a), Some(b)) if terminal(b) => {
+                    let expected = quarantine_cause(
+                        a,
+                        b,
+                        candidate.job_causes.get(*id).and_then(|v| v.as_deref()),
+                    );
+                    !expected
+                        || a.created_ms != b.created_ms
+                        || a.updated_ms != b.updated_ms
+                        || a.started_ms != b.started_ms
+                }
+                (Some(a), None) => terminal(a),
+                (None, Some(b)) => terminal(b),
+                _ => false,
+            },
+        )
         .count()
 }
 /// Compare terminal projections, allowing only the existing deterministic
@@ -436,7 +451,11 @@ fn job_history_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
             if a == b {
                 return old != new || current.job_causes.get(*id) != candidate.job_causes.get(*id);
             }
-            if !quarantine_cause(old, new, candidate.job_causes.get(*id).and_then(|v| v.as_deref())) || old.created_ms != new.created_ms
+            if !quarantine_cause(
+                old,
+                new,
+                candidate.job_causes.get(*id).and_then(|v| v.as_deref()),
+            ) || old.created_ms != new.created_ms
                 || old.updated_ms != new.updated_ms
                 || old.started_ms != new.started_ms
                 || b.len() != a.len() + 1
@@ -468,8 +487,11 @@ impl Instance {
         &mut self,
         candidate: &mut Instance,
     ) -> Result<RestoreAudit> {
-        if crate::physical_cas::cas_layout_present(&self.directory)? || crate::physical_cas::cas_layout_present(&candidate.directory)?
-            || crate::storage::native_registry_present(&self.directory)? || crate::storage::native_registry_present(&candidate.directory)? {
+        if crate::physical_cas::cas_layout_present(&self.directory)?
+            || crate::physical_cas::cas_layout_present(&candidate.directory)?
+            || crate::storage::native_registry_present(&self.directory)?
+            || crate::storage::native_registry_present(&candidate.directory)?
+        {
             return Err(StoreError::RestoreAuditUnavailable);
         }
         let authority = inventory(self).await?;

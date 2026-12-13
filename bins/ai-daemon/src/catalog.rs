@@ -28,8 +28,13 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         return Ok(false);
     }
     let name = if command == "lab-rename-project" {
-        Some(crate::history::read_label(MAX_PROJECT_NAME_BYTES, StoreError::InvalidProjectName)?)
-    } else { None };
+        Some(crate::history::read_label(
+            MAX_PROJECT_NAME_BYTES,
+            StoreError::InvalidProjectName,
+        )?)
+    } else {
+        None
+    };
     let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
     let uid = ai_ipc::linux::local_uid()?;
     let mut db = Instance::open(&dir).await?;
@@ -48,7 +53,12 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                 .await?
             }
             ("lab-rename-project", [id]) => {
-                db.rename_project(uid, &parse_id::<Project>(id)?, name.as_deref().ok_or(StoreError::InvalidProjectName)?).await?;
+                db.rename_project(
+                    uid,
+                    &parse_id::<Project>(id)?,
+                    name.as_deref().ok_or(StoreError::InvalidProjectName)?,
+                )
+                .await?;
                 println!("renamed");
             }
             ("lab-bind-project", [chat, project]) => {
@@ -79,11 +89,20 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                     .await?
                 {
                     if command == "lab-list-named-projects" {
-                        println!("project={} workspace={} retired={} display_name={}",
-                            row.id.as_str(), row.workspace.as_str(), row.retired, row.display_name.escape_default());
+                        println!(
+                            "project={} workspace={} retired={} display_name={}",
+                            row.id.as_str(),
+                            row.workspace.as_str(),
+                            row.retired,
+                            row.display_name.escape_default()
+                        );
                     } else {
-                        println!("project={} workspace={} retired={}",
-                            row.id.as_str(), row.workspace.as_str(), row.retired);
+                        println!(
+                            "project={} workspace={} retired={}",
+                            row.id.as_str(),
+                            row.workspace.as_str(),
+                            row.retired
+                        );
                     }
                 }
             }

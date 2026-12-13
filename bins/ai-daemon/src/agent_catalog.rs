@@ -202,13 +202,15 @@ impl Drop for CatalogLease {
 }
 
 fn lock(dir: &Path, uid: u32) -> Result<CatalogLease, Error> {
-    lock_with_create(dir,uid,true)
+    lock_with_create(dir, uid, true)
 }
-fn lock_with_create(dir:&Path,uid:u32,create:bool)->Result<CatalogLease,Error>{
+fn lock_with_create(dir: &Path, uid: u32, create: bool) -> Result<CatalogLease, Error> {
     private_directory(dir, uid)?;
     check_layout(dir, uid)?;
     let path = dir.join(LOCK);
-    if !exists_private(&path,uid)?&&!create{return Err(Error::Invalid);}
+    if !exists_private(&path, uid)? && !create {
+        return Err(Error::Invalid);
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)

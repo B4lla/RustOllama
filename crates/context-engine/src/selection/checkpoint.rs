@@ -591,36 +591,68 @@ pub struct CheckpointEvent {
     pub undo: bool,
     pub summarized: bool,
 }
-pub fn review_checkpoint(record:&Record,scope:&Scope)->Result<CheckpointReview,Error>{
-    if record.as_bytes().len()>MAX_CHECKPOINT_BYTES{return Err(Error::Capacity);}
-    if digest(record.as_bytes())!=record.head.digest{return Err(Error::Stale);}
-    let wire:Wire=serde_json::from_slice(record.as_bytes()).map_err(|_|Error::Invalid)?;
-    if wire.scope!=scope_fields(scope){return Err(Error::Protected);}
-    let expected=Recovery{
-        scope:scope.clone(),
-        binding:Binding{model:wire.binding[0],tokenizer:wire.binding[1],template_and_tools:wire.binding[2]},
-        budget:Budget{window:wire.budget[0],output_reserve:wire.budget[1],margin:wire.budget[2]},
-        workspace_revision:wire.workspace_revision,
-        policy_revision:wire.policy_revision,
-        head:record.head,
+pub fn review_checkpoint(record: &Record, scope: &Scope) -> Result<CheckpointReview, Error> {
+    if record.as_bytes().len() > MAX_CHECKPOINT_BYTES {
+        return Err(Error::Capacity);
+    }
+    if digest(record.as_bytes()) != record.head.digest {
+        return Err(Error::Stale);
+    }
+    let wire: Wire = serde_json::from_slice(record.as_bytes()).map_err(|_| Error::Invalid)?;
+    if wire.scope != scope_fields(scope) {
+        return Err(Error::Protected);
+    }
+    let expected = Recovery {
+        scope: scope.clone(),
+        binding: Binding {
+            model: wire.binding[0],
+            tokenizer: wire.binding[1],
+            template_and_tools: wire.binding[2],
+        },
+        budget: Budget {
+            window: wire.budget[0],
+            output_reserve: wire.budget[1],
+            margin: wire.budget[2],
+        },
+        workspace_revision: wire.workspace_revision,
+        policy_revision: wire.policy_revision,
+        head: record.head,
     };
     drop(wire);
     // Idle here is only the pure decoder's structural validation input.
     // The returned projection cannot be used to resume a live session.
-    let session=Session::recover_checkpoint(record,&expected,Activity::Idle)?;
-    let panel=session.panel(scope)?;
-    let active=session.active_set();
-    let mut items=Vec::with_capacity(session.order.len());
-    for id in &session.order{
-        let item=session.ledger.items.get(id).ok_or(Error::Missing)?;
-        items.push(CheckpointItem{id:id.clone(),category:item.category,bytes:item.bytes,
-            active:active.contains(id),pinned:item.pinned,critical:item.critical});
+    let session = Session::recover_checkpoint(record, &expected, Activity::Idle)?;
+    let panel = session.panel(scope)?;
+    let active = session.active_set();
+    let mut items = Vec::with_capacity(session.order.len());
+    for id in &session.order {
+        let item = session.ledger.items.get(id).ok_or(Error::Missing)?;
+        items.push(CheckpointItem {
+            id: id.clone(),
+            category: item.category,
+            bytes: item.bytes,
+            active: active.contains(id),
+            pinned: item.pinned,
+            critical: item.critical,
+        });
     }
-    let events=session.history().iter().map(|e|CheckpointEvent{
-        before_tokens:e.before_tokens,after_tokens:e.after_tokens,excluded:e.excluded.len(),
-        restored:e.restored.len(),undo:e.undo,summarized:e.summary.is_some(),
-    }).collect();
-    Ok(CheckpointReview{panel,items,events})
+    let events = session
+        .history()
+        .iter()
+        .map(|e| CheckpointEvent {
+            before_tokens: e.before_tokens,
+            after_tokens: e.after_tokens,
+            excluded: e.excluded.len(),
+            restored: e.restored.len(),
+            undo: e.undo,
+            summarized: e.summary.is_some(),
+        })
+        .collect();
+    Ok(CheckpointReview {
+        panel,
+        items,
+        events,
+    })
 }
 
 #[cfg(feature = "sqlite-store")]

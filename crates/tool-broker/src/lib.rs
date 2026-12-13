@@ -1,29 +1,29 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
-pub mod connectors;
-pub mod schema;
-pub mod toolset;
-pub mod marketplace_catalog;
-pub mod registry_sync;
 pub mod connector_artifact;
-#[cfg(feature="signed-package-lab")]
-pub mod signed_package;
-#[cfg(feature="signed-package-lab")]
-pub mod extension_isolation;
+#[cfg(feature = "mcp-http-lab")]
+pub mod connector_http;
 pub mod connector_oauth;
-pub mod oauth_discovery;
-#[cfg(feature="oauth-loopback-lab")]
-pub mod oauth_loopback;
+#[cfg(all(feature = "mcp-http-lab", feature = "oauth-loopback-lab"))]
+pub mod connector_session;
+pub mod connectors;
+#[cfg(feature = "signed-package-lab")]
+pub mod extension_isolation;
+pub mod installation_journal;
+pub mod marketplace_catalog;
 pub mod mcp_discovery;
 pub mod mcp_legacy;
-#[cfg(feature="mcp-http-lab")]
+#[cfg(feature = "mcp-http-lab")]
 pub mod mcp_sse;
-#[cfg(feature="mcp-http-lab")]
-pub mod connector_http;
-#[cfg(all(feature="mcp-http-lab",feature="oauth-loopback-lab"))]
-pub mod connector_session;
-pub mod installation_journal;
-#[cfg(feature="registry-http-lab")]
+pub mod oauth_discovery;
+#[cfg(feature = "oauth-loopback-lab")]
+pub mod oauth_loopback;
+#[cfg(feature = "registry-http-lab")]
 pub mod registry_http;
+pub mod registry_sync;
+pub mod schema;
+#[cfg(feature = "signed-package-lab")]
+pub mod signed_package;
+pub mod toolset;
 pub mod web_policy;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
@@ -39,11 +39,18 @@ pub struct Scope {
 impl Scope {
     /// Parse exact typed scope identifiers for local operator adapters.
     /// This validates syntax only; it confers no authentication or grant.
-    pub fn parse_operator_scope(owner:&str,workspace:&str,project:Option<&str>,conversation:&str)
-        -> Result<Self,ai_domain::ContractError>{
-        Ok(Self{owner:OwnerId::parse(owner)?,workspace:WorkspaceId::parse(workspace)?,
-            project:project.map(ProjectId::parse).transpose()?,
-            conversation:Some(ConversationId::parse(conversation)?)})
+    pub fn parse_operator_scope(
+        owner: &str,
+        workspace: &str,
+        project: Option<&str>,
+        conversation: &str,
+    ) -> Result<Self, ai_domain::ContractError> {
+        Ok(Self {
+            owner: OwnerId::parse(owner)?,
+            workspace: WorkspaceId::parse(workspace)?,
+            project: project.map(ProjectId::parse).transpose()?,
+            conversation: Some(ConversationId::parse(conversation)?),
+        })
     }
 }
 
@@ -127,27 +134,49 @@ impl Authorized {
 /// Additional restrictive settings for an authenticated exact scope.
 /// Unlike a Rule, this cannot create an Ask/Allow decision when the base
 /// authority denies or has no matching grant.
-#[derive(Debug,Clone)]
+#[derive(Debug, Clone)]
 pub struct Restriction {
-    pub scope:Scope,
-    pub action:Action,
-    pub require_review:bool,
-    pub disabled:bool,
+    pub scope: Scope,
+    pub action: Action,
+    pub require_review: bool,
+    pub disabled: bool,
 }
 #[derive(Default)]
-pub struct Policy { rules: Vec<Rule>, restrictions:Vec<Restriction> }
+pub struct Policy {
+    rules: Vec<Rule>,
+    restrictions: Vec<Restriction>,
+}
 impl Policy {
-    pub fn new(rules: Vec<Rule>) -> Self { Self { rules, restrictions:Vec::new() } }
+    pub fn new(rules: Vec<Rule>) -> Self {
+        Self {
+            rules,
+            restrictions: Vec::new(),
+        }
+    }
     /// Consume the current authority projection, adding only stricter rules.
     /// No grant, credential or scope identity can originate in settings.
     /// The host must rebuild from live authoritative policy before dispatch.
-    pub fn restrict(mut self,scope:&Scope,restrictions:Vec<Restriction>,host_authorized:bool)->Result<Self,Rejection>{
-        if !host_authorized||restrictions.len()>8
-            ||self.restrictions.len().checked_add(restrictions.len()).is_none_or(|n|n>256)
-            ||restrictions.iter().any(|r|&r.scope!=scope||(!r.require_review&&!r.disabled)){
+    pub fn restrict(
+        mut self,
+        scope: &Scope,
+        restrictions: Vec<Restriction>,
+        host_authorized: bool,
+    ) -> Result<Self, Rejection> {
+        if !host_authorized
+            || restrictions.len() > 8
+            || self
+                .restrictions
+                .len()
+                .checked_add(restrictions.len())
+                .is_none_or(|n| n > 256)
+            || restrictions
+                .iter()
+                .any(|r| &r.scope != scope || (!r.require_review && !r.disabled))
+        {
             return Err(Rejection::Denied);
         }
-        self.restrictions.extend(restrictions);Ok(self)
+        self.restrictions.extend(restrictions);
+        Ok(self)
     }
     /// Exact scopes only; deny wins, then ask, then allow. No implicit inheritance.
     pub fn decide(&self, request: &Request) -> Decision {
@@ -161,14 +190,22 @@ impl Policy {
             {
                 continue;
             }
-            result = Some(result.map_or(rule.decision, |previous| restrict(previous, rule.decision)));
+            result =
+                Some(result.map_or(rule.decision, |previous| restrict(previous, rule.decision)));
         }
         let mut effective = result.unwrap_or(Decision::Deny);
         for r in &self.restrictions {
             if r.scope != request.scope || r.action != request.action {
                 continue;
             }
-            effective = restrict(effective, if r.disabled { Decision::Deny } else { Decision::Ask });
+            effective = restrict(
+                effective,
+                if r.disabled {
+                    Decision::Deny
+                } else {
+                    Decision::Ask
+                },
+            );
         }
         effective
     }

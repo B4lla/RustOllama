@@ -206,7 +206,10 @@ impl LocalLedger {
         let mut items = Vec::new();
         for id in self.ledger.current().active() {
             if self.payloads.contains_key(id) {
-                let item = self.ledger.item(id).ok_or_else(|| failure("missing context item"))?;
+                let item = self
+                    .ledger
+                    .item(id)
+                    .ok_or_else(|| failure("missing context item"))?;
                 self.local_payload(scope, snapshot, id)?;
                 items.push(item);
             }
@@ -217,35 +220,60 @@ impl LocalLedger {
     /// Remove only payloads owned by this browser ledger. The expected
     /// snapshot guards against stale UI selections and outstanding reviews.
     /// No partial removal, no archival or undo resurrection.
-    pub fn remove(&mut self, scope: &Scope, snapshot: [u8;32], ids: &[String],
-        activity: Activity) -> io::Result<usize> {
-        self.check(scope,activity)?;
-        if ids.is_empty() || ids.len()>MAX_BROWSER_ITEMS || snapshot!=self.ledger.current().fingerprint() {
+    pub fn remove(
+        &mut self,
+        scope: &Scope,
+        snapshot: [u8; 32],
+        ids: &[String],
+        activity: Activity,
+    ) -> io::Result<usize> {
+        self.check(scope, activity)?;
+        if ids.is_empty()
+            || ids.len() > MAX_BROWSER_ITEMS
+            || snapshot != self.ledger.current().fingerprint()
+        {
             return Err(failure("invalid or stale browser removal"));
         }
-        let mut seen=std::collections::BTreeSet::new();
-        let mut removed_bytes=0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut removed_bytes = 0usize;
         for id in ids {
             if !seen.insert(id) || !self.ledger.current().active().contains(id) {
                 return Err(failure("duplicate or inactive browser removal"));
             }
-            removed_bytes=removed_bytes.checked_add(self.local_payload(scope,snapshot,id)?.len())
-                .ok_or_else(||failure("browser removal overflow"))?;
+            removed_bytes = removed_bytes
+                .checked_add(self.local_payload(scope, snapshot, id)?.len())
+                .ok_or_else(|| failure("browser removal overflow"))?;
         }
-        let remaining=self.payload_bytes.checked_sub(removed_bytes)
-            .ok_or_else(||failure("browser payload accounting mismatch"))?;
-        self.ledger.remove_browser_results(snapshot,ids,activity)
-            .map_err(|_|failure("F07 rejected browser removal"))?;
-        for id in ids { self.payloads.remove(id); }
-        self.payload_bytes=remaining;
+        let remaining = self
+            .payload_bytes
+            .checked_sub(removed_bytes)
+            .ok_or_else(|| failure("browser payload accounting mismatch"))?;
+        self.ledger
+            .remove_browser_results(snapshot, ids, activity)
+            .map_err(|_| failure("F07 rejected browser removal"))?;
+        for id in ids {
+            self.payloads.remove(id);
+        }
+        self.payload_bytes = remaining;
         Ok(ids.len())
     }
 
-    pub fn clear(&mut self, scope:&Scope, snapshot:[u8;32], activity:Activity)->io::Result<usize> {
-        self.check(scope,activity)?;
-        let ids=self.browser_items(scope,snapshot)?.into_iter().map(|item|item.id.clone()).collect::<Vec<_>>();
-        if ids.is_empty() { return Ok(0); }
-        self.remove(scope,snapshot,&ids,activity)
+    pub fn clear(
+        &mut self,
+        scope: &Scope,
+        snapshot: [u8; 32],
+        activity: Activity,
+    ) -> io::Result<usize> {
+        self.check(scope, activity)?;
+        let ids = self
+            .browser_items(scope, snapshot)?
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.remove(scope, snapshot, &ids, activity)
     }
 
     /// Materialize exact reviewed browser bytes for a trusted local inference
@@ -253,12 +281,19 @@ impl LocalLedger {
     /// assembly, not instructions, a provider export or a token-count receipt.
     /// No partial success: every requested ID must be current and local-only.
     pub fn local_model_inputs<'a>(
-        &'a self, scope: &Scope, snapshot: [u8; 32], binding: Binding,
-        ids: &[String], activity: Activity,
+        &'a self,
+        scope: &Scope,
+        snapshot: [u8; 32],
+        binding: Binding,
+        ids: &[String],
+        activity: Activity,
     ) -> io::Result<Vec<LocalModelInput<'a>>> {
         self.check(scope, activity)?;
-        if binding != self.binding || snapshot != self.ledger.current().fingerprint()
-            || ids.is_empty() || ids.len() > MAX_BROWSER_ITEMS {
+        if binding != self.binding
+            || snapshot != self.ledger.current().fingerprint()
+            || ids.is_empty()
+            || ids.len() > MAX_BROWSER_ITEMS
+        {
             return Err(failure("stale or invalid local model browser selection"));
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -268,7 +303,11 @@ impl LocalLedger {
                 return Err(failure("duplicate or inactive browser item"));
             }
             let bytes = self.local_payload(scope, snapshot, id)?;
-            inputs.push(LocalModelInput { id: id.clone(), sha256: digest(bytes), bytes });
+            inputs.push(LocalModelInput {
+                id: id.clone(),
+                sha256: digest(bytes),
+                bytes,
+            });
         }
         Ok(inputs)
     }

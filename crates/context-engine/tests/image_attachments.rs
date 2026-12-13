@@ -220,27 +220,64 @@ fn vision_requires_exact_verified_model_and_projector() {
 }
 
 #[test]
-fn png_candidate_is_explicit_bounded_and_revocation_checked(){
-    let s=scope("chat");
-    let bytes=fixture(ImageFormat::Jpeg);
-    let r=source("source.jpeg",&bytes);
-    let mut g=grant(&s,&r);
-    let image=decode(&s,1,&r,&g,&bytes,limits()).unwrap();
-    assert!(matches!(image.png_candidate(&g,ThumbnailRequest{max_edge:4,allow_downscale:false},4096),
-        Err(Error::Denied)));
-    assert!(matches!(image.png_candidate(&g,ThumbnailRequest{max_edge:512,allow_downscale:true},1),
-        Err(Error::TooLarge)));
-    assert!(matches!(image.png_candidate(&g,ThumbnailRequest{max_edge:513,allow_downscale:true},4096),
-        Err(Error::InvalidLimits)));
-    let png=image.png_candidate(&g,ThumbnailRequest{max_edge:4,allow_downscale:true},4096).unwrap();
-    assert_eq!(png.dimensions(),(4,2));
-    assert_eq!(png.source(),&r);
-    let out=png.preview(&g).unwrap();
-    assert_eq!(png.hash(),content_hash(out));
-    assert_ne!(png.hash(),r.hash);
-    assert_eq!(image::guess_format(out).unwrap(),ImageFormat::Png);
-    g.admission=MediaAdmission::Revoked;
-    assert!(matches!(png.preview(&g),Err(Error::Denied)));
-    g.admission=MediaAdmission::ApprovedLocalImage;g.revision=2;
-    assert!(matches!(png.preview(&g),Err(Error::Stale)));
+fn png_candidate_is_explicit_bounded_and_revocation_checked() {
+    let s = scope("chat");
+    let bytes = fixture(ImageFormat::Jpeg);
+    let r = source("source.jpeg", &bytes);
+    let mut g = grant(&s, &r);
+    let image = decode(&s, 1, &r, &g, &bytes, limits()).unwrap();
+    assert!(matches!(
+        image.png_candidate(
+            &g,
+            ThumbnailRequest {
+                max_edge: 4,
+                allow_downscale: false
+            },
+            4096
+        ),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        image.png_candidate(
+            &g,
+            ThumbnailRequest {
+                max_edge: 512,
+                allow_downscale: true
+            },
+            1
+        ),
+        Err(Error::TooLarge)
+    ));
+    assert!(matches!(
+        image.png_candidate(
+            &g,
+            ThumbnailRequest {
+                max_edge: 513,
+                allow_downscale: true
+            },
+            4096
+        ),
+        Err(Error::InvalidLimits)
+    ));
+    let png = image
+        .png_candidate(
+            &g,
+            ThumbnailRequest {
+                max_edge: 4,
+                allow_downscale: true,
+            },
+            4096,
+        )
+        .unwrap();
+    assert_eq!(png.dimensions(), (4, 2));
+    assert_eq!(png.source(), &r);
+    let out = png.preview(&g).unwrap();
+    assert_eq!(png.hash(), content_hash(out));
+    assert_ne!(png.hash(), r.hash);
+    assert_eq!(image::guess_format(out).unwrap(), ImageFormat::Png);
+    g.admission = MediaAdmission::Revoked;
+    assert!(matches!(png.preview(&g), Err(Error::Denied)));
+    g.admission = MediaAdmission::ApprovedLocalImage;
+    g.revision = 2;
+    assert!(matches!(png.preview(&g), Err(Error::Stale)));
 }

@@ -12,7 +12,10 @@ use ai_runtime_llamacpp::{
     rpc_route_ledger::{self, Ledger},
     rpc_supervisor::{Absence, Intent, NodeState, Participant, Phase, RunId, View},
 };
-use std::{path::{Path, PathBuf}, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::sync::oneshot;
 
 const MAX_RUNS: usize = 128;
@@ -52,7 +55,9 @@ fn journal_index(journals: &[Journal], run: RunId) -> Result<usize, Error> {
 }
 
 fn exact_node(view: &View, participant: Participant) -> bool {
-    view.nodes.iter().any(|node| node.participant == participant)
+    view.nodes
+        .iter()
+        .any(|node| node.participant == participant)
 }
 
 fn stop_batch(
@@ -67,7 +72,11 @@ fn stop_batch(
         _ => return Err(Error::StartForbidden),
     }
     let batch = journal.poll(now).map_err(Error::Journal)?;
-    if batch.intents.iter().any(|intent| !matches!(intent, Intent::Stop { .. })) {
+    if batch
+        .intents
+        .iter()
+        .any(|intent| !matches!(intent, Intent::Stop { .. }))
+    {
         return Err(Error::StartForbidden);
     }
     let mut progress = StopProgress::default();
@@ -140,11 +149,18 @@ impl Recovery {
         }
         for participant in ledger.pending_cleanup().map_err(Error::Ledger)? {
             let index = journal_index(&journals, participant.fence.run)?;
-            if !exact_node(&journals[index].view().map_err(Error::Journal)?, participant) {
+            if !exact_node(
+                &journals[index].view().map_err(Error::Journal)?,
+                participant,
+            ) {
                 return Err(Error::Binding);
             }
         }
-        Ok(Self { ledger, journals, clock_floor })
+        Ok(Self {
+            ledger,
+            journals,
+            clock_floor,
+        })
     }
 
     pub fn clock_floor(&self) -> u64 {
@@ -155,13 +171,19 @@ impl Recovery {
         self.ledger.pending_cleanup().map_err(Error::Ledger)
     }
 
-    pub fn step(&mut self, now: u64, adapter: &mut impl StopAdapter) -> Result<StopProgress, Error> {
+    pub fn step(
+        &mut self,
+        now: u64,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<StopProgress, Error> {
         if now < self.clock_floor {
             return Err(Error::Recovery);
         }
         self.clock_floor = now;
         for journal in &self.journals {
-            self.ledger.reconcile_journal(journal).map_err(Error::Ledger)?;
+            self.ledger
+                .reconcile_journal(journal)
+                .map_err(Error::Ledger)?;
         }
         drive_stops(&mut self.journals, now, adapter)
     }
@@ -174,8 +196,12 @@ impl Recovery {
         self.clock_floor = now;
         let index = journal_index(&self.journals, absence.fence.run)?;
         let journal = &mut self.journals[index];
-        journal.event(Event::Absent(absence), now).map_err(Error::Journal)?;
-        self.ledger.reconcile_journal(journal).map_err(Error::Ledger)?;
+        journal
+            .event(Event::Absent(absence), now)
+            .map_err(Error::Journal)?;
+        self.ledger
+            .reconcile_journal(journal)
+            .map_err(Error::Ledger)?;
         Ok(())
     }
 
@@ -193,14 +219,24 @@ impl Recovery {
 
     /// Caller independently fences prior F19 epochs and authenticates the
     /// new control owner. No recovery method issues a Start.
-    pub fn finish(mut self, buffers: Budget, mut control: Coordinator) -> Result<DaemonTransport, Error> {
+    pub fn finish(
+        mut self,
+        buffers: Budget,
+        mut control: Coordinator,
+    ) -> Result<DaemonTransport, Error> {
         if !self.ready()? {
             return Err(Error::Recovery);
         }
-        control.tick(self.clock_floor).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        control
+            .tick(self.clock_floor)
+            .map_err(|e| Error::Host(transport::Error::Control(e)))?;
         self.ledger.enable_after_recovery().map_err(Error::Ledger)?;
         let host = TransportHost::new(self.ledger, buffers).map_err(Error::Host)?;
-        Ok(DaemonTransport { host, control, journals: self.journals })
+        Ok(DaemonTransport {
+            host,
+            control,
+            journals: self.journals,
+        })
     }
 }
 
@@ -213,7 +249,11 @@ pub struct DaemonTransport {
 
 impl DaemonTransport {
     pub fn new(host: TransportHost, control: Coordinator) -> Self {
-        Self { host, control, journals: Vec::new() }
+        Self {
+            host,
+            control,
+            journals: Vec::new(),
+        }
     }
 
     pub fn parts(&mut self) -> (&mut TransportHost, &mut Coordinator) {
@@ -236,7 +276,9 @@ impl DaemonTransport {
 
     pub fn observe_relay(&mut self, report: &Report, now: u64) -> Result<(), Error> {
         let index = journal_index(&self.journals, report.fence.run)?;
-        self.host.observe_relay(&mut self.journals[index], report, now).map_err(Error::Host)
+        self.host
+            .observe_relay(&mut self.journals[index], report, now)
+            .map_err(Error::Host)
     }
 
     /// Persist authenticated absence first, then reconcile the exact local
@@ -245,13 +287,20 @@ impl DaemonTransport {
     pub fn absent(&mut self, absence: Absence, now: u64) -> Result<(), Error> {
         let index = journal_index(&self.journals, absence.fence.run)?;
         let journal = &mut self.journals[index];
-        journal.event(Event::Absent(absence), now).map_err(Error::Journal)?;
+        journal
+            .event(Event::Absent(absence), now)
+            .map_err(Error::Journal)?;
         let view = journal.view().map_err(Error::Journal)?;
-        let participant = view.nodes.iter().find(|node| {
-            node.state == NodeState::Absent && node.absence == Some(absence)
-        }).ok_or(Error::Binding)?.participant;
+        let participant = view
+            .nodes
+            .iter()
+            .find(|node| node.state == NodeState::Absent && node.absence == Some(absence))
+            .ok_or(Error::Binding)?
+            .participant;
         if self.host.tracks(participant) {
-            self.host.reconcile(&mut self.control, journal, absence).map_err(Error::Host)?;
+            self.host
+                .reconcile(&mut self.control, journal, absence)
+                .map_err(Error::Host)?;
         }
         Ok(())
     }
@@ -270,14 +319,24 @@ impl DaemonTransport {
             if max_age_ms == 0 || max_age_ms > 10_000 {
                 return Err(Error::Config);
             }
-            transport_monitor::cycle(&mut self.host, &mut self.control, collector, clock, max_age_ms)
-                .await.map_err(Error::Monitor)?;
+            transport_monitor::cycle(
+                &mut self.host,
+                &mut self.control,
+                collector,
+                clock,
+                max_age_ms,
+            )
+            .await
+            .map_err(Error::Monitor)?;
             let now = clock.now().map_err(Error::Monitor)?;
             for journal in &mut self.journals {
-                self.host.propagate_stops(journal, now).map_err(Error::Host)?;
+                self.host
+                    .propagate_stops(journal, now)
+                    .map_err(Error::Host)?;
             }
             drive_stops(&mut self.journals, now, adapter)
-        }.await;
+        }
+        .await;
         if result.is_err() {
             // Always attempt local fencing before returning an error.
             let _ = self.host.request_shutdown(&mut self.control);
@@ -299,16 +358,24 @@ impl DaemonTransport {
     ) -> Result<(), Error> {
         let journals = &mut self.journals;
         let result = transport_monitor::run(
-            &mut self.host, &mut self.control, collector, clock, period, max_age_ms,
+            &mut self.host,
+            &mut self.control,
+            collector,
+            clock,
+            period,
+            max_age_ms,
             shutdown,
             |host, _, now| {
                 for journal in journals.iter_mut() {
-                    host.propagate_stops(journal, now).map_err(transport_monitor::Error::Host)?;
+                    host.propagate_stops(journal, now)
+                        .map_err(transport_monitor::Error::Host)?;
                 }
-                drive_stops(journals, now, adapter).map_err(|_| transport_monitor::Error::Dispatch)?;
+                drive_stops(journals, now, adapter)
+                    .map_err(|_| transport_monitor::Error::Dispatch)?;
                 Ok(())
             },
-        ).await;
+        )
+        .await;
         // Seal even if configuration was invalid before entering the loop.
         let sealed = self.host.request_shutdown(&mut self.control);
         let drained = clock.now().map_err(Error::Monitor).and_then(|now| {
@@ -336,7 +403,13 @@ mod tests {
     #[test]
     fn missing_run_is_not_inferred_from_empty_journal_set() {
         assert!(matches!(
-            journal_index(&[], RunId { incarnation: 1, job: 1 }),
+            journal_index(
+                &[],
+                RunId {
+                    incarnation: 1,
+                    job: 1
+                }
+            ),
             Err(Error::Binding)
         ));
     }
@@ -350,6 +423,12 @@ mod tests {
         }
         let mut adapter = NoDispatch;
         let result = drive_stops(&mut [], 1, &mut adapter);
-        assert!(matches!(result, Ok(StopProgress { requested: 0, unconfirmed: 0 })));
+        assert!(matches!(
+            result,
+            Ok(StopProgress {
+                requested: 0,
+                unconfirmed: 0
+            })
+        ));
     }
 }

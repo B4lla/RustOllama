@@ -16,8 +16,6 @@ pub mod attachment_lifecycle;
 pub mod browser_ledger;
 #[cfg(feature = "browser-context-lab")]
 pub mod browser_session;
-#[cfg(all(windows, feature = "browser-context-lab"))]
-pub mod native_browser_confirmation;
 pub mod diff_context;
 pub mod document_attachments;
 #[cfg(feature = "embedding-lab")]
@@ -29,6 +27,8 @@ pub mod image_attachments;
 pub mod index_reconcile;
 #[cfg(feature = "image-lab")]
 pub mod multimodal_context;
+#[cfg(all(windows, feature = "browser-context-lab"))]
+pub mod native_browser_confirmation;
 #[cfg(feature = "watcher-lab")]
 pub mod native_watcher;
 #[cfg(feature = "ocr-lab")]

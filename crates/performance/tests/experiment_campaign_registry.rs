@@ -1131,7 +1131,11 @@ fn driver_pending_clock_regression_and_expiry_fence_before_poll() -> Result<(), 
         stops: &'a Cell<u32>,
     }
     impl ad::Adapter for Pending<'_> {
-        fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
+        fn start(
+            &mut self,
+            step: w::Step,
+            reservation: Digest,
+        ) -> Result<ad::Ticket, ad::StartError> {
             Ok(ad::Ticket {
                 step,
                 reservation,
@@ -3172,21 +3176,50 @@ mod trial_supervisor_tests {
 
         struct RuntimeWithStop(Rc<Cell<Option<ad::Ticket>>>);
         impl ad::Adapter for RuntimeWithStop {
-            fn start(&mut self, step: w::Step, reservation: Digest) -> Result<ad::Ticket, ad::StartError> {
-                Ok(ad::Ticket { step, reservation, execution: d(151) })
+            fn start(
+                &mut self,
+                step: w::Step,
+                reservation: Digest,
+            ) -> Result<ad::Ticket, ad::StartError> {
+                Ok(ad::Ticket {
+                    step,
+                    reservation,
+                    execution: d(151),
+                })
             }
-            fn poll(&mut self, _: ad::Ticket) -> ad::Poll { ad::Poll::Unknown }
-            fn request_stop(&mut self, ticket: ad::Ticket) { self.0.set(Some(ticket)); }
+            fn poll(&mut self, _: ad::Ticket) -> ad::Poll {
+                ad::Poll::Unknown
+            }
+            fn request_stop(&mut self, ticket: ad::Ticket) {
+                self.0.set(Some(ticket));
+            }
         }
         struct RejectAck;
         impl tr::Authority for RejectAck {
-            fn global_ready(&mut self, _: Digest, _: Digest) -> bool { true }
-            fn authorize(&mut self, _: &tr::Plan, _: tr::Route, _: Digest) -> bool { true }
-            fn started(&mut self, _: &tr::Record, _: ad::Ticket) -> bool { false }
-            fn no_effect(&mut self, _: &tr::Record) -> Option<Digest> { None }
-            fn finished(&mut self, _: &tr::Record, _: ad::Ticket, _: &col::Raw, _: Digest)
-                -> Option<Digest> { None }
-            fn cleanup(&mut self, _: &tr::Record, _: Digest, _: Digest) -> bool { false }
+            fn global_ready(&mut self, _: Digest, _: Digest) -> bool {
+                true
+            }
+            fn authorize(&mut self, _: &tr::Plan, _: tr::Route, _: Digest) -> bool {
+                true
+            }
+            fn started(&mut self, _: &tr::Record, _: ad::Ticket) -> bool {
+                false
+            }
+            fn no_effect(&mut self, _: &tr::Record) -> Option<Digest> {
+                None
+            }
+            fn finished(
+                &mut self,
+                _: &tr::Record,
+                _: ad::Ticket,
+                _: &col::Raw,
+                _: Digest,
+            ) -> Option<Digest> {
+                None
+            }
+            fn cleanup(&mut self, _: &tr::Record, _: Digest, _: Digest) -> bool {
+                false
+            }
         }
         let p = pool().await?;
         let m = manifest(Goal::Speed);
@@ -3201,12 +3234,13 @@ mod trial_supervisor_tests {
         };
         let j = tr::Journal::new(p.clone(), m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
         let stopped = Rc::new(Cell::new(None));
-        let mut sup = tr::Supervisor::new(
-            j, run, RuntimeWithStop(Rc::clone(&stopped)), d(92), d(141),
-        ).map_err(|e| format!("{e:?}"))?;
+        let mut sup =
+            tr::Supervisor::new(j, run, RuntimeWithStop(Rc::clone(&stopped)), d(92), d(141))
+                .map_err(|e| format!("{e:?}"))?;
         let mut l = ledger()?;
         assert_eq!(
-            sup.start(&mut l, &c, &s, m, plan, &mut RejectAck, 100, 20).await,
+            sup.start(&mut l, &c, &s, m, plan, &mut RejectAck, 100, 20)
+                .await,
             Err(tr::Error::Uncertain)
         );
         assert_eq!(stopped.get(), Some(expected));
@@ -3320,8 +3354,8 @@ mod trial_supervisor_tests {
             let s = settings(m, &c, i::Mode::TrialOnly)?;
             let run = campaign(m, &c, &s)?;
             let plan = plan(&run);
-            let j = tr::Journal::new(p.clone(), m.key.scope, d(140))
-                .map_err(|e| format!("{e:?}"))?;
+            let j =
+                tr::Journal::new(p.clone(), m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
             let mut sup = tr::Supervisor::new(
                 j,
                 run,
@@ -3345,8 +3379,7 @@ mod trial_supervisor_tests {
             assert_eq!(l.available(1), Ok(30));
             assert!(sup.raw().is_empty());
             assert_eq!(sup.campaign().state(), w::State::Unknown);
-            let inspect = tr::Journal::new(p, m.key.scope, d(140))
-                .map_err(|e| format!("{e:?}"))?;
+            let inspect = tr::Journal::new(p, m.key.scope, d(140)).map_err(|e| format!("{e:?}"))?;
             assert_eq!(
                 inspect.unresolved().await.map_err(|e| format!("{e:?}"))?[0].state,
                 tr::State::Unknown

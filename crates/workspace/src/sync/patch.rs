@@ -28,16 +28,17 @@ pub fn plan(
     patch: &Delta,
 ) -> Result<Plan, Error> {
     patch.check(base, remote)?;
-    if current.scope() != base.scope()
-        || current.manifest().roots() != base.manifest().roots()
-    {
+    if current.scope() != base.scope() || current.manifest().roots() != base.manifest().roots() {
         return Err(Error::Scope);
     }
     if current.hash() != base.hash() {
         Delta::between(base, current)?;
     }
     let index = |rev: &Revision| -> BTreeMap<Path, File> {
-        rev.manifest().files().map(|f| (f.path.clone(), f.clone())).collect()
+        rev.manifest()
+            .files()
+            .map(|f| (f.path.clone(), f.clone()))
+            .collect()
     };
     let b = index(base);
     let c = index(current);

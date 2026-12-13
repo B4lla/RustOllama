@@ -90,9 +90,9 @@ impl ActiveAllocation<'_> {
     }
     /// Physical node, pool and reserved byte count.
     pub fn pools(&self) -> impl Iterator<Item = (u64, PoolId, u64)> + '_ {
-        self.totals.iter().filter_map(|(&id, &bytes)| {
-            self.pools.get(&id).map(|p| (p.node, id, bytes))
-        })
+        self.totals
+            .iter()
+            .filter_map(|(&id, &bytes)| self.pools.get(&id).map(|p| (p.node, id, bytes)))
     }
 }
 impl Ledger {

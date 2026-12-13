@@ -136,7 +136,12 @@ impl Registry {
 
     #[cfg(feature = "rpc-journal")]
     pub(crate) fn is_active(&self, grant: Digest) -> Result<bool, Error> {
-        Ok(self.state.lock().map_err(|_| Error::Closed)?.active.contains_key(&grant))
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .active
+            .contains_key(&grant))
     }
 
     pub fn usage(&self) -> Result<Usage, Error> {
@@ -313,7 +318,9 @@ mod tests {
     fn aggregate_directional_caps_and_duplicate_grant() {
         let registry = registry();
         let a = route(1, [1; 32]);
-        let (lease, _rx) = registry.reserve(a, [1; 32], limits(), rate(60, 70)).unwrap();
+        let (lease, _rx) = registry
+            .reserve(a, [1; 32], limits(), rate(60, 70))
+            .unwrap();
         assert!(matches!(
             registry.reserve(a, [1; 32], limits(), rate(40, 50)),
             Err(Error::Duplicate)
@@ -326,7 +333,9 @@ mod tests {
             registry.reserve(a, [2; 32], limits(), rate(40, 51)),
             Err(Error::Capacity)
         ));
-        let (other, _rx) = registry.reserve(a, [2; 32], limits(), rate(40, 50)).unwrap();
+        let (other, _rx) = registry
+            .reserve(a, [2; 32], limits(), rate(40, 50))
+            .unwrap();
         assert_eq!(registry.usage().unwrap().outbound_bytes_per_sec, 100);
         drop(lease);
         drop(other);
@@ -337,7 +346,9 @@ mod tests {
     fn revoke_route_is_sticky_and_does_not_release_live_capacity() {
         let registry = registry();
         let a = route(1, [1; 32]);
-        let (lease, mut rx) = registry.reserve(a, [1; 32], limits(), rate(100, 120)).unwrap();
+        let (lease, mut rx) = registry
+            .reserve(a, [1; 32], limits(), rate(100, 120))
+            .unwrap();
         assert_eq!(registry.revoke_route(a.id, a.review), Ok(1));
         assert_eq!(rx.try_recv(), Ok(()));
         assert_eq!(registry.revoke_route(a.id, a.review), Ok(0));
@@ -352,7 +363,11 @@ mod tests {
             Err(Error::Capacity)
         ));
         drop(lease);
-        assert!(registry.reserve(other, [2; 32], limits(), rate(10, 10)).is_ok());
+        assert!(
+            registry
+                .reserve(other, [2; 32], limits(), rate(10, 10))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -360,8 +375,12 @@ mod tests {
         let registry = registry();
         let a = route(1, [1; 32]);
         let b = route(2, [2; 32]);
-        let (_a, mut rx_a) = registry.reserve(a, [1; 32], limits(), rate(40, 40)).unwrap();
-        let (_b, mut rx_b) = registry.reserve(b, [2; 32], limits(), rate(40, 40)).unwrap();
+        let (_a, mut rx_a) = registry
+            .reserve(a, [1; 32], limits(), rate(40, 40))
+            .unwrap();
+        let (_b, mut rx_b) = registry
+            .reserve(b, [2; 32], limits(), rate(40, 40))
+            .unwrap();
         assert_eq!(registry.revoke_peer(a.peer), Ok(1));
         assert_eq!(rx_a.try_recv(), Ok(()));
         assert!(rx_b.try_recv().is_err());
@@ -382,7 +401,9 @@ mod tests {
             registry.reserve(wrong, [1; 32], limits(), rate(40, 40)),
             Err(Error::Invalid)
         ));
-        let (_lease, mut rx) = registry.reserve(a, [1; 32], limits(), rate(40, 40)).unwrap();
+        let (_lease, mut rx) = registry
+            .reserve(a, [1; 32], limits(), rate(40, 40))
+            .unwrap();
         drop(registry);
         assert_eq!(rx.try_recv(), Ok(()));
     }
@@ -391,7 +412,9 @@ mod tests {
     fn close_prevents_new_sessions_and_keeps_usage_until_drop() {
         let registry = registry();
         let a = route(1, [1; 32]);
-        let (lease, mut rx) = registry.reserve(a, [1; 32], limits(), rate(40, 40)).unwrap();
+        let (lease, mut rx) = registry
+            .reserve(a, [1; 32], limits(), rate(40, 40))
+            .unwrap();
         assert_eq!(registry.close(), Ok(()));
         assert_eq!(rx.try_recv(), Ok(()));
         assert_eq!(registry.usage().unwrap().sessions, 1);

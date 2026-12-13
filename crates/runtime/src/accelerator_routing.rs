@@ -2,7 +2,9 @@
 //! The caller authenticates evidence, maintains a single physical pool owner
 //! and checks product-level permissions. These contracts do not grant them.
 use crate::accelerator::{self, Digest, Key, Observation};
-use crate::accelerator_session::{self, Launch, MemoryObservation, PoolCoordinator, Request, Target};
+use crate::accelerator_session::{
+    self, Launch, MemoryObservation, PoolCoordinator, Request, Target,
+};
 
 const MAX_ROUTES: usize = 64;
 
@@ -82,8 +84,7 @@ impl Candidate {
             return Err(Error::InvalidWorkload);
         }
         let key = self.observation.key;
-        accelerator::eligible(key, self.observation, now, max_age)
-            .map_err(Error::Compatibility)?;
+        accelerator::eligible(key, self.observation, now, max_age).map_err(Error::Compatibility)?;
         let peak = self.peak.ok_or(Error::MissingPeak)?;
         if peak.key != key
             || peak.workload != workload
@@ -97,10 +98,7 @@ impl Candidate {
             return Err(Error::StalePeak);
         }
         let memory = self.memory.ok_or(Error::MissingMemory)?;
-        if memory.node != key.node
-            || memory.pool != peak.pool
-            || !present(memory.evidence)
-        {
+        if memory.node != key.node || memory.pool != peak.pool || !present(memory.evidence) {
             return Err(Error::MemoryMismatch);
         }
         if !fresh(memory.observed_at, now, max_age) {
@@ -185,9 +183,9 @@ impl<'a> Catalog<'a> {
         plan: Plan,
         now: u64,
     ) -> Result<Launch, Error> {
-        let (primary, memory) = self
-            .exact(plan.primary)?
-            .target(plan.workload, now, plan.max_age)?;
+        let (primary, memory) =
+            self.exact(plan.primary)?
+                .target(plan.workload, now, plan.max_age)?;
         if let Some(alternate) = plan.fallback {
             accelerator::validate_fallback(plan.primary, alternate)
                 .map_err(Error::Compatibility)?;

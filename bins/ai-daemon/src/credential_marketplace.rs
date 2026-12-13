@@ -41,10 +41,17 @@ fn reviewed_account(
     if !matches!(binding.key.connector.as_str(), "vercel" | "neon" | "stripe") {
         return Err(Error::Unsupported);
     }
-    let snapshot = manager.selection_snapshot(now, true).map_err(Error::Catalog)?;
-    if snapshot.revision != expected || !snapshot.connectors.iter().any(|entry| {
-        entry.accounts.iter().any(|account| &account.binding == binding)
-    }) {
+    let snapshot = manager
+        .selection_snapshot(now, true)
+        .map_err(Error::Catalog)?;
+    if snapshot.revision != expected
+        || !snapshot.connectors.iter().any(|entry| {
+            entry
+                .accounts
+                .iter()
+                .any(|account| &account.binding == binding)
+        })
+    {
         return Err(Error::Stale);
     }
     Ok(AccountKey {
@@ -73,7 +80,10 @@ pub async fn revoke_account<B: OsStore>(
 ) -> Result<Revocation, Error> {
     // The host derives uid from the OS and retains the F01 instance lease.
     // No model-supplied scope can initiate principal-wide revocation.
-    instance.verify_live_tool_scope(uid, manager.scope()).await.map_err(Error::Store)?;
+    instance
+        .verify_live_tool_scope(uid, manager.scope())
+        .await
+        .map_err(Error::Store)?;
     let account = reviewed_account(manager, binding, expected, now, confirmed)?;
     let result = authority.revoke_account(now, &account).await;
     // Even on uncertain persistence, suppress stale local tool exposure.
@@ -81,7 +91,10 @@ pub async fn revoke_account<B: OsStore>(
     let projection = manager.disable_account_exposure(&binding.key, expected, true);
     let stop_grants = result.map_err(Error::Authority)?;
     let revision = projection.map_err(Error::Projection)?;
-    Ok(Revocation { revision, stop_grants })
+    Ok(Revocation {
+        revision,
+        stop_grants,
+    })
 }
 
 #[cfg(test)]
@@ -95,29 +108,45 @@ mod tests {
 
     #[test]
     fn exact_binding_revision_and_confirmation_are_required() {
-        let scope = Scope::parse_operator_scope("owner", "workspace", None, "conversation")
-            .unwrap();
+        let scope =
+            Scope::parse_operator_scope("owner", "workspace", None, "conversation").unwrap();
         let mut manager = ConnectorManager::new(scope, [1; 32]).unwrap();
-        manager.install_reviewed(Manifest {
-            connector: "vercel".into(),
-            version: "1".into(),
-            manifest_sha256: [2; 32],
-            transport: Transport::RemoteHttp,
-        }).unwrap();
+        manager
+            .install_reviewed(Manifest {
+                connector: "vercel".into(),
+                version: "1".into(),
+                manifest_sha256: [2; 32],
+                transport: Transport::RemoteHttp,
+            })
+            .unwrap();
         let binding = Binding {
-            key: CatalogAccount { connector: "vercel".into(), account: "account".into() },
+            key: CatalogAccount {
+                connector: "vercel".into(),
+                account: "account".into(),
+            },
             manifest_sha256: [2; 32],
             target_sha256: [3; 32],
             environment: Environment::Development,
             policy_revision: 1,
         };
-        manager.observe_connection(binding.clone(), vec![], 10, 100).unwrap();
+        manager
+            .observe_connection(binding.clone(), vec![], 10, 100)
+            .unwrap();
         let revision = manager.selection_snapshot(10, true).unwrap().revision;
-        assert!(matches!(reviewed_account(&mut manager, &binding, revision, 10, false), Err(Error::Denied)));
-        assert!(matches!(reviewed_account(&mut manager, &binding, revision - 1, 10, true), Err(Error::Stale)));
+        assert!(matches!(
+            reviewed_account(&mut manager, &binding, revision, 10, false),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            reviewed_account(&mut manager, &binding, revision - 1, 10, true),
+            Err(Error::Stale)
+        ));
         let mut other = binding.clone();
         other.target_sha256 = [4; 32];
-        assert!(matches!(reviewed_account(&mut manager, &other, revision, 10, true), Err(Error::Stale)));
+        assert!(matches!(
+            reviewed_account(&mut manager, &other, revision, 10, true),
+            Err(Error::Stale)
+        ));
         let key = reviewed_account(&mut manager, &binding, revision, 10, true).unwrap();
         assert_eq!(key.owner.as_str(), "owner");
         assert_eq!(key.provider.as_str(), "vercel");

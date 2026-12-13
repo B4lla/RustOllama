@@ -1,13 +1,13 @@
 //! Foreground daemon and opt-in Linux diagnostic IPC. Offline maintenance
 //! commands require the same exclusive directory lease as serve.
-#[cfg(target_os = "linux")]
-mod catalog;
+#[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
+mod browser_serve;
 #[cfg(target_os = "linux")]
 mod canonical_metadata;
 #[cfg(target_os = "linux")]
 mod canonical_storage;
-#[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
-mod browser_serve;
+#[cfg(target_os = "linux")]
+mod catalog;
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 mod claude_profiles;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
@@ -22,6 +22,13 @@ mod preferences_ipc;
 mod workbench_ipc;
 #[cfg(target_os = "linux")]
 use ai_daemon::agent_catalog;
+#[cfg(any(
+    all(windows, feature = "windows-cas-backup-lab"),
+    all(target_os = "linux", feature = "linux-cas-backup-lab")
+))]
+mod cas_backup;
+#[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+mod f24_startup;
 #[cfg(target_os = "linux")]
 mod history;
 #[cfg(target_os = "linux")]
@@ -39,6 +46,10 @@ mod remote_subagent;
 mod rpc_preview;
 #[cfg(target_os = "linux")]
 mod rpc_profiles;
+#[cfg(feature = "scheduler-local-service-lab")]
+mod scheduler_lab;
+#[cfg(all(target_os = "linux", feature = "linux-scheduler-project-view"))]
+mod scheduler_project_view;
 #[cfg(target_os = "linux")]
 mod sessions;
 mod stop_signals;
@@ -47,14 +58,6 @@ mod storage_diagnostic;
 #[cfg(target_os = "linux")]
 mod subagents;
 mod supervisor;
-#[cfg(any(all(windows, feature = "windows-cas-backup-lab"), all(target_os = "linux", feature = "linux-cas-backup-lab")))]
-mod cas_backup;
-#[cfg(feature = "scheduler-local-service-lab")]
-mod scheduler_lab;
-#[cfg(all(target_os = "linux", feature = "linux-scheduler-project-view"))]
-mod scheduler_project_view;
-#[cfg(all(target_os = "linux", feature = "f24-experiments"))]
-mod f24_startup;
 use ai_domain::{ClientId, JobId, OwnerId, RunId, product};
 use ai_persistence::{
     CHECK_BATCH_LIMIT, CheckAdmission, CheckInventory, CheckJobState, CheckQueueSnapshot,
@@ -115,32 +118,49 @@ fn print_queue(queue: &CheckQueueSnapshot) {
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
-    if ai_daemon::product_credentials::run_cli(args).await? { return Ok(true); }
+    if ai_daemon::product_credentials::run_cli(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(windows, feature = "browser-session-lab"))]
-    if args.first().is_some_and(|cmd|cmd == "lab-browser-owned") {
+    if args.first().is_some_and(|cmd| cmd == "lab-browser-owned") {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
             return Err(std::io::Error::other("owned browser requires redirected pipes").into());
         }
-        let confirmation=match args {
-            [_]=>None,
-            [_,exe,hash]=>Some(ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe,hash)?),
-            _=>return Ok(false),
+        let confirmation = match args {
+            [_] => None,
+            [_, exe, hash] => Some(
+                ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe, hash)?,
+            ),
+            _ => return Ok(false),
         };
-        ai_daemon::browser_owned::run_with_confirmation(std::io::stdin().lock(),std::io::stdout().lock(),confirmation)?;
+        ai_daemon::browser_owned::run_with_confirmation(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            confirmation,
+        )?;
         return Ok(true);
     }
     #[cfg(all(target_os = "linux", feature = "browser-session-lab"))]
-    if browser_serve::run(args).await? { return Ok(true); }
+    if browser_serve::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
-    if claude_profiles::run(args).await? { return Ok(true); }
+    if claude_profiles::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
-    if claude_read::run(args).await? { return Ok(true); }
+    if claude_read::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
     if let [cmd, dir, confirm] = args {
         if cmd == "lab-claude-recover-socket" && confirm == "--confirm" {
-            let removed = ai_daemon::claude_service::remove_stale_socket(Path::new(dir)).await
-                .map_err(|e| std::io::Error::other(format!("Claude socket recovery refused: {e:?}")))?;
+            let removed = ai_daemon::claude_service::remove_stale_socket(Path::new(dir))
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("Claude socket recovery refused: {e:?}"))
+                })?;
             println!("claude_socket_removed={removed}");
             return Ok(true);
         }
@@ -149,7 +169,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if scheduler_project_view::run(args).await? {
         return Ok(true);
     }
-    #[cfg(any(all(windows, feature = "windows-cas-backup-lab"), all(target_os = "linux", feature = "linux-cas-backup-lab")))]
+    #[cfg(any(
+        all(windows, feature = "windows-cas-backup-lab"),
+        all(target_os = "linux", feature = "linux-cas-backup-lab")
+    ))]
     if cas_backup::run(args).await? {
         return Ok(true);
     }
@@ -172,7 +195,9 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         return Ok(true);
     }
     #[cfg(target_os = "linux")]
-    if history_ipc::run(args).await? {return Ok(true);}
+    if history_ipc::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(target_os = "linux")]
     if sessions::run(args).await? {
         return Ok(true);
@@ -190,7 +215,9 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         return Ok(true);
     }
     #[cfg(target_os = "linux")]
-    if canonical_storage::run(args).await? {return Ok(true);}
+    if canonical_storage::run(args).await? {
+        return Ok(true);
+    }
     #[cfg(target_os = "linux")]
     if canonical_metadata::run(args).await? {
         return Ok(true);
@@ -214,8 +241,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
             println!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)");
             #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
-            print!("{}",claude_read::HELP);
-        },
+            print!("{}", claude_read::HELP);
+        }
         [cmd] if cmd == "--version" => println!("ai-daemon {}", env!("CARGO_PKG_VERSION")),
         [cmd, dir] if cmd == "init" => {
             let db = Instance::initialize(Path::new(dir)).await?;
@@ -224,7 +251,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to {}", ai_persistence::CURRENT_SCHEMA_VERSION);
+            println!(
+                "schema upgraded to {}",
+                ai_persistence::CURRENT_SCHEMA_VERSION
+            );
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;
@@ -468,7 +498,11 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.check_cancel_reason(&id).await;
             db.close().await;
-            println!("job={} cancel_reason={}", id.as_str(), result?.map_or("none", |r| r.as_str()));
+            println!(
+                "job={} cancel_reason={}",
+                id.as_str(),
+                result?.map_or("none", |r| r.as_str())
+            );
         }
         [cmd, dir, job] if cmd == "lab-check-job-history" => {
             let id: JobId = parse_id(job)?;
@@ -612,14 +646,38 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "serve-ipc" => diagnostic::serve(Path::new(dir)).await?,
         #[cfg(target_os = "linux")]
-        [cmd, dir, kind, id, confirm] if cmd == "lab-serve-preferences" && confirm == "--confirm-scope" => preferences_ipc::serve(Path::new(dir),kind,id).await?,
+        [cmd, dir, kind, id, confirm]
+            if cmd == "lab-serve-preferences" && confirm == "--confirm-scope" =>
+        {
+            preferences_ipc::serve(Path::new(dir), kind, id).await?
+        }
         #[cfg(target_os = "linux")]
-        [cmd, dir, chat, kind, id, mode] if cmd == "lab-serve-workbench" && (mode == "--confirm-scopes" || mode == "--confirm-scopes-chat-admin") =>
-            workbench_ipc::serve(Path::new(dir),ai_ipc::history::parse_chat_grants(chat.to_str().ok_or(StoreError::InvalidHistory)?)?,mode=="--confirm-scopes-chat-admin",preferences::scope(kind,id)?).await?,
+        [cmd, dir, chat, kind, id, mode]
+            if cmd == "lab-serve-workbench"
+                && (mode == "--confirm-scopes" || mode == "--confirm-scopes-chat-admin") =>
+        {
+            workbench_ipc::serve(
+                Path::new(dir),
+                ai_ipc::history::parse_chat_grants(
+                    chat.to_str().ok_or(StoreError::InvalidHistory)?,
+                )?,
+                mode == "--confirm-scopes-chat-admin",
+                preferences::scope(kind, id)?,
+            )
+            .await?
+        }
         #[cfg(target_os = "linux")]
-        [cmd, dir, chat, confirm] if cmd == "lab-serve-history" && confirm == "--confirm-local-owner" => history_ipc::serve(Path::new(dir),parse_id(chat)?,false).await?,
+        [cmd, dir, chat, confirm]
+            if cmd == "lab-serve-history" && confirm == "--confirm-local-owner" =>
+        {
+            history_ipc::serve(Path::new(dir), parse_id(chat)?, false).await?
+        }
         #[cfg(target_os = "linux")]
-        [cmd, dir, chat, confirm] if cmd == "lab-serve-history" && confirm == "--confirm-chat-admin" => history_ipc::serve(Path::new(dir),parse_id(chat)?,true).await?,
+        [cmd, dir, chat, confirm]
+            if cmd == "lab-serve-history" && confirm == "--confirm-chat-admin" =>
+        {
+            history_ipc::serve(Path::new(dir), parse_id(chat)?, true).await?
+        }
         #[cfg(target_os = "linux")]
         [cmd, dir, confirm] if cmd == "lab-recover-ipc-socket" && confirm == "--confirm" => {
             let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;

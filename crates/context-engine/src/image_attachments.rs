@@ -323,18 +323,34 @@ impl DecodedImage {
     /// Explicit sanitized candidate for an external review, not an export grant.
     /// Original container bytes/metadata are never copied. The exact pixels
     /// are re-encoded as PNG and the byte limit is checked before review.
-    pub fn png_candidate(&self,grant:&ImageGrant<'_>,request:ThumbnailRequest,max_bytes:usize)
-        ->Result<PngCandidate,Error>{
+    pub fn png_candidate(
+        &self,
+        grant: &ImageGrant<'_>,
+        request: ThumbnailRequest,
+        max_bytes: usize,
+    ) -> Result<PngCandidate, Error> {
         use image::ImageEncoder;
-        if !(1..=128*1024).contains(&max_bytes)||request.max_edge>512{return Err(Error::InvalidLimits);}
-        let thumb=self.thumbnail(grant,request)?;
-        let (width,height)=thumb.dimensions();
-        let mut bytes=Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes).write_image(thumb.rgba(),width,height,
-            image::ExtendedColorType::Rgba8).map_err(|_|Error::Decode)?;
-        if bytes.is_empty()||bytes.len()>max_bytes{return Err(Error::TooLarge);}
-        Ok(PngCandidate{scope:self.scope.clone(),revision:self.revision,source:self.metadata.source.clone(),
-            width,height,hash:content_hash(&bytes),bytes})
+        if !(1..=128 * 1024).contains(&max_bytes) || request.max_edge > 512 {
+            return Err(Error::InvalidLimits);
+        }
+        let thumb = self.thumbnail(grant, request)?;
+        let (width, height) = thumb.dimensions();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(thumb.rgba(), width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|_| Error::Decode)?;
+        if bytes.is_empty() || bytes.len() > max_bytes {
+            return Err(Error::TooLarge);
+        }
+        Ok(PngCandidate {
+            scope: self.scope.clone(),
+            revision: self.revision,
+            source: self.metadata.source.clone(),
+            width,
+            height,
+            hash: content_hash(&bytes),
+            bytes,
+        })
     }
     pub fn thumbnail(
         &self,
@@ -360,17 +376,33 @@ impl DecodedImage {
 }
 /// In-memory derivative, without original metadata or raw source bytes.
 /// The original exact grant is required even for accessing preview bytes.
-pub struct PngCandidate{
-    scope:Scope,revision:u64,source:SourceRef,width:u32,height:u32,hash:Hash,bytes:Vec<u8>,
+pub struct PngCandidate {
+    scope: Scope,
+    revision: u64,
+    source: SourceRef,
+    width: u32,
+    height: u32,
+    hash: Hash,
+    bytes: Vec<u8>,
 }
-impl PngCandidate{
-    pub fn source(&self)->&SourceRef{&self.source}
-    pub fn revision(&self)->u64{self.revision}
-    pub fn scope(&self)->&Scope{&self.scope}
-    pub fn dimensions(&self)->(u32,u32){(self.width,self.height)}
-    pub fn hash(&self)->Hash{self.hash}
-    pub fn preview(&self,grant:&ImageGrant<'_>)->Result<&[u8],Error>{
-        authorize(grant,&self.scope,self.revision,&self.source)?;
+impl PngCandidate {
+    pub fn source(&self) -> &SourceRef {
+        &self.source
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+    pub fn preview(&self, grant: &ImageGrant<'_>) -> Result<&[u8], Error> {
+        authorize(grant, &self.scope, self.revision, &self.source)?;
         Ok(&self.bytes)
     }
 }

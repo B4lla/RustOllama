@@ -1,8 +1,8 @@
 //! Host-side orchestration of F11 browser context and F07 ledger.
 //! No authentication or runtime inference here: a daemon must establish
 //! scope, hold the conversation lease and supply actual activity/policy.
-use crate::{Activity, Binding, Budget, Item};
 use crate::browser_ledger::{LocalLedger, LocalModelInput};
+use crate::{Activity, Binding, Budget, Item};
 use ai_tool_broker::web_policy::browser::reviewed::workbench::{ContextSelection, Workbench};
 use ai_tool_broker::{Decision, Policy, Request, Scope};
 use std::io;
@@ -27,7 +27,12 @@ pub struct BrowserContext {
 }
 
 impl BrowserContext {
-    pub fn new(scope: Scope, binding: Binding, budget: Budget, initial: Vec<Item>) -> io::Result<Self> {
+    pub fn new(
+        scope: Scope,
+        binding: Binding,
+        budget: Budget,
+        initial: Vec<Item>,
+    ) -> io::Result<Self> {
         let ledger = LocalLedger::new(scope.clone(), binding, budget, initial)?;
         Ok(Self { scope, ledger })
     }
@@ -50,9 +55,15 @@ impl BrowserContext {
     /// A monotonic clock is sampled again after the UI returns, so elapsed
     /// time during a modal review cannot silently extend approval.
     pub fn review_and_append(
-        &mut self, browser: &mut Workbench, scope: &Scope, browser_revision: u64,
-        selection: ContextSelection, policy_revision: [u8; 32], policy: &Policy,
-        activity: Activity, mut clock: impl FnMut() -> u64,
+        &mut self,
+        browser: &mut Workbench,
+        scope: &Scope,
+        browser_revision: u64,
+        selection: ContextSelection,
+        policy_revision: [u8; 32],
+        policy: &Policy,
+        activity: Activity,
+        mut clock: impl FnMut() -> u64,
         confirm: impl FnOnce(HumanReview<'_>) -> io::Result<bool>,
     ) -> io::Result<String> {
         if scope != &self.scope || activity != Activity::Idle {
@@ -60,13 +71,26 @@ impl BrowserContext {
         }
         let result = (|| {
             let now = clock();
-            let review = self.ledger.preview(browser, scope, browser_revision,
-                selection, policy_revision, now, 60_000, activity)?;
+            let review = self.ledger.preview(
+                browser,
+                scope,
+                browser_revision,
+                selection,
+                policy_revision,
+                now,
+                60_000,
+                activity,
+            )?;
             if policy.decide(review.intent().request()) != Decision::Ask {
                 return Err(failure("browser context requires Ask"));
             }
-            let payload = browser.reviewed_context_payload(scope, browser_revision,
-                review.intent(), policy_revision, now)?;
+            let payload = browser.reviewed_context_payload(
+                scope,
+                browser_revision,
+                review.intent(),
+                policy_revision,
+                now,
+            )?;
             let yes = confirm(HumanReview {
                 request: review.intent().request(),
                 payload,
@@ -78,10 +102,24 @@ impl BrowserContext {
             if !yes || after < now || after >= review.intent().expires_ms() {
                 return Err(failure("context confirmation denied or expired"));
             }
-            let approval = policy.approve(review.intent().request(), after,
-                review.intent().expires_ms()).map_err(|_| failure("context approval rejected"))?;
-            self.ledger.append_browser(browser, scope, browser_revision, review,
-                policy_revision, policy, approval, after, activity)
+            let approval = policy
+                .approve(
+                    review.intent().request(),
+                    after,
+                    review.intent().expires_ms(),
+                )
+                .map_err(|_| failure("context approval rejected"))?;
+            self.ledger.append_browser(
+                browser,
+                scope,
+                browser_revision,
+                review,
+                policy_revision,
+                policy,
+                approval,
+                after,
+                activity,
+            )
         })();
         if result.is_err() {
             // Cancel only for the exact scope/revision, never another review.
@@ -93,28 +131,46 @@ impl BrowserContext {
     /// Host must hold the idle conversation lease. Invalidate staged
     /// browser approval before changing the ledger; removed bytes cannot
     /// be selected with either the old or the new snapshot.
-    pub fn remove(&mut self,browser:&mut Workbench,scope:&Scope,revision:u64,
-        snapshot:[u8;32],ids:&[String],activity:Activity)->io::Result<usize> {
-        if scope!=&self.scope || activity!=Activity::Idle || snapshot!=self.snapshot() {
+    pub fn remove(
+        &mut self,
+        browser: &mut Workbench,
+        scope: &Scope,
+        revision: u64,
+        snapshot: [u8; 32],
+        ids: &[String],
+        activity: Activity,
+    ) -> io::Result<usize> {
+        if scope != &self.scope || activity != Activity::Idle || snapshot != self.snapshot() {
             return Err(failure("foreign, busy or stale browser context"));
         }
-        browser.cancel_context(scope,revision)?;
-        self.ledger.remove(scope,snapshot,ids,activity)
+        browser.cancel_context(scope, revision)?;
+        self.ledger.remove(scope, snapshot, ids, activity)
     }
 
-    pub fn clear(&mut self,browser:&mut Workbench,scope:&Scope,revision:u64,
-        snapshot:[u8;32],activity:Activity)->io::Result<usize> {
-        if scope!=&self.scope || activity!=Activity::Idle || snapshot!=self.snapshot() {
+    pub fn clear(
+        &mut self,
+        browser: &mut Workbench,
+        scope: &Scope,
+        revision: u64,
+        snapshot: [u8; 32],
+        activity: Activity,
+    ) -> io::Result<usize> {
+        if scope != &self.scope || activity != Activity::Idle || snapshot != self.snapshot() {
             return Err(failure("foreign, busy or stale browser context"));
         }
-        browser.cancel_context(scope,revision)?;
-        self.ledger.clear(scope,snapshot,activity)
+        browser.cancel_context(scope, revision)?;
+        self.ledger.clear(scope, snapshot, activity)
     }
 
     pub fn local_model_inputs<'a>(
-        &'a self, scope: &Scope, snapshot: [u8; 32], binding: Binding,
-        ids: &[String], activity: Activity,
+        &'a self,
+        scope: &Scope,
+        snapshot: [u8; 32],
+        binding: Binding,
+        ids: &[String],
+        activity: Activity,
     ) -> io::Result<Vec<LocalModelInput<'a>>> {
-        self.ledger.local_model_inputs(scope, snapshot, binding, ids, activity)
+        self.ledger
+            .local_model_inputs(scope, snapshot, binding, ids, activity)
     }
 }

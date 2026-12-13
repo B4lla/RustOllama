@@ -179,15 +179,12 @@ fn validate(saved: &Saved) -> Result<(), Error> {
         }
     }
     for (i, id) in saved.revoked_routes.iter().enumerate() {
-        if !saved.routes.iter().any(|r| r.id == *id)
-            || saved.revoked_routes[..i].contains(id)
-        {
+        if !saved.routes.iter().any(|r| r.id == *id) || saved.revoked_routes[..i].contains(id) {
             return Err(Error::Corrupt);
         }
     }
     for (i, peer) in saved.revoked_peers.iter().enumerate() {
-        if !saved.routes.iter().any(|r| r.peer == *peer)
-            || saved.revoked_peers[..i].contains(peer)
+        if !saved.routes.iter().any(|r| r.peer == *peer) || saved.revoked_peers[..i].contains(peer)
         {
             return Err(Error::Corrupt);
         }
@@ -195,15 +192,19 @@ fn validate(saved: &Saved) -> Result<(), Error> {
     let mut previous = 0;
     for (i, entry) in saved.trust.iter().enumerate() {
         let t = entry.review;
-        if t.generation <= previous || t.peer_epoch == 0 || t.expires_at == 0
+        if t.generation <= previous
+            || t.peer_epoch == 0
+            || t.expires_at == 0
             || (matches!(entry.custody, Custody::Deleting | Custody::Deleted) && !entry.retired)
             || [t.evidence, t.ca_set, t.local_pin, t.peer_pin].contains(&[0; 32])
             || t.local_pin == t.peer_pin
             || !saved.routes.iter().any(|route| route.peer == t.peer_pin)
             || saved.trust[..i].iter().any(|old| {
                 old.review.evidence == t.evidence
-                    || (!old.retired && !entry.retired
-                        && old.review.peer_pin == t.peer_pin && old.review.side == t.side)
+                    || (!old.retired
+                        && !entry.retired
+                        && old.review.peer_pin == t.peer_pin
+                        && old.review.side == t.side)
             })
         {
             return Err(Error::Corrupt);
@@ -214,12 +215,18 @@ fn validate(saved: &Saved) -> Result<(), Error> {
         let p = attempt.participant;
         let data = p.data.ok_or(Error::Corrupt)?;
         if !valid_participant(p)
-            || !saved.routes.iter().any(|r| r.id == data.link && r.review == data.route_evidence)
+            || !saved
+                .routes
+                .iter()
+                .any(|r| r.id == data.link && r.review == data.route_evidence)
             || attempt.absence.is_some_and(|a| !valid_absence(p, a))
             || attempt.trust.is_some_and(|t| {
                 t.peer_epoch != p.fence.peer_epoch
                     || !saved.trust.iter().any(|entry| entry.review == t)
-                    || !saved.routes.iter().any(|r| r.id == data.link && r.peer == t.peer_pin)
+                    || !saved
+                        .routes
+                        .iter()
+                        .any(|r| r.id == data.link && r.peer == t.peer_pin)
             })
             || saved.attempts[..i].iter().any(|a| {
                 a.participant.fence == p.fence
@@ -240,8 +247,12 @@ fn write(root: &Path, saved: &Saved, initial: bool) -> Result<(), Error> {
     }
     let payload = serde_json::to_string(saved).map_err(|_| Error::Corrupt)?;
     let digest = Sha256::digest(payload.as_bytes()).into();
-    let bytes = serde_json::to_vec(&Envelope { version: VERSION, digest, payload })
-        .map_err(|_| Error::Corrupt)?;
+    let bytes = serde_json::to_vec(&Envelope {
+        version: VERSION,
+        digest,
+        payload,
+    })
+    .map_err(|_| Error::Corrupt)?;
     if bytes.len() > MAX_BYTES {
         return Err(Error::Capacity);
     }
@@ -281,7 +292,11 @@ fn read(root: &Path) -> Result<Saved, Error> {
 
 /// A relay report is local evidence only. Even Complete is not a remote
 /// absence or successful inference receipt.
-fn report_event(view: &View, participant: Participant, report: &Report) -> Result<Option<Event<'static>>, Error> {
+fn report_event(
+    view: &View,
+    participant: Participant,
+    report: &Report,
+) -> Result<Option<Event<'static>>, Error> {
     let data = participant.data.ok_or(Error::Invalid)?;
     if report.fence != participant.fence
         || report.link != data.link
@@ -289,11 +304,15 @@ fn report_event(view: &View, participant: Participant, report: &Report) -> Resul
     {
         return Err(Error::Denied);
     }
-    let node = view.nodes.iter().find(|node| {
-        node.participant.fence == participant.fence
-            && node.participant.reservation == participant.reservation
-            && node.participant.data == participant.data
-    }).ok_or(Error::Denied)?;
+    let node = view
+        .nodes
+        .iter()
+        .find(|node| {
+            node.participant.fence == participant.fence
+                && node.participant.reservation == participant.reservation
+                && node.participant.data == participant.data
+        })
+        .ok_or(Error::Denied)?;
     if node.state == NodeState::Absent || report.end == RelayEnd::Complete {
         return Ok(None);
     }
@@ -326,7 +345,11 @@ impl Drop for Ledger {
 }
 
 impl Ledger {
-    pub fn begin(root: &Path, budget: InterfaceBudget, routes: Vec<RouteReview>) -> Result<Self, Error> {
+    pub fn begin(
+        root: &Path,
+        budget: InterfaceBudget,
+        routes: Vec<RouteReview>,
+    ) -> Result<Self, Error> {
         let (root, lease) = rpc_journal::lock(root, true).map_err(Error::Journal)?;
         let registry = Registry::new(budget).map_err(Error::Session)?;
         let issuer = Issuer::new(MAX_ATTEMPTS).map_err(Error::Transport)?;
@@ -341,8 +364,13 @@ impl Ledger {
         };
         write(&root, &saved, true)?;
         Ok(Self {
-            root, _lease: lease, saved, registry, issuer,
-            recovering: false, quarantined: false,
+            root,
+            _lease: lease,
+            saved,
+            registry,
+            issuer,
+            recovering: false,
+            quarantined: false,
         })
     }
 
@@ -360,21 +388,31 @@ impl Ledger {
         let registry = Registry::new(saved.budget).map_err(Error::Session)?;
         for route in &saved.routes {
             if saved.revoked_routes.contains(&route.id) {
-                registry.revoke_route(route.id, route.review).map_err(Error::Session)?;
+                registry
+                    .revoke_route(route.id, route.review)
+                    .map_err(Error::Session)?;
             }
         }
         for peer in &saved.revoked_peers {
             registry.revoke_peer(*peer).map_err(Error::Session)?;
         }
         Ok(Self {
-            root, _lease: lease, saved, registry,
+            root,
+            _lease: lease,
+            saved,
+            registry,
             issuer: Issuer::new(MAX_ATTEMPTS).map_err(Error::Transport)?,
-            recovering: true, quarantined: false,
+            recovering: true,
+            quarantined: false,
         })
     }
 
     fn live(&self) -> Result<(), Error> {
-        if self.quarantined { Err(Error::Quarantined) } else { Ok(()) }
+        if self.quarantined {
+            Err(Error::Quarantined)
+        } else {
+            Ok(())
+        }
     }
 
     fn commit(&mut self, mut next: Saved) -> Result<(), Error> {
@@ -391,8 +429,13 @@ impl Ledger {
 
     pub fn pending_cleanup(&self) -> Result<Vec<Participant>, Error> {
         self.live()?;
-        Ok(self.saved.attempts.iter().filter(|a| a.absence.is_none())
-            .map(|a| a.participant).collect())
+        Ok(self
+            .saved
+            .attempts
+            .iter()
+            .filter(|a| a.absence.is_none())
+            .map(|a| a.participant)
+            .collect())
     }
 
     /// The host must authenticate the receipt, including positive remote
@@ -400,13 +443,20 @@ impl Ledger {
     pub fn confirm_absence(&mut self, absence: Absence) -> Result<(), Error> {
         self.live()?;
         let mut next = self.saved.clone();
-        let attempt = next.attempts.iter_mut()
-            .find(|a| a.participant.fence == absence.fence).ok_or(Error::Invalid)?;
+        let attempt = next
+            .attempts
+            .iter_mut()
+            .find(|a| a.participant.fence == absence.fence)
+            .ok_or(Error::Invalid)?;
         if !valid_absence(attempt.participant, absence) {
             return Err(Error::Invalid);
         }
         if let Some(previous) = attempt.absence {
-            return if previous == absence { Ok(()) } else { Err(Error::Invalid) };
+            return if previous == absence {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
         }
         let grant = attempt.participant.data.ok_or(Error::Invalid)?.grant;
         if self.registry.is_active(grant).map_err(Error::Session)? {
@@ -428,13 +478,20 @@ impl Ledger {
 
     pub fn revoke_route(&mut self, id: u64) -> Result<usize, Error> {
         self.live()?;
-        let route = *self.saved.routes.iter().find(|r| r.id == id).ok_or(Error::Invalid)?;
+        let route = *self
+            .saved
+            .routes
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or(Error::Invalid)?;
         if !self.saved.revoked_routes.contains(&id) {
             let mut next = self.saved.clone();
             next.revoked_routes.push(id);
             self.commit(next)?;
         }
-        self.registry.revoke_route(id, route.review).map_err(Error::Session)
+        self.registry
+            .revoke_route(id, route.review)
+            .map_err(Error::Session)
     }
 
     pub fn revoke_peer(&mut self, peer: Digest) -> Result<usize, Error> {
@@ -453,8 +510,12 @@ impl Ledger {
     /// Cancel an exact consumed attempt locally without asserting absence.
     pub fn stop_attempt(&self, participant: Participant) -> Result<bool, Error> {
         self.live()?;
-        let attempt = self.saved.attempts.iter()
-            .find(|a| a.participant == participant).ok_or(Error::Denied)?;
+        let attempt = self
+            .saved
+            .attempts
+            .iter()
+            .find(|a| a.participant == participant)
+            .ok_or(Error::Denied)?;
         let grant = attempt.participant.data.ok_or(Error::Invalid)?.grant;
         self.registry.revoke_grant(grant).map_err(Error::Session)
     }
@@ -472,18 +533,30 @@ impl Ledger {
         if self.recovering {
             return Err(Error::Recovery);
         }
-        let old = self.saved.routes.iter().find(|r| r.id == previous).ok_or(Error::Invalid)?;
+        let old = self
+            .saved
+            .routes
+            .iter()
+            .find(|r| r.id == previous)
+            .ok_or(Error::Invalid)?;
         if !self.saved.revoked_routes.contains(&previous)
             || self.saved.revoked_peers.contains(&old.peer)
             || replacement.peer != old.peer
             || replacement.interface != old.interface
-            || self.saved.routes.iter().any(|r| r.id == replacement.id || r.review == replacement.review)
+            || self
+                .saved
+                .routes
+                .iter()
+                .any(|r| r.id == replacement.id || r.review == replacement.review)
         {
             return Err(Error::Denied);
         }
-        if self.saved.attempts.iter().any(|a| {
-            a.absence.is_none() && a.participant.data.is_some_and(|d| d.link == previous)
-        }) {
+        if self
+            .saved
+            .attempts
+            .iter()
+            .any(|a| a.absence.is_none() && a.participant.data.is_some_and(|d| d.link == previous))
+        {
             return Err(Error::Recovery);
         }
         if self.saved.routes.len() >= MAX_ROUTES {
@@ -515,7 +588,9 @@ impl Ledger {
             || self.saved.revoked_peers.contains(&candidate.peer)
             || candidate.expires_at <= now
             || candidate.observed_at > now
-            || reviewed.revalidate(latest, candidate, query, now, max_age).is_err()
+            || reviewed
+                .revalidate(latest, candidate, query, now, max_age)
+                .is_err()
         {
             return self.revoke_route(candidate.id);
         }
@@ -532,8 +607,12 @@ impl Ledger {
         now: u64,
     ) -> Result<(), Error> {
         self.live()?;
-        let attempt = self.saved.attempts.iter()
-            .find(|a| a.participant.fence == report.fence).ok_or(Error::Denied)?;
+        let attempt = self
+            .saved
+            .attempts
+            .iter()
+            .find(|a| a.participant.fence == report.fence)
+            .ok_or(Error::Denied)?;
         let participant = attempt.participant;
         let view = journal.view().map_err(Error::Journal)?;
         if let Some(event) = report_event(&view, participant, report)? {
@@ -553,7 +632,11 @@ impl Ledger {
         let pending = self.pending_cleanup()?;
         let mut count = 0;
         for participant in pending {
-            let Some(node) = view.nodes.iter().find(|n| n.participant.fence == participant.fence) else {
+            let Some(node) = view
+                .nodes
+                .iter()
+                .find(|n| n.participant.fence == participant.fence)
+            else {
                 continue;
             };
             if node.state != NodeState::Absent {
@@ -578,22 +661,29 @@ impl Ledger {
         }
         if review.expires_at <= now
             || self.saved.revoked_peers.contains(&review.peer_pin)
-            || !self.saved.routes.iter().any(|r| {
-                r.peer == review.peer_pin && !self.saved.revoked_routes.contains(&r.id)
-            })
+            || !self
+                .saved
+                .routes
+                .iter()
+                .any(|r| r.peer == review.peer_pin && !self.saved.revoked_routes.contains(&r.id))
             || self.saved.trust.iter().any(|entry| {
                 entry.review.generation >= review.generation
                     || entry.review.evidence == review.evidence
-                    || (!entry.retired && entry.review.peer_pin == review.peer_pin
+                    || (!entry.retired
+                        && entry.review.peer_pin == review.peer_pin
                         && entry.review.side == review.side)
             })
         {
             return Err(Error::Denied);
         }
         if self.saved.attempts.iter().any(|a| {
-            a.absence.is_none() && a.participant.data.is_some_and(|data| {
-                self.saved.routes.iter().any(|r| r.id == data.link && r.peer == review.peer_pin)
-            })
+            a.absence.is_none()
+                && a.participant.data.is_some_and(|data| {
+                    self.saved
+                        .routes
+                        .iter()
+                        .any(|r| r.id == data.link && r.peer == review.peer_pin)
+                })
         }) {
             return Err(Error::Recovery);
         }
@@ -601,7 +691,11 @@ impl Ledger {
             return Err(Error::Capacity);
         }
         let mut next = self.saved.clone();
-        next.trust.push(TrustEntry { review, retired: false, custody: Custody::Pending });
+        next.trust.push(TrustEntry {
+            review,
+            retired: false,
+            custody: Custody::Pending,
+        });
         validate(&next).map_err(|_| Error::Invalid)?;
         self.commit(next)
     }
@@ -611,16 +705,23 @@ impl Ledger {
     pub fn retire_trust(&mut self, evidence: Digest, generation: u64) -> Result<usize, Error> {
         self.live()?;
         let mut next = self.saved.clone();
-        let entry = next.trust.iter_mut().find(|e| {
-            e.review.evidence == evidence && e.review.generation == generation
-        }).ok_or(Error::Denied)?;
+        let entry = next
+            .trust
+            .iter_mut()
+            .find(|e| e.review.evidence == evidence && e.review.generation == generation)
+            .ok_or(Error::Denied)?;
         let review = entry.review;
         if !entry.retired {
             entry.retired = true;
             self.commit(next)?;
         }
         let mut count = 0;
-        for attempt in self.saved.attempts.iter().filter(|a| a.trust == Some(review)) {
+        for attempt in self
+            .saved
+            .attempts
+            .iter()
+            .filter(|a| a.trust == Some(review))
+        {
             let grant = attempt.participant.data.ok_or(Error::Corrupt)?.grant;
             count += usize::from(self.registry.revoke_grant(grant).map_err(Error::Session)?);
         }
@@ -630,8 +731,12 @@ impl Ledger {
     /// Exact state for host reconciliation; never exposes key bytes.
     pub fn custody_status(&self, review: TrustReview) -> Result<(Custody, bool), Error> {
         self.live()?;
-        self.saved.trust.iter().find(|e| e.review == review)
-            .map(|e| (e.custody, e.retired)).ok_or(Error::Denied)
+        self.saved
+            .trust
+            .iter()
+            .find(|e| e.review == review)
+            .map(|e| (e.custody, e.retired))
+            .ok_or(Error::Denied)
     }
 
     /// Trusted caller must have verified the authoritative OS readback and
@@ -642,11 +747,19 @@ impl Ledger {
             return Err(Error::Recovery);
         }
         let mut next = self.saved.clone();
-        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
-        if entry.retired || entry.custody != Custody::Pending
+        let entry = next
+            .trust
+            .iter_mut()
+            .find(|e| e.review == review)
+            .ok_or(Error::Denied)?;
+        if entry.retired
+            || entry.custody != Custody::Pending
             || self.saved.revoked_peers.contains(&review.peer_pin)
-            || !self.saved.routes.iter().any(|r| r.peer == review.peer_pin
-                && !self.saved.revoked_routes.contains(&r.id))
+            || !self
+                .saved
+                .routes
+                .iter()
+                .any(|r| r.peer == review.peer_pin && !self.saved.revoked_routes.contains(&r.id))
         {
             return Err(Error::Denied);
         }
@@ -660,18 +773,29 @@ impl Ledger {
     pub fn begin_key_delete(&mut self, review: TrustReview) -> Result<(), Error> {
         self.live()?;
         let mut next = self.saved.clone();
-        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
+        let entry = next
+            .trust
+            .iter_mut()
+            .find(|e| e.review == review)
+            .ok_or(Error::Denied)?;
         if !entry.retired || matches!(entry.custody, Custody::Deleting | Custody::Deleted) {
             return Err(Error::Denied);
         }
         for attempt in &self.saved.attempts {
             let data = attempt.participant.data.ok_or(Error::Corrupt)?;
             let uses_review = attempt.trust == Some(review)
-                || (attempt.trust.is_none() && self.saved.routes.iter().any(|r| {
-                    r.id == data.link && r.peer == review.peer_pin
-                }));
-            if uses_review && (attempt.absence.is_none()
-                || self.registry.is_active(data.grant).map_err(Error::Session)?)
+                || (attempt.trust.is_none()
+                    && self
+                        .saved
+                        .routes
+                        .iter()
+                        .any(|r| r.id == data.link && r.peer == review.peer_pin));
+            if uses_review
+                && (attempt.absence.is_none()
+                    || self
+                        .registry
+                        .is_active(data.grant)
+                        .map_err(Error::Session)?)
             {
                 return Err(Error::Recovery);
             }
@@ -685,7 +809,11 @@ impl Ledger {
     pub fn confirm_key_deleted(&mut self, review: TrustReview) -> Result<(), Error> {
         self.live()?;
         let mut next = self.saved.clone();
-        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
+        let entry = next
+            .trust
+            .iter_mut()
+            .find(|e| e.review == review)
+            .ok_or(Error::Denied)?;
         if entry.retired && entry.custody == Custody::Deleted {
             return Ok(());
         }
@@ -698,12 +826,22 @@ impl Ledger {
 
     pub fn custody_inventory(&self) -> Result<Vec<(TrustReview, Custody, bool)>, Error> {
         self.live()?;
-        Ok(self.saved.trust.iter().map(|e| (e.review, e.custody, e.retired)).collect())
+        Ok(self
+            .saved
+            .trust
+            .iter()
+            .map(|e| (e.review, e.custody, e.retired))
+            .collect())
     }
 
     pub fn trust_status(&self) -> Result<Vec<(TrustReview, bool)>, Error> {
         self.live()?;
-        Ok(self.saved.trust.iter().map(|e| (e.review, e.retired)).collect())
+        Ok(self
+            .saved
+            .trust
+            .iter()
+            .map(|e| (e.review, e.retired))
+            .collect())
     }
 
     /// Persist the exact attempt before releasing admission. An error after
@@ -721,8 +859,18 @@ impl Ledger {
         latest: &Observation,
         max_observation_age: u64,
     ) -> Result<Admission, Error> {
-        self.issue_inner(request, routes, policy, selected, budget, rate, reviewed,
-            latest, max_observation_age, None)
+        self.issue_inner(
+            request,
+            routes,
+            policy,
+            selected,
+            budget,
+            rate,
+            reviewed,
+            latest,
+            max_observation_age,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,8 +887,18 @@ impl Ledger {
         max_observation_age: u64,
         trust: TrustReview,
     ) -> Result<Admission, Error> {
-        self.issue_inner(request, routes, policy, selected, budget, rate, reviewed,
-            latest, max_observation_age, Some(trust))
+        self.issue_inner(
+            request,
+            routes,
+            policy,
+            selected,
+            budget,
+            rate,
+            reviewed,
+            latest,
+            max_observation_age,
+            Some(trust),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -763,8 +921,15 @@ impl Ledger {
         }
         match trust {
             Some(review) => {
-                review.validate_request(&request).map_err(Error::Transport)?;
-                if !self.saved.trust.iter().any(|e| e.review == review && !e.retired && e.custody == Custody::Ready) {
+                review
+                    .validate_request(&request)
+                    .map_err(Error::Transport)?;
+                if !self
+                    .saved
+                    .trust
+                    .iter()
+                    .any(|e| e.review == review && !e.retired && e.custody == Custody::Ready)
+                {
                     return Err(Error::Denied);
                 }
             }
@@ -795,14 +960,31 @@ impl Ledger {
             return Err(Error::Capacity);
         }
         let mut next = self.saved.clone();
-        next.attempts.push(Attempt { participant, absence: None, trust });
+        next.attempts.push(Attempt {
+            participant,
+            absence: None,
+            trust,
+        });
         self.commit(next)?;
-        let admission = self.issuer.issue_observed(
-            request, routes, policy, selected, budget, &self.registry, rate,
-            reviewed, latest, max_observation_age,
-        ).map_err(Error::Transport)?;
+        let admission = self
+            .issuer
+            .issue_observed(
+                request,
+                routes,
+                policy,
+                selected,
+                budget,
+                &self.registry,
+                rate,
+                reviewed,
+                latest,
+                max_observation_age,
+            )
+            .map_err(Error::Transport)?;
         match trust {
-            Some(review) => admission.with_trust_review(review).map_err(Error::Transport),
+            Some(review) => admission
+                .with_trust_review(review)
+                .map_err(Error::Transport),
             None => Ok(admission),
         }
     }
@@ -816,31 +998,54 @@ mod tests {
 
     fn budget() -> InterfaceBudget {
         InterfaceBudget {
-            interface: 2, max_sessions: 2,
-            outbound_bytes_per_sec: 1000, inbound_bytes_per_sec: 1000,
+            interface: 2,
+            max_sessions: 2,
+            outbound_bytes_per_sec: 1000,
+            inbound_bytes_per_sec: 1000,
         }
     }
 
     fn route() -> RouteReview {
         RouteReview {
-            id: 1, interface: 2, peer: [1; 32],
+            id: 1,
+            interface: 2,
+            peer: [1; 32],
             source: "192.168.10.1".parse().unwrap(),
-            destination: "192.168.10.2".parse().unwrap(), review: [2; 32],
+            destination: "192.168.10.2".parse().unwrap(),
+            review: [2; 32],
         }
     }
 
     fn participant() -> Participant {
         Participant {
-            fence: Fence { run: RunId { incarnation: 1, job: 1 }, node: 1, peer_epoch: 1, generation: 1 },
-            reservation: [3; 32], expires_at: 100,
-            data: Some(DataGrant { link: 1, route_evidence: [2; 32], grant: [4; 32], isolation_review: [5; 32] }),
+            fence: Fence {
+                run: RunId {
+                    incarnation: 1,
+                    job: 1,
+                },
+                node: 1,
+                peer_epoch: 1,
+                generation: 1,
+            },
+            reservation: [3; 32],
+            expires_at: 100,
+            data: Some(DataGrant {
+                link: 1,
+                route_evidence: [2; 32],
+                grant: [4; 32],
+                isolation_review: [5; 32],
+            }),
         }
     }
 
     fn absence(p: Participant) -> Absence {
         Absence {
-            fence: p.fence, reservation: p.reservation, data: p.data,
-            process_absence: [6; 32], data_closed: Some([7; 32]), reservation_release: [8; 32],
+            fence: p.fence,
+            reservation: p.reservation,
+            data: p.data,
+            process_absence: [6; 32],
+            data_closed: Some([7; 32]),
+            reservation_release: [8; 32],
         }
     }
 
@@ -873,12 +1078,19 @@ mod tests {
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
         let p = participant();
         let mut next = ledger.saved.clone();
-        next.attempts.push(Attempt { participant: p, absence: None, trust: None });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: None,
+        });
         ledger.commit(next).unwrap();
         drop(ledger);
         let mut ledger = Ledger::recover(root.path()).unwrap();
         assert_eq!(ledger.pending_cleanup().unwrap(), vec![p]);
-        assert!(matches!(ledger.enable_after_recovery(), Err(Error::Recovery)));
+        assert!(matches!(
+            ledger.enable_after_recovery(),
+            Err(Error::Recovery)
+        ));
         let mut wrong = absence(p);
         wrong.data_closed = None;
         assert!(matches!(ledger.confirm_absence(wrong), Err(Error::Invalid)));
@@ -905,8 +1117,16 @@ mod tests {
         let ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
         let mut next = ledger.saved.clone();
         let p = participant();
-        next.attempts.push(Attempt { participant: p, absence: None, trust: None });
-        next.attempts.push(Attempt { participant: p, absence: None, trust: None });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: None,
+        });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: None,
+        });
         assert!(matches!(validate(&next), Err(Error::Corrupt)));
     }
 
@@ -920,23 +1140,40 @@ mod tests {
     }
 
     fn rotated() -> RouteReview {
-        RouteReview { id: 2, review: [9; 32], ..route() }
+        RouteReview {
+            id: 2,
+            review: [9; 32],
+            ..route()
+        }
     }
 
     #[test]
     fn rotation_requires_revocation_and_cleanup_and_preserves_history() {
         let root = private_dir();
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
-        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.rotate_route(1, rotated()),
+            Err(Error::Denied)
+        ));
         let p = participant();
         let mut next = ledger.saved.clone();
-        next.attempts.push(Attempt { participant: p, absence: None, trust: None });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: None,
+        });
         ledger.commit(next).unwrap();
         ledger.revoke_route(1).unwrap();
-        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Recovery)));
+        assert!(matches!(
+            ledger.rotate_route(1, rotated()),
+            Err(Error::Recovery)
+        ));
         ledger.confirm_absence(absence(p)).unwrap();
         ledger.rotate_route(1, rotated()).unwrap();
-        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.rotate_route(1, rotated()),
+            Err(Error::Denied)
+        ));
         drop(ledger);
         let ledger = Ledger::recover(root.path()).unwrap();
         assert_eq!(ledger.saved.routes, vec![route(), rotated()]);
@@ -949,10 +1186,19 @@ mod tests {
         let root = private_dir();
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
         ledger.revoke_route(1).unwrap();
-        let other_peer = RouteReview { peer: [10; 32], ..rotated() };
-        assert!(matches!(ledger.rotate_route(1, other_peer), Err(Error::Denied)));
+        let other_peer = RouteReview {
+            peer: [10; 32],
+            ..rotated()
+        };
+        assert!(matches!(
+            ledger.rotate_route(1, other_peer),
+            Err(Error::Denied)
+        ));
         ledger.revoke_peer(route().peer).unwrap();
-        assert!(matches!(ledger.rotate_route(1, rotated()), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.rotate_route(1, rotated()),
+            Err(Error::Denied)
+        ));
     }
 
     #[test]
@@ -961,32 +1207,57 @@ mod tests {
         use crate::rpc_supervisor::{NodeView, Phase};
         let p = participant();
         let view = View {
-            id: p.fence.run, phase: Phase::Running, end: None, now: 1,
+            id: p.fence.run,
+            phase: Phase::Running,
+            end: None,
+            now: 1,
             nodes: vec![NodeView {
-                participant: p, state: NodeState::Ready, last_pulse: 1,
-                sequence: 1, ready_evidence: Some([1; 32]), absence: None,
+                participant: p,
+                state: NodeState::Ready,
+                last_pulse: 1,
+                sequence: 1,
+                ready_evidence: Some([1; 32]),
+                absence: None,
             }],
-            placement_evidence: None, completion_evidence: None,
+            placement_evidence: None,
+            completion_evidence: None,
         };
         let mut report = Report {
-            fence: p.fence, link: 1, channel_evidence: [8; 32], side: Side::Worker,
-            local_to_tunnel: Direction::default(), tunnel_to_local: Direction::default(),
-            elapsed_ms: 1, end: RelayEnd::Complete,
+            fence: p.fence,
+            link: 1,
+            channel_evidence: [8; 32],
+            side: Side::Worker,
+            local_to_tunnel: Direction::default(),
+            tunnel_to_local: Direction::default(),
+            elapsed_ms: 1,
+            end: RelayEnd::Complete,
         };
         assert!(report_event(&view, p, &report).unwrap().is_none());
         report.end = RelayEnd::Revoked;
-        assert!(matches!(report_event(&view, p, &report), Ok(Some(Event::Revoked(f))) if f == p.fence));
+        assert!(
+            matches!(report_event(&view, p, &report), Ok(Some(Event::Revoked(f))) if f == p.fence)
+        );
         report.end = RelayEnd::Idle;
-        assert!(matches!(report_event(&view, p, &report), Ok(Some(Event::Disconnected(f))) if f == p.fence));
+        assert!(
+            matches!(report_event(&view, p, &report), Ok(Some(Event::Disconnected(f))) if f == p.fence)
+        );
         report.link = 2;
-        assert!(matches!(report_event(&view, p, &report), Err(Error::Denied)));
+        assert!(matches!(
+            report_event(&view, p, &report),
+            Err(Error::Denied)
+        ));
     }
 
     fn trust(generation: u64) -> TrustReview {
         TrustReview {
-            evidence: [generation as u8; 32], generation, ca_set: [21; 32],
-            local_pin: [22; 32], peer_pin: route().peer,
-            side: crate::rpc_relay::Side::Coordinator, peer_epoch: 1, expires_at: 100,
+            evidence: [generation as u8; 32],
+            generation,
+            ca_set: [21; 32],
+            local_pin: [22; 32],
+            peer_pin: route().peer,
+            side: crate::rpc_relay::Side::Coordinator,
+            peer_epoch: 1,
+            expires_at: 100,
         }
     }
 
@@ -995,14 +1266,23 @@ mod tests {
         let root = private_dir();
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
         ledger.register_trust(trust(1), 1).unwrap();
-        assert!(matches!(ledger.register_trust(trust(2), 1), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.register_trust(trust(2), 1),
+            Err(Error::Denied)
+        ));
         ledger.retire_trust(trust(1).evidence, 1).unwrap();
         ledger.register_trust(trust(2), 1).unwrap();
         drop(ledger);
         let mut ledger = Ledger::recover(root.path()).unwrap();
-        assert_eq!(ledger.trust_status().unwrap(), vec![(trust(1), true), (trust(2), true)]);
+        assert_eq!(
+            ledger.trust_status().unwrap(),
+            vec![(trust(1), true), (trust(2), true)]
+        );
         ledger.enable_after_recovery().unwrap();
-        assert!(matches!(ledger.register_trust(trust(2), 1), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.register_trust(trust(2), 1),
+            Err(Error::Denied)
+        ));
         ledger.register_trust(trust(3), 1).unwrap();
     }
 
@@ -1013,10 +1293,17 @@ mod tests {
         ledger.register_trust(trust(1), 1).unwrap();
         let p = participant();
         let mut next = ledger.saved.clone();
-        next.attempts.push(Attempt { participant: p, absence: None, trust: Some(trust(1)) });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: Some(trust(1)),
+        });
         ledger.commit(next).unwrap();
         ledger.retire_trust(trust(1).evidence, 1).unwrap();
-        assert!(matches!(ledger.register_trust(trust(2), 1), Err(Error::Recovery)));
+        assert!(matches!(
+            ledger.register_trust(trust(2), 1),
+            Err(Error::Recovery)
+        ));
         ledger.confirm_absence(absence(p)).unwrap();
         ledger.register_trust(trust(2), 1).unwrap();
     }
@@ -1025,9 +1312,15 @@ mod tests {
     fn expired_review_and_revoked_peer_are_denied() {
         let root = private_dir();
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
-        assert!(matches!(ledger.register_trust(trust(1), 100), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.register_trust(trust(1), 100),
+            Err(Error::Denied)
+        ));
         ledger.revoke_peer(route().peer).unwrap();
-        assert!(matches!(ledger.register_trust(trust(1), 1), Err(Error::Denied)));
+        assert!(matches!(
+            ledger.register_trust(trust(1), 1),
+            Err(Error::Denied)
+        ));
     }
 
     #[test]
@@ -1036,23 +1329,38 @@ mod tests {
         let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
         let review = trust(1);
         ledger.register_trust(review, 1).unwrap();
-        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Pending, false));
+        assert_eq!(
+            ledger.custody_status(review).unwrap(),
+            (Custody::Pending, false)
+        );
         ledger.confirm_key_ready(review, 2).unwrap();
-        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Ready, false));
+        assert_eq!(
+            ledger.custody_status(review).unwrap(),
+            (Custody::Ready, false)
+        );
         assert!(ledger.confirm_key_ready(review, 2).is_err());
         assert!(ledger.begin_key_delete(review).is_err());
         drop(ledger);
         let mut ledger = Ledger::recover(root.path()).unwrap();
-        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Ready, true));
+        assert_eq!(
+            ledger.custody_status(review).unwrap(),
+            (Custody::Ready, true)
+        );
         assert!(ledger.confirm_key_ready(review, 2).is_err());
         ledger.begin_key_delete(review).unwrap();
         drop(ledger);
         let mut ledger = Ledger::recover(root.path()).unwrap();
-        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Deleting, true));
+        assert_eq!(
+            ledger.custody_status(review).unwrap(),
+            (Custody::Deleting, true)
+        );
         assert!(ledger.begin_key_delete(review).is_err());
         ledger.confirm_key_deleted(review).unwrap();
         ledger.confirm_key_deleted(review).unwrap();
-        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Deleted, true));
+        assert_eq!(
+            ledger.custody_status(review).unwrap(),
+            (Custody::Deleted, true)
+        );
     }
 
     #[test]
@@ -1064,10 +1372,19 @@ mod tests {
         ledger.confirm_key_ready(review, 2).unwrap();
         let p = participant();
         let mut next = ledger.saved.clone();
-        next.attempts.push(Attempt { participant: p, absence: None, trust: Some(review) });
+        next.attempts.push(Attempt {
+            participant: p,
+            absence: None,
+            trust: Some(review),
+        });
         ledger.commit(next).unwrap();
-        ledger.retire_trust(review.evidence, review.generation).unwrap();
-        assert!(matches!(ledger.begin_key_delete(review), Err(Error::Recovery)));
+        ledger
+            .retire_trust(review.evidence, review.generation)
+            .unwrap();
+        assert!(matches!(
+            ledger.begin_key_delete(review),
+            Err(Error::Recovery)
+        ));
         assert!(ledger.confirm_key_deleted(review).is_err());
         ledger.confirm_absence(absence(p)).unwrap();
         ledger.begin_key_delete(review).unwrap();

@@ -17,37 +17,89 @@ pub struct BrowserRpc {
 impl BrowserRpc {
     /// Configuration is supplied by the trusted host, not the wire client.
     pub fn new(binding: Binding, budget: Budget) -> Self {
-        Self { host: BrowserHost::default(), binding, budget }
+        Self {
+            host: BrowserHost::default(),
+            binding,
+            budget,
+        }
     }
 
     /// The same registry must be used by the local inference supervisor.
-    pub fn host_mut(&mut self) -> &mut BrowserHost { &mut self.host }
+    pub fn host_mut(&mut self) -> &mut BrowserHost {
+        &mut self.host
+    }
 
     pub async fn dispatch(&mut self, db: &Instance, uid: u32, request: Request, now: u64) -> Reply {
         let sequence = request.sequence;
         let result = self.apply(db, uid, request, now).await;
         match result {
-            Ok((handle, revision, data)) if data.len() <= browser::MAX_FRAME - 128 =>
-                Reply { version: browser::VERSION, sequence, code: Code::Ok as i32, handle, revision, data },
-            _ => Reply { version: browser::VERSION, sequence, code: Code::Unavailable as i32,
-                handle:0, revision:0, data:Vec::new() },
+            Ok((handle, revision, data)) if data.len() <= browser::MAX_FRAME - 128 => Reply {
+                version: browser::VERSION,
+                sequence,
+                code: Code::Ok as i32,
+                handle,
+                revision,
+                data,
+            },
+            _ => Reply {
+                version: browser::VERSION,
+                sequence,
+                code: Code::Unavailable as i32,
+                handle: 0,
+                revision: 0,
+                data: Vec::new(),
+            },
         }
     }
 
-    async fn apply(&mut self, db: &Instance, uid: u32, request: Request, now: u64)
-        -> io::Result<(u64,u64,Vec<u8>)> {
+    async fn apply(
+        &mut self,
+        db: &Instance,
+        uid: u32,
+        request: Request,
+        now: u64,
+    ) -> io::Result<(u64, u64, Vec<u8>)> {
         let denied = || io::Error::other("browser request unavailable");
         let op = browser::validate_request(&request).map_err(|_| denied())?;
         if op == Operation::Attach {
             let session = SessionId::parse(&request.session).map_err(|_| denied())?;
-            let handle = self.host.open(db, uid, &session, self.binding, self.budget, Vec::new(), now).await?;
-            return Ok((handle.wire(),0,serde_json::to_vec(&json!({"type":"browser_attached","network_authorized":false,"approval_authorized":false}))?));
+            let handle = self
+                .host
+                .open(
+                    db,
+                    uid,
+                    &session,
+                    self.binding,
+                    self.budget,
+                    Vec::new(),
+                    now,
+                )
+                .await?;
+            return Ok((
+                handle.wire(),
+                0,
+                serde_json::to_vec(
+                    &json!({"type":"browser_attached","network_authorized":false,"approval_authorized":false}),
+                )?,
+            ));
         }
         let handle = SessionHandle::from_wire(request.handle);
-        let (revision, data) = self.host.with_rpc(db,uid,handle,now,request.sequence, |workbench,context,scope| {
-            crate::browser_operations::apply(workbench,context,scope,op,&request)
-        }).await?;
-        if op == Operation::Close { self.host.close(db,uid,handle,now).await?; }
-        Ok((handle.wire(),revision,data))
+        let (revision, data) = self
+            .host
+            .with_rpc(
+                db,
+                uid,
+                handle,
+                now,
+                request.sequence,
+                |workbench, context, scope| {
+                    crate::browser_operations::apply(workbench, context, scope, op, &request)
+                },
+            )
+            .await?;
+        if op == Operation::Close {
+            self.host.close(db, uid, handle, now).await?;
+        }
+        Ok((handle.wire(), revision, data))
     }
 }

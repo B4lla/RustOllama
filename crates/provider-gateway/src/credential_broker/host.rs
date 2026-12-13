@@ -690,12 +690,19 @@ impl<B: OsStore> Service<B> {
     /// One complete maintenance cycle for a foreground product owner.
     /// Always attempt delivery of queued stops, even on a failed clock or
     /// journal check. The caller must not cancel this future mid-write.
-    pub async fn maintain_once(&mut self, clock:&impl Clock, warning_ms:u64)->Result<(),Error>{
-        let result=match clock.now_ms(){
-            Ok(now)=>self.tick(now,warning_ms).await.map(|_|()),
-            Err(error)=>{self.fail_closed();Err(error)}
+    pub async fn maintain_once(
+        &mut self,
+        clock: &impl Clock,
+        warning_ms: u64,
+    ) -> Result<(), Error> {
+        let result = match clock.now_ms() {
+            Ok(now) => self.tick(now, warning_ms).await.map(|_| ()),
+            Err(error) => {
+                self.fail_closed();
+                Err(error)
+            }
         };
-        let delivery=self.deliver_registered_stops();
+        let delivery = self.deliver_registered_stops();
         result.and(delivery)
     }
     fn pending_stops(&mut self) -> Vec<Grant> {
@@ -1206,7 +1213,7 @@ mod registry_identity_tests {
     use super::StopRegistry;
     #[test]
     fn registry_identity_requires_the_same_live_service() {
-        let registry=StopRegistry::default();
+        let registry = StopRegistry::default();
         assert!(registry.same_instance(&registry.clone()));
         assert!(!registry.same_instance(&StopRegistry::default()));
     }

@@ -75,7 +75,9 @@ fn same_scope(s: &Scope, p: &pg::Scope) -> bool {
 /// export is restricted to the official Codex subscription route.
 fn export_mode(mode: pg::Mode, provider: &str, billing: pg::Billing) -> bool {
     mode == pg::Mode::Inference
-        || (mode == pg::Mode::NativeAgent && provider == "codex" && billing == pg::Billing::Subscription)
+        || (mode == pg::Mode::NativeAgent
+            && provider == "codex"
+            && billing == pg::Billing::Subscription)
 }
 fn verify_provider(
     s: &Scope,
@@ -86,7 +88,11 @@ fn verify_provider(
 ) -> Result<(), Error> {
     if !same_scope(s, &b.selection().scope)
         || !matches!(b.billing(), pg::Billing::Api | pg::Billing::Subscription)
-        || !export_mode(b.selection().mode, b.selection().account.provider.as_str(), b.billing())
+        || !export_mode(
+            b.selection().mode,
+            b.selection().account.provider.as_str(),
+            b.billing(),
+        )
     {
         return Err(Error::Denied);
     }
@@ -296,8 +302,20 @@ mod mode_tests {
     #[test]
     fn native_export_only_for_codex_subscription() {
         assert!(export_mode(pg::Mode::Inference, "claude", pg::Billing::Api));
-        assert!(export_mode(pg::Mode::NativeAgent, "codex", pg::Billing::Subscription));
-        assert!(!export_mode(pg::Mode::NativeAgent, "codex", pg::Billing::Api));
-        assert!(!export_mode(pg::Mode::NativeAgent, "claude", pg::Billing::Subscription));
+        assert!(export_mode(
+            pg::Mode::NativeAgent,
+            "codex",
+            pg::Billing::Subscription
+        ));
+        assert!(!export_mode(
+            pg::Mode::NativeAgent,
+            "codex",
+            pg::Billing::Api
+        ));
+        assert!(!export_mode(
+            pg::Mode::NativeAgent,
+            "claude",
+            pg::Billing::Subscription
+        ));
     }
 }

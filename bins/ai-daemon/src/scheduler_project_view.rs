@@ -9,7 +9,9 @@ use std::{ffi::OsString, path::Path};
 const HELP: &str = "lab-project-scheduler <data> <scheduler-root> <project> jobs <after|-> <limit>\nlab-project-scheduler <data> <scheduler-root> <project> occurrences <job> <after-ms|-> <limit>\nlab-project-scheduler <data> <scheduler-root> <project> history <after-generation> <limit>";
 
 fn arg(value: &OsString) -> Result<&str, Box<dyn std::error::Error>> {
-    value.to_str().ok_or_else(|| "invalid UTF-8 argument".into())
+    value
+        .to_str()
+        .ok_or_else(|| "invalid UTF-8 argument".into())
 }
 fn limit(value: &OsString) -> Result<u32, Box<dyn std::error::Error>> {
     let value = arg(value)?.parse::<u32>()?;
@@ -22,24 +24,36 @@ fn parse_query(args: &[OsString]) -> Result<ProjectScheduleQuery<'_>, Box<dyn st
     match args {
         [cmd, after, size] if cmd == "jobs" => {
             let after = arg(after)?;
-            Ok(ProjectScheduleQuery::Jobs { after: (after != "-").then_some(after), limit: limit(size)? })
+            Ok(ProjectScheduleQuery::Jobs {
+                after: (after != "-").then_some(after),
+                limit: limit(size)?,
+            })
         }
         [cmd, job, after, size] if cmd == "occurrences" => {
             let after = arg(after)?;
             Ok(ProjectScheduleQuery::Occurrences {
                 job: arg(job)?,
-                after: if after == "-" { None } else { Some(after.parse()?) },
+                after: if after == "-" {
+                    None
+                } else {
+                    Some(after.parse()?)
+                },
                 limit: limit(size)?,
             })
         }
-        [cmd, after, size] if cmd == "history" =>
-            Ok(ProjectScheduleQuery::History { after: arg(after)?.parse()?, limit: limit(size)? }),
+        [cmd, after, size] if cmd == "history" => Ok(ProjectScheduleQuery::History {
+            after: arg(after)?.parse()?,
+            limit: limit(size)?,
+        }),
         _ => Err(HELP.into()),
     }
 }
 
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
-    if !args.first().is_some_and(|cmd| cmd == "lab-project-scheduler") {
+    if !args
+        .first()
+        .is_some_and(|cmd| cmd == "lab-project-scheduler")
+    {
         return Ok(false);
     }
     if args.len() == 2 && args[1] == "--help" {
@@ -63,11 +77,14 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     let result = project_schedule_page(&scheduler, review.scope(), query).await;
     review.finish().await?;
     let page = result?;
-    println!("{}", serde_json::to_string(&serde_json::json!({
-        "version": 1,
-        "project": project.as_str(),
-        "dispatch_authorized": false,
-        "result": page,
-    }))?);
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "version": 1,
+            "project": project.as_str(),
+            "dispatch_authorized": false,
+            "result": page,
+        }))?
+    );
     Ok(true)
 }

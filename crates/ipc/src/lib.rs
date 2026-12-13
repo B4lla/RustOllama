@@ -1,16 +1,16 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
 pub mod browser;
-pub mod control;
-pub mod history;
-pub mod preferences;
-pub mod provider_auth;
-pub mod provider_runtime;
 pub mod claude_runtime;
-pub mod product_credentials;
+pub mod control;
 pub mod delegation;
 pub mod frame;
+pub mod history;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod preferences;
+pub mod product_credentials;
+pub mod provider_auth;
+pub mod provider_runtime;
 
 use ai_domain::{OwnerId, RunEvent, RunId, Version};
 use std::{error::Error, fmt};

@@ -1,9 +1,10 @@
 //! Explicit Linux monitoring loop for a trusted host. No shell, listener,
 //! privilege elevation, automatic reconnection or network configuration changes.
-use crate::{control::Coordinator, transport::{self, TransportHost}};
-use ai_runtime_llamacpp::rpc_inventory::{
-    self, MAX_CAPTURE_BYTES, Observation, Query,
+use crate::{
+    control::Coordinator,
+    transport::{self, TransportHost},
 };
+use ai_runtime_llamacpp::rpc_inventory::{self, MAX_CAPTURE_BYTES, Observation, Query};
 use std::{
     io,
     os::unix::fs::MetadataExt,
@@ -43,7 +44,9 @@ impl LinuxCollector {
         }
         let ip = ip.canonicalize().map_err(|_| Error::Config)?;
         let meta = ip.metadata().map_err(|_| Error::Config)?;
-        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0
+        if !meta.is_file()
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
             || meta.mode() & 0o111 == 0
         {
             return Err(Error::Config);
@@ -59,11 +62,15 @@ impl LinuxCollector {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn().map_err(|_| Error::Capture)?;
+            .spawn()
+            .map_err(|_| Error::Capture)?;
         let stdout = child.stdout.take().ok_or(Error::Capture)?;
         let result = time::timeout(MAX_COMMAND, async {
             let mut raw = Vec::new();
-            stdout.take(MAX_CAPTURE_BYTES as u64 + 1).read_to_end(&mut raw).await?;
+            stdout
+                .take(MAX_CAPTURE_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .await?;
             if raw.len() > MAX_CAPTURE_BYTES {
                 return Err(io::Error::other("capture exceeds limit"));
             }
@@ -71,7 +78,8 @@ impl LinuxCollector {
                 return Err(io::Error::other("ip failed"));
             }
             Ok(raw)
-        }).await;
+        })
+        .await;
         match result {
             Ok(Ok(raw)) => Ok(raw),
             _ => {
@@ -87,10 +95,22 @@ impl LinuxCollector {
         let destination = query.peer.ip().to_string();
         let sport = query.local.port().to_string();
         let dport = query.peer.port().to_string();
-        let route = self.command(&[
-            "-j", "route", "get", &destination, "from", &source,
-            "ipproto", "tcp", "sport", &sport, "dport", &dport,
-        ]).await?;
+        let route = self
+            .command(&[
+                "-j",
+                "route",
+                "get",
+                &destination,
+                "from",
+                &source,
+                "ipproto",
+                "tcp",
+                "sport",
+                &sport,
+                "dport",
+                &dport,
+            ])
+            .await?;
         let inventory = rpc_inventory::linux_addresses(&addresses).map_err(|_| Error::Capture)?;
         rpc_inventory::linux_route(&inventory, &route, query, observed_at)
             .map_err(|_| Error::Capture)
@@ -105,11 +125,15 @@ pub struct Clock {
 
 impl Clock {
     pub fn new(base: u64) -> Self {
-        Self { base, started: Instant::now() }
+        Self {
+            base,
+            started: Instant::now(),
+        }
     }
 
     pub fn now(&self) -> Result<u64, Error> {
-        let elapsed = u64::try_from(self.started.elapsed().as_millis()).map_err(|_| Error::Clock)?;
+        let elapsed =
+            u64::try_from(self.started.elapsed().as_millis()).map_err(|_| Error::Clock)?;
         self.base.checked_add(elapsed).ok_or(Error::Clock)
     }
 }
@@ -133,7 +157,8 @@ pub async fn cycle(
                 .map_err(Error::Host)?;
         }
         Ok(())
-    }).await;
+    })
+    .await;
     match outcome {
         Ok(Ok(())) => Ok(()),
         other => {
@@ -159,8 +184,10 @@ pub async fn run(
     mut shutdown: oneshot::Receiver<()>,
     mut dispatch: impl FnMut(&mut TransportHost, &mut Coordinator, u64) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if period < Duration::from_millis(100) || period > Duration::from_secs(10)
-        || max_age_ms == 0 || max_age_ms > 10_000
+    if period < Duration::from_millis(100)
+        || period > Duration::from_secs(10)
+        || max_age_ms == 0
+        || max_age_ms > 10_000
     {
         return Err(Error::Config);
     }
@@ -201,7 +228,10 @@ mod tests {
 
     #[test]
     fn rejects_relative_executable() {
-        assert!(matches!(LinuxCollector::new(Path::new("ip")), Err(Error::Config)));
+        assert!(matches!(
+            LinuxCollector::new(Path::new("ip")),
+            Err(Error::Config)
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -5,7 +5,10 @@ use ai_provider_gateway::{
     credential_broker::{anchor, host, startup},
     credential_vault::{BackendError, OsStore},
 };
-use std::{os::unix::fs::PermissionsExt, sync::{Arc, Mutex}};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, Mutex},
+};
 
 // Fixtures are test-only, never registered as production anchor/backend.
 #[derive(Default)]
@@ -15,8 +18,12 @@ impl anchor::Store for Anchor {
         let rows = self.0.lock().map_err(|_| anchor::Error::Unavailable)?;
         Ok(rows.iter().find(|(k, _)| k == key).map(|(_, s)| *s))
     }
-    fn compare_exchange(&self, key: &anchor::Key, expected: Option<anchor::Stamp>,
-        next: anchor::Stamp) -> Result<(), anchor::Error> {
+    fn compare_exchange(
+        &self,
+        key: &anchor::Key,
+        expected: Option<anchor::Stamp>,
+        next: anchor::Stamp,
+    ) -> Result<(), anchor::Error> {
         let mut rows = self.0.lock().map_err(|_| anchor::Error::Unavailable)?;
         let pos = rows.iter().position(|(k, _)| k == key);
         if pos.map(|i| rows[i].1) != expected {
@@ -46,7 +53,9 @@ impl OsStore for NoSecrets {
 }
 struct Clock(u64);
 impl host::Clock for Clock {
-    fn now_ms(&self) -> Result<u64, host::Error> { Ok(self.0) }
+    fn now_ms(&self) -> Result<u64, host::Error> {
+        Ok(self.0)
+    }
 }
 fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -65,27 +74,49 @@ async fn actual_f01_migration_and_lease_are_used_until_service_is_dropped() {
     let owner = OwnerId::parse("credential-owner").unwrap();
     db.bind_local_owner(uid(), &owner).await.unwrap();
     let witness = Arc::new(Anchor::default());
-    let (db, config) = db.attach_credential_host([42; 32], witness.clone()).await.unwrap();
-    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
-    let startup::Started::Suspended(service) = config.provision(&Clock(1), true,
-        || Ok(NoSecrets)).await.unwrap() else { panic!("unexpected recovery"); };
+    let (db, config) = db
+        .attach_credential_host([42; 32], witness.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        Instance::open(dir.path()).await,
+        Err(StoreError::Busy)
+    ));
+    let startup::Started::Suspended(service) = config
+        .provision(&Clock(1), true, || Ok(NoSecrets))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected recovery");
+    };
     assert!(!service.available());
     assert_eq!(service.revisions(), (0, 0));
     // The F01 guard, not just a separate broker lock, is still held.
     drop(db);
     let shared = service.shared();
-    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
+    assert!(matches!(
+        Instance::open(dir.path()).await,
+        Err(StoreError::Busy)
+    ));
     drop(shared);
     let db = Instance::open(dir.path()).await.unwrap();
     let (db, config) = db.attach_credential_host([42; 32], witness).await.unwrap();
-    let startup::Started::Suspended(service) = config.reopen(&Clock(2),
-        || Ok(NoSecrets)).await.unwrap() else { panic!("unexpected recovery"); };
+    let startup::Started::Suspended(service) =
+        config.reopen(&Clock(2), || Ok(NoSecrets)).await.unwrap()
+    else {
+        panic!("unexpected recovery");
+    };
     assert!(!service.available());
     assert_eq!(service.revisions(), (1, 0));
     drop(service);
     let db = Arc::try_unwrap(db).ok().unwrap();
     db.close().await;
-    assert!(Instance::backup_preflight(dir.path()).await.unwrap().fixture_blocked);
+    assert!(
+        Instance::backup_preflight(dir.path())
+            .await
+            .unwrap()
+            .fixture_blocked
+    );
 }
 
 #[tokio::test]
@@ -94,10 +125,15 @@ async fn unbound_or_wrong_linux_principal_never_attaches() {
         let dir = private_dir();
         let db = Instance::initialize(dir.path()).await.unwrap();
         if bind_wrong_uid {
-            db.bind_local_owner(uid() ^ 1, &OwnerId::parse("wrong-owner").unwrap()).await.unwrap();
+            db.bind_local_owner(uid() ^ 1, &OwnerId::parse("wrong-owner").unwrap())
+                .await
+                .unwrap();
         }
-        assert!(matches!(db.attach_credential_host([42; 32], Arc::new(Anchor::default())).await,
-            Err(StoreError::OwnerBinding)));
+        assert!(matches!(
+            db.attach_credential_host([42; 32], Arc::new(Anchor::default()))
+                .await,
+            Err(StoreError::OwnerBinding)
+        ));
         let db = Instance::open(dir.path()).await.unwrap();
         db.close().await;
     }

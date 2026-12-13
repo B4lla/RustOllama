@@ -901,23 +901,35 @@ fn decode_snapshot(row: SnapshotRow, at_ms: u64) -> Result<CheckQueueSnapshot> {
 
 /// Proven cancellation causes. Historical cancellations remain None.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckCancelReason { Operator, WindowExpired, RestoreQuarantine }
+pub enum CheckCancelReason {
+    Operator,
+    WindowExpired,
+    RestoreQuarantine,
+}
 impl CheckCancelReason {
     pub fn as_str(self) -> &'static str {
-        match self { Self::Operator => "operator", Self::WindowExpired => "window_expired", Self::RestoreQuarantine => "restore_quarantine" }
+        match self {
+            Self::Operator => "operator",
+            Self::WindowExpired => "window_expired",
+            Self::RestoreQuarantine => "restore_quarantine",
+        }
     }
 }
 impl Instance {
     pub async fn check_cancel_reason(&self, id: &JobId) -> Result<Option<CheckCancelReason>> {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT state,cancel_reason FROM maintenance_job WHERE job_id=?"
-        ).bind(id.as_str()).fetch_optional(&self.pool).await?;
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT state,cancel_reason FROM maintenance_job WHERE job_id=?")
+                .bind(id.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
         let (state, reason) = row.ok_or(StoreError::JobTransition)?;
         match (state.as_str(), reason.as_deref()) {
             (_, None) => Ok(None),
             ("cancelled", Some("operator")) => Ok(Some(CheckCancelReason::Operator)),
             ("cancelled", Some("window_expired")) => Ok(Some(CheckCancelReason::WindowExpired)),
-            ("cancelled", Some("restore_quarantine")) => Ok(Some(CheckCancelReason::RestoreQuarantine)),
+            ("cancelled", Some("restore_quarantine")) => {
+                Ok(Some(CheckCancelReason::RestoreQuarantine))
+            }
             _ => Err(StoreError::Integrity),
         }
     }

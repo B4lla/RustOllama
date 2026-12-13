@@ -262,8 +262,12 @@ mod operator {
     }
 
     fn helper_with_input(
-        exe: &OsStr, sha: &OsStr, args: &[&str], limit: usize,
-        timeout: Duration, input: Option<&[u8]>,
+        exe: &OsStr,
+        sha: &OsStr,
+        args: &[&str],
+        limit: usize,
+        timeout: Duration,
+        input: Option<&[u8]>,
     ) -> io::Result<Vec<u8>> {
         if timeout.is_zero() {
             return Err(failure("remote helper deadline expired"));
@@ -272,7 +276,11 @@ mod operator {
         let mut command = Command::new(&reviewed);
         command
             .args(args)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear();
@@ -306,7 +314,9 @@ mod operator {
             };
             let bytes = payload.to_vec();
             Some(thread::spawn(move || pipe.write_all(&bytes)))
-        } else { None };
+        } else {
+            None
+        };
         let reader = thread::spawn(move || {
             let mut bytes = Vec::new();
             stdout.take((limit + 1) as u64).read_to_end(&mut bytes)?;
@@ -336,7 +346,9 @@ mod operator {
             if !writer.is_finished() {
                 return Err(failure("review helper input did not close"));
             }
-            writer.join().map_err(|_| failure("review helper writer failed"))??;
+            writer
+                .join()
+                .map_err(|_| failure("review helper writer failed"))??;
         }
         let bytes = reader
             .join()
@@ -347,29 +359,55 @@ mod operator {
         Ok(bytes)
     }
 
-    pub fn discover_workspace(exe: &OsStr, sha: &OsStr, root: &std::path::Path) -> io::Result<serde_json::Value> {
-        let root = root.to_str().ok_or_else(|| failure("invalid workspace root"))?;
+    pub fn discover_workspace(
+        exe: &OsStr,
+        sha: &OsStr,
+        root: &std::path::Path,
+    ) -> io::Result<serde_json::Value> {
+        let root = root
+            .to_str()
+            .ok_or_else(|| failure("invalid workspace root"))?;
         // Rust canonicalize uses a verbatim drive prefix; the reviewed
         // Windows host only accepts ordinary absolute fixed-drive paths.
         let root = root.strip_prefix(r"\\?\").unwrap_or(root);
-        let bytes = helper_with_timeout(exe, sha, &["--workspace-listeners", root],
-            32 * 1024, Duration::from_secs(10))?;
+        let bytes = helper_with_timeout(
+            exe,
+            sha,
+            &["--workspace-listeners", root],
+            32 * 1024,
+            Duration::from_secs(10),
+        )?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let rows = value["candidates"].as_array().ok_or_else(|| failure("missing candidate list"))?;
-        if value["schema"] != 1 || value["type"] != "workspace_listener_candidates"
-            || value["attribution"] != "executable_within_root" || value["network_authorized"] != false
-            || value["more"].as_bool().is_none() || rows.len() > 32 {
+        let rows = value["candidates"]
+            .as_array()
+            .ok_or_else(|| failure("missing candidate list"))?;
+        if value["schema"] != 1
+            || value["type"] != "workspace_listener_candidates"
+            || value["attribution"] != "executable_within_root"
+            || value["network_authorized"] != false
+            || value["more"].as_bool().is_none()
+            || rows.len() > 32
+        {
             return Err(failure("invalid workspace listener catalog"));
         }
         let mut seen = std::collections::BTreeSet::new();
         for row in rows {
             let port = row["port"].as_u64().filter(|n| (1024..=65535).contains(n));
-            let pid = row["pid"].as_u64().filter(|n| *n > 0 && *n <= i32::MAX as u64);
-            let started = row["started_utc_ticks"].as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64);
-            let executable = row["executable"].as_str().filter(|p|
-                ai_tool_broker::web_policy::browser::local_view::safe_path(p));
-            if port.is_none() || pid.is_none() || started.is_none() || executable.is_none()
-                || !seen.insert(port) {
+            let pid = row["pid"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= i32::MAX as u64);
+            let started = row["started_utc_ticks"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= i64::MAX as u64);
+            let executable = row["executable"]
+                .as_str()
+                .filter(|p| ai_tool_broker::web_policy::browser::local_view::safe_path(p));
+            if port.is_none()
+                || pid.is_none()
+                || started.is_none()
+                || executable.is_none()
+                || !seen.insert(port)
+            {
                 return Err(failure("invalid workspace listener identity"));
             }
         }
@@ -377,9 +415,12 @@ mod operator {
     }
 
     pub fn confirm_context(
-        exe: &OsStr, sha: &OsStr, review: ai_context_engine::browser_session::HumanReview<'_>,
+        exe: &OsStr,
+        sha: &OsStr,
+        review: ai_context_engine::browser_session::HumanReview<'_>,
     ) -> io::Result<bool> {
-        ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe,sha)?.confirm(review)
+        ai_context_engine::native_browser_confirmation::NativeConfirmation::new(exe, sha)?
+            .confirm(review)
     }
 
     fn fetch_source(
