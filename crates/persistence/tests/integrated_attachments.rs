@@ -195,3 +195,108 @@ async fn context_attachment_raw_writer_and_corrupt_artifact_fail_closed()->TestR
     db.close().await;Ok(())
 }
 
+fn search_limits()->RetrievalSearchLimits{
+    RetrievalSearchLimits{scan_bytes:1000,scan_chunks:32,result_bytes:100,result_chunks:8}
+}
+async fn search_source(db:&mut Instance,scope:&PreferenceScope,snapshot:&WorkspaceSnapshot,id:&str,text:&[u8],now:u64)->std::result::Result<RetrievalHead,Box<dyn Error>>{
+    let draft=AttachmentDraft{id:id.into(),content:artifact(&format!("blob-{id}"),text),bytes:text.len() as u64,media:AttachmentMedia::Text};
+    db.import_attachment(UID,scope,&draft,now,limits(),text,|_|true).await?;
+    Ok(db.index_attachment_text(UID,scope,id,id,None,0,snapshot,1000,32,now+1).await?)
+}
+#[tokio::test]
+async fn ranked_retrieval_exact_allowlist_bm25_and_budgets()->TestResult{
+    let (_dir,mut db,w)=fixture().await?;let scope=PreferenceScope::Workspace(w.clone());let snap=revision(&mut db,&w).await?;
+    let a=search_source(&mut db,&scope,&snap,"a",b"rust rust rust\n",102).await?;
+    let b=search_source(&mut db,&scope,&snap,"b",b"rust python other\n",104).await?;
+    let c=search_source(&mut db,&scope,&snap,"c",b"rust rust rust rust rust\n",106).await?;
+    let allowed=vec![b.clone(),a.clone()];
+    let s=db.search_ranked_text(UID,&scope,&snap,&allowed,"RUST rust",search_limits()).await?;
+    assert_eq!(s.scanned_chunks(),2);assert_eq!(s.hits().len(),2);
+    assert_eq!(s.hits()[0].source,a);assert!(s.hits()[0].score>s.hits()[1].score);
+    assert!(s.hits().iter().all(|h|h.source!=c));
+    let fragments=db.materialize_ranked_text(UID,&scope,&allowed,&s).await?;
+    assert_eq!(fragments[0].text(),"rust rust rust\n");
+    assert!(db.materialize_ranked_text(UID,&scope,&[a.clone()],&s).await.is_err());
+    let limited=RetrievalSearchLimits{result_chunks:1,..search_limits()};
+    let selected=db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",limited).await?;
+    assert_eq!(selected.hits().len(),1);assert_eq!(selected.omitted_matches(),1);
+    let limited=RetrievalSearchLimits{result_bytes:1,..search_limits()};
+    let selected=db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",limited).await?;
+    assert!(selected.hits().is_empty());assert_eq!(selected.omitted_matches(),2);
+    let limited=RetrievalSearchLimits{scan_chunks:1,result_chunks:1,..search_limits()};
+    assert!(db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",limited).await.is_err());
+    let limited=RetrievalSearchLimits{scan_bytes:20,result_bytes:20,..search_limits()};
+    assert!(db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",limited).await.is_err());
+    assert!(db.search_ranked_text(UID,&scope,&snap,&[a.clone(),a],"rust",search_limits()).await.is_err());
+    assert!(db.search_ranked_text(UID,&scope,&snap,&allowed," ",search_limits()).await.is_err());
+    assert!(db.search_ranked_text(UID,&scope,&snap,&[],"rust",search_limits()).await?.hits().is_empty());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn ranked_retrieval_revocation_replacement_and_workspace_identity()->TestResult{
+    let (_dir,mut db,w)=fixture().await?;let scope=PreferenceScope::Workspace(w.clone());let snap=revision(&mut db,&w).await?;
+    let a=search_source(&mut db,&scope,&snap,"a",b"alpha rust\n",102).await?;
+    let b=search_source(&mut db,&scope,&snap,"b",b"beta only\n",104).await?;
+    let allowed=vec![a.clone(),b.clone()];
+    let s=db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",search_limits()).await?;
+    assert_eq!(s.hits().len(),1);
+    db.revoke_attachment(UID,&scope,"b",b.source_hash,106).await?;
+    assert!(db.materialize_ranked_text(UID,&scope,&allowed,&s).await.is_err());
+    assert!(db.search_ranked_text(UID,&scope,&snap,&allowed,"rust",search_limits()).await.is_err());
+    let s=db.search_ranked_text(UID,&scope,&snap,&[a.clone()],"rust",search_limits()).await?;
+    let a2=db.index_attachment_text(UID,&scope,"a","a",None,1,&snap,1000,32,107).await?;
+    assert!(db.materialize_ranked_text(UID,&scope,&[a],&s).await.is_err());
+    let s=db.search_ranked_text(UID,&scope,&snap,&[a2.clone()],"rust",search_limits()).await?;
+    db.append_workspace_revision(UID,&w,Some(&snap.head),"r2",true,&ScheduleArtifact{id:"rev".into(),hash:snap.manifest_hash},108).await?;
+    assert!(db.materialize_ranked_text(UID,&scope,&[a2],&s).await.is_err());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn ranked_retrieval_refuses_corrupt_source_and_preserves_utf8_lines()->TestResult{
+    let (dir,mut db,w)=fixture().await?;let scope=PreferenceScope::Workspace(w.clone());let snap=revision(&mut db,&w).await?;
+    let a=search_source(&mut db,&scope,&snap,"a","Árbol\r\nRUST árbol\n".as_bytes(),102).await?;
+    let s=db.search_ranked_text(UID,&scope,&snap,&[a.clone()],"ÁRBOL",search_limits()).await?;
+    let f=db.materialize_ranked_text(UID,&scope,&[a.clone()],&s).await?;
+    assert_eq!(f[0].text(),"Árbol\r\nRUST árbol\n");
+    let name=a.source_hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    fs::write(dir.path().join("cas-v1/blobs").join(name),vec![b'x';a.bytes as usize])?;
+    assert!(db.materialize_ranked_text(UID,&scope,&[a.clone()],&s).await.is_err());
+    assert!(db.search_ranked_text(UID,&scope,&snap,&[a],"árbol",search_limits()).await.is_err());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn saved_attachment_references_are_exact_and_keep_revocation() -> TestResult {
+    use ai_domain::ProjectId;
+    let (dir, mut db, workspace) = fixture().await?;
+    let p = ProjectId::parse("project")?;
+    let sibling = ProjectId::parse("sibling")?;
+    db.create_project(UID, &p, &workspace).await?;
+    db.create_project(UID, &sibling, &workspace).await?;
+    let scope = PreferenceScope::Project(p.clone());
+    let data = b"file data";
+    let first = attachment(data, AttachmentMedia::Text);
+    db.import_attachment(UID, &scope, &first, 102, limits(), &data[..], |_| true).await?;
+    let mut second = first.clone();
+    second.id = "b".into();
+    second.content.id = "b-content".into();
+    db.import_attachment(UID, &scope, &second, 103, limits(), &data[..], |_| true).await?;
+    db.revoke_attachment(UID, &scope, &second.id, second.content.hash, 104).await?;
+    db.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.list_saved_attachment_references(UID, &PreferenceScope::Project(sibling), None, 1).await?.records.is_empty());
+    assert!(db.list_saved_attachment_references(UID + 1, &scope, None, 1).await.is_err());
+    let first_page = db.list_saved_attachment_references(UID, &scope, None, 1).await?;
+    assert_eq!(first_page.records[0].content, first.content);
+    assert_eq!(first_page.records[0].revoked_ms, None);
+    let next = db.list_saved_attachment_references(UID, &scope, first_page.next.as_deref(), 1).await?;
+    assert_eq!(next.records[0].content, second.content);
+    assert_eq!(next.records[0].revoked_ms, Some(104));
+    assert!(next.next.is_none());
+    assert!(db.read_attachment_content(UID, &scope, &second.id, None, second.content.hash, 100).await.is_err());
+    db.retire_project(UID, &p).await?;
+    assert!(db.list_saved_attachment_references(UID, &scope, None, 1).await.is_err());
+    db.close().await;
+    Ok(())
+}

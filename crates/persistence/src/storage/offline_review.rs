@@ -2,7 +2,7 @@
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
 use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
-    Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
+    Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES,InstalledModelPage,SavedAttachmentPage};
 use ai_domain::{ConversationId,WorkspaceId};
 use std::path::Path;
 #[derive(Clone)]
@@ -14,7 +14,7 @@ pub enum OfflineRequest {
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
     Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>},
-    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
+    Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>,models:InstalledModelPage,attachments:SavedAttachmentPage},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
@@ -51,7 +51,9 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 if exists!=1{return Err(StoreError::CatalogUnavailable);}
                 let projects=db.list_projects(uid,&workspace,None,16).await?;
                 if projects.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
-                Ok(OfflineSnapshot::Library{workspace,workspaces,projects})
+                let models=db.list_installed_model_references(uid,None,16).await?;
+                let attachments=db.list_saved_attachment_references(uid,&PreferenceScope::Workspace(workspace.clone()),None,16).await?;
+                Ok(OfflineSnapshot::Library{workspace,workspaces,projects,models,attachments})
             }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;

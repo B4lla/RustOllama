@@ -87,7 +87,7 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
             rows.push(tr(l,"Up to 16 conversations and 4 messages; escaped preview only, no send or mutation.",
                 "Hasta 16 conversaciones y 4 mensajes; vista previa escapada, sin envío ni modificación.").into());
         }
-        OfflineSnapshot::Library{workspace,workspaces,projects}=>{
+        OfflineSnapshot::Library{workspace,workspaces,projects,models,attachments}=>{
             rows.push(format!("{}: {}",tr(l,"Workspaces, first page","Espacios de trabajo, primera página"),workspaces.len()));
             for w in workspaces{rows.push(format!("{} · {}",w.id.as_str(),if w.retired{tr(l,"Retired","Retirado")}else{tr(l,"Active","Activo")}));}
             rows.push(format!("{}: {} ({})",tr(l,"Projects in selected workspace","Proyectos del espacio seleccionado"),workspace.as_str(),projects.len()));
@@ -100,7 +100,18 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
                     rows.push(format!("{name}{} · {} · {state}",if short{"…"}else{""},p.id.as_str()));
                 }
             }
-            rows.push(tr(l,"Up to 16 per list; no creation, binding or retirement.","Hasta 16 por lista; sin creación, vinculación ni retiro.").into());
+            rows.push(format!("{}: {}",tr(l,"Saved model revisions (not verified on disk)","Revisiones de modelos guardadas (sin verificar en disco)"),models.records.len()));
+            for m in &models.records{
+                rows.push(format!("{} · r{} · {} B",m.key.id,m.key.revision,m.weights_bytes));
+            }
+            if models.next.is_some(){rows.push(tr(l,"More saved model revisions exist","Hay más revisiones de modelos guardadas").into());}
+            rows.push(format!("{}: {}",tr(l,"Attachments in selected workspace","Adjuntos del espacio seleccionado"),attachments.records.len()));
+            for a in &attachments.records{
+                let state=if a.revoked_ms.is_some(){tr(l,"Revoked","Revocado")}else{tr(l,"Recorded","Registrado")};
+                rows.push(format!("{} · {} · {} B · {state}",a.id,a.media.as_str(),a.bytes));
+            }
+            if attachments.next.is_some(){rows.push(tr(l,"More saved attachments exist","Hay más adjuntos guardados").into());}
+            rows.push(tr(l,"Up to 16 per list; no creation, binding, payload access or runtime activation.","Hasta 16 por lista; sin creación, vinculación, acceso a contenido ni activación de modelos.").into());
         }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
@@ -137,8 +148,25 @@ mod tests{
         assert!(lines.iter().all(|line|!line.contains('\u{202e}')));
         let library=OfflineSnapshot::Library{workspace:w.clone(),workspaces:vec![],projects:vec![ai_persistence::ProjectRecord{
             id:ai_domain::ProjectId::parse("p")?,workspace:w,retired:false,display_name:"Custom name".into()
-        }]};
+        }],models:ai_persistence::InstalledModelPage{records:vec![],next:None},attachments:ai_persistence::SavedAttachmentPage{records:vec![],next:None}};
         assert!(super::lines(&library,Locale::En).iter().any(|line|line.contains("Custom name · p")));
+        Ok(())
+    }
+    #[test]fn library_inventory_labels_do_not_claim_physical_access()->Result<(),Box<dyn std::error::Error>>{
+        let artifact=ai_persistence::ScheduleArtifact{id:"reference".into(),hash:[7;32]};
+        let snapshot=OfflineSnapshot::Library{workspace:WorkspaceId::parse("w")?,workspaces:vec![],projects:vec![],
+            models:ai_persistence::InstalledModelPage{records:vec![ai_persistence::InstalledModelReference{
+                key:ai_persistence::InstalledModelCursor{id:"model".into(),revision:2},manifest:artifact.clone(),weights:artifact.clone(),
+                weights_bytes:1024,bound_ms:1}],next:None},
+            attachments:ai_persistence::SavedAttachmentPage{records:vec![ai_persistence::SavedAttachmentReference{
+                id:"document".into(),media:ai_persistence::AttachmentMedia::Pdf,bytes:12,created_ms:1,revoked_ms:Some(2),content:artifact
+            }],next:None}};
+        let en=lines(&snapshot,Locale::En);
+        assert!(en.iter().any(|r|r.contains("model · r2 · 1024 B")));
+        assert!(en.iter().any(|r|r.contains("not verified on disk")));
+        assert!(en.iter().any(|r|r.contains("document · pdf · 12 B · Revoked")));
+        assert!(lines(&snapshot,Locale::Es).iter().any(|r|r.contains("Revocado")));
+        assert!(!en.iter().any(|r|r.contains("reference")));
         Ok(())
     }
     #[test]fn preview_is_bounded_and_escaped(){
