@@ -333,3 +333,9 @@ cargo test -p ai-ipc preference_wire_fences_scope_and_confirmation
 cargo test -p ai-daemon preferences_grant_preserves_inheritance_and_rejects_stale_review
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
 ```
+
+
+### Combined history and appearance host
+- Merged #30 `cc0ee56` via `395a5b7` (three disjoint paths; Claude canonical authentication integration, no login executed).
+- New opt-in Linux `lab-serve-workbench <dir> <chat> <scope-kind> <scope-id> --confirm-scopes` (or explicitly `--confirm-scopes-chat-admin` for lifecycle grant). Validates both grants before binding, holds one Instance/lease, retains separate private sockets and serializes database operations across them. Unbiased endpoint admission, shutdown prioritized between requests; admitted writes drain. Partial bind unwinds only its own socket. No implicit grant expansion, new provider dispatch or application authentication. Old standalone commands still supported, not concurrently on the same store. One request at a time; a slow peer can delay the other bounded I/O. No stale socket auto-removal.
+- Socket integration regression written, not executed: `cargo test -p ai-daemon combined_host_serves_both_sockets_under_one_lease`.

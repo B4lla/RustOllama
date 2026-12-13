@@ -13,7 +13,7 @@ fn info(d:ChatDescription)->ChatInfo{
         ChatDescription::Live{title,last_sequence}=>ChatInfo{state:ChatState::Live as i32,title,last_sequence},
     }
 }
-async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admin:bool,request:Request)->Reply{
+pub(super) async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admin:bool,request:Request)->Reply{
     let mut reply=Reply{version:history::VERSION,operation:request.operation,chat:request.chat.clone(),after:request.after,
         message_id:request.message_id.clone(),code:Code::Unavailable as i32,..Default::default()};
     let result=async{
@@ -58,12 +58,16 @@ async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admin:bool,requ
     if result.is_ok(){reply.code=Code::Ok as i32;}else{reply.entries.clear();reply.next=None;reply.committed_sequence=0;reply.chat_info=None;}
     reply
 }
+pub(super) async fn validate_grant(db:&Instance,uid:u32,grant:&ConversationId,admin:bool)->Result<(),StoreError>{
+    if admin{let _=db.describe_conversation(uid,grant).await?;}
+    else if !db.history_available(uid,grant).await?{return Err(StoreError::HistoryUnavailable);}
+    Ok(())
+}
 pub(super) async fn serve(dir:&Path,grant:ConversationId,admin:bool)->Result<(),Box<dyn std::error::Error>>{
     let mut signals=StopSignals::register()?;let dir=linux::checked_directory(dir)?;
     let uid=linux::local_uid()?;let mut db=Instance::open(&dir).await?;
     let result=async{
-        if admin{let _=db.describe_conversation(uid,&grant).await?;}
-        else if !db.history_available(uid,&grant).await?{return Err(StoreError::HistoryUnavailable.into());}
+        validate_grant(&db,uid,&grant,admin).await?;
         if signals.stop_pending().await{return Ok(());}
         let listener=linux::Listener::bind_history(&dir)?;
         println!("history_ipc=ready scope=one_chat admin={admin} provider_invoked=false");

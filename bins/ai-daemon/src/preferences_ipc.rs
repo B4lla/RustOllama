@@ -18,7 +18,7 @@ fn value(s:Setting)->&'static str{match s{Setting::Theme(Theme::System)=>"system
 async fn snapshot(db:&Instance,uid:u32,scope:&PreferenceScope,k:SettingKey)->Result<wire::Snapshot,StoreError>{
     Ok(wire::Snapshot{resolved:db.resolve_owner_preference(uid,scope,k).await?.map(|r|wire::Resolved{value:value(r.value).into(),source:Some(scope_parts(&r.source))})})
 }
-async fn dispatch(db:&mut Instance,uid:u32,grant:&PreferenceScope,r:wire::Request)->wire::Reply{
+pub(super) async fn dispatch(db:&mut Instance,uid:u32,grant:&PreferenceScope,r:wire::Request)->wire::Reply{
     let mut reply=wire::Reply{version:wire::VERSION,operation:r.operation,scope:r.scope.clone(),key:r.key.clone(),code:wire::Code::Unavailable as i32,snapshot:None};
     let result=async{
         let op=wire::validate_request(&r).map_err(|_|StoreError::InvalidScope)?;
@@ -38,11 +38,14 @@ async fn dispatch(db:&mut Instance,uid:u32,grant:&PreferenceScope,r:wire::Reques
     }.await;
     if let Ok(s)=result{reply.snapshot=Some(s);reply.code=wire::Code::Ok as i32;}reply
 }
+pub(super) async fn validate_grant(db:&Instance,uid:u32,grant:&PreferenceScope)->Result<(),StoreError>{
+    let _=snapshot(db,uid,grant,SettingKey::Theme).await?;Ok(())
+}
 pub(super) async fn serve(dir:&Path,kind:&OsString,id:&OsString)->Result<(),Box<dyn std::error::Error>>{
     let grant=crate::preferences::scope(kind,id)?;let mut signals=StopSignals::register()?;
     let dir=linux::checked_directory(dir)?;let uid=linux::local_uid()?;let mut db=Instance::open(&dir).await?;
     let result=async{
-        let _=snapshot(&db,uid,&grant,SettingKey::Theme).await?;
+        validate_grant(&db,uid,&grant).await?;
         if signals.stop_pending().await{return Ok(());}
         let listener=linux::Listener::bind_preferences(&dir)?;
         println!("preferences_ipc=ready scope=one_grant");
