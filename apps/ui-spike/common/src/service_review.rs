@@ -567,7 +567,7 @@ impl View{
             Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),
         }
     }
-    fn action(&self,p:Panel,c:Command)->Option<Action>{
+    pub(crate) fn action(&self,p:Panel,c:Command)->Option<Action>{
         self.enabled(p,c).then_some(Action::ServiceReview{panel:p,revision:self.revision,command:c})
     }
     pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
@@ -1240,6 +1240,35 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::Apply).is_none());
         assert!(v.action(Panel::Chat,Command::DbProviderDetail).is_none());
         v.navigate(Panel::Providers,Panel::Chat);assert!(v.result.is_none());assert!(v.db_selected.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn project_navigation_keeps_canonical_selected_chat()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,OfflineRequest,ConversationSummary,ProjectRecord};
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::db_review::split_startup_args(vec!["fixtures".into(),"--offline-db".into(),
+            dir.path().as_os_str().to_owned(),"w".into(),"startup".into(),"0".into()])?else{panic!("missing config")};
+        let mut v=View::default();v.configure_db(config);
+        let w=WorkspaceId::parse("w").map_err(|_|io::Error::other("workspace"))?;
+        let p=ProjectId::parse("p").map_err(|_|io::Error::other("project"))?;
+        let c=ConversationId::parse("selected").map_err(|_|io::Error::other("chat"))?;
+        v.result=Some((Panel::Library,Ok(Review::Database(OfflineSnapshot::Projects{workspace:w.clone(),after:None,
+            records:vec![ProjectRecord{id:p.clone(),workspace:w.clone(),retired:false,display_name:"Name".into()}],
+            names:Default::default(),next:None}))));
+        assert!(v.action(Panel::Library,Command::DbProjectChats).is_none());
+        assert!(v.apply(Panel::Library,0,Command::DbSelectNext).0);
+        assert!(matches!(v.db_request(Panel::Library,Command::DbProjectChats),Some(OfflineRequest::ProjectConversations{project,after:None}) if project==p));
+        v.result=Some((Panel::Library,Ok(Review::Database(OfflineSnapshot::ProjectConversations{project:p,workspace:w.clone(),
+            records:vec![ConversationSummary{id:c.clone(),created_ms:1,title:Some("Named".into())}],
+            titles:Default::default(),next:Some(c.clone())}))));
+        v.db_selected=None;
+        assert!(v.action(Panel::Library,Command::DbOpenProjectChat).is_none());
+        assert!(matches!(v.db_request(Panel::Library,Command::DbProjectChatsParent),Some(OfflineRequest::Projects{workspace,after:None}) if workspace==w));
+        assert!(v.apply(Panel::Library,1,Command::DbSelectNext).0);
+        assert!(!v.take_project_chat(Panel::Chat,2));assert!(!v.take_project_chat(Panel::Library,1));
+        assert!(v.take_project_chat(Panel::Library,2));
+        v.navigate(Panel::Library,Panel::Chat);
+        assert!(matches!(v.db_request(Panel::Chat,Command::Read),Some(OfflineRequest::Chat{chat,after:0}) if chat==c));
+        assert!(v.result.is_none());assert!(v.db_selected.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;

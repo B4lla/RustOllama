@@ -272,6 +272,42 @@ mod tests{
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
     #[tokio::test]
+    async fn project_conversation_page_excludes_unbound_foreign_and_deleted()->Result<()>{
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;let p=ProjectId::parse("p").map_err(|_|StoreError::Integrity)?;
+        let other=ProjectId::parse("other").map_err(|_|StoreError::Integrity)?;
+        let retired=ProjectId::parse("retired").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.create_workspace(uid,&w).await?;
+        for project in [&p,&other,&retired]{db.create_project(uid,project,&w).await?;}
+        db.retire_project(uid,&retired).await?;
+        for i in 0..18{
+            let chat=ConversationId::parse(&format!("chat-{i:02}")).map_err(|_|StoreError::Integrity)?;
+            db.create_named_conversation(uid,&chat,&format!("Named chat {i}"),1).await?;
+            db.bind_conversation_project(uid,&chat,&p).await?;
+            if i==17{db.delete_conversation(uid,&chat,2).await?;}
+        }
+        let other_chat=ConversationId::parse("other-chat").map_err(|_|StoreError::Integrity)?;
+        let unbound=ConversationId::parse("unbound").map_err(|_|StoreError::Integrity)?;
+        db.create_conversation(uid,&other_chat,1).await?;db.bind_conversation_project(uid,&other_chat,&other).await?;
+        db.create_conversation(uid,&unbound,1).await?;
+        assert!(matches!(db.list_project_conversations(uid.wrapping_add(1),&p,None,16).await,Err(StoreError::CatalogUnavailable)));
+        assert!(matches!(db.list_project_conversations(uid,&p,None,17).await,Err(StoreError::InvalidHistory)));
+        db.close().await;
+        let OfflineSnapshot::ProjectConversations{project,workspace,records,titles,next:Some(cursor)}=review_existing(dir.path(),OfflineRequest::ProjectConversations{project:p.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(project,p);assert_eq!(workspace,w);assert_eq!(records.len(),15);assert_eq!(cursor.as_str(),"chat-14");
+        assert_eq!(titles.get("chat-00").map(String::as_str),Some("Named chat 0"));
+        let OfflineSnapshot::ProjectConversations{records,next,..}=review_existing(dir.path(),OfflineRequest::ProjectConversations{project:p,after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec!["chat-15","chat-16"]);assert!(next.is_none());
+        let OfflineSnapshot::ProjectConversations{records,..}=review_existing(dir.path(),OfflineRequest::ProjectConversations{project:other,after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(records.len(),1);assert_eq!(records[0].id,other_chat);
+        assert!(matches!(review_existing(dir.path(),OfflineRequest::ProjectConversations{project:retired,after:None}).await,Err(StoreError::CatalogUnavailable)));
+        Instance::open(dir.path()).await?.close().await;Ok(())
+    }
+    #[tokio::test]
     async fn provider_history_binds_exact_epoch_session_run_and_usage()->Result<()>{
         use ai_domain::{CorrelationId,Origin,RunEvent,RunEventInput,RunId,RunState,Version};
         use providers::{Query,View,AccountKey,Observation};

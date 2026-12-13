@@ -635,3 +635,6 @@ With the existing Linux `offline-db` option, Chat offers question and tool-inten
 With Linux `offline-db`, Providers can read all saved account epochs or those without recorded revocation, then select an account epoch, its visible bound session, and run to browse individual usage receipts. Parent and Next page controls retain exact keys. Values explicitly distinguish measured, estimated and unknown; no totals, cost or quota inferred. No login, account switching or provider calls. Tests written, not executed.
 
 F01 v42/v43 titles and project names are shown in Chat and Library where persisted, with IDs retained and fallback when absent. Existing owner-scoped read only; rename remains pending.
+
+### Project conversation navigation
+With Linux offline-db, Library → Read workspaces → Select workspace → Read selected workspace projects → Select active project → Read selected project's conversations → Select conversation → Open selected conversation in Chat. Poll after each read. Stable IDs drive navigation; names/titles are inert presentation metadata. Next page is exact project scope. Back returns to the parent workspace's first project page. The selected Chat history is loaded by the normal existing-only worker. No rename, create, send or other GUI mutation. Regression sources written, not executed.

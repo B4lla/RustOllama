@@ -166,3 +166,15 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -
 
 - Synced #30 at `931e1c1` via `7fc5586` (29 base paths, one divergent storage file reconciled with native UI reader exports). F01 migrations 33–44 include delegation placement/inputs/workflow, workspace manifest/receive/authority, managed test lifecycle, credential broker, CAS quota/retention, project names, conversation titles and credential journal. Canonical migration code retained; schema presence is not authenticated runtime authority. No migration executed.
 - `7a5ecaf`: existing owner-scoped Chat and Library pages read saved conversation titles and project display names from F01 v42/v43, with bounded label validation/escaping and ID fallback. Canonical IDs, cursors and selections unchanged. Metadata only; no rename operations. Extended regression source, not executed.
+
+## Canonical named catalog and project-to-chat navigation
+- `756b4e7`: reconciled #30 `25cec0b` (16 changed base paths, three divergent UI/persistence paths) with canonical F01 named conversation/project APIs. Existing UI pagination, provider and authority projections preserved. Catalog names/titles now use canonical typed rows instead of per-row SQL; selected chat outside the initial list still has one exact title lookup. Canonical rename/named-create CLI available upstream, but no GUI write path added.
+- `a381c91`: Library can browse workspaces, select an active project, request its exact conversation page (15 plus lookahead), return to workspace projects, select a conversation and explicitly open Chat. The same read worker uses the canonical conversation ID, never a title. Project/owner/workspace membership, nondeleted chat and cursor order checked. Project binding is immutable; deleted conversation is rejected when opened. Retired projects cannot be opened. Initial Chat conversation catalog stays owner-wide, selected chat remains explicit. No filesystem access, permission, mutation or provider execution inferred.
+- Regression sources cover paging, foreign principal, unbound/other-project and deleted conversations, retired project, stale revision, exact selection across panel navigation, title escaping. No execution/compilation/CI.
+
+```sh
+cargo test -p ai-persistence offline_review::tests::project_conversation_page
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db project_navigation
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -- /absolute/fixtures --offline-db /absolute/data workspace-id chat-id 0
+```
