@@ -85,10 +85,23 @@ impl View{
             None=>Phase::Unknown(key),
         };true
     }
+    /// Apply only an observed/receipted concrete setting, never an unconfirmed draft.
+    /// System theme and unset remain unavailable until toolkit OS-theme support exists.
+    pub(crate) fn appearance(&self)->Option<(Option<crate::Theme>,Option<Locale>)>{
+        let (key,s)=match &self.phase{Phase::Observed(k,s)|Phase::Receipt(k,s)=>(k,s),_=>return None};
+        let value=s.resolved.as_ref()?.value.as_str();
+        match (key.as_str(),value){
+            ("theme","light")=>Some((Some(crate::Theme::Light),None)),
+            ("theme","dark")=>Some((Some(crate::Theme::Dark),None)),
+            ("language","en")=>Some((None,Some(Locale::En))),
+            ("language","es")=>Some((None,Some(Locale::Es))),
+            _=>None,
+        }
+    }
     pub(crate) fn lines(&self,c:&Config,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let mut rows=vec![format!("{}: {}/{}",tr("Explicit appearance scope","Ámbito explícito de apariencia"),c.scope.kind,c.scope.id),
-            tr("Saved appearance is separate from the current window; no automatic apply.","La apariencia guardada es independiente de la ventana actual; sin aplicación automática.").into()];
+            tr("Apply an observed light/dark theme or language explicitly; system theme and unset cannot be applied yet.","Aplica explícitamente el tema claro/oscuro o idioma observado; sistema y sin valor aún no se pueden aplicar.").into()];
         let (key,s)=match &self.phase{
             Phase::Idle=>return rows,
             Phase::Observed(key,s)=>{rows.push(tr("Observed effective preference","Preferencia efectiva observada").into());(key,Some(s))}
@@ -128,6 +141,11 @@ mod tests{
         assert_eq!(r.scope.as_ref(),Some(&c.scope));assert_eq!(r.expected.as_ref(),Some(&inherited));assert_eq!(r.value.as_deref(),Some("dark"));
         assert!(!v.can_read());assert!(v.cancel());
         v.phase=Phase::Observed("theme".into(),wire::Snapshot{resolved:Some(wire::Resolved{value:"dark".into(),source:Some(c.scope.clone())})});
-        assert!(v.can_clear(&c));assert!(v.stage(&c,Edit::Clear));assert!(!v.can_read());Ok(())
+        assert_eq!(v.appearance(),Some((Some(crate::Theme::Dark),None)));
+        assert!(v.can_clear(&c));assert!(v.stage(&c,Edit::Clear));assert!(!v.can_read());assert!(v.appearance().is_none());
+        v.phase=Phase::Receipt("language".into(),wire::Snapshot{resolved:Some(wire::Resolved{value:"es".into(),source:Some(c.scope.clone())})});
+        assert_eq!(v.appearance(),Some((None,Some(Locale::Es))));
+        v.phase=Phase::Observed("theme".into(),wire::Snapshot{resolved:Some(wire::Resolved{value:"system".into(),source:Some(c.scope.clone())})});
+        assert!(v.appearance().is_none());Ok(())
     }
 }

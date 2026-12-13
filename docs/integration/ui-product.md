@@ -339,3 +339,11 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ip
 - Merged #30 `cc0ee56` via `395a5b7` (three disjoint paths; Claude canonical authentication integration, no login executed).
 - New opt-in Linux `lab-serve-workbench <dir> <chat> <scope-kind> <scope-id> --confirm-scopes` (or explicitly `--confirm-scopes-chat-admin` for lifecycle grant). Validates both grants before binding, holds one Instance/lease, retains separate private sockets and serializes database operations across them. Unbiased endpoint admission, shutdown prioritized between requests; admitted writes drain. Partial bind unwinds only its own socket. No implicit grant expansion, new provider dispatch or application authentication. Old standalone commands still supported, not concurrently on the same store. One request at a time; a slow peer can delay the other bounded I/O. No stale socket auto-removal.
 - Socket integration regression written, not executed: `cargo test -p ai-daemon combined_host_serves_both_sockets_under_one_lease`.
+
+### Apply persisted appearance to the current window
+- Settings exposes an explicit Apply action for a successfully observed or receipted light/dark theme or English/Spanish language (including inherited values). Uses existing shared native SetTheme/SetLocale actions; does not write another preference, auto-apply on startup, apply unsent drafts, or invent an OS theme. Unset/system remain intentionally unavailable for application. The same combined host can serve both UI consumers; place `--history-ipc ...` before the final `--preferences-ipc ...` group, with optional durable outbox in the history group.
+
+```sh
+cargo run -p ai-daemon -- lab-serve-workbench /absolute/private/data chat global global --confirm-scopes
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
+```

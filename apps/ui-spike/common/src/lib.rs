@@ -692,6 +692,12 @@ impl Model {
                     }
                     return true;
                 }
+                if command==ServiceReviewCommand::PrefApplyAppearance{
+                    let Some((theme,locale))=self.service_review.take_preference_appearance(panel,revision)else{return false;};
+                    if let Some(theme)=theme{return self.dispatch_inner(Action::SetTheme(theme));}
+                    if let Some(locale)=locale{return self.dispatch_inner(Action::SetLocale(locale));}
+                    return false;
+                }
                 if command==ServiceReviewCommand::DbApplyAppearance{
                     let Some((theme,locale))=self.service_review.take_db_appearance(panel,revision)else{return false;};
                     if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
