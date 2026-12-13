@@ -18,7 +18,7 @@ use ai_runtime_llamacpp::{
     rpc_supervisor::{Participant, RunId, Intent},
 };
 use std::time::Duration;
-use tokio::{net::TcpStream, sync::mpsc, time::{self, MissedTickBehavior}};
+use tokio::{net::TcpStream, sync::{mpsc, oneshot}, time::{self, MissedTickBehavior}};
 
 #[derive(Debug)]
 pub enum Error {
@@ -26,6 +26,7 @@ pub enum Error {
     Transport(inference_transport::Error),
     Remote(inference_remote_stop::Error),
     Pairing(credential_pairing::Error),
+    Control(ai_node_agent::control::Error),
     Sockets(sockets::Error),
     Tunnel(rpc_mtls::Error),
 }
@@ -34,7 +35,9 @@ pub enum Error {
 /// Heartbeat must already carry an independently authenticated linear
 /// proof; raw peer metrics or network-provided commands are not accepted.
 pub enum Control {
+    PrepareHeartbeat { node: Hash, session: Session, reply: oneshot::Sender<Result<Pending, Error>> },
     Heartbeat { pending: Pending, proof: Proof },
+    Suspend { node: Hash, session: Session },
     Cancel(RunId),
     Shutdown,
 }
@@ -79,6 +82,23 @@ impl<L: StopAdapter> Service<L> {
         let (_, control) = self.transport.parts();
         self.registry.finish_heartbeat(control, pending, proof, now).map_err(Error::Pairing)
     }
+    /// Persist suspension before fencing grants. Always attempt the
+    /// fence even if local control fails; no inferred resource release.
+    pub fn suspend(&mut self, node: Hash, session: Session) -> Result<(), Error> {
+        let identity = self.registry.identity(node).map_err(Error::Pairing)?;
+        if identity.pin != session.peer || identity.epoch != session.epoch { return Err(Error::Config); }
+        self.registry.suspend(node, session.epoch).map_err(Error::Pairing)?;
+        let disconnected = {
+            let (_, control) = self.transport.parts();
+            control.disconnected(session).map_err(Error::Control)
+        };
+        let now = self.now()?;
+        let fenced = self.transport.fence_pairing(&self.registry, now).map_err(Error::Transport);
+        disconnected?;
+        fenced?;
+        Ok(())
+    }
+
     pub fn register_remote(&mut self, node: Hash, participant: Participant) -> Result<(), Error> {
         let now = self.now()?;
         self.remote.register(&self.registry, node, participant, now).map_err(Error::Remote)
@@ -145,7 +165,7 @@ impl<L: StopAdapter> Service<L> {
             ready_timeout_ms, &service.clock, &mut service.transport, Some(&mut tunnel))
             .await.map_err(Error::Remote)?;
         service.registry.verified_deadline(node, session, service.now()?).map_err(Error::Pairing)?;
-        tunnel.reviewed_coordinator_channel(participant, identity.pin).map_err(Error::Tunnel)?;
+        let channel = tunnel.reviewed_coordinator_channel(participant, identity.pin).map_err(Error::Tunnel)?;
         let result = {
             let relay = tunnel.coordinator(local_socket);
             tokio::pin!(relay);
@@ -155,10 +175,17 @@ impl<L: StopAdapter> Service<L> {
                 // Capture may take several seconds: keep polling relay
                 // while the monitor future is pending. No detached worker.
                 tokio::select! {
-                    biased;
                     message = incoming.recv() => {
                         match message {
+                            Some(Control::PrepareHeartbeat { node, session, reply }) => {
+                                // A closed reply channel is not a heartbeat.
+                                let _ = reply.send(service.prepare_heartbeat(node, session));
+                            }
                             Some(Control::Heartbeat { pending, proof }) => service.apply_heartbeat(pending, proof)?,
+                            Some(Control::Suspend { node: suspended, session: lost }) => {
+                                service.suspend(suspended, lost)?;
+                                if suspended == node && lost == session { break Err(Error::Cancelled); }
+                            }
                             Some(Control::Cancel(run)) => {
                                 service.cancel(run)?;
                                 if run == participant.fence.run { break Err(Error::Cancelled); }
@@ -186,7 +213,11 @@ impl<L: StopAdapter> Service<L> {
         // At this point the actual tunnel and local socket have dropped.
         // Persist its observed result; Complete is not run completion.
         let report = result?;
-        service.transport.observe_relay(&report, service.now()?).map_err(Error::Transport)?;
+        if report.fence != participant.fence || report.channel_evidence != channel {
+            return Err(Error::Config);
+        }
+        let now = service.now()?;
+        service.transport.observe_relay(&report, now).map_err(Error::Transport)?;
         if report.end != End::Complete {
             service.cancel(participant.fence.run)?;
         }
