@@ -6,6 +6,11 @@ mod backup_rotation;
 mod catalog;
 mod cas_metadata;
 mod context_metadata;
+mod node_metadata;
+mod delegation_metadata;
+mod project_memory_metadata;
+mod sync_metadata;
+mod test_metadata;
 mod extension_metadata;
 mod connector_metadata;
 mod question_broker;
@@ -53,6 +58,11 @@ pub use tool_policy_metadata::{ToolAction,PolicyDecision,ToolPolicyRule,ToolPoli
 pub use tool_intent_metadata::{ToolIntent,DeclaredDecision,ToolDecision,ToolJournalState,ToolIntentSummary,ToolIntentPage,ToolAuditEvent,ToolRecoveryReport};
 #[cfg(feature = "tool-scope")]
 pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
+pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
+pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
+pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
+pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
+pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use context_metadata::{ContextCategory, ContextConfidentiality, ContextItemDraft, TokenObservation, ContextMember, ContextRevisionDraft, ContextChangeKind, ContextChange, ContextRevisionRecord};
 pub use retrieval_metadata::{AttachmentMedia, DerivativeKind, AttachmentDraft, AttachmentDerivative, AttachmentSummary, AttachmentPage, RetrievalChunk, RetrievalDraft, RetrievalHead, RetrievalPage, RetrievalChunkPage};
 pub use provider_metadata::{ProviderKind, BillingKind, ProviderAccountKey, ProviderAccountDraft, ProviderAccountSummary, ProviderAccountPage, CapabilityDraft, CapabilityRecord, ProviderBinding, UsageMetric, UsageDraft, UsageRecord, UsagePage};
@@ -100,6 +110,11 @@ pub enum StoreError {
     InvalidScope,
     CasTransition,
     ContextTransition,
+    NodeTransition,
+    DelegationTransition,
+    MemoryTransition,
+    SyncTransition,
+    TestTransition,
     ExtensionTransition,
     QuestionTransition,
     AuthorityTransition,
@@ -167,6 +182,11 @@ impl fmt::Display for StoreError {
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
             Self::ContextTransition => f.write_str("context metadata transition unavailable"),
+            Self::NodeTransition => f.write_str("node resource metadata transition unavailable"),
+            Self::DelegationTransition => f.write_str("delegation metadata transition unavailable"),
+            Self::MemoryTransition => f.write_str("project memory metadata transition unavailable"),
+            Self::SyncTransition => f.write_str("workspace sync metadata transition unavailable"),
+            Self::TestTransition => f.write_str("test job metadata transition unavailable"),
             Self::ExtensionTransition => f.write_str("extension metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question transition unavailable"),
             Self::AuthorityTransition => f.write_str("tool authority transition unavailable"),
