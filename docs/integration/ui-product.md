@@ -347,3 +347,8 @@ cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ip
 cargo run -p ai-daemon -- lab-serve-workbench /absolute/private/data chat global global --confirm-scopes
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features history-ipc preference_review_preserves_scope_and_inheritance
 ```
+
+
+### Bounded multi-chat authority
+- Reconciled #30 `ba0b79a` via `a8b0744`: seven paths, two UI overlaps. Kept existing exact-epoch paginated provider selection and added selected-row guidance instead of the narrower first-page selector; OAuth controller included, no authentication executed.
+- Combined host now accepts an explicit comma-delimited list of 1–16 distinct chat IDs. All grants are validated before binding. No wildcard, automatic discovery or access to other owner chats. Read/append and optional lifecycle writes use the exact requested grant, and preferences remain separately scoped. Single-chat CLI syntax is backward compatible. Tests written for parser and cross-chat isolation, not executed.

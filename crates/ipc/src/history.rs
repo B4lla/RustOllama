@@ -6,6 +6,18 @@ use prost::Message;
 use tokio::io::{AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt};
 
 pub const VERSION:u32=1;
+/// Explicit, ordered, bounded conversation IDs. No wildcard, empty or duplicate entry.
+pub const MAX_CHAT_GRANTS:usize=16;
+pub fn parse_chat_grants(raw:&str)->Result<Vec<ConversationId>,ControlError>{
+    if raw.len()>MAX_CHAT_GRANTS*129{return Err(ControlError::Invalid);}
+    let mut ids=Vec::new();
+    for part in raw.split(','){
+        let id=ConversationId::parse(part).map_err(|_|ControlError::Invalid)?;
+        if ids.len()==MAX_CHAT_GRANTS||ids.contains(&id){return Err(ControlError::Invalid);}
+        ids.push(id);
+    }
+    if ids.is_empty(){return Err(ControlError::Invalid);}Ok(ids)
+}
 pub const MAX_BODY:usize=65_536;
 pub const MAX_TITLE:usize=256;
 pub const PAGE_SIZE:u32=4;
@@ -141,6 +153,12 @@ pub async fn send<M:Message>(writer:&mut(impl AsyncWrite+Unpin),message:&M)->Res
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn bounded_chat_grants_reject_wildcard_duplicates_and_overflow()->Result<(),ControlError>{
+        assert_eq!(parse_chat_grants("b,a")?.iter().map(|id|id.as_str()).collect::<Vec<_>>(),vec!["b","a"]);
+        for invalid in ["","*","a,a","a,","a, b"]{assert!(parse_chat_grants(invalid).is_err());}
+        let oversized=(0..=MAX_CHAT_GRANTS).map(|i|format!("c{i}")).collect::<Vec<_>>().join(",");
+        assert!(parse_chat_grants(&oversized).is_err());Ok(())
+    }
     #[test]fn rejects_cross_chat_reply_and_unrelated_fields()->Result<(),ControlError>{
         let mut req=Request{version:VERSION,operation:Operation::AppendUser as i32,chat:"chat".into(),message_id:"m".into(),body:"hello".into(),..Default::default()};
         assert_eq!(validate_request(&req)?,Operation::AppendUser);
