@@ -206,3 +206,22 @@ mod tests{
         let (p,short)=preview(&"é".repeat(200));assert!(short);assert!(p.len()<=256);assert!(p.ends_with('}'));
     }
 }
+
+/// Inspect only the exact epoch in the currently loaded snapshot. Selecting a
+/// row does not grant login, reconnect, removal, or a provider turn.
+pub(crate) fn selected_provider_lines(snapshot:&OfflineSnapshot,selected:Option<usize>,l:Locale)->Vec<String>{
+    let OfflineSnapshot::Providers{accounts,sessions,more_sessions,..}=snapshot else{return Vec::new();};
+    let Some(i)=selected else{
+        return if accounts.records.is_empty(){vec![]}else{vec![tr(l,"Use Next to inspect an account; no account selected.","Usa Siguiente para consultar una cuenta; ninguna seleccionada.").into()]};
+    };
+    let Some(a)=accounts.records.get(i)else{return Vec::new();};
+    let mut rows=vec![format!("{}: {} · {} · epoch {} ({}/{})",
+        tr(l,"Selected account","Cuenta seleccionada"),a.key.id,a.provider.as_str(),a.key.epoch,i+1,accounts.records.len())];
+    rows.push(if a.revoked_ms.is_some(){tr(l,"Historical revoked account; cannot reconnect.","Cuenta histórica revocada; no puede reconectarse.")}
+        else{tr(l,"Saved account only; authentication has not been checked.","Solo cuenta guardada; autenticación no comprobada.")}.into());
+    let matching:Vec<_>=sessions.iter().filter(|s|s.account==a.key&&s.provider==a.provider).collect();
+    rows.push(format!("{}: {}",tr(l,"Matching sessions on this page","Sesiones coincidentes en esta página"),matching.len()));
+    for s in matching{rows.push(format!("{} · r{} · {:?}",s.session.as_str(),s.capability_revision,s.state));}
+    if *more_sessions{rows.push(tr(l,"Additional sessions may exist on other pages.","Puede haber más sesiones en otras páginas.").into());}
+    rows.push(tr(l,"Inspection only; no native action dispatched.","Solo consulta; no se ha enviado ninguna acción nativa.").into());rows
+}
