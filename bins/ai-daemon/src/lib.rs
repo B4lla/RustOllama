@@ -43,3 +43,6 @@ pub mod provider_auth_launcher;
 
 #[cfg(all(target_os = "linux", feature = "canonical-provider-host"))]
 pub mod native_registration;
+
+#[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
+pub mod product_credentials;
