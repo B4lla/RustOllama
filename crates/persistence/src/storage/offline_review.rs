@@ -53,6 +53,7 @@ pub enum OfflineRequest {
     Sessions{after:Option<SessionId>},
     Authority{chat:ConversationId,query:authority::Query},
     Providers{query:providers::Query},
+    Extensions{scope:PreferenceScope,after:Option<String>},
     Preferences{scope:PreferenceScope},
 }
 // No Debug: messages may contain private content.
@@ -66,6 +67,7 @@ pub enum OfflineSnapshot {
     Sessions{after:Option<SessionId>,records:Vec<SessionSummary>,next:Option<SessionId>},
     Authority{chat:ConversationId,view:authority::View},
     Providers{view:providers::View},
+    Extensions{scope:PreferenceScope,page:crate::ExtensionPage},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
 }
 // Only presentation metadata for IDs already resolved under this lease.
@@ -185,6 +187,10 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let view=authority::read(&db,uid,&chat,query).await?;
                 Ok(OfflineSnapshot::Authority{chat,view})
             }
+            OfflineRequest::Extensions{scope,after}=>{
+                let page=db.list_extensions(uid,&scope,after.as_deref(),15).await?;
+                Ok(OfflineSnapshot::Extensions{scope,page})
+            }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
                 let language=db.resolve_owner_preference(uid,&scope,SettingKey::Language).await?;
@@ -271,6 +277,33 @@ mod tests{
         fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;Ok(dir)
     }
     fn workspace()->Result<WorkspaceId>{WorkspaceId::parse("w").map_err(|_|StoreError::Integrity)}
+    #[tokio::test]
+    async fn extensions_review_preserves_scope_and_cursor()->Result<()>{
+        use crate::{ExtensionDraft,ExtensionKind};
+        let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;
+        let uid=local_uid()?;let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        let w=workspace()?;db.bind_local_owner(uid,&owner).await?;db.create_workspace(uid,&w).await?;
+        let global=PreferenceScope::Global;let local=PreferenceScope::Workspace(w);
+        for i in 0..17{
+            db.record_extension(uid,&global,&ExtensionDraft{id:format!("ext-{i:02}"),kind:ExtensionKind::Skill,origin_ref:"private-origin".into()},1).await?;
+        }
+        db.record_extension(uid,&local,&ExtensionDraft{id:"local".into(),kind:ExtensionKind::Mcp,origin_ref:"private-origin".into()},1).await?;
+        db.close().await;
+        let OfflineSnapshot::Extensions{page,scope}=review_existing(dir.path(),OfflineRequest::Extensions{scope:global.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(scope,global);assert_eq!(page.records.len(),15);
+        assert!(page.records.iter().all(|r|r.active_revision.is_none()));
+        let cursor=page.next.ok_or(StoreError::Integrity)?;assert_eq!(cursor,"ext-14");
+        let OfflineSnapshot::Extensions{page,..}=review_existing(dir.path(),OfflineRequest::Extensions{scope:global,after:Some(cursor)}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(page.records.len(),2);assert!(page.next.is_none());
+        let OfflineSnapshot::Extensions{page,scope}=review_existing(dir.path(),OfflineRequest::Extensions{scope:local.clone(),after:None}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(scope,local);assert_eq!(page.records.len(),1);assert_eq!(page.records[0].id,"local");
+        let missing=WorkspaceId::parse("missing").map_err(|_|StoreError::Integrity)?;
+        assert!(review_existing(dir.path(),OfflineRequest::Extensions{scope:PreferenceScope::Workspace(missing),after:None}).await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn project_conversation_page_excludes_unbound_foreign_and_deleted()->Result<()>{
         let dir=private()?;let mut db=Instance::initialize(dir.path()).await?;

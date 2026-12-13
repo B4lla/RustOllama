@@ -8,6 +8,7 @@ pub(crate) struct Config{directory:PathBuf,workspace:WorkspaceId,chat:Conversati
 impl Config{
     pub(crate) fn path(&self)->&PathBuf{&self.directory}
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    pub(crate) fn workspace(&self)->&WorkspaceId{&self.workspace}
     pub(crate) fn select_chat(&mut self,chat:ConversationId){self.chat=chat;self.after=0;}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
@@ -79,6 +80,7 @@ pub(crate) fn next(snapshot:&OfflineSnapshot)->Option<OfflineRequest>{match snap
     OfflineSnapshot::Sessions{next:Some(after),..}=>Some(OfflineRequest::Sessions{after:Some(after.clone())}),
     OfflineSnapshot::Authority{chat,view}=>Some(OfflineRequest::Authority{chat:chat.clone(),query:authority_next(view)?}),
     OfflineSnapshot::Providers{view}=>Some(OfflineRequest::Providers{query:provider_next(view)?}),
+    OfflineSnapshot::Extensions{scope,page}=>Some(OfflineRequest::Extensions{scope:scope.clone(),after:Some(page.next.clone()?)}),
     _=>None,
 }}
 fn provider_next(v:&providers::View)->Option<providers::Query>{
@@ -255,6 +257,19 @@ pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale,selected:Option<usize>)->
         }
         OfflineSnapshot::Authority{chat,view}=>rows.extend(authority_lines(chat,view,l,selected)),
         OfflineSnapshot::Providers{view}=>rows.extend(provider_lines(view,l,selected)),
+        OfflineSnapshot::Extensions{scope:s,page}=>{
+            use ai_persistence::ExtensionKind;
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Recorded extensions, exact scope","Extensiones registradas, ámbito exacto"),scope(s),tr(l,"Records","Registros"),page.records.len()));
+            for r in &page.records{
+                let kind=match r.kind{ExtensionKind::Skill=>"skill",ExtensionKind::Connector=>"connector",ExtensionKind::Mcp=>"MCP",ExtensionKind::Extension=>"extension"};
+                let state=if let Some(at)=r.retired_ms{format!("{} {at} ms",tr(l,"Retired","Retirada"))}
+                    else if let Some(rev)=r.active_revision{format!("{} {rev}",tr(l,"Recorded active revision","Revisión activa registrada"))}
+                    else{tr(l,"No active revision recorded","Sin revisión activa registrada").into()};
+                rows.push(format!("{} · {kind} · {}: {} · {}: {} · {state}",r.id,tr(l,"Latest revision","Última revisión"),r.revision,tr(l,"Activation version","Versión de activación"),r.activation_version));
+            }
+            if page.records.is_empty(){rows.push(tr(l,"No recorded extensions on this page","Sin extensiones registradas en esta página").into());}
+            rows.push(tr(l,"Declarations only; not inherited, executable, installed on disk, authenticated, or granted.", "Solo declaraciones; no implican herencia, ejecución, instalación física, autenticación ni permisos.").into());
+        }
         OfflineSnapshot::Preferences{scope:s,theme,language}=>{
             rows.push(format!("{}: {}",tr(l,"Resolved scope","Ámbito resuelto"),scope(s)));
             rows.push(format!("{}: {}",tr(l,"Theme","Tema"),preference(theme,l)));

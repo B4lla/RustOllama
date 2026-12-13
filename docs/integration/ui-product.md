@@ -188,3 +188,15 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features offline-db -
 cargo test -p ai-persistence offline_review::tests::provider_history
 cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db provider_recovery_tests
 ```
+
+
+## Canonical extension inventory in native settings and library
+- Synchronized #30 at `b93be87` via `6116acd`: 14 upstream paths, one divergent persistence export file reconciled; both offline review exports and canonical extension/question/tool authority APIs retained.
+- Existing Linux `offline-db`: Settings explicitly reads global or configured startup workspace installation declarations; Library reads the selected nonretired workspace/project only. Exact-scope F01 list_extensions, 15 records per page, typed scope and cursor retained. No session-scope list or inherited catalog assumed.
+- Shared native workbench shows kind, recorded latest revision, activation version, active revision or retirement timestamp. No manifest contents, origin/review refs, credentials, effective tools, package install, activation mutation or consent. Existing marketplace and contract sources remain separate. Read cancellation and stale selection follow the existing worker/revision handling.
+- Written persistence and UI regression sources for pagination, scope isolation and control gating. No CI, build, migration or test executed.
+
+```sh
+cargo test -p ai-persistence extensions_review_preserves_scope_and_cursor
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features offline-db extensions_are_exact_scope_and_do_not_grant_actions
+```
