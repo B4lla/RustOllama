@@ -112,8 +112,10 @@ impl ProductCredentials{
     /// independent reconciliation.
     pub async fn suspend(&mut self)->Result<(),Error>{
         let Started::Suspended(broker)=&mut self.state else{return Err(Error::Denied);};
-        let now=SystemClock.now_ms().map_err(Error::Host)?;
-        let fenced=broker.set_available(now,false,false).await;
+        let fenced=match SystemClock.now_ms(){
+            Ok(now)=>broker.set_available(now,false,false).await,
+            Err(e)=>Err(e),
+        };
         let delivered=broker.deliver_registered_stops();
         match (fenced,delivered){
             (Ok(_),Ok(()))=>Ok(()),
@@ -264,12 +266,15 @@ async fn inventory_reply(owner:&ProductCredentials,uid:u32,request:wire::Request
 /// runs outside select, so a signal cannot interrupt its durable writes.
 /// No spawned/unbounded task, no auto-enable, no retry after anchor failure.
 async fn serve_inventory(owner:&mut ProductCredentials,dir:&Path,signals:&mut ServiceSignals)->Result<(),std::io::Error>{
-    if signals.pending().await{return Ok(());}
-    owner.maintain_once().await.map_err(|_|cli_error())?;
-    if signals.pending().await{return Ok(());}
-    let listener=linux::Listener::bind_product_credentials(dir).map_err(|_|cli_error())?;
-    println!("product_credentials_ready=true authentication_enabled=false");
+    // All exits, including pre-bind failures and early termination, pass
+    // through the shutdown fence. The listener is scoped to the admission
+    // future and is dropped before that fence runs.
     let result=async{
+        if signals.pending().await{return Ok(());}
+        owner.maintain_once().await.map_err(|_|cli_error())?;
+        if signals.pending().await{return Ok(());}
+        let listener=linux::Listener::bind_product_credentials(dir).map_err(|_|cli_error())?;
+        println!("product_credentials_ready=true authentication_enabled=false");
         let mut next=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
         loop{
             if signals.pending().await{break;}
@@ -305,7 +310,6 @@ async fn serve_inventory(owner:&mut ProductCredentials,dir:&Path,signals:&mut Se
     }.await;
     // Remove endpoint before shutdown fencing. Recovery owner is already
     // suspended and must not reconcile without separate physical evidence.
-    drop(listener);
     let stopped=if owner.recovery_required(){Ok(())}else{owner.suspend().await.map_err(|_|cli_error())};
     result.and(stopped)
 }
