@@ -64,9 +64,15 @@ dependencies = [
 name = "ai-cli"
 version = "0.0.52"
 dependencies = [
+ "ai-context-engine",
  "ai-domain",
  "ai-ipc",
  "ai-performance",
+ "ai-tool-broker",
+ "httparse",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -101,11 +107,13 @@ name = "ai-daemon"
 version = "0.0.52"
 dependencies = [
  "ai-agent-core",
+ "ai-context-engine",
  "ai-domain",
  "ai-gguf-format",
  "ai-ipc",
  "ai-model-store",
  "ai-persistence",
+ "ai-runtime",
  "ai-runtime-llamacpp",
  "ai-tool-broker",
  "fs2",
@@ -245,6 +253,8 @@ name = "ai-tool-broker"
 version = "0.0.52"
 dependencies = [
  "ai-domain",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

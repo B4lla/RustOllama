@@ -45,7 +45,7 @@ pub use product::ProductPreferences;
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use restore_audit::{MAX_RESTORE_AUDIT_ROWS, RestoreAudit};
 pub use run_sessions::RunSessionRef;
-pub use sessions::SessionSummary;
+pub use sessions::{BrowserSessionScope, SessionSummary};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 pub use structured_history::{

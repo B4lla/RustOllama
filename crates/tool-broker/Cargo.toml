@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 ai-domain = { path = "../domain" }
 sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
