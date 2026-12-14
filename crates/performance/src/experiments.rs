@@ -72,7 +72,7 @@ pub struct Experiment {
     pub candidate: Measurement,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     KeepDisabled,
     Incompatible,
@@ -85,7 +85,7 @@ pub enum Outcome {
     RejectQualityOrStability,
     RejectPerformance,
     RejectEnergy,
-    EligibleForReview(Comparison),
+    EligibleForReview(Box<Comparison>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -353,7 +353,7 @@ pub fn evaluate(
     {
         return Outcome::RejectPerformance;
     }
-    Outcome::EligibleForReview(Comparison {
+    Outcome::EligibleForReview(Box::new(Comparison {
         strategy: experiment.strategy,
         baseline_total_bytes_per_token: Ratio {
             numerator: baseline.prefill_wire_bytes + baseline.decode_wire_bytes,
@@ -400,7 +400,7 @@ pub fn evaluate(
             } => Some(transfer_micros < rebuild_micros),
             _ => None,
         },
-    })
+    }))
 }
 
 /// Reviewable repeated experiment campaigns and explicit rollback gate.

@@ -11,7 +11,7 @@ pub const MAX_TTFT_PER_RUN: usize = 4096;
 pub const MAX_TTFT_TOTAL: usize = 65_536;
 pub const MAX_DOMAINS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Invalid,
     Incomplete,

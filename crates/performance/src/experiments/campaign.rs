@@ -181,7 +181,7 @@ pub struct Soak {
     pub peak_vram_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Invalid,
     Stale,
@@ -447,7 +447,7 @@ pub fn assess(
             candidate_median_micros: candidate_times[pairs.len() / 2],
             baseline_min_micros: baseline_min,
             candidate_max_micros: candidate_max,
-            comparison,
+            comparison: *comparison,
         },
     })
 }

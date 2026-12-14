@@ -307,7 +307,7 @@ mod tests {
             expert: n,
         }
     }
-    fn plan() -> moe::Plan {
+    fn plan() -> Result<moe::Plan, Error> {
         let session = Session {
             scope: d(1),
             session: d(2),
@@ -359,9 +359,8 @@ mod tests {
                 },
             ],
         )
-        .unwrap()
     }
-    fn cache(p: &moe::Plan) -> Cache<'_> {
+    fn cache(p: &moe::Plan) -> Result<Cache<'_>, Error> {
         Cache::new(
             p,
             &[moe::Pool {
@@ -369,7 +368,6 @@ mod tests {
                 weight_budget: 100,
             }],
         )
-        .unwrap()
     }
     struct Auth(bool);
     impl Authority for Auth {
@@ -386,26 +384,25 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_reserves_full_weight_and_release_frees_only_on_confirmation() {
-        let p = plan();
-        let mut c = cache(&p);
-        let a = c.prefetch(id(0), d(20), d(21)).unwrap();
+    fn prefetch_reserves_full_weight_and_release_frees_only_on_confirmation() -> Result<(), Error> {
+        let p = plan()?;
+        let mut c = cache(&p)?;
+        let a = c.prefetch(id(0), d(20), d(21))?;
         assert_eq!(c.used(d(9)), 100);
         assert_eq!(c.prefetch(id(1), d(22), d(23)), Err(Error::Budget));
-        c.finish(receipt(a, 24, Effect::Applied), &mut Auth(true))
-            .unwrap();
-        let b = c.release(id(0), d(25)).unwrap();
+        c.finish(receipt(a, 24, Effect::Applied), &mut Auth(true))?;
+        let b = c.release(id(0), d(25))?;
         assert_eq!(c.used(d(9)), 100);
-        c.finish(receipt(b, 26, Effect::Applied), &mut Auth(true))
-            .unwrap();
+        c.finish(receipt(b, 26, Effect::Applied), &mut Auth(true))?;
         assert_eq!(c.used(d(9)), 0);
         assert_eq!(c.prefetch(id(1), d(27), d(21)), Err(Error::Duplicate));
+        Ok(())
     }
 
     #[test]
-    fn resident_expert_and_unknown_pool_are_not_prefetch_targets() {
-        let p = plan();
-        let mut c = cache(&p);
+    fn resident_expert_and_unknown_pool_are_not_prefetch_targets() -> Result<(), Error> {
+        let p = plan()?;
+        let mut c = cache(&p)?;
         assert_eq!(c.prefetch(id(2), d(20), d(21)), Err(Error::Unsupported));
         assert!(matches!(
             Cache::new(
@@ -418,13 +415,14 @@ mod tests {
             Err(Error::Drift)
         ));
         assert_eq!(c.used(d(9)), 0);
+        Ok(())
     }
 
     #[test]
-    fn uncertain_prefetch_fences_and_requires_authenticated_cleanup() {
-        let p = plan();
-        let mut c = cache(&p);
-        let a = c.prefetch(id(0), d(20), d(21)).unwrap();
+    fn uncertain_prefetch_fences_and_requires_authenticated_cleanup() -> Result<(), Error> {
+        let p = plan()?;
+        let mut c = cache(&p)?;
+        let a = c.prefetch(id(0), d(20), d(21))?;
         assert_eq!(
             c.finish(receipt(a, 22, Effect::Applied), &mut Auth(false)),
             Err(Error::Unconfirmed)
@@ -432,47 +430,46 @@ mod tests {
         assert!(c.fenced());
         assert_eq!(c.used(d(9)), 100);
         assert_eq!(c.prefetch(id(1), d(23), d(24)), Err(Error::WrongState));
-        let b = c.release(id(0), d(25)).unwrap();
+        let b = c.release(id(0), d(25))?;
         assert_eq!(
             c.finish(receipt(a, 26, Effect::Applied), &mut Auth(true)),
             Err(Error::Drift)
         );
-        c.finish(receipt(b, 27, Effect::Applied), &mut Auth(true))
-            .unwrap();
+        c.finish(receipt(b, 27, Effect::Applied), &mut Auth(true))?;
         c.stop();
         assert!(c.drained());
+        Ok(())
     }
 
     #[test]
-    fn uncertain_release_cannot_be_replayed_or_free_credits_on_no_effect() {
-        let p = plan();
-        let mut c = cache(&p);
-        let a = c.prefetch(id(0), d(20), d(21)).unwrap();
-        c.finish(receipt(a, 22, Effect::Applied), &mut Auth(true))
-            .unwrap();
-        let b = c.release(id(0), d(23)).unwrap();
+    fn uncertain_release_cannot_be_replayed_or_free_credits_on_no_effect() -> Result<(), Error> {
+        let p = plan()?;
+        let mut c = cache(&p)?;
+        let a = c.prefetch(id(0), d(20), d(21))?;
+        c.finish(receipt(a, 22, Effect::Applied), &mut Auth(true))?;
+        let b = c.release(id(0), d(23))?;
         assert_eq!(
             c.finish(receipt(b, 24, Effect::NoEffect), &mut Auth(true)),
             Err(Error::Unconfirmed)
         );
         assert_eq!(c.release(id(0), d(25)), Err(Error::WrongState));
         assert_eq!(c.used(d(9)), 100);
-        c.finish(receipt(b, 26, Effect::Applied), &mut Auth(true))
-            .unwrap();
+        c.finish(receipt(b, 26, Effect::Applied), &mut Auth(true))?;
         assert_eq!(c.used(d(9)), 0);
+        Ok(())
     }
 
     #[test]
-    fn stop_drains_without_new_work_and_no_effect_prefetch_releases_credit() {
-        let p = plan();
-        let mut c = cache(&p);
-        let a = c.prefetch(id(0), d(20), d(21)).unwrap();
+    fn stop_drains_without_new_work_and_no_effect_prefetch_releases_credit() -> Result<(), Error> {
+        let p = plan()?;
+        let mut c = cache(&p)?;
+        let a = c.prefetch(id(0), d(20), d(21))?;
         c.stop();
         assert!(!c.drained());
         assert_eq!(c.prefetch(id(1), d(22), d(23)), Err(Error::WrongState));
-        c.finish(receipt(a, 24, Effect::NoEffect), &mut Auth(true))
-            .unwrap();
+        c.finish(receipt(a, 24, Effect::NoEffect), &mut Auth(true))?;
         assert!(c.drained());
         assert_eq!(c.used(d(9)), 0);
+        Ok(())
     }
 }
