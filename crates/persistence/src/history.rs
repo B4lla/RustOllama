@@ -6,19 +6,31 @@ use ai_domain::{ConversationId, MessageId};
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub const MAX_CONVERSATION_TITLE_BYTES: usize = 256;
 fn valid_title(title: &str) -> bool {
-    !title.is_empty() && title.len() <= MAX_CONVERSATION_TITLE_BYTES
-        && title.trim() == title && !title.chars().any(char::is_control)
+    !title.is_empty()
+        && title.len() <= MAX_CONVERSATION_TITLE_BYTES
+        && title.trim() == title
+        && !title.chars().any(char::is_control)
 }
 const MAX_PAGE: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MessageRole { User, Assistant }
+pub enum MessageRole {
+    User,
+    Assistant,
+}
 impl MessageRole {
     pub fn as_str(self) -> &'static str {
-        match self { Self::User => "user", Self::Assistant => "assistant" }
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
     }
     pub fn parse(value: &str) -> Result<Self> {
-        match value { "user" => Ok(Self::User), "assistant" => Ok(Self::Assistant), _ => Err(StoreError::InvalidHistory) }
+        match value {
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            _ => Err(StoreError::InvalidHistory),
+        }
     }
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -36,92 +48,206 @@ pub struct HistoryMessage {
     pub body: String,
     pub created_ms: u64,
 }
-fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
-fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
+fn integer(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| StoreError::IntegerRange)
+}
+fn unsigned(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|_| StoreError::Integrity)
+}
 async fn persist_title(
-    conn: &mut sqlx::SqliteConnection, uid: u32, chat: &ConversationId, title: &str,
+    conn: &mut sqlx::SqliteConnection,
+    uid: u32,
+    chat: &ConversationId,
+    title: &str,
 ) -> Result<()> {
     let rows = sqlx::query(include_str!("../queries/rename_conversation.sql"))
-        .bind(i64::from(uid)).bind(chat.as_str()).bind(title)
-        .execute(conn).await?.rows_affected();
-    if rows == 1 { Ok(()) } else { Err(StoreError::HistoryUnavailable) }
+        .bind(i64::from(uid))
+        .bind(chat.as_str())
+        .bind(title)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::HistoryUnavailable)
+    }
 }
 fn page(limit: u32) -> Result<i64> {
-    if limit == 0 || limit > MAX_PAGE { return Err(StoreError::InvalidHistory); }
+    if limit == 0 || limit > MAX_PAGE {
+        return Err(StoreError::InvalidHistory);
+    }
     Ok(i64::from(limit))
 }
 impl Instance {
-    pub async fn create_conversation(&mut self, uid: u32, id: &ConversationId, now: u64) -> Result<()> {
+    pub async fn create_conversation(
+        &mut self,
+        uid: u32,
+        id: &ConversationId,
+        now: u64,
+    ) -> Result<()> {
         let rows = sqlx::query(include_str!("../queries/create_conversation.sql"))
-            .bind(i64::from(uid)).bind(id.as_str()).bind(integer(now)?).execute(&self.pool).await?.rows_affected();
-        if rows != 1 { return Err(StoreError::HistoryUnavailable); }
+            .bind(i64::from(uid))
+            .bind(id.as_str())
+            .bind(integer(now)?)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if rows != 1 {
+            return Err(StoreError::HistoryUnavailable);
+        }
         Ok(())
     }
     /// Create a conversation and its initial title atomically.
     pub async fn create_named_conversation(
-        &mut self, uid: u32, chat: &ConversationId, title: &str, now: u64,
+        &mut self,
+        uid: u32,
+        chat: &ConversationId,
+        title: &str,
+        now: u64,
     ) -> Result<()> {
-        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+        if !valid_title(title) {
+            return Err(StoreError::InvalidConversationTitle);
+        }
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(include_str!("../queries/create_conversation.sql"))
-            .bind(i64::from(uid)).bind(chat.as_str()).bind(integer(now)?)
-            .execute(&mut *tx).await?.rows_affected();
-        if rows != 1 { return Err(StoreError::HistoryUnavailable); }
+            .bind(i64::from(uid))
+            .bind(chat.as_str())
+            .bind(integer(now)?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if rows != 1 {
+            return Err(StoreError::HistoryUnavailable);
+        }
         persist_title(&mut tx, uid, chat, title).await?;
         tx.commit().await?;
         Ok(())
     }
-    pub async fn rename_conversation(&mut self, uid: u32, chat: &ConversationId, title: &str) -> Result<()> {
-        if !valid_title(title) { return Err(StoreError::InvalidConversationTitle); }
+    pub async fn rename_conversation(
+        &mut self,
+        uid: u32,
+        chat: &ConversationId,
+        title: &str,
+    ) -> Result<()> {
+        if !valid_title(title) {
+            return Err(StoreError::InvalidConversationTitle);
+        }
         let mut conn = self.pool.acquire().await?;
         persist_title(&mut conn, uid, chat, title).await
     }
     /// An exact retry returns the original sequence without inserting or updating a message.
     /// The caller's clock is used only for the initial write, not to identify a retry.
-    pub async fn append_message(&mut self, uid: u32, chat: &ConversationId, id: &MessageId, role: MessageRole, body: &str, now: u64) -> Result<u64> {
-        if body.is_empty() || body.len() > MAX_MESSAGE_BYTES { return Err(StoreError::InvalidHistory); }
+    pub async fn append_message(
+        &mut self,
+        uid: u32,
+        chat: &ConversationId,
+        id: &MessageId,
+        role: MessageRole,
+        body: &str,
+        now: u64,
+    ) -> Result<u64> {
+        if body.is_empty() || body.len() > MAX_MESSAGE_BYTES {
+            return Err(StoreError::InvalidHistory);
+        }
         let mut tx = self.pool.begin().await?;
-        let appended: Option<i64> = sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
-            .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body).bind(integer(now)?)
-            .fetch_optional(&mut *tx).await?;
+        let appended: Option<i64> =
+            sqlx::query_scalar(include_str!("../queries/append_conversation_message.sql"))
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(id.as_str())
+                .bind(role.as_str())
+                .bind(body)
+                .bind(integer(now)?)
+                .fetch_optional(&mut *tx)
+                .await?;
         let seq = match appended {
             Some(seq) => seq,
             None => sqlx::query_scalar(include_str!("../queries/replay_message_receipt.sql"))
-                .bind(i64::from(uid)).bind(chat.as_str()).bind(id.as_str()).bind(role.as_str()).bind(body)
-                .fetch_optional(&mut *tx).await?.ok_or(StoreError::HistoryUnavailable)?,
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(id.as_str())
+                .bind(role.as_str())
+                .bind(body)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::HistoryUnavailable)?,
         };
         let seq = unsigned(seq)?;
         tx.commit().await?;
         Ok(seq)
     }
-    pub async fn list_conversations(&self, uid: u32, after: Option<&ConversationId>, limit: u32) -> Result<Vec<ConversationSummary>> {
-        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(include_str!("../queries/list_named_conversations.sql"))
-            .bind(i64::from(uid)).bind(after.map_or("", ConversationId::as_str)).bind(page(limit)?).fetch_all(&self.pool).await?;
-        rows.into_iter().map(|(id, created, title)| {
-            if title.as_deref().is_some_and(|text| !valid_title(text)) {
-                return Err(StoreError::Integrity);
-            }
-            Ok(ConversationSummary {
-                id: ConversationId::parse(&id).map_err(|_| StoreError::Integrity)?,
-                created_ms: unsigned(created)?,
-                title,
+    pub async fn list_conversations(
+        &self,
+        uid: u32,
+        after: Option<&ConversationId>,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>> {
+        let rows: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as(include_str!("../queries/list_named_conversations.sql"))
+                .bind(i64::from(uid))
+                .bind(after.map_or("", ConversationId::as_str))
+                .bind(page(limit)?)
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(id, created, title)| {
+                if title.as_deref().is_some_and(|text| !valid_title(text)) {
+                    return Err(StoreError::Integrity);
+                }
+                Ok(ConversationSummary {
+                    id: ConversationId::parse(&id).map_err(|_| StoreError::Integrity)?,
+                    created_ms: unsigned(created)?,
+                    title,
+                })
             })
-        }).collect()
+            .collect()
     }
-    pub async fn read_messages(&self, uid: u32, chat: &ConversationId, after: u64, limit: u32) -> Result<Vec<HistoryMessage>> {
-        let rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(include_str!("../queries/read_conversation_messages.sql"))
-            .bind(i64::from(uid)).bind(chat.as_str()).bind(integer(after)?).bind(page(limit)?).fetch_all(&self.pool).await?;
-        rows.into_iter().map(|(seq, id, role, body, created)| Ok(HistoryMessage {
-            sequence: unsigned(seq)?, id: MessageId::parse(&id).map_err(|_| StoreError::Integrity)?,
-            role: MessageRole::parse(&role)?, body, created_ms: unsigned(created)?,
-        })).collect()
+    pub async fn read_messages(
+        &self,
+        uid: u32,
+        chat: &ConversationId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<HistoryMessage>> {
+        let rows: Vec<(i64, String, String, String, i64)> =
+            sqlx::query_as(include_str!("../queries/read_conversation_messages.sql"))
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .bind(integer(after)?)
+                .bind(page(limit)?)
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(seq, id, role, body, created)| {
+                Ok(HistoryMessage {
+                    sequence: unsigned(seq)?,
+                    id: MessageId::parse(&id).map_err(|_| StoreError::Integrity)?,
+                    role: MessageRole::parse(&role)?,
+                    body,
+                    created_ms: unsigned(created)?,
+                })
+            })
+            .collect()
     }
     /// Explicit whole-chat logical deletion. Tombstone and message removal are one statement.
     /// Not physical erasure, nor a cross-backup tombstone registry.
-    pub async fn delete_conversation(&mut self, uid: u32, id: &ConversationId, now: u64) -> Result<()> {
+    pub async fn delete_conversation(
+        &mut self,
+        uid: u32,
+        id: &ConversationId,
+        now: u64,
+    ) -> Result<()> {
         let rows = sqlx::query(include_str!("../queries/delete_conversation_v7.sql"))
-            .bind(i64::from(uid)).bind(id.as_str()).bind(integer(now)?).execute(&self.pool).await?.rows_affected();
-        if rows != 1 { return Err(StoreError::HistoryUnavailable); }
+            .bind(i64::from(uid))
+            .bind(id.as_str())
+            .bind(integer(now)?)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if rows != 1 {
+            return Err(StoreError::HistoryUnavailable);
+        }
         Ok(())
     }
 }

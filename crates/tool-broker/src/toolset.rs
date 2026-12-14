@@ -18,13 +18,21 @@ pub struct ToolKey {
 }
 
 fn valid_part(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        && value != "." && value != ".."
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && value != "."
+        && value != ".."
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolExposureMode { Off, OnDemand, AlwaysExposed }
+pub enum ToolExposureMode {
+    Off,
+    OnDemand,
+    AlwaysExposed,
+}
 
 /// Supplied and reviewed by the trusted host; server text remains untrusted data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +44,15 @@ pub struct ToolDescriptor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Invalid, Duplicate, Limit, Unavailable, Stale, Clock, Integrity }
+pub enum Error {
+    Invalid,
+    Duplicate,
+    Limit,
+    Unavailable,
+    Stale,
+    Clock,
+    Integrity,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handle {
@@ -67,42 +83,74 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new(scope: Scope) -> Result<Self, Error> {
-        if scope.conversation.is_none() { return Err(Error::Invalid); }
-        Ok(Self { scope, revision: 0, observed_ms: 0, expires_ms: 0, entries: BTreeMap::new() })
+        if scope.conversation.is_none() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            scope,
+            revision: 0,
+            observed_ms: 0,
+            expires_ms: 0,
+            entries: BTreeMap::new(),
+        })
     }
 
-    pub fn revision(&self) -> u64 { self.revision }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 
     fn next_revision(&self) -> Result<u64, Error> {
         self.revision.checked_add(1).ok_or(Error::Limit)
     }
 
     fn observe(&mut self, now_ms: u64) -> Result<(), Error> {
-        if now_ms < self.observed_ms { return Err(Error::Clock); }
+        if now_ms < self.observed_ms {
+            return Err(Error::Clock);
+        }
         self.observed_ms = now_ms;
         Ok(())
     }
 
     fn fresh(&mut self, now_ms: u64) -> Result<(), Error> {
         self.observe(now_ms)?;
-        if now_ms >= self.expires_ms { return Err(Error::Unavailable); }
+        if now_ms >= self.expires_ms {
+            return Err(Error::Unavailable);
+        }
         Ok(())
     }
 
     /// A refresh attempt revokes the old catalog even on invalid input.
     /// No partial replacement and no stale-cache fallback.
-    pub fn replace(&mut self, descriptors: Vec<ToolDescriptor>, now_ms: u64, expires_ms: u64) -> Result<(), Error> {
+    pub fn replace(
+        &mut self,
+        descriptors: Vec<ToolDescriptor>,
+        now_ms: u64,
+        expires_ms: u64,
+    ) -> Result<(), Error> {
         self.disconnect()?;
         self.observe(now_ms)?;
-        if expires_ms <= now_ms { return Err(Error::Invalid); }
-        if descriptors.len() > MAX_ENTRIES { return Err(Error::Limit); }
+        if expires_ms <= now_ms {
+            return Err(Error::Invalid);
+        }
+        if descriptors.len() > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
         let mut next = BTreeMap::new();
         for item in descriptors {
             let key = &item.key;
-            if ![&key.connector, &key.account, &key.name, &key.version].iter().all(|part| valid_part(part))
-                || item.description.trim().is_empty() || item.description.len() > MAX_DESCRIPTION
-                || item.description.chars().any(char::is_control) { return Err(Error::Invalid); }
-            if next.insert(item.key.clone(), (item, ToolExposureMode::Off)).is_some() {
+            if ![&key.connector, &key.account, &key.name, &key.version]
+                .iter()
+                .all(|part| valid_part(part))
+                || item.description.trim().is_empty()
+                || item.description.len() > MAX_DESCRIPTION
+                || item.description.chars().any(char::is_control)
+            {
+                return Err(Error::Invalid);
+            }
+            if next
+                .insert(item.key.clone(), (item, ToolExposureMode::Off))
+                .is_some()
+            {
                 return Err(Error::Duplicate);
             }
         }
@@ -112,7 +160,12 @@ impl ToolRegistry {
     }
 
     /// Trusted host only. Exposure is not authorization to execute.
-    pub fn select(&mut self, key: &ToolKey, mode: ToolExposureMode, now_ms: u64) -> Result<(), Error> {
+    pub fn select(
+        &mut self,
+        key: &ToolKey,
+        mode: ToolExposureMode,
+        now_ms: u64,
+    ) -> Result<(), Error> {
         self.fresh(now_ms)?;
         let revision = self.next_revision()?;
         let entry = self.entries.get_mut(key).ok_or(Error::Unavailable)?;
@@ -131,29 +184,57 @@ impl ToolRegistry {
     }
 
     fn candidate(&self, item: &ToolDescriptor, mode: ToolExposureMode) -> Candidate {
-        Candidate { handle: Handle { scope: self.scope.clone(), revision: self.revision,
-            key: item.key.clone(), schema_sha256: item.schema_sha256, action: item.action }, descriptor: item.clone(), mode }
+        Candidate {
+            handle: Handle {
+                scope: self.scope.clone(),
+                revision: self.revision,
+                key: item.key.clone(),
+                schema_sha256: item.schema_sha256,
+                action: item.action,
+            },
+            descriptor: item.clone(),
+            mode,
+        }
     }
 
     /// Only always-exposed entries, without schema bodies. Host materializes them
     /// separately and measures the final serialized prompt (not this metadata).
     pub fn prompt_entries(&mut self, now_ms: u64) -> Result<Vec<Candidate>, Error> {
         self.fresh(now_ms)?;
-        Ok(self.entries.values().filter(|(_, mode)| *mode == ToolExposureMode::AlwaysExposed)
-            .map(|(item, mode)| self.candidate(item, *mode)).collect())
+        Ok(self
+            .entries
+            .values()
+            .filter(|(_, mode)| *mode == ToolExposureMode::AlwaysExposed)
+            .map(|(item, mode)| self.candidate(item, *mode))
+            .collect())
     }
 
-    pub fn search(&mut self, query: &str, limit: usize, now_ms: u64) -> Result<Vec<Candidate>, Error> {
+    pub fn search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<Vec<Candidate>, Error> {
         self.fresh(now_ms)?;
-        if query.trim().is_empty() || query.len() > MAX_DESCRIPTION || !(1..=MAX_RESULTS).contains(&limit) {
+        if query.trim().is_empty()
+            || query.len() > MAX_DESCRIPTION
+            || !(1..=MAX_RESULTS).contains(&limit)
+        {
             return Err(Error::Invalid);
         }
         let query = query.to_ascii_lowercase();
-        Ok(self.entries.values().filter(|(item, mode)| *mode != ToolExposureMode::Off
-            && (item.key.name.to_ascii_lowercase().contains(&query)
-                || item.key.connector.to_ascii_lowercase().contains(&query)
-                || item.description.to_ascii_lowercase().contains(&query)))
-            .take(limit).map(|(item, mode)| self.candidate(item, *mode)).collect())
+        Ok(self
+            .entries
+            .values()
+            .filter(|(item, mode)| {
+                *mode != ToolExposureMode::Off
+                    && (item.key.name.to_ascii_lowercase().contains(&query)
+                        || item.key.connector.to_ascii_lowercase().contains(&query)
+                        || item.description.to_ascii_lowercase().contains(&query))
+            })
+            .take(limit)
+            .map(|(item, mode)| self.candidate(item, *mode))
+            .collect())
     }
 
     /// Must be rechecked immediately before any future adapter call. This gate
@@ -162,10 +243,17 @@ impl ToolRegistry {
     /// enforce schema, account, environment, approval and sandbox requirements.
     pub fn check_call(&mut self, handle: &Handle, now_ms: u64) -> Result<Action, Error> {
         self.fresh(now_ms)?;
-        if handle.scope != self.scope { return Err(Error::Unavailable); }
+        if handle.scope != self.scope {
+            return Err(Error::Unavailable);
+        }
         let (item, mode) = self.entries.get(&handle.key).ok_or(Error::Unavailable)?;
-        if *mode == ToolExposureMode::Off { return Err(Error::Unavailable); }
-        if handle.revision != self.revision || handle.schema_sha256 != item.schema_sha256 || handle.action != item.action {
+        if *mode == ToolExposureMode::Off {
+            return Err(Error::Unavailable);
+        }
+        if handle.revision != self.revision
+            || handle.schema_sha256 != item.schema_sha256
+            || handle.action != item.action
+        {
             return Err(Error::Stale);
         }
         Ok(item.action)
@@ -173,11 +261,20 @@ impl ToolRegistry {
 
     /// Body must be supplied on demand by the host. A digest verifies bytes,
     /// not safety or authenticity of the schema. No remote reference resolution.
-    pub fn describe<'a>(&mut self, handle: &Handle, schema: &'a str, now_ms: u64) -> Result<&'a str, Error> {
+    pub fn describe<'a>(
+        &mut self,
+        handle: &Handle,
+        schema: &'a str,
+        now_ms: u64,
+    ) -> Result<&'a str, Error> {
         self.check_call(handle, now_ms)?;
-        if schema.is_empty() || schema.len() > MAX_SCHEMA { return Err(Error::Limit); }
+        if schema.is_empty() || schema.len() > MAX_SCHEMA {
+            return Err(Error::Limit);
+        }
         let digest: [u8; 32] = Sha256::digest(schema.as_bytes()).into();
-        if digest != handle.schema_sha256 { return Err(Error::Integrity); }
+        if digest != handle.schema_sha256 {
+            return Err(Error::Integrity);
+        }
         Ok(schema)
     }
 }

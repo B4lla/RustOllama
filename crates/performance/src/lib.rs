@@ -1,8 +1,8 @@
 //! Deterministic, synthetic inputs shared by native UI candidates. Not benchmarks.
 pub mod experiments;
 pub mod planning;
-pub mod transport;
 pub mod traffic;
+pub mod transport;
 
 use std::{
     fs::{self, File},

@@ -44,7 +44,9 @@ pub struct CiphertextReceipt {
 }
 impl CiphertextReceipt {
     pub fn matches_bytes(&self, candidate: &[u8]) -> bool {
-        if self.bytes == 0 || u64::try_from(candidate.len()).ok() != Some(self.bytes) { return false; }
+        if self.bytes == 0 || u64::try_from(candidate.len()).ok() != Some(self.bytes) {
+            return false;
+        }
         let digest: [u8; 32] = Sha256::digest(candidate).into();
         digest == self.sha256
     }
@@ -77,32 +79,58 @@ struct ManifestFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupManifest(ManifestFields);
 impl BackupManifest {
-    pub fn new(sqlite_schema: i64, sqlite_snapshot: CiphertextReceipt, cas: CasInventory) -> Result<Self, ManifestError> {
-        Self::validate(ManifestFields { version: BACKUP_MANIFEST_VERSION, sqlite_schema, sqlite_snapshot, cas })
+    pub fn new(
+        sqlite_schema: i64,
+        sqlite_snapshot: CiphertextReceipt,
+        cas: CasInventory,
+    ) -> Result<Self, ManifestError> {
+        Self::validate(ManifestFields {
+            version: BACKUP_MANIFEST_VERSION,
+            sqlite_schema,
+            sqlite_snapshot,
+            cas,
+        })
     }
     fn validate(fields: ManifestFields) -> Result<Self, ManifestError> {
-        if fields.version != BACKUP_MANIFEST_VERSION { return Err(ManifestError::UnsupportedVersion); }
+        if fields.version != BACKUP_MANIFEST_VERSION {
+            return Err(ManifestError::UnsupportedVersion);
+        }
         // Current source schema only: historical restore compatibility remains open.
-        if fields.sqlite_schema != crate::storage::SCHEMA { return Err(ManifestError::UnsupportedSchema); }
-        if fields.sqlite_snapshot.bytes == 0 { return Err(ManifestError::EmptyPayload); }
+        if fields.sqlite_schema != crate::storage::SCHEMA {
+            return Err(ManifestError::UnsupportedSchema);
+        }
+        if fields.sqlite_snapshot.bytes == 0 {
+            return Err(ManifestError::EmptyPayload);
+        }
         match fields.cas {
             CasInventory::Unknown => return Err(ManifestError::UnknownCas),
-            CasInventory::VerifiedEmpty => {},
+            CasInventory::VerifiedEmpty => {}
             CasInventory::Included(receipt) => {
-                if receipt.bytes == 0 { return Err(ManifestError::EmptyPayload); }
-                fields.sqlite_snapshot.bytes.checked_add(receipt.bytes).ok_or(ManifestError::SizeOverflow)?;
+                if receipt.bytes == 0 {
+                    return Err(ManifestError::EmptyPayload);
+                }
+                fields
+                    .sqlite_snapshot
+                    .bytes
+                    .checked_add(receipt.bytes)
+                    .ok_or(ManifestError::SizeOverflow)?;
             }
         }
         Ok(Self(fields))
     }
     pub fn parse_lab_json(input: &[u8]) -> Result<Self, ManifestError> {
-        if input.len() > MAX_BACKUP_MANIFEST_BYTES { return Err(ManifestError::TooLarge); }
+        if input.len() > MAX_BACKUP_MANIFEST_BYTES {
+            return Err(ManifestError::TooLarge);
+        }
         // Redact serde error text: untrusted keys/values may contain secrets.
         // Serde structs also accept positional arrays. Require object shape first,
         // then decode the original bytes (not Value) so duplicates are rejected.
-        let shape: serde_json::Value = serde_json::from_slice(input).map_err(|_| ManifestError::InvalidEncoding)?;
-        if !shape.is_object() || !shape["sqlite_snapshot"].is_object()
-            || !(shape["cas"].is_string() || shape["cas"]["included"].is_object()) {
+        let shape: serde_json::Value =
+            serde_json::from_slice(input).map_err(|_| ManifestError::InvalidEncoding)?;
+        if !shape.is_object()
+            || !shape["sqlite_snapshot"].is_object()
+            || !(shape["cas"].is_string() || shape["cas"]["included"].is_object())
+        {
             return Err(ManifestError::InvalidEncoding);
         }
         let fields = serde_json::from_slice(input).map_err(|_| ManifestError::InvalidEncoding)?;
@@ -110,12 +138,20 @@ impl BackupManifest {
     }
     pub fn to_lab_json(&self) -> Result<Vec<u8>, ManifestError> {
         let bytes = serde_json::to_vec(&self.0).map_err(|_| ManifestError::InvalidEncoding)?;
-        if bytes.len() > MAX_BACKUP_MANIFEST_BYTES { return Err(ManifestError::TooLarge); }
+        if bytes.len() > MAX_BACKUP_MANIFEST_BYTES {
+            return Err(ManifestError::TooLarge);
+        }
         Ok(bytes)
     }
-    pub fn sqlite_schema(&self) -> i64 { self.0.sqlite_schema }
-    pub fn sqlite_snapshot(&self) -> CiphertextReceipt { self.0.sqlite_snapshot }
-    pub fn cas(&self) -> CasInventory { self.0.cas }
+    pub fn sqlite_schema(&self) -> i64 {
+        self.0.sqlite_schema
+    }
+    pub fn sqlite_snapshot(&self) -> CiphertextReceipt {
+        self.0.sqlite_snapshot
+    }
+    pub fn cas(&self) -> CasInventory {
+        self.0.cas
+    }
     /// Sum of described payloads, excluding manifest, staging and other overhead.
     pub fn described_payload_bytes(&self) -> u64 {
         // Overflow and unknown inventory were rejected during construction.
@@ -125,6 +161,10 @@ impl BackupManifest {
         }
     }
     /// There is deliberately no authorization transition in this laboratory.
-    pub fn backup_authorized(&self) -> bool { false }
-    pub fn restore_authorized(&self) -> bool { false }
+    pub fn backup_authorized(&self) -> bool {
+        false
+    }
+    pub fn restore_authorized(&self) -> bool {
+        false
+    }
 }

@@ -89,8 +89,14 @@ mod tests {
     fn backward_utc_latches_even_if_clock_recovers() -> Result<(), StoreError> {
         let mut clock = ClockGuard::new();
         clock.observe_at(10_000, ms(0))?;
-        assert!(matches!(clock.observe_at(9_999, ms(1)), Err(StoreError::MaintenanceClock)));
-        assert!(matches!(clock.observe_at(12_000, ms(2_000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(9_999, ms(1)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        assert!(matches!(
+            clock.observe_at(12_000, ms(2_000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -98,10 +104,16 @@ mod tests {
     fn forward_jump_or_stalled_wall_is_rejected() -> Result<(), StoreError> {
         let mut clock = ClockGuard::new();
         clock.observe_at(10_000, ms(0))?;
-        assert!(matches!(clock.observe_at(13_001, ms(1_000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(13_001, ms(1_000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         let mut stalled = ClockGuard::new();
         stalled.observe_at(10_000, ms(0))?;
-        assert!(matches!(stalled.observe_at(10_000, ms(2_001)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            stalled.observe_at(10_000, ms(2_001)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -109,7 +121,10 @@ mod tests {
     fn reversed_monotonic_is_rejected() -> Result<(), StoreError> {
         let mut clock = ClockGuard::new();
         clock.observe_at(10_000, ms(1_000))?;
-        assert!(matches!(clock.observe_at(10_001, ms(999)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(10_001, ms(999)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 
@@ -119,7 +134,10 @@ mod tests {
         clock.observe_at(10_000, ms(0))?;
         clock.observe_at(12_000, ms(1_000))?;
         clock.observe_at(14_000, ms(2_000))?;
-        assert!(matches!(clock.observe_at(15_001, ms(3_000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(
+            clock.observe_at(15_001, ms(3_000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 }

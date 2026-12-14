@@ -54,7 +54,9 @@ impl Label {
     pub fn parse(label: &str) -> Result<Self, Error> {
         if label.is_empty()
             || label.len() > MAX_PATH_BYTES
-            || label.chars().any(|c| c.is_control() || matches!(c, '\\' | ':'))
+            || label
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\\' | ':'))
             || label.split('/').any(|p| {
                 p.is_empty() || p == "." || p == ".." || p.ends_with(' ') || p.ends_with('.')
             })
@@ -230,12 +232,18 @@ impl Index {
             return Err(Error::Capacity);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::UnsupportedText)?;
-        if text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+        {
             return Err(Error::UnsupportedText);
         }
         let old = self.sources.get(&label);
         let hash = content_hash(bytes);
-        let reference = SourceRef { label: label.clone(), hash };
+        let reference = SourceRef {
+            label: label.clone(),
+            hash,
+        };
         if old.is_some_and(|s| s.hash == hash && s.text == text) {
             return Ok(reference);
         }
@@ -246,11 +254,19 @@ impl Index {
         if next_bytes > self.limits.index_bytes {
             return Err(Error::Capacity);
         }
-        let remaining_chunks = self.limits.chunks - (self.chunks - old.map_or(0, |s| s.chunks.len()));
+        let remaining_chunks =
+            self.limits.chunks - (self.chunks - old.map_or(0, |s| s.chunks.len()));
         let chunks = split(text, &reference, self.limits, remaining_chunks)?;
         let next_chunks = self.chunks - old.map_or(0, |s| s.chunks.len()) + chunks.len();
         let next_revision = self.revision.checked_add(1).ok_or(Error::Capacity)?;
-        self.sources.insert(label, Source { hash, text: text.to_owned(), chunks });
+        self.sources.insert(
+            label,
+            Source {
+                hash,
+                text: text.to_owned(),
+                chunks,
+            },
+        );
         self.bytes = next_bytes;
         self.chunks = next_chunks;
         self.revision = next_revision;
@@ -269,13 +285,19 @@ impl Index {
     }
 
     /// Validate every exact label+hash grant before exposing any result.
-    fn grants<'a>(&'a self, allowed: &[SourceRef]) -> Result<BTreeMap<&'a Label, &'a Source>, Error> {
+    fn grants<'a>(
+        &'a self,
+        allowed: &[SourceRef],
+    ) -> Result<BTreeMap<&'a Label, &'a Source>, Error> {
         if allowed.len() > self.limits.sources {
             return Err(Error::Capacity);
         }
         let mut sources = BTreeMap::new();
         for grant in allowed {
-            let (label, source) = self.sources.get_key_value(&grant.label).ok_or(Error::Stale)?;
+            let (label, source) = self
+                .sources
+                .get_key_value(&grant.label)
+                .ok_or(Error::Stale)?;
             if source.hash != grant.hash {
                 return Err(Error::Stale);
             }
@@ -298,18 +320,29 @@ impl Index {
     ) -> Result<Selection, Error> {
         self.check(scope, revision)?;
         budget.validate(self.limits)?;
-        if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control) {
+        if query.trim().is_empty()
+            || query.len() > MAX_QUERY_BYTES
+            || query.chars().any(char::is_control)
+        {
             return Err(Error::Invalid);
         }
         let sources = self.grants(allowed)?;
-        let mut selection = Selection { scope: scope.clone(), revision, refs: Vec::new(), bytes: 0, omitted: 0 };
+        let mut selection = Selection {
+            scope: scope.clone(),
+            revision,
+            refs: Vec::new(),
+            bytes: 0,
+            omitted: 0,
+        };
         for source in sources.values() {
             for chunk in &source.chunks {
                 let text = source.text.get(chunk.bytes.clone()).ok_or(Error::Invalid)?;
                 if !text.contains(query) {
                     continue;
                 }
-                if selection.refs.len() >= budget.chunks || text.len() > budget.bytes - selection.bytes {
+                if selection.refs.len() >= budget.chunks
+                    || text.len() > budget.bytes - selection.bytes
+                {
                     selection.omitted += 1;
                     continue;
                 }
@@ -345,19 +378,29 @@ impl Index {
             if source.hash != reference.source.hash {
                 return Err(Error::Stale);
             }
-            let pos = source.chunks.binary_search_by_key(&reference.first_line, |c| c.first_line)
+            let pos = source
+                .chunks
+                .binary_search_by_key(&reference.first_line, |c| c.first_line)
                 .map_err(|_| Error::Stale)?;
             if source.chunks.get(pos) != Some(reference) {
                 return Err(Error::Stale);
             }
-            let text = source.text.get(reference.bytes.clone()).ok_or(Error::Invalid)?;
+            let text = source
+                .text
+                .get(reference.bytes.clone())
+                .ok_or(Error::Invalid)?;
             result.push(Fragment { reference, text });
         }
         Ok(result)
     }
 }
 
-fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize) -> Result<Vec<ChunkRef>, Error> {
+fn split(
+    text: &str,
+    source: &SourceRef,
+    limits: Limits,
+    cap: usize,
+) -> Result<Vec<ChunkRef>, Error> {
     let mut chunks = Vec::new();
     let (mut start, mut end, mut first, mut count) = (0, 0, 1, 0);
     for line in text.split_inclusive('\n') {
@@ -379,10 +422,22 @@ fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize) -> Result<V
     Ok(chunks)
 }
 
-fn push(chunks: &mut Vec<ChunkRef>, source: &SourceRef, bytes: Range<usize>, first: usize, count: usize, cap: usize) -> Result<(), Error> {
+fn push(
+    chunks: &mut Vec<ChunkRef>,
+    source: &SourceRef,
+    bytes: Range<usize>,
+    first: usize,
+    count: usize,
+    cap: usize,
+) -> Result<(), Error> {
     if chunks.len() >= cap {
         return Err(Error::Capacity);
     }
-    chunks.push(ChunkRef { source: source.clone(), first_line: first, last_line: first + count - 1, bytes });
+    chunks.push(ChunkRef {
+        source: source.clone(),
+        first_line: first,
+        last_line: first + count - 1,
+        bytes,
+    });
     Ok(())
 }

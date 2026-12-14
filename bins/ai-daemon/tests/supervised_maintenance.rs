@@ -1,21 +1,35 @@
 //! Real daemon subprocess tests, only disposable private data directories.
 use ai_domain::JobId;
 use ai_persistence::{CheckJobState, Instance, StoreError};
-use std::{error::Error, path::Path, process::{Output, Stdio}, time::Duration};
+use std::{
+    error::Error,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 use tokio::{process::Command, time::timeout};
 
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::{fs, os::unix::fs::PermissionsExt};
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
 }
 async fn daemon(command: &str, dir: &Path) -> Result<Output, Box<dyn Error>> {
-    Ok(timeout(Duration::from_secs(30), Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
-        .arg(command).arg(dir).stdin(Stdio::null()).kill_on_drop(true).output()).await??)
+    Ok(timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg(command)
+            .arg(dir)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??)
 }
 #[tokio::test]
 async fn explicit_supervisor_drains_fixed_queue_without_retrying_terminal_jobs() -> TestResult {
@@ -33,10 +47,25 @@ async fn explicit_supervisor_drains_fixed_queue_without_retrying_terminal_jobs()
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout)?.contains("maintenance completed=2 pending=false"));
     let db = Instance::open(dir.path()).await?;
-    let before = db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?;
+    let before = db
+        .check_job_status(&a)
+        .await?
+        .ok_or(StoreError::Integrity)?;
     assert_eq!(before.state, CheckJobState::Passed);
-    assert_eq!(db.check_job_status(&b).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Passed);
-    assert_eq!(db.check_job_status(&c).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Cancelled);
+    assert_eq!(
+        db.check_job_status(&b)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Passed
+    );
+    assert_eq!(
+        db.check_job_status(&c)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Cancelled
+    );
     db.close().await;
     let output = daemon("lab-supervise-maintenance", dir.path()).await?;
     assert!(output.status.success());
@@ -52,11 +81,27 @@ async fn worker_without_start_and_supervisor_with_busy_lease_do_not_claim() -> T
     let db = Instance::initialize(dir.path()).await?;
     let job = JobId::parse("queued")?;
     db.queue_check_job(&job, 100).await?;
-    assert!(!daemon("lab-supervise-maintenance", dir.path()).await?.status.success());
+    assert!(
+        !daemon("lab-supervise-maintenance", dir.path())
+            .await?
+            .status
+            .success()
+    );
     db.close().await;
-    assert!(!daemon("lab-maintenance-worker", dir.path()).await?.status.success());
+    assert!(
+        !daemon("lab-maintenance-worker", dir.path())
+            .await?
+            .status
+            .success()
+    );
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(
+        db.check_job_status(&job)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
     db.close().await;
     Ok(())
 }
@@ -71,15 +116,35 @@ async fn invalid_start_and_open_pipe_timeout_leave_queue_untouched() -> TestResu
     db.close().await;
     for input in [Some(b'X'), None] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
-            .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
-            .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-        let mut pipe = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control pipe"))?;
-        if let Some(byte) = input { pipe.write_all(&[byte]).await?; }
+            .arg("lab-maintenance-worker")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing control pipe"))?;
+        if let Some(byte) = input {
+            pipe.write_all(&[byte]).await?;
+        }
         // Keep the pipe open: timeout must not require EOF or a blocking read to finish.
-        assert!(!timeout(Duration::from_secs(20), child.wait()).await??.success());
+        assert!(
+            !timeout(Duration::from_secs(20), child.wait())
+                .await??
+                .success()
+        );
         drop(pipe);
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+        assert_eq!(
+            db.check_job_status(&job)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .state,
+            CheckJobState::Queued
+        );
         db.close().await;
     }
     Ok(())
@@ -95,22 +160,54 @@ async fn sigterm_before_start_exits_without_claim_or_recovery() -> TestResult {
     db.queue_check_job(&job, 100).await?;
     db.close().await;
     let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
-        .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
-    let pipe = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control pipe"))?;
-    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("missing stdout"))?;
+        .arg("lab-maintenance-worker")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing control pipe"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdout"))?;
     let mut lines = BufReader::new(stdout).lines();
     let line = timeout(Duration::from_secs(5), lines.next_line()).await??;
-    assert_eq!(line.as_deref(), Some("maintenance worker waiting for start"));
+    assert_eq!(
+        line.as_deref(),
+        Some("maintenance worker waiting for start")
+    );
     // Only the just-spawned test child is targeted, never a PID from a file.
-    let pid = child.id().ok_or_else(|| std::io::Error::other("child exited"))?;
-    assert!(timeout(Duration::from_secs(3), Command::new("/bin/kill").arg("-TERM").arg(pid.to_string()).status()).await??.success());
+    let pid = child
+        .id()
+        .ok_or_else(|| std::io::Error::other("child exited"))?;
+    assert!(
+        timeout(
+            Duration::from_secs(3),
+            Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status()
+        )
+        .await??
+        .success()
+    );
     let status = timeout(Duration::from_secs(5), child.wait()).await??;
     drop(pipe);
     // Non-success is expected, but graceful handling must produce an exit code.
     assert_eq!(status.code(), Some(1));
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(
+        db.check_job_status(&job)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
     db.close().await;
     Ok(())
 }
@@ -124,14 +221,23 @@ async fn offline_inventory_cli_does_not_consume_or_recover_queue() -> TestResult
     db.close().await;
     let summary = daemon("lab-check-job-summary", dir.path()).await?;
     assert!(summary.status.success());
-    assert!(String::from_utf8(summary.stdout)?.contains("queued=1 running=0 passed=0 failed=0 cancelled=0 unknown=0"));
+    assert!(
+        String::from_utf8(summary.stdout)?
+            .contains("queued=1 running=0 passed=0 failed=0 cancelled=0 unknown=0")
+    );
     let listing = daemon("lab-list-check-jobs", dir.path()).await?;
     assert!(listing.status.success());
     let listing = String::from_utf8(listing.stdout)?;
     assert!(listing.contains("job=queued state=queued"));
     assert!(listing.contains("end_of_page=true"));
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(
+        db.check_job_status(&job)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
     db.close().await;
     Ok(())
 }
@@ -146,20 +252,56 @@ async fn prepared_worker_without_run_byte_never_recovers_or_claims() -> TestResu
     db.close().await;
     for run in [Some(b'X'), None] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
-            .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
-            .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-        let mut control = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control"))?;
-        let output = child.stdout.take().ok_or_else(|| std::io::Error::other("missing output"))?;
+            .arg("lab-maintenance-worker")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut control = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing control"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing output"))?;
         let mut lines = BufReader::new(output).lines();
-        assert_eq!(timeout(Duration::from_secs(5), lines.next_line()).await??.as_deref(), Some("maintenance worker waiting for start"));
+        assert_eq!(
+            timeout(Duration::from_secs(5), lines.next_line())
+                .await??
+                .as_deref(),
+            Some("maintenance worker waiting for start")
+        );
         control.write_all(b"S").await?;
-        assert_eq!(timeout(Duration::from_secs(10), lines.next_line()).await??.as_deref(), Some("maintenance worker prepared"));
-        assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
-        if let Some(byte) = run { control.write_all(&[byte]).await?; }
-        assert!(!timeout(Duration::from_secs(20), child.wait()).await??.success());
+        assert_eq!(
+            timeout(Duration::from_secs(10), lines.next_line())
+                .await??
+                .as_deref(),
+            Some("maintenance worker prepared")
+        );
+        assert!(matches!(
+            Instance::open(dir.path()).await,
+            Err(StoreError::Busy)
+        ));
+        if let Some(byte) = run {
+            control.write_all(&[byte]).await?;
+        }
+        assert!(
+            !timeout(Duration::from_secs(20), child.wait())
+                .await??
+                .success()
+        );
         drop(control);
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+        assert_eq!(
+            db.check_job_status(&job)
+                .await?
+                .ok_or(StoreError::Integrity)?
+                .state,
+            CheckJobState::Queued
+        );
         db.close().await;
     }
     Ok(())
@@ -175,9 +317,33 @@ async fn explicit_scheduled_batch_waits_for_near_window_and_never_replays_expire
     let past = JobId::parse("expired")?;
     let near = JobId::parse("near")?;
     let far = JobId::parse("far")?;
-    db.schedule_check_job(&past, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
-    db.schedule_check_job(&near, now, CheckWindow { not_before_ms: now + 2500, expires_ms: now + 60_000 }).await?;
-    db.schedule_check_job(&far, now, CheckWindow { not_before_ms: now + 600_000, expires_ms: now + 660_000 }).await?;
+    db.schedule_check_job(
+        &past,
+        100,
+        CheckWindow {
+            not_before_ms: 200,
+            expires_ms: 300,
+        },
+    )
+    .await?;
+    db.schedule_check_job(
+        &near,
+        now,
+        CheckWindow {
+            not_before_ms: now + 2500,
+            expires_ms: now + 60_000,
+        },
+    )
+    .await?;
+    db.schedule_check_job(
+        &far,
+        now,
+        CheckWindow {
+            not_before_ms: now + 600_000,
+            expires_ms: now + 660_000,
+        },
+    )
+    .await?;
     db.close().await;
     let output = daemon("lab-supervise-scheduled-maintenance", dir.path()).await?;
     assert!(output.status.success());
@@ -185,9 +351,27 @@ async fn explicit_scheduled_batch_waits_for_near_window_and_never_replays_expire
     assert!(output.contains("maintenance completed=1"));
     assert!(output.contains("expired_cancelled=1"));
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.check_job_status(&past).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Cancelled);
-    assert_eq!(db.check_job_status(&near).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Passed);
-    assert_eq!(db.check_job_status(&far).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(
+        db.check_job_status(&past)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Cancelled
+    );
+    assert_eq!(
+        db.check_job_status(&near)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Passed
+    );
+    assert_eq!(
+        db.check_job_status(&far)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
     db.close().await;
     Ok(())
 }
@@ -201,14 +385,33 @@ async fn supervisor_drains_expired_backlog_before_considering_future_window() ->
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     for i in 0..129 {
         let id = JobId::parse(&format!("expired-{i:03}"))?;
-        db.schedule_check_job(&id, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+        db.schedule_check_job(
+            &id,
+            100,
+            CheckWindow {
+                not_before_ms: 200,
+                expires_ms: 300,
+            },
+        )
+        .await?;
     }
     let far = JobId::parse("far")?;
-    db.schedule_check_job(&far, now, CheckWindow { not_before_ms: now + 3_600_000, expires_ms: now + 3_660_000 }).await?;
+    db.schedule_check_job(
+        &far,
+        now,
+        CheckWindow {
+            not_before_ms: now + 3_600_000,
+            expires_ms: now + 3_660_000,
+        },
+    )
+    .await?;
     db.close().await;
     let before = daemon("lab-check-queue", dir.path()).await?;
     assert!(before.status.success());
-    assert!(String::from_utf8(before.stdout)?.contains("queued_total=130 eligible=0 future=1 expired=129 running=0"));
+    assert!(
+        String::from_utf8(before.stdout)?
+            .contains("queued_total=130 eligible=0 future=1 expired=129 running=0")
+    );
     let batch = daemon("lab-supervise-scheduled-maintenance", dir.path()).await?;
     assert!(batch.status.success());
     let stdout = String::from_utf8(batch.stdout)?;
@@ -216,7 +419,13 @@ async fn supervisor_drains_expired_backlog_before_considering_future_window() ->
     assert!(stdout.contains("expired_cancelled=129 expired_remaining=false queued_total=1"));
     let db = Instance::open(dir.path()).await?;
     assert_eq!(db.summarize_check_jobs().await?.cancelled, 129);
-    assert_eq!(db.check_job_status(&far).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(
+        db.check_job_status(&far)
+            .await?
+            .ok_or(StoreError::Integrity)?
+            .state,
+        CheckJobState::Queued
+    );
     db.close().await;
     Ok(())
 }
@@ -227,8 +436,15 @@ async fn expired_only_backlog_drains_multiple_batches_and_cli_is_observational()
     let dir = private_dir()?;
     let db = Instance::initialize(dir.path()).await?;
     for n in 0..129 {
-        db.schedule_check_job(&JobId::parse(&format!("expired-{n:03}"))?, 100,
-            CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+        db.schedule_check_job(
+            &JobId::parse(&format!("expired-{n:03}"))?,
+            100,
+            CheckWindow {
+                not_before_ms: 200,
+                expires_ms: 300,
+            },
+        )
+        .await?;
     }
     db.close().await;
     let view = daemon("lab-check-queue", dir.path()).await?;
@@ -253,8 +469,17 @@ async fn expired_only_backlog_drains_multiple_batches_and_cli_is_observational()
 #[tokio::test]
 async fn recovery_cli_requires_confirmation_and_the_exact_preview() -> TestResult {
     async fn run_recovery(dir: &Path, cmd: &str, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-        Ok(timeout(Duration::from_secs(30), Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
-            .arg(cmd).arg(dir).args(args).stdin(Stdio::null()).kill_on_drop(true).output()).await??)
+        Ok(timeout(
+            Duration::from_secs(30),
+            Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+                .arg(cmd)
+                .arg(dir)
+                .args(args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
     }
     let dir = private_dir()?;
     let mut db = Instance::initialize(dir.path()).await?;
@@ -263,12 +488,21 @@ async fn recovery_cli_requires_confirmation_and_the_exact_preview() -> TestResul
     db.queue_check_job(&job, 100).await?;
     db.queue_check_job(&queued, 100).await?;
     let mut samples = 0;
-    let interrupted = db.run_check_job_guarded(&job, |_| {
-        samples += 1;
-        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
-    }).await;
+    let interrupted = db
+        .run_check_job_guarded(&job, |_| {
+            samples += 1;
+            if samples == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::MaintenanceClock)
+            }
+        })
+        .await;
     assert!(matches!(interrupted, Err(StoreError::MaintenanceClock)));
-    let preview = db.preview_check_recovery(&job).await?.ok_or(StoreError::Integrity)?;
+    let preview = db
+        .preview_check_recovery(&job)
+        .await?
+        .ok_or(StoreError::Integrity)?;
     let started = preview.started_ms.to_string();
     let updated = preview.updated_ms.to_string();
     let sequence = preview.history_seq.to_string();
@@ -280,24 +514,53 @@ async fn recovery_cli_requires_confirmation_and_the_exact_preview() -> TestResul
         "recovery_candidate=true job=interrupted started_ms={started} updated_ms={updated} history_seq={sequence} target=unknown"
     )));
     let cmd = "lab-recover-check-job";
-    let args = ["interrupted", started.as_str(), updated.as_str(), sequence.as_str()];
+    let args = [
+        "interrupted",
+        started.as_str(),
+        updated.as_str(),
+        sequence.as_str(),
+    ];
     assert!(!run_recovery(dir.path(), cmd, &args).await?.status.success());
 
-    let stale = ["interrupted", started.as_str(), "0", sequence.as_str(), "--confirm"];
-    assert!(!run_recovery(dir.path(), cmd, &stale).await?.status.success());
+    let stale = [
+        "interrupted",
+        started.as_str(),
+        "0",
+        sequence.as_str(),
+        "--confirm",
+    ];
+    assert!(
+        !run_recovery(dir.path(), cmd, &stale)
+            .await?
+            .status
+            .success()
+    );
     let exact = [args[0], args[1], args[2], args[3], "--confirm"];
     let result = run_recovery(dir.path(), cmd, &exact).await?;
     assert!(result.status.success());
     let output = String::from_utf8(result.stdout)?;
     assert!(output.contains("job=interrupted state=unknown"));
     assert!(output.contains("history_seq=3 replayed=false"));
-    assert!(!run_recovery(dir.path(), cmd, &exact).await?.status.success());
+    assert!(
+        !run_recovery(dir.path(), cmd, &exact)
+            .await?
+            .status
+            .success()
+    );
     let after = run_recovery(dir.path(), "lab-preview-check-recovery", &["interrupted"]).await?;
     assert!(after.status.success());
-    assert_eq!(String::from_utf8(after.stdout)?.trim(), "recovery_candidate=false");
+    assert_eq!(
+        String::from_utf8(after.stdout)?.trim(),
+        "recovery_candidate=false"
+    );
 
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.check_job_status(&queued).await?.map(|status| status.state), Some(CheckJobState::Queued));
+    assert_eq!(
+        db.check_job_status(&queued)
+            .await?
+            .map(|status| status.state),
+        Some(CheckJobState::Queued)
+    );
     db.close().await;
     Ok(())
 }

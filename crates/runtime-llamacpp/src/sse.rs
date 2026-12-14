@@ -9,7 +9,10 @@ const MAX_STREAM: usize = 16 * 1024 * 1024;
 
 fn invalid() -> io::Error {
     // Never echo model payloads into errors/logs.
-    io::Error::new(io::ErrorKind::InvalidData, "invalid or unsupported chat stream")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid or unsupported chat stream",
+    )
 }
 
 #[derive(Default)]
@@ -24,7 +27,11 @@ pub struct Decoder {
 
 impl Decoder {
     /// Call the consumer synchronously for backpressure, without accumulating the transcript.
-    pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(StreamEvent) -> io::Result<()>) -> io::Result<()> {
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(StreamEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.bytes = self.bytes.checked_add(bytes.len()).ok_or_else(invalid)?;
         if self.bytes > MAX_STREAM {
             return Err(invalid());
@@ -88,7 +95,10 @@ impl Decoder {
         if value.get("error").is_some() {
             return Err(invalid());
         }
-        let choices = value.get("choices").and_then(Value::as_array).ok_or_else(invalid)?;
+        let choices = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .ok_or_else(invalid)?;
         if choices.len() > 1 || (self.finished && !choices.is_empty()) {
             return Err(invalid());
         }
@@ -96,8 +106,14 @@ impl Decoder {
             if choice.get("index").and_then(Value::as_u64) != Some(0) {
                 return Err(invalid());
             }
-            let delta = choice.get("delta").and_then(Value::as_object).ok_or_else(invalid)?;
-            if delta.keys().any(|k| !matches!(k.as_str(), "role" | "content")) {
+            let delta = choice
+                .get("delta")
+                .and_then(Value::as_object)
+                .ok_or_else(invalid)?;
+            if delta
+                .keys()
+                .any(|k| !matches!(k.as_str(), "role" | "content"))
+            {
                 return Err(invalid());
             }
             if let Some(role) = delta.get("role") {
@@ -108,7 +124,9 @@ impl Decoder {
             if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
                 let content = content.as_str().ok_or_else(invalid)?;
                 if !content.is_empty() {
-                    emit(StreamEvent::Text { content: content.to_owned() })?;
+                    emit(StreamEvent::Text {
+                        content: content.to_owned(),
+                    })?;
                 }
             }
             if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
@@ -117,19 +135,27 @@ impl Decoder {
                     return Err(invalid());
                 }
                 self.finished = true;
-                emit(StreamEvent::Finish { reason: reason.to_owned() })?;
+                emit(StreamEvent::Finish {
+                    reason: reason.to_owned(),
+                })?;
             }
         }
         if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
             let usage = usage.as_object().ok_or_else(invalid)?;
             let count = |key| -> io::Result<Option<u64>> {
-                usage.get(key).filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or_else(invalid)).transpose()
+                usage
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().ok_or_else(invalid))
+                    .transpose()
             };
-            emit(StreamEvent::Usage { usage: ReportedUsage {
-                prompt_tokens: count("prompt_tokens")?,
-                completion_tokens: count("completion_tokens")?,
-                total_tokens: count("total_tokens")?,
-            } })?;
+            emit(StreamEvent::Usage {
+                usage: ReportedUsage {
+                    prompt_tokens: count("prompt_tokens")?,
+                    completion_tokens: count("completion_tokens")?,
+                    total_tokens: count("total_tokens")?,
+                },
+            })?;
         } else if choices.is_empty() {
             return Err(invalid());
         }
@@ -140,7 +166,10 @@ impl Decoder {
         if self.done && self.line.is_empty() && !self.has_data {
             Ok(())
         } else {
-            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chat stream"))
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete chat stream",
+            ))
         }
     }
 }

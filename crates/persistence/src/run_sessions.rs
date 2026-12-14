@@ -11,8 +11,12 @@ pub struct RunSessionRef {
 impl Instance {
     /// Unknown, unlinked or foreign run returns no reference. Closed sessions retain history.
     pub async fn run_session(&self, uid: u32, run: &RunId) -> Result<Option<RunSessionRef>> {
-        let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(include_str!("../queries/run_session_ref.sql"))
-            .bind(i64::from(uid)).bind(run.as_str()).fetch_optional(&self.pool).await?;
+        let row: Option<(String, String, Option<String>, Option<String>)> =
+            sqlx::query_as(include_str!("../queries/run_session_ref.sql"))
+                .bind(i64::from(uid))
+                .bind(run.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
         row.map(|(session, conversation, workspace, project)| {
             let project = match (workspace, project) {
                 (None, None) => None,
@@ -24,8 +28,11 @@ impl Instance {
             };
             Ok(RunSessionRef {
                 session: SessionId::parse(&session).map_err(|_| StoreError::Integrity)?,
-                conversation: ConversationId::parse(&conversation).map_err(|_| StoreError::Integrity)?, project,
+                conversation: ConversationId::parse(&conversation)
+                    .map_err(|_| StoreError::Integrity)?,
+                project,
             })
-        }).transpose()
+        })
+        .transpose()
     }
 }
