@@ -133,6 +133,7 @@ dependencies = [
  "ai-node-agent",
  "ai-persistence",
  "ai-provider-gateway",
+ "ai-runtime",
  "ai-runtime-llamacpp",
  "ai-tool-broker",
  "fs2",

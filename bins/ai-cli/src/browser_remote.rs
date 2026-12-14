@@ -167,7 +167,13 @@ mod operator {
     }
 
     fn hex(hash: f::Hash) -> String {
-        hash.iter().map(|b| format!("{b:02x}")).collect()
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(hash.len() * 2);
+        for byte in hash {
+            encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+            encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+        }
+        encoded
     }
 
     fn elapsed(start: Instant) -> u64 {

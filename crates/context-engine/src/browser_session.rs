@@ -54,6 +54,10 @@ impl BrowserContext {
     /// The callback must be a trusted human UI, never an agent/tool response.
     /// A monotonic clock is sampled again after the UI returns, so elapsed
     /// time during a modal review cannot silently extend approval.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the independent human confirmation and clock alongside the reviewed scope and policy inputs"
+    )]
     pub fn review_and_append(
         &mut self,
         browser: &mut Workbench,

@@ -7,7 +7,7 @@ use ai_tool_broker::web_policy::browser::{
     reviewed::workbench::{ContextSelection, Workbench},
 };
 use ai_tool_broker::{Action, Decision, Policy, Rule, Scope};
-use std::{cell::Cell, io};
+use std::{cell::Cell, fmt::Write as _, io};
 
 #[test]
 fn human_review_expiry_and_local_model_binding() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,7 +35,10 @@ fn human_review_expiry_and_local_model_binding() -> Result<(), Box<dyn std::erro
     )?;
     let mut browser = Workbench::new(scope.clone());
     let bytes = b"reviewed text";
-    let hash: String = digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let mut hash = String::with_capacity(64);
+    for byte in digest(bytes) {
+        write!(hash, "{byte:02x}")?;
+    }
     let rev = browser.import_local(&scope, 0, "source.txt", RenderKind::Text, bytes, &hash)?;
     let policy = Policy::new(vec![Rule {
         scope: scope.clone(),

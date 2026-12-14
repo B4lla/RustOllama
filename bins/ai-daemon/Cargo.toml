@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+browser-inference-lab = ["browser-session-lab", "dep:ai-agent-core", "dep:ai-runtime"]
 browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker", "dep:serde_json"]
 rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-transport-host", "ai-runtime-llamacpp/rpc-mtls"]
 credential-marketplace = ["dep:ai-provider-gateway", "ai-persistence/tool-scope"]
@@ -27,11 +28,12 @@ f24-experiments = ["ai-persistence/f24-experiments"]
 ai-context-engine = { path = "../../crates/context-engine", optional = true, features = ["browser-context-lab"] }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 serde_json = { workspace = true, optional = true }
+ai-runtime = { path = "../../crates/runtime", optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
-ai-agent-core = { path = "../../crates/agent-core", optional = true }
+ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["agent-resident-lab"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ai-node-agent = { path = "../node-agent", optional = true }

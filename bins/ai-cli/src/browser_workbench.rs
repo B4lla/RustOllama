@@ -37,17 +37,17 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Tabs,
-    OpenTab,
+    Tabs {},
+    OpenTab {},
     SelectTab {
         tab: u64,
     },
     CloseTab {
         tab: u64,
     },
-    Back,
-    Forward,
-    Reset,
+    Back {},
+    Forward {},
+    Reset {},
     ImportPage {
         path: String,
         sha256: String,
@@ -110,7 +110,7 @@ enum Command {
     OnlineResult {
         index: usize,
     },
-    OnlineReload,
+    OnlineReload {},
     OwnedLocalhost {
         port: u16,
         route: String,
@@ -121,15 +121,15 @@ enum Command {
     ReloadLocalhost {
         sha256: String,
     },
-    DiscoverLocalhost,
-    AccessState,
-    DisableRemote,
-    DisableContext,
+    DiscoverLocalhost {},
+    AccessState {},
+    DisableRemote {},
+    DisableContext {},
     PreviewFrame {
         start: usize,
     },
-    StaticFrame,
-    IsolatedHtmlFrame,
+    StaticFrame {},
+    IsolatedHtmlFrame {},
     ContextAddLines {
         start: usize,
         count: usize,
@@ -137,7 +137,7 @@ enum Command {
     ContextAddFragment {
         index: usize,
     },
-    ContextItems,
+    ContextItems {},
     ContextRemove {
         snapshot: String,
         ids: Vec<String>,
@@ -352,38 +352,38 @@ fn dispatch(
     let next = match request.command {
         ContextAddLines { .. }
         | ContextAddFragment { .. }
-        | ContextItems
+        | ContextItems {}
         | ContextRemove { .. }
         | ContextClear { .. } => {
             return Err(failure("context command requires session host"));
         }
-        DiscoverLocalhost => return transport.discover(root),
-        AccessState => return Ok(transport.access_state()),
-        DisableRemote => {
+        DiscoverLocalhost {} => return transport.discover(root),
+        AccessState {} => return Ok(transport.access_state()),
+        DisableRemote {} => {
             transport.disable_remote();
             return Ok(transport.access_state());
         }
-        DisableContext => {
+        DisableContext {} => {
             model.cancel_context(scope, rev)?;
             transport.disable_context();
             return Ok(transport.access_state());
         }
-        Tabs => return model.tabs_view(scope, rev),
+        Tabs {} => return model.tabs_view(scope, rev),
         PreviewFrame { start } => return model.preview_frame(scope, rev, start),
-        StaticFrame => return model.static_frame(scope, rev),
-        IsolatedHtmlFrame => return model.isolated_html_frame(scope, rev),
+        StaticFrame {} => return model.static_frame(scope, rev),
+        IsolatedHtmlFrame {} => return model.isolated_html_frame(scope, rev),
         Page { start, count } => return model.page(scope, rev, start, count),
         FindSource { query } => return model.find_source(scope, rev, &query),
         Excerpt { start, count } => return model.excerpt(scope, rev, start, count),
         Fragments { query } => return model.fragments(scope, rev, &query),
         Fragment { index } => return model.fragment(scope, rev, index),
         SelectResult { index } => return model.select_result(scope, rev, index),
-        OpenTab => model.open_tab(scope, rev)?,
+        OpenTab {} => model.open_tab(scope, rev)?,
         SelectTab { tab } => model.select_tab(scope, rev, tab)?,
         CloseTab { tab } => model.close_tab(scope, rev, tab)?,
-        Back => model.back(scope, rev)?,
-        Forward => model.forward(scope, rev)?,
-        Reset => model.close(scope, rev)?,
+        Back {} => model.back(scope, rev)?,
+        Forward {} => model.forward(scope, rev)?,
+        Reset {} => model.close(scope, rev)?,
         ImportPage { path, sha256 } => {
             let bytes = checked_file(root, &path, &sha256, MAX_RECEIPT_BYTES)?;
             model.import_page(scope, rev, &bytes, &sha256)?
@@ -462,7 +462,7 @@ fn dispatch(
             let (bytes, hash) = page_receipt(transport, url, "text/html")?;
             model.open_result_page(scope, rev, index, &bytes, &hash)?
         }
-        OnlineReload => {
+        OnlineReload {} => {
             let view = model.view(scope, rev)?;
             let origin = &view["origin"];
             match view["type"].as_str() {
@@ -593,7 +593,7 @@ fn session_dispatch(
             inventory["removed"] = json!(removed);
             return Ok(inventory);
         }
-        Command::ContextItems => {
+        Command::ContextItems {} => {
             let context = context
                 .as_ref()
                 .ok_or_else(|| failure("context not enabled"))?;
@@ -934,7 +934,7 @@ mod tests {
                 dir.path(),
                 Request {
                     revision: 4,
-                    command: Command::OnlineReload
+                    command: Command::OnlineReload {}
                 },
                 &mut offline
             )
