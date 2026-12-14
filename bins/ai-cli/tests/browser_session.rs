@@ -327,7 +327,6 @@ fn reload_rechecks_original_manifest_preserves_tabs_and_stops_on_changed_bytes()
         "unknown_tab"
     );
     assert_eq!(request(reload)?["error"], "reload_failed");
-    drop(request);
     let mut trailing = String::new();
     assert_eq!(output.read_line(&mut trailing)?, 0);
     drop(input);

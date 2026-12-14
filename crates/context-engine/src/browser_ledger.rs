@@ -96,6 +96,10 @@ impl LocalLedger {
 
     /// The host must hold the conversation lease and supply actual activity.
     /// The UI reviews exact source and current ledger snapshot before Ask.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the browser revision, policy revision, lease activity and expiry explicit in the review API"
+    )]
     pub fn preview(
         &self,
         browser: &mut Workbench,
@@ -135,6 +139,10 @@ impl LocalLedger {
     /// Appends real F07 ToolResult metadata and retains the exact approved
     /// bytes locally. A rejected append never modifies ledger or payloads.
     /// Approval is consumed by the F11 gate; failed append requires re-review.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the independent scope, activity and approval inputs explicit when committing reviewed bytes"
+    )]
     pub fn append_browser(
         &mut self,
         browser: &mut Workbench,
