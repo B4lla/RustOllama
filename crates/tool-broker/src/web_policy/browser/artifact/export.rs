@@ -131,6 +131,10 @@ impl Gate {
         self.now = now;
         Ok(())
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the observed source, destination and policy inputs explicit at the authorization boundary"
+    )]
     pub fn authorize(
         &mut self,
         now: u64,
@@ -192,6 +196,10 @@ impl Gate {
     }
     /// Trusted receipt of create-new (never overwrite), exact bytes and
     /// cleanup. Host must enforce destination, OS containment and atomicity.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the independently verified destination, digest and evidence explicit in the receipt API"
+    )]
     pub fn finish(
         &mut self,
         now: u64,

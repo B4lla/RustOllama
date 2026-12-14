@@ -197,6 +197,10 @@ impl Workbench {
     /// The caller must display the reviewed payload/source and issue an
     /// actual Ask approval using Policy::approve. Even Allow is insufficient.
     /// Consumes the staged selection on success or failure; no retry/replay.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the scope, review revision and policy approval explicit at the consumption boundary"
+    )]
     pub fn consume_context(
         &mut self,
         scope: &Scope,

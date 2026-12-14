@@ -248,13 +248,12 @@ fn load(
     p: &RemotePolicy,
     l: &b::Launch,
     now: u64,
-    m: b::Move,
-    url: Option<&str>,
+    navigation: (b::Move, Option<&str>),
     preview: Option<&b::Preview>,
     evidence: u8,
 ) {
     let n = pool
-        .navigate(now, l.tab, m, url, p, preview, P, true)
+        .navigate(now, l.tab, navigation.0, navigation.1, p, preview, P, true)
         .unwrap();
     pool.loaded(
         now,
@@ -294,30 +293,28 @@ fn navigation_history_back_forward_refresh_and_truncate() {
     let p = remote();
     let mut pool = b::Pool::new(scope(), 0).unwrap();
     let l = ready(&mut pool, b::Mode::Remote, 20);
-    load(&mut pool, &p, &l, 3, b::Move::New, Some(URL), None, 10);
+    load(&mut pool, &p, &l, 3, (b::Move::New, Some(URL)), None, 10);
     load(
         &mut pool,
         &p,
         &l,
         4,
-        b::Move::New,
-        Some("https://example.org/b"),
+        (b::Move::New, Some("https://example.org/b")),
         None,
         11,
     );
-    load(&mut pool, &p, &l, 5, b::Move::Back, None, None, 12);
+    load(&mut pool, &p, &l, 5, (b::Move::Back, None), None, 12);
     assert!(pool.views()[0].forward);
     assert_eq!(pool.views()[0].current.as_deref(), Some(URL));
-    load(&mut pool, &p, &l, 6, b::Move::Forward, None, None, 13);
-    load(&mut pool, &p, &l, 7, b::Move::Refresh, None, None, 14);
-    load(&mut pool, &p, &l, 8, b::Move::Back, None, None, 15);
+    load(&mut pool, &p, &l, 6, (b::Move::Forward, None), None, 13);
+    load(&mut pool, &p, &l, 7, (b::Move::Refresh, None), None, 14);
+    load(&mut pool, &p, &l, 8, (b::Move::Back, None), None, 15);
     load(
         &mut pool,
         &p,
         &l,
         9,
-        b::Move::New,
-        Some("https://example.com/c"),
+        (b::Move::New, Some("https://example.com/c")),
         None,
         16,
     );
@@ -328,7 +325,7 @@ fn history_never_bypasses_live_network_policy() {
     let mut p = remote();
     let mut pool = b::Pool::new(scope(), 0).unwrap();
     let l = ready(&mut pool, b::Mode::Remote, 20);
-    load(&mut pool, &p, &l, 3, b::Move::New, Some(URL), None, 10);
+    load(&mut pool, &p, &l, 3, (b::Move::New, Some(URL)), None, 10);
     p.set_enabled(false);
     assert_eq!(
         pool.navigate(4, l.tab, b::Move::Refresh, None, &p, None, P, true),
@@ -384,8 +381,7 @@ fn local_preview_requires_exact_process_and_loopback_origin() {
         &p,
         &l,
         3,
-        b::Move::New,
-        Some("http://127.0.0.1:3000/index"),
+        (b::Move::New, Some("http://127.0.0.1:3000/index")),
         Some(&pr),
         10,
     );
@@ -481,7 +477,7 @@ fn browser_active_revocation_and_retired_host_identity() {
     let mut p = remote();
     let mut pool = b::Pool::new(scope(), 0).unwrap();
     let l = ready(&mut pool, b::Mode::Remote, 20);
-    load(&mut pool, &p, &l, 3, b::Move::New, Some(URL), None, 10);
+    load(&mut pool, &p, &l, 3, (b::Move::New, Some(URL)), None, 10);
     p.set_enabled(false);
     assert_eq!(
         pool.revalidate(4, l.tab, &p, None, P),
