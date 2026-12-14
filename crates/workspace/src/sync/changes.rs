@@ -180,7 +180,7 @@ impl Coordinator {
     }
     pub fn take_due(&mut self, now: u64) -> Result<Option<Ticket>, Error> {
         self.advance(now)?;
-        if !self.due_at().is_some_and(|deadline| now >= deadline) {
+        if self.due_at().is_none_or(|deadline| now < deadline) {
             return Ok(None);
         }
         let id = self.last_ticket.checked_add(1).ok_or(Error::Overflow)?;

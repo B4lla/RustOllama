@@ -2,7 +2,7 @@
 //! Not a watcher or atomic OS snapshot. The host must coordinate writers,
 //! authorize the roots and policy, and publish through the revision journal.
 use super::{
-    Result, SnapshotError, check_bytes,
+    Result, check_bytes,
     overlay::{classify, covered},
 };
 use crate::sync::{self, Delta, Error, File, Hash, Manifest, Path as LogicalPath, Revision, Scope};
@@ -211,7 +211,7 @@ impl Source {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = after.permissions().mode();
                     if mode & 0o7000 != 0 || meta.permissions().mode() != mode {
-                        return Err(SnapshotError::Unsupported);
+                        return Err(super::SnapshotError::Unsupported);
                     }
                     mode & 0o100 != 0
                 };

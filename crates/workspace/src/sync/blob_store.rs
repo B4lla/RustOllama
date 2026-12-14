@@ -44,8 +44,14 @@ type Result<T> = std::result::Result<T, StoreError>;
 fn digest(bytes: &[u8]) -> Hash {
     Sha256::digest(bytes).into()
 }
-fn hex(hash: Hash) -> String {
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+pub(super) fn hex(hash: Hash) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }
 fn hash_name(name: &str) -> bool {
     name.len() == 64

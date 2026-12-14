@@ -180,19 +180,6 @@ impl Plan {
         }
         Ok(())
     }
-    #[cfg(feature = "download-http-lab")]
-    pub(crate) fn etag(&self) -> Option<&str> {
-        self.etag.as_deref()
-    }
-    #[cfg(feature = "download-http-lab")]
-    pub(crate) fn accept_header(&self) -> &'static str {
-        match &self.query {
-            Query::OllamaManifest { .. } => {
-                "application/vnd.docker.distribution.manifest.v2+json, application/json"
-            }
-            _ => "application/json",
-        }
-    }
     /// Fixture/host handoff. Transport adapter calls this with observed
     /// status and ETag. 304 requires matching prior and empty response.
     pub fn accept(

@@ -6,6 +6,7 @@
 mod files;
 pub mod intent;
 mod recovery;
+use super::super::blob_store::hex;
 use super::{Snapshot, SnapshotError, source::Source};
 use crate::{
     Workspace,
@@ -226,9 +227,6 @@ pub fn apply_text_updates(
             error: error.into(),
         }),
     }
-}
-fn hex(hash: Hash) -> String {
-    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Explicit per-file rollback via the original F04 checkpoint. The F04
