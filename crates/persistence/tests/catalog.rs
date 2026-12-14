@@ -5,7 +5,8 @@ use std::error::Error;
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::{fs, os::unix::fs::PermissionsExt};
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     }
@@ -27,10 +28,16 @@ async fn catalog_refs_persist_and_retire_in_dependency_order() -> TestResult {
     db.create_session(42, &session, &chat, 101).await?;
     db.close().await;
     let mut db = Instance::open(dir.path()).await?;
-    let reference = db.session_project(42, &session).await?.ok_or(StoreError::Integrity)?;
+    let reference = db
+        .session_project(42, &session)
+        .await?
+        .ok_or(StoreError::Integrity)?;
     assert_eq!(reference.workspace, workspace);
     assert_eq!(reference.project, project);
-    assert_eq!(db.conversation_project(42, &chat).await?, Some(reference.clone()));
+    assert_eq!(
+        db.conversation_project(42, &chat).await?,
+        Some(reference.clone())
+    );
     assert!(db.session_project(43, &session).await?.is_none());
     assert!(db.retire_project(42, &project).await.is_err());
     assert!(db.retire_workspace(42, &workspace).await.is_err());
@@ -58,7 +65,10 @@ async fn wrong_uid_invalid_page_and_catalog_only_snapshot_block() -> TestResult 
     assert!(db.list_workspaces(43, None, 16).await?.is_empty());
     assert!(db.list_workspaces(42, None, 0).await.is_err());
     assert!(db.list_workspaces(42, None, 17).await.is_err());
-    assert!(matches!(db.backup(&backup.path().join("snapshot.sqlite3")).await, Err(StoreError::HistorySnapshotBlocked)));
+    assert!(matches!(
+        db.backup(&backup.path().join("snapshot.sqlite3")).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
     assert!(!backup.path().join("snapshot.sqlite3").exists());
     db.close().await;
     Ok(())
@@ -66,31 +76,58 @@ async fn wrong_uid_invalid_page_and_catalog_only_snapshot_block() -> TestResult 
 #[tokio::test]
 async fn explicit_v7_upgrade_preserves_unscoped_session() -> TestResult {
     let dir = private_dir()?;
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
-        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).create_if_missing(true),
-    ).await?;
-    for migration in [include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
-        include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
-        include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
-        include_str!("../migrations/0007_conversation_sessions.sql")] {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(dir.path().join("state.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await?;
+    for migration in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_product_policy.sql"),
+        include_str!("../migrations/0003_local_owner.sql"),
+        include_str!("../migrations/0004_replay_grants.sql"),
+        include_str!("../migrations/0005_maintenance_jobs.sql"),
+        include_str!("../migrations/0006_conversation_history.sql"),
+        include_str!("../migrations/0007_conversation_sessions.sql"),
+    ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }
-    sqlx::query("INSERT INTO local_owner VALUES(1,42,'alice')").execute(&pool).await?;
-    sqlx::query("INSERT INTO conversation VALUES('alice','chat',100,NULL)").execute(&pool).await?;
-    sqlx::query("INSERT INTO conversation_session VALUES('alice','session','chat',101,NULL)").execute(&pool).await?;
+    sqlx::query("INSERT INTO local_owner VALUES(1,42,'alice')")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO conversation VALUES('alice','chat',100,NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO conversation_session VALUES('alice','session','chat',101,NULL)")
+        .execute(&pool)
+        .await?;
     sqlx::query("PRAGMA user_version=7").execute(&pool).await?;
     pool.close().await;
-    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(7))));
+    assert!(matches!(
+        Instance::open(dir.path()).await,
+        Err(StoreError::UnsupportedSchema(7))
+    ));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
     assert_eq!(db.status().await?.schema_version, 12);
     assert_eq!(db.list_sessions(42, None, 16).await?.len(), 1);
-    assert!(db.session_project(42, &SessionId::parse("session")?).await?.is_none());
+    assert!(
+        db.session_project(42, &SessionId::parse("session")?)
+            .await?
+            .is_none()
+    );
     let workspace = WorkspaceId::parse("w")?;
     let project = ProjectId::parse("p")?;
     db.create_workspace(42, &workspace).await?;
     db.create_project(42, &project, &workspace).await?;
-    assert!(db.bind_conversation_project(42, &ConversationId::parse("chat")?, &project).await.is_err());
+    assert!(
+        db.bind_conversation_project(42, &ConversationId::parse("chat")?, &project)
+            .await
+            .is_err()
+    );
     db.close().await;
     Ok(())
 }

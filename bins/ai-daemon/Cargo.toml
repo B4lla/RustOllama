@@ -15,25 +15,35 @@ tokio.workspace = true
 ai-agent-core = { path = "../../crates/agent-core", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
-sqlx = { workspace = true, optional = true }
+ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", features = ["rpc-journal"] }
 fs2.workspace = true
-ai-model-store = { path = "../../crates/model-store", optional = true, features = ["encrypted-backup-lab"] }
+tempfile.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+ai-gguf-format = { path = "../../crates/gguf-format" }
+ai-model-store = { path = "../../crates/model-store" }
+ai-agent-core = { path = "../../crates/agent-core" }
+ai-tool-broker = { path = "../../crates/tool-broker" }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
+sqlx = { workspace = true, optional = true }
 keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-rust"] }
 zeroize = { workspace = true, optional = true }
-getrandom = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.
+suspend-time = "=0.1.2"
 ai-model-store = { path = "../../crates/model-store", optional = true, features = ["encrypted-backup-lab"] }
 keyring = { workspace = true, optional = true, features = ["windows-native"] }
 zeroize = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
 [features]
-linux-scheduler-notice-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:ai-tool-broker", "dep:sqlx"]
+linux-scheduler-notice-lab = ["ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:sqlx"]
 scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-operator"]
 windows-cas-backup-lab = ["dep:ai-model-store", "dep:keyring", "dep:zeroize", "dep:getrandom"]
-linux-cas-backup-lab = ["dep:ai-model-store", "dep:keyring", "dep:zeroize", "dep:getrandom"]
+linux-cas-backup-lab = ["ai-model-store/encrypted-backup-lab", "dep:keyring", "dep:zeroize"]
 
 [dev-dependencies]
 tempfile.workspace = true

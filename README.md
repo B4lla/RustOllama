@@ -1,8 +1,8 @@
-# Plataforma de IA local y agentes en Rust
+# RustOllama
 
-**Entrega 0.0.51 · F01 ventanas persistentes de mantenimiento, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Plataforma de inteligencia artificial local, agentes de desarrollo y orquestación de modelos en Rust.**
 
-## Qué se ha hecho
+RustOllama nace para reunir en una aplicación de escritorio nativa el uso de modelos de IA locales, asistentes de programación como Codex y Claude, herramientas de desarrollo y recursos de varios ordenadores. El objetivo es que puedas trabajar con tus proyectos, controlar qué información recibe cada modelo y decidir dónde se ejecuta cada tarea, sin depender exclusivamente de servicios en la nube.
 
 - **ADR-086, F03/F19 laboratorio sin ejecución:** data plane de réplica CAS en node-agent con TLS 1.3 mutuo y SPKI, grants persistentes de un uso, streaming verificado de referencia de modelo/manifest y ACK, sin listener o pairing automático. Ver `docs/evidence/f03-cas-data-plane/closure.md`.
 
@@ -41,77 +41,142 @@
 - **ADR-069, F03 laboratorio sin ejecución:** verificación completa de copia CAS y archivo determinista de tags/linaje/pins/holds/retenidos, exact-scope y revalidación de bytes. No hay activación ni cutover. Ver `docs/evidence/f03-migration-verification/closure.md`.
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
+**Estado:** desarrollo activo · versión del workspace `0.0.52` · licencia Apache-2.0.
 
-- **0.0.50, sin ejecución:** backup y restore adquieren leases cooperativas en ambos directorios; restore prepara el candidato aislado con `VACUUM INTO` y verifica SHA-256, longitud y metadatos de la fuente antes/después, con las conexiones de origen cerradas antes de publicar. No se crea una copia raw adicional. Inicialización/snapshot sincronizan el directorio padre Linux después de la publicación create-only, con error explícito de durabilidad desconocida. Supervisor fijo con handshake S/prepared/R y salida acotada; sin claim ni recuperación antes de R. Ver ADR-052 y `docs/evidence/f01-sealed-publication-handshake/closure.md`. Los directorios de copias pasan a contener `instance.lock`; no eliminarlo mientras otro proceso pueda usarlo. No implica cifrado, autenticación, ni prueba ante corte eléctrico.
+- **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+- **PR-04:** recuperación común de runs y checks, control temporal antes de admitir trabajo y clasificación de claims inciertos sin reejecución. Ver [ADR del guard temporal](docs/adr/054-maintenance-clock-guard.md).
 
-- **0.0.49, sin ejecución:** staging aislado de snapshots, rechazo de sidecars preexistentes, comprobación de propiedad/ancestros/lease en Linux y vista previa 7 diarios/4 semanales mediante `lab-backup-rotation-preview` (JSON fixture por stdin). Sin cifrado, catálogo autenticado, borrado ni rotación real; ver ADR-051 y `docs/evidence/f01-private-storage-rotation/closure.md`.
+> [!IMPORTANT]
+> RustOllama todavía es un proyecto experimental. El repositorio incluye módulos Rust, herramientas CLI y contratos de laboratorio; no ofrece aún una aplicación de escritorio de chat lista para uso diario. Las funcionalidades objetivo descritas abajo no equivalen a integraciones de producto terminadas. No usar datos sensibles en las pruebas.
 
-- **0.0.48, sin ejecución:** recuperación explícita de socket abandonado bajo lease, auditoría de journals durable y señales tempranas compartidas en los modos del daemon. No se habilita producto ni se cierran gates.
-- **0.0.47, sin ejecución:** gate de admisión y leases tipadas integrado en IPC diagnóstico Linux, corrección y ampliación de auditoría terminal de restore, inventario SQLite offline y guard de esquema para snapshots de fixtures. CAS desconocido; sin cifrado ni backup de producto. Tests escritos, no ejecutados.
-- **0.0.46, sin ejecución:** esquema 11, historial durable de mantenimiento, auditoría de trabajos terminales en restauraciones y contrato event-driven A5/D18 consumido por el listener diagnóstico. Tests escritos, no ejecutados. Para una DB de prueba v1–v10, realizar upgrade explícito tras copia offline; el manifiesto lógico de backup acepta esquema actual 11. No hay cierre de fase ni producto validado.
+## ¿Qué problema resuelve?
 
-- `ai-ipc::frame`: framing general u32 BE. F00-R3 añade protobuf de diagnóstico, negociación y transporte UDS Linux con credenciales SO_PEERCRED verificadas en ambas direcciones; Rust sin ejecutar.
+Los modelos locales, los asistentes de código, los editores, las terminales y los servicios externos suelen funcionar como herramientas separadas. RustOllama pretende unificarlos en un entorno donde un agente pueda entender un proyecto, proponer cambios, ejecutar comprobaciones autorizadas y colaborar con otros agentes, manteniendo el control del usuario sobre los archivos, las credenciales, el contexto y los recursos de hardware.
 
-- R2 aprobado íntegro en `RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md`; licencia Apache-2.0 para código propio; distribución privada y Git local. D212+ conservadas. Sin API facturable ni activación externa autorizada.
-- Esquema 3 añade una asociación local Linux explícita y consulta IPC de sólo lectura por propietario. Migración aditiva v1/v2→v3 sin asociar automáticamente a nadie. No hay grants por cliente/run ni soporte Windows.
-- Esquema 2 (conservado): preferencia persistente de autoarranque (por defecto off), inspección `policy`, migración explícita `upgrade`, replay/ACK durable por owner/run/client. No son credenciales. Rust sin compilar.
-- Copias antiguas sin cifrar únicamente como comandos de laboratorio `lab-backup` y `lab-restore`; el backup automático cifrado de producto no está disponible. No usar datos sensibles.
+No pretende ser únicamente un lanzador de modelos ni sustituir por sí solo todos los backends de inferencia. Su propuesta es combinar inferencia, desarrollo asistido y orquestación híbrida mediante una arquitectura modular.
 
-- `ai-domain`, `ai-ipc`, `ai-performance`, `ai-cli` de F00; estado `Interrupted` para recuperación. CLI doctor identifica la fundación del daemon sin afirmar que está ejecutándose.
-- `ai-persistence`: SQLx/SQLite WAL, migración versionada, configuración tipada global/workspace/proyecto/sesión con herencia, transacciones de journal/proyección, replay paginado por run/owner, recuperación de trabajos interrumpidos sin repetir efectos. Copia consistente `VACUUM INTO` y restore no destructivo a una DB nueva.
-- `ai-daemon`: mantenimiento offline y modo foreground original; `serve-ipc` Linux opt-in con `ipc-ping`, `ipc-status` y `ipc-owner-summary`, diagnóstico de esquema/WAL y recuentos del propietario explícitamente vinculado. Lock exclusivo cooperativo por directorio, sin TCP ni runtime. Ctrl+C o 60 s sin conexión detienen el listener de laboratorio. **No es una garantía de instancia única por usuario, ACL Windows o supervisor de tareas.**
-- Nuevas pruebas Rust escritas, comprobaciones SQL ejecutadas independientemente, ADR y registro de decisiones. No se ha compilado Rust.
+## Casos de uso
 
-## Cómo probar
+- **Programación asistida por IA:** analizar un repositorio, escribir código, revisar cambios, ejecutar tests y preparar commits o pull requests con autorización.
+- **IA local y privada:** conversar con modelos compatibles y trabajar con documentación o código sin necesidad de enviar los datos a un proveedor externo cuando se usa un flujo exclusivamente local.
+- **Desarrollo híbrido:** utilizar un modelo local para tareas rutinarias y seleccionar Codex o Claude para tareas que requieran otras capacidades, con cuentas y sesiones diferenciadas.
+- **Homelab y varios equipos:** delegar tareas independientes a nodos disponibles, por ejemplo, ejecutar pruebas en un ordenador secundario mientras el principal trabaja sobre el código.
+- **Experimentación con modelos y hardware:** comparar modelos GGUF, backends, consumo de RAM/VRAM, latencia y rendimiento, y evaluar el uso de CPU, GPU y NPU.
+- **Automatización personal:** programar tareas repetibles, organizar conversaciones por proyecto y recuperar el historial de ejecuciones.
+- **Integración con servicios:** conectar herramientas externas mediante permisos específicos y mantener control sobre qué agentes y conversaciones pueden utilizarlas.
 
-Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+Estos escenarios describen el producto objetivo; los flujos completos todavía requieren integración y validación.
+
+## Funcionalidades
+
+| Área | Capacidades previstas | Estado en el repositorio |
+| --- | --- | --- |
+| Escritorio y chats | Interfaz nativa, varios chats, proyectos, ventanas, historial y preferencias | Persistencia y contratos parciales; UI definitiva pendiente |
+| Inferencia local | Gestión de modelos, streaming, selección de backend, aceleración y control de memoria | Runtime y probe de llama.cpp de laboratorio; inferencia física pendiente de aceptación |
+| Catálogo de modelos | Importación GGUF, metadatos, almacenamiento, compatibilidad y descargas controladas | Importación e inventario de laboratorio; gestor completo pendiente |
+| Developer Workbench | Explorador, editor, terminal, navegador, diffs, ramas, worktrees y PR | Módulos de archivos, terminal y Git; integración visual y efectos seguros pendientes |
+| Agentes | Planificación, herramientas, permisos, cancelación, recuperación y controles anti-loop | Harness y contratos de laboratorio; ejecución integral pendiente |
+| Contexto | Adjuntos de archivos, imágenes y carpetas, selección de contexto, presupuesto de tokens y compactación manual/automática | Motor de contexto y adjuntos parciales; tokenizer real y compactación de proveedores pendientes |
+| Proveedores | Modelos locales, Codex y Claude, varias cuentas, modelos, esfuerzo, sesiones y cuotas | Gateway y contratos de protocolo; autenticación y uso real pendientes |
+| Subagentes | Delegación local/remota, presupuestos, memoria, revisión de resultados y routing híbrido | Contratos de delegación y memoria; orquestación efectiva pendiente |
+| Automatizaciones | Tareas programadas, pausas, historial, notificaciones y ejecución en segundo plano autorizada | Scheduler y mantenimiento fijo de laboratorio; servicio de producto pendiente |
+| Skills, MCP y marketplace | Gestor de skills, instrucciones, comandos, conectores y permisos por conversación | Catálogos y broker parciales; conectores y marketplace completos pendientes |
+| Computación distribuida | Inventario de nodos, telemetría, sincronización de workspace, tests remotos y coordinación segura | Node Agent y contratos de control; comunicación y ejecución remotas de producto pendientes |
+| Aceleración y rendimiento | CUDA, CPU, Intel Arc/iGPU y OpenVINO NPU, benchmarks, planificación y experimentos de inferencia distribuida | Contratos y mediciones de laboratorio; compatibilidad y rendimiento físicos no acreditados |
+| Respuestas interactivas | Tablas, gráficos, diagramas, checklists y preguntas estructuradas | Contratos y proyecciones lógicas; renderer nativo pendiente |
+| Seguridad y privacidad | Almacenamiento local, permisos explícitos, auditoría, vault, backup cifrado y restauración segura | SQLite, journal y guards parciales; seguridad de producto y backups cifrados pendientes |
+
+Consulta [PENDIENTE.md](PENDIENTE.md) para el estado detallado y [VALIDATION.md](VALIDATION.md) para las pruebas realmente realizadas. Los trabajos de otras ramas no se consideran integrados hasta su incorporación.
+
+## ¿Cómo está diseñado?
+
+La arquitectura separa la interfaz, el daemon, el motor de agentes, los runtimes de modelos y los nodos remotos. De esta forma, se busca limitar los procesos residentes, aprovechar el hardware disponible y mantener los efectos externos detrás de controles explícitos.
+
+```mermaid
+flowchart TD
+    UI["Escritorio nativo / CLI"] --> D["Daemon local"]
+    D --> P["SQLite: chats, sesiones y journal"]
+    D --> A["Harness de agentes y motor de contexto"]
+    A --> G["Gateway de modelos y proveedores"]
+    G --> L["Runtime local / llama.cpp"]
+    G --> C["Codex / Claude"]
+    A --> T["Broker de herramientas y permisos"]
+    T --> W["Workspace / Git / Terminal / Skills"]
+    A --> O["Orquestación y scheduler"]
+    O --> N["Node Agent en otros equipos"]
+    N --> H["CPU / GPU / NPU"]
+```
+
+*Diagrama de arquitectura objetivo; no todas las conexiones están operativas actualmente.*
+
+### Componentes técnicos
+
+| Ruta | Responsabilidad |
+| --- | --- |
+| `bins/ai-cli` | CLI de diagnóstico y comandos de laboratorio |
+| `bins/ai-daemon` | Ciclo de vida y servicios locales |
+| `bins/node-agent` | Observación de recursos y base del agente de nodo |
+| `crates/domain`, `crates/ipc`, `crates/persistence` | Contratos, comunicación y almacenamiento SQLite |
+| `crates/runtime`, `crates/runtime-llamacpp`, `crates/gguf-format`, `crates/model-store` | Inferencia y gestión de modelos |
+| `crates/workspace`, `crates/terminal`, `crates/git-inspect`, `crates/tool-broker` | Archivos, ejecución, Git y permisos |
+| `crates/agent-core`, `crates/context-engine`, `crates/provider-gateway` | Agentes, contexto y proveedores |
+| `crates/performance`, `benchmarks/` | Contratos de rendimiento y experimentos |
+| `protocol/`, `docs/`, `scripts/` | Protocolos, decisiones, evidencias y validación |
+
+### Uso de varios ordenadores
+
+El diseño contempla dos estrategias distintas:
+
+1. **Delegación distribuida:** ejecutar agentes o pruebas independientes en otros equipos y devolver resultados al agente principal. Se busca compartir revisiones del workspace sin requerir un push a Git.
+2. **Inferencia distribuida:** experimentar con el reparto de capas de un modelo entre dispositivos. No equivale a sumar automáticamente su VRAM ni garantiza una mejora de velocidad.
+
+La planificación busca tener en cuenta memoria, aceleradores, latencia y ancho de banda. Se prioriza la ejecución local cuando resulte más eficiente. Las conexiones físicas, las reservas y la seguridad entre nodos aún deben validarse.
+
+## Seguridad y control de datos
+
+RustOllama sigue un diseño local-first, con permisos explícitos y separación entre identidad, autorización y ejecución. El objetivo es que el usuario controle los accesos al sistema de archivos, terminal, red, proveedores y conectores; no se deben tratar las instrucciones recibidas de un modelo o herramienta como autorización.
+
+El uso de modelos locales no implica que todos los flujos sean offline: los proveedores y servicios externos pueden recibir los datos necesarios para una operación autorizada. Las suscripciones y cuotas dependen de cada proveedor. No se presupone acceso gratuito a APIs facturables.
+
+Actualmente el IPC de diagnóstico está limitado a Linux y las copias sin cifrar son únicamente de laboratorio. No se garantiza aislamiento de producción, compatibilidad de hardware, vault ni backups cifrados hasta superar sus gates correspondientes.
+
+## Empezar a explorar el repositorio
+
+Requisitos de desarrollo: Git, Rust 1.85.1, compilador C y enlazador. Para Windows x64, MSVC Build Tools con C++ x64 y Windows SDK. En Linux, instalar las herramientas de compilación de la distribución. Python se utiliza para comprobaciones opcionales, no como dependencia del runtime principal.
 
 ```sh
+git clone --branch develop https://github.com/B4lla/RustOllama.git
+cd RustOllama
 rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
-cargo generate-lockfile
-cargo fmt --all
 cargo metadata --locked --format-version 1
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --workspace --release --locked
 cargo run --locked -p ai-cli -- doctor --json
 ```
 
-No se garantiza que esta primera resolución compile: registrar cualquier error y revisar antes de modificar pins. Después, `bash scripts/validate.sh` (Linux) o `./scripts/validate.ps1` (PowerShell). CI rechaza un lockfile ausente o no versionado; no demuestra aún reproducibilidad. Ejecutar `python scripts/validation/sqlite_contract.py` opcionalmente: Python solo valida SQL, no es una dependencia de ejecución.
-
-### Daemon local (Linux, desde raíz)
+Comprobaciones del workspace:
 
 ```sh
-mkdir -m 700 .local-data .local-backups .local-restore
-cargo run --locked -p ai-daemon -- init .local-data
-cargo run --locked -p ai-daemon -- status .local-data
-cargo run --locked -p ai-daemon -- policy .local-data
-cargo run --locked -p ai-daemon -- set-autostart .local-data on
-cargo run --locked -p ai-daemon -- set-autostart .local-data off
-cargo run --locked -p ai-daemon -- lab-backup .local-data .local-backups/snapshot.sqlite3
-cargo run --locked -p ai-daemon -- lab-restore .local-backups/snapshot.sqlite3 .local-restore
-cargo run --locked -p ai-daemon -- status .local-restore
-cargo run --locked -p ai-daemon -- serve .local-data
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
 ```
 
-`serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; R2 ha fijado rutas de producto por plataforma; el CLI sigue usando una ruta explícita de laboratorio. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
+También existen scripts de validación: `bash scripts/validate.sh` (Linux) y `pwsh -NoLogo -NoProfile -File scripts/validate.ps1` (PowerShell). Usar el lockfile versionado; no regenerarlo para ocultar fallos. Estos comandos sirven para explorar y comprobar el código, no para instalar una aplicación de escritorio terminada.
 
-### IPC de diagnóstico Linux (F00-R3/F01-R4)
+## Estado y documentación
 
-Una vez resuelto el lockfile y compilado Rust, usar exclusivamente un directorio temporal local de laboratorio sin datos sensibles. Desde la raíz del proyecto:
+La rama `develop` concentra la integración activa. El workspace contiene implementaciones parciales de las fases F00–F25; la aceptación de producto sigue pendiente. Hay evidencia histórica de compilación, Clippy, pruebas y diagnóstico en Windows x64 y Linux x64/WSL2, pero no acredita automáticamente los cambios posteriores, ni la interfaz, la inferencia física o los proveedores reales.
 
-```sh
-cargo test --locked -p ai-ipc -p ai-daemon
-D=$(mktemp -d /tmp/rust-ai-diag.XXXXXX)
-chmod 700 "$D"
-cargo run --locked -p ai-daemon -- init "$D"
-printf 'Directorio de pruebas: %s\n' "$D"
-# Opcional: asociar un identificador de propietario de fixture, offline.
-cargo run --locked -p ai-daemon -- bind-local-owner "$D" fixture-owner
-cargo run --locked -p ai-daemon -- serve-ipc "$D"
-```
+| Documento | Contenido |
+| --- | --- |
+| [PLAN.md](PLAN.md) | Plan maestro V6, requisitos, arquitectura y criterios de aceptación |
+| [PENDIENTE.md](PENDIENTE.md) | Desarrollo restante y validaciones pendientes por separado |
+| [VALIDATION.md](VALIDATION.md) | Resultados de pruebas y limitaciones |
+| [DECISIONES_PENDIENTES.md](DECISIONES_PENDIENTES.md) | Decisiones abiertas |
+| [README-TECHNICAL.md](README-TECHNICAL.md) | Notas técnicas históricas, comandos de laboratorio y detalle de entregas anteriores |
+| [AGENTS.md](AGENTS.md) | Reglas de desarrollo y seguridad |
 
-En otra terminal, sustituir `DIRECTORIO` por el valor impreso (sin compartirlo):
+## Licencia
 
 ```sh
 cargo run --locked -p ai-daemon -- ipc-ping DIRECTORIO
@@ -683,3 +748,4 @@ F03 CAS general (ADR-066): feature opt-in shared-cas-lab, SQLite independiente, 
 F03 mantenimiento CAS (ADR-067): SQLite lab v2, reservas persistentes y consumo transaccional, planificación de GC 24h sin eliminación, preview semántico de referencias legacy.
 
 F03 recuperación CAS (ADR-068): SQLite lab v3, reparación explícita con hash, cuarentena y protocolo recuperable de huérfanos no registrados. Sin GC automático ni borrado de blobs registrados.
+El código propio se distribuye bajo la licencia [Apache License 2.0](LICENSE). Los modelos, proveedores y componentes de terceros están sujetos a sus licencias y condiciones correspondientes.

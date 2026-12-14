@@ -1,7 +1,17 @@
 #![cfg(target_os = "linux")]
-use ai_ipc::{control::{self, ClientHello, ControlError, Operation, Reply, Request, ResultCode, ServerHello}, linux};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::atomic::{AtomicUsize, Ordering}};
-use tokio::{net::UnixStream, io::AsyncWriteExt};
+use ai_ipc::{
+    control::{
+        self, ClientHello, ControlError, Operation, Reply, Request, ResultCode, ServerHello,
+    },
+    linux,
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio::{io::AsyncWriteExt, net::UnixStream};
 
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir_in("/tmp")?;
@@ -9,15 +19,25 @@ fn private_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 fn pong(op: Operation) -> Reply {
-    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None }
+    Reply {
+        operation: op as i32,
+        code: ResultCode::Ok as i32,
+        schema_version: 0,
+        wal_enabled: false,
+        owner_runs: 0,
+        owner_interrupted: 0,
+        replay: None,
+    }
 }
 
 #[tokio::test]
 async fn authenticated_ping_and_cleanup() -> Result<(), ControlError> {
     let dir = private_dir()?;
     let listener = linux::Listener::bind(dir.path())?;
-    let server = async { linux::session(listener.accept().await?, |op, _| async move { pong(op) }).await };
-    let (server_result, client_result) = tokio::join!(server, linux::request(dir.path(), Operation::Ping));
+    let server =
+        async { linux::session(listener.accept().await?, |op, _| async move { pong(op) }).await };
+    let (server_result, client_result) =
+        tokio::join!(server, linux::request(dir.path(), Operation::Ping));
     server_result?;
     assert_eq!(client_result?.code, ResultCode::Ok as i32);
     drop(listener);
@@ -40,9 +60,24 @@ async fn occupied_path_and_nonprivate_directory_fail_closed() -> Result<(), Cont
 
 async fn rejected_request(dir: &Path) -> Result<(), ControlError> {
     let mut socket = UnixStream::connect(dir.join(linux::SOCKET_NAME)).await?;
-    control::send(&mut socket, &ClientHello { major: 1, minor: 0, capabilities: vec![1] }).await?;
+    control::send(
+        &mut socket,
+        &ClientHello {
+            major: 1,
+            minor: 0,
+            capabilities: vec![1],
+        },
+    )
+    .await?;
     let _: ServerHello = control::receive(&mut socket).await?;
-    control::send(&mut socket, &Request { operation: 2, ..Default::default() }).await?;
+    control::send(
+        &mut socket,
+        &Request {
+            operation: 2,
+            ..Default::default()
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -56,7 +91,8 @@ async fn unnegotiated_operation_never_dispatches() -> Result<(), ControlError> {
         linux::session(listener.accept().await?, |op, _| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             pong(op)
-        }).await
+        })
+        .await
     };
     let (result, sent) = tokio::join!(server, rejected_request(dir.path()));
     sent?;
@@ -75,7 +111,8 @@ async fn truncated_frame_never_dispatches() -> Result<(), ControlError> {
         linux::session(listener.accept().await?, |op, _| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             pong(op)
-        }).await
+        })
+        .await
     };
     let client = async {
         let mut socket = UnixStream::connect(dir.path().join(linux::SOCKET_NAME)).await?;

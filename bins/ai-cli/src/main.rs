@@ -1,3 +1,5 @@
+mod delegation;
+
 use ai_domain::Version;
 use std::{
     env,
@@ -7,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
+const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli lab-watch-delegation [--correlate] (read-only status pipe on stdin)\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
 
 fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
     let protocol = ai_ipc::negotiate(Version::V1, Version::V1).map_err(io::Error::other)?;
@@ -30,10 +32,22 @@ fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
             protocol.minor()
         )
     } else {
-        writeln!(out, "ai-cli {} — F02 laboratory preparation", env!("CARGO_PKG_VERSION"))?;
+        writeln!(
+            out,
+            "ai-cli {} — F02 laboratory preparation",
+            env!("CARGO_PKG_VERSION")
+        )?;
         writeln!(out, "Target: {} / {}", env::consts::OS, env::consts::ARCH)?;
-        writeln!(out, "Local contract: {}.{}", protocol.major(), protocol.minor())?;
-        writeln!(out, "Daemon: foundation only (not probed); inference: standalone lab probe only (unvalidated); hardware: not probed")
+        writeln!(
+            out,
+            "Local contract: {}.{}",
+            protocol.major(),
+            protocol.minor()
+        )?;
+        writeln!(
+            out,
+            "Daemon: foundation only (not probed); inference: standalone lab probe only (unvalidated); hardware: not probed"
+        )
     }
 }
 
@@ -45,10 +59,12 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
             writeln!(out, "ai-cli {}", env!("CARGO_PKG_VERSION"))?
         }
         [command] if command == "doctor" => doctor(&mut out, false)?,
+        [command] if command == "lab-watch-delegation" => delegation::watch_stdin(&mut out, false)?,
+        [command, flag] if command == "lab-watch-delegation" && flag == "--correlate" => {
+            delegation::watch_stdin(&mut out, true)?
+        }
         [command, flag] if command == "doctor" && flag == "--json" => doctor(&mut out, true)?,
-        [command, subcommand, destination]
-            if command == "perf" && subcommand == "fixtures" =>
-        {
+        [command, subcommand, destination] if command == "perf" && subcommand == "fixtures" => {
             ai_performance::generate(Path::new(destination))?;
             writeln!(out, "Synthetic fixtures generated. No measurements taken.")?;
         }

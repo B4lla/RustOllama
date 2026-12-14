@@ -19,20 +19,27 @@ const MAGIC: &[u8; 8] = b"RUSTANC1";
 
 fn valid_collection(path: &str) -> bool {
     path.strip_prefix(COLLECTION_PREFIX).is_some_and(|id| {
-        !id.is_empty() && id.len() <= 160 && id != "session"
+        !id.is_empty()
+            && id.len() <= 160
+            && id != "session"
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 fn valid_target(target: &str, prefix: &str) -> bool {
     target.strip_prefix(prefix).is_some_and(|id| {
-        id.len() == 64 && id.bytes().any(|b| b != b'0')
-            && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        id.len() == 64
+            && id.bytes().any(|b| b != b'0')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 fn opaque(prefix: &str, id: Hash) -> String {
     use std::fmt::Write;
     let mut target = String::from(prefix);
-    for b in id { let _ = write!(&mut target, "{b:02x}"); }
+    for b in id {
+        let _ = write!(&mut target, "{b:02x}");
+    }
     target
 }
 fn attributes(target: &str) -> HashMap<&str, &str> {
@@ -46,37 +53,60 @@ struct Session {
 }
 
 impl Session {
-    fn open(path: &str, label: &'static str, local_collection_verified: bool)
-        -> Result<Self, BackendError> {
+    fn open(
+        path: &str,
+        label: &'static str,
+        local_collection_verified: bool,
+    ) -> Result<Self, BackendError> {
         if !local_collection_verified || !valid_collection(path) {
             return Err(BackendError::Unavailable);
         }
         let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 0)
             .map_err(|_| BackendError::Unavailable)?;
-        let this = Self { service, path: path.into(), label };
+        let this = Self {
+            service,
+            path: path.into(),
+            label,
+        };
         this.collection()?;
         Ok(this)
     }
 
     fn collection(&self) -> Result<Collection<'_>, BackendError> {
-        let collections = self.service.get_all_collections()
+        let collections = self
+            .service
+            .get_all_collections()
             .map_err(|_| BackendError::Unavailable)?;
-        let mut matches = collections.into_iter().filter(|c| c.path.to_string() == self.path);
+        let mut matches = collections
+            .into_iter()
+            .filter(|c| c.path.to_string() == self.path);
         let collection = matches.next().ok_or(BackendError::Unavailable)?;
         if matches.next().is_some()
-            || collection.get_label().map_err(|_| BackendError::Unavailable)? != self.label
-            || collection.is_locked().map_err(|_| BackendError::Unavailable)? {
+            || collection
+                .get_label()
+                .map_err(|_| BackendError::Unavailable)?
+                != self.label
+            || collection
+                .is_locked()
+                .map_err(|_| BackendError::Unavailable)?
+        {
             return Err(BackendError::Unavailable);
         }
         Ok(collection)
     }
 
-    fn item<'a>(collection: &'a Collection<'_>, target: &str)
-        -> Result<Option<Item<'a>>, BackendError> {
-        let mut items = collection.search_items(attributes(target))
-            .map_err(|_| BackendError::Unavailable)?.into_iter();
+    fn item<'a>(
+        collection: &'a Collection<'_>,
+        target: &str,
+    ) -> Result<Option<Item<'a>>, BackendError> {
+        let mut items = collection
+            .search_items(attributes(target))
+            .map_err(|_| BackendError::Unavailable)?
+            .into_iter();
         let item = items.next();
-        if items.next().is_some() { return Err(BackendError::Failed); }
+        if items.next().is_some() {
+            return Err(BackendError::Failed);
+        }
         if let Some(item) = &item {
             Self::verify_item(item, target)?;
         }
@@ -90,7 +120,11 @@ impl Session {
         let attrs = item.get_attributes().map_err(|_| BackendError::Failed)?;
         if attrs.get("application").map(String::as_str) != Some("RustOllama")
             || attrs.get("opaque_target").map(String::as_str) != Some(target)
-            || item.get_secret_content_type().map_err(|_| BackendError::Failed)? != CONTENT_TYPE {
+            || item
+                .get_secret_content_type()
+                .map_err(|_| BackendError::Failed)?
+                != CONTENT_TYPE
+        {
             return Err(BackendError::Failed);
         }
         Ok(())
@@ -98,7 +132,9 @@ impl Session {
 
     fn read(&self, target: &str) -> Result<Option<Secret>, BackendError> {
         let collection = self.collection()?;
-        let Some(item) = Self::item(&collection, target)? else { return Ok(None); };
+        let Some(item) = Self::item(&collection, target)? else {
+            return Ok(None);
+        };
         let secret = Secret(item.get_secret().map_err(|_| BackendError::Failed)?);
         if secret.0.is_empty() || secret.0.len() > MAX_SECRET {
             return Err(BackendError::Failed);
@@ -111,10 +147,21 @@ impl Session {
     }
 
     fn create(&self, target: &str, secret: &[u8]) -> Result<(), BackendError> {
-        if secret.is_empty() || secret.len() > MAX_SECRET { return Err(BackendError::Failed); }
+        if secret.is_empty() || secret.len() > MAX_SECRET {
+            return Err(BackendError::Failed);
+        }
         let collection = self.collection()?;
-        if Self::item(&collection, target)?.is_some() { return Err(BackendError::Failed); }
-        let item = collection.create_item("RustOllama", attributes(target), secret, false, CONTENT_TYPE)
+        if Self::item(&collection, target)?.is_some() {
+            return Err(BackendError::Failed);
+        }
+        let item = collection
+            .create_item(
+                "RustOllama",
+                attributes(target),
+                secret,
+                false,
+                CONTENT_TYPE,
+            )
             .map_err(|_| BackendError::Failed)?;
         Self::verify_item(&item, target)?;
         self.verify_readback(target, secret)
@@ -122,9 +169,17 @@ impl Session {
 
     fn verify_readback(&self, target: &str, expected: &[u8]) -> Result<(), BackendError> {
         let observed = self.read(target)?.ok_or(BackendError::Failed)?;
-        if observed.0.len() != expected.len() { return Err(BackendError::Failed); }
-        let difference = observed.0.iter().zip(expected).fold(0u8, |d, (a, b)| d | (*a ^ *b));
-        if difference != 0 { return Err(BackendError::Failed); }
+        if observed.0.len() != expected.len() {
+            return Err(BackendError::Failed);
+        }
+        let difference = observed
+            .0
+            .iter()
+            .zip(expected)
+            .fold(0u8, |d, (a, b)| d | (*a ^ *b));
+        if difference != 0 {
+            return Err(BackendError::Failed);
+        }
         Ok(())
     }
 
@@ -132,7 +187,9 @@ impl Session {
         let collection = self.collection()?;
         let item = Self::item(&collection, target)?.ok_or(BackendError::NotFound)?;
         item.delete().map_err(|_| BackendError::Failed)?;
-        if self.read(target)?.is_some() { return Err(BackendError::Failed); }
+        if self.read(target)?.is_some() {
+            return Err(BackendError::Failed);
+        }
         Ok(())
     }
 }
@@ -142,11 +199,17 @@ impl Session {
 pub struct LinuxStore(Session);
 impl LinuxStore {
     pub fn open(path: &str, local_collection_verified: bool) -> Result<Self, BackendError> {
-        let this = Self(Session::open(path, "RustOllama", local_collection_verified)?);
+        let this = Self(Session::open(
+            path,
+            "RustOllama",
+            local_collection_verified,
+        )?);
         let mut id = [0; 32];
         getrandom::fill(&mut id).map_err(|_| BackendError::Unavailable)?;
         let target = opaque(VAULT, id);
-        if !valid_target(&target, VAULT) { return Err(BackendError::Failed); }
+        if !valid_target(&target, VAULT) {
+            return Err(BackendError::Failed);
+        }
         let mut secret = Secret(vec![0; 32]);
         getrandom::fill(&mut secret.0).map_err(|_| BackendError::Unavailable)?;
         // Never delete a target on an ambiguous create/readback.
@@ -157,16 +220,22 @@ impl LinuxStore {
 }
 impl OsStore for LinuxStore {
     fn read(&mut self, target: &str) -> Result<Vec<u8>, BackendError> {
-        if !valid_target(target, VAULT) { return Err(BackendError::Failed); }
+        if !valid_target(target, VAULT) {
+            return Err(BackendError::Failed);
+        }
         let mut secret = self.0.read(target)?.ok_or(BackendError::NotFound)?;
         Ok(std::mem::take(&mut secret.0))
     }
     fn write(&mut self, target: &str, secret: &[u8]) -> Result<(), BackendError> {
-        if !valid_target(target, VAULT) { return Err(BackendError::Failed); }
+        if !valid_target(target, VAULT) {
+            return Err(BackendError::Failed);
+        }
         self.0.create(target, secret)
     }
     fn delete(&mut self, target: &str) -> Result<(), BackendError> {
-        if !valid_target(target, VAULT) { return Err(BackendError::Failed); }
+        if !valid_target(target, VAULT) {
+            return Err(BackendError::Failed);
+        }
         self.0.delete(target)
     }
 }
@@ -181,7 +250,10 @@ fn digest_key(key: &anchor::Key) -> Hash {
     let mut h = Sha256::new();
     h.update(b"rustollama.linux.application.anchor.v1");
     h.update(key.installation());
-    h.update([match key.kind() { anchor::Kind::Authority => 1, anchor::Kind::Vault => 2 }]);
+    h.update([match key.kind() {
+        anchor::Kind::Authority => 1,
+        anchor::Kind::Vault => 2,
+    }]);
     let owner = key.owner().as_str().as_bytes();
     h.update((owner.len() as u64).to_be_bytes());
     h.update(owner);
@@ -199,9 +271,15 @@ fn decode(key: Hash, raw: &[u8]) -> Result<anchor::Stamp, anchor::Error> {
     if raw.len() != 80 || &raw[..8] != MAGIC || raw[8..40] != key {
         return Err(anchor::Error::Mismatch);
     }
-    let revision = u64::from_be_bytes(raw[40..48].try_into().map_err(|_| anchor::Error::Mismatch)?);
+    let revision = u64::from_be_bytes(
+        raw[40..48]
+            .try_into()
+            .map_err(|_| anchor::Error::Mismatch)?,
+    );
     let digest: Hash = raw[48..].try_into().map_err(|_| anchor::Error::Mismatch)?;
-    if digest == [0; 32] { return Err(anchor::Error::Mismatch); }
+    if digest == [0; 32] {
+        return Err(anchor::Error::Mismatch);
+    }
     Ok(anchor::Stamp { revision, digest })
 }
 
@@ -215,11 +293,21 @@ pub struct LinuxApplicationAnchor {
     session: Mutex<Session>,
 }
 impl LinuxApplicationAnchor {
-    pub(crate) fn open(owner: OwnerId, installation: Hash, path: &str,
-        boundary_verified: bool) -> Result<Self, anchor::Error> {
-        if installation == [0; 32] || !boundary_verified { return Err(anchor::Error::Invalid); }
-        Ok(Self { owner, installation, session: Mutex::new(
-            Session::open(path, "RustOllama Anchor", true).map_err(witness_error)?),
+    pub(crate) fn open(
+        owner: OwnerId,
+        installation: Hash,
+        path: &str,
+        boundary_verified: bool,
+    ) -> Result<Self, anchor::Error> {
+        if installation == [0; 32] || !boundary_verified {
+            return Err(anchor::Error::Invalid);
+        }
+        Ok(Self {
+            owner,
+            installation,
+            session: Mutex::new(
+                Session::open(path, "RustOllama Anchor", true).map_err(witness_error)?,
+            ),
         })
     }
     fn target(&self, key: &anchor::Key) -> Result<(Hash, String), anchor::Error> {
@@ -229,35 +317,59 @@ impl LinuxApplicationAnchor {
         let digest = digest_key(key);
         Ok((digest, opaque(WITNESS, digest)))
     }
-    fn read_locked(session: &Session, digest: Hash, target: &str)
-        -> Result<Option<anchor::Stamp>, anchor::Error> {
-        session.read(target).map_err(witness_error)?
-            .map(|secret| decode(digest, &secret.0)).transpose()
+    fn read_locked(
+        session: &Session,
+        digest: Hash,
+        target: &str,
+    ) -> Result<Option<anchor::Stamp>, anchor::Error> {
+        session
+            .read(target)
+            .map_err(witness_error)?
+            .map(|secret| decode(digest, &secret.0))
+            .transpose()
     }
 }
 impl anchor::Store for LinuxApplicationAnchor {
     fn read(&self, key: &anchor::Key) -> Result<Option<anchor::Stamp>, anchor::Error> {
         let (digest, target) = self.target(key)?;
-        let session = self.session.lock().map_err(|_| anchor::Error::Unavailable)?;
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| anchor::Error::Unavailable)?;
         Self::read_locked(&session, digest, &target)
     }
-    fn compare_exchange(&self, key: &anchor::Key, expected: Option<anchor::Stamp>,
-        next: anchor::Stamp) -> Result<(), anchor::Error> {
-        if next.digest == [0; 32] || match expected {
-            None => next.revision != 0,
-            Some(old) => old.revision.checked_add(1) != Some(next.revision),
-        } { return Err(anchor::Error::Invalid); }
+    fn compare_exchange(
+        &self,
+        key: &anchor::Key,
+        expected: Option<anchor::Stamp>,
+        next: anchor::Stamp,
+    ) -> Result<(), anchor::Error> {
+        if next.digest == [0; 32]
+            || match expected {
+                None => next.revision != 0,
+                Some(old) => old.revision.checked_add(1) != Some(next.revision),
+            }
+        {
+            return Err(anchor::Error::Invalid);
+        }
         let (digest, target) = self.target(key)?;
-        let session = self.session.lock().map_err(|_| anchor::Error::Unavailable)?;
-        if Self::read_locked(&session, digest, &target)? != expected { return Err(anchor::Error::Conflict); }
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| anchor::Error::Unavailable)?;
+        if Self::read_locked(&session, digest, &target)? != expected {
+            return Err(anchor::Error::Conflict);
+        }
         let raw = encode(digest, next);
         if expected.is_none() {
             session.create(&target, &raw).map_err(witness_error)?;
         } else {
             let collection = session.collection().map_err(witness_error)?;
-            let item = Session::item(&collection, &target).map_err(witness_error)?
+            let item = Session::item(&collection, &target)
+                .map_err(witness_error)?
                 .ok_or(anchor::Error::Mismatch)?;
-            item.set_secret(&raw, CONTENT_TYPE).map_err(|_| anchor::Error::Mismatch)?;
+            item.set_secret(&raw, CONTENT_TYPE)
+                .map_err(|_| anchor::Error::Mismatch)?;
         }
         if Self::read_locked(&session, digest, &target)? != Some(next) {
             return Err(anchor::Error::Mismatch);
@@ -271,11 +383,17 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_alias_session_and_unscoped_targets() {
-        for path in ["default", "/org/freedesktop/secrets/aliases/default",
-            "/org/freedesktop/secrets/collection/session", "/org/freedesktop/secrets/collection/a/b"] {
+        for path in [
+            "default",
+            "/org/freedesktop/secrets/aliases/default",
+            "/org/freedesktop/secrets/collection/session",
+            "/org/freedesktop/secrets/collection/a/b",
+        ] {
             assert!(!valid_collection(path));
         }
-        assert!(valid_collection("/org/freedesktop/secrets/collection/rustollama"));
+        assert!(valid_collection(
+            "/org/freedesktop/secrets/collection/rustollama"
+        ));
         assert!(valid_target(&opaque(VAULT, [1; 32]), VAULT));
         assert!(!valid_target(&opaque(WITNESS, [1; 32]), VAULT));
         assert!(!valid_target(&opaque(VAULT, [0; 32]), VAULT));
@@ -287,7 +405,10 @@ mod tests {
             .unwrap_or_else(|_| panic!("fixture key"));
         let v = anchor::Key::new([1; 32], owner, anchor::Kind::Vault)
             .unwrap_or_else(|_| panic!("fixture key"));
-        let stamp = anchor::Stamp { revision: 1, digest: [3; 32] };
+        let stamp = anchor::Stamp {
+            revision: 1,
+            digest: [3; 32],
+        };
         let raw = encode(digest_key(&a), stamp);
         assert_eq!(decode(digest_key(&a), &raw), Ok(stamp));
         assert!(decode(digest_key(&v), &raw).is_err());

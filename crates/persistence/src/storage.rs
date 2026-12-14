@@ -1,8 +1,16 @@
 use crate::{Result, StoreError};
 use fs2::FileExt;
-use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
-use std::{fs::{self, File, OpenOptions}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use sha2::{Digest, Sha256};
+use sqlx::{
+    SqliteConnection, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 pub(crate) const SCHEMA: i64 = 12;
 const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
@@ -21,14 +29,20 @@ const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
 /// prevents cooperating processes from racing; it is NOT user authentication.
-struct Lease { _file: File }
+struct Lease {
+    _file: File,
+}
 
 fn reject_link(meta: &fs::Metadata) -> Result<()> {
-    if meta.file_type().is_symlink() { return Err(StoreError::UnsafePath); }
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::UnsafePath);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { return Err(StoreError::UnsafePath); }
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(StoreError::UnsafePath);
+        }
     }
     Ok(())
 }
@@ -45,7 +59,10 @@ fn local_uid() -> Result<u32> {
 fn check_linux_directory(path: &Path, uid: u32) -> Result<()> {
     use std::{os::unix::fs::MetadataExt, path::Component};
     let absolute = std::path::absolute(path)?;
-    if absolute.components().any(|part| matches!(part, Component::ParentDir)) {
+    if absolute
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
         return Err(StoreError::UnsafePath);
     }
     let final_meta = fs::symlink_metadata(&absolute)?;
@@ -57,8 +74,10 @@ fn check_linux_directory(path: &Path, uid: u32) -> Result<()> {
     for ancestor in absolute.ancestors() {
         let meta = fs::symlink_metadata(ancestor)?;
         let root_sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0)
-            || (meta.mode() & 0o022 != 0 && !root_sticky) {
+        if !meta.is_dir()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !root_sticky)
+        {
             return Err(StoreError::UnsafePath);
         }
     }
@@ -79,11 +98,15 @@ fn check_linux_regular(meta: &fs::Metadata, uid: u32) -> Result<()> {
 fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     reject_link(&meta)?;
-    if !meta.is_dir() { return Err(StoreError::UnsafePath); }
+    if !meta.is_dir() {
+        return Err(StoreError::UnsafePath);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 { return Err(StoreError::UnsafePath); }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StoreError::UnsafePath);
+        }
     }
     #[cfg(target_os = "linux")]
     check_linux_directory(path, local_uid()?)?;
@@ -103,11 +126,15 @@ fn regular_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             reject_link(&meta)?;
-            if !meta.is_file() { return Err(StoreError::UnsafePath); }
+            if !meta.is_file() {
+                return Err(StoreError::UnsafePath);
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 { return Err(StoreError::UnsafePath); }
+                if meta.nlink() != 1 {
+                    return Err(StoreError::UnsafePath);
+                }
             }
             #[cfg(target_os = "linux")]
             check_linux_regular(&meta, local_uid()?)?;
@@ -124,7 +151,10 @@ fn lease(dir: &Path) -> Result<Lease> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     let file = options.open(&path)?;
     #[cfg(target_os = "linux")]
     {
@@ -140,7 +170,9 @@ fn lease(dir: &Path) -> Result<Lease> {
     }
     match FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Lease { _file: file }),
-        Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(StoreError::Busy),
+        Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(StoreError::Busy)
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -158,7 +190,7 @@ fn require_no_companions(path: &Path) -> Result<()> {
         name.push(suffix);
         match fs::symlink_metadata(PathBuf::from(name)) {
             Ok(_) => return Err(StoreError::UnsafePath),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -177,46 +209,64 @@ struct SourceStamp {
 }
 fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
     reject_link(meta)?;
-    if !meta.is_file() { return Err(StoreError::UnsafePath); }
+    if !meta.is_file() {
+        return Err(StoreError::UnsafePath);
+    }
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(unix)]
-    if meta.nlink() != 1 { return Err(StoreError::UnsafePath); }
+    if meta.nlink() != 1 {
+        return Err(StoreError::UnsafePath);
+    }
     #[cfg(target_os = "linux")]
     check_linux_regular(meta, local_uid()?)?;
     Ok(SourceStamp {
-        len: meta.len(), modified: meta.modified()?,
+        len: meta.len(),
+        modified: meta.modified()?,
         #[cfg(unix)]
         identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
     })
 }
 #[derive(Debug, PartialEq, Eq)]
-struct SourceSeal { stamp: SourceStamp, digest: [u8; 32] }
+struct SourceSeal {
+    stamp: SourceStamp,
+    digest: [u8; 32],
+}
 fn seal_source(path: &Path) -> Result<SourceSeal> {
     require_no_companions(path)?;
     let before = source_stamp(&fs::symlink_metadata(path)?)?;
     let mut file = File::open(path)?;
-    if source_stamp(&file.metadata()?)? != before { return Err(StoreError::SourceChanged); }
+    if source_stamp(&file.metadata()?)? != before {
+        return Err(StoreError::SourceChanged);
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut remaining = before.len;
     while remaining > 0 {
         let chunk = remaining.min(buffer.len() as u64) as usize;
         let read = file.read(&mut buffer[..chunk])?;
-        if read == 0 { return Err(StoreError::SourceChanged); }
+        if read == 0 {
+            return Err(StoreError::SourceChanged);
+        }
         hasher.update(&buffer[..read]);
         remaining -= read as u64;
     }
     if file.read(&mut buffer[..1])? != 0
         || source_stamp(&file.metadata()?)? != before
-        || source_stamp(&fs::symlink_metadata(path)?)? != before {
+        || source_stamp(&fs::symlink_metadata(path)?)? != before
+    {
         return Err(StoreError::SourceChanged);
     }
     require_no_companions(path)?;
-    Ok(SourceSeal { stamp: before, digest: hasher.finalize().into() })
+    Ok(SourceSeal {
+        stamp: before,
+        digest: hasher.finalize().into(),
+    })
 }
 fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
-    if &seal_source(path)? != expected { return Err(StoreError::SourceChanged); }
+    if &seal_source(path)? != expected {
+        return Err(StoreError::SourceChanged);
+    }
     Ok(())
 }
 
@@ -224,7 +274,8 @@ fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
 /// or report that the operation was rolled back if the directory sync fails.
 fn sync_published_parent(parent: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    File::open(parent).and_then(|directory| directory.sync_all())
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
         .map_err(StoreError::PublicationDurabilityUnknown)?;
     #[cfg(not(target_os = "linux"))]
     let _ = parent; // No directory durability guarantee on other platforms.
@@ -232,7 +283,9 @@ fn sync_published_parent(parent: &Path) -> Result<()> {
 }
 
 fn ensure_new_db(dir: &Path) -> Result<()> {
-    if validate_db_files(dir)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    if validate_db_files(dir)? {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         if regular_if_exists(&dir.join(format!("{DATABASE}{suffix}")))? {
             return Err(StoreError::Integrity);
@@ -241,20 +294,38 @@ fn ensure_new_db(dir: &Path) -> Result<()> {
     Ok(())
 }
 async fn connect(path: &Path, read_only: bool) -> Result<SqlitePool> {
-    let mut options = SqliteConnectOptions::new().filename(path).read_only(read_only)
-        .create_if_missing(false).foreign_keys(true).busy_timeout(Duration::from_secs(5));
+    let mut options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(read_only)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
     if !read_only {
-        options = options.journal_mode(SqliteJournalMode::Wal).synchronous(SqliteSynchronous::Full);
+        options = options
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full);
     }
-    Ok(SqlitePoolOptions::new().max_connections(1).min_connections(0)
-        .connect_with(options).await?)
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .connect_with(options)
+        .await?)
 }
 async fn schema_version(pool: &SqlitePool) -> Result<i64> {
-    Ok(sqlx::query_scalar("PRAGMA user_version").fetch_one(pool).await?)
+    Ok(sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?)
 }
 async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
-    let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version").fetch_one(&mut *conn).await?;
-    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !matches!(
+        version,
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | SCHEMA
+    ) {
+        return Err(StoreError::UnsupportedSchema(version));
+    }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -265,97 +336,179 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         sqlx::query(query).execute(&mut *conn).await?;
     }
     if version >= 2 {
-        let values: Vec<(i64, i64)> = sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2").fetch_all(&mut *conn).await?;
-        if !matches!(values.as_slice(), [(1, 0)] | [(1, 1)]) { return Err(StoreError::Integrity); }
-        sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0").execute(&mut *conn).await?;
+        let values: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2")
+                .fetch_all(&mut *conn)
+                .await?;
+        if !matches!(values.as_slice(), [(1, 0)] | [(1, 1)]) {
+            return Err(StoreError::Integrity);
+        }
+        sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
     }
     if version >= 3 {
-        let rows: Vec<(i64, i64, String)> = sqlx::query_as("SELECT singleton,linux_uid,owner_id FROM local_owner LIMIT 2").fetch_all(&mut *conn).await?;
+        let rows: Vec<(i64, i64, String)> =
+            sqlx::query_as("SELECT singleton,linux_uid,owner_id FROM local_owner LIMIT 2")
+                .fetch_all(&mut *conn)
+                .await?;
         match rows.as_slice() {
-            [] => {},
-            [(1, uid, owner)] if u32::try_from(*uid).is_ok() && ai_domain::OwnerId::parse(owner).is_ok() => {},
+            [] => {}
+            [(1, uid, owner)]
+                if u32::try_from(*uid).is_ok() && ai_domain::OwnerId::parse(owner).is_ok() => {}
             _ => return Err(StoreError::Integrity),
         }
     }
     if version >= 4 {
-        sqlx::query("SELECT owner_id,run_id,client_id,revoked FROM replay_grant LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT owner_id,run_id,client_id,revoked FROM replay_grant LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
     }
     if version >= 5 {
         sqlx::query("SELECT job_id,kind,state,created_ms,updated_ms,started_ms FROM maintenance_job LIMIT 0").execute(&mut *conn).await?;
-        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_job WHERE state='running'").fetch_one(&mut *conn).await?;
-        if active > 1 { return Err(StoreError::Integrity); }
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM maintenance_job WHERE state='running'")
+                .fetch_one(&mut *conn)
+                .await?;
+        if active > 1 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 6 {
-        sqlx::query("SELECT owner_id,conversation_id,created_ms,deleted_ms FROM conversation LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query(
+            "SELECT owner_id,conversation_id,created_ms,deleted_ms FROM conversation LIMIT 0",
+        )
+        .execute(&mut *conn)
+        .await?;
         sqlx::query("SELECT owner_id,conversation_id,seq,message_id,role,body,created_ms FROM conversation_message LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 7 {
         sqlx::query("SELECT owner_id,session_id,conversation_id,created_ms,closed_ms FROM conversation_session LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 8 {
-        for query in ["SELECT owner_id,workspace_id,retired FROM owner_workspace LIMIT 0", "SELECT owner_id,project_id,workspace_id,retired FROM owner_project LIMIT 0", "SELECT owner_id,conversation_id,project_id FROM conversation_project LIMIT 0"] {
+        for query in [
+            "SELECT owner_id,workspace_id,retired FROM owner_workspace LIMIT 0",
+            "SELECT owner_id,project_id,workspace_id,retired FROM owner_project LIMIT 0",
+            "SELECT owner_id,conversation_id,project_id FROM conversation_project LIMIT 0",
+        ] {
             sqlx::query(query).execute(&mut *conn).await?;
         }
     }
     if version >= 9 {
-        sqlx::query("SELECT owner_id,run_id,session_id FROM run_session LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT owner_id,run_id,session_id FROM run_session LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
     }
     if version >= 10 {
-        sqlx::query("SELECT owner_id,scope_kind,scope_id,key,value FROM owner_preference LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT owner_id,scope_kind,scope_id,key,value FROM owner_preference LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("SELECT owner_id,kind,id,workspace_id,project_id,live FROM owner_preference_scope LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 11 {
         sqlx::query("SELECT job_id,seq,source,state,recorded_ms,started_ms FROM maintenance_history LIMIT 0").execute(&mut *conn).await?;
-        sqlx::query("SELECT job_id FROM maintenance_history_invalid LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT job_id FROM maintenance_history_invalid LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
         let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('maintenance_job_insert_guard','maintenance_job_record_insert','maintenance_job_transition_guard','maintenance_job_record_update','maintenance_job_delete_guard','maintenance_history_update_guard','maintenance_history_delete_guard')").fetch_one(&mut *conn).await?;
-        if guards != 7 { return Err(StoreError::Integrity); }
+        if guards != 7 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 12 {
-        sqlx::query("SELECT job_id,not_before_ms,expires_ms FROM maintenance_window LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT job_id,not_before_ms,expires_ms FROM maintenance_window LIMIT 0")
+            .execute(&mut *conn)
+            .await?;
         let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('maintenance_window_birth','maintenance_window_no_update','maintenance_window_no_delete','maintenance_window_claim_guard')").fetch_one(&mut *conn).await?;
-        if guards != 4 { return Err(StoreError::Integrity); }
+        if guards != 4 {
+            return Err(StoreError::Integrity);
+        }
     }
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
     verify_schema_on(conn).await?;
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *conn)
+        .await?;
     // Bound diagnostic output: only the first integrity error is needed.
-    let message: String = sqlx::query_scalar("PRAGMA integrity_check(1)").fetch_one(&mut *conn).await?;
-    if message != "ok" { return Err(StoreError::Integrity); }
-    if sqlx::query("PRAGMA foreign_key_check").fetch_optional(&mut *conn).await?.is_some() {
+    let message: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
+        .fetch_one(&mut *conn)
+        .await?;
+    if message != "ok" {
+        return Err(StoreError::Integrity);
+    }
+    if sqlx::query("PRAGMA foreign_key_check")
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some()
+    {
         return Err(StoreError::Integrity);
     }
     let bad: i64 = sqlx::query_scalar(include_str!("../queries/journal_integrity.sql"))
-        .fetch_one(&mut *conn).await?;
-    if bad != 0 { return Err(StoreError::Integrity); }
+        .fetch_one(&mut *conn)
+        .await?;
+    if bad != 0 {
+        return Err(StoreError::Integrity);
+    }
     if version >= 6 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/history_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/history_integrity.sql"))
+            .fetch_one(&mut *conn)
+            .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 7 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/session_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/session_integrity.sql"))
+            .fetch_one(&mut *conn)
+            .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 8 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/catalog_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/catalog_integrity.sql"))
+            .fetch_one(&mut *conn)
+            .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 9 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql"))
+            .fetch_one(&mut *conn)
+            .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 10 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 =
+            sqlx::query_scalar(include_str!("../queries/owner_preference_integrity.sql"))
+                .fetch_one(&mut *conn)
+                .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 11 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_history_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 =
+            sqlx::query_scalar(include_str!("../queries/maintenance_history_integrity.sql"))
+                .fetch_one(&mut *conn)
+                .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     if version >= 12 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_window_integrity.sql")).fetch_one(&mut *conn).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 =
+            sqlx::query_scalar(include_str!("../queries/maintenance_window_integrity.sql"))
+                .fetch_one(&mut *conn)
+                .await?;
+        if bad != 0 {
+            return Err(StoreError::Integrity);
+        }
     }
     Ok(())
 }
@@ -369,8 +522,12 @@ pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
 }
 async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
-    if version != 0 { return Err(StoreError::UnsupportedSchema(version)); }
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version != 0 {
+        return Err(StoreError::UnsupportedSchema(version));
+    }
     sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
@@ -383,7 +540,9 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=12")
+        .execute(&mut *tx)
+        .await?;
     integrity_on(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -415,29 +574,49 @@ impl Instance {
         private_staging(staging.path())?;
         let staged = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
         let staged_path: &Path = staged.as_ref();
-        let options = SqliteConnectOptions::new().filename(staged_path)
-            .create_if_missing(false).foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+        let options = SqliteConnectOptions::new()
+            .filename(staged_path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Delete)
+            .synchronous(SqliteSynchronous::Full);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
         let result = initialize_schema(&pool).await;
         pool.close().await;
         result?;
         // DELETE mode must leave a self-contained database. Never publish if
         // a journal or other unexpected entry remains in the private staging dir.
         let entries = fs::read_dir(staging.path())?.collect::<io::Result<Vec<_>>>()?;
-        if entries.len() != 1 { return Err(StoreError::Integrity); }
-        OpenOptions::new().read(true).write(true).open(staged_path)?.sync_all()?;
-        staged.persist_noclobber(&path).map_err(|error| error.error)?;
+        if entries.len() != 1 {
+            return Err(StoreError::Integrity);
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(staged_path)?
+            .sync_all()?;
+        staged
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)?;
         sync_published_parent(dir)?;
         // If opening WAL fails after publication, the valid database remains;
         // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self {
+            pool,
+            _lease: lease,
+            directory: dir.to_owned(),
+        })
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
-        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        if !validate_db_files(dir)? {
+            return Err(StoreError::MissingDatabase);
+        }
         // Inspect schema in read-only mode first, so an unsupported version is not
         // converted to WAL before it is rejected.
         let path = dir.join(DATABASE);
@@ -445,69 +624,118 @@ impl Instance {
         let checked = async {
             verify_schema(&readonly).await?;
             let version = schema_version(&readonly).await?;
-            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            if version != SCHEMA {
+                return Err(StoreError::UnsupportedSchema(version));
+            }
             Ok::<(), StoreError>(())
-        }.await;
+        }
+        .await;
         readonly.close().await;
         checked?;
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self {
+            pool,
+            _lease: lease,
+            directory: dir.to_owned(),
+        })
     }
     /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
         let _lease = lease(dir)?;
-        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        if !validate_db_files(dir)? {
+            return Err(StoreError::MissingDatabase);
+        }
         let path = dir.join(DATABASE);
         let readonly = connect(&path, true).await?;
         let checked = async {
             integrity(&readonly).await?;
             schema_version(&readonly).await
-        }.await;
+        }
+        .await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1..=11) {
+            return Err(StoreError::UnsupportedSchema(version));
+        }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
-            let actual: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
-            if actual != version { return Err(StoreError::UnsupportedSchema(actual)); }
+            let actual: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *tx)
+                .await?;
+            if actual != version {
+                return Err(StoreError::UnsupportedSchema(actual));
+            }
             if actual == 1 {
                 sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
             }
-            if actual < 3 { sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?; }
-            if actual < 4 { sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?; }
-            if actual < 5 { sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?; }
-            if actual < 6 { sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?; }
-            if actual < 7 { sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?; }
-            if actual < 8 { sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?; }
-            if actual < 9 { sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?; }
-            if actual < 10 { sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?; }
-            if actual < 11 { sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?; }
+            if actual < 3 {
+                sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
+            }
+            if actual < 4 {
+                sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
+            }
+            if actual < 5 {
+                sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?;
+            }
+            if actual < 6 {
+                sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?;
+            }
+            if actual < 7 {
+                sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?;
+            }
+            if actual < 8 {
+                sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?;
+            }
+            if actual < 9 {
+                sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
+            }
+            if actual < 10 {
+                sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
+            }
+            if actual < 11 {
+                sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
+            }
             sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=12")
+                .execute(&mut *tx)
+                .await?;
             // Run all semantic checks against the uncommitted schema on the
             // SAME connection; on failure the transaction rolls back DDL/version.
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok(())
-        }.await;
+        }
+        .await;
         pool.close().await;
         result
     }
     pub async fn status(&self) -> Result<Status> {
-        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&self.pool).await?;
-        let counts: (i64, i64) = sqlx::query_as("SELECT count(*), count(CASE WHEN state='interrupted' THEN 1 END) FROM run")
-            .fetch_one(&self.pool).await?;
-        Ok(Status { schema_version: schema_version(&self.pool).await?, wal_enabled: mode.eq_ignore_ascii_case("wal"), run_count: counts.0, interrupted_count: counts.1 })
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.pool)
+            .await?;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(CASE WHEN state='interrupted' THEN 1 END) FROM run",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Status {
+            schema_version: schema_version(&self.pool).await?,
+            wal_enabled: mode.eq_ignore_ascii_case("wal"),
+            run_count: counts.0,
+            interrupted_count: counts.1,
+        })
     }
     /// Offline diagnostic: acquire the directory lease and inspect the existing
     /// database read-only. Never repairs data or converts its journal mode.
     /// SQLite may still access WAL/SHM and the lease file may be created.
     pub async fn check(dir: &Path) -> Result<()> {
         let _lease = lease(dir)?;
-        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        if !validate_db_files(dir)? {
+            return Err(StoreError::MissingDatabase);
+        }
         let pool = connect(&dir.join(DATABASE), true).await?;
         let result = integrity(&pool).await;
         pool.close().await;
@@ -517,16 +745,21 @@ impl Instance {
     /// lease. Does not create a snapshot or discover the separate CAS.
     pub async fn backup_preflight(dir: &Path) -> Result<crate::BackupPreflight> {
         let _lease = lease(dir)?;
-        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        if !validate_db_files(dir)? {
+            return Err(StoreError::MissingDatabase);
+        }
         let pool = connect(&dir.join(DATABASE), true).await?;
         let result = async {
             let mut tx = pool.begin().await?;
-            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *tx)
+                .await?;
             let report = crate::backup_inventory::inventory(&mut tx, version).await?;
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(report)
-        }.await;
+        }
+        .await;
         pool.close().await;
         result
     }
@@ -542,26 +775,37 @@ impl Instance {
         // Use the same nonblocking lease in the destination directory: a
         // restore or another cooperating writer cannot race publication.
         let _destination_lease = lease(parent)?;
-        prepare_snapshot(&self.pool, destination, false).await?.publish(destination)
+        prepare_snapshot(&self.pool, destination, false)
+            .await?
+            .publish(destination)
     }
-    pub async fn close(self) { self.pool.close().await; }
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
 }
 
 /// Keep the fixture guard and schema inventory together; do not snapshot
 /// unknown schema extensions that may contain arbitrary user content.
 async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
     crate::backup_inventory::verify_inventory(&mut tx, version).await?;
     for (since, query) in [
         (6, include_str!("../queries/history_snapshot_blocked.sql")),
         (8, include_str!("../queries/catalog_snapshot_blocked.sql")),
-        (10, include_str!("../queries/owner_preference_snapshot_blocked.sql")),
+        (
+            10,
+            include_str!("../queries/owner_preference_snapshot_blocked.sql"),
+        ),
         (12, "SELECT EXISTS(SELECT 1 FROM maintenance_window)"),
     ] {
         if version >= since {
             let blocked: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
-            if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
+            if blocked != 0 {
+                return Err(StoreError::HistorySnapshotBlocked);
+            }
         }
     }
     tx.commit().await?;
@@ -578,34 +822,54 @@ impl PreparedSnapshot {
         let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
         private_directory(parent)?;
         require_no_companions(destination)?;
-        self.temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+        self.temporary
+            .persist_noclobber(destination)
+            .map_err(|error| error.error)?;
         sync_published_parent(parent)
     }
 }
 
-async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<PreparedSnapshot> {
+async fn prepare_snapshot(
+    pool: &SqlitePool,
+    destination: &Path,
+    revoke_grants: bool,
+) -> Result<PreparedSnapshot> {
     fixture_snapshot_guard(pool).await?;
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
-    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    if regular_if_exists(destination)? {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+    }
     require_no_companions(destination)?;
     // Keep SQLite's temporary main file and any rollback/WAL companions inside
     // a dedicated directory. RAII cleanup owns only this newly created staging
     // directory, never files adjacent to the final backup name.
-    let staging = tempfile::Builder::new().prefix(".snapshot-").tempdir_in(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".snapshot-")
+        .tempdir_in(parent)?;
     private_staging(staging.path())?;
     let temporary = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
     let path: &Path = temporary.as_ref();
     let name = path.to_str().ok_or(StoreError::UnsafePath)?;
     // The target is an empty temporary file. VACUUM INTO produces a transactionally
     // consistent snapshot including committed WAL data. Do not copy DB/WAL separately.
-    sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(name)
+        .execute(pool)
+        .await?;
     // Restoring an old snapshot must not silently reactivate grants or pending work.
     // Modify only the unpublished temporary copy, with rollback journal mode.
     if revoke_grants {
-        let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
-            .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
-        let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Delete)
+            .synchronous(SqliteSynchronous::Full);
+        let restored = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
         let result = async {
             fixture_snapshot_guard(&restored).await?;
             integrity(&restored).await?;
@@ -648,7 +912,8 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
         fixture_snapshot_guard(&check).await?;
         integrity(&check).await?;
         Ok::<(), StoreError>(())
-    }.await;
+    }
+    .await;
     check.close().await;
     result?;
     // All SQLite pools are closed before publication. A surviving companion
@@ -658,9 +923,18 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
     if entries.next().transpose()?.is_none() || entries.next().transpose()?.is_some() {
         return Err(StoreError::Integrity);
     }
-    if !regular_if_exists(path)? { return Err(StoreError::Integrity); }
-    OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
-    Ok(PreparedSnapshot { temporary, _staging: staging })
+    if !regular_if_exists(path)? {
+        return Err(StoreError::Integrity);
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(PreparedSnapshot {
+        temporary,
+        _staging: staging,
+    })
 }
 
 /// Restore only into an empty, private, leased directory; never replace a DB.
@@ -674,14 +948,17 @@ pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
         return Err(StoreError::UnsafePath);
     }
     let _source_lease = lease(source_parent)?;
-    if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
+    if !regular_if_exists(source)? {
+        return Err(StoreError::MissingDatabase);
+    }
     let seal = seal_source(source)?;
     let source_pool = connect(source, true).await?;
     let destination = dir.join(DATABASE);
     let result = async {
         integrity(&source_pool).await?;
         prepare_snapshot(&source_pool, &destination, true).await
-    }.await;
+    }
+    .await;
     source_pool.close().await;
     let prepared = result?;
     // Verify the source again only after SQLite has released its handles.
@@ -703,7 +980,10 @@ mod seal_tests {
         let seal = seal_source(&path)?;
         verify_source(&path, &seal)?;
         fs::write(&path, b"two")?;
-        assert!(matches!(verify_source(&path, &seal), Err(StoreError::SourceChanged)));
+        assert!(matches!(
+            verify_source(&path, &seal),
+            Err(StoreError::SourceChanged)
+        ));
         fs::write(dir.path().join("fixture-wal"), b"")?;
         assert!(matches!(seal_source(&path), Err(StoreError::UnsafePath)));
         Ok(())

@@ -32,7 +32,10 @@ pub fn parse_meminfo(text: &str) -> Option<Memory> {
     if visible_bytes == 0 || available_bytes > visible_bytes {
         return None;
     }
-    Some(Memory { visible_bytes, available_bytes })
+    Some(Memory {
+        visible_bytes,
+        available_bytes,
+    })
 }
 
 pub fn parse_limit(text: &str) -> Option<Limit> {
@@ -79,7 +82,10 @@ pub enum MemoryPool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcceleratorKind { Gpu, Npu }
+pub enum AcceleratorKind {
+    Gpu,
+    Npu,
+}
 
 /// Descriptors are supplied by a future trusted OS adapter, not by peers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +101,15 @@ pub struct Accelerator {
 pub fn dedicated_bytes(devices: &[Accelerator]) -> Option<u64> {
     let mut total = 0u64;
     for (index, device) in devices.iter().enumerate() {
-        if device.stable_id.is_empty() || devices[..index].iter().any(|d| d.stable_id == device.stable_id) {
+        if device.stable_id.is_empty()
+            || devices[..index]
+                .iter()
+                .any(|d| d.stable_id == device.stable_id)
+        {
             return None;
         }
         match device.pool {
-            MemoryPool::HostShared => {},
+            MemoryPool::HostShared => {}
             MemoryPool::Unknown => return None,
             MemoryPool::Dedicated => total = total.checked_add(device.reported_bytes?)?,
         }
@@ -125,7 +135,10 @@ pub struct Inventory {
 
 pub fn local_inventory() -> Inventory {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let (avx2, fma) = (Some(std::is_x86_feature_detected!("avx2")), Some(std::is_x86_feature_detected!("fma")));
+    let (avx2, fma) = (
+        Some(std::is_x86_feature_detected!("avx2")),
+        Some(std::is_x86_feature_detected!("fma")),
+    );
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let (avx2, fma) = (None, None);
     #[cfg(target_os = "linux")]
@@ -137,21 +150,34 @@ pub fn local_inventory() -> Inventory {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         logical_parallelism: std::thread::available_parallelism().ok().map(|n| n.get()),
-        avx2, fma, kernel_memory, cgroup_v2_memory,
-        accelerator_inventory: None, backend_validation: None, reservable_bytes: None,
+        avx2,
+        fma,
+        kernel_memory,
+        cgroup_v2_memory,
+        accelerator_inventory: None,
+        backend_validation: None,
+        reservable_bytes: None,
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::{fs::File, io::Read, path::{Component, Path}};
+    use std::{
+        fs::File,
+        io::Read,
+        path::{Component, Path},
+    };
     const CAP: u64 = 256 * 1024;
     const ROOT: &str = "/sys/fs/cgroup";
 
     fn read(path: impl AsRef<Path>) -> Option<String> {
         let mut value = String::new();
-        File::open(path).ok()?.take(CAP + 1).read_to_string(&mut value).ok()?;
+        File::open(path)
+            .ok()?
+            .take(CAP + 1)
+            .read_to_string(&mut value)
+            .ok()?;
         (value.len() as u64 <= CAP).then_some(value)
     }
 
@@ -164,38 +190,64 @@ mod linux {
             let (left, right) = line.split_once(" - ")?;
             let fields: Vec<_> = left.split_whitespace().collect();
             if fields.get(4) == Some(&ROOT) {
-                if fields.get(3) != Some(&"/") || right.split_whitespace().next() != Some("cgroup2") {
+                if fields.get(3) != Some(&"/") || right.split_whitespace().next() != Some("cgroup2")
+                {
                     return None;
                 }
                 found += 1;
             }
         }
-        if found != 1 { return None; }
+        if found != 1 {
+            return None;
+        }
         let membership = read("/proc/self/cgroup")?;
-        let mut groups = membership.lines().filter_map(|line| line.strip_prefix("0::"));
+        let mut groups = membership
+            .lines()
+            .filter_map(|line| line.strip_prefix("0::"));
         let raw = groups.next()?;
-        if groups.next().is_some() || !raw.starts_with('/') || raw.contains('\\') || raw.split('/').any(|p| p == "." || p == "..") {
+        if groups.next().is_some()
+            || !raw.starts_with('/')
+            || raw.contains('\\')
+            || raw.split('/').any(|p| p == "." || p == "..")
+        {
             return None;
         }
         let relative = Path::new(raw).strip_prefix("/").ok()?;
-        if relative.components().any(|c| !matches!(c, Component::Normal(_))) { return None; }
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return None;
+        }
         let root = Path::new(ROOT);
         let mut levels = Vec::new();
         let group = root.join(relative);
         for path in group.ancestors() {
-            if !path.starts_with(root) { break; }
+            if !path.starts_with(root) {
+                break;
+            }
             // Some real root cgroups lack memory controller files: fail closed.
             let cap = parse_limit(&read(path.join("memory.max"))?)?;
-            let current = read(path.join("memory.current"))?.trim().parse::<u64>().ok()?;
+            let current = read(path.join("memory.current"))?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
             levels.push((cap, current));
-            if path == root { break; }
+            if path == root {
+                break;
+            }
         }
         // Detect membership changes during the read; not an atomic snapshot.
-        if read("/proc/self/cgroup")? != membership || read("/proc/self/mountinfo")? != mounts { return None; }
+        if read("/proc/self/cgroup")? != membership || read("/proc/self/mountinfo")? != mounts {
+            return None;
+        }
         cgroup_memory(&levels)
     }
 
     pub(super) fn observe() -> (Option<Memory>, Option<CgroupMemory>) {
-        (read("/proc/meminfo").and_then(|s| parse_meminfo(&s)), visible_cgroup())
+        (
+            read("/proc/meminfo").and_then(|s| parse_meminfo(&s)),
+            visible_cgroup(),
+        )
     }
 }
