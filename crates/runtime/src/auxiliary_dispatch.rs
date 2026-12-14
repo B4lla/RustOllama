@@ -58,7 +58,7 @@ impl<'a> Ticket<'a> {
 
     /// An explicit stop remains a cancellation even if later cleanup evidence
     /// describes a runtime failure. Never permit a fallback for this reason.
-    #[cfg(any(feature = "native-probe-lab", test))]
+    #[cfg(feature = "native-probe-lab")]
     pub(crate) fn cancelled(self) -> Result<(), Error> {
         self.pool
             .cancel_attempt(self.launch.fence, self.claimed_at)?;

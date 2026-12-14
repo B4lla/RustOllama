@@ -1,7 +1,7 @@
 //! Explicit Streamable HTTP MCP 2025 handshake profile. No automatic
 //! downgrade, GET SSE, reconnection, server requests or tool invocation.
 use crate::{
-    Action, Request, Scope,
+    Action, Request,
     connectors::ConnectorManager,
     mcp_discovery::{self, Snapshot, Target},
 };
