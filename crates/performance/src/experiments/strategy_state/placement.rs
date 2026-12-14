@@ -242,16 +242,21 @@ fn add(demands: &mut BTreeMap<u64, Demand>, d: Demand) -> Result<(), Error> {
     Ok(())
 }
 
+pub struct Inventory<'a> {
+    pub devices: &'a [Device],
+    pub pools: &'a [Pool],
+}
+
 pub fn prepare(
     binding: Binding,
-    devices: &[Device],
-    pools: &[Pool],
+    inventory: Inventory<'_>,
     topology: Topology,
     review: ReservationReview,
     now: u64,
     max_age: u64,
     authority: &mut impl Authority,
 ) -> Result<Placement, Error> {
+    let Inventory { devices, pools } = inventory;
     let key = binding.key;
     if ![
         key.scope,
@@ -644,7 +649,18 @@ mod tests {
     #[test]
     fn hybrid_aggregates_shared_ram_and_live_ledger_still_enforces_capacity() -> Result<(), Error> {
         let (b, r, d, p) = fixture(Kind::HybridPlacement);
-        let plan = prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true))?;
+        let plan = prepare(
+            b,
+            Inventory {
+                devices: &d,
+                pools: &p,
+            },
+            hybrid(),
+            r,
+            100,
+            30,
+            &mut Auth(true),
+        )?;
         assert_eq!(
             plan.demands(),
             &[Demand {
@@ -692,31 +708,86 @@ mod tests {
             segments[1].first_layer = 3;
         }
         assert!(matches!(
-            prepare(b, &d, &p, t, r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                t,
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::Drift)
         ));
         p[0].budget = 150;
         assert!(matches!(
-            prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                hybrid(),
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::Budget)
         ));
         p.push(Pool { id: 2, ..p[0] });
         assert!(matches!(
-            prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                hybrid(),
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::Duplicate)
         ));
     }
     #[test]
     fn tensor_accepts_exact_reviewed_collective_and_rejects_stale_links() -> Result<(), Error> {
         let (b, r, d, p) = fixture(Kind::Tensor);
-        let plan = prepare(b, &d, &p, tensor(), r, 100, 30, &mut Auth(true))?;
+        let plan = prepare(
+            b,
+            Inventory {
+                devices: &d,
+                pools: &p,
+            },
+            tensor(),
+            r,
+            100,
+            30,
+            &mut Auth(true),
+        )?;
         assert_eq!(plan.demands().len(), 1);
         let mut t = tensor();
         if let Topology::Tensor { links, .. } = &mut t {
             links[0].observed_at = 80;
         }
         assert!(matches!(
-            prepare(b, &d, &p, t, r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                t,
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::WrongState)
         ));
         Ok(())
@@ -738,7 +809,18 @@ mod tests {
             policy.min_measured_bps = 800_000_000;
         }
         assert!(matches!(
-            prepare(b, &d, &p, t, r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                t,
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::TargetTopology)
         ));
     }
@@ -750,7 +832,18 @@ mod tests {
             shards[1].rank = 0;
         }
         assert!(matches!(
-            prepare(b, &d, &p, t, r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                t,
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::Drift)
         ));
         let mut t = tensor();
@@ -758,26 +851,70 @@ mod tests {
             links.clear();
         }
         assert!(matches!(
-            prepare(b, &d, &p, t, r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                t,
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::TargetTopology)
         ));
     }
     #[test]
     fn revocation_expiry_and_different_plan_cannot_yield_reservation() -> Result<(), Error> {
         let (b, mut r, d, p) = fixture(Kind::HybridPlacement);
-        let plan = prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true))?;
+        let plan = prepare(
+            b,
+            Inventory {
+                devices: &d,
+                pools: &p,
+            },
+            hybrid(),
+            r,
+            100,
+            30,
+            &mut Auth(true),
+        )?;
         assert!(matches!(
             plan.into_reservation(101, &mut Auth(false)),
             Err(Error::Unconfirmed)
         ));
-        let plan = prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true))?;
+        let plan = prepare(
+            b,
+            Inventory {
+                devices: &d,
+                pools: &p,
+            },
+            hybrid(),
+            r,
+            100,
+            30,
+            &mut Auth(true),
+        )?;
         assert!(matches!(
             plan.into_reservation(115, &mut Auth(true)),
             Err(Error::WrongState)
         ));
         r.plan = [99; 32];
         assert!(matches!(
-            prepare(b, &d, &p, hybrid(), r, 100, 30, &mut Auth(true)),
+            prepare(
+                b,
+                Inventory {
+                    devices: &d,
+                    pools: &p
+                },
+                hybrid(),
+                r,
+                100,
+                30,
+                &mut Auth(true)
+            ),
             Err(Error::Drift)
         ));
         Ok(())

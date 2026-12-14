@@ -725,8 +725,19 @@ fn rows_filter_scope_and_do_not_mix_capacity_with_speed() -> Result<(), String> 
     )
     .map_err(|e| format!("{e:?}"))?;
     let entries = reg.entries().map_err(|e| format!("{e:?}"))?;
-    let rows =
-        i::rows(entries, &c, &s, m.key.scope, 100, 20, 0, 10).map_err(|e| format!("{e:?}"))?;
+    let rows = i::rows(
+        entries,
+        &c,
+        &s,
+        m.key.scope,
+        100,
+        20,
+        i::Page {
+            offset: 0,
+            limit: 10,
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
     assert!(matches!(
         rows[0].metrics,
         i::Metrics::Capacity {
@@ -735,9 +746,20 @@ fn rows_filter_scope_and_do_not_mix_capacity_with_speed() -> Result<(), String> 
         }
     ));
     assert!(
-        i::rows(entries, &c, &s, d(99), 100, 20, 0, 10)
-            .map_err(|e| format!("{e:?}"))?
-            .is_empty()
+        i::rows(
+            entries,
+            &c,
+            &s,
+            d(99),
+            100,
+            20,
+            i::Page {
+                offset: 0,
+                limit: 10
+            }
+        )
+        .map_err(|e| format!("{e:?}"))?
+        .is_empty()
     );
     Ok(())
 }
@@ -1304,14 +1326,14 @@ fn canonical_journal_rejects_noncanonical_and_wrong_scope() -> Result<(), String
         revision: 1,
         action: r::Action::Register {
             attempt: d(60),
-            decision: r::Decision::Discarded {
+            decision: Box::new(r::Decision::Discarded {
                 manifest: m,
                 evidence: d(23),
                 reason: r::DiscardReason::Quality,
-            },
+            }),
         },
     };
-    let bytes = cod::encode_event(m.key.scope, event).map_err(|e| format!("{e:?}"))?;
+    let bytes = cod::encode_event(m.key.scope, &event).map_err(|e| format!("{e:?}"))?;
     assert_eq!(
         cod::decode_event(m.key.scope, &bytes, cod::hash(&bytes)),
         Ok(event)
@@ -1608,8 +1630,10 @@ mod backend_tests {
         };
         place::prepare(
             binding,
-            &devices,
-            &pools,
+            place::Inventory {
+                devices: &devices,
+                pools: &pools,
+            },
             topology,
             r,
             100,
@@ -2674,7 +2698,7 @@ mod trial_supervisor_tests {
             plan: d(180),
             scheduler_receipt: d(183),
             job: p.job,
-            expires_at: p.deadline,
+            expires_at: p.deadline.min(binding.observed_at + max_age),
         };
         let devices = [
             place::Device {
@@ -2735,8 +2759,10 @@ mod trial_supervisor_tests {
         };
         place::prepare(
             binding,
-            &devices,
-            &pools,
+            place::Inventory {
+                devices: &devices,
+                pools: &pools,
+            },
             topology,
             review,
             100,

@@ -60,12 +60,12 @@ pub(super) fn decode<T: Serialize + DeserializeOwned>(
     }
     Ok(e.body)
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct ScopedEvent {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ScopedEvent<E> {
     scope: Digest,
-    event: registry::Event,
+    event: E,
 }
-pub fn encode_event(scope: Digest, event: registry::Event) -> Result<Vec<u8>, Error> {
+pub fn encode_event(scope: Digest, event: &registry::Event) -> Result<Vec<u8>, Error> {
     if !super::present(scope)
         || event.version != registry::JOURNAL_VERSION
         || event.revision == 0
@@ -73,7 +73,7 @@ pub fn encode_event(scope: Digest, event: registry::Event) -> Result<Vec<u8>, Er
     {
         return Err(Error::Invalid);
     }
-    match event.action {
+    match &event.action {
         registry::Action::Register { decision, .. } if decision.manifest().key.scope != scope => {
             return Err(Error::Scope);
         }
@@ -101,11 +101,11 @@ pub fn decode_event(
     if hash(bytes) != expected {
         return Err(Error::Integrity);
     }
-    let e: ScopedEvent = decode("f24-journal-event", bytes, MAX_EVENT_BYTES)?;
+    let e: ScopedEvent<registry::Event> = decode("f24-journal-event", bytes, MAX_EVENT_BYTES)?;
     if e.scope != scope {
         return Err(Error::Scope);
     }
-    encode_event(scope, e.event)?;
+    encode_event(scope, &e.event)?;
     Ok(e.event)
 }
 

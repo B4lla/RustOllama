@@ -499,6 +499,12 @@ pub struct Row {
     pub metrics: Metrics,
     pub rejection: Option<registry::DiscardReason>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    pub offset: usize,
+    pub limit: usize,
+}
+
 /// Bounded, scope-filtered UI projection. No tokens, credentials or activation
 /// capability. Speed and capacity metrics remain different variants.
 pub fn rows(
@@ -508,9 +514,9 @@ pub fn rows(
     scope: Digest,
     now: u64,
     max_age: u64,
-    offset: usize,
-    limit: usize,
+    page: Page,
 ) -> Result<Vec<Row>, Error> {
+    let Page { offset, limit } = page;
     if !super::present(scope) || limit == 0 || limit > 100 || entries.len() > registry::MAX_ATTEMPTS
     {
         return Err(Error::Invalid);

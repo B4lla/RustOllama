@@ -326,7 +326,8 @@ impl Journal {
     /// Read bounded unresolved records across campaigns. The daemon must
     /// perform this for every owned scope under its global recovery barrier.
     pub async fn unresolved(&self) -> Result<Vec<Record>, Error> {
-        let rows:Vec<(Vec<u8>,i64,i64,Option<Vec<u8>>,Vec<u8>)>=sqlx::query_as(
+        type UnresolvedRow = (Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>);
+        let rows: Vec<UnresolvedRow> = sqlx::query_as(
             "SELECT campaign,sequence,state,CASE WHEN length(payload)<=? THEN payload ELSE NULL END,digest FROM f24_trial_steps WHERE scope=? AND state IN (0,1,4) ORDER BY campaign,sequence LIMIT ?")
             .bind(MAX_RECORD_BYTES as i64).bind(self.scope.as_slice()).bind((MAX_RECOVERY+1) as i64)
             .fetch_all(&self.pool).await.map_err(|_|Error::Storage)?;
@@ -363,7 +364,8 @@ impl Journal {
             return Err(Error::Drift);
         }
         let expected = runner::worklist(review).map_err(Error::Runner)?;
-        let rows: Vec<(i64, i64, Option<Vec<u8>>, Vec<u8>)> = sqlx::query_as(
+        type HistoryRow = (i64, i64, Option<Vec<u8>>, Vec<u8>);
+        let rows: Vec<HistoryRow> = sqlx::query_as(
             "SELECT sequence,state,CASE WHEN length(payload)<=? THEN payload ELSE NULL END,digest
              FROM f24_trial_steps WHERE scope=? AND campaign=? ORDER BY sequence LIMIT ?",
         )

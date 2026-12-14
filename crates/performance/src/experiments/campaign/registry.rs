@@ -116,11 +116,11 @@ impl Reservation {
             && self.settings_revision > 0
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Register {
         attempt: Digest,
-        decision: Decision,
+        decision: Box<Decision>,
     },
     Admit {
         review: Review,
@@ -161,7 +161,7 @@ pub enum Action {
         cleanup: Digest,
     },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub version: u16,
     pub revision: u64,
@@ -226,7 +226,7 @@ fn occupied(s: State) -> bool {
     matches!(s, State::Admitted | State::Stopping | State::Unknown)
 }
 impl Projection {
-    fn apply(&mut self, event: Event) -> Result<(), Error> {
+    fn apply(&mut self, event: &Event) -> Result<(), Error> {
         if event.version != JOURNAL_VERSION || self.revision.checked_add(1) != Some(event.revision)
         {
             return Err(Error::Corrupt);
@@ -235,7 +235,11 @@ impl Projection {
             return Err(Error::Full);
         }
         match event.action {
-            Action::Register { attempt, decision } => {
+            Action::Register {
+                attempt,
+                ref decision,
+            } => {
+                let decision = **decision;
                 if !super::present(attempt) || !decision.valid() {
                     return Err(Error::Invalid);
                 }
@@ -481,7 +485,7 @@ impl<S: Store> Registry<S> {
             entries: Vec::new(),
         };
         for e in events {
-            projection.apply(e).map_err(|_| Error::Corrupt)?;
+            projection.apply(&e).map_err(|_| Error::Corrupt)?;
         }
         let mut registry = Self {
             store,
@@ -518,7 +522,7 @@ impl<S: Store> Registry<S> {
         };
         // Validate on a staged projection before durable mutation.
         let mut next = self.projection.clone();
-        next.apply(event)?;
+        next.apply(&event)?;
         if let Err(e) = self.store.append(self.projection.revision, event) {
             self.poisoned = true;
             return Err(Error::Storage(e));
@@ -540,10 +544,10 @@ impl<S: Store> Registry<S> {
         };
         self.commit(Action::Register {
             attempt,
-            decision: Decision::Speed {
+            decision: Box::new(Decision::Speed {
                 binding,
                 report: eligible.report,
-            },
+            }),
         })
     }
     pub fn register_capacity(
@@ -560,10 +564,10 @@ impl<S: Store> Registry<S> {
         };
         self.commit(Action::Register {
             attempt,
-            decision: Decision::Capacity {
+            decision: Box::new(Decision::Capacity {
                 binding,
                 report: eligible.report,
-            },
+            }),
         })
     }
     pub fn record_discard(
@@ -575,11 +579,11 @@ impl<S: Store> Registry<S> {
     ) -> Result<(), Error> {
         self.commit(Action::Register {
             attempt,
-            decision: Decision::Discarded {
+            decision: Box::new(Decision::Discarded {
                 manifest,
                 evidence,
                 reason,
-            },
+            }),
         })
     }
     /// Default off. Every attempt needs an exact reviewed opt-in, current

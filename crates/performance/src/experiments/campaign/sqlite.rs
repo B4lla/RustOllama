@@ -111,7 +111,7 @@ async fn flush(pool: &SqlitePool, scope: Digest, s: &mut Staging) -> Result<(), 
     }
     let mut encoded = Vec::new();
     for event in &s.events[s.committed..] {
-        let bytes = codec::encode_event(scope, *event)?;
+        let bytes = codec::encode_event(scope, event)?;
         encoded.push((integer(event.revision)?, codec::hash(&bytes), bytes));
     }
     let mut tx = pool.begin().await.map_err(|_| Error::Storage)?;
