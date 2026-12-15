@@ -384,6 +384,21 @@ impl ExternalRecovery{
         if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
         Ok(())
     }
+    /// Metadata-only inspection while the exact external fence is held.
+    /// No Catalog::open, profile mutation, admission or release is permitted.
+    pub fn profile_status(&self)->Result<Vec<(ProfileStatus,bool)>,Error>{
+        self.revalidate()?;
+        let root=self.journal.root();
+        let raw=read_catalog(root)?;
+        let decoded=decode_catalog(root,&self.owner,raw.as_deref())?;
+        let rows=decoded.profiles.values.iter().map(|p|{
+            let paths_available=p.check().is_ok();
+            let private_paths_ready=paths_available&&private_profile_paths(root,p).is_ok();
+            (ProfileStatus{account:p.account.clone(),paths_available},private_paths_ready)
+        }).collect();
+        self.revalidate()?;
+        Ok(rows)
+    }
     /// Trusted operator has independently checked all external processes
     /// and background sessions. A token alone is NOT evidence of absence.
     /// No signals, process adoption, or automatic release on child exit.
@@ -400,14 +415,27 @@ impl ExternalRecovery{
     }
 }
 
-/// Owns the cooperative reservation lease. A live dispatcher cannot open the
-/// same journal concurrently. Never open separate roots for the same daemon.
-/// OS ACLs and hostile same-user replacement are external security gates.
+/// Native catalogue metadata, not an admission or identity decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileStatus {
     pub account: AccountKey,
     pub paths_available: bool,
 }
+/// Common private-path observation for both idle and fenced metadata.
+#[cfg(target_os="linux")]
+fn private_profile_paths(root:&Path,p:&Profile)->Result<(),Error>{
+    use std::os::unix::fs::MetadataExt;
+    let uid=fs::metadata(root).map_err(|_|Error::Io)?.uid();
+    for path in [&p.home,&p.config,&p.temp]{
+        let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+        if !m.is_dir()||m.uid()!=uid||m.mode()&0o077!=0{return Err(Error::Path);}
+    }
+    p.check()?;
+    Ok(())
+}
+/// Owns the cooperative reservation lease. A live dispatcher cannot open the
+/// same journal concurrently. Never open separate roots for the same daemon.
+/// OS ACLs and hostile same-user replacement are external security gates.
 pub struct Catalog {
     journal: Journal,
     owner: OwnerId,
@@ -481,15 +509,12 @@ impl Catalog {
     /// Missing directories do not block inspection or explicit removal.
     pub fn status(&self) -> Result<Vec<ProfileStatus>, Error> {
         self.ready()?;
-        Ok(self
-            .profiles
-            .values
-            .iter()
-            .map(|p| ProfileStatus {
-                account: p.account.clone(),
-                paths_available: p.check().is_ok(),
-            })
-            .collect())
+        let rows=self.profiles.values.iter().map(|p| ProfileStatus{
+            account:p.account.clone(),
+            paths_available:p.check().is_ok(),
+        }).collect();
+        self.ready()?;
+        Ok(rows)
     }
     /// Offline settings inventory for an exact registered account. Returns
     /// only categories and typed declarations, never effective settings,
@@ -534,17 +559,9 @@ impl Catalog {
     }
     #[cfg(target_os = "linux")]
     fn check_private_paths(&self,key:&AccountKey)->Result<(),Error>{
-        use std::os::unix::fs::MetadataExt;
         self.identity(key)?;
-        let p = self.profiles.select(key)?;
-        let uid = fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
-        for path in [&p.home,&p.config,&p.temp] {
-            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
-            if !m.is_dir() || m.uid()!=uid || m.mode()&0o077!=0 {
-                return Err(Error::Path);
-            }
-        }
-        p.check()?;
+        let p=self.profiles.select(key)?;
+        private_profile_paths(self.journal.root(),p)?;
         self.journal.check_root().map_err(|_|Error::Uncertain)
     }
     /// Paths are private local metadata. Only display them to the human
@@ -981,6 +998,31 @@ mod tests {
         drop(prepared);
         let catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
         assert_eq!(catalog.accounts().unwrap(),vec![key("first")]);
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn retained_external_fence_permits_only_native_profile_inspection(){
+        use std::os::unix::fs::PermissionsExt;
+        let d=root();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let mut catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
+        for id in ["first","second"]{
+            catalog.register(profile(&base,id)).unwrap();
+            for path in [base.join(id),base.join(id).join("config"),base.join(id).join("temp")]{
+                fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        catalog.begin_external_run(&key("first")).unwrap();
+        assert!(catalog.status().is_err());
+        drop(catalog);
+        let recovery=ExternalRecovery::inspect(Journal::open_existing(&base).unwrap(),owner()).unwrap();
+        let rows=recovery.profile_status().unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|(p,private)|p.paths_available&&*private));
+        assert!(base.join(EXTERNAL).exists());
+        assert!(Journal::open_existing(&base).is_err());
+        drop(recovery);
+        assert!(Catalog::open(Journal::open_existing(&base).unwrap(),owner()).is_err());
     }
     #[test]
     fn foreign_owner_and_duplicate_profiles_are_rejected() {

@@ -690,6 +690,17 @@ where
     .await
     .map_err(|_| ControlError::Timeout)?
 }
+/// Read native profile metadata from the existing credential service.
+pub async fn product_claude_profiles_request(
+    dir:&Path,after:&str,sequence:u64,
+)->Result<crate::product_credentials::ClaudeProfilePage,ControlError>{
+    use crate::product_credentials as wire;
+    let request=wire::Request{version:wire::VERSION,sequence,operation:wire::Operation::ClaudeProfiles as i32,
+        after_id:after.into(),after_epoch:0};
+    let reply=product_credentials_request(dir,request.clone()).await?;
+    wire::ClaudeProfilePage::from_reply(&request,reply)
+}
+
 /// Read an explicitly published native diagnostic; no authentication effect.
 pub async fn product_claude_diagnostic_request(
     dir:&Path,profile_id:&str,sequence:u64,

@@ -266,6 +266,15 @@ impl Journal {
         &self.root
     }
     pub fn open(root: &Path) -> Result<Self, Error> {
+        Self::open_inner(root,true)
+    }
+    /// Read-side reservation of an already initialized native journal.
+    /// Never create a lock, initialize a native store or acquire a second
+    /// lease while an operation owns it.
+    pub fn open_existing(root:&Path)->Result<Self,Error>{
+        Self::open_inner(root,false)
+    }
+    fn open_inner(root:&Path,create:bool)->Result<Self,Error>{
         let root_handle = open_root(root)?;
         let lock_path = root.join("claude-manual.lock");
         let marker = root.join("claude-manual.pending");
@@ -274,7 +283,7 @@ impl Journal {
         checked_file(&marker)?;
         checked_file(&lifecycle)?;
         let lock = private_options()
-            .create(true)
+            .create(create)
             .truncate(false)
             .read(true)
             .write(true)
@@ -707,6 +716,18 @@ mod local_session_tests {
             fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         d
+    }
+    #[test]
+    fn metadata_read_never_creates_native_lock(){
+        let d=root();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let lock=base.join("claude-manual.lock");
+        assert!(Journal::open_existing(&base).is_err());
+        assert!(!lock.exists());
+        let journal=Journal::open(&base).unwrap();
+        assert!(Journal::open_existing(&base).is_err());
+        drop(journal);
+        assert!(Journal::open_existing(&base).is_ok());
     }
     #[test]
     fn legacy_record_keeps_encoding_and_v3_round_trips() {
