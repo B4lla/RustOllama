@@ -754,7 +754,8 @@ impl View{
                 Command::HistoryAdminPoll=>self.history_admin.poll(),
                 _=>false,
             };
-            if changed&&matches!(c,Command::HistoryAdminConfirm|Command::HistoryAdminPoll){self.result=None;self.history_catalog_observation=None;}
+            if changed&&matches!(c,Command::HistoryAdminConfirm|Command::HistoryAdminPoll){self.invalidate_active_history();self.history_catalog_observation=None;}
+            if changed&&self.history_admin.running(){self.poll_armed=None;}
             changed
         }
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
@@ -789,9 +790,9 @@ impl View{
             };
             if changed&&matches!(c,Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave|Command::HistoryIpcPollSave){
                 // An accepted write attempt can invalidate any earlier history.
-                self.result=None;
-                if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
+                self.invalidate_active_history();
             }
+            if changed&&self.history_outbox.running(){self.poll_armed=None;}
             changed
         }
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
@@ -873,7 +874,8 @@ impl View{
         self.history_ipc.as_ref().map(|c|c.chats())
     }
     // Only selected-chat operations have controls. A parked worker owns its
-    // immutable request and receiver; selection never polls, cancels or retries it.
+    // immutable request and receiver; the shared receipt pump may collect it
+    // without changing selection, cancelling, retrying or acknowledging it.
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_pending_label(&self,chat:&str,l:Locale)->Option<&'static str>{
         if self.history_selected_chat()==Some(chat){self.history_outbox.pending_label(l)}
@@ -1043,14 +1045,16 @@ impl View{
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         {
             let Some(config)=self.preferences_ipc.as_ref()else{return false;};
-            match c{
+            let changed=match c{
                 Command::PrefReadTheme=>self.preferences_view.read(config,"theme"),
                 Command::PrefReadLanguage=>self.preferences_view.read(config,"language"),
                 Command::PrefConfirm=>self.preferences_view.confirm(config),
                 Command::PrefCancel=>self.preferences_view.cancel(),
                 Command::PrefPoll=>self.preferences_view.poll(),
                 _=>Self::preference_edit(c).is_some_and(|e|self.preferences_view.stage(config,e)),
-            }
+            };
+            if changed&&self.preferences_view.running(){self.poll_armed=None;}
+            changed
         }
         #[cfg(not(all(target_os="linux",feature="history-ipc")))]
         {let _=c;false}
@@ -1579,10 +1583,37 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {let _=c;Some(Notice::Failed)}
     }
-    /// Collect the existing read worker only; no request is started here.
-    /// Each timer has a unique ticket even when the channel is still empty.
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn invalidate_active_history(&mut self){
+        if self.result.as_ref().is_some_and(|(panel,_)|*panel==Panel::Chat){self.result=None;}
+        if let Some(p)=self.pending.as_ref().filter(|p|p.panel==Panel::Chat){p.cancel.store(true,Ordering::Release);}
+    }
+    fn receipt_running(&self)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {self.history_outbox.running()||self.history_admin.running()||self.preferences_view.running()
+            ||self.parked_history_outboxes.values().any(|o|o.running())}
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {false}
+    }
+    fn collect_receipts(&mut self)->bool{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        {
+            // Each receiver belongs to its original immutable request. Only
+            // active-chat completions may invalidate the active history.
+            let active=self.history_save_command(Command::HistoryIpcPollSave);
+            let admin=self.history_admin_command(Command::HistoryAdminPoll);
+            let preference=self.preference_command(Command::PrefPoll);
+            let mut parked=false;
+            for outbox in self.parked_history_outboxes.values_mut(){parked|=outbox.poll();}
+            active||admin||preference||parked
+        }
+        #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+        {false}
+    }
+    /// Collect existing workers only; no request is started here.
+    /// Each timer has a unique ticket even when channels are still empty.
     pub(crate) fn read_poll_delay(&self)->Option<std::time::Duration>{
-        if self.pending.is_some(){return Some(std::time::Duration::from_millis(150));}
+        if self.pending.is_some()||self.receipt_running(){return Some(std::time::Duration::from_millis(150));}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if let Some(d)=&self.credential_diagnostic{return d.remaining();}
         None
@@ -1596,17 +1627,15 @@ impl View{
         if self.poll_armed!=Some(ticket){return (false,None);}
         self.poll_armed=None;
         if self.revision==u64::MAX{return (false,None);}
-        if self.pending.is_none(){
-            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-            if let Some(d)=&mut self.credential_diagnostic{
-                if d.expire(){return (self.advance(),None);}
-            }
-            return (false,None);
-        }
-        let notice=self.poll(p);
-        if self.pending.is_some(){return (false,None);}
+        let mut changed=self.collect_receipts();
+        let notice=if self.pending.is_some(){
+            let notice=self.poll(p);
+            changed|=self.pending.is_none();notice
+        }else{None};
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if let Some(d)=&mut self.credential_diagnostic{changed|=d.expire();}
         // Empty channel observations do not retire controls or selections.
-        (self.advance(),notice)
+        if changed{(self.advance(),notice)}else{(false,None)}
     }
     fn poll(&mut self,p:Panel)->Option<Notice>{
         let pending=self.pending.as_ref()?;
@@ -1932,6 +1961,32 @@ mod tests{
         assert!(v.apply(Panel::Providers,v.revision,Command::ProviderPrevious).0);
         assert!(v.diagnostic_target().is_none());
         v.configure_claude_diagnostic("unregistered".into());assert_eq!(v.diagnostic_target(),Some("unregistered"));
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]fn receipt_pump_drains_active_parked_admin_and_preferences_without_touching_other_panel()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(config))=crate::preferences_ipc::split_startup_args(vec!["fixtures".into(),"--preferences-ipc".into(),
+            dir.path().as_os_str().to_owned(),"workspace".into(),"w".into()])?else{panic!("preferences");};
+        let mut v=View::default();v.configure_preferences_ipc(config);
+        let(active,active_tx)=crate::history_ipc::Outbox::test_running("active");
+        let(parked,parked_tx)=crate::history_ipc::Outbox::test_running("parked");
+        let(admin,admin_tx)=crate::history_ipc::admin::Admin::test_running();
+        let(pref,pref_tx)=crate::preferences_ipc::View::test_running();
+        v.history_outbox=active;v.parked_history_outboxes.insert("parked".into(),parked);
+        v.history_admin=admin;v.preferences_view=pref;
+        v.result=Some((Panel::Studio,Ok(Review::Manifest(m("1").map_err(|_|io::Error::other("manifest"))?))));
+        let t=v.arm_read_poll().unwrap();let revision=v.revision;
+        assert!(!v.wake_read_poll(Panel::Studio,t).0);assert_eq!(v.revision,revision);
+        let t=v.arm_read_poll().unwrap();
+        active_tx.send(Ok(5)).ok().unwrap();parked_tx.send(Err(Failure::Io)).ok().unwrap();
+        admin_tx.send(Err(Failure::Io)).ok().unwrap();pref_tx.send(Err(Failure::Io)).ok().unwrap();
+        assert!(v.wake_read_poll(Panel::Studio,t).0);
+        assert!(v.history_outbox.saved());assert!(v.parked_history_outboxes["parked"].uncertain());
+        assert!(v.history_admin.busy()&&!v.history_admin.running());
+        assert!(!v.preferences_view.running()&&v.preferences_view.appearance().is_none());
+        assert!(matches!(&v.result,Some((Panel::Studio,Ok(Review::Manifest(_))))));
+        assert_eq!(v.revision,revision+1);assert!(v.arm_read_poll().is_none());
+        assert!(!v.wake_read_poll(Panel::Studio,t).0);Ok(())
     }
     #[test]fn automatic_read_delivery_fences_timers_and_discards_cancelled_results()->Result<(),Failure>{
         let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);

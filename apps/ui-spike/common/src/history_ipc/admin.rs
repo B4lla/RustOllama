@@ -17,6 +17,11 @@ impl Admin{
     pub(crate) fn can_describe(&self)->bool{!matches!(self.phase,Phase::Review(_)|Phase::Running{..})}
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running{..})}
+    #[cfg(test)]
+    pub(crate) fn test_running()->(Self,mpsc::SyncSender<Result<Reply,Failure>>){
+        let(tx,rx)=mpsc::sync_channel(1);
+        (Self{phase:Phase::Running{op:Operation::Rename,reconciling:false,rx}},tx)
+    }
     pub(crate) fn can_stage(&self,edit:Edit)->bool{
         let Phase::Observed(i)=&self.phase else{return false;};
         match edit{Edit::Create=>i.state==ChatState::Absent as i32,Edit::Rename|Edit::Delete=>i.state==ChatState::Live as i32}

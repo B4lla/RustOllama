@@ -622,6 +622,13 @@ impl Outbox{
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
     pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    #[cfg(test)]
+    pub(crate) fn test_running(chat:&str)->(Self,mpsc::SyncSender<Result<u64,Failure>>){
+        let(tx,rx)=mpsc::sync_channel(1);
+        let frozen=Frozen{token:None,request:Request{version:history::VERSION,operation:Operation::Append as i32,
+            chat:chat.into(),message_id:"ui-test".into(),body:"frozen".into(),..Default::default()}};
+        (Self{phase:Phase::Running(frozen,rx),..Self::default()},tx)
+    }
     #[cfg(feature="diagnostic-ipc")]
     pub(crate) fn receipt(&self,config:&Config)->Option<crate::codex_runtime_view::SavedReceipt>{
         // Only a committed, still-unacknowledged append receipt can propose

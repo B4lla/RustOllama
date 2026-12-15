@@ -30,6 +30,11 @@ impl View{
     pub(crate) fn can_read(&self)->bool{!matches!(self.phase,Phase::Review(_)|Phase::Running{..})}
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running{..})}
+    #[cfg(test)]
+    pub(crate) fn test_running()->(Self,mpsc::SyncSender<Result<wire::Reply,Failure>>){
+        let(tx,rx)=mpsc::sync_channel(1);
+        (Self{phase:Phase::Running{key:"theme".into(),op:wire::Operation::Set,rx}},tx)
+    }
     pub(crate) fn can_stage(&self,edit:Edit)->bool{
         let Phase::Observed(key,s)=&self.phase else{return false;};
         match edit.value(){Some(v)=>wire::valid_value(key,v),None=>s.resolved.is_some()}
