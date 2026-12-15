@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles,DeactivateFiles}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -260,7 +260,14 @@ impl View{
     pub(crate) fn configure_files(&mut self,bindings:Vec<crate::db_review::FileBinding>){self.file_bindings=bindings;}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn file_binding(&self,p:Panel)->Option<&crate::db_review::FileBinding>{
-        if p!=Panel::Library||self.pending.is_some()||self.write_plan.is_some()||self.write_pending.is_some()||self.reuse_plan.is_some(){return None;}
+        if self.pending.is_some()||self.write_plan.is_some()||self.write_pending.is_some()||self.reuse_plan.is_some(){return None;}
+        if p==Panel::Chat{
+            if self.catalog.is_some(){return None;}
+            let Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,project:Some(project),..}))))=&self.result else{return None;};
+            if self.db.as_ref()?.chat()!=chat{return None;}
+            return self.file_bindings.iter().find(|b|b.workspace==project.workspace&&b.project.as_ref()==Some(&project.project));
+        }
+        if p!=Panel::Library{return None;}
         match self.catalog_candidate(p)?{
             CatalogChoice::Workspace(w)=>self.file_bindings.iter().find(|b|b.workspace==w&&b.project.is_none()),
             CatalogChoice::Project(project)=>{
@@ -281,6 +288,27 @@ impl View{
         if let Some(project)=&binding.project{db.select_project(project.clone());}
         self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.result=None;
         Some(binding)
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn deactivate_files(&mut self,p:Panel,revision:u64)->bool{
+        self.action(p,Command::DeactivateFiles)==Some(Action::ServiceReview{panel:p,revision,command:Command::DeactivateFiles})&&self.advance()
+    }
+    fn can_deactivate_files(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.database_panel(p)&&matches!(p,Panel::Chat|Panel::Library)&&self.pending.is_none()&&
+            self.write_pending.is_none()&&self.write_plan.is_none()&&self.reuse_plan.is_none()}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn changes_mapped_scope(&self,p:Panel,c:Command)->bool{
+        if self.changes_chat_scope(p,c){return true;}
+        if p!=Panel::Library{return false;}
+        match c{
+            Command::CatalogOpen|Command::ClearProject|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareRetire=>true,
+            Command::ConfirmWrite=>matches!(&self.write_plan,Some((Panel::Library,ai_persistence::OfflineMutation::CreateWorkspace{..}|ai_persistence::OfflineMutation::CreateProject{..}|ai_persistence::OfflineMutation::RetireWorkspace{..}|ai_persistence::OfflineMutation::RetireProject{..}))),
+            _=>false,
+        }
     }
     fn files_enabled(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -823,6 +851,7 @@ impl View{
             Command::MessageMarkdown|Command::MessageSource|Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
             Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::DiscardReuse=>self.reuse_enabled(p,c),
             Command::ActivateFiles=>self.files_enabled(p),
+            Command::DeactivateFiles=>self.can_deactivate_files(p),
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
             Command::ApplyAppearance=>self.appearance(p).is_some(),
@@ -901,11 +930,14 @@ impl View{
             ]);
         }
         if self.database_panel(p)&&matches!(p,Panel::Chat|Panel::Library){
+            #[cfg(all(target_os="linux",feature="offline-db"))]
+            if !self.file_bindings.is_empty(){
+                controls.push(("offline-activate-files",if p==Panel::Chat{Text::OfflineActivateChatFiles}else{Text::OfflineActivateFiles},Command::ActivateFiles,false));
+                controls.push(("offline-deactivate-files",Text::OfflineDeactivateFiles,Command::DeactivateFiles,false));
+            }
             if p==Panel::Chat{
                 controls.push(("offline-conversation-catalog",Text::OfflineConversationCatalog,Command::ConversationCatalog,false));
             }else{
-                #[cfg(all(target_os="linux",feature="offline-db"))]
-                if !self.file_bindings.is_empty(){controls.push(("offline-activate-files",Text::OfflineActivateFiles,Command::ActivateFiles,false));}
                 controls.extend([
                     ("offline-workspace-catalog",Text::OfflineWorkspaceCatalog,Command::WorkspaceCatalog,false),
                     ("offline-project-catalog",Text::OfflineProjectCatalog,Command::ProjectCatalog,false),
@@ -1007,7 +1039,7 @@ impl View{
     }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
-        if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_)|Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::ActivateFiles)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_)|Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::ActivateFiles|Command::DeactivateFiles)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
             Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
@@ -1018,7 +1050,7 @@ impl View{
                 {self.reuse_plan=None;}
                 None
             }
-            Command::ApplyAppearance|Command::ActivateFiles=>None,
+            Command::ApplyAppearance|Command::ActivateFiles|Command::DeactivateFiles=>None,
             Command::Read=>self.read(p),
             Command::HistoryPrevious=>self.move_history(p,false),
             Command::HistoryNext=>self.move_history(p,true),Command::Poll=>self.poll(p),
@@ -1044,7 +1076,7 @@ impl View{
         else if p==Panel::Agents{tr(l,"Delegation plan review · no runtime queue","Revisión del plan de delegación · sin cola de ejecución")}
         else{tr(l,"Provider contract review · declared input, not authenticated","Revisión de contrato de proveedor · entrada declarada, sin autenticar")}.into()];
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        if p==Panel::Library&&!self.file_bindings.is_empty(){
+        if matches!(p,Panel::Chat|Panel::Library)&&!self.file_bindings.is_empty(){
             rows.push(format!("{}: {}",tr(l,"Explicit file mappings","Asociaciones explícitas de archivos"),self.file_bindings.len()));
             if let Some(binding)=self.file_binding(p){
                 rows.push(format!("{}: {} · {}",if binding.write_lab{tr(l,"Open mapped files (explicit write laboratory)","Abrir archivos asociados (laboratorio de escritura explícita)")}else{tr(l,"Open mapped files (read-only)","Abrir archivos asociados (solo lectura)")},binding.label(),crate::git_capture::escaped(binding.root.to_string_lossy().as_bytes(),256)));
@@ -1473,6 +1505,28 @@ mod tests{
         let rev=v.revision;assert!(v.activate_files(Panel::Library,rev+1).is_none());
         assert!(v.activate_files(Panel::Library,rev).is_some_and(|b|b.workspace==w));
         assert!(v.activate_files(Panel::Library,rev).is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn chat_mapping_uses_persisted_project_not_library_selection()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot as S,ProjectRef};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"other".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let invalid=||io::Error::other("test id");
+        let w=WorkspaceId::parse("w").map_err(|_|invalid())?;
+        let project=ProjectId::parse("p").map_err(|_|invalid())?;
+        let chat=ConversationId::parse("c").map_err(|_|invalid())?;
+        let mut v=View::default();v.configure_db(config);
+        let b=crate::db_review::FileBinding{workspace:w.clone(),project:Some(project.clone()),root:dir.path().join("source"),control:dir.path().join("control"),write_lab:false};
+        v.configure_files(vec![b.clone()]);
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat:chat.clone(),after:0,conversations:vec![],messages:vec![],project:None}))));
+        assert!(v.file_binding(Panel::Chat).is_none());
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat,after:0,conversations:vec![],messages:vec![],project:Some(ProjectRef{workspace:w,project})}))));
+        assert!(v.file_binding(Panel::Chat)==Some(&b));
+        let rev=v.revision;assert!(v.activate_files(Panel::Chat,rev+1).is_none());
+        assert!(v.activate_files(Panel::Chat,rev)==Some(b));
+        assert!(v.deactivate_files(Panel::Chat,v.revision));assert!(!v.deactivate_files(Panel::Chat,rev));
+        Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
