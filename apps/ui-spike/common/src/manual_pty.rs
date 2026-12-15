@@ -84,13 +84,20 @@ impl View{
         self.project_template.is_some()&&(matches!(self.review,Review::Preparing{..})||
             (self.attempted&&(!self.finished()||self.lost||uncertain(self.phase))))
     }
-    pub(crate) fn revoke_project(&mut self){
-        if self.project_scope.is_none(){return;}
-        self.draft.clear();
-        if !self.attempted{match &mut self.review{Review::Preparing{discard,..}=>*discard=true,_=>self.review=Review::Idle}}
-        if self.attempted&&!self.finished()&&!self.closing{self.close();}
-        let _=self.advance();
+    pub(crate) fn revoke_project(&mut self)->bool{
+        if self.project_scope.is_none(){return false;}
+        let mut changed=!self.draft.is_empty();self.draft.clear();
+        if !self.attempted{match &mut self.review{
+            Review::Preparing{discard,..}=>{changed|=!*discard;*discard=true;},
+            Review::Idle=>{},
+            _=>{self.review=Review::Idle;changed=true;}
+        }}
+        if matches!(self.review,Review::Preparing{..}){self.refresh();}
+        if self.attempted&&!self.finished()&&!self.closing&&!self.lost{self.close();changed=true;}
+        if self.closing&&!self.finished()&&!self.lost{self.refresh();changed=true;}
+        if changed{let _=self.advance();}changed
     }
+    pub(crate) fn suspend_expired_project(&mut self)->bool{self.revoke_project()}
     pub(crate) fn can_unmap_project(&self)->bool{
         self.project_template.is_none()||self.project_scope.is_none()||(!self.blocks_project_mutation()&&self.revision<u64::MAX)
     }
