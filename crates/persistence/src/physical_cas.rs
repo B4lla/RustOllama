@@ -241,6 +241,20 @@ fn copy_exact(
     }
     Ok(())
 }
+/// Private persistence helper. Caller must already resolve an exact live
+/// scoped CAS ref and its byte count in the current DB transaction. Never
+/// call with a digest received directly from an IPC worker or model.
+pub(super) fn read_verified_blob(directory:&Path,expected:VerifiedBlob,max_bytes:u64)->Result<Vec<u8>>{
+    if !valid_hash(&expected.hash)||expected.bytes>max_bytes||expected.bytes>MAX_CAS_INLINE_BYTES{
+        return Err(StoreError::CasLimit);
+    }
+    let l=layout(directory,false)?.ok_or(StoreError::CasBlobMissing)?;
+    let mut data=Vec::new();
+    data.try_reserve_exact(usize::try_from(expected.bytes).map_err(|_|StoreError::CasLimit)?)
+        .map_err(|_|StoreError::CasLimit)?;
+    verify_path(&l.blobs.join(name(&expected.hash)),expected,&mut data)?;
+    Ok(data)
+}
 fn verify_path(path: &Path, expected: VerifiedBlob, output: impl Write) -> Result<()> {
     if !regular_if_exists(path)? {
         return Err(StoreError::CasBlobMissing);
@@ -634,19 +648,7 @@ impl Instance {
         max_bytes: u64,
     ) -> Result<Vec<u8>> {
         let (hash, bytes) = self.scoped_blob(uid, scope, o, expected_hash).await?;
-        if bytes > max_bytes || bytes > MAX_CAS_INLINE_BYTES {
-            return Err(StoreError::CasLimit);
-        }
-        let l = layout(&self.directory, false)?.ok_or(StoreError::CasBlobMissing)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(usize::try_from(bytes).map_err(|_| StoreError::CasLimit)?)
-            .map_err(|_| StoreError::CasLimit)?;
-        verify_path(
-            &l.blobs.join(name(&hash)),
-            VerifiedBlob { hash, bytes },
-            &mut data,
-        )?;
-        Ok(data)
+        read_verified_blob(&self.directory,VerifiedBlob{hash,bytes},max_bytes)
     }
     async fn scoped_blob(
         &self,

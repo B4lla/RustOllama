@@ -108,3 +108,5 @@ Ported #13 conversation router, service, manager CAS/registry projection and Loc
 ## Reviewed durable tool selection
 
 Kept a single F01 exposure append helper; added product-specific selection CAS requiring exact current sealed catalog, account epoch, pinned credential metadata and physical input schema, effective read policy, existing mode/version and live session. Selection review binds the target, account, schema, catalog and mode; ProductCredentials checks the actual F18 slot. Off, OnDemand and AlwaysExposed remain selection metadata, not execution approvals. Existing mounts re-read exposure versions and require remount. No UI/IPC invocation or network performed; no tests/builds executed.
+
+Selection follow-up: share the existing private digest/file-stamp reader after resolving the exact scoped CAS ref and blob size inside the transaction. No nested acquisition of the single-connection F01 pool. No validation executed.

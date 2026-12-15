@@ -747,6 +747,7 @@ impl Instance {
             JOIN extension_current_revision x USING(owner_id,installation_id)
             JOIN extension_activation v ON v.owner_id=x.owner_id AND v.installation_id=x.installation_id AND v.version_no=(SELECT max(q.version_no) FROM extension_activation q WHERE q.owner_id=x.owner_id AND q.installation_id=x.installation_id)
             JOIN cas_ref r ON r.owner_id=p.owner_id AND r.scope_kind=p.scope_kind AND r.scope_id=p.scope_id AND r.namespace=p.namespace AND r.object_id=p.object_ref AND r.blob_hash=p.schema_hash
+            JOIN cas_blob cb ON cb.hash=r.blob_hash AND cb.bytes=p.bytes
             JOIN cas_ref m ON m.owner_id=p.owner_id AND m.scope_kind=p.scope_kind AND m.scope_id=p.scope_id AND m.namespace='artifact' AND m.object_id=?1 AND m.blob_hash=?2
             JOIN tool_exposure_revision e USING(owner_id,installation_id,account_id,epoch,catalog_no,tool_id)
             WHERE p.owner_id=?3 AND p.installation_id=?4 AND p.account_id=?5 AND p.epoch=?6 AND p.catalog_no=?7 AND p.tool_id=?8
@@ -764,17 +765,18 @@ impl Instance {
             .bind(kind).bind(id).bind(schema_hash.as_slice()).bind(&reference).bind(environment.as_str()).bind(at)
             .bind(catalog_hash.as_slice()).bind(session.as_str()).fetch_optional(&mut *tx).await?;
         let (schema,bytes,current,version)=row.ok_or(StoreError::AuthorityTransition)?;
-        if uint(version)?!=expected.version||ExposureMode::parse(&current)?!=expected.mode||bytes<=0||bytes>65536{
+        if uint(version)?!=expected.version||ExposureMode::parse(&current)?!=expected.mode||!valid_id(&schema)||bytes<=0||bytes>65536{
             return Err(StoreError::AuthorityTransition);
         }
         let policy=crate::effective_tool_policy::evaluate_on(&mut tx,uid,session,ToolAction::Read,target_hash,now).await?;
         if mode!=ExposureMode::Off&&(policy.decision==crate::PolicyDecision::Deny||policy.workspace_revision.is_none()){
             return Err(StoreError::AuthorityTransition);
         }
-        // Physical schema is immutable and pinned; do not authorize a mere
-        // hash declaration. The independent physical read is within this
-        // transaction's exact binding snapshot.
-        let raw=self.read_cas_bytes(uid,scope,&crate::CasObject{namespace:crate::CasNamespace::Artifact,id:schema},schema_hash,65536).await?;
+        // F01 has a single connection: do NOT start a nested pool transaction.
+        // The exact scoped row and byte count above authorize this private
+        // physical read, which still checks the entire digest and file stamp.
+        let raw=crate::physical_cas::read_verified_blob(&self.directory,
+            crate::VerifiedBlob{hash:schema_hash,bytes:uint(bytes)?},65536)?;
         if raw.len() as i64!=bytes{return Err(StoreError::AuthorityTransition);}
         crate::validate_schema_document(std::str::from_utf8(&raw).map_err(|_|StoreError::AuthorityTransition)?)?;
         let next=set_exposure_on(&mut tx,&principal,&PreferenceScope::Session(session.clone()),k,tool,expected.version,mode,now).await?;
