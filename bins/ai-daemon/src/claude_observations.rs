@@ -104,6 +104,8 @@ struct FeedSlot{
     item:FeedItem,
     high_water:Option<u64>,
     last_evidence:Option<EvidenceId>,
+    // Latest attempt independently observed by the receiving owner.
+    attempt:Option<AttemptId>,
 }
 pub struct ReviewPublisher{
     session:SessionId,
@@ -116,21 +118,42 @@ pub struct ReviewFeed{
     slot:std::sync::Arc<std::sync::Mutex<FeedSlot>>,
 }
 /// Only a registered daemon owner may issue a feed bound to its own pin.
-pub(crate) fn review_feed(session:&SessionId,pin:&Pin)->Result<(ReviewPublisher,ReviewFeed),Error>{
+pub(crate) fn review_feed(session:&SessionId,pin:&Pin,attempt:Option<AttemptId>)->Result<(ReviewPublisher,ReviewFeed),Error>{
     let proof=pin.native_account_proof().map_err(|_|Error::Identity)?;
     let slot=std::sync::Arc::new(std::sync::Mutex::new(FeedSlot{
-        item:FeedItem::Empty,high_water:None,last_evidence:None,
+        item:FeedItem::Empty,high_water:None,last_evidence:None,attempt,
     }));
     Ok((ReviewPublisher{session:session.clone(),pin:pin.clone(),slot:slot.clone()},
         ReviewFeed{session:session.clone(),proof,slot}))
 }
+/// Read-only address for the trusted reviewer; not a native identity
+/// proof or permission to inspect any other session or process.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ReviewTarget{
+    pub session:SessionId,
+    pub conversation:ai_domain::ConversationId,
+    pub account:String,
+    pub release:String,
+    pub attempt:Option<AttemptId>,
+}
 impl ReviewPublisher{
+    pub fn target(&self)->Result<ReviewTarget,Error>{
+        if std::sync::Arc::strong_count(&self.slot)==1{return Err(Error::Withdrawn);}
+        let slot=self.slot.try_lock().map_err(|_|Error::Unavailable)?;
+        let verified=self.pin.verified();
+        Ok(ReviewTarget{session:self.session.clone(),conversation:verified.account.scope.conversation.clone(),
+            account:verified.account.key.account.as_str().into(),release:verified.target.release().into(),
+            attempt:slot.attempt.clone()})
+    }
     /// Submit only after fresh human/native review. The owning service
     /// independently verifies the attempt, current pin and clock again.
     /// A failed replacement retires the prior observation, not the owner.
     pub fn replace(&mut self,batch:Batch,attempt:Option<AttemptId>,now:u64)->Result<(),Error>{
         let mut slot=self.slot.try_lock().map_err(|_|Error::Unavailable)?;
         slot.item=FeedItem::Withdrawn;
+        if attempt!=slot.attempt||batch.capabilities.len()>Feature::ALL.len()||batch.windows.len()>4{
+            return Err(Error::Identity);
+        }
         if slot.high_water.is_some_and(|t|batch.observed_ms<=t)
             ||slot.last_evidence.as_ref()==Some(&batch.evidence){
             return Err(Error::Invalid);
@@ -156,8 +179,14 @@ impl Observer for ReviewFeed{
         }
         // Publisher dropped: its old sample is no longer authoritative.
         if std::sync::Arc::strong_count(&self.slot)==1{return Err(Error::Withdrawn);}
-        let mut slot=self.slot.try_lock().map_err(|_|Error::Unavailable)?;
+        let mut slot=self.slot.try_lock().map_err(|e|match e{
+            std::sync::TryLockError::WouldBlock=>Error::Unavailable,
+            std::sync::TryLockError::Poisoned(_)=>Error::Withdrawn,
+        })?;
+        let changed=slot.attempt.as_ref()!=request.attempt;
+        slot.attempt=request.attempt.cloned();
         match std::mem::replace(&mut slot.item,FeedItem::Empty){
+            FeedItem::Empty if changed=>Err(Error::Withdrawn),
             FeedItem::Empty=>Err(Error::Unavailable),
             FeedItem::Withdrawn=>Err(Error::Withdrawn),
             FeedItem::Reviewed(batch,attempt)=>{
@@ -580,7 +609,9 @@ mod tests {
         let session=SessionId::parse("s").unwrap();
         let attempt=AttemptId::parse("a").unwrap();
         let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
-        let (mut publisher,mut feed)=review_feed(&session,&pin).unwrap();
+        let (mut publisher,mut feed)=review_feed(&session,&pin,Some(attempt.clone())).unwrap();
+        assert_eq!(publisher.target().unwrap().conversation.as_str(),"chat");
+        assert_eq!(publisher.target().unwrap().attempt.as_ref(),Some(&attempt));
         publisher.replace(batch(login.clone(),&session,&attempt),Some(attempt.clone()),5).unwrap();
         assert!(feed.current(&req).is_ok());
         assert!(matches!(feed.current(&req),Err(Error::Unavailable)));
@@ -592,6 +623,8 @@ mod tests {
         let other=AttemptId::parse("b").unwrap();
         let wrong=Request{session:&session,pin:&pin,attempt:Some(&other)};
         assert!(matches!(feed.current(&wrong),Err(Error::Withdrawn)));
+        assert_eq!(publisher.target().unwrap().attempt.as_ref(),Some(&other));
+        assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
         assert!(matches!(feed.current(&req),Err(Error::Unavailable)));
         let mut next=batch(login,&session,&attempt);
         next.observed_ms=7;next.evidence=ev("third");
