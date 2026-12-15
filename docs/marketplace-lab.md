@@ -41,3 +41,12 @@ Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligad
 - `ReviewedCatalog`: une el manifiesto y sesión esperados a una revisión local explícita de nombres, descripciones, acciones y esquemas; comparte los mismos bytes/hash de input con F10 y transporte, limita el catálogo agregado a 2 MiB y rechaza duplicados o esquemas no soportados. No confía en anotaciones remotas como permisos ni activa herramientas automáticamente.
 
 Tres pruebas de regresión escritas, no ejecutadas. Sin dependencias nuevas, OAuth, transporte físico, migración ni conexión UI/daemon. El host debe filtrar grants antes de observar la conexión y volver a revisar ante cambios de catálogo/sesión. No cambia el gate A3 ni resuelve D135.
+
+
+## Router MCP multicuenta y preferencias durables (candidato)
+
+`mcp::router::Router` mantiene hasta 32 sesiones exactas en una conversación, sin fallback ni reconexión automática; rechaza reutilización de incarnaciones, cierra/quarantena al desconectar, expirar, revocar o destruir la instancia. `snapshot` materializa AlwaysExposed y OnDemand explícitas contra el catálogo revisado, binding vivo y preflight F17. El host debe sincronizar permisos actuales y llamar a expiración/mutaciones de ambos registros; no es un supervisor físico ni una autoridad IPC. La clausura es best effort, no prueba de cancelación remota.
+
+`preferences::Store` guarda exclusivamente manifiestos revisados por owner/workspace con CAS y SQL candidato separado. Nunca restaura cuentas, sesiones, grants, selecciones ni credenciales. `reviewed_preview` exige coincidencia con manifiestos revisados independientemente; no instala ni autoriza. Migración F01, identidad, lease, política de restauración y UI pendientes.
+
+Tres pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. No se resuelve D135 ni se habilita transporte de red.

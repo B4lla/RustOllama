@@ -152,6 +152,14 @@ impl ToolRegistry {
             .map(|(item, mode)| self.candidate(item, *mode)).collect())
     }
 
+    /// Exact selected key, no fuzzy matching or Off fallback.
+    pub fn selected(&mut self, key: &ToolKey, now_ms: u64) -> Result<Candidate, Error> {
+        self.fresh(now_ms)?;
+        let (descriptor, mode) = self.entries.get(key).ok_or(Error::Unavailable)?;
+        if *mode == ToolExposureMode::Off { return Err(Error::Unavailable); }
+        Ok(self.candidate(descriptor, *mode))
+    }
+
     pub fn search(&mut self, query: &str, limit: usize, now_ms: u64) -> Result<Vec<Candidate>, Error> {
         self.fresh(now_ms)?;
         if query.trim().is_empty() || query.len() > MAX_DESCRIPTION || !(1..=MAX_RESULTS).contains(&limit) {

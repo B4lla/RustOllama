@@ -113,6 +113,7 @@ pub trait Journal {
 
 /// Borrowed only for one authorized transport call; construction is private.
 pub struct Invocation<'a> {
+    scope: &'a Scope,
     binding: &'a Binding,
     key: &'a ToolKey,
     fingerprint: [u8;32],
@@ -123,6 +124,7 @@ pub struct Invocation<'a> {
     checkpoint: &'a mut dyn FnMut() -> bool,
 }
 impl<'a> Invocation<'a> {
+    pub fn scope(&self) -> &'a Scope { self.scope }
     pub fn binding(&self) -> &'a Binding { self.binding }
     pub fn key(&self) -> &'a ToolKey { self.key }
     pub fn fingerprint(&self) -> [u8;32] { self.fingerprint }
@@ -360,7 +362,7 @@ impl<J: Journal> Dispatcher<J> {
                 true
             };
             if !checkpoint() { Err(TransportError) } else {
-                transport.invoke(Invocation { binding, key: &intent.key,
+                transport.invoke(Invocation { scope: &intent.scope, binding, key: &intent.key,
                     fingerprint: id, canonical_arguments: ticket.canonical_arguments(),
                     schema_sha256: review.schema_sha256, arguments_sha256: review.arguments_sha256,
                     deadline_ms: deadline, checkpoint: &mut checkpoint })

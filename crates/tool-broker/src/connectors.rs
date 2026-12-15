@@ -1,6 +1,7 @@
 //! F17 lab: metadata, explicit account bindings and revocable exposure.
 //! Trusted host inputs only. No auth, transport, vault, persistence or execution.
 pub mod invocation;
+pub mod preferences;
 use crate::toolset::{ToolDescriptor, ToolExposureMode, ToolKey};
 use crate::{Action, Scope};
 use std::collections::BTreeMap;
