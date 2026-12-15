@@ -593,7 +593,7 @@ pub async fn logout_codex_with_broker<B: ai_provider_gateway::credential_vault::
         .account_inventory(now, &prepared.review().account, 0)
         .await
         .map_err(Error::Broker)?;
-    if !inventory.revoked || broker.dispatch_held() {
+    if inventory.account != prepared.review().account || !inventory.revoked || broker.dispatch_held() {
         return Err(Error::Mismatch);
     }
     logout_codex(

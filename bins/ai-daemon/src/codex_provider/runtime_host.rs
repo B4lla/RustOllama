@@ -300,12 +300,11 @@ impl<'a> HostedRuntime<'a> {
     /// One product-facing active tick on the already admitted and bound
     /// native owner. There is no worker creation or hidden task. A terminal
     /// receipt is not polled again. The caller retains cleanup authority.
-    pub async fn drive_active<A: Authority, S: AnchorStore>(
+    pub async fn observe_active<A: Authority, S: AnchorStore>(
         &mut self,
         db: &Instance,
         run: &mut ActiveRun<'_, A, S>,
         decoder: &mut Decoder,
-        confirmation: &mut impl controls::Confirmation,
         mut clock: impl FnMut() -> u64,
     ) -> Result<ActiveTick, HostError> {
         if self.closed || self.reconcile || self.mode() != Mode::Active {
@@ -356,6 +355,40 @@ impl<'a> HostedRuntime<'a> {
             return Err(e.into());
         }
         let handled = self.serve_one(20, &mut clock).await?;
+        Ok(ActiveTick::Observed { poll, handled })
+    }
+    fn pending_active(&self) -> Option<&controls::Intent> {
+        match &self.controller {
+            Controller::Active(e) => e.pending(),
+            _ => None,
+        }
+    }
+    /// Legacy trusted confirmation adapter, retaining existing semantics.
+    pub async fn drive_active<A: Authority, S: AnchorStore>(
+        &mut self,
+        db: &Instance,
+        run: &mut ActiveRun<'_, A, S>,
+        decoder: &mut Decoder,
+        confirmation: &mut impl controls::Confirmation,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<ActiveTick, HostError> {
+        let observed = self.observe_active(db,run,decoder,&mut clock).await?;
+        self.execute_observed(observed,db,run,decoder,confirmation,clock).await
+    }
+    async fn execute_observed<A: Authority, S: AnchorStore>(
+        &mut self,
+        observed: ActiveTick,
+        db: &Instance,
+        run: &mut ActiveRun<'_, A, S>,
+        decoder: &Decoder,
+        confirmation: &mut impl controls::Confirmation,
+        mut clock: impl FnMut()->u64,
+    ) -> Result<ActiveTick, HostError> {
+        let (poll,handled)=match observed {
+            ActiveTick::Observed{poll,handled}=>(poll,handled),
+            ActiveTick::TerminalPublished=>return Ok(ActiveTick::TerminalPublished),
+            ActiveTick::Effect{..}=>return Err(Error::Binding.into()),
+        };
         let pending = match &self.controller {
             Controller::Active(e) => e.pending().cloned(),
             _ => None,
@@ -389,6 +422,90 @@ impl<'a> HostedRuntime<'a> {
             }
         }
         Ok(ActiveTick::Observed { poll, handled })
+    }
+    /// Product terminal confirmation, bound to the exact pending intent
+    /// and full reviewed text/route. While the human decides, continue
+    /// polling and serving withdrawal. The challenge cannot execute a
+    /// provider action; the existing execute path rechecks all live gates.
+    #[cfg(feature="canonical-provider-host")]
+    pub async fn drive_active_terminal<A: Authority, S: AnchorStore>(
+        &mut self,
+        db: &Instance,
+        run: &mut ActiveRun<'_, A,S>,
+        decoder: &mut Decoder,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        mut clock: impl FnMut()->u64,
+    ) -> Result<ActiveTick,HostError> {
+        let mut observed=self.observe_active(db,run,decoder,&mut clock).await?;
+        let Some(intent)=self.pending_active().cloned() else{return Ok(observed);};
+        let now=clock();
+        if now>=intent.expires_ms(){self.reject_active(&intent)?;return Ok(observed);}
+        let plan=if intent.action()==wire::Action::SendSavedText{
+            let (id,seq)=intent.message().ok_or(Error::Binding)?;
+            let mut nonce=[0u8;32];
+            getrandom::fill(&mut nonce).map_err(|_|Error::Binding)?;
+            match prepare_saved_prompt_until(db,linux::local_uid()?,&self.expected,
+                run,decoder,id,seq,nonce,intent.expires_ms(),&mut clock).await {
+                Ok(plan)=>Some(plan),
+                Err(e)=>{
+                    self.reject_active(&intent)?;
+                    return Err(e.into());
+                }
+            }
+        }else{None};
+        let mut description=format!(
+            "Codex action {:?} / account {} / epoch {} / session {} / run {} / revision {}",
+            intent.action(), self.expected.account.id.escape_default(),self.expected.account.epoch,
+            intent.session().as_str().escape_default(),intent.run().as_str().escape_default(),intent.revision()
+        );
+        if let Some(p)=&plan{
+            // Escape all non-ASCII/control characters, including bidi
+            // controls. Never allow saved text to inject terminal commands.
+            use std::fmt::Write as _;
+            let selection=p.route.binding().selection();
+            let _=write!(description,
+                "\nConversation: {}\nModel: {}\nSaved message: {} #{}\nExact escaped outgoing text ({} bytes):\n{}",
+                selection.scope.conversation.as_str().escape_default(),
+                selection.model.as_str().escape_default(),p.message_id().as_str().escape_default(),
+                p.sequence(),p.preview().len(),p.preview().escape_default());
+        }
+        let deadline=plan.as_ref().map_or(intent.expires_ms(),|p|p.expires_ms().min(intent.expires_ms()));
+        let at=clock();
+        if at<now||at>=deadline{self.reject_active(&intent)?;return Ok(observed);}
+        let review=terminal.challenge(&description,Duration::from_millis((deadline-at).min(15_000)));
+        tokio::pin!(review);
+        let mut timer=tokio::time::interval(Duration::from_millis(20));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approved=loop{
+            if self.pending_active()!=Some(&intent)||clock()>=deadline{break false;}
+            tokio::select!{
+                biased;
+                result=&mut review=>break result.unwrap_or(false),
+                _=timer.tick()=>{
+                    let next=self.observe_active(db,run,decoder,&mut clock).await?;
+                    observed=merge_observed(observed,next)?;
+                }
+            }
+        };
+        if !approved||self.pending_active()!=Some(&intent)||clock()>=deadline{
+            self.reject_active(&intent)?;
+            return Ok(observed);
+        }
+        // A final complete sample checks custody and any queued withdrawal
+        // before consuming the independently reviewed effect.
+        let next=self.observe_active(db,run,decoder,&mut clock).await?;
+        observed=merge_observed(observed,next)?;
+        if self.pending_active()!=Some(&intent)||clock()>=deadline{
+            self.reject_active(&intent)?;
+            return Ok(observed);
+        }
+        let mut confirmation=TerminalApproval{intent:Some(intent.clone()),text:plan,deadline,confirmed:false};
+        self.execute_observed(observed,db,run,decoder,&mut confirmation,clock).await
+    }
+    #[cfg(feature="canonical-provider-host")]
+    fn reject_active(&mut self,intent:&controls::Intent)->Result<(),HostError>{
+        if let Controller::Active(e)=&mut self.controller{e.reject(intent)?;}
+        Ok(())
     }
     /// The caller reviews the final content separately from display. A
     /// completed provider receipt alone is not a canonical terminal event.
@@ -747,6 +864,53 @@ impl<'a> HostedRuntime<'a> {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Ok(false),
         }
+    }
+}
+/// Keep the latest full preview while retaining all newly accepted evidence
+/// from the bounded review interval. Overflow fails closed, not silently.
+#[cfg(feature="canonical-provider-host")]
+fn merge_observed(old:ActiveTick,new:ActiveTick)->Result<ActiveTick,HostError>{
+    match (old,new){
+        (ActiveTick::Observed{poll:old,handled:a},ActiveTick::Observed{poll:new,handled:b})=>{
+            let poll=match (old,new){
+                (Some(mut old),Some(mut new))=>{
+                    if old.evidence.len().saturating_add(new.evidence.len())>1024{
+                        return Err(Error::ReconciliationRequired.into());
+                    }
+                    old.evidence.append(&mut new.evidence);
+                    new.evidence=old.evidence;
+                    Some(new)
+                }
+                (Some(p),None)|(None,Some(p))=>Some(p),
+                (None,None)=>None,
+            };
+            Ok(ActiveTick::Observed{poll,handled:a||b})
+        }
+        _=>Err(Error::Binding.into()),
+    }
+}
+/// Private one-use authorization. The preflight plan's nonce and time
+/// differ from the final plan; compare all semantic bindings and full
+/// content, not a digest produced from a different review.
+#[cfg(feature="canonical-provider-host")]
+struct TerminalApproval{
+    intent:Option<controls::Intent>,
+    text:Option<SavedPrompt>,
+    deadline:u64,
+    confirmed:bool,
+}
+#[cfg(feature="canonical-provider-host")]
+impl controls::Confirmation for TerminalApproval{
+    fn confirm(&mut self,intent:&controls::Intent,now:u64)->bool{
+        self.confirmed=self.intent.take().is_some_and(|p|&p==intent)
+            &&now<self.deadline;
+        self.confirmed
+    }
+    fn confirm_text(&mut self,intent:&controls::Intent,plan:&SavedPrompt,now:u64)->bool{
+        let approved=std::mem::take(&mut self.confirmed);
+        approved&&now<self.deadline&&intent.message()==Some((plan.message_id(),plan.sequence()))
+            &&self.text.take().is_some_and(|p|p.expected==plan.expected&&p.route==plan.route
+                &&p.id==plan.id&&p.sequence==plan.sequence&&p.body==plan.body&&now<p.expires_ms())
     }
 }
 /// Bounded driver result; terminal storage still needs explicit review.

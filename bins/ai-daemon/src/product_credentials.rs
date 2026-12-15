@@ -193,6 +193,79 @@ impl ProductCredentials {
             Arc::clone(db),expected,now,
         ).await
     }
+    /// Drive the product's exact admitted Codex owner with the real local
+    /// terminal confirmation adapter. The caller retains the ActiveRun,
+    /// its independent physical authority and all cleanup obligations.
+    pub async fn drive_codex_terminal<A,S>(
+        &mut self,
+        runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&mut ai_provider_gateway::codex::wire_v2::Decoder,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<crate::codex_provider::runtime_host::ActiveTick,crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (db,_)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        runtime.drive_active_terminal(db,run,decoder,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Product local revocation uses the same durable broker, including
+    /// registered stop delivery. Never interprets revocation as logout.
+    pub async fn revoke_codex<S:ai_provider_gateway::codex::profile_journal::AnchorStore>(
+        &mut self,
+        journal:&mut ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut S,
+        key:&ai_provider_gateway::AccountKey,
+        epoch:&ProviderAccountKey,
+        generation:u64,
+        evidence:&ai_domain::EvidenceId,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<Vec<ai_provider_gateway::credential_broker::Grant>,crate::canonical_auth::Error>{
+        use crate::canonical_auth::Error as AuthError;
+        let (db,broker)=self.management_parts().map_err(|_|AuthError::Mismatch)?;
+        let description=format!("Revoke Codex account {} epoch {} generation {}. Stops admission and requests registered worker cleanup; not provider logout.",
+            key.account.as_str().escape_default(),epoch.epoch,generation);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|AuthError::Mismatch)?{
+            return Err(AuthError::Mismatch);
+        }
+        let now=SystemClock.now_ms().map_err(AuthError::Broker)?;
+        crate::canonical_auth::revoke_codex_with_broker(db,journal,store,broker,key,epoch,generation,now,true,evidence).await
+    }
+    /// Dedicated native logout after local revocation and independently
+    /// established physical absence. No automatic re-login or retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn logout_codex<S,H>(
+        &mut self,
+        journal:&mut ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut S,
+        epoch:&ProviderAccountKey,
+        original_generation:u64,
+        prepared:ai_provider_gateway::lifecycle::process::logout::Prepared,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+        host:&mut H,
+        group:ai_provider_gateway::lifecycle::process::cgroup::Group,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        timeout_ms:u64,
+    )->Result<ai_domain::EvidenceId,crate::canonical_auth::Error>
+    where S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+          H:ai_provider_gateway::lifecycle::process::logout::Host,
+    {
+        use crate::canonical_auth::Error as AuthError;
+        let (db,broker)=self.management_parts().map_err(|_|AuthError::Mismatch)?;
+        let review=prepared.review();
+        let now=SystemClock.now_ms().map_err(AuthError::Broker)?;
+        let remaining=review.expires_ms.checked_sub(now).ok_or(AuthError::Mismatch)?;
+        if remaining==0{return Err(AuthError::Mismatch);}
+        let description=format!("Run dedicated official Codex logout for account {} epoch {} generation {}. Profile {:?}; executable {:?}. Requires prior durable revocation and no held worker.",
+            review.account.account.as_str().escape_default(),epoch.epoch,review.generation,prepared.profile(),prepared.executable());
+        if !terminal.challenge(&description,std::time::Duration::from_millis(remaining.min(20_000))).await.map_err(|_|AuthError::Mismatch)?{
+            return Err(AuthError::Mismatch);
+        }
+        crate::canonical_auth::logout_codex_with_broker(db,journal,store,broker,epoch,original_generation,
+            prepared,decoder,host,group,timeout_ms,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
     /// Publish an independently authenticated Claude profile into the
     /// exact product account catalogue. Selection retains its journal lease.
     /// This is not a native login method; it never reads the login token.

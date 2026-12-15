@@ -345,6 +345,14 @@ impl Endpoint {
     pub fn pending(&self) -> Option<&Intent> {
         self.pending.as_ref()
     }
+    /// Reject only the exact pending action, without a provider effect.
+    /// A later intent or a withdrawn proposal is never consumed here.
+    pub(super) fn reject(&mut self, intent: &Intent) -> Result<bool, Error> {
+        if self.pending.as_ref()!=Some(intent) {return Ok(false);}
+        self.pending=None;
+        self.advance()?;
+        Ok(true)
+    }
     fn request(&mut self, uid: u32, r: &wire::Request, now: u64) -> Result<wire::Reply, Error> {
         if uid != self.uid
             || r.session != self.expected.session.as_str()
