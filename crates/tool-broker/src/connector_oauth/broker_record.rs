@@ -9,6 +9,20 @@ use std::{cell::RefCell,rc::Rc};
 
 const MAX:usize=2560; // F18 OS vault maximum.
 const MAGIC:&[u8;4]=b"ROB1";
+pub const MAX_METADATA_BYTES:usize=16*1024;
+/// Private wire format: contains neither access/refresh tokens, code, PKCE
+/// verifier, browser state nor a grant. Fresh verified Metadata is required
+/// at restore, rather than treating a persisted endpoint as authority.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    version:u8,binding:Hash,metadata:Hash,authorization:Hash,
+    oauth_generation:u32,locator:Hash,generation:u64,issued:u64,expires:u64,
+    scopes:Vec<String>,fingerprint:Hash,
+}
+fn binding_digest(binding:&Binding)->Hash{
+    let mut h=Sha256::new();h.update(b"f18-oauth-metadata-binding-v1");binding.feed(&mut h);h.finalize().into()
+}
 #[derive(Clone,PartialEq,Eq)]
 pub struct Record {
     binding:Binding, metadata:Metadata, authorization:Hash,
@@ -30,6 +44,27 @@ impl Record {
         h.update(self.issued.to_be_bytes());h.update(self.expires.to_be_bytes());
         for s in &self.scopes{field(&mut h,s.as_bytes());}
         h.finalize().into()
+    }
+    pub fn metadata_bytes(&self,now:u64)->Result<Vec<u8>,Error>{
+        self.check(now)?;
+        let stored=Stored{version:1,binding:binding_digest(&self.binding),metadata:self.metadata.digest(),
+            authorization:self.authorization,oauth_generation:self.oauth_generation,locator:self.locator,
+            generation:self.generation,issued:self.issued,expires:self.expires,scopes:self.scopes.clone(),
+            fingerprint:self.fingerprint()};
+        let bytes=serde_json::to_vec(&stored).map_err(|_|Error::Invalid)?;
+        if bytes.len()>MAX_METADATA_BYTES{return Err(Error::Capacity);}Ok(bytes)
+    }
+    /// Restore metadata only, after independently verifying the current
+    /// issuer/resource/client/scopes and exact F01 binding. The sealed F18
+    /// record will check the same fingerprint on every authorized use.
+    pub fn restore_metadata(raw:&[u8],binding:Binding,metadata:Metadata,now:u64)->Result<Self,Error>{
+        if raw.is_empty()||raw.len()>MAX_METADATA_BYTES{return Err(Error::Capacity);}
+        let s:Stored=serde_json::from_slice(raw).map_err(|_|Error::Invalid)?;
+        if s.version!=1||s.binding!=binding_digest(&binding)||s.metadata!=metadata.digest(){return Err(Error::Stale);}
+        let r=Self{binding,metadata,authorization:s.authorization,oauth_generation:s.oauth_generation,
+            locator:s.locator,generation:s.generation,issued:s.issued,expires:s.expires,scopes:s.scopes};
+        if s.fingerprint!=r.fingerprint()||r.metadata_bytes(now)?.as_slice()!=raw{return Err(Error::Stale);}
+        Ok(r)
     }
     /// Consumes the actual OAuth token. No refresh material is accepted in
     /// this first profile. The authenticated host must explicitly create
@@ -152,6 +187,20 @@ mod tests{
         assert!(book.take_broker_login(&mut manager,&binding,4,true).is_err());
         assert!(book.preflight_login(&manager,&binding,4,true).is_err());
         assert!(Record::seal(token,[4;32],1,4,|_|Ok(())).is_ok());
+    }
+    #[test]
+    fn metadata_roundtrip_requires_fresh_exact_binding_and_issuer(){
+        let (r,raw)=sealed();let bytes=r.metadata_bytes(3).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("fixture-access"));
+        let restored=Record::restore_metadata(&bytes,r.binding.clone(),r.metadata.clone(),3).unwrap();
+        assert_eq!(restored.fingerprint(),r.fingerprint());assert!(restored.bearer(&raw,3).is_ok());
+        let mut b=r.binding.clone();b.account_epoch+=1;
+        assert!(Record::restore_metadata(&bytes,b,r.metadata.clone(),3).is_err());
+        let mut m=r.metadata.clone();m.evidence=[8;32];
+        assert!(Record::restore_metadata(&bytes,r.binding.clone(),m,3).is_err());
+        let mut modified=bytes.clone();modified.push(b' ');
+        assert!(Record::restore_metadata(&modified,r.binding.clone(),r.metadata.clone(),3).is_err());
+        assert!(Record::restore_metadata(&bytes,r.binding.clone(),r.metadata.clone(),10_000).is_err());
     }
     #[test]
     fn exact_record_and_generation_only(){

@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+credential-mcp-oauth = ["ai-tool-broker/mcp-broker-custody"]
 credential-host = ["dep:ai-provider-gateway"]
 credential-linux = ["credential-host", "ai-provider-gateway/linux-credential-store"]
 

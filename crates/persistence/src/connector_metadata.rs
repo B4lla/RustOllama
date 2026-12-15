@@ -34,7 +34,7 @@ fn key_ok(k:&ConnectorAccountKey)->bool {valid_id(&k.installation)&&valid_id(&k.
 
 /// Shared check for preview and atomic F01 publication after F18 creation.
 /// No vault bytes, provider token, or new migration.
-async fn broker_login_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,
+async fn broker_context_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,
     session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
     manifest:[u8;32],now:u64)->Result<String>{
     if !valid_id(account)||!valid_hash(&manifest)||epoch==0||conversation.conversation.is_none(){
@@ -69,6 +69,12 @@ async fn broker_login_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&Preferenc
         .bind(conversation.workspace.as_str()).bind(conversation.project.as_ref().map(|p|p.as_str()))
         .fetch_one(&mut **tx).await?;
     if live!=1{return Err(StoreError::AuthorityTransition);}
+    Ok(principal)
+}
+async fn broker_login_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,
+    session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
+    manifest:[u8;32],now:u64)->Result<String>{
+    let principal=broker_context_on(tx,uid,scope,session,conversation,inst,account,epoch,manifest,now).await?;
     let (head,active):(i64,i64)=sqlx::query_as("SELECT coalesce(max(epoch),0),
         coalesce(sum(CASE WHEN revoked_ms IS NULL THEN 1 ELSE 0 END),0)
         FROM connector_account WHERE owner_id=? AND installation_id=? AND account_id=?")
@@ -88,16 +94,61 @@ impl Instance {
     }
     /// Publish only the already-created exact F18 locator. No fallback to
     /// a different account epoch, manifest, or scope after the OS write.
+    #[cfg(feature="credential-mcp-oauth")]
     pub async fn record_brokered_connector_account(&self,uid:u32,scope:&PreferenceScope,
         session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
-        manifest:[u8;32],environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<ConnectorAccountKey>{
-        if !valid_id(vault_ref){return Err(StoreError::ExtensionTransition);}
+        manifest:[u8;32],environment:ConnectorEnvironment,vault_ref:&str,now:u64,
+        record:&ai_tool_broker::connector_oauth::broker_record::Record,limits:crate::CasPhysicalLimits)->Result<ConnectorAccountKey>{
+        use sha2::{Digest,Sha256};
+        let b=record.binding();
+        if b.scope!=*conversation||b.account!=account||b.account_epoch!=epoch||b.manifest!=manifest
+            ||vault_ref!=broker_locator(record.locator()){return Err(StoreError::ExtensionTransition);}
+        let raw=record.metadata_bytes(now).map_err(|_|StoreError::AuthorityTransition)?;
+        let blob=crate::VerifiedBlob{hash:Sha256::digest(&raw).into(),bytes:raw.len() as u64};
+        let object=broker_object(vault_ref)?;
         let mut tx=self.pool.begin().await?;
         let principal=broker_login_on(&mut tx,uid,scope,session,conversation,inst,account,epoch,manifest,now).await?;
+        // Metadata and account binding commit together. The CAS may retain
+        // an orphan on failure, handled by the existing physical CAS audit.
+        crate::physical_cas::put_physical_ref_on(&self.directory,&mut tx,&principal,scope,&object,blob,
+            now,true,limits,raw.as_slice(),|_|true,|_|Ok(())).await?;
         sqlx::query("INSERT INTO connector_account(owner_id,installation_id,account_id,epoch,environment,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
             .bind(&principal).bind(inst).bind(account).bind(int(epoch)?)
             .bind(environment.as_str()).bind(vault_ref).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;Ok(ConnectorAccountKey{installation:inst.into(),account:account.into(),epoch})
+    }
+    /// Restore non-secret metadata only from the exact live account and
+    /// verified CAS object. Caller still checks current F18 slot and
+    /// independently reviewed OAuth Metadata; no grant is restored.
+    #[cfg(feature="credential-mcp-oauth")]
+    pub async fn restore_brokered_connector_record(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,binding:ai_tool_broker::connector_oauth::Binding,
+        metadata:ai_tool_broker::connector_oauth::Metadata,environment:ConnectorEnvironment,
+        vault_ref:&str,now:u64)->Result<ai_tool_broker::connector_oauth::broker_record::Record>{
+        use ai_tool_broker::connector_oauth::broker_record::{Record,MAX_METADATA_BYTES};
+        if binding.account!=key.account||binding.account_epoch!=key.epoch{return Err(StoreError::AuthorityTransition);}
+        let object=broker_object(vault_ref)?;
+        let mut tx=self.pool.begin().await?;
+        let principal=broker_context_on(&mut tx,uid,scope,session,&binding.scope,&key.installation,
+            &key.account,key.epoch,binding.manifest,now).await?;
+        let (kind,id)=scope.parts();
+        let hash:Option<Vec<u8>>=sqlx::query_scalar("SELECT r.blob_hash FROM connector_account a
+            JOIN cas_ref r ON r.owner_id=a.owner_id AND r.scope_kind=? AND r.scope_id=?
+            AND r.namespace='artifact' AND r.object_id=? AND r.deleted_ms IS NULL AND r.pinned=1
+            WHERE a.owner_id=? AND a.installation_id=? AND a.account_id=? AND a.epoch=?
+            AND a.environment=? AND a.credential_ref=? AND a.revoked_ms IS NULL AND a.bound_ms<=?
+            AND r.created_ms=a.bound_ms
+            AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id
+              AND q.installation_id=a.installation_id AND q.account_id=a.account_id)")
+            .bind(kind).bind(id).bind(&object.id).bind(&principal).bind(&key.installation)
+            .bind(&key.account).bind(int(key.epoch)?).bind(environment.as_str()).bind(vault_ref).bind(int(now)?)
+            .fetch_optional(&mut *tx).await?;
+        let hash=decode_hash(hash.ok_or(StoreError::AuthorityTransition)?)?;
+        tx.commit().await?;
+        let raw=self.read_cas_bytes(uid,scope,&object,hash,MAX_METADATA_BYTES as u64).await?;
+        let record=Record::restore_metadata(&raw,binding,metadata,now).map_err(|_|StoreError::AuthorityTransition)?;
+        if broker_locator(record.locator())!=vault_ref{return Err(StoreError::AuthorityTransition);}
+        Ok(record)
     }
     /// Opaque vault reference only. The caller must not supply a credential.
     pub async fn record_connector_account(&mut self,uid:u32,scope:&PreferenceScope,inst:&str,account:&str,expected_epoch:u64,environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<ConnectorAccountKey> {
@@ -271,4 +322,18 @@ impl Instance {
         let result=row.map(|(v,m)|Ok::<_,StoreError>(ExposureSelection{version:uint(v)?,mode:ExposureMode::parse(&m)?})).transpose()?;
         tx.commit().await?;Ok(result)
     }
+}
+
+#[cfg(feature="credential-mcp-oauth")]
+fn broker_locator(locator:[u8;32])->String{
+    use std::fmt::Write;let mut s=String::from("cred_");
+    for b in locator{let _=write!(s,"{b:02x}");}s
+}
+#[cfg(feature="credential-mcp-oauth")]
+fn broker_object(reference:&str)->Result<crate::CasObject>{
+    let hex=reference.strip_prefix("cred_").ok_or(StoreError::AuthorityTransition)?;
+    if hex.len()!=64||!hex.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+        return Err(StoreError::AuthorityTransition);
+    }
+    Ok(crate::CasObject{namespace:crate::CasNamespace::Artifact,id:format!("oauth_meta_{hex}")})
 }

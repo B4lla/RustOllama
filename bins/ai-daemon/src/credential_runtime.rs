@@ -352,8 +352,8 @@ impl<B:OsStore> Runtime<B>{
 
 
 /// Non-secret handoff result for reviewed discovery and construction of the
-/// existing RemoteAccount. Record remains host-local metadata; this profile
-/// still requires explicit metadata restoration after restart.
+/// existing RemoteAccount. F01 stores only digest-bound non-secret metadata;
+/// explicit restoration still requires fresh verified issuer metadata.
 #[cfg(feature="credential-mcp-oauth")]
 pub struct McpLogin {
     pub key:ai_persistence::ConnectorAccountKey,
@@ -396,7 +396,7 @@ impl<B:OsStore> Runtime<B>{
         environment:ai_persistence::ConnectorEnvironment,
         manager:&mut ai_tool_broker::connectors::ConnectorManager,
         book:&mut ai_tool_broker::connector_oauth::custody::Book,
-        clock:&impl host::Clock,account_identity_confirmed:bool)
+        clock:&impl host::Clock,account_identity_confirmed:bool,limits:ai_persistence::CasPhysicalLimits)
         ->std::result::Result<McpLogin,McpLoginError>{
         use ai_provider_gateway::{AccountKey,AccountId,ProviderId,
             credential_broker::{CredentialRef,Service as PurposeService,mcp_adapter::oauth},
@@ -443,7 +443,7 @@ impl<B:OsStore> Runtime<B>{
         };
         let key=self.instance.record_brokered_connector_account(uid,installation_scope,session,&binding.scope,
             installation,&binding.account,binding.account_epoch,binding.manifest,environment,
-            &credential_ref(&credential),recorded).await
+            &credential_ref(&credential),recorded,&record,limits).await
             .map_err(|cause|E::PublicationPending{credential:credential.clone(),cause:Some(cause)})?;
         Ok(McpLogin{key,credential,record})
     }
@@ -470,7 +470,7 @@ impl<B:OsStore> Runtime<B>{
         metadata:ai_tool_broker::connector_oauth::Metadata,
         remote:&ai_tool_broker::web_policy::RemotePolicy,policy:&ai_tool_broker::Policy,
         deadline:u64,clock:&impl host::Clock,network:&mut H,
-        confirmed:bool,cancel:F,
+        confirmed:bool,cancel:F,limits:ai_persistence::CasPhysicalLimits,
         verify_account:impl FnOnce(&ai_tool_broker::connector_oauth::Binding,
             &ai_tool_broker::connector_oauth::custody::View)->bool,
     )->std::result::Result<McpLogin,McpLoginError>
@@ -504,11 +504,48 @@ impl<B:OsStore> Runtime<B>{
             let at=clock.now_ms().map_err(E::Authority)?;
             if at<now||at>=deadline||!verify_account(binding,&view){return Err(E::Denied);}
             self.adopt_oauth_mcp_login(uid,installation_scope,session,installation,binding,
-                environment,manager,book,clock,true).await
+                environment,manager,book,clock,true,limits).await
         }.await;
         if result.is_err(){
             let _=book.abandon_broker_login(manager,binding);
         }
         result
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Explicit local restoration after restart. Reads metadata only, not
+    /// the OS secret; a real grant is required for every subsequent use.
+    /// No implicit refresh, fallback, discovery or tool exposure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_oauth_mcp_login(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,key:&ai_persistence::ConnectorAccountKey,
+        binding:ai_tool_broker::connector_oauth::Binding,
+        metadata:ai_tool_broker::connector_oauth::Metadata,
+        environment:ai_persistence::ConnectorEnvironment,clock:&impl host::Clock,confirmed:bool)
+        ->std::result::Result<McpLogin,McpLoginError>{
+        use ai_provider_gateway::{AccountKey,AccountId,ProviderId,credential_vault::Purpose};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpLoginError as E;
+        if !confirmed||binding.account!=key.account||binding.account_epoch!=key.epoch{return Err(E::Denied);}
+        let account=AccountKey{owner:binding.scope.owner.clone(),
+            provider:ProviderId::parse(&binding.connector).map_err(|_|E::Denied)?,
+            account:AccountId::parse(&binding.account).map_err(|_|E::Denied)?};
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before||!service.available()||service.dispatch_held(){return Err(E::Denied);}
+        let credential=service.select_credential(now,&account,Purpose::Connector).await.map_err(E::Authority)?;
+        let record=self.instance.restore_brokered_connector_record(uid,scope,session,key,binding,metadata,
+            environment,&credential_ref(&credential),now).await.map_err(E::Storage)?;
+        let fresh=clock.now_ms().map_err(E::Authority)?;
+        if fresh<now||fresh>=record.expires_ms()||record.locator()!=credential.id
+            ||record.generation()!=credential.generation{return Err(E::Denied);}
+        if service.select_credential(fresh,&account,Purpose::Connector).await.map_err(E::Authority)?!=credential{
+            return Err(E::Denied);
+        }
+        Ok(McpLogin{key:key.clone(),credential,record})
     }
 }
