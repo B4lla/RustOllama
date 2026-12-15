@@ -1,11 +1,11 @@
-//! Windows offline profile CLI. No provider launch, privilege elevation,
-//! automatic login, external fence release or remote command.
+//! Windows offline profile CLI and explicitly reviewed local foreground run.
+//! No privilege elevation, automatic login, crash release or remote command.
 use ai_persistence::Instance;
 use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
-use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
+use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Component,Path,PathBuf},os::windows::fs::MetadataExt};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nNo provider execution or automatic fence release. Create/remove require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nRun requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -21,13 +21,25 @@ fn mode(raw:&OsStr)->Option<Mode>{
 }
 enum Operation{
     Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode},
-    Report{account:AccountId,exit:i32},FenceReview,Create(AccountId),Remove(AccountId),
+    Run{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode,token:String},
+    Report{account:AccountId,exit:i32},FenceReview,FenceInit,Create(AccountId),Remove(AccountId),
 }
 fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
     // Require explicit absolute local path; the gateway additionally
     // verifies canonical ancestry and rejects reparse/device/network paths.
     let path=Path::new(path);
-    if !path.is_absolute(){return Err(error("absolute path required"));}
+    if !path.is_absolute()||path.components().any(|c|matches!(c,Component::ParentDir|Component::CurDir)){
+        return Err(error("absolute path without relative components required"));
+    }
+    // Inspect the supplied spelling before canonicalization so junctions
+    // and symlinks cannot be hidden by resolving them at the CLI boundary.
+    for ancestor in path.ancestors(){
+        if !ancestor.is_absolute(){continue;}
+        let meta=std::fs::symlink_metadata(ancestor)?;
+        if meta.file_type().is_symlink()||meta.file_attributes()&0x400!=0{
+            return Err(error("reparse path refused"));
+        }
+    }
     std::fs::canonicalize(path)
 }
 fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error>{
@@ -48,6 +60,13 @@ fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error
         ("lab-claude-win-auth-report",[id,exit]) if exit=="0"||exit=="1"=>
             Operation::Report{account:account(id)?,exit:if exit=="0"{0}else{1}},
         ("lab-claude-win-fence-review",[])=>Operation::FenceReview,
+        ("lab-claude-win-fence-init",[flag]) if flag=="--confirm-maintenance"=>Operation::FenceInit,
+        ("lab-claude-win-run",[id,exe,workspace,kind,token,flag]) if flag=="--confirm-interactive"=>{
+            let token=token.to_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+                .ok_or_else(invalid)?.to_owned();
+            Operation::Run{account:account(id)?,exe:canonical(exe)?,workspace:canonical(workspace)?,
+                mode:mode(kind).ok_or_else(invalid)?,token}
+        }
         ("lab-claude-win-create",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Create(account(id)?),
         ("lab-claude-win-remove",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Remove(account(id)?),
         _=>return Err(invalid()),
@@ -99,6 +118,18 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
             println!("login={:?} plan={:?} identity_present={} expiry_present={} authorization=unverified",
                 report.login,report.plan,report.identity_present,report.expiry_present);
         }
+        Operation::Run{account,exe,workspace,mode,token}=>{
+            let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
+                system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
+            if token!=review.token(){return Err(error("review changed; run preview again"));}
+            let status=catalog.run_external_fixed(&review,&token).map_err(error)?;
+            println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
+                status.code());
+        }
+        Operation::FenceInit=>{
+            catalog.provision_fixed_fence().map_err(error)?;
+            println!("fixed_fence_provisioned=true state=idle");
+        }
         Operation::Create(id)=>{catalog.create(id).map_err(error)?;println!("profile_created=true logged_in=unverified");}
         Operation::Remove(id)=>{catalog.remove(id).map_err(error)?;println!("registration_removed=true native_files_preserved=true");}
         Operation::Verify(_)|Operation::FenceReview=>return Err(error("invalid catalog operation")),
@@ -116,13 +147,16 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
         op=>op,
     };
     let root=root.ok_or_else(||error("missing private store"))?;
-    let maintenance=matches!(&op,Operation::Create(_)|Operation::Remove(_));
-    if (maintenance||matches!(&op,Operation::Preview{..}|Operation::FenceReview))&&!local_console(){
+    let maintenance=matches!(&op,Operation::Create(_)|Operation::Remove(_)|Operation::FenceInit);
+    let foreground=matches!(&op,Operation::Run{..});
+    if (maintenance||foreground||matches!(&op,Operation::Preview{..}|Operation::FenceReview))&&!local_console(){
         return Err(error("local interactive console required").into());
     }
     // Probe the actual volume barrier before opening or modifying the
     // catalog. Inspection mode cannot perform any mutation or launch.
-    let access=if maintenance{LocalAccess::maintenance(&root)}else{LocalAccess::inspect(&root)}.map_err(error)?;
+    let access=if maintenance{LocalAccess::maintenance(&root)}
+        else if foreground{LocalAccess::foreground(&root)}
+        else{LocalAccess::inspect(&root)}.map_err(error)?;
     let owner=access.owner_id().clone();
     let mut access=access;
     WindowsCatalog::check_store_before_open(&root,&mut access,&owner).map_err(error)?;
@@ -157,6 +191,8 @@ mod tests{
         assert!(parse(&args(&["lab-claude-win-run",r"C:\missing"])).is_err());
         assert!(parse(&args(&["lab-claude-win-create",r"C:\missing","a","--confirm"])).is_err());
         assert!(parse(&args(&["lab-claude-win-fence-release",r"C:\missing","token"])).is_err());
+        assert!(parse(&args(&["lab-claude-win-fence-init",r"C:\missing","--confirm"])).is_err());
+        assert!(parse(&args(&["lab-claude-win-run",r"C:\missing","a",r"C:\missing.exe",r"C:\workspace","login","bad-token","--confirm-interactive"])).is_err());
         assert!(matches!(parse(&args(&["--help"])),Ok(None)));
     }
 }

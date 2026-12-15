@@ -18,7 +18,7 @@ ccfbbaec074911eeca4ec7e4ce904d865ce9dced76c3a288ce38f58112e0cab4  README.md
 731d2eff6912063de1d3da55ae208b3ec0f3c7257660c3519730797581212106  bins/ai-cli/Cargo.toml
 817b7a9131d3716b6583457fa3973ca9eae6e3ad45e306f00debce8721921bfb  bins/ai-cli/src/main.rs
 83160c6bf650d73eb6cf07b8c6ab36c401fb3e5fd866fec3ca35e893552d9d0a  bins/ai-cli/tests/smoke.rs
-84cb8f0a3bccaebbcc660c74ebf719318f7bf60bb7acfcc5b6a3fc8621d7630f  bins/ai-daemon/Cargo.toml
+a8ad6750751eefcfbba4b82f8a9f6ed4108ce9dadfbbd92bbdc2414fc958a8f3  bins/ai-daemon/Cargo.toml
 31d30a59b549d3780f306ec5dffedb1e7190f27e70a3e1f7c129becbff3cb87d  bins/ai-daemon/src/catalog.rs
 ea404cde4711bdbfefdcc7688cd25035d2924feae4137e5976dfb5cef8163158  bins/ai-daemon/src/claude_profiles.rs
 6c1fc890575b05b130c15864571e16f20e5da65d0bf67eff7d453c7077261697  bins/ai-daemon/src/claude_service.rs
@@ -689,7 +689,8 @@ ed68a04497b47c24f4b74c29ea3ef80d49ac45f839c7fc55f517a517c67f1d82  docs/evidence/
 04383abb4c547d3ae400c3218ebc4aec993fa4730b8dce2188fdefee5cb27f05  docs/evidence/f14-claude-ipc-wire/windows-foreground-auth-actions.md
 1d9ce660eeb531b33e4becd70c7c136b46079c67c258521e96ed2731df52ef5a  crates/provider-gateway/src/claude/manual/native/catalog/windows/local_access.rs
 3dcd73a78eb23378a19f81e6a0d37ee75a930e5a77d34e3ad4d3e8959c7076f2  docs/evidence/f14-claude-ipc-wire/windows-local-access.md
-6c10802083cff5903daa133985e4a731f4004491b992559d94c3de5bf6f77f29  bins/ai-daemon/src/claude_windows_profiles.rs
+a2c55e2ac4d8cca97bc26579dfbac26c0bb586ac31352953a6b4e5c157f6033b  bins/ai-daemon/src/claude_windows_profiles.rs
 d925eee32f289bf31ca96d2de7d379cae8ce2af7501e5864fe93405339e88e8a  docs/evidence/f14-claude-ipc-wire/windows-offline-profile-cli.md
 70d916a8e01c2ea4d128f522559ed954596f11b04352fb0bddb66f32107ec9bf  crates/provider-gateway/src/claude/manual/native/catalog/fixed_fence.rs
 7c942c194b396eb36e38200c067e3291082ece59b1711d0e05ad8b382bc4093e  docs/evidence/f14-claude-ipc-wire/windows-fixed-external-fence.md
+ba5b5d5b4a9fef6cd613d863141a463b4f7512fd5df93e02733e71c75535ab2a  docs/evidence/f14-claude-ipc-wire/windows-fixed-foreground-cli.md
