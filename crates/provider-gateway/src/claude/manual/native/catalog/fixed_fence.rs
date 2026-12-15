@@ -86,12 +86,18 @@ pub(super) fn pending_bytes(root:&Path)->Result<Option<Vec<u8>>,Error>{
 /// same fixed length and call FlushFileBuffers through File::sync_all.
 pub(super) struct Guard{root:PathBuf,file:File,state:State}
 impl Guard{
+    #[cfg(test)]
     pub(super) fn provision(root:&Path,flush:impl FnOnce()->Result<(),Error>)->Result<Self,Error>{
+        let file=journal::private_options().read(true).write(true).create_new(true)
+            .open(root.join(NAME)).map_err(|_|Error::Io)?;
+        Self::provision_with(root,file,flush)
+    }
+    #[cfg(any(test,feature="claude-windows-local-access-lab"))]
+    pub(super) fn provision_with(root:&Path,mut file:File,flush:impl FnOnce()->Result<(),Error>)->Result<Self,Error>{
         let path=root.join(NAME);
         let state=State::fresh(Phase::Provisioning)?;
-        let mut file=journal::private_options().read(true).write(true).create_new(true)
-            .open(&path).map_err(|_|Error::Io)?;
         verify_open(root,&path,&file)?;
+        if file.metadata().map_err(|_|Error::Io)?.len()!=0{return Err(Error::Uncertain);}
         file.write_all(&state.encode()).and_then(|()|file.sync_all()).map_err(|_|Error::Uncertain)?;
         let mut guard=Self{root:root.to_owned(),file,state};
         guard.check()?;

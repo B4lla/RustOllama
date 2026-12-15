@@ -2,13 +2,14 @@
 //! the opened object. Strict opt-in policy; never rewrite existing ACLs.
 //! No path-name/user-name assertion, elevation or unsafe in this workspace.
 use super::{Error,OwnerId,canonical,principal::Principal};
-use std::{fs::{self,OpenOptions},os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},path::Path};
+use std::{fs::{self,File,OpenOptions},os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},path::Path};
 use windows_permissions::{LocalBox,SecurityDescriptor,Sid,
     constants::{AceType,SecurityInformation,SeObjectType},wrappers::{
         ConvertSecurityDescriptorToStringSecurityDescriptor,GetSecurityInfo,SetSecurityInfo}};
 
 const READ_CONTROL:u32=0x0002_0000;
 const WRITE_DAC:u32=0x0004_0000;
+const WRITE_OWNER:u32=0x0008_0000;
 const READ_ATTRIBUTES:u32=0x80;
 const REPARSE:u32=0x400;
 const OPEN_REPARSE_POINT:u32=0x0020_0000;
@@ -17,14 +18,40 @@ const MAX_ACES:u32=32;
 
 fn validate(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Result<(),Error>{
     if sd.owner()!=Some(user){return Err(Error::Identity);}
+    validate_dacl(sd,user,protected,pipe)
+}
+fn validate_dacl(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Result<(),Error>{
     let acl=sd.dacl().ok_or(Error::Path)?;
     if acl.len()==0||acl.len()>MAX_ACES{return Err(Error::Path);}
     let sddl=ConvertSecurityDescriptorToStringSecurityDescriptor(sd,SecurityInformation::Dacl)
         .map_err(|_|Error::Path)?;
     let sddl=sddl.to_str().ok_or(Error::Path)?;
-    let flags=sddl.strip_prefix("D:").and_then(|s|s.split_once('(')).map(|(f,_)|f)
+    let (flags,entries)=sddl.strip_prefix("D:").and_then(|s|s.split_once('('))
         .ok_or(Error::Path)?;
     if protected&&!matches!(flags,"P"|"PAI"|"PAR"|"PARAI"|"PAIAR"){return Err(Error::Path);}
+    // windows-permissions 0.2.4 panics on unrecognized raw ACE types
+    // and truncates unknown flags. Preflight the OS-rendered grammar
+    // before calling any of those typed getters.
+    let mut count=0usize;
+    for entry in entries.split(")("){
+        let entry=if count+1==acl.len() as usize{
+            entry.strip_suffix(')').ok_or(Error::Path)?
+        }else{entry};
+        let fields=entry.split(';').collect::<Vec<_>>();
+        if fields.len()!=6||fields[0]!="A"||!fields[3].is_empty()||!fields[4].is_empty()||
+            fields[5].is_empty()||fields.iter().any(|f|f.contains(['(',')'])){
+            return Err(Error::Path);
+        }
+        let mut flags=fields[1];
+        while !flags.is_empty(){
+            let flag=flags.get(..2).ok_or(Error::Path)?;
+            if !matches!(flag,"OI"|"CI"|"NP"|"IO"|"ID"){return Err(Error::Path);}
+            flags=&flags[2..];
+        }
+        count+=1;
+        if count>MAX_ACES as usize{return Err(Error::Path);}
+    }
+    if count!=acl.len() as usize{return Err(Error::Path);}
     let system:LocalBox<Sid>="S-1-5-18".parse().map_err(|_|Error::Path)?;
     let mut usable_owner=false;
     for index in 0..acl.len(){
@@ -76,6 +103,69 @@ pub fn check_private_directory(owner:&OwnerId,path:&Path)->Result<(),Error>{
     if principal.owner()!=owner{return Err(Error::Identity);}
     check_path(&principal,path,true,true)
 }
+/// Set the exact owner and protected DACL only on a just-created,
+/// still-empty object under an already checked private parent. Never
+/// use this to adopt or repair existing state.
+fn finish_fresh(principal:&Principal,handle:&mut File,path:&Path,directory:bool)->Result<(),Error>{
+    principal.recheck()?;
+    let meta=handle.metadata().map_err(|_|Error::Path)?;
+    if meta.is_dir()!=directory||(!directory&&(!meta.is_file()||meta.len()!=0))||
+        meta.file_attributes()&REPARSE!=0{return Err(Error::Path);}
+    if directory&&fs::read_dir(path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
+    let user:LocalBox<Sid>=principal.sid().parse().map_err(|_|Error::Identity)?;
+    let default:LocalBox<Sid>=principal.default_owner_sid()?.parse().map_err(|_|Error::Identity)?;
+    let sd=GetSecurityInfo(handle,SeObjectType::SE_FILE_OBJECT,SecurityInformation::Owner|SecurityInformation::Dacl)
+        .map_err(|_|Error::Path)?;
+    if sd.owner()!=Some(user.as_ref())&&sd.owner()!=Some(default.as_ref()){return Err(Error::Identity);}
+    validate_dacl(&sd,user.as_ref(),false,false)?;
+    let sid=principal.sid();
+    let inheritance=if directory{"OICI"}else{""};
+    let descriptor:LocalBox<SecurityDescriptor>=format!("O:{sid}D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)")
+        .parse().map_err(|_|Error::Path)?;
+    let dacl=descriptor.dacl().ok_or(Error::Path)?;
+    principal.recheck()?;
+    let changed_owner=sd.owner()!=Some(user.as_ref());
+    let info=SecurityInformation::Dacl|SecurityInformation::ProtectedDacl;
+    let (info,owner)=if changed_owner{(info|SecurityInformation::Owner,Some(user.as_ref()))}else{(info,None)};
+    SetSecurityInfo(handle,SeObjectType::SE_FILE_OBJECT,info,owner,None,Some(dacl),None)
+        .map_err(|_|Error::Path)?;
+    check_handle(principal,handle,true,false)?;
+    canonical(path,!directory)?;
+    if directory{
+        if fs::read_dir(path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
+    }else if handle.metadata().map_err(|_|Error::Io)?.len()!=0{return Err(Error::Uncertain);}
+    Ok(())
+}
+/// Only the three fixed names used by current offline provisioning.
+pub(in crate::claude::manual::native::catalog) fn create_native_file(principal:&Principal,root:&Path,name:&str)->Result<File,Error>{
+    if !matches!(name,"claude-manual.lock"|"claude-profiles-v1.pending"|"claude-external-state-v2"){
+        return Err(Error::Path);
+    }
+    check_path(principal,root,true,true)?;
+    let path=root.join(name);
+    let mut options=OpenOptions::new();
+    options.write(true).read(true).create_new(true)
+        .access_mode(0x8000_0000|0x4000_0000|READ_CONTROL|WRITE_DAC|WRITE_OWNER)
+        .share_mode(0x1|0x2).custom_flags(OPEN_REPARSE_POINT);
+    let mut handle=options.open(&path).map_err(|_|Error::Io)?;
+    finish_fresh(principal,&mut handle,&path,false)?;
+    check_path(principal,root,true,true)?;
+    check_handle(principal,&handle,true,false)?;
+    Ok(handle)
+}
+pub(super) fn ensure_journal_lock(principal:&Principal,root:&Path)->Result<(),Error>{
+    let path=root.join("claude-manual.lock");
+    match fs::symlink_metadata(&path){
+        Ok(_)=>check_path(principal,&path,false,false),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            let file=create_native_file(principal,root,"claude-manual.lock")?;
+            file.sync_all().map_err(|_|Error::Io)?;
+            Ok(())
+        }
+        Err(_)=>Err(Error::Io),
+    }
+}
+
 /// Create a new empty directory below an already private parent, then
 /// set a protected owner/SYSTEM DACL on the held handle. Existing paths
 /// are never adopted or modified. Failure preserves the empty directory
@@ -91,26 +181,10 @@ pub(super) fn create_private_directory(principal:&Principal,parent:&Path,name:&s
     fs::create_dir(&path).map_err(|_|Error::Io)?;
     canonical(&path,false)?;
     let mut opts=OpenOptions::new();
-    opts.access_mode(READ_CONTROL|WRITE_DAC|READ_ATTRIBUTES).share_mode(0x1|0x2)
+    opts.access_mode(READ_CONTROL|WRITE_DAC|WRITE_OWNER|READ_ATTRIBUTES).share_mode(0x1|0x2)
         .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS);
     let mut handle=opts.open(&path).map_err(|_|Error::Path)?;
-    let meta=handle.metadata().map_err(|_|Error::Path)?;
-    if !meta.is_dir()||meta.file_attributes()&REPARSE!=0{return Err(Error::Path);}
-    // Refuse to take ownership or repair a surprising inherited DACL.
-    // No contents have been written yet.
-    check_handle(principal,&handle,false,false)?;
-    if fs::read_dir(&path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
-    let sid=principal.sid();
-    let descriptor:LocalBox<SecurityDescriptor>=format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")
-        .parse().map_err(|_|Error::Path)?;
-    let dacl=descriptor.dacl().ok_or(Error::Path)?;
-    principal.recheck()?;
-    SetSecurityInfo(&mut handle,SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl|SecurityInformation::ProtectedDacl,
-        None,None,Some(dacl),None).map_err(|_|Error::Path)?;
-    check_handle(principal,&handle,true,false)?;
-    canonical(&path,false)?;
-    if fs::read_dir(&path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
+    finish_fresh(principal,&mut handle,&path,true)?;
     check_path(principal,parent,true,true)?;
     check_handle(principal,&handle,true,false)?;
     Ok(path)
@@ -164,6 +238,10 @@ mod tests{
         fs::create_dir(&existing).unwrap();
         assert!(create_private_directory(&principal,d.path(),"existing").is_err());
         assert!(existing.is_dir());
+    }
+    #[test]
+    fn rejects_non_allow_ace_before_typed_access(){
+        assert!(policy(&format!("O:{USER}D:P(D;;GA;;;WD)(A;;GA;;;{USER})"),true,false).is_err());
     }
     #[test]
     fn protected_exact_owner_and_system_allowed(){

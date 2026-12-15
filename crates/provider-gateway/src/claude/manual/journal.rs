@@ -151,7 +151,7 @@ impl Journal {
     /// The external Windows route may coexist with the product database
     /// owner, but must acquire the very same preprovisioned Claude lock.
     /// Never create a replacement lock or a fresh catalogue implicitly.
-    #[cfg(all(windows,feature="claude-windows-tracked-external-lab",feature="claude-windows-local-access-lab"))]
+    #[cfg(all(windows,feature="claude-windows-acl-lab"))]
     pub(super) fn open_existing(root:&Path)->Result<Self,Error>{
         Self::open_lock(root,false)
     }

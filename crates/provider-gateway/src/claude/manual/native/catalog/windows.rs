@@ -209,18 +209,30 @@ impl<A:Access> WindowsCatalog<A>{
     /// Caller retains the application's exclusive instance lease, in
     /// addition to the Journal held here. Access authenticates the real SID.
     pub fn open(root:&Path,access:A)->Result<Self,Error>{
-        Self::open_with(root,access,false,Journal::open)
+        #[cfg(feature="claude-windows-acl-lab")]
+        {
+            Self::open_with(root,access,false,|root|{
+                let principal=principal::Principal::current().map_err(|_|super::journal::Error::Path)?;
+                acl::ensure_journal_lock(&principal,root).map_err(|_|super::journal::Error::Path)?;
+                Journal::open_existing(root)
+            })
+        }
+        #[cfg(not(feature="claude-windows-acl-lab"))]
+        {Self::open_with(root,access,false,Journal::open)}
     }
     fn open_with(root:&Path,mut access:A,native_only:bool,
         open:impl FnOnce(&Path)->Result<Journal,super::journal::Error>)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let owner=access.owner()?;
         store_scoped(&mut access,&root,&owner,native_only)?;
-        let catalog=Catalog::open(open(&root).map_err(|e|match e{
+        #[allow(unused_mut)]
+        let mut catalog=Catalog::open(open(&root).map_err(|e|match e{
             super::journal::Error::Busy=>Error::Busy,
             super::journal::Error::Path=>Error::Path,
             _=>Error::Uncertain,
         })?,owner)?;
+        #[cfg(feature="claude-windows-acl-lab")]
+        {catalog.windows_private=true;}
         store_scoped(&mut access,&root,&catalog.owner,native_only)?;
         #[cfg(feature="claude-windows-principal-lab")]
         let principal=principal::Principal::current()?;
@@ -516,7 +528,8 @@ impl WindowsCatalog<local_access::LocalAccess>{
         let root=self.catalog.journal.root().to_owned();
         self.access.flush_store(&root)?;
         self.catalog.fault=true;
-        let guard=super::fixed_fence::Guard::provision(&root,||{
+        let file=acl::create_native_file(&self.principal,&root,super::fixed_fence::NAME)?;
+        let guard=super::fixed_fence::Guard::provision_with(&root,file,||{
             self.access.flush_store(&root)
         })?;
         drop(guard);
@@ -705,6 +718,9 @@ impl<A:Access> WindowsRecovery<A>{
         let root=canonical(root,false)?;
         let owner=access.owner()?;
         store(&mut access,&root,&owner)?;
+        #[cfg(feature="claude-windows-acl-lab")]
+        let journal=Journal::open_existing(&root).map_err(|_|Error::Busy)?;
+        #[cfg(not(feature="claude-windows-acl-lab"))]
         let journal=Journal::open(&root).map_err(|_|Error::Busy)?;
         let review=external_review(&journal,&owner)?;
         store(&mut access,&root,&owner)?;
@@ -727,7 +743,10 @@ impl<A:Access> WindowsRecovery<A>{
         store(&mut self.access,root,&self.owner)?;
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
-        let catalog=Catalog::open(self.journal,self.owner)?;
+        #[allow(unused_mut)]
+        let mut catalog=Catalog::open(self.journal,self.owner)?;
+        #[cfg(feature="claude-windows-acl-lab")]
+        {catalog.windows_private=true;}
         #[cfg(feature="claude-windows-principal-lab")]
         let principal=principal::Principal::current()?;
         #[cfg(feature="claude-windows-principal-lab")]

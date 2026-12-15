@@ -291,6 +291,8 @@ impl SwitchInventory{
 }
 pub struct Catalog{
     journal:Journal,owner:OwnerId,profiles:Profiles,retired_homes:Vec<PathBuf>,committed:Option<[u8;32]>,fault:bool,
+    #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+    windows_private:bool,
 }
 impl Catalog{
     pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
@@ -304,7 +306,9 @@ impl Catalog{
         let Decoded{profiles,retired_homes}=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
         journal.check_root().map_err(|_|Error::Uncertain)?;
-        Ok(Self{journal,owner,profiles,retired_homes,committed,fault:false})
+        Ok(Self{journal,owner,profiles,retired_homes,committed,fault:false,
+            #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+            windows_private:false})
     }
     fn ready(&self)->Result<(),Error>{
         if self.fault{return Err(Error::Uncertain);}
@@ -493,8 +497,16 @@ impl Catalog{
         let result=(||{
             let root=self.journal.root();let path=root.join(NAME);let staged=root.join(STAGING);
             checked_file(root,&path)?;
-            let mut file=journal::private_options().write(true).create_new(true)
-                .open(&staged).map_err(|_|Error::Io)?;
+            let ordinary=||journal::private_options().write(true).create_new(true)
+                .open(&staged).map_err(|_|Error::Io);
+            #[cfg(all(windows,feature="claude-windows-acl-lab"))]
+            let mut file=if self.windows_private{
+                let principal=windows::principal::Principal::current()?;
+                if principal.owner()!=&self.owner{return Err(Error::Identity);}
+                windows::acl::create_native_file(&principal,root,STAGING)?
+            }else{ordinary()?};
+            #[cfg(not(all(windows,feature="claude-windows-acl-lab")))]
+            let mut file=ordinary()?;
             verify_open(root,&staged,&file)?;
             self.journal.check_root().map_err(|_|Error::Uncertain)?;
             file.write_all(&raw).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;

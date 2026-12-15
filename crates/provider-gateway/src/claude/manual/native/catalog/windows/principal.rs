@@ -72,6 +72,21 @@ impl Principal{
     pub fn session(&self)->u32{self.token.session}
     #[cfg(feature="claude-windows-acl-lab")]
     pub(super) fn sid(&self)->&str{&self.token.sid}
+    /// Default owner may be Administrators on an elevated token. Used
+    /// solely to verify the owner of a newly created empty object, not
+    /// to accept existing files or another user's account.
+    #[cfg(feature="claude-windows-acl-lab")]
+    pub(super) fn default_owner_sid(&self)->Result<String,Error>{
+        self.recheck()?;
+        let token=w::HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY)
+            .map_err(|_|Error::Identity)?;
+        let w::TokenInfo::Owner(owner)=token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::Owner)
+            .map_err(|_|Error::Identity)? else{return Err(Error::Identity);};
+        let sid=w::ConvertSidToStringSid(owner.Owner().ok_or(Error::Identity)?)
+            .map_err(|_|Error::Identity)?;
+        if !canonical_sid(&sid){return Err(Error::Identity);}
+        self.recheck()?;Ok(sid)
+    }
     pub fn recheck(&self)->Result<(),Error>{
         if process_token()?!=self.token{return Err(Error::Identity);}
         Ok(())
