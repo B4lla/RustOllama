@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = []
 connector-mcp = ["dep:ai-tool-broker"]
+connector-mcp-oauth = ["connector-mcp", "ai-tool-broker/mcp-broker-custody"]
 connector-https = ["dep:reqwest"]
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
 linux-credential-store = ["dep:dbus-secret-service"]

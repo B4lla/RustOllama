@@ -185,3 +185,6 @@ pub trait Custody {
 /// host thread. The F01 checkpoint must NOT borrow this slot recursively;
 /// it uses independently held grant/stop metadata. No secret in this slot.
 pub mod route;
+
+#[cfg(feature="connector-mcp-oauth")]
+pub mod oauth;

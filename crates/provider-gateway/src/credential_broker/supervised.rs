@@ -71,6 +71,7 @@ pub struct Control {
 /// Read-only observation of the original F18 stop source, including its
 /// monotonic deadline. Cannot issue, reset or extend a stop signal.
 #[cfg(feature = "connector-mcp")]
+#[derive(Clone)]
 pub struct StopObservation {
     deadline_ms: u64,
     deadline: std::time::Instant,

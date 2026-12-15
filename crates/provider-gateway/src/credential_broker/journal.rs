@@ -1804,3 +1804,34 @@ impl DurableBroker {
         self.persist().await
     }
 }
+
+
+#[cfg(feature="connector-mcp-oauth")]
+impl DurableBroker {
+    pub(super) fn current_mcp(&mut self,now:u64,grant:&Grant,handle:Hash,
+        op:&super::mcp_adapter::McpOperation,live:&Live)->Result<(),JournalError>{
+        self.same_live(grant)?;
+        self.broker.advance(now)?;
+        let result=(||{
+            let flight=self.flight.as_ref().ok_or(JournalError::Recovery)?;
+            if &flight.grant!=grant||flight.handle!=handle||now>=flight.deadline_ms
+                ||flight.stop.requested()||flight.stop.expired()
+                ||!matches!(&flight.expected,super::supervised::Expected::Mcp(v) if *v==op.digest())
+                ||!op.valid_access(&live.access,now){
+                return Err(JournalError::Recovery);
+            }
+            let entry=self.broker.entries.get(&grant.id).filter(|e|&e.grant==grant
+                &&e.phase==Phase::Dispatched&&e.review.access==live.access)
+                .ok_or(JournalError::Recovery)?;
+            self.broker.preflight(&entry.review.access,live)?;
+            Broker::check_observation(entry,live)?;
+            let entry=self.broker.entries.get_mut(&grant.id).ok_or(JournalError::Recovery)?;
+            entry.live_deadline=live.valid_until_ms.min(flight.deadline_ms);
+            entry.observed_ms=live.observed_ms;
+            entry.live_evidence=live.evidence.clone();
+            Ok(())
+        })();
+        if result.is_err(){let _=self.broker.interrupt(now,grant);}
+        self.signal_stops();result
+    }
+}

@@ -1497,6 +1497,11 @@ pub struct McpArm {
 #[cfg(feature = "connector-mcp")]
 impl McpArm {
     pub fn control(&self)->&supervised::Control{&self.control}
+    #[cfg(feature="connector-mcp-oauth")]
+    pub(crate) fn registration(&self)->Result<McpRegistration,Error>{
+        let signal=self.stop.0.as_ref().ok_or(Error::Recovery)?.clone();
+        Ok(McpRegistration{signal,operation:self.operation,observer:self.control.stop_observation()})
+    }
     pub fn deadline_ms(&self)->u64{self.ticket.deadline_ms()}
     pub fn matches(&self,d:&Dispatch,op:&super::mcp_adapter::McpOperation,now:u64)->bool{
         self.ticket.grant==d.grant()&&self.operation==op.digest()
@@ -1634,5 +1639,40 @@ impl<B:OsStore> Service<B>{
         }
         settled.stop.disarm();
         Ok(())
+    }
+}
+
+
+/// Exact registered grant and original stop source. No ability to launch,
+/// reset the deadline or manufacture a new registration.
+#[cfg(feature="connector-mcp-oauth")]
+pub struct McpRegistration {
+    signal:StopSignal,
+    operation:Hash,
+    observer:supervised::StopObservation,
+}
+#[cfg(feature="connector-mcp-oauth")]
+impl McpRegistration {
+    pub fn grant(&self)->Grant{self.signal.grant}
+    pub fn operation(&self)->Hash{self.operation}
+    pub fn observer(&self)->supervised::StopObservation{self.observer.clone()}
+    pub fn request_stop(&self){self.signal.sender.send_replace(true);}
+}
+#[cfg(feature="connector-mcp-oauth")]
+impl<B:OsStore> Service<B>{
+    /// Fresh authority for an already staged exact MCP flight. Works while
+    /// the linear dispatch is held by the SDK wrapper, not by the caller.
+    pub async fn current_mcp(&mut self,now:u64,registration:&McpRegistration,
+        op:&super::mcp_adapter::McpOperation,live:&Live)->Result<(),Error>{
+        self.verify().await?;
+        let grant=registration.grant();
+        self.check_registered_stop(now,&grant)?;
+        if registration.operation()!=op.digest()||registration.observer.stopped()
+            ||!self.vault.current_for_completion(&live.access.credential,&grant,now){
+            registration.request_stop();return Err(Error::Recovery);
+        }
+        let result=self.broker.current_mcp(now,&grant,registration.signal.handle,op,live);
+        if result.is_err(){registration.request_stop();}
+        self.signal_registered_stops();Ok(result?)
     }
 }
