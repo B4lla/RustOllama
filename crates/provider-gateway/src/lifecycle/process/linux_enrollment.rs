@@ -4,7 +4,7 @@
 //! Scope: reviewed personal ChatGPT subscriptions with a private file-backed
 //! CODEX_HOME. Managed workspace routing and other storage modes fail closed.
 //! Native files stay with Codex; this module never reads their contents.
-use super::{Error, cgroup, hash_file, onboarding};
+use super::{Error, cgroup, hash_file, onboarding, logout};
 use crate::{AccountKey, Billing, codex::{account_registry::Platform, checkpoint::Anchor,
     wire_v2::{auth, startup}}, lifecycle::Digest};
 use ai_domain::EvidenceId;
@@ -24,11 +24,8 @@ fn evidence(kind: &str, values: &[&[u8]]) -> Result<EvidenceId> {
     EvidenceId::parse(&format!("linux-{kind}-{hex}")).map_err(|_| Error::Review)
 }
 fn local_uid() -> Result<u32> {
-    let (a, _b) = std::os::unix::net::UnixStream::pair().map_err(|_| Error::Io)?;
     // Tokio's safe SO_PEERCRED wrapper; the socket is never used for I/O.
-    let a = tokio::net::UnixStream::from_std({
-        a.set_nonblocking(true).map_err(|_| Error::Io)?; a
-    }).map_err(|_| Error::Io)?;
+    let (a, _b) = tokio::net::UnixStream::pair().map_err(|_| Error::Io)?;
     Ok(a.peer_cred().map_err(|_| Error::Io)?.uid())
 }
 fn exact(path: &Path) -> Result<fs::Metadata> {
@@ -149,6 +146,42 @@ fn identity(account: &AccountKey, user: &str) -> Digest {
     digest(b"rust-ai/codex-personal-identity/v1", &[account.owner.as_str().as_bytes(),
         account.provider.as_str().as_bytes(),user.as_bytes()])
 }
+/// Stable opaque identity for a private directory on this OS installation.
+/// A relocated or replaced profile requires explicit recovery, not reuse.
+pub fn profile_identity(path: &Path) -> Result<Digest> {
+    let uid=local_uid()?;
+    private_dir(path.parent().ok_or(Error::Path)?,uid)?;
+    let m=private_dir(path,uid)?;
+    let name=path.to_str().ok_or(Error::Path)?;
+    Ok(digest(b"rust-ai/codex-linux-profile/v1",&[name.as_bytes(),&uid.to_le_bytes(),&m.dev().to_le_bytes(),&m.ino().to_le_bytes()]))
+}
+/// Provision only a NEW dedicated profile under an already reviewed private
+/// directory outside backup scope. Never copy or import another account's
+/// native auth.json. The caller provides the pinned, reviewed config bytes.
+pub fn create_profile(parent:&Path, account:&AccountKey, config:&[u8],
+    expected_config:Digest, confirmed:bool)->Result<(PathBuf,Digest)> {
+    use std::{io::Write,os::unix::fs::{DirBuilderExt,OpenOptionsExt}};
+    let uid=local_uid()?;
+    private_dir(parent,uid)?;
+    let actual:Digest=Sha256::digest(config).into();
+    if !confirmed || uid==0 || account.provider.as_str()!="codex"
+        || config.is_empty() || config.len()>64*1024 || expected_config!=actual {return Err(Error::Review);}
+    let key=digest(b"rust-ai/codex-profile-directory/v1",&[account.owner.as_str().as_bytes(),account.account.as_str().as_bytes()]);
+    let suffix:String=key.iter().map(|b|format!("{b:02x}")).collect();
+    let path=parent.join(format!("profile-{suffix}"));
+    let mut builder=fs::DirBuilder::new(); builder.mode(0o700);
+    builder.create(&path).map_err(|_|Error::Io)?;
+    private_dir(&path,uid)?;
+    let file=path.join("config.toml");
+    let mut output=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).map_err(|_|Error::Io)?;
+    output.write_all(config).and_then(|_|output.sync_all()).map_err(|_|Error::Io)?;
+    private_file(&file,uid,64*1024)?;
+    fs::File::open(&path).and_then(|f|f.sync_all()).map_err(|_|Error::Io)?;
+    fs::File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Io)?;
+    let id=profile_identity(&path)?;
+    Ok((path,id))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Fresh, Initialized, BrowserOpened, Verified, Exited, Activated, Uncertain }
 
@@ -173,6 +206,7 @@ impl LinuxEnrollment {
             || policy.config_sha256==[0;32] { return Err(Error::Review); }
         let uid=local_uid()?;
         let root=prepared.profile().to_owned();
+        if uid==0 || profile_identity(&root)?!=review.profile_root {return Err(Error::Review);}
         private_dir(root.parent().ok_or(Error::Path)?,uid)?;
         let meta=private_dir(&root,uid)?;
         let config_path=root.join("config.toml");
@@ -199,6 +233,7 @@ impl LinuxEnrollment {
             || Stamp::of(&private_file(&self.root.join("config.toml"),self.uid,64*1024)?)!=self.config {
             return Err(Error::Review);
         }
+        if profile_identity(&self.root)?!=self.review.profile_root {return Err(Error::Review);}
         self.executable.check()
     }
     fn credentials_present(&self)->Result<()> {
@@ -214,7 +249,7 @@ impl LinuxEnrollment {
     }
     fn opener_ok(&mut self)->bool {
         let Some(child)=&mut self.opener else {return false;};
-        matches!(child.try_wait(),Ok(None)) || matches!(child.try_wait(),Ok(Some(status)) if status.success())
+        match child.try_wait() { Ok(None)=>true, Ok(Some(status))=>status.success(), Err(_)=>false }
     }
     fn current(&mut self,review:&auth::Review,now:u64)->Result<()> {
         if review!=&self.review || now<self.last_now || now<review.observed_ms || now>=review.expires_ms
@@ -304,6 +339,102 @@ impl Platform for LinuxEnrollment {
         if let Some(child)=&mut self.opener {let _=child.try_wait();}
     }
 }
+/// Linux logout uses the exact same profile/identity derivation, verified
+/// signed-out RPC and an independent empty cgroup. Never erase credentials
+/// to simulate a successful logout. The service verifies central revocation.
+pub struct LinuxLogout {
+    account:AccountKey, fingerprint:Digest, profile:Digest, root:PathBuf,
+    uid:u32, config:Stamp, policy:Policy, executable:Artifact,
+    group:cgroup::Witness, last_now:u64, initialized:bool, identity_checked:bool,
+    exit_verified:bool,
+}
+impl LinuxLogout {
+    pub fn new(p:&logout::Prepared,policy:Policy,mut group:cgroup::Witness)->Result<Self> {
+        let r=p.review(); let uid=local_uid()?; let fingerprint=p.fingerprint().map_err(|_|Error::Review)?;
+        if uid==0 || r.account!=policy.account || r.release!=policy.release || r.schema!=policy.schema
+            || r.policy!=policy.policy_revision || p.binary()!=policy.executable_sha256
+            || group.fingerprint()!=fingerprint || !group.empty()? || profile_identity(p.profile())?!=r.profile {
+            return Err(Error::Review);
+        }
+        let root=p.profile().to_owned();
+        let config_path=root.join("config.toml");
+        let config=Stamp::of(&private_file(&config_path,uid,64*1024)?);
+        if hash_file(&config_path)?!=policy.config_sha256
+            || Stamp::of(&private_file(&config_path,uid,64*1024)?)!=config {return Err(Error::Review);}
+        private_file(&root.join("auth.json"),uid,1024*1024)?;
+        let executable=Artifact::read(p.executable(),policy.executable_sha256)?;
+        Ok(Self{account:r.account.clone(),fingerprint,profile:r.profile,root,uid,config,policy,executable,
+            group,last_now:0,initialized:false,identity_checked:false,exit_verified:false})
+    }
+    fn same(&self,p:&logout::Prepared)->bool {
+        p.review().account==self.account && p.review().profile==self.profile
+            && p.fingerprint().is_ok_and(|f|f==self.fingerprint) && p.profile()==self.root
+            && p.executable()==self.executable.path && p.binary()==self.executable.sha
+    }
+    fn files(&self)->Result<()> {
+        if profile_identity(&self.root)?!=self.profile || local_uid()?!=self.uid
+            || Stamp::of(&private_file(&self.root.join("config.toml"),self.uid,64*1024)?)!=self.config {
+            return Err(Error::Review);
+        }
+        self.executable.check()
+    }
+    fn auth_absent(&self)->bool {
+        matches!(fs::symlink_metadata(self.root.join("auth.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    }
+}
+impl logout::Host for LinuxLogout {
+    fn revalidate(&mut self,p:&logout::Prepared,now:u64)->bool {
+        if !self.same(p) || !p.review().valid_at(now) || now<self.last_now || self.files().is_err() {return false;}
+        if self.exit_verified && (!self.auth_absent() || !matches!(self.group.empty(),Ok(true))) {return false;}
+        self.last_now=now; true
+    }
+    fn verify_initialized(&mut self,p:&logout::Prepared,response:&startup::InitializeResponse)->bool {
+        if !self.same(p) || self.initialized || self.files().is_err() || !matches!(self.group.empty(),Ok(false))
+            || response.platform_os()!="linux" || Path::new(response.codex_home())!=self.root {return false;}
+        self.initialized=true; true
+    }
+    fn verify_identity(&mut self,p:&logout::Prepared,account:auth::AccountView<'_>)->bool {
+        if !self.same(p) || !self.initialized || self.identity_checked || self.files().is_err()
+            || !matches!(self.group.empty(),Ok(false)) || account.workspace_name.is_some()
+            || !self.policy.allowed_personal_plans.contains(account.plan_type)
+            || identity(&self.account,account.user_id)!=p.review().identity {return false;}
+        self.identity_checked=true; true
+    }
+    fn verify_exit(&mut self,p:&logout::Prepared,exit:onboarding::Exit,now:u64)->Result<EvidenceId> {
+        if !self.same(p) || !self.identity_checked || self.exit_verified || now<self.last_now
+            || !self.group.empty()? || !self.auth_absent() {return Err(Error::Review);}
+        self.files()?;
+        let proof=evidence("logout",&[&self.fingerprint,&self.profile,&p.review().identity,
+            &exit.code.unwrap_or(i32::MIN).to_le_bytes(),&now.to_le_bytes()])?;
+        self.exit_verified=true; Ok(proof)
+    }
+}
+
+/// Conservative recovery of an abandoned login only when the exact private
+/// profile is still configuration-only and the dedicated subtree is empty.
+/// Native credentials remaining after login must be reconciled via the
+/// official provider; never remove files as a substitute for logout.
+pub struct LinuxEmptyCleanup { root:PathBuf, group:cgroup::Witness, config:Digest }
+impl LinuxEmptyCleanup {
+    pub fn new(root:PathBuf,group:cgroup::Witness,config:Digest)->Self {Self{root,group,config}}
+}
+impl crate::codex::account_registry::CleanupAuthority for LinuxEmptyCleanup {
+    fn verify_cleanup(&mut self,target:&crate::codex::account_registry::CleanupTarget,now:u64)->Result<EvidenceId> {
+        let uid=local_uid()?;
+        let path=self.root.to_str().ok_or(Error::Path)?;
+        if uid==0 || profile_identity(&self.root)?!=target.profile
+            || digest(b"rust-ai/codex-profile-path/v1",&[path.as_bytes()])!=target.path_digest
+            || self.group.fingerprint()!=target.fingerprint || !self.group.empty()? {return Err(Error::Review);}
+        let mut entries=fs::read_dir(&self.root).map_err(|_|Error::Io)?;
+        if entries.next().transpose().map_err(|_|Error::Io)?.is_none_or(|e|e.file_name()!="config.toml")
+            || entries.next().is_some() {return Err(Error::Review);}
+        let config=self.root.join("config.toml");
+        private_file(&config,uid,64*1024)?;
+        if self.config==[0;32] || hash_file(&config)?!=self.config {return Err(Error::Review);}
+        evidence("abandoned",&[&target.fingerprint,&target.registry_anchor.tail,&now.to_le_bytes()])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

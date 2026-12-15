@@ -13,7 +13,7 @@ use ai_provider_gateway::{
         startup::{self, Configuration, Lease, LeasedStore, Started}},
     credential_vault::{BackendError, OsStore},
     lifecycle::{self, Pool, Limits, sessions::{Book, Segment},
-        process::{admission, retirement, turn_driver, logout, cgroup}},
+        process::{admission, retirement, turn_driver, logout, cgroup, linux_enrollment}},
 };
 use sha2::{Digest, Sha256};
 use std::{fs, path::{Path, PathBuf}, sync::Arc};
@@ -217,6 +217,19 @@ impl<B: OsStore> Runtime<B> {
         Ok(())
     }
 
+    /// Concrete Linux platform path; caller supplies only the trusted
+    /// release/configuration policy and reviewed dedicated containment.
+    pub async fn enroll_linux(&mut self, clock:&impl Clock, mut request:enrollment::Request,
+        decoder:&wire_v2::Decoder, policy:linux_enrollment::Policy,
+        cancel:&tokio::sync::watch::Receiver<bool>, progress:&tokio::sync::watch::Sender<enrollment::Progress>,
+    )->Result<AccountEntry,Error> {
+        self.principal().await?;
+        if policy.account.owner!=self.owner {return Err(Error::Principal);}
+        let witness=request.containment.witness().map_err(Error::Registry)?;
+        let mut platform=linux_enrollment::LinuxEnrollment::new(&request.prepared,policy,witness)
+            .map_err(Error::Registry)?;
+        self.enroll(clock,request,decoder,&mut platform,cancel,progress).await
+    }
     pub async fn enroll<H: Platform>(&mut self, clock: &impl Clock, request: enrollment::Request,
         decoder: &wire_v2::Decoder, platform: &mut H, cancel: &tokio::sync::watch::Receiver<bool>,
         progress: &tokio::sync::watch::Sender<enrollment::Progress>,
@@ -243,6 +256,15 @@ impl<B: OsStore> Runtime<B> {
         let mut accounts = crate::codex_accounts::Accounts::attach(&mut self.db, self.uid, self.owner.clone(),
             &mut *broker, &mut self.journal, &mut self.profile_anchor, &mut self.pool).await.map_err(Error::Accounts)?;
         accounts.revoke_idle(clock, account, generation, confirmed, evidence).await.map_err(Error::Accounts)
+    }
+    pub async fn logout_linux(&mut self,clock:&impl Clock,prepared:logout::Prepared,
+        decoder:&wire_v2::Decoder,policy:linux_enrollment::Policy,timeout:u64,mut group:cgroup::Group,
+    )->Result<EvidenceId,Error> {
+        self.principal().await?;
+        if policy.account.owner!=self.owner {return Err(Error::Principal);}
+        let witness=group.witness().map_err(Error::Registry)?;
+        let mut platform=linux_enrollment::LinuxLogout::new(&prepared,policy,witness).map_err(Error::Registry)?;
+        self.logout(clock,prepared,decoder,&mut platform,timeout,group).await
     }
     pub async fn logout(&mut self, clock: &impl Clock, prepared: logout::Prepared,
         decoder: &wire_v2::Decoder, platform: &mut impl logout::Host, timeout: u64,
