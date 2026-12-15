@@ -157,6 +157,14 @@ impl<'a> Registry<'a> {
         ));
         Ok(dir.join(format!("{name}.json")))
     }
+    /// A new onboarding attempt may not reuse a durable registration slot,
+    /// including an invalid or aliased file. Reopening never creates it.
+    pub(super) fn ensure_fresh(&self, key: &AccountKey) -> Result<()> {
+        match fs::symlink_metadata(self.path(key)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(process::Error::Review),
+        }
+    }
     fn check_file(&self, m: &fs::Metadata) -> Result<()> {
         if !m.is_file()
             || m.uid() != self.uid
@@ -287,7 +295,7 @@ impl<'a> Registry<'a> {
         }
         Ok(())
     }
-    fn validate_selection(&self, r: &SelectionReview, staged: &EvidenceId) -> Result<()> {
+    pub(super) fn validate_selection(&self, r: &SelectionReview, staged: &EvidenceId) -> Result<()> {
         let saved = self.read(&r.snapshot.key)?;
         if saved.evidence()? != *staged
             || r.generation != 1
@@ -542,10 +550,8 @@ impl<H: Host> auth::Host for RegistryHost<'_, '_, H> {
 }
 impl<H: Host> Host for RegistryHost<'_, '_, H> {
     fn claim_launch(&mut self, p: &Prepared, now: u64) -> Result<EvidenceId> {
-        match fs::symlink_metadata(self.registry.path(&p.review().account)?) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.inner.claim_launch(p, now),
-            _ => Err(process::Error::Review),
-        }
+        self.registry.ensure_fresh(&p.review().account)?;
+        self.inner.claim_launch(p, now)
     }
     fn check_claim(&mut self, p: &Prepared, c: &EvidenceId, now: u64) -> bool {
         self.inner.check_claim(p, c, now)
