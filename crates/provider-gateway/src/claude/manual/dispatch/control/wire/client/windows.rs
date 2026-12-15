@@ -14,6 +14,32 @@ pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
 pub trait Security{
     fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>;
 }
+/// Concrete client-side verifier for a separately trusted daemon process
+/// and exact executable path. The endpoint independently checks native
+/// DACL, pipe IDs, owner and token generation before/after each exchange.
+/// This does not establish a publisher signature or loaded-image hash.
+pub struct PinnedDaemon{
+    process:WindowsRetained,executable:std::path::PathBuf,native:NativePrincipal,token:PeerPin,
+}
+impl PinnedDaemon{
+    pub fn new(daemon:&ProcessRef,executable:std::path::PathBuf)->Result<Self,Error>{
+        let native=NativePrincipal::current().map_err(|_|Error::Security)?;
+        let process=WindowsRetained::open(daemon,Some(&executable)).map_err(|_|Error::Peer)?;
+        let token=native.pin_process(daemon).map_err(|_|Error::Security)?;
+        process.require_alive(Some(&executable)).map_err(|_|Error::Peer)?;
+        Ok(Self{process,executable,native,token})
+    }
+}
+impl Security for PinnedDaemon{
+    fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>{
+        if self.process.process()!=daemon{return Err(Error::Security);}
+        self.process.require_alive(Some(&self.executable)).map_err(|_|Error::Peer)?;
+        acl::check_pipe(&self.native,pipe).map_err(|_|Error::Security)?;
+        pipe_peer::verify(pipe,false,&self.native,daemon).map_err(|_|Error::Security)?;
+        self.native.recheck_peer(&self.token).map_err(|_|Error::Security)?;
+        self.process.require_alive(Some(&self.executable)).map_err(|_|Error::Peer)
+    }
+}
 pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B,
     native:NativePrincipal,token:PeerPin}
 impl<B:Security> Session<B>{

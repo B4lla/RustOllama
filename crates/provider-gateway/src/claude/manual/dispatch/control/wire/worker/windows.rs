@@ -7,6 +7,7 @@ use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
         secure_pipe::{PipeName,SecureListener,SecureServer}}};
 use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker},time::{Duration,Instant}};
 const ACCEPT_LIMIT:Duration=Duration::from_secs(30);
+pub mod broker;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Security,Shape,Io,Busy,Closed,Worker(WorkerError)}
@@ -75,7 +76,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.native=Some(native);
         self.waiting=Some((listener,Instant::now()));Ok(name)
     }
-    pub fn quiescent(&self)->bool{self.worker.quiescent()}
+    pub fn quiescent(&self)->bool{self.waiting.is_none()&&self.worker.quiescent()}
     pub fn recover(&mut self)->Result<(),Error>{
         if self.waiting.is_some(){return Err(Error::Busy);}
         self.worker.recover().map_err(Error::Worker)

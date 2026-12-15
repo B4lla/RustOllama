@@ -230,11 +230,11 @@ afe244b7b29091a2bb02eb9b9fd64697cbdca9e3db8fb025c047f8ef54ca4a03  crates/provide
 b96a3586aac99ada19b88d3b82836976dcea3c2d14375500a438f7d018564275  crates/provider-gateway/src/claude/manual/dispatch/control/wire.rs
 4a942c220a8367f9132fae043fe9060a454b46471776b5eeee9992d93188f118  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client.rs
 f59e081e15d5f707be721760fbc103c05ca6ef28187775261df2be67a54b6dba  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/linux.rs
-edf98101bc174966ab2bbd83f871c2989533da3dbe77653d0989d14c764573ea  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/windows.rs
+d4e375c9194bf6b7a2fc90ddd5a206a3a62bee04a6fb66998d65f6051f0f29fc  crates/provider-gateway/src/claude/manual/dispatch/control/wire/client/windows.rs
 fb31eba07c1ee056fbe0abea9f40851c056d5b7168b597b4bcd07b995cf9cc21  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker.rs
 b56c5b541c2cc5841c1b376fe402e88b08abb0d3136bccba49de43b4c2f0f0f1  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/linux.rs
 ae6bb74ef41f2c4d4391f999ec8225f934c9a9d437e50ab53e14cf831b3fbd9d  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/linux/broker.rs
-a111ad7d4d3ab67189c2ce7d77e71ccd95873936fd4ef78f7f073d083b812184  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows.rs
+5a7cee399263e42ecb40f84682d27edd888b5ea9045b65a64735a97215aca185  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows.rs
 997c24b50c55081e983a7b59bd9b5227e0d3939367de416ec50619f9029ff9e6  crates/provider-gateway/src/claude/manual/dispatch/tests.rs
 71395fa854a0df1c346f5a1a8c55e4c2e4096ddf8774db7f395d2d09c15f263f  crates/provider-gateway/src/claude/manual/host.rs
 214bda2fec6803e478b9c88c4d3b0fccb13a60985a3ea93b9278ecf4d2867898  crates/provider-gateway/src/claude/manual/journal.rs
@@ -680,3 +680,5 @@ ea6bf01daccc606b4e1c67c123a052d7286ac6293b207d4fe280d36d32ff5b32  crates/provide
 179afdf6ce8956d5c66e56f386071a4c61d4fbf6f94727bbffdc4badab443985  docs/evidence/f14-claude-ipc-wire/windows-pipe-peer-pid.md
 f6739d065b824b1469099867758a445a02d94ad874538df9a404a6ab0392678f  crates/provider-gateway/src/claude/manual/native/catalog/windows/secure_pipe.rs
 504e470e1f74c9ed175fd9282b085293508318173f9401865548d3ed122a906b  docs/evidence/f14-claude-ipc-wire/windows-private-pipe-provision.md
+2cc1e0dff167822a9c12fd40277f70404b0fcfd9375bf46607ec9a01f2e2f8a6  crates/provider-gateway/src/claude/manual/dispatch/control/wire/worker/windows/broker.rs
+7533f1c257ad19dcc4b6d96f31e585421f3c730977b34345890d5d0ecd604e21  docs/evidence/f14-claude-ipc-wire/windows-pinned-human-broker.md
