@@ -511,7 +511,7 @@ impl Model {
     pub fn manual_pty_draft(&self)->Option<&str>{self.manual_pty.draft(self.display.panel)}
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_key(&mut self,key:Key<'_>)->bool{if !self.mapped_scope_current(){return false;}self.manual_pty.key(self.display.panel,key)}
-    pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel) }
+    pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel)||self.active_scope_delay().is_some() }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
@@ -624,6 +624,43 @@ impl Model {
         let accepted=self.workspace_view.start_failed(revision, locale);
         if accepted{if let Some(kind)=self.workspace_view.completion_notice(was_write){self.notify(Panel::Explorer,kind);}}
         accepted
+    }
+    /// Native shells arm a one-shot timer only while a mapping is active.
+    pub fn active_scope_delay(&self)->Option<std::time::Duration>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.service_review.active_check_delay()}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {None}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn reconcile_active_scope(&mut self)->bool{
+        if !self.service_review.mapped_revoked(){return false;}
+        #[cfg(feature="manual-pty")]
+        let changed=self.manual_pty.revoke_project();
+        #[cfg(not(feature="manual-pty"))]
+        let changed=false;
+        if !self.can_deactivate_file_binding(){return changed;}
+        if !self.workspace_view.unmap_files(){return changed;}
+        #[cfg(feature="manual-pty")]
+        if !self.manual_pty.unmap_project(){return true;}
+        if !self.git_capture.unmap_project(){return true;}
+        self.service_review.forget_active_files();self.update_display(self.display.panel,0,true);true
+    }
+    pub fn active_scope_tick(&mut self)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            let busy=self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()||self.service_review.database_write_in_flight();
+            let (changed,notice)=self.service_review.active_check_tick(self.display.panel,!busy);
+            if notice.is_some(){self.notify(self.display.panel,notifications::Kind::ServiceReviewFailed);}
+            #[cfg(feature="manual-pty")]
+            let stopped=if !self.mapped_scope_current()&&!self.service_review.active_check_pending(){self.manual_pty.suspend_expired_project()}else{false};
+            #[cfg(not(feature="manual-pty"))]
+            let stopped=false;
+            let reconciled=if !busy{self.reconcile_active_scope()}else{false};
+            changed||stopped||reconciled
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {false}
     }
     fn mapped_scope_current(&self)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -756,16 +793,7 @@ impl Model {
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if matches!(command,ServiceReviewCommand::RecheckActiveFiles|ServiceReviewCommand::PollActiveFiles){
                     let (changed,notice)=self.service_review.apply_active_check(panel,revision,command);
-                    if changed&&self.service_review.mapped_revoked(){
-                        #[cfg(feature="manual-pty")]
-                        self.manual_pty.revoke_project();
-                        if self.can_deactivate_file_binding(){
-                            let _=self.workspace_view.unmap_files();let _=self.git_capture.unmap_project();
-                            #[cfg(feature="manual-pty")]
-                            let _=self.manual_pty.unmap_project();
-                            self.service_review.forget_active_files();self.update_display(panel,0,true);
-                        }
-                    }
+                    if changed{let _=self.reconcile_active_scope();}
                     if notice.is_some(){self.notify(panel,notifications::Kind::ServiceReviewFailed);}
                     return changed;
                 }
