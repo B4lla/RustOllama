@@ -13,7 +13,7 @@ const MAX_BINARY:u64=512*1024*1024;
 struct Pin{path:PathBuf,digest:String}
 #[derive(Clone)]
 pub(crate) struct Config{
-    terminal:Pin,daemon:Pin,claude:Pin,workspace:PathBuf,
+    terminal:Pin,daemon:Pin,claude:Pin,workspace:Option<PathBuf>,
     installation:String,witness:String,vault:String,profile:String,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -28,6 +28,7 @@ impl Operation{
             Self::Open=>Some("open"),Self::Resume=>Some("resume"),_=>None}
     }
     fn needs_claude(self)->bool{self.mode().is_some()||self==Self::Diagnose}
+    fn requires_workspace(self)->bool{matches!(self,Self::Open|Self::Resume)}
     fn label(self,l:Locale)->&'static str{
         match self{
             Self::Create=>tr(l,"Create native profile","Crear perfil nativo"),
@@ -60,7 +61,7 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-native-terminal").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
     let invalid=||io::Error::new(io::ErrorKind::InvalidInput,
-        "--claude-native-terminal requires final XTERM XTERM_SHA DAEMON DAEMON_SHA CLAUDE CLAUDE_SHA WORKSPACE INSTALLATION WITNESS VAULT PROFILE");
+        "--claude-native-terminal requires final XTERM XTERM_SHA DAEMON DAEMON_SHA CLAUDE CLAUDE_SHA WORKSPACE_OR_DASH INSTALLATION WITNESS VAULT PROFILE");
     let i=positions[0];
     if positions.len()!=1||i==0||i.checked_add(12)!=Some(args.len()){return Err(invalid());}
     let tail=args.split_off(i);
@@ -81,7 +82,7 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
     let vault=vault.to_str().filter(|s|collection(s)&&*s!=witness).ok_or_else(invalid)?;
     let profile=profile.to_str().filter(|s|profile_id(s)).ok_or_else(invalid)?;
     Ok((args,Some(Config{terminal,daemon:pin(daemon,daemon_sha)?,claude:pin(claude,claude_sha)?,
-        workspace:path(workspace)?,installation:installation.into(),witness:witness.into(),vault:vault.into(),profile:profile.into()})))
+        workspace:if workspace=="-"{None}else{Some(path(workspace)?)},installation:installation.into(),witness:witness.into(),vault:vault.into(),profile:profile.into()})))
 }
 fn same_file(a:&fs::Metadata,b:&fs::Metadata)->bool{
     a.dev()==b.dev()&&a.ino()==b.ino()&&a.len()==b.len()&&a.mode()==b.mode()&&a.uid()==b.uid()
@@ -126,9 +127,11 @@ impl Prepared{
         if ai_ipc::linux::checked_directory(&self.dir).map_err(|_|Failure::UnsafeFile)?!=self.dir{
             return Err(Failure::UnsafeFile);
         }
-        if self.operation.needs_claude()&&
-            ai_ipc::linux::checked_directory(&self.config.workspace).map_err(|_|Failure::UnsafeFile)?!=self.config.workspace{
-            return Err(Failure::UnsafeFile);
+        if self.operation.requires_workspace(){
+            let workspace=self.config.workspace.as_ref().ok_or(Failure::Invalid)?;
+            if ai_ipc::linux::checked_directory(workspace).map_err(|_|Failure::UnsafeFile)?!=*workspace{
+                return Err(Failure::UnsafeFile);
+            }
         }
         catalog_capture::check(cancel)
     }
@@ -146,9 +149,11 @@ impl Prepared{
             Operation::RevokeLocal=>{command.arg("revoke-local").arg(&self.profile).arg("1");}
             Operation::ReconcileLocalRevoke=>{command.arg("reconcile-local-revoke").arg(&self.profile).arg("1");}
             Operation::Diagnose=>{command.arg("diagnose-serve").arg(&self.profile).arg(&c.claude.path)
-                .arg(&c.workspace).arg(&c.claude.digest);}
+                .arg("-").arg(&c.claude.digest);}
             mode=>{if let Some(mode)=mode.mode(){command.arg("run-serve").arg(&self.profile)
-                .arg(&c.claude.path).arg(&c.workspace).arg(mode).arg(&c.claude.digest);}}
+                .arg(&c.claude.path)
+                .arg(if self.operation.requires_workspace(){c.workspace.as_deref().unwrap_or(Path::new("-"))}else{Path::new("-")})
+                .arg(mode).arg(&c.claude.digest);}}
         }
         // Only local desktop/keyring session routing; no inherited API keys,
         // shell flags, arbitrary config or captured terminal I/O.
@@ -180,6 +185,9 @@ impl View{
     pub(crate) fn configured(&self)->bool{self.config.is_some()}
     pub(crate) fn config(&self)->Option<Config>{self.config.clone()}
     pub(crate) fn fallback_profile(&self)->Option<&str>{Some(self.config.as_ref()?.profile.as_str())}
+    pub(crate) fn supports(&self,operation:Operation)->bool{
+        self.config.as_ref().is_some_and(|c|!operation.requires_workspace()||c.workspace.is_some())
+    }
     pub(crate) fn can_prepare(&self)->bool{
         self.configured()&&self.active.is_none()&&!matches!(self.last,Some(Outcome::Uncertain))
     }
@@ -233,7 +241,12 @@ impl View{
             rows.push(format!("{}: {:?}",tr(l,"Instance","Instancia"),review.dir));
             if review.operation.needs_claude(){
                 rows.push(format!("Claude: {:?} · SHA256 {}",c.claude.path,c.claude.digest));
-                rows.push(format!("Workspace: {:?}",c.workspace));
+                if review.operation.requires_workspace(){
+                    rows.push(format!("Workspace: {:?}",c.workspace));
+                }else{
+                    rows.push(tr(l,"Account-only: the daemon reviews the private profile directory; no project is opened.",
+                        "Solo cuenta: el daemon revisa el directorio privado del perfil; no se abre ningún proyecto.").into());
+                }
             }
             rows.push(if review.fresh(){tr(l,"Open reviewed terminal to continue; expires after 30 seconds.",
                 "Abre la terminal revisada para continuar; caduca a los 30 segundos.")}
@@ -260,7 +273,7 @@ mod tests{
     fn config()->Config{
         let pin=|path:&str|Pin{path:path.into(),digest:"a".repeat(64)};
         Config{terminal:pin("/usr/bin/xterm"),daemon:pin("/opt/ai-daemon"),claude:pin("/opt/claude"),
-            workspace:"/workspace".into(),installation:"b".repeat(64),
+            workspace:Some("/workspace".into()),installation:"b".repeat(64),
             witness:"/org/freedesktop/secrets/collection/witness".into(),
             vault:"/org/freedesktop/secrets/collection/vault".into(),profile:"new-profile".into()}
     }
@@ -283,8 +296,9 @@ mod tests{
                 Operation::ReconcileLocalRevoke=>assert_eq!(&args[10..],["reconcile-local-revoke","profile-one","1"]),
                 Operation::Create=>assert_eq!(&args[10..],["create","profile-one"]),
                 Operation::Forget=>assert_eq!(&args[10..],["forget-unregistered","profile-one"]),
-                Operation::Diagnose=>assert_eq!(args[10],"diagnose-serve"),
-                _=>{assert_eq!(args[10],"run-serve");assert_eq!(args[14],operation.mode().unwrap());}
+                Operation::Diagnose=>{assert_eq!(args[10],"diagnose-serve");assert_eq!(args[13],"-");},
+                _=>{assert_eq!(args[10],"run-serve");assert_eq!(args[14],operation.mode().unwrap());
+                    assert_eq!(args[13],if operation.requires_workspace(){"/workspace"}else{"-"});}
             }
         }
         assert!(!profile_id("../other"));
@@ -296,12 +310,19 @@ mod tests{
         let args:Vec<OsString>=vec!["fixtures".into(),"--claude-native-terminal".into(),
             c.terminal.path.into_os_string(),c.terminal.digest.into(),c.daemon.path.into_os_string(),
             c.daemon.digest.into(),c.claude.path.into_os_string(),c.claude.digest.into(),
-            c.workspace.into_os_string(),c.installation.into(),c.witness.into(),c.vault.into(),c.profile.into()];
+            c.workspace.unwrap_or_else(||PathBuf::from("-")).into_os_string(),c.installation.into(),c.witness.into(),c.vault.into(),c.profile.into()];
         let (remaining,configuration)=split_args(args.clone()).expect("valid configuration");
         assert_eq!(remaining,vec![OsString::from("fixtures")]);
         let mut view=View::default();view.configure(configuration.expect("explicit configuration"));
         assert!(view.can_prepare());assert!(!view.pending());assert!(view.ready().is_none());
         assert!(!view.launch());
+        let mut account_only=args.clone();account_only[8]="-".into();
+        let (_,config)=split_args(account_only).expect("account-only configuration");
+        view.configure(config.expect("configuration"));
+        assert!(view.supports(Operation::Login));
+        assert!(view.supports(Operation::Diagnose));
+        assert!(!view.supports(Operation::Open));
+        assert!(!view.supports(Operation::Resume));
         let mut invalid=args;invalid[2]="/bin/sh".into();
         assert!(split_args(invalid).is_err());
         assert!(Operation::from_code(0).is_none());
