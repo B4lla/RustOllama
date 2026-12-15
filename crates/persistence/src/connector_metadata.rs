@@ -358,3 +358,117 @@ fn broker_object(reference:&str)->Result<crate::CasObject>{
     }
     Ok(crate::CasObject{namespace:crate::CasNamespace::Artifact,id:format!("oauth_meta_{hex}")})
 }
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl Instance {
+    /// Seal a reviewed remote catalog with the *physical* input schemas
+    /// required by F01's dispatcher. All rows (including initial Off
+    /// selections) commit together; no separate catalog/schema write gap.
+    /// Only the canonical host invokes this after explicit discovery review.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_brokered_mcp_catalog(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,
+        record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ConnectorEnvironment,expected:u64,
+        target:&ai_tool_broker::mcp_discovery::Target,
+        discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
+        catalog:&ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+        now:u64,limits:crate::CasPhysicalLimits)->Result<CatalogKey>{
+        use sha2::{Digest,Sha256};
+        use ai_tool_broker::{Action,connectors::Transport};
+        let b=record.binding();let s=catalog.session();
+        let expiry=record.expires_ms().min(discovery.snapshot().expires_ms());
+        if expiry<=now||b.account!=key.account||b.account_epoch!=key.epoch
+            ||target.scope!=b.scope||target.account_epoch!=b.account_epoch
+            ||target.binding!=s.binding||s.protocol_revision!=discovery.version()
+            ||b.connector!=s.binding.key.connector||b.account!=s.binding.key.account
+            ||b.manifest!=s.binding.manifest_sha256||b.policy_revision!=s.binding.policy_revision
+            ||target.endpoint!=record.resource()||target.authorization!=record.authorization()
+            ||catalog.transport_kind()!=Transport::RemoteHttp
+            ||catalog.descriptors().is_empty()||catalog.descriptors().len()>256{
+            return Err(StoreError::AuthorityTransition);
+        }
+        let vault_ref=broker_locator(record.locator());
+        self.verify_brokered_connector_record(uid,scope,session,key,record,environment,&vault_ref,now).await?;
+        let candidates=discovery.snapshot().candidates(target,now).map_err(|_|StoreError::AuthorityTransition)?;
+        let mut tx=self.pool.begin().await?;
+        let principal=broker_context_on(&mut tx,uid,scope,session,&b.scope,&key.installation,
+            &key.account,key.epoch,b.manifest,now).await?;
+        let (kind,id)=scope.parts();let at=int(now)?;let epoch=int(key.epoch)?;
+        let object=broker_object(&vault_ref)?;
+        let metadata_hash:[u8;32]=Sha256::digest(record.metadata_bytes(now).map_err(|_|StoreError::AuthorityTransition)?).into();
+        let live:Option<i64>=sqlx::query_scalar("SELECT x.revision_no FROM connector_account a
+            JOIN extension_current_revision x USING(owner_id,installation_id)
+            JOIN cas_ref r ON r.owner_id=a.owner_id AND r.scope_kind=? AND r.scope_id=?
+            AND r.namespace='artifact' AND r.object_id=? AND r.blob_hash=? AND r.deleted_ms IS NULL AND r.pinned=1
+            WHERE a.owner_id=? AND a.installation_id=? AND a.account_id=? AND a.epoch=?
+            AND a.credential_ref=? AND a.environment=? AND a.revoked_ms IS NULL
+            AND a.bound_ms<=? AND r.created_ms=a.bound_ms
+            AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id
+                AND q.installation_id=a.installation_id AND q.account_id=a.account_id)")
+            .bind(kind).bind(id).bind(&object.id).bind(metadata_hash.as_slice())
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch)
+            .bind(&vault_ref).bind(environment.as_str()).bind(at).fetch_optional(&mut *tx).await?;
+        let revision=live.ok_or(StoreError::AuthorityTransition)?;
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(catalog_no),0) FROM connector_catalog_revision
+            WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).fetch_one(&mut *tx).await?;
+        let next=version_after(current,expected)?;
+        let digest=discovery.snapshot().digest();
+        sqlx::query("INSERT INTO connector_catalog_revision VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).bind(next)
+            .bind(revision).bind(digest.as_slice()).bind(at).bind(int(expiry)?).execute(&mut *tx).await?;
+        let mut schemas=Vec::new();
+        for d in catalog.descriptors(){
+            let name=&d.key.name;
+            if !valid_id(name)||d.action!=Action::Read||d.key.connector!=b.connector
+                ||d.key.account!=b.account||d.key.version!=target.manifest.version{
+                return Err(StoreError::AuthorityTransition);
+            }
+            let candidate=candidates.iter().find(|c|c.name==name&&c.schema_hash==d.schema_sha256)
+                .ok_or(StoreError::AuthorityTransition)?;
+            if candidate.description.filter(|v|!v.trim().is_empty()).unwrap_or(candidate.name)!=d.description{
+                return Err(StoreError::AuthorityTransition);
+            }
+            let raw=catalog.input_schema(&d.key).ok_or(StoreError::AuthorityTransition)?;
+            if raw.is_empty()||raw.len()>65536||discovery.snapshot().schema(target,name,d.schema_sha256,now,true)
+                .map_err(|_|StoreError::AuthorityTransition)?!=raw.as_bytes(){
+                return Err(StoreError::AuthorityTransition);
+            }
+            crate::validate_schema_document(raw)?;
+            let hash:[u8;32]=Sha256::digest(raw.as_bytes()).into();
+            if hash!=d.schema_sha256{return Err(StoreError::AuthorityTransition);}
+            // Domain separation and length prefixes avoid ID aliases.
+            let mut h=Sha256::new();h.update(b"f01-mcp-schema-ref-v1");
+            for v in [&principal,&key.installation,&key.account,name]{
+                h.update((v.len() as u64).to_be_bytes());h.update(v.as_bytes());
+            }
+            h.update(epoch.to_be_bytes());h.update(next.to_be_bytes());
+            let mut reference=String::from("mcp_schema_");
+            use std::fmt::Write;for byte in h.finalize(){let _=write!(reference,"{byte:02x}");}
+            let object=crate::CasObject{namespace:crate::CasNamespace::Artifact,id:reference};
+            let blob=crate::VerifiedBlob{hash,bytes:raw.len() as u64};
+            crate::physical_cas::put_physical_ref_on(&self.directory,&mut tx,&principal,scope,&object,blob,
+                now,true,limits,raw.as_bytes(),|_|true,|_|Ok(())).await?;
+            sqlx::query("INSERT INTO connector_tool VALUES(?,?,?,?,?,?,?,?)")
+                .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).bind(next)
+                .bind(name).bind(hash.as_slice()).bind(ToolAction::Read.as_str()).execute(&mut *tx).await?;
+            schemas.push((name.clone(),object,blob));
+        }
+        sqlx::query("INSERT INTO connector_catalog_seal VALUES(?,?,?,?,?,?)")
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).bind(next).bind(at)
+            .execute(&mut *tx).await?;
+        for (name,object,blob) in schemas{
+            sqlx::query("INSERT INTO connector_schema_binding(owner_id,installation_id,account_id,epoch,catalog_no,tool_id,
+                scope_kind,scope_id,namespace,object_ref,schema_hash,bytes,created_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).bind(next).bind(&name)
+                .bind(kind).bind(id).bind("artifact").bind(&object.id).bind(blob.hash.as_slice())
+                .bind(int(blob.bytes)?).bind(at).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO tool_exposure_revision VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+                .bind(&principal).bind(3_i64).bind(session.as_str()).bind(&key.installation).bind(&key.account)
+                .bind(epoch).bind(next).bind(&name).bind(1_i64).bind("off").bind(at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;Ok(CatalogKey{account:key.clone(),revision:uint(next)?})
+    }
+}

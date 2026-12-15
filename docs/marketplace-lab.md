@@ -201,3 +201,8 @@ Record guarda versión, digest del binding y metadata, autorización, locator/ge
 ### Conexión del registro restaurado al montaje de herramientas
 
 McpLogin::into_reviewed_account consume el alta/restauración real y prepara el mismo Stage/Slot de mount, con scope de instalación, cuenta/catalog y manifest/TTL exactos. LocalOAuthAuthority verifica el registro CAS persistido y el locator F18 en instalación y antes de reservar, reutilizando la consulta de restauración; no admite otra copia de metadata ni una cuenta F01 sin registro. La comprobación no lee el bearer y no concede exposición: el mapa de herramientas/catálogo revisado debe existir en F01. Metadata antigua sin registro queda denegada; el flujo de descubrimiento autenticado y UI/IPC siguen pendientes. Sin compilación ni validaciones.
+
+
+### Conexión del descubrimiento revisado al catálogo físico F01
+
+Discovery::review comprueba nombre, descripción, bytes exactos y acción Read de cada herramienta contra el snapshot MCP existente; el host revisa output schema/proyección. Runtime::publish_oauth_mcp_discovery usa la misma cuenta F18 vigente y el Record persistido. seal_brokered_mcp_catalog publica catálogo, esquemas CAS físicos, bindings 0031 y exposición inicial Off en una transacción F01 con CAS de revisión, límites y TTL; no requiere nueva migración. El montaje exige digest y TTL del catálogo persistido iguales/al menos tan restrictivos como discovery y credencial. No se crea otro sistema de catálogo ni se activa automáticamente. Pendiente enlazar el descubrimiento durante el login, la selección efectiva/IPC y redescubrimiento desde custodia. No compilación/pruebas/validación ni contacto externo.

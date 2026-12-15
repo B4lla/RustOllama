@@ -355,6 +355,14 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
             ||target.scope!=scope||target.account_epoch!=account.catalog.account.epoch{
             return Err(JournalError);
         }
+        // The F01 catalog must describe this exact discovery, not merely
+        // contain a tool with the same name and input schema.
+        let saved=authority.wait(db.read_connector_catalog(uid,&account.installation_scope,
+            &account.catalog.account,fresh))?.ok_or(JournalError)?;
+        if saved.key!=account.catalog||saved.hash!=discovery.snapshot().digest()
+            ||saved.expires_ms>discovery.snapshot().expires_ms()
+            ||saved.expires_ms>account.stage.record().expires_ms(){return Err(JournalError);}
+        account.expires_ms=account.expires_ms.min(saved.expires_ms);
         let manifest=target.manifest.clone();
         if let Some(existing)=manifests.get(&manifest.connector){
             if existing!=&manifest{return Err(JournalError);}

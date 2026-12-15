@@ -579,3 +579,40 @@ impl McpLogin{
         })
     }
 }
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Publish the exact reviewed discovery using the same login record,
+    /// F18 selection and F01 lease. New catalog is always Off. The host
+    /// must review each schema/output projection and choose exposure
+    /// separately; no server or model can activate a tool here.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_oauth_mcp_discovery(&self,uid:u32,session:&ai_domain::SessionId,
+        login:&McpLogin,environment:ai_persistence::ConnectorEnvironment,
+        target:&ai_tool_broker::mcp_discovery::Target,
+        discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
+        specs:Vec<ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedToolSpec>,
+        expected_catalog:u64,clock:&impl host::Clock,confirmed:bool,limits:ai_persistence::CasPhysicalLimits)
+        ->std::result::Result<(ai_persistence::CatalogKey,
+            ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog),McpLoginError>{
+        use ai_provider_gateway::credential_vault::Purpose;
+        use ai_tool_broker::connectors::invocation::dispatcher::mcp::Session;
+        use McpLoginError as E;
+        if !confirmed{return Err(E::Denied);}
+        let now=clock.now_ms().map_err(E::Authority)?;
+        let mut incarnation=[0;32];getrandom::fill(&mut incarnation).map_err(|_|E::Denied)?;
+        if incarnation==[0;32]{return Err(E::Denied);}
+        let catalog=discovery.review(Session{binding:target.binding.clone(),incarnation,
+            protocol_revision:discovery.version().to_owned()},target,specs,now).map_err(|_|E::Denied)?;
+        let service=&mut *self.service.lock().await;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||!service.available()||service.dispatch_held()
+            ||service.select_credential(at,&login.credential.account,Purpose::Connector).await.map_err(E::Authority)?!=login.credential{
+            return Err(E::Denied);
+        }
+        let key=self.instance.seal_brokered_mcp_catalog(uid,&login.installation_scope,session,&login.key,
+            &login.record,environment,expected_catalog,target,discovery,&catalog,at,limits).await.map_err(E::Storage)?;
+        Ok((key,catalog))
+    }
+}

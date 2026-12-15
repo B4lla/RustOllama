@@ -12,12 +12,31 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, time::Duration};
 /// Consumed discovery state; no access to the wire session identifier.
 pub enum Discovery { Stateless(Snapshot), Streamable2025(Completed) }
 impl Discovery {
-    fn snapshot(&self) -> &Snapshot {
+    pub fn snapshot(&self) -> &Snapshot {
         match self { Self::Stateless(s) => s, Self::Streamable2025(s) => s.snapshot() }
     }
-    fn version(&self) -> &str {
+    pub fn version(&self) -> &str {
         match self { Self::Stateless(_) => mcp_discovery::VERSION,
             Self::Streamable2025(s) => s.version().as_str() }
+    }
+    /// Construct the reviewed F10 catalog from the exact discovered bytes.
+    /// The host reviews the selected names/actions/output projection;
+    /// server annotations do not confer execution authority.
+    pub fn review(&self,session:Session,target:&Target,
+        specs:Vec<super::ReviewedToolSpec>,now:u64)->Result<ReviewedCatalog,Error>{
+        if session.binding!=target.binding||session.protocol_revision!=self.version()
+            ||specs.is_empty()||matches!(self,Self::Stateless(s) if !s.is_stateless()){
+            return Err(Error::Stale);
+        }
+        let candidates=self.snapshot().candidates(target,now).map_err(|_|Error::Stale)?;
+        for spec in &specs{
+            if spec.action!=Action::Read{return Err(Error::Invalid);}
+            let c=candidates.iter().find(|c|c.name==spec.name).ok_or(Error::Stale)?;
+            let description=c.description.filter(|s|!s.trim().is_empty()).unwrap_or(c.name);
+            let schema=self.snapshot().schema(target,c.name,c.schema_hash,now,true).map_err(|_|Error::Stale)?;
+            if description!=spec.description||schema!=spec.input_schema.as_bytes(){return Err(Error::Stale);}
+        }
+        ReviewedCatalog::new(session,&target.manifest,specs)
     }
     fn profile(&self) -> Profile<'_> {
         match self { Self::Stateless(s) => Profile::Stateless(s),
