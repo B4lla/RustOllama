@@ -35,6 +35,8 @@ pub enum AttachFailure {
 }
 pub struct ProductActive<'a, A: wire_v2::journal_host::Authority> {
     run: ActiveRun<'a, A, LinuxCodexAnchor>,
+    opening: Option<admission::FirstThread>,
+    runtime_bound: bool,
     expected: provider::ExpectedBinding,
     instance: Arc<Instance>,
 }
@@ -186,7 +188,7 @@ impl ProductReady {
         let Ok(now) = SystemClock.now_ms() else { return Err(AttachFailure::Denied(self)); };
         let (run, expected) = self.inner.attach(pool, book, &mut journal.journal,
             &mut journal.anchor, authority, now, frame_limit).map_err(AttachFailure::Rejected)?;
-        Ok(ProductActive { run, expected, instance: self.instance })
+        Ok(ProductActive { run, opening: None, runtime_bound: false, expected, instance: self.instance })
     }
 }
 impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
@@ -195,47 +197,44 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
         let key = &self.run.segment().thread.binding().selection().account;
         owner.native_gate(&self.instance, key).await
     }
-    /// Open the first reviewed native thread; no arbitrary RPC or write
-    /// authority. The native host independently verifies the response.
-    pub async fn open_thread(&mut self, owner: &mut ProductCredentials,
-        review: wire_v2::threads::Review, decoder: &wire_v2::Decoder, timeout_ms: u64,
+    /// One-use reviewed opening and canonical binding. A failed or
+    /// cancelled native write remains uncertain, never a new thread attempt.
+    pub async fn open_and_publish_first(&mut self, owner: &mut ProductCredentials,
+        review: wire_v2::threads::Review, decoder: &mut wire_v2::Decoder,
         terminal: &mut Terminal,
-    ) -> Result<codex::Ticket, provider::Error> {
-        self.gate(owner).await?;
-        if review.resume.is_some() { return Err(provider::Error::Binding); }
-        let remaining = review.expires_ms.checked_sub(clock()).filter(|v| *v > 0)
-            .ok_or(provider::Error::Binding)?;
-        let prompt = format!("Open first Codex thread, account {:?}, run {:?}, model {:?}, cwd {:?}.",
-            self.expected.account.id, self.expected.run.as_str(), review.model, review.cwd);
-        if !terminal.challenge(&prompt, Duration::from_millis(remaining.min(20_000)))
-            .await.map_err(|_| provider::Error::Binding)? { return Err(provider::Error::Binding); }
-        self.gate(owner).await?;
-        let result = self.run.open_thread(review, decoder, timeout_ms, clock).await.map_err(provider::Error::from);
-        let maintained = owner.maintain_once().await.map_err(|_| provider::Error::Binding);
-        if result.is_err() || maintained.is_err() { let _ = owner.suspend().await; }
-        match (result, maintained) { (Ok(t), Ok(())) => Ok(t), (Err(e), _) | (_, Err(e)) => Err(e) }
+        map: impl FnOnce(&process::managed::UnboundThread)
+            -> Result<pg::lifecycle::dispatch::NativeLink, admission::Error>,
+    ) -> Result<(), admission::Error> {
+        self.gate(owner).await.map_err(|_| admission::Error::Review)?;
+        if self.runtime_bound { return Err(admission::Error::Review); }
+        if self.opening.is_none() {
+            self.opening = Some(admission::FirstThread::new(self.expected.clone(), &self.run)?);
+        }
+        let opening = self.opening.as_mut().ok_or(admission::Error::Review)?;
+        let result = async {
+            let (db, broker) = owner.ready_parts().map_err(|_| admission::Error::Review)?;
+            let uid = linux::local_uid().map_err(|_| admission::Error::Review)?;
+            opening.open_and_publish(db, uid, broker, &mut self.run, decoder, review, terminal, map, clock).await
+        }.await;
+        let maintained = owner.maintain_once().await.map_err(|_| admission::Error::Review);
+        if opening.stage() == admission::ThreadStage::Uncertain || maintained.is_err() {
+            let _ = owner.suspend().await;
+        }
+        result.and(maintained)
     }
-    pub async fn poll_thread(&mut self, owner: &mut ProductCredentials, decoder: &mut wire_v2::Decoder,
-        timeout_ms: u64, evidence: impl FnMut(ai_domain::EvidenceId)
-            -> Result<(), pg::lifecycle::dispatch::transport::Error>,
-    ) -> Result<process::ReadProgress, provider::Error> {
-        self.gate(owner).await?;
-        let result = self.run.poll(decoder, timeout_ms, clock, evidence).await.map_err(provider::Error::from);
-        let maintained = owner.maintain_once().await.map_err(|_| provider::Error::Binding);
-        if result.is_err() || maintained.is_err() { let _ = owner.suspend().await; }
-        match (result, maintained) { (Ok(p), Ok(())) => Ok(p), (Err(e), _) | (_, Err(e)) => Err(e) }
-    }
-    /// Bind an independently reviewed native reference to F01, then expose
-    /// the authenticated runtime and composer sockets for this exact run.
-    pub async fn publish_thread(&mut self, owner: &mut ProductCredentials,
-        link: pg::lifecycle::dispatch::NativeLink, decoder: &wire_v2::Decoder,
+    /// Publish sockets only after the native mapping is durably bound.
+    /// No repeat of the native opening on a failed listener bind.
+    pub async fn bind_published_runtime(&mut self, owner: &mut ProductCredentials,
+        decoder: &wire_v2::Decoder,
     ) -> Result<ProductRuntime<'a>, HostError> {
         self.gate(owner).await?;
+        if self.runtime_bound || self.opening.as_ref().map(|o| o.stage()) != Some(admission::ThreadStage::Published) {
+            return Err(provider::Error::Binding.into());
+        }
+        self.runtime_bound = true;
         let result = async {
-            let now = SystemClock.now_ms().map_err(|_| provider::Error::Binding)?;
-            self.run.bind_native(now, link, decoder).map_err(provider::Error::from)?;
             let uid = linux::local_uid()?;
-            provider::bind_session(&self.instance, uid, &self.expected, &mut self.run, decoder, clock).await?;
+            provider::read(&self.instance, uid, &self.expected, &mut self.run, decoder, clock).await?;
             let mut hosted = HostedRuntime::bind_with_history(Arc::clone(&self.instance), self.expected.clone(), clock()).await?;
             hosted.pin_worker(self.run.worker())?;
             Ok(ProductRuntime { hosted, instance: Arc::clone(&self.instance), worker: self.run.worker() })
@@ -268,46 +267,75 @@ impl<'a> ProductRuntime<'a> {
         }
         match (result, maintained) { (Ok(t), Ok(())) => Ok(t), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
-    /// Persist the exact completed provider turn and optional response
-    /// text with a fresh terminal approval. A lost commit reply seals the
-    /// runtime; the canonical event must be inspected, never replayed.
-    pub async fn publish_terminal<A: wire_v2::journal_host::Authority>(
+    /// Discover the exact canonical terminal sequence and review the full
+    /// escaped response before persistence. A denial is not a failed run.
+    pub async fn finish_terminal<A: wire_v2::journal_host::Authority>(
         &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
-        decoder: &wire_v2::Decoder, expected_sequence: u64, store_text: bool,
-        terminal: &mut Terminal,
-    ) -> Result<provider::ImportedHistory, HostError> {
+        decoder: &wire_v2::Decoder, store_text: bool, terminal: &mut Terminal,
+    ) -> Result<Option<provider::ImportedHistory>, HostError> {
         if !Arc::ptr_eq(&self.instance, &active.instance) || self.worker != active.run.worker() {
             return Err(provider::Error::Binding.into());
         }
         active.gate(owner).await?;
-        let plan = self.hosted.review_terminal(&self.instance, &mut active.run, decoder,
-            expected_sequence, store_text, clock).await?;
-        let now = SystemClock.now_ms().map_err(|_| provider::Error::Binding)?;
-        let remaining = plan.expires_ms().checked_sub(now).filter(|v| *v > 0)
-            .ok_or(provider::Error::Binding)?;
-        let digest = plan.digest();
-        let fingerprint = digest.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
-        let prompt = format!("Publish reviewed Codex terminal event. Account {:?}, session {:?}, run {:?}, sequence {}, outcome {:?}, store response text {}, digest {}.",
-            active.expected.account.id, active.expected.session.as_str(), active.expected.run.as_str(),
-            expected_sequence, plan.state(), plan.stores_text(), fingerprint);
-        if !terminal.challenge(&prompt, Duration::from_millis(remaining.min(20_000)))
-            .await.map_err(|_| provider::Error::Binding)? {
-            return Err(provider::Error::Binding.into());
-        }
-        active.gate(owner).await?;
-        let reviewed_ms = SystemClock.now_ms().map_err(|_| provider::Error::Binding)?;
-        if reviewed_ms < now || reviewed_ms >= plan.expires_ms() {
-            return Err(provider::Error::Binding.into());
-        }
-        let confirmation = provider::PromptConfirmation { digest, confirmed: true, reviewed_ms };
-        let result = self.hosted.publish_terminal(&self.instance, plan, confirmation, &mut active.run,
-            decoder, clock).await;
+        let result = self.hosted.finish_terminal(&self.instance, &mut active.run, decoder,
+            store_text, terminal, clock).await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
             let _ = owner.suspend().await;
         }
         match (result, maintained) { (Ok(v), Ok(())) => Ok(v), (Err(e), _) | (_, Err(e)) => Err(e) }
+    }
+    /// Park the exact completed worker on independently verified
+    /// checkpoint evidence; retain the local history surface.
+    pub async fn park_completed<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        observation: pg::lifecycle::Observation, checkpoint: pg::lifecycle::sessions::Checkpoint,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<(), HostError> {
+        if !Arc::ptr_eq(&self.instance, &active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let result = self.hosted.park_completed(&mut active.run, observation, checkpoint, decoder, clock);
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        if result.is_err() || maintained.is_err() {
+            self.hosted.seal();
+            let _ = owner.suspend().await;
+        }
+        result.and(maintained)?;
+        active.expected.runtime_generation = active.run.segment().generation;
+        Ok(())
+    }
+    /// Continue on the same retained process and same native thread.
+    /// F01 creates exactly one successor, not a replay of the old run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_successor<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &wire_v2::Decoder, next: ai_domain::RunId, correlation: &ai_domain::CorrelationId,
+        access: pg::lifecycle::AccessReview, resume: pg::lifecycle::sessions::ResumeReview,
+        frame_limit: usize, terminal: &mut Terminal,
+        review: impl FnOnce(&process::reuse::Retention, &pg::lifecycle::Lease)
+            -> Result<process::reuse::Review, process::Error>,
+    ) -> Result<(), HostError> {
+        if !Arc::ptr_eq(&self.instance, &active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let result = async {
+            let (db, broker) = owner.ready_parts().map_err(|_| provider::Error::Binding)?;
+            self.hosted.resume_successor_terminal(db, broker, &mut active.run, decoder,
+                next.clone(), correlation, access, resume, frame_limit, terminal, clock, review).await
+        }.await;
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        if result.is_err() || maintained.is_err() {
+            self.hosted.seal();
+            let _ = owner.suspend().await;
+        }
+        result.and(maintained)?;
+        active.expected.run = next;
+        active.expected.runtime_generation = active.run.segment().generation;
+        Ok(())
     }
     /// Completed history remains readable without reissuing a provider RPC.
     pub async fn serve_published_history(&self, owner: &mut ProductCredentials) -> Result<bool, HostError> {
