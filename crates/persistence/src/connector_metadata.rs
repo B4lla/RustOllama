@@ -313,7 +313,7 @@ impl Instance {
         tx.commit().await?;Ok(Some(CatalogSnapshot{key:CatalogKey{account:k.clone(),revision:uint(rev)?},installation_revision:uint(inst_rev)?,hash:decode_hash(hash)?,expires_ms:uint(expires)?,tools}))
     }
     /// Selection only; the database also checks scope ancestry and freshness.
-    pub async fn set_tool_exposure(&mut self,uid:u32,scope:&PreferenceScope,k:&CatalogKey,tool:&str,expected:u64,mode:ExposureMode,now:u64)->Result<u64> {
+    pub async fn set_tool_exposure(&self,uid:u32,scope:&PreferenceScope,k:&CatalogKey,tool:&str,expected:u64,mode:ExposureMode,now:u64)->Result<u64> {
         if !key_ok(&k.account)||k.revision==0||!valid_id(tool) {return Err(StoreError::ExtensionTransition);}
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,scope).await?;

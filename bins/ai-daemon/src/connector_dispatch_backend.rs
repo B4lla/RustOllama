@@ -117,7 +117,7 @@ fn action(a:Action)->ToolAction{
         Action::Credential=>ToolAction::Credential,Action::Delete=>ToolAction::Delete,
         Action::GitMutation=>ToolAction::GitMutation,Action::Install=>ToolAction::Install}
 }
-fn environment(e:Environment)->ConnectorEnvironment{
+pub(crate) fn environment(e:Environment)->ConnectorEnvironment{
     match e{Environment::Development=>ConnectorEnvironment::Development,
         Environment::Test=>ConnectorEnvironment::Test,Environment::Production=>ConnectorEnvironment::Production}
 }

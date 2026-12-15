@@ -710,3 +710,76 @@ pub struct McpDiscovered{
     pub target:ai_tool_broker::mcp_discovery::Target,
     pub discovery:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
 }
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Change one tool's persisted exposure after explicit local review.
+    /// No grant, network I/O or model invocation. A mounted dispatcher
+    /// sees the new exposure revision as stale and must be remounted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_oauth_mcp_tool(&self,uid:u32,session:&ai_domain::SessionId,
+        login:&McpLogin,environment:ai_persistence::ConnectorEnvironment,
+        key:&ai_persistence::CatalogKey,
+        target:&ai_tool_broker::mcp_discovery::Target,
+        discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
+        catalog:&ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+        tool:&ai_tool_broker::toolset::ToolKey,expected:u64,mode:ai_persistence::ExposureMode,
+        clock:&impl host::Clock,confirmed:bool)->std::result::Result<u64,McpLoginError>{
+        use ai_provider_gateway::credential_vault::Purpose;
+        use ai_persistence::{ExposureMode,PreferenceScope,PolicyDecision,ToolAction};
+        use crate::connector_dispatch_backend::{credential_ref,environment as current_environment};
+        use McpLoginError as E;
+        let b=login.record.binding();
+        if !confirmed||key.account!=login.key||catalog.session().binding!=target.binding
+            ||catalog.session().protocol_revision!=discovery.version()
+            ||target.scope!=b.scope||target.account_epoch!=b.account_epoch
+            ||target.binding.key.connector!=b.connector||target.binding.key.account!=b.account
+            ||target.binding.manifest_sha256!=b.manifest||target.binding.policy_revision!=b.policy_revision
+            ||target.endpoint!=login.record.resource()||target.authorization!=login.record.authorization()
+            ||current_environment(target.binding.environment)!=environment{
+            return Err(E::Denied);
+        }
+        let descriptor=catalog.descriptors().iter().find(|d|&d.key==tool&&d.action==ai_tool_broker::Action::Read)
+            .ok_or(E::Denied)?;
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before||now>=login.record.expires_ms()||!service.available(){return Err(E::Denied);}
+        // Restrict activation to idle broker; disabling can be persisted
+        // while a call is active, making its F01 checkpoint deny.
+        if mode!=ExposureMode::Off{
+            if service.dispatch_held()||service.select_credential(now,&login.credential.account,Purpose::Connector)
+                .await.map_err(E::Authority)?!=login.credential{return Err(E::Denied);}
+        }
+        self.instance.verify_brokered_connector_record(uid,&login.installation_scope,session,&login.key,
+            &login.record,environment,&credential_ref(&login.credential),now).await.map_err(E::Storage)?;
+        let saved=self.instance.read_connector_catalog(uid,&login.installation_scope,&login.key,now)
+            .await.map_err(E::Storage)?.ok_or(E::Denied)?;
+        if &saved.key!=key||saved.hash!=discovery.snapshot().digest()
+            ||saved.expires_ms>discovery.snapshot().expires_ms()
+            ||!saved.tools.iter().any(|t|t.id==tool.name&&t.schema_hash==descriptor.schema_sha256
+                &&t.action==ToolAction::Read){
+            return Err(E::Denied);
+        }
+        let scope=PreferenceScope::Session(session.clone());
+        let current=self.instance.current_tool_exposure(uid,&scope,key,&tool.name,now)
+            .await.map_err(E::Storage)?.ok_or(E::Denied)?;
+        if current.version!=expected{return Err(E::Denied);}
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||at>=saved.expires_ms||at>=login.record.expires_ms(){return Err(E::Denied);}
+        let raw=catalog.input_schema(tool).ok_or(E::Denied)?;
+        if discovery.snapshot().schema(target,&tool.name,descriptor.schema_sha256,at,true)
+            .map_err(|_|E::Denied)?!=raw.as_bytes(){return Err(E::Denied);}
+        if mode!=ExposureMode::Off{
+            let effective=self.instance.evaluate_tool_policy(uid,session,ToolAction::Read,target.binding.target_sha256,at)
+                .await.map_err(E::Storage)?;
+            if effective.decision==PolicyDecision::Deny{return Err(E::Denied);}
+        }
+        // Existing F01 CAS and SQL triggers are authoritative for exposure;
+        // every later invocation independently re-evaluates policy.
+        let version=self.instance.set_tool_exposure(uid,&scope,key,&tool.name,expected,mode,at)
+            .await.map_err(E::Storage)?;
+        Ok(version)
+    }
+}
