@@ -13,6 +13,7 @@ pub enum OfflineRequest {
     ConversationCatalog{after:Option<ConversationId>},
     WorkspaceCatalog{after:Option<WorkspaceId>},
     ProjectCatalog{workspace:WorkspaceId,after:Option<ProjectId>},
+    MappingScope{workspace:WorkspaceId,project:Option<ProjectId>,chat:Option<ConversationId>},
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
@@ -22,6 +23,7 @@ pub enum OfflineSnapshot {
     ConversationCatalog{after:Option<ConversationId>,records:Vec<ConversationSummary>},
     WorkspaceCatalog{after:Option<WorkspaceId>,records:Vec<WorkspaceRecord>},
     ProjectCatalog{workspace:WorkspaceId,after:Option<ProjectId>,records:Vec<ProjectRecord>},
+    MappingScope{workspace:WorkspaceId,project:Option<ProjectId>,chat:Option<ConversationId>},
 }
 /// Kernel UID, existing exclusive cooperative lease, no caller-supplied UID
 /// or writable Instance returned. This is not app authentication.
@@ -75,6 +77,17 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let records=db.list_projects(uid,&workspace,after.as_ref(),16).await?;
                 if records.iter().any(|p|p.workspace!=workspace){return Err(StoreError::Integrity);}
                 Ok(OfflineSnapshot::ProjectCatalog{workspace,after,records})
+            }
+            OfflineRequest::MappingScope{workspace,project,chat}=>{
+                let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN owner_workspace w ON w.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=?1 AND w.workspace_id=?2 AND w.retired=0)")
+                    .bind(i64::from(uid)).bind(workspace.as_str()).fetch_one(&db.pool).await?;
+                if exists!=1{return Err(StoreError::CatalogUnavailable);}
+                if let Some(p)=&project{active_project(&db,uid,&workspace,p).await?;}
+                if let Some(c)=&chat{
+                    let Some(p)=&project else{return Err(StoreError::CatalogUnavailable);};
+                    if db.conversation_project(uid,c).await?!=Some(ProjectRef{workspace:workspace.clone(),project:p.clone()}){return Err(StoreError::CatalogUnavailable);}
+                }
+                Ok(OfflineSnapshot::MappingScope{workspace,project,chat})
             }
             OfflineRequest::Preferences{scope}=>{
                 let theme=db.resolve_owner_preference(uid,&scope,SettingKey::Theme).await?;
