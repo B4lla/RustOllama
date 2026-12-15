@@ -211,7 +211,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles,DeactivateFiles,ReadMappings,ApplyMappings,DiscardMappings}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles,DeactivateFiles,ReadMappings,ApplyMappings,DiscardMappings,MappingPrevious,MappingNext,RemoveMapping,RestrictMapping,SaveMappings}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -223,6 +223,16 @@ pub(crate) struct View{
     file_bindings:Vec<crate::db_review::FileBinding>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     mapping_source:Option<crate::db_review::MappingSource>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    mapping_write_lab:bool,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    mapping_before:Option<Vec<crate::db_review::FileBinding>>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    mapping_index:usize,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    mapping_pending:Option<Receiver<Result<Vec<crate::db_review::FileBinding>,Failure>>>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    mapping_receipt:Option<bool>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     history_pages:Vec<u64>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -264,12 +274,25 @@ impl View{
     pub(crate) fn configure_files(&mut self,bindings:Vec<crate::db_review::FileBinding>){self.file_bindings=bindings;}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn configure_mapping_source(&mut self,source:crate::db_review::MappingSource){self.mapping_source=Some(source);}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn enable_mapping_write_lab(&mut self){self.mapping_write_lab=true;}
     fn mappings_enabled(&self,p:Panel,c:Command)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             if p!=Panel::Library||self.mapping_source.is_none()||self.pending.is_some()||self.write_plan.is_some()||self.write_pending.is_some()||self.reuse_plan.is_some(){return false;}
-            let reviewed=matches!(&self.result,Some((Panel::Library,Ok(Review::FileMappings(_)))));
-            match c{Command::ReadMappings=>!reviewed,Command::ApplyMappings|Command::DiscardMappings=>reviewed,_=>false}
+            if self.mapping_pending.is_some(){return c==Command::PollWrite;}
+            let reviewed=match &self.result{Some((Panel::Library,Ok(Review::FileMappings(b))))=>Some(b),_=>None};
+            match c{
+                Command::ReadMappings=>reviewed.is_none(),
+                Command::ApplyMappings=>reviewed.is_some()&&self.mapping_before.is_none(),
+                Command::DiscardMappings=>reviewed.is_some(),
+                Command::MappingPrevious=>self.mapping_write_lab&&reviewed.is_some()&&self.mapping_index>0,
+                Command::MappingNext=>self.mapping_write_lab&&reviewed.is_some_and(|b|self.mapping_index+1<b.len()),
+                Command::RemoveMapping=>self.mapping_write_lab&&reviewed.is_some_and(|b|self.mapping_index<b.len()),
+                Command::RestrictMapping=>self.mapping_write_lab&&reviewed.and_then(|b|b.get(self.mapping_index)).is_some_and(|b|b.write_lab),
+                Command::SaveMappings=>self.mapping_write_lab&&reviewed.is_some_and(|b|self.mapping_before.as_ref().is_some_and(|old|old!=b)),
+                _=>false,
+            }
         }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=(p,c);false}
@@ -280,7 +303,7 @@ impl View{
             match c{
                 Command::ReadMappings=>{
                     let source=self.mapping_source.clone()?;
-                    self.result=None;self.catalog=None;self.catalog_index=0;self.catalog_back.clear();
+                    self.result=None;self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.mapping_before=None;self.mapping_index=0;
                     let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
                     let(tx,rx)=mpsc::sync_channel(1);
                     let worker=std::thread::Builder::new().name("rust-ai-mapping-review".into()).spawn(move||{let _=tx.send(source.read(&flag).map(Review::FileMappings));});
@@ -291,7 +314,30 @@ impl View{
                     let Some((Panel::Library,Ok(Review::FileMappings(bindings))))=self.result.take()else{return Some(Notice::Failed);};
                     self.file_bindings=bindings;None
                 }
-                Command::DiscardMappings=>{self.result=None;None}
+                Command::DiscardMappings=>{self.result=None;self.mapping_before=None;self.mapping_index=0;None}
+                Command::MappingPrevious=>{self.mapping_index=self.mapping_index.saturating_sub(1);None}
+                Command::MappingNext=>{self.mapping_index+=1;None}
+                Command::RemoveMapping|Command::RestrictMapping=>{
+                    let Some((Panel::Library,Ok(Review::FileMappings(bindings))))=&mut self.result else{return Some(Notice::Failed);};
+                    if self.mapping_before.is_none(){self.mapping_before=Some(bindings.clone());}
+                    if c==Command::RemoveMapping{bindings.remove(self.mapping_index);self.mapping_index=self.mapping_index.min(bindings.len().saturating_sub(1));}
+                    else{bindings[self.mapping_index].write_lab=false;}
+                    None
+                }
+                Command::SaveMappings=>{
+                    let source=self.mapping_source.clone()?;let before=self.mapping_before.take()?;
+                    let Some((Panel::Library,Ok(Review::FileMappings(after))))=self.result.take()else{return Some(Notice::Failed);};
+                    self.mapping_receipt=None;
+                    let(tx,rx)=mpsc::sync_channel(1);
+                    let worker=std::thread::Builder::new().name("rust-ai-mapping-write".into()).spawn(move||{let _=tx.send(source.save_restrictions(&before,&after));});
+                    if worker.is_err(){self.mapping_receipt=Some(false);return Some(Notice::Failed);}
+                    self.mapping_pending=Some(rx);None
+                }
+                Command::PollWrite=>{
+                    let result=match self.mapping_pending.as_ref()?.try_recv(){Err(TryRecvError::Empty)=>return None,Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+                    self.mapping_pending=None;self.mapping_index=0;
+                    match result{Ok(b)=>{self.file_bindings=b;self.mapping_receipt=Some(true);None},Err(e)=>{self.file_bindings.clear();self.mapping_receipt=Some(false);self.result=Some((p,Err(e)));Some(Notice::Failed)}}
+                }
                 _=>None,
             }
         }
@@ -387,7 +433,7 @@ impl View{
     }
     pub(crate) fn database_write_in_flight(&self)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.write_pending.is_some()}
+        {self.write_pending.is_some()||self.mapping_pending.is_some()}
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {false}
     }
@@ -411,7 +457,7 @@ impl View{
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.write_plan=None;if self.write_pending.is_none(){self.draft_revision=None;}if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;self.markdown=false;self.reuse_plan=None;}
+        {self.write_plan=None;if self.write_pending.is_none(){self.draft_revision=None;}if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;self.markdown=false;self.reuse_plan=None;self.mapping_before=None;self.mapping_index=0;}
         let _=self.advance();
     }
     // A next cursor must originate in the current successful, bounded database page.
@@ -880,6 +926,8 @@ impl View{
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.mapping_pending.is_some(){return self.mappings_enabled(p,c);}
+        #[cfg(all(target_os="linux",feature="offline-db"))]
         if self.write_plan.is_some()||self.write_pending.is_some(){
             return self.write_enabled(p,c);
         }
@@ -888,7 +936,7 @@ impl View{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if matches!(&self.result,Some((Panel::Library,Ok(Review::FileMappings(_))))){return self.mappings_enabled(p,c);}
         match c{
-            Command::ReadMappings|Command::ApplyMappings|Command::DiscardMappings=>self.mappings_enabled(p,c),
+            Command::ReadMappings|Command::ApplyMappings|Command::DiscardMappings|Command::MappingPrevious|Command::MappingNext|Command::RemoveMapping|Command::RestrictMapping|Command::SaveMappings=>self.mappings_enabled(p,c),
             Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_enabled(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
             Command::MessageMarkdown|Command::MessageSource|Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
@@ -1007,6 +1055,16 @@ impl View{
                 ("offline-apply-mappings",Text::OfflineApplyMappings,Command::ApplyMappings,false),
                 ("offline-discard-mappings",Text::OfflineDiscardMappings,Command::DiscardMappings,false),
             ]);
+            if self.mapping_write_lab{
+                controls.extend([
+                    ("mapping-prev",Text::Previous,Command::MappingPrevious,false),
+                    ("mapping-next",Text::Next,Command::MappingNext,false),
+                    ("mapping-remove",Text::OfflineRemoveMapping,Command::RemoveMapping,false),
+                    ("mapping-restrict",Text::OfflineRestrictMapping,Command::RestrictMapping,false),
+                    ("mapping-save",Text::OfflineSaveMappings,Command::SaveMappings,false),
+                ]);
+                if !controls.iter().any(|c|c.2==Command::PollWrite){controls.push(("mapping-poll",Text::OfflinePollWrite,Command::PollWrite,false));}
+            }
         }
         if p==Panel::Studio{
             controls.extend([
@@ -1091,8 +1149,10 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
         if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_)|Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::ActivateFiles|Command::DeactivateFiles)||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if c==Command::PollWrite&&self.mapping_pending.is_some(){return (true,self.mapping_apply(p,c));}
         let notice=match c{
-            Command::ReadMappings|Command::ApplyMappings|Command::DiscardMappings=>self.mapping_apply(p,c),
+            Command::ReadMappings|Command::ApplyMappings|Command::DiscardMappings|Command::MappingPrevious|Command::MappingNext|Command::RemoveMapping|Command::RestrictMapping|Command::SaveMappings=>self.mapping_apply(p,c),
             Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
             Command::MessageMarkdown|Command::MessageSource|Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
@@ -1133,6 +1193,11 @@ impl View{
             if let Some(binding)=self.file_binding(p){
                 rows.push(format!("{}: {} · {}",if binding.write_lab{tr(l,"Open mapped files (explicit write laboratory)","Abrir archivos asociados (laboratorio de escritura explícita)")}else{tr(l,"Open mapped files (read-only)","Abrir archivos asociados (solo lectura)")},binding.label(),crate::git_capture::escaped(binding.root.to_string_lossy().as_bytes(),256)));
             }
+        }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if p==Panel::Library{
+            if self.mapping_pending.is_some(){rows.push(tr(l,"Confirmed mapping write in progress; poll for result.","Escritura de asociaciones confirmada en curso; consulta el resultado.").into());}
+            if let Some(ok)=self.mapping_receipt{rows.push(if ok{tr(l,"Mapping restrictions saved and observed.","Restricciones guardadas y observadas.")}else{tr(l,"Mapping save not confirmed; reload before activating. No automatic retry.","Guardado sin confirmar; recarga antes de activar. Sin reintento automático.")}.into());}
         }
         if p==Panel::Studio{
             for id in connectors::INITIAL_CATALOG{
@@ -1198,12 +1263,13 @@ impl View{
             #[cfg(all(target_os="linux",feature="offline-db"))]
             Ok(Review::FileMappings(bindings))=>{
                 rows.push(format!("{}: {}",tr(l,"Reviewed replacement mappings","Asociaciones de reemplazo revisadas"),bindings.len()));
-                for b in bindings{
-                    rows.push(format!("{} · {}",b.label(),if b.write_lab{"write-lab"}else{"read"}));
+                for (i,b) in bindings.iter().enumerate(){
+                    rows.push(format!("{}{} · {}",if self.mapping_write_lab&&i==self.mapping_index{"▶ "}else{""},b.label(),if b.write_lab{"write-lab"}else{"read"}));
                     rows.push(format!("{}: {}",tr(l,"Root","Raíz"),crate::git_capture::escaped(b.root.as_os_str().as_encoded_bytes(),4096)));
                     rows.push(format!("{}: {}",tr(l,"Control directory","Directorio de control"),crate::git_capture::escaped(b.control.as_os_str().as_encoded_bytes(),4096)));
                 }
-                rows.push(tr(l,"Confirm replaces this window's mappings only. It does not open files or write the manifest.","Confirmar reemplaza solo las asociaciones de esta ventana. No abre archivos ni escribe el manifiesto.").into());
+                if self.mapping_before.is_some(){rows.push(tr(l,"Save confirms these restrictions on disk. Discard keeps the original manifest.","Guardar confirma estas restricciones en disco. Descartar conserva el manifiesto original.").into());}
+                else{rows.push(tr(l,"Confirm replaces this window's mappings only. It does not open files or write the manifest.","Confirmar reemplaza solo las asociaciones de esta ventana. No abre archivos ni escribe el manifiesto.").into());}
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
             Ok(Review::Database(r))=>{
@@ -1604,6 +1670,20 @@ mod tests{
         assert!(!v.apply(Panel::Library,rev+1,Command::ApplyMappings).0);assert_eq!(v.file_bindings.len(),1);
         assert!(v.apply(Panel::Library,rev,Command::ApplyMappings).0);assert!(v.file_bindings.is_empty());
         assert!(!v.apply(Panel::Library,rev,Command::ApplyMappings).0);Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn mapping_restriction_requires_opt_in_and_explicit_save()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let base=dir.path().to_path_buf();
+        let args=vec!["fixtures".into(),"--offline-db".into(),base.clone().into_os_string(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);v.configure_mapping_source(crate::db_review::MappingSource{path:base.join("map.tsv"),instance:base.clone(),fixtures:base.join("fixtures"),session:None});
+        let w=WorkspaceId::parse("w").map_err(|_|io::Error::other("test id"))?;
+        let b=crate::db_review::FileBinding{workspace:w,project:None,root:base.join("source"),control:base.join("control"),write_lab:true};
+        v.configure_files(vec![b.clone()]);v.result=Some((Panel::Library,Ok(Review::FileMappings(vec![b]))));
+        assert!(v.action(Panel::Library,Command::RestrictMapping).is_none());v.enable_mapping_write_lab();
+        let rev=v.revision;assert!(v.apply(Panel::Library,rev,Command::RestrictMapping).0);
+        assert!(v.action(Panel::Library,Command::ApplyMappings).is_none());assert!(v.action(Panel::Library,Command::SaveMappings).is_some());assert!(v.file_bindings[0].write_lab);
+        assert!(!v.apply(Panel::Library,rev,Command::SaveMappings).0);assert!(v.apply(Panel::Library,v.revision,Command::DiscardMappings).0);assert!(v.file_bindings[0].write_lab);Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
