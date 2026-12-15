@@ -5,9 +5,10 @@ use super::{Error,OwnerId,canonical,principal::Principal};
 use std::{fs::{self,OpenOptions},os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},path::Path};
 use windows_permissions::{LocalBox,SecurityDescriptor,Sid,
     constants::{AceType,SecurityInformation,SeObjectType},wrappers::{
-        ConvertSecurityDescriptorToStringSecurityDescriptor,GetSecurityInfo}};
+        ConvertSecurityDescriptorToStringSecurityDescriptor,GetSecurityInfo,SetSecurityInfo}};
 
 const READ_CONTROL:u32=0x0002_0000;
+const WRITE_DAC:u32=0x0004_0000;
 const READ_ATTRIBUTES:u32=0x80;
 const REPARSE:u32=0x400;
 const OPEN_REPARSE_POINT:u32=0x0020_0000;
@@ -75,6 +76,45 @@ pub fn check_private_directory(owner:&OwnerId,path:&Path)->Result<(),Error>{
     if principal.owner()!=owner{return Err(Error::Identity);}
     check_path(&principal,path,true,true)
 }
+/// Create a new empty directory below an already private parent, then
+/// set a protected owner/SYSTEM DACL on the held handle. Existing paths
+/// are never adopted or modified. Failure preserves the empty directory
+/// for trusted local inspection, not automatic retry or deletion.
+pub(super) fn create_private_directory(principal:&Principal,parent:&Path,name:&str)->Result<std::path::PathBuf,Error>{
+    // Fixed components (or generated profile name) only, not a path.
+    if name.is_empty()||name.len()>80||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){
+        return Err(Error::Path);
+    }
+    check_path(principal,parent,true,true)?;
+    let path=parent.join(name);
+    // create_dir fails on any existing entry, including directories.
+    fs::create_dir(&path).map_err(|_|Error::Io)?;
+    canonical(&path,false)?;
+    let mut opts=OpenOptions::new();
+    opts.access_mode(READ_CONTROL|WRITE_DAC|READ_ATTRIBUTES).share_mode(0x1|0x2)
+        .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS);
+    let mut handle=opts.open(&path).map_err(|_|Error::Path)?;
+    let meta=handle.metadata().map_err(|_|Error::Path)?;
+    if !meta.is_dir()||meta.file_attributes()&REPARSE!=0{return Err(Error::Path);}
+    // Refuse to take ownership or repair a surprising inherited DACL.
+    // No contents have been written yet.
+    check_handle(principal,&handle,false,false)?;
+    if fs::read_dir(&path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
+    let sid=principal.sid();
+    let descriptor:LocalBox<SecurityDescriptor>=format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")
+        .parse().map_err(|_|Error::Path)?;
+    let dacl=descriptor.dacl().ok_or(Error::Path)?;
+    principal.recheck()?;
+    SetSecurityInfo(&mut handle,SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl|SecurityInformation::ProtectedDacl,
+        None,None,Some(dacl),None).map_err(|_|Error::Path)?;
+    check_handle(principal,&handle,true,false)?;
+    canonical(&path,false)?;
+    if fs::read_dir(&path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Uncertain);}
+    check_path(principal,parent,true,true)?;
+    check_handle(principal,&handle,true,false)?;
+    Ok(path)
+}
 pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
     check_path(principal,root,true,true)?;
     // Only the known local control metadata. Never read credentials,
@@ -101,6 +141,20 @@ mod tests{
         let sd:LocalBox<SecurityDescriptor>=sddl.parse().unwrap();
         let user:LocalBox<Sid>=USER.parse().unwrap();
         validate(&sd,user.as_ref(),protected,pipe)
+    }
+    #[test]
+    fn provision_refuses_existing_or_invalid_component_before_mutation(){
+        // Native tests require an interactive Windows token and a root
+        // that already satisfies the private DACL contract. Even if the
+        // environment is unavailable, an invalid name must fail closed.
+        let Ok(principal)=Principal::current() else{return;};
+        let d=tempfile::tempdir().unwrap();
+        assert!(create_private_directory(&principal,d.path(),"../escape").is_err());
+        assert!(create_private_directory(&principal,d.path(),"").is_err());
+        let existing=d.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        assert!(create_private_directory(&principal,d.path(),"existing").is_err());
+        assert!(existing.is_dir());
     }
     #[test]
     fn protected_exact_owner_and_system_allowed(){

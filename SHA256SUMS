@@ -667,11 +667,12 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
 3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
 fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
-dfe1d72e467410673ace190cf38b158c36cac7e05563f083388fe3a9daeb9d5d  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
+09ae261bf187ef3c93cbe735531f0a63f53d30aa80012890ad90cf388c7508eb  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
 017bb8163cc6612b155b9ad5e584e8bce3d78deda2c5a2d007a93df8a988b22c  docs/evidence/f14-claude-ipc-wire/windows-external-profile.md
 3756d32d309f20df8e5f9118075c97d29c3c5707ef23d1b5c4f40d7ef67c4554  docs/evidence/f14-claude-ipc-wire/cancellation-safe-owner-close.md
 b825d83700334b46c3331fbfabe3327afde0df7e2e86207c5699c1d271aa8fc2  crates/provider-gateway/src/claude/manual/native/catalog/windows/principal.rs
 289bfa2132a7ce96b7df54ed2cda000feb87c35381b8251325a621882cdf4e7c  docs/evidence/f14-claude-ipc-wire/windows-kernel-principal.md
 679c9f98b3de6c5c952a3c97b2090cbc701d6d24a67596f4f42576a6e02296ea  docs/evidence/f14-claude-ipc-wire/windows-pipe-token-pin.md
-acd26ec264e3c9e7278e3b4dc85bacff740f694a98935f98bf1dd55c118fb7f8  crates/provider-gateway/src/claude/manual/native/catalog/windows/acl.rs
+2ea1b1a02aecba89c27a93ee057d44f5f5ddbb041571f85f52ac2b38f22ef980  crates/provider-gateway/src/claude/manual/native/catalog/windows/acl.rs
 cd769128c2a7f667068415410bf8ec85d71a1d101661ae67eff1bff7c8d1f8e7  docs/evidence/f14-claude-ipc-wire/windows-handle-acl.md
+44b07a07a1d3f4dee65e911e78d5eca716ab143d08f2f4ef1547f058a69cf71e  docs/evidence/f14-claude-ipc-wire/windows-private-profile-provision.md

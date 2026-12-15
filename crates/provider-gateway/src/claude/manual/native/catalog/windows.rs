@@ -179,12 +179,67 @@ impl<A:Access> WindowsCatalog<A>{
         private(&mut self.access,&p,&self.catalog.owner)?;
         self.check()?;
         self.catalog.register(p)?;
+        self.access.flush_store(self.catalog.journal.root())?;
+        self.check()
+    }
+    /// Provision a genuinely new Windows profile below the private store.
+    /// No copying of native credentials, reusing an existing home or
+    /// altering its permissions. The trusted local UI must obtain explicit
+    /// creation consent before calling this method.
+    #[cfg(feature="claude-windows-acl-lab")]
+    pub fn create(&mut self,id:AccountId)->Result<(),Error>{
+        self.check()?;
+        let key=account(&self.catalog.owner,id)?;
+        if self.catalog.accounts()?.contains(&key){return Err(Error::Identity);}
+        let root=self.catalog.journal.root().to_owned();
+        let parent=root.join("claude-profile-homes");
+        // Parent may contain registered profiles but must not be a profile
+        // itself or lie inside an existing or retired profile.
+        if self.catalog.profiles.values.iter().any(|p|within(&parent,&p.home))||
+            self.catalog.retired_homes.iter().any(|home|within(&parent,home)){
+            return Err(Error::Path);
+        }
+        let parent=match std::fs::symlink_metadata(&parent){
+            Ok(_)=>{acl::check_private_directory(&self.catalog.owner,&parent)?;parent},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>
+                acl::create_private_directory(&self.principal,&root,"claude-profile-homes")?,
+            Err(_)=>return Err(Error::Io),
+        };
+        // Use the entire account hash, not an arbitrary Windows path
+        // component or a DOS device alias from an account ID.
+        let mut digest=Sha256::new();
+        digest.update(b"rustollama-claude-windows-profile-v1\0");
+        digest.update(key.account.as_str().as_bytes());
+        let name=format!("profile-{}",digest.finalize().iter().map(|b|format!("{b:02x}"))
+            .collect::<Vec<_>>().join(""));
+        let proposed=parent.join(&name);
+        if self.catalog.profiles.values.iter().any(|p|overlap(&proposed,&p.home))||
+            self.catalog.retired_homes.iter().any(|home|overlap(&proposed,home)){
+            return Err(Error::Path);
+        }
+        let home=acl::create_private_directory(&self.principal,&parent,&name)?;
+        let config=acl::create_private_directory(&self.principal,&home,"config")?;
+        let temp=acl::create_private_directory(&self.principal,&home,"temp")?;
+        let appdata=acl::create_private_directory(&self.principal,&home,"AppData")?;
+        let roaming=acl::create_private_directory(&self.principal,&appdata,"Roaming")?;
+        let local=acl::create_private_directory(&self.principal,&appdata,"Local")?;
+        for path in [&parent,&home,&config,&temp,&appdata,&roaming,&local]{
+            acl::check_private_directory(&self.catalog.owner,path)?;
+            self.access.private_directory(path,&self.catalog.owner)?;
+        }
+        self.check()?;
+        let profile=Profile::new(key,&home,&config,&temp)?;
+        self.catalog.register(profile)?;
+        // Windows Journal cannot itself establish directory durability.
+        // On uncertainty refuse success; never delete the new directories.
+        self.access.flush_store(&root)?;
         self.check()
     }
     /// Forget registration only. Missing native paths do not prevent removal.
     pub fn remove(&mut self,id:AccountId)->Result<(),Error>{
         self.check()?;
         self.catalog.remove(&account(&self.catalog.owner,id)?)?;
+        self.access.flush_store(self.catalog.journal.root())?;
         self.check()
     }
     pub fn auth_report(&mut self,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
