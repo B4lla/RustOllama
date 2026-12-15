@@ -138,6 +138,21 @@ impl<'a> HostedRuntime<'a> {
         self.worker = Some(worker);
         Ok(())
     }
+    pub(crate) fn claim_supervision<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&ActiveRun<'_,A,S>,
+    )->Result<(),HostError>{
+        let selected=&run.segment().thread.binding().selection().account;
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Active
+            ||run.status()!=pg::lifecycle::process::managed::OwnerStatus::Active
+            ||run.lease().run!=self.expected.run
+            ||run.segment().generation!=self.expected.runtime_generation
+            ||selected.provider.as_str()!="codex"||selected.account.as_str()!=self.expected.account.id
+            ||self.history.as_ref().is_none_or(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        self.pin_worker(run.worker())?;
+        Ok(())
+    }
     pub(crate) fn seal(&mut self) {
         self.reconcile = true;
         drop(self.history.take());
@@ -553,12 +568,24 @@ impl<'a> HostedRuntime<'a> {
         }
         let remaining=plan.expires_ms().checked_sub(clock()).ok_or(Error::Binding)?;
         if remaining==0{return Err(Error::Binding.into());}
-        let approved=terminal.challenge(&description,Duration::from_millis(remaining.min(30_000))).await.unwrap_or(false);
+        let review=terminal.challenge(&description,Duration::from_millis(remaining.min(30_000)));
+        tokio::pin!(review);
+        let mut ticks=tokio::time::interval(Duration::from_millis(20));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approved=loop{
+            if clock()>=plan.expires_ms(){break false;}
+            tokio::select!{
+                biased;
+                result=&mut review=>break result.unwrap_or(false),
+                _=ticks.tick()=>{if let Err(e)=gate().await{self.seal();return Err(e);}}
+            }
+        };
         if let Err(e)=gate().await{self.seal();return Err(e);}
         if !approved{return Ok(None);}
         let reviewed=clock();
         if reviewed>=plan.expires_ms()||db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
             .map_err(Error::from)?!=Some(seq){return Err(Error::Binding.into());}
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let confirmation=PromptConfirmation{digest:plan.digest(),confirmed:true,reviewed_ms:reviewed};
         self.publish_terminal(db,plan,confirmation,run,decoder,clock).await.map(Some)
     }
