@@ -97,3 +97,21 @@ fn actual_binary_external_preview_is_account_specific_and_never_executes(){
     let foreign=root.join("claude-profile-homes/first");
     refused(&root,"lab-claude-profile-launch-preview",&["second",exe,foreign.to_str().unwrap(),"open","--confirm"]);
 }
+
+#[test]
+fn actual_binary_external_run_refuses_redirected_automation(){
+    let d=private();let root=fs::canonicalize(d.path()).unwrap();
+    let outside=private();let base=fs::canonicalize(outside.path()).unwrap();
+    let workspace=base.join("project");fs::create_dir(&workspace).unwrap();
+    let exe=base.join("claude fixture");fs::write(&exe,b"fixture").unwrap();
+    fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+    success(&root,"init",&[]);success(&root,"bind-local-owner",&["fixture-owner"]);
+    success(&root,"lab-claude-profile-create",&["first","--confirm"]);
+    let exe=exe.to_str().unwrap();let workspace=workspace.to_str().unwrap();
+    let preview=success(&root,"lab-claude-profile-launch-preview",&["first",exe,workspace,"open","--confirm"]);
+    let hash=preview.split_whitespace().find_map(|x|x.strip_prefix("executable_sha256=")).unwrap();
+    let output=invoke(&root,"lab-claude-profile-run-external",&["first",exe,workspace,"open",hash,"--confirm-unmanaged"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a local TTY"));
+    assert!(success(&root,"lab-claude-profile-list",&[]).contains("account=first"));
+}

@@ -1,5 +1,6 @@
 //! Explicit offline profile metadata maintenance. No authentication of a
-//! provider, CLI launch, model/remote route or access to credential files.
+//! provider by RustOllama, managed CLI launch, model/remote route or credential files.
+//! The explicit unmanaged foreground command delegates interaction to the official binary.
 //! The operator must trust all same-UID local code. Kernel UID is bound by
 //! the existing instance database; both instance and journal leases are held.
 use ai_domain::OwnerId;
@@ -7,10 +8,10 @@ use ai_persistence::{Instance,StoreError};
 use ai_provider_gateway::{AccountId,AccountKey,ProviderId,claude::manual::{
     config_review::Inventory,journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
 }};
-use std::{ffi::OsString,fs,io::{self,Read},os::unix::fs::DirBuilderExt,path::Path};
+use std::{ffi::OsString,fs,io::{self,IsTerminal,Read,Write},os::unix::fs::DirBuilderExt,path::Path};
 use ai_provider_gateway::claude::manual::native::{external,status};
 
-pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-external <dir> <account> --confirm (local operator only)\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume> --confirm (manual external terminal only)\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin; diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-external <dir> <account> --confirm (local operator only)\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume> --confirm (manual external terminal only)\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume> <sha256> --confirm-unmanaged (foreground TTY only)\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin; diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -26,6 +27,9 @@ fn valid(command:&str,rest:&[OsString])->bool{
         ("lab-claude-profile-inspect",[_,_])=>true,
         ("lab-claude-profile-external",[_,flag])=>flag=="--confirm",
         ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&(mode=="open"||mode=="resume"),
+        ("lab-claude-profile-run-external",[_,_,_,mode,hash,flag])=>flag=="--confirm-unmanaged"&&
+            (mode=="open"||mode=="resume")&&hash.to_str().is_some_and(|s|s.len()==64&&
+                s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))),
         ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect",[_,_,flag,_])=>flag=="--managed",
         ("lab-claude-profile-add",[_,_,_,_,confirm])|
@@ -124,6 +128,32 @@ fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString],report:Option<&[u
             println!("Run manually in a separate trusted POSIX shell; do not run concurrently with the managed service. Clean environment may require native browser or desktop setup.");
             println!("Verify login and billing in Claude Code; resume only conversations belonging to this account.");
             println!("{}",preview.command());
+        }
+        ("lab-claude-profile-run-external",[account,exe,workspace,mode,hash,_])=>{
+            // A real terminal is a prerequisite, not proof of human origin.
+            // Never expose this command via IPC, scheduler, model or GUI tools.
+            if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
+                return Err(error("external foreground run requires a local TTY"));
+            }
+            let account=key(&owner,account)?;
+            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let preview=catalog.external_launch_preview(&account,Path::new(exe),Path::new(workspace),mode)
+                .map_err(error)?;
+            let hash=hash.to_str().ok_or_else(||error("invalid reviewed hash"))?;
+            let mut child=preview.foreground_command(hash).map_err(error)?;
+            // No shell and no pipes: the native CLI owns all interaction.
+            // Both leases remain held while this direct foreground child
+            // runs. They are NOT a process-tree containment mechanism.
+            println!("Unmanaged external CLI; verify account and billing in Claude Code. Use /usage to view official limits. Exit all Claude processes before starting another profile or the managed daemon.");
+            println!("Starting the reviewed executable in the foreground. RustOllama does not capture output or authenticate the account.");
+            io::stdout().flush()?;
+            catalog.check_private_profile(&account).map_err(error)?;
+            let result=child.status()?;
+            // Keep the catalog alive across the direct child's wait.
+            drop(catalog);
+            println!("external_direct_child_exited=true process_tree_release=unverified");
+            if !result.success(){return Err(error("external CLI returned a non-success status"));}
         }
         ("lab-claude-profile-auth-report",[account,code])=>{
             let account=key(&owner,account)?;

@@ -1,12 +1,12 @@
-//! Linux operator-only launch preview for the external official CLI.
-//! This is not a process API: RustOllama never executes the rendered text,
-//! forwards prompts or reads the official CLI's credentials/transcripts.
+//! Linux operator-only preview and direct foreground invocation of the external CLI.
+//! Not the managed native session launcher. No shell execution of preview text,
+//! prompt forwarding, credentials, capture, automatic retry or routing.
 use super::{Error,binary_sha256,status::ExternalPaths};
-use std::path::Path;
+use std::{path::{Path,PathBuf},process::Command};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Mode{Open,ResumePicker}
-pub struct Preview{command:String,sha256:[u8;32]}
+pub struct Preview{command:String,sha256:[u8;32],paths:ExternalPaths,exe:PathBuf,workspace:PathBuf,mode:Mode}
 fn quote(path:&Path)->Result<String,Error>{
     let s=path.to_str().ok_or(Error::Path)?;
     if s.is_empty()||s.chars().any(char::is_control){return Err(Error::Path);}
@@ -21,7 +21,24 @@ impl Preview{
             r#"(cd -- {} && /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin TERM="${{TERM:-xterm}}" HOME={} CLAUDE_CONFIG_DIR={} TMPDIR={} {}{})"#,
             quote(workspace)?,quote(&paths.home)?,quote(&paths.config)?,quote(&paths.temp)?,quote(exe)?,
             match mode{Mode::Open=>"",Mode::ResumePicker=>" --resume"});
-        Ok(Self{command:cmd,sha256})
+        Ok(Self{command:cmd,sha256,paths,exe:exe.to_owned(),workspace:workspace.to_owned(),mode})
+    }
+    /// Only the offline, explicit operator path may construct this command.
+    /// No stdin/stdout redirection, shell, prompt, auth flags or automatic
+    /// request. Caller retains catalog/instance leases for the direct child.
+    /// This does not contain descendants or prove release after child exit.
+    pub fn foreground_command(&self,confirmed_hash:&str)->Result<Command,Error>{
+        if self.sha256_hex()!=confirmed_hash||binary_sha256(&self.exe)?!=self.sha256{
+            return Err(Error::Changed);
+        }
+        let mut command=Command::new(&self.exe);
+        command.current_dir(&self.workspace).env_clear()
+            .env("PATH","/usr/local/bin:/usr/bin:/bin")
+            .env("TERM",std::env::var_os("TERM").filter(|s|!s.is_empty()).unwrap_or_else(||"xterm".into()))
+            .env("HOME",&self.paths.home).env("CLAUDE_CONFIG_DIR",&self.paths.config)
+            .env("TMPDIR",&self.paths.temp);
+        if self.mode==Mode::ResumePicker{command.arg("--resume");}
+        Ok(command)
     }
     /// Private operator output, not a model-facing tool or automatic command.
     pub fn command(&self)->&str{&self.command}
@@ -33,6 +50,26 @@ impl Preview{
 #[allow(clippy::unwrap_used)]
 mod tests{
     use super::*;
+    #[test]
+    fn foreground_command_has_fixed_args_and_no_inherited_credentials(){
+        use std::{fs,os::unix::fs::PermissionsExt};
+        let d=tempfile::tempdir().unwrap();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let exe=base.join("claude fixture");fs::write(&exe,b"fixture").unwrap();
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+        let paths=ExternalPaths{home:base.join("home"),config:base.join("home/config"),temp:base.join("home/temp")};
+        let preview=Preview::new(paths,&exe,&base,Mode::ResumePicker).unwrap();
+        assert!(preview.foreground_command(&"0".repeat(64)).is_err());
+        let command=preview.foreground_command(&preview.sha256_hex()).unwrap();
+        assert_eq!(command.get_program(),exe.as_os_str());
+        assert_eq!(command.get_current_dir(),Some(base.as_path()));
+        assert_eq!(command.get_args().collect::<Vec<_>>(),vec![std::ffi::OsStr::new("--resume")]);
+        let env=command.get_envs().map(|(k,_)|k.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(env.len(),5);
+        for key in ["PATH","TERM","HOME","CLAUDE_CONFIG_DIR","TMPDIR"]{assert!(env.iter().any(|k|k==key));}
+        fs::write(&exe,b"changed").unwrap();
+        assert!(preview.foreground_command(&preview.sha256_hex()).is_err());
+    }
     #[test]
     fn shell_quote_does_not_interpret_path_characters(){
         assert_eq!(quote(Path::new("/a b/o'neil/$HOME")).unwrap(),r"'/a b/o'\''neil/$HOME'");
