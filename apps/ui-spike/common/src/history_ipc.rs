@@ -35,6 +35,22 @@ impl Config{
         self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})
     }
     pub(crate) fn chats(&self)->&[ConversationId]{&self.chats}
+    pub(crate) fn adopt_catalog(&self,observed:&GrantSnapshot)->io::Result<Self>{
+        let invalid=||io::Error::other("catalog change blocked by active chat or durable records");
+        if observed.configured!=self.chats||observed.observed==self.chats
+            ||!observed.observed.contains(&self.chat)||observed.observed.is_empty()
+            ||observed.observed.len()>history::MAX_CHAT_GRANTS
+            ||observed.observed.iter().enumerate().any(|(i,id)|observed.observed[..i].contains(id)){
+            return Err(invalid());
+        }
+        let next=Self{chats:observed.observed.clone(),..self.clone()};
+        next.pending_chats()?;
+        // Never silently rewrite or remove a durable checkpoint. It can be
+        // explicitly cleared after restoring its drafts in RAM, then recreated
+        // for the new scope. Pure reorder is compatible with existing records.
+        if let Some(entries)=self.load_drafts()?{next.validate_drafts(&entries)?;}
+        Ok(next)
+    }
     pub(crate) fn checkpoint_enabled(&self)->bool{self.journal.is_some()}
     pub(crate) fn encrypted_journal(&self)->bool{self.journal.as_ref().is_some_and(|j|j.encrypted())}
     pub(crate) fn for_chat(&self,chat:&ConversationId)->Option<Self>{
@@ -165,6 +181,7 @@ fn discover_grants(directory:&std::path::Path)->io::Result<(Vec<ConversationId>,
 }
 pub(crate) struct GrantSnapshot{observed:Vec<ConversationId>,metadata:Vec<history::GrantInfo>,configured:Vec<ConversationId>}
 impl GrantSnapshot{
+    pub(crate) fn observed(&self)->&[ConversationId]{&self.observed}
     pub(crate) fn lines(&self,l:Locale)->Vec<String>{
         let tr=|en,es|if l==Locale::Es{es}else{en};
         let mut rows=vec![tr("Daemon conversation grants (read-only observation)","Permisos de conversación del daemon (observación de solo lectura)").into()];
@@ -189,7 +206,7 @@ impl GrantSnapshot{
         for id in &self.configured{
             if !self.observed.contains(id){rows.push(format!("{} · {}",id.as_str().escape_default(),tr("not granted by current daemon","sin permiso del daemon actual")));}
         }
-        rows.push(tr("No live tab changes or new authority. Restart with --discover to adopt the current grant list; every operation is checked by the daemon.","Sin cambios de pestañas ni autoridad nueva. Reinicia con --discover para adoptar la lista actual; el daemon comprueba cada operación.").into());
+        rows.push(tr("Apply observed tabs explicitly. Keep the active chat; removed tabs must have no drafts or pending writes. Existing durable checkpoints must match the new scope. Every operation is still checked by the daemon.","Aplica explícitamente las pestañas observadas. Conserva el chat activo; las pestañas retiradas no pueden tener borradores ni escrituras pendientes. Los puntos de control durables deben coincidir con el nuevo ámbito. El daemon sigue comprobando cada operación.").into());
         rows
     }
 }
@@ -473,6 +490,18 @@ mod tests{
         assert!(page.search("",crate::ChatScope::All,4).is_err());
         let safe=page.display().rows[2].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
         assert!(!safe.contains('\u{1b}'));assert_eq!(page.copy_original(2,safe).as_deref(),Some("a\u{1b}b"));
+    }
+    #[test]fn catalog_adoption_retains_active_chat_and_rejects_stale_observation()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        let ids=|raw:&str|history::parse_chat_grants(raw).map_err(|_|io::Error::other("grants"));
+        let observed=GrantSnapshot{observed:ids("c,a")?,configured:ids("a,b")?,metadata:vec![]};
+        let next=c.adopt_catalog(&observed)?;
+        assert_eq!(next.chat().as_str(),"a");assert_eq!(next.chats(),ids("c,a")?.as_slice());
+        assert!(next.adopt_catalog(&observed).is_err());
+        let revoked=GrantSnapshot{observed:ids("b,c")?,configured:ids("a,b")?,metadata:vec![]};
+        assert!(c.adopt_catalog(&revoked).is_err());
+        assert_eq!(c.chats(),ids("a,b")?.as_slice());Ok(())
     }
     #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
         let dir=tempfile::tempdir()?;

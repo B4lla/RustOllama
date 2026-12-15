@@ -687,9 +687,22 @@ impl Model {
         }
         Vec::new()
     }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn history_catalog_adoptable(&self)->bool{
+        if self.display.panel!=Panel::Chat||self.composer.confirming()||self.composer.prepared()||self.composition.is_some(){return false;}
+        let Some(ids)=self.service_review.history_catalog_candidate()else{return false;};
+        !self.parked_history_drafts.iter().any(|(id,(draft,saved,title))|
+            !ids.iter().any(|c|c.as_str()==id)&&(draft.has_draft()||title.has_draft()||saved.is_some()))
+    }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.history_catalog_adoptable(){
+            if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants){
+                controls.push(ControlSpec{id:"service-history-adopt-grants",label:Text::HistoryIpcAdoptGrants,action:Some(action),selected:false});
+            }
+        }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat{
             let switchable=!self.composer.confirming()&&!self.composer.prepared()&&self.composition.is_none()&&self.chat_generation<u64::MAX;
@@ -884,6 +897,22 @@ impl Model {
                         self.close_review=None;
                         self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
                         return true;
+                    }
+                    #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                    {return false;}
+                }
+                if command==ServiceReviewCommand::HistoryIpcAdoptGrants{
+                    #[cfg(all(target_os="linux",feature="history-ipc"))]
+                    {
+                        if !self.history_catalog_adoptable(){return false;}
+                        match self.service_review.adopt_history_catalog(panel,revision){
+                            Ok(ids)=>{
+                                self.parked_history_drafts.retain(|id,_|ids.iter().any(|c|c.as_str()==id));
+                                self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
+                                self.history_checkpoint_status=None;self.close_review=None;return true;
+                            }
+                            Err(_)=>{self.notify(panel,notifications::Kind::ServiceReviewFailed);return true;}
+                        }
                     }
                     #[cfg(not(all(target_os="linux",feature="history-ipc")))]
                     {return false;}
