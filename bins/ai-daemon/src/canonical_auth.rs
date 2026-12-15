@@ -669,6 +669,17 @@ pub async fn register_claude_at(
         )
         .await?)
 }
+fn registration_window(
+    native_before: u64,
+    native_after: u64,
+    observation: u64,
+    storage_before: u64,
+    storage_after: u64,
+) -> bool {
+    native_before <= observation && observation <= native_after
+        && recovery_window(storage_before, storage_after)
+}
+
 /// Product registration of an already authenticated isolated Claude profile.
 /// Separate native monotonic and durable clocks; the broker deny-list is
 /// checked before and after independent login/entitlement observation.
@@ -692,18 +703,14 @@ pub async fn register_claude_with_broker<B: ai_provider_gateway::credential_vaul
     let native_before = native_clock();
     let observation = authority.current(key, requested_scope)?;
     let native_after = native_clock();
-    if native_after < native_before
-        || observation.observed_at_ms < native_before
+    let observed = storage_clock()?;
+    if !registration_window(native_before, native_after, observation.observed_at_ms, before, observed)
         || &observation.verified.account.key != key
         || &observation.verified.account.scope != requested_scope
     {
         return Err(Error::Mismatch);
     }
     let pin = Pin::new(observation.clone(), native_after)?;
-    let observed = storage_clock()?;
-    if observed < before || observed.saturating_sub(before) >= 30_000 {
-        return Err(Error::Mismatch);
-    }
     check_native_broker(broker, key, observed).await?;
     if scope(db, key, requested_scope).await? != uid {
         return Err(Error::Mismatch);
@@ -841,6 +848,15 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(finish_revocation(Ok(7), || Err("stop")), Err("stop"));
         assert_eq!(finish_revocation(Ok(7), || Ok::<(), &str>(())), Ok(7));
+    }
+    #[test]
+    fn registration_requires_fresh_observation_in_separate_clock_domains() {
+        assert!(registration_window(10, 12, 11, 1_000_000, 1_000_001));
+        assert!(!registration_window(10, 12, 9, 1_000_000, 1_000_001));
+        assert!(!registration_window(10, 12, 13, 1_000_000, 1_000_001));
+        assert!(!registration_window(12, 10, 11, 1_000_000, 1_000_001));
+        assert!(!registration_window(10, 12, 11, 1_000_001, 1_000_000));
+        assert!(!registration_window(10, 12, 11, 1_000_000, 1_030_000));
     }
     #[test]
     fn recovery_window_rejects_regression_and_expiry() {
