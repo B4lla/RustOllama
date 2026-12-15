@@ -7,23 +7,32 @@ use ai_ipc::claude_runtime::{self as wire,Operation,Reply,Code,Stage};
 const MAX_TARGETS:usize=16;
 const MAX_CATALOG_PAGES:usize=64;
 pub(crate) type Target=(PathBuf,String,String);
-pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<Target>)>{
-    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime"||a=="--claude-runtimes").then_some(i)).collect();
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct ChatMapping{history_dir:PathBuf,chat:String}
+pub(crate) type StartupTarget=(Target,Option<ChatMapping>);
+pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<StartupTarget>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-runtime"||a=="--claude-runtimes"||a=="--claude-chat-runtimes").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,Vec::new()));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"final --claude-runtime DIR SESSION ACCOUNT or --claude-runtimes DIR SESSION ACCOUNT [...]");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"final --claude-runtime DIR SESSION ACCOUNT, --claude-runtimes DIR SESSION ACCOUNT [...] or --claude-chat-runtimes DIR SESSION ACCOUNT HISTORY_DIR CHAT [...]");
     let i=positions[0];
     if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);
     let count=tail.len()-1;
-    if count==0||count%3!=0||count/3>MAX_TARGETS||(tail[0]=="--claude-runtime"&&count!=3){return Err(invalid());}
-    let mut targets:Vec<Target>=Vec::new();
-    for row in tail[1..].chunks_exact(3){
+    let mapped=tail[0]=="--claude-chat-runtimes";let width=if mapped{5}else{3};
+    if count==0||count%width!=0||count/width>MAX_TARGETS||(tail[0]=="--claude-runtime"&&count!=3){return Err(invalid());}
+    let mut targets:Vec<StartupTarget>=Vec::new();
+    for row in tail[1..].chunks_exact(width){
         let dir=PathBuf::from(&row[0]);
         let session=row[1].to_str().ok_or_else(invalid)?.to_owned();
         let account=row[2].to_str().ok_or_else(invalid)?.to_owned();
         if !dir.is_absolute()||ClientSnapshot::new(session.clone(),account.clone()).is_err()
-            ||targets.iter().any(|(d,s,a)|d==&dir||(s==&session&&a==&account)){return Err(invalid());}
-        targets.push((dir,session,account));
+            ||targets.iter().any(|((d,s,a),_)|d==&dir||(s==&session&&a==&account)){return Err(invalid());}
+        let mapping=if mapped{
+            let history_dir=PathBuf::from(&row[3]);let chat=row[4].to_str().ok_or_else(invalid)?.to_owned();
+            if !history_dir.is_absolute()||ai_domain::ConversationId::parse(&chat).is_err(){return Err(invalid());}
+            Some(ChatMapping{history_dir,chat})
+        }else{None};
+        targets.push(((dir,session,account),mapping));
     }
     Ok((args,targets))
 }
@@ -34,11 +43,11 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
     Ok(end)
 }
 #[derive(Clone)]
-struct Selection{dir:PathBuf,session:String,account:String}
+struct Selection{dir:PathBuf,session:String,account:String,mapping:Option<ChatMapping>}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
     snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant)>,uncertain_stop:bool,inflight_stop:bool}
-pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant)>}
+pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant)>,include_catalog:bool}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>,intent:bool}
 /// A one-shot UI wake, fenced by the same generation as its observation.
 #[derive(Clone,Copy)]
@@ -54,7 +63,7 @@ impl Request{
         let generation=self.generation;let intent=self.stop.is_some();
         let (result,catalog)=match tokio::runtime::Builder::new_current_thread().enable_all().build(){
             Ok(rt)=>rt.block_on(async{
-                let catalog=if intent{None}else{self.read_catalog().await.ok()};
+                let catalog=if intent||!self.include_catalog{None}else{self.read_catalog().await.ok()};
                 (self.read_local().await,catalog)
             }),Err(_)=>(Err(ControlError::Invalid),None),
         };
@@ -135,6 +144,13 @@ impl Request{
 }
 impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
+    pub(crate) fn matches_chat(&self,dir:&Path,chat:&str)->bool{
+        self.selection.as_ref().and_then(|s|s.mapping.as_ref())
+            .is_some_and(|m|m.history_dir==dir&&m.chat==chat)
+    }
+    pub(crate) fn chat_controls(&self)->Vec<crate::ControlSpec>{
+        self.controls().into_iter().filter(|c|matches!(c.id,"claude-stop"|"claude-withdraw-stop")).collect()
+    }
     /// Retire in-flight results and timer callbacks without changing selection.
     pub fn suspend(&mut self){
         self.uncertain_stop|=self.inflight_stop;self.inflight_stop=false;
@@ -148,16 +164,20 @@ impl View{
     /// Explicit allowlist of independently hosted diagnostic targets.
     /// This is not a discovered provider account catalog or a login grant.
     pub fn configure(&mut self,targets:Vec<Target>)->Result<(),ControlError>{
+        self.configure_startup(targets.into_iter().map(|t|(t,None)).collect())
+    }
+    pub(crate) fn configure_startup(&mut self,targets:Vec<StartupTarget>)->Result<(),ControlError>{
         self.disconnect();
         if targets.is_empty()||targets.len()>MAX_TARGETS||self.generation==u64::MAX
             ||self.selection_revision==u64::MAX{return Err(ControlError::Invalid);}
         let mut checked:Vec<Selection>=Vec::new();
-        for (dir,session,account) in targets{
+        for ((dir,session,account),mapping) in targets{
             ClientSnapshot::new(session.clone(),account.clone())?;
             if !dir.is_absolute()||checked.iter().any(|s|s.dir==dir||(s.session==session&&s.account==account)){
                 return Err(ControlError::Invalid);
             }
-            checked.push(Selection{dir,session,account});
+            if mapping.as_ref().is_some_and(|m|!m.history_dir.is_absolute()||ai_domain::ConversationId::parse(&m.chat).is_err()){return Err(ControlError::Invalid);}
+            checked.push(Selection{dir,session,account,mapping});
         }
         self.selection=checked.first().cloned();self.targets=checked;Ok(())
     }
@@ -251,13 +271,14 @@ impl View{
         if if withdraw{!v.stop_pending}else{!v.can_stop}{return false;}
         self.stop=Some((v.revision,withdraw,*end));self.wake=None;true
     }
-    pub fn begin(&mut self)->Option<Request>{
+    pub fn begin(&mut self)->Option<Request>{self.begin_scoped(true)}
+    pub(crate) fn begin_scoped(&mut self,include_catalog:bool)->Option<Request>{
         if self.busy{return None;}
         let selection=self.selection.clone()?;
         self.generation=self.generation.checked_add(1)?;
         self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;self.catalog=None;
         let stop=self.stop.take();self.inflight_stop=stop.is_some();
-        Some(Request{generation:self.generation,selection,after:self.cursors.last().cloned(),stop})
+        Some(Request{generation:self.generation,selection,after:if include_catalog{self.cursors.last().cloned()}else{None},stop,include_catalog})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
@@ -298,12 +319,14 @@ impl View{
     pub fn presentation(&self)->Option<&Presentation>{
         self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
     }
-    pub fn lines(&self,locale:Locale)->Vec<String>{
+    pub fn lines(&self,locale:Locale)->Vec<String>{self.scoped_lines(locale,true)}
+    pub(crate) fn chat_lines(&self,locale:Locale)->Vec<String>{self.scoped_lines(locale,false)}
+    fn scoped_lines(&self,locale:Locale,include_catalog:bool)->Vec<String>{
         let Some(s)=self.selection.as_ref()else{return Vec::new();};
         let tr=|en:&str,es:&str|if locale==Locale::Es{es.to_owned()}else{en.to_owned()};
         let mut lines=vec![format!("Claude · {} · {}",s.account,s.session)];
         lines.push(format!("{} {}/{}",tr("Configured target","Destino configurado"),self.active+1,self.targets.len()));
-        if self.targets.len()>1{
+        if include_catalog&&self.targets.len()>1{
             lines.extend(self.targets.iter().enumerate().map(|(i,t)|
                 format!("{} {} · {}",if i==self.active{"●"}else{"○"},t.account,t.session)));
         }
@@ -316,6 +339,7 @@ impl View{
         lines.push(format!("{}: {:?} · {}",tr("State","Estado"),v.stage,v.revision));
         if v.recovery_required{lines.push(tr("Recovery required","Requiere recuperación"));}
         if v.stop_pending{lines.push(tr("Stop requested; independent confirmation required","Parada solicitada; requiere confirmación independiente"));}
+        if include_catalog{
         lines.push(tr("Registered accounts (metadata only)","Cuentas registradas (solo metadatos)"));
         if let Some(page)=self.current_catalog(){
             lines.push(format!("{} {}",tr("Page","Página"),self.cursors.len()+1));
@@ -342,6 +366,7 @@ impl View{
                 }
             }
         }else{lines.push(tr("Catalog unavailable","Catálogo no disponible"));}
+        }
         let Some(o)=v.observation.as_ref()else{lines.push(tr("Usage and context unknown","Consumo y contexto desconocidos"));return lines;};
         lines.push(format!("{}: {}",tr("Native release","Versión nativa"),o.release));
         for w in &o.windows{
@@ -365,6 +390,25 @@ mod tests{
         assert!(split_args(args).is_ok());
         let args=vec!["fixture","--claude-runtime","relative","s","a"].into_iter().map(OsString::from).collect();
         assert!(split_args(args).is_err());
+    }
+    #[test]fn mapped_chat_reads_no_catalog_and_retires_selection(){
+        let args=vec!["fixture","--claude-chat-runtimes","/runtime","s","a","/history","chat",
+            "/other-runtime","t","b","/history","other"].into_iter().map(OsString::from).collect();
+        let (_,targets)=split_args(args).expect("mapped targets");
+        let mut v=View::default();assert!(v.configure_startup(targets).is_ok());
+        assert!(v.matches_chat(Path::new("/history"),"chat"));
+        assert!(!v.matches_chat(Path::new("/runtime"),"chat"));
+        assert!(!v.matches_chat(Path::new("/history"),"other"));
+        let r=v.begin_scoped(false).expect("chat request");
+        assert!(!r.include_catalog&&r.after.is_none());
+        assert!(!v.chat_lines(Locale::En).join(" ").contains("b · t"));
+        assert!(v.chat_controls().iter().all(|c|matches!(c.id,"claude-stop"|"claude-withdraw-stop")));
+        v.suspend();
+        assert!(!v.complete(Completion{generation:r.generation,result:Err(ControlError::Invalid),catalog:None,intent:false}));
+        assert!(v.switch(v.selection_revision,true));
+        assert!(v.matches_chat(Path::new("/history"),"other"));
+        assert!(!v.matches_chat(Path::new("/history"),"chat"));
+        assert!(v.begin().expect("provider request").include_catalog);
     }
     #[test]fn catalog_page_and_row_actions_bind_current_generation(){
         let mut v=View::default();

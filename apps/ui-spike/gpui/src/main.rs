@@ -74,7 +74,7 @@ impl Shell {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if changed&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::CodexRuntime{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_),..}){self.pump_codex_runtime(cx);}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if changed&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}){self.pump_claude_runtime(cx);}
+        if changed&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_),..}){self.pump_claude_runtime(cx);}
         if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
         changed
     }

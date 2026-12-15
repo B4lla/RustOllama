@@ -613,32 +613,41 @@ impl Model {
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn codex_runtime_visible(&self)->bool{self.display.panel==Panel::Providers||self.codex_chat_visible()}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn claude_chat_visible(&self)->bool{
+        #[cfg(feature="history-ipc")]
+        {self.display.panel==Panel::Chat&&self.service_review.history_scope().is_some_and(|(dir,chat)|self.claude_runtime.matches_chat(dir,chat))}
+        #[cfg(not(feature="history-ipc"))]
+        {false}
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn claude_runtime_visible(&self)->bool{self.display.panel==Panel::Providers||self.claude_chat_visible()}
     pub fn diagnostic_visible(&self)->bool {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.codex_runtime.configured()||self.claude_runtime.configured()){return true;}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.codex_chat_visible(){return true;}
+        if self.codex_chat_visible()||self.claude_chat_visible(){return true;}
         self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn claude_runtime_view(&mut self)->&mut claude_runtime_view::View{&mut self.claude_runtime}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn take_claude_runtime(&mut self)->Option<claude_runtime_view::Request>{
-        if self.display.panel!=Panel::Providers{return None;}
-        self.claude_runtime.begin()
+        if !self.claude_runtime_visible(){return None;}
+        self.claude_runtime.begin_scoped(self.display.panel==Panel::Providers)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn complete_claude_runtime(&mut self,c:claude_runtime_view::Completion)->bool{
-        self.display.panel==Panel::Providers&&self.claude_runtime.complete(c)
+        self.claude_runtime_visible()&&self.claude_runtime.complete(c)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn arm_claude_runtime(&mut self)->Option<claude_runtime_view::Wake>{
-        if self.display.panel!=Panel::Providers{return None;}
+        if !self.claude_runtime_visible(){return None;}
         self.claude_runtime.arm()
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn wake_claude_runtime(&mut self,w:claude_runtime_view::Wake)->bool{
-        self.display.panel==Panel::Providers&&self.claude_runtime.wake(w)
+        self.claude_runtime_visible()&&self.claude_runtime.wake(w)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn codex_runtime_view(&mut self)->&mut codex_runtime_view::View{&mut self.codex_runtime}
@@ -678,6 +687,11 @@ impl Model {
         if self.codex_chat_visible(){
             lines.push(if self.locale()==Locale::Es{"Codex · respuesta observada del runtime (no historial guardado)".into()}else{"Codex · observed runtime response (not saved history)".into()});
             lines.extend(self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref()));
+        }
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.claude_chat_visible(){
+            lines.push(if self.locale()==Locale::Es{"Claude · estado de sesión configurada (sin historial de respuestas)".into()}else{"Claude · configured session status (no response history)".into()});
+            lines.extend(self.claude_runtime.chat_lines(self.locale()));
         }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
@@ -806,6 +820,8 @@ impl Model {
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.codex_chat_visible(){controls.extend(self.codex_runtime.chat_controls(self.codex_saved_receipt().as_ref()));}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.claude_chat_visible(){controls.extend(self.claude_runtime.chat_controls());}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.history_catalog_adoptable(){
             if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants){
@@ -988,7 +1004,7 @@ impl Model {
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Action::ClaudeTarget{revision,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.switch(revision,next),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-            Action::ClaudeStop{generation,withdraw}=>return self.display.panel==Panel::Providers&&self.claude_runtime.stop_intent(generation,withdraw),
+            Action::ClaudeStop{generation,withdraw}=>return self.claude_runtime_visible()&&self.claude_runtime.stop_intent(generation,withdraw),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Action::ClaudeCatalogPage{generation,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.catalog_page(generation,next),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -1019,7 +1035,7 @@ impl Model {
                         self.parked_history_drafts.insert(previous,(old,saved,old_title));
                         self.chat_generation=generation;
                         #[cfg(feature="diagnostic-ipc")]
-                        self.codex_runtime.suspend();
+                        {self.codex_runtime.suspend();self.claude_runtime.suspend();}
                         self.service_review.restore_history_saved_revision(generation,saved_next);
                         self.close_review=None;
                         self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
@@ -1518,7 +1534,7 @@ impl Model {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel!=panel&&(matches!(self.display.panel,Panel::Providers|Panel::Chat)||matches!(panel,Panel::Providers|Panel::Chat)){self.codex_runtime.suspend();}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.claude_runtime.suspend();}
+        if self.display.panel!=panel&&(matches!(self.display.panel,Panel::Providers|Panel::Chat)||matches!(panel,Panel::Providers|Panel::Chat)){self.claude_runtime.suspend();}
         self.diagnostic.navigate(self.display.panel,panel);
         self.service_review.navigate(self.display.panel,panel);
         #[cfg(feature="manual-pty")]
@@ -1844,7 +1860,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if !codex_runtime.is_empty(){model.codex_runtime.configure(codex_runtime).map_err(|_|invalid("invalid Codex runtime selection"))?;}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if !claude_runtime.is_empty(){model.claude_runtime.configure(claude_runtime).map_err(|_|invalid("invalid Claude runtime selection"))?;}
+    if !claude_runtime.is_empty(){model.claude_runtime.configure_startup(claude_runtime).map_err(|_|invalid("invalid Claude runtime selection"))?;}
     if let Some(dir)=dir{
         model.enable_background_reads();
         model.attach_session_slot(&dir,slot)?;
@@ -2168,6 +2184,28 @@ mod integrated_startup_tests {
         let replacement=model.take_codex_runtime().expect("provider runtime");
         assert_ne!(request.generation(),replacement.generation());
         assert!(!host.exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
+    #[test]
+    fn mapped_claude_chat_keeps_catalog_and_other_targets_outside_chat()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let history=root.join("history");let runtime=root.join("runtime");
+        let args=vec![root.as_os_str().to_owned(),"--history-ipc".into(),history.clone().into_os_string(),"a,b".into(),
+            "--claude-chat-runtimes".into(),runtime.clone().into_os_string(),"s".into(),"account".into(),history.clone().into_os_string(),"a".into()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Chat)));assert!(model.claude_chat_visible());
+        assert!(model.diagnostic_lines().iter().any(|l|l.contains("Claude")));
+        assert!(model.diagnostic_controls().iter().filter(|c|c.id.starts_with("claude-")).all(|c|matches!(c.id,"claude-stop"|"claude-withdraw-stop")));
+        let request=model.take_claude_runtime().expect("chat runtime");
+        let action=model.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).expect("next chat");
+        assert!(model.dispatch(action));assert!(!model.claude_chat_visible());
+        assert!(model.take_claude_runtime().is_none());
+        assert!(model.diagnostic_controls().iter().all(|c|!c.id.starts_with("claude-")));
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        let replacement=model.take_claude_runtime().expect("provider runtime");
+        assert_ne!(request.generation(),replacement.generation());
+        assert!(!history.exists()&&!runtime.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
     #[test]
