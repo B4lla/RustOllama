@@ -154,10 +154,24 @@ impl Controller{
     pub async fn refresh(&mut self,generation:u64)->Result<(),Error>{
         self.expect_generation(generation)?;
         if self.active.is_some(){return Err(Error::Busy);}
+        // A successful post-exit inventory refresh may preserve the
+        // just-observed report for the same still-available selection.
+        // Never extend its original deadline or reuse it on an error.
+        let prior=self.diagnostic.take().filter(|d|d.generation==generation&&Instant::now()<d.until);
         self.advance()?;
         self.inventory=None;
-        self.inventory=Some(self.panel.inventory().await?);
+        let inventory=self.panel.inventory().await?;
+        self.install_inventory(inventory,prior);
         Ok(())
+    }
+    fn install_inventory(&mut self,inventory:Inventory,prior:Option<Diagnostic>){
+        self.inventory=Some(inventory);
+        if self.available().is_ok(){
+            self.diagnostic=prior.filter(|d|Instant::now()<d.until).map(|d|
+                Diagnostic{generation:self.generation,report:d.report,until:d.until});
+        }else{
+            self.diagnostic=None;
+        }
     }
     fn available(&self)->Result<&Selection,Error>{
         let selected=self.selection.as_ref().ok_or(Error::Selection)?;
@@ -173,9 +187,13 @@ impl Controller{
     pub async fn prepare(&mut self,generation:u64,mode:Mode)->Result<(),Error>{
         self.expect_generation(generation)?;
         if self.active.is_some(){return Err(Error::Busy);}
-        let target=self.available()?.clone();
+        // Invalidate every prior review even if this preparation is refused.
         self.advance()?;
-        let request=self.panel.prepare(target.account.clone(),&target.executable,&target.workspace,mode).await?;
+        let target=self.available()?.clone();
+        let request=match self.panel.prepare(target.account.clone(),&target.executable,&target.workspace,mode).await{
+            Ok(request)=>request,
+            Err(e)=>{self.inventory=None;return Err(e);}
+        };
         if request.account()!=target.account.as_str()||request.executable()!=target.executable||
             request.workspace()!=target.workspace||request.mode()!=mode{return Err(Error::Stale);}
         self.pending=Some(Pending{generation:self.generation,request});
@@ -198,7 +216,10 @@ impl Controller{
         if self.active.is_some(){return Err(Error::Busy);}
         self.available()?;
         let pending=self.pending.take().ok_or(Error::Stale)?;
-        if pending.generation!=generation||pending.request.expired(){return Err(Error::Stale);}
+        if pending.generation!=generation||pending.request.expired(){
+            self.advance()?;
+            return Err(Error::Stale);
+        }
         self.advance()?;
         self.inventory=None;
         self.observation_failed=false;
@@ -252,6 +273,26 @@ mod controller_tests{
         c.select(0,None).unwrap();
         assert_eq!(c.snapshot().diagnostic,None);
         assert!(matches!(c.select(0,None),Err(Error::Stale)));
+    }
+    #[test]
+    fn refresh_preserves_only_available_unexpired_report_without_extending_deadline(){
+        let mut c=fixture();
+        c.selection=Some(Selection{
+            account:AccountId::parse("first").unwrap(),
+            executable:PathBuf::from(r"C:\fixture\claude.exe"),
+            workspace:PathBuf::from(r"C:\workspace"),
+        });
+        let until=Instant::now()+std::time::Duration::from_secs(10);
+        let prior=Diagnostic{generation:0,report:report(),until};
+        c.advance().unwrap();
+        c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
+            fixed_fence_ready:true},Some(prior));
+        assert_eq!(c.snapshot().diagnostic,Some(report()));
+        assert_eq!(c.diagnostic.as_ref().unwrap().until,until);
+        let prior=c.diagnostic.take();
+        c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:false}],
+            fixed_fence_ready:true},prior);
+        assert_eq!(c.snapshot().diagnostic,None);
     }
     #[test]
     fn expired_projection_cannot_reappear(){

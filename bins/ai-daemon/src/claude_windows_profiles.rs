@@ -150,6 +150,10 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<Option<u8>,io:
                 let status=catalog.run(&review,&token).map_err(error)?;
                 println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
                     status.code());
+                // The wrapper itself completed cleanup, but a failed CLI
+                // command must not appear successful to a desktop caller.
+                // Keep provider-specific exit values out of the report protocol.
+                if !status.success(){return Ok(Some(1));}
             }
         }
         _=>return Err(error("invalid native-only operation")),
