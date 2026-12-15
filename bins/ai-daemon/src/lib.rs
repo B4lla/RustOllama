@@ -2,3 +2,5 @@
 //! storage and provider authority may invoke these interfaces.
 #[cfg(target_os = "linux")]
 pub mod codex_driver;
+#[cfg(target_os = "linux")]
+pub mod codex_accounts;

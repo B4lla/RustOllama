@@ -32,6 +32,15 @@ impl Instance {
         Ok(())
     }
 
+    /// Exact authenticated owner binding, for internal provider account
+    /// operations. A caller must obtain uid independently from the OS.
+    pub async fn local_owner_matches(&self, uid: u32, owner: &OwnerId) -> Result<bool> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM local_owner WHERE singleton=1 AND linux_uid=?1 AND owner_id=?2)")
+            .bind(i64::from(uid)).bind(owner.as_str()).fetch_one(&self.pool).await?;
+        Ok(exists == 1)
+    }
+
     /// None means unbound or wrong principal. No owner claim or ID is accepted.
     /// The binding and count are read in one SQLite statement.
     pub async fn local_owner_summary(&self, uid: u32) -> Result<Option<OwnerSummary>> {

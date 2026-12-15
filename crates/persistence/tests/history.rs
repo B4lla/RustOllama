@@ -142,3 +142,58 @@ async fn reviewed_batch_is_atomic_scoped_and_persists_after_reopen() -> TestResu
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_completion_and_messages_commit_together_and_reject_wrong_owner_or_replay() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
+    use ai_persistence::ImportMessage;
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let chat = ConversationId::parse("chat")?;
+    let other_chat = ConversationId::parse("other")?;
+    let session = SessionId::parse("native")?;
+    let run = RunId::parse("run")?;
+    let correlation = CorrelationId::parse("corr")?;
+    db.bind_local_owner(42, &owner).await?;
+    assert!(db.local_owner_matches(42, &owner).await?);
+    assert!(!db.local_owner_matches(43, &owner).await?);
+    assert!(!db.local_owner_matches(42, &OwnerId::parse("bob")?).await?);
+    db.create_conversation(42, &chat, 100).await?;
+    db.create_conversation(42, &other_chat, 100).await?;
+    db.create_session(42, &session, &chat, 100).await?;
+    let event = |sequence, state, timestamp_ms| RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: correlation.clone(),
+        version: Version::V1, sequence, created_ms: 100, timestamp_ms,
+        origin: Origin::ExternalProvider, state,
+    });
+    let queued = event(1, RunState::Queued, 100)?;
+    db.append_session_start(42, &session, &queued).await?;
+    assert!(db.provider_run_ready(42, &owner, &run, &session, &chat).await?);
+    assert!(!db.provider_run_ready(42, &owner, &run, &session, &other_chat).await?);
+    db.append_event(&event(2, RunState::Preparing, 101)?).await?;
+    assert!(!db.provider_run_ready(42, &owner, &run, &session, &chat).await?);
+    let prior = MessageId::parse("existing")?;
+    db.append_message(42, &chat, &prior, MessageRole::User, "prompt", 101).await?;
+    let done = event(3, RunState::Completed, 102)?;
+    let bad = [
+        ImportMessage { id: MessageId::parse("fresh")?, role: MessageRole::Assistant, body: "first".into(), created_ms: 102 },
+        ImportMessage { id: prior, role: MessageRole::Assistant, body: "duplicate".into(), created_ms: 102 },
+    ];
+    assert!(db.complete_provider_run(42, &session, &chat, &done, &bad).await.is_err());
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 2);
+    assert_eq!(db.read_messages(42, &chat, 0, 16).await?.len(), 1);
+    let good = [ImportMessage { id: MessageId::parse("fresh")?, role: MessageRole::Assistant, body: "answer".into(), created_ms: 102 }];
+    assert!(db.complete_provider_run(43, &session, &chat, &done, &good).await.is_err());
+    assert!(db.complete_provider_run(42, &session, &other_chat, &done, &good).await.is_err());
+    db.complete_provider_run(42, &session, &chat, &done, &good).await?;
+    assert!(db.complete_provider_run(42, &session, &chat, &done, &good).await.is_err());
+    db.close().await;
+    let db = Instance::open(dir.path()).await?;
+    let history = db.read_messages(42, &chat, 0, 16).await?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].body, "answer");
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 3);
+    db.close().await;
+    Ok(())
+}
