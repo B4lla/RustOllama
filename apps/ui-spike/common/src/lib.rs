@@ -551,7 +551,7 @@ impl Model {
             }
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
                 if !self.can_activate_file_binding(binding){
-                    for control in &mut controls{if control.id=="offline-activate-files"{control.action=None;}}
+                    for control in &mut controls{if matches!(control.id,"offline-activate-files"|"offline-verify-files"){control.action=None;}}
                 }
             }
             if self.service_review.reuse_active(self.display.panel){
@@ -743,6 +743,11 @@ impl Model {
                     #[cfg(feature="manual-pty")]
                     if !self.manual_pty.unmap_project(){return false;}
                     return self.git_capture.unmap_project();
+                }
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if command==ServiceReviewCommand::VerifyFiles{
+                    let Some(binding)=self.service_review.file_binding(panel)else{return false;};
+                    if !self.can_activate_file_binding(binding){return false;}
                 }
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if command==ServiceReviewCommand::ActivateFiles{
