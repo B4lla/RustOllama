@@ -992,102 +992,38 @@ impl ProductCredentials {
             state @ Started::Recovery(_) => Err(Self {state, instance, installation, witness_collection}),
         }
     }
-    pub fn recovery_required(&self) -> bool {
-        matches!(&self.state, Started::Recovery(_))
-    }
-    /// Bounded historical account metadata, never a native login claim.
-    /// The caller can inspect the catalog even during startup recovery.
-    pub async fn accounts(
-        &self,
-        after: Option<&ProviderAccountKey>,
-        limit: u32,
-    ) -> Result<ProviderAccountPage, Error> {
-        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
-        self.instance
-            .list_provider_accounts(uid, after, limit)
-            .await
-            .map_err(Error::Store)
-    }
-    pub async fn current_accounts(&self, after: Option<&str>, limit: u32) -> Result<ProviderAccountPage, Error> {
-        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
-        self.instance.list_current_provider_accounts(uid, None, after, limit).await.map_err(Error::Store)
-    }
-    pub fn summary(&self) -> Summary {
-        match &self.state {
-            Started::Recovery(_) => Summary {
-                recovery_required: true,
-                available: false,
-                dispatch_held: None,
-            },
-            Started::Suspended(broker) => Summary {
-                recovery_required: false,
-                available: broker.available(),
-                dispatch_held: Some(broker.dispatch_held()),
-            },
+}
+#[cfg(feature = "claude-native-linux-lab")]
+pub struct SharedProductCredentials {
+    instance: Arc<Instance>,
+    installation: Hash,
+    witness_collection: String,
+    credentials: crate::claude_service::SharedCredentials<LeasedStore<LinuxStore>>,
+}
+#[cfg(feature = "claude-native-linux-lab")]
+impl SharedProductCredentials {
+    /// Require suspension as well as exclusive ownership. A reference
+    /// count alone is not evidence that a dropped native owner cleaned up.
+    /// The returned owner must independently review cleanup before enabling.
+    pub fn try_into_exclusive(self) -> Result<ProductCredentials, Self> {
+        let suspended = self.credentials.try_lock().is_ok_and(|broker| !broker.available());
+        if !suspended {return Err(self);}
+        let Self {instance, credentials, installation, witness_collection} = self;
+        match Arc::try_unwrap(credentials) {
+            Ok(broker) => Ok(ProductCredentials {instance, installation, witness_collection, state: Started::Suspended(broker.into_inner())}),
+            Err(credentials) => Err(Self {instance, credentials, installation, witness_collection}),
         }
     }
-    pub async fn recovery_plan(&self) -> Result<recovery::Plan, Error> {
-        match &self.state {
-            Started::Recovery(session) => session.plan().await.map_err(Error::Recovery),
-            _ => Err(Error::Denied),
-        }
+    /// Maintain the same durable broker, even when the native host is idle.
+    pub async fn maintain_once(&self) -> Result<(), Error> {
+        let mut broker = tokio::time::timeout(std::time::Duration::from_millis(250), self.credentials.lock())
+            .await.map_err(|_| Error::Denied)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(Error::Host)
     }
-    /// Consumes the owner on reconciliation failure, as required by the
-    /// durable recovery protocol. A successful result remains suspended.
-    /// Approval must come from independent physical recovery review.
-    pub async fn reconcile(self, approval: recovery::Approval) -> Result<Self, Error> {
-        let Self { state, instance } = self;
-        let Started::Recovery(session) = state else {
-            return Err(Error::Denied);
-        };
-        let now = SystemClock.now_ms().map_err(Error::Host)?;
-        let broker = session
-            .reconcile(now, approval)
-            .await
-            .map_err(Error::Recovery)?;
-        Ok(Self {
-            state: Started::Suspended(broker),
-            instance,
-        })
-    }
-    /// One complete foreground cycle. Recovery has no maintenance mutation;
-    /// recheck the independent anchors/plan instead.
-    pub async fn maintain_once(&mut self) -> Result<(), Error> {
-        match &mut self.state {
-            Started::Recovery(session) => session.plan().await.map(|_| ()).map_err(Error::Recovery),
-            Started::Suspended(broker) => broker
-                .maintain_once(&SystemClock, 0)
-                .await
-                .map_err(Error::Host),
-        }
-    }
-    /// Trusted operator action only, after independently verifying product
-    /// supervisors and cleanup. Recovery cannot be bypassed by enabling.
-    pub async fn enable(&mut self, confirmed: bool) -> Result<(), Error> {
-        if !confirmed {
-            return Err(Error::Denied);
-        }
-        let Started::Suspended(broker) = &mut self.state else {
-            return Err(Error::Denied);
-        };
-        if broker.dispatch_held() {
-            return Err(Error::Denied);
-        }
-        let now = SystemClock.now_ms().map_err(Error::Host)?;
-        broker
-            .set_available(now, true, true)
-            .await
-            .map_err(Error::Host)?;
-        Ok(())
-    }
-    /// Explicit shutdown fence. Even an anchor failure may queue emergency
-    /// stops, so attempt registered delivery before reporting the error.
-    /// Delivery is not terminal evidence; the owner remains available for
-    /// independent reconciliation.
-    pub async fn suspend(&mut self) -> Result<(), Error> {
-        let Started::Suspended(broker) = &mut self.state else {
-            return Err(Error::Denied);
-        };
+    /// Suspend the original durable broker and deliver registered stops.
+    pub async fn suspend(&self)->Result<(),Error>{
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|Error::Denied)?;
         broker.suspend_registered(&SystemClock).await.map_err(Error::Host)
     }
     pub fn bind_inventory(&self)->Result<CredentialInventory,ControlError>{
@@ -1620,7 +1556,7 @@ async fn serve_inventory(
                                 biased;
                                 _=signals.wait()=>true,
                                 _=tokio::time::sleep_until(next)=>false,
-                                _=linux::product_credentials_session(peer,|uid,request|inventory_reply(owner,uid,request))=>false,
+                                _=linux::product_credentials_session(peer,|uid,request|inventory_reply(&owner.instance,owner.summary(),uid,request))=>false,
                             };
                             if stopped{break;}
                         }
