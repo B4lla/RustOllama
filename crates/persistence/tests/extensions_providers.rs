@@ -358,3 +358,69 @@ async fn provider_session_receipt_recovers_without_rebinding() -> TestResult {
     Instance::check(dir.path()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_turn_recovery_is_exact_across_accounts_and_restart() -> TestResult {
+    let (dir, mut db) = fixture().await?;
+    let s = SessionId::parse("s")?;
+    let other = SessionId::parse("other")?;
+    let run = RunId::parse("run")?;
+    let codex = db.record_provider_account(UID, &provider("codex_account", BillingKind::Subscription), 0, 105).await?;
+    let claude = db.record_provider_account(UID, &ProviderAccountDraft {
+        id: "claude_account".into(), provider: ProviderKind::Claude,
+        billing: BillingKind::Subscription, vault_ref: Some("claude_vault".into()),
+    }, 0, 105).await?;
+    for account in [&codex, &claude] {
+        db.append_provider_capability(UID, account, 0, &capability(), 106).await?;
+    }
+    // Identical opaque thread IDs from different accounts must not collide.
+    db.bind_provider_session(UID, &s, &codex, 1, "same_thread", 107).await?;
+    db.bind_provider_session(UID, &other, &claude, 1, "same_thread", 107).await?;
+    assert!(db.bind_provider_turn(UID, &s, &run, &claude, 1, "turn", 108).await.is_err());
+    db.bind_provider_turn(UID, &s, &run, &codex, 1, "turn", 108).await?;
+    let run2 = RunId::parse("run_claude")?;
+    let event = RunEvent::new(RunEventInput {
+        owner: OwnerId::parse("alice")?, run: run2.clone(), correlation: CorrelationId::parse("corr2")?,
+        version: Version::V1, sequence: 1, created_ms: 108, timestamp_ms: 108,
+        origin: Origin::Local, state: RunState::Queued,
+    })?;
+    db.append_session_start(UID, &other, &event).await?;
+    db.bind_provider_turn(UID, &other, &run2, &claude, 1, "turn", 109).await?;
+    db.revoke_provider_account(UID, &codex, 110).await?;
+    let replacement = db.record_provider_account(UID, &provider("codex_account", BillingKind::Subscription), 1, 111).await?;
+    db.close().await;
+
+    let db = Instance::open(dir.path()).await?;
+    let recovered = db.inspect_provider_turn(UID, &run, 112).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(recovered.run, run);
+    assert_eq!(recovered.session.session, s);
+    assert_eq!(recovered.session.binding.account, codex);
+    assert_eq!(recovered.session.provider, ProviderKind::Codex);
+    assert_eq!(recovered.session.state, ProviderSessionState::AccountRevoked);
+    assert_eq!(recovered.turn_ref, "turn");
+    assert_eq!(recovered.created_ms, 108);
+    let recovered = db.inspect_provider_turn(UID, &run2, 112).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(recovered.session.session, other);
+    assert_eq!(recovered.session.binding.account, claude);
+    assert_eq!(recovered.session.provider, ProviderKind::Claude);
+    assert_eq!(recovered.session.state, ProviderSessionState::Saved);
+    assert!(db.inspect_provider_turn(UID + 1, &run, 112).await?.is_none());
+    assert!(db.inspect_provider_turn(UID, &RunId::parse("missing")?, 112).await?.is_none());
+    let page = db.list_provider_account_sessions(UID, ProviderKind::Codex, &codex, None, 1, 112).await?;
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].session, s);
+    assert!(page.next.is_none());
+    let page = db.list_provider_account_sessions(UID, ProviderKind::Claude, &claude, None, 1, 112).await?;
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].session, other);
+    for (uid, kind, account) in [
+        (UID, ProviderKind::Codex, &replacement),
+        (UID, ProviderKind::Claude, &codex),
+        (UID + 1, ProviderKind::Codex, &codex),
+    ] {
+        assert!(db.list_provider_account_sessions(uid, kind, account, None, 1, 112).await?.records.is_empty());
+    }
+    assert!(db.list_provider_account_sessions(UID, ProviderKind::Codex, &codex, Some(&s), 1, 112).await?.records.is_empty());
+    db.close().await;
+    Ok(())
+}

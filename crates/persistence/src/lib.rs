@@ -121,7 +121,7 @@ pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,Connector
 pub use connector_call::ConnectorCallSpec;
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
 pub use persisted_inventory::{InstalledModelCursor, InstalledModelPage, InstalledModelReference, SavedAttachmentPage, SavedAttachmentReference};
-pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
+pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage, SavedProviderTurn};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
 pub use credential_broker::{GitBrokerHost,GitBrokerAccount,BrokerJob,BrokerPeer,BrokerRequest,BrokerReview,BrokerGrantDraft,BrokerGrantKey,BrokerGrantState,BrokerGrantStatus,BrokerResolution};
 pub use node_authority::{PairingChallenge,PairingReview,PairingOutcome,PairingRecord,RemoteWorkspaceDirection,RemoteWorkspaceGrantDraft,RemoteWorkspaceGrant,RemoteWorkspacePeer,RemoteWorkspaceClaim,RemoteWorkspaceClaimOutcome,RemoteWorkspaceGrantStatus};

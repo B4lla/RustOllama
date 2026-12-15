@@ -8,7 +8,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     let [cmd, dir, rest @ ..] = args else { return Ok(false); };
     let Some(command) = cmd.to_str() else { return Ok(false); };
     if !matches!((command, rest), ("lab-create-session", [_, _]) | ("lab-close-session", [_]) | ("lab-list-sessions", [] | [_]) | ("lab-run-session", [_])
-        | ("lab-provider-session", [_]) | ("lab-list-provider-sessions", [] | [_])) {
+        | ("lab-provider-session", [_]) | ("lab-provider-turn", [_]) | ("lab-list-provider-sessions", [] | [_])) {
         return Ok(false);
     }
     let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
@@ -36,6 +36,16 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                 let record = db.inspect_provider_session(uid, &id, now_ms()?).await?;
                 if let Some(record) = record {
                     print_provider_session(&record);
+                } else {
+                    println!("binding=none");
+                }
+            }
+            ("lab-provider-turn", [run]) => {
+                let id = parse_id::<Run>(run)?;
+                if let Some(record) = db.inspect_provider_turn(uid, &id, now_ms()?).await? {
+                    println!("run={} session={} provider={} session_state={} metadata_only=true",
+                        record.run.as_str(), record.session.session.as_str(),
+                        record.session.provider.as_str(), record.session.state.as_str());
                 } else {
                     println!("binding=none");
                 }
