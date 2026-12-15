@@ -514,11 +514,26 @@ impl Model {
     pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel) }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
-        lines.extend(self.service_review.lines(self.display.panel,self.locale()));lines
+        lines.extend(self.service_review.lines(self.display.panel,self.locale()));
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.display.panel==Panel::Chat&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()){
+            lines.push(self.text(Text::OfflineDraftChanged).into());
+        }
+        lines
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         let mut controls=self.diagnostic.controls_for(self.display.panel);
-        controls.extend(self.service_review.controls(self.display.panel));controls
+        controls.extend(self.service_review.controls(self.display.panel));
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if let Some(control)=self.service_review.draft_control(self.display.panel,self.composer.revision(),self.composer.body_text(),self.composer.confirming()||self.composer_token().is_none()){
+                controls.push(control);
+            }
+            if !self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()||self.composer_token().is_none()){
+                for control in &mut controls{if control.id=="offline-write-confirm"{control.action=None;}}
+            }
+        }
+        controls
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
@@ -644,7 +659,19 @@ impl Model {
                     if let Some(locale)=locale{let _=self.dispatch_inner(Action::SetLocale(locale));}
                     return true;
                 }
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if command==ServiceReviewCommand::ConfirmWrite&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()||self.composer_token().is_none()){
+                    return false;
+                }
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                let (changed,notice)=if let ServiceReviewCommand::PrepareMessage(draft_revision)=command{
+                    if self.composer_token().is_none()||self.composer.revision()!=draft_revision{return false;}
+                    self.service_review.prepare_message(panel,revision,draft_revision,self.composer.body_text(),self.composer.confirming())
+                }else{self.service_review.apply(panel,revision,command)};
+                #[cfg(not(all(target_os="linux",feature="offline-db")))]
                 let (changed,notice)=self.service_review.apply(panel,revision,command);
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if let Some(saved)=self.service_review.take_saved_draft(){let _=self.composer.clear_saved(saved);}
                 if let Some(n)=notice{self.notify(panel,match n{
                     service_review::Notice::Failed=>notifications::Kind::ServiceReviewFailed,
                     service_review::Notice::MetadataChanged=>notifications::Kind::ServiceMetadataChanged,
