@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+marketplace-provider-lab = ["credential-marketplace", "ai-provider-gateway/connector-https"]
 marketplace-custody-lab = ["credential-marketplace", "ai-tool-broker/connector-vault-lab"]
 marketplace-mcp-lab = ["credential-marketplace", "ai-tool-broker/mcp-http-lab", "ai-tool-broker/oauth-loopback-lab"]
 marketplace-sync-lab = ["model-marketplace", "credential-marketplace", "ai-model-store/download-http-lab", "ai-tool-broker/registry-http-lab"]
