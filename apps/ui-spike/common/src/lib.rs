@@ -1367,7 +1367,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-files <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ...] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1411,6 +1411,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if !file_bindings.is_empty()&&(offline_db.is_none()||workspace_config.is_some()){return Err(invalid("project files require offline-db and cannot be combined with standalone workspace-view"));}
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    if let Some(config)=offline_db.as_ref(){db_review::validate_binding_isolation(&file_bindings,config.path(),&root,dir.as_deref())?;}
     let mut model=Model::new(root)?;
     if let Some(dir)=dir{
         model.enable_background_reads();
