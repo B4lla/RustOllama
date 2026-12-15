@@ -351,11 +351,17 @@ pub trait ManifestHost {
 pub struct VerifiedInventory<'a, H> {
     uid: u32,
     host: &'a mut H,
+    last: u64,
+    blocked: bool,
 }
 
 impl<H: ManifestHost> InventoryAuthority for VerifiedInventory<'_, H> {
     fn current(&mut self, scope: &Scope, settings_revision: u64) -> Option<u64> {
-        self.host.current(scope, settings_revision)
+        if self.blocked { return None; }
+        match self.host.current(scope, settings_revision).filter(|n| *n > 0 && *n >= self.last) {
+            Some(n) => { self.last = n; Some(n) }
+            None => { self.blocked = true; None }
+        }
     }
     async fn verified_entry(
         &mut self, scope: &Scope, installation: &str,
@@ -380,7 +386,7 @@ pub async fn restore_f01(
     effective: &Effective, deadline: u64, host: &mut impl ManifestHost,
 ) -> Result<u64, Error> {
     if manager.scope() != scope { return Err(Error::Denied); }
-    let mut verifier = VerifiedInventory { uid, host };
+    let mut verifier = VerifiedInventory { uid, host, last: 0, blocked: false };
     let records = read_remote_f01(db, uid, scope, effective.revision, deadline, &mut verifier).await?;
     let now = verifier.current(scope, effective.revision)
         .filter(|n| *n > 0 && *n < deadline).ok_or(Error::Expired)?;
