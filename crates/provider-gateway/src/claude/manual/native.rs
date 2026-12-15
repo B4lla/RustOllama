@@ -403,3 +403,8 @@ impl Prepared {
 
 /// Offline metadata catalogue and explicit authorized account selection.
 pub mod catalog;
+/// Redacted external CLI diagnostics; never an authorization source.
+pub mod status;
+/// Local human-operated foreground mode, distinct from managed custody.
+#[cfg(target_os = "linux")]
+pub mod external;
