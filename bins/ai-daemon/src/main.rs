@@ -12,6 +12,8 @@ mod catalog;
 mod claude_profiles;
 #[cfg(target_os = "linux")]
 mod diagnostic;
+#[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+mod codex_runtime_cli;
 #[cfg(target_os = "linux")]
 use ai_daemon::agent_catalog;
 #[cfg(any(
@@ -109,6 +111,10 @@ fn print_queue(queue: &CheckQueueSnapshot) {
     }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+    if codex_runtime_cli::run(args).await.map_err(|_| std::io::Error::other("Codex runtime request refused"))? {
+        return Ok(true);
+    }
     #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
     if ai_daemon::product_credentials::run_cli(args).await? {
         return Ok(true);
@@ -218,6 +224,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [] => print!("{HELP}"),
         [cmd] if cmd == "--help" => {
             print!("{HELP}");
+            #[cfg(all(target_os = "linux", feature = "codex-provider-service"))]
+            print!("{}", codex_runtime_cli::HELP);
             #[cfg(all(target_os = "linux", feature = "linux-product-credentials"))]
             print!("{}", ai_daemon::product_credentials::CLI_HELP);
             #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
