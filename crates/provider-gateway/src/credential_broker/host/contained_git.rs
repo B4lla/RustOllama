@@ -66,7 +66,7 @@ impl Target {
     fn into_review(mut self, args: &[String]) -> TreeReview {
         // No appended arguments from the target registry. Only the
         // reviewed broker plan (including the exact lease for push).
-        self.review.args = args.iter().map(OsString::from).collect();
+        self.review.args = args.iter().map(|arg| OsString::from(arg.as_str())).collect();
         self.review
     }
 }

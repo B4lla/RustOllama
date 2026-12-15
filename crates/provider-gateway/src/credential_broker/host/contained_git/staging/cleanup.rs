@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod https;
+
 const MAX_FILES: usize = 8;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_MOUNTINFO: u64 = 2 * 1024 * 1024;
@@ -379,9 +381,10 @@ fn boundary_matches(proof: &BoundaryEvidence,witness: &RefWitness) -> bool {
 pub struct EphemeralCleanup<B> {
     lease: Lease,
     boundary: B,
+    https: Option<https::Review>,
 }
 impl<B: BoundaryObserver> EphemeralCleanup<B> {
-    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary } }
+    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary,https: None } }
 }
 impl<B: BoundaryObserver> CleanupAttestor for EphemeralCleanup<B> {
     fn preflight(&self,access: &Access,staging: Hash,root: &Path) -> Result<(), Error> {
