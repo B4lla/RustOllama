@@ -587,16 +587,20 @@ impl WindowsCatalog<local_access::LocalAccess>{
         // unobserved handle does not justify an unbounded reader join.
         job.terminate().map_err(|_|Error::Uncertain)?;
         job.wait_empty(Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
-        let exit=exit.ok_or(Error::Uncertain)?;
+        // A deadline or failed initial wait is a diagnostic failure, not
+        // necessarily an unknown process lifecycle. Keep the reservation
+        // unless the retained root handle now confirms exit AND the
+        // bounded reader has completed. Never interpret a termination
+        // exit code as an official auth-status result.
+        if exit.is_none(){
+            if !matches!(child.try_wait(),Ok(Some(_))){return Err(Error::Uncertain);}
+        }
         let (signed_in,signed_out)=rx.recv_timeout(Duration::from_secs(2)).map_err(|_|Error::Uncertain)?;
         self.check_external_fence(review,fence)?;
-        let report=match exit.code(){
-            Some(0)=>signed_in.map_err(|_|Error::Corrupt),
-            Some(1)=>signed_out.map_err(|_|Error::Corrupt),
-            _=>Err(Error::Uncertain),
-        };
-        // A malformed diagnostic is not evidence that the process is
-        // still running; the separately proven empty Job may be released.
+        let report=diagnostic_outcome(exit.and_then(|status|status.code()),signed_in,signed_out);
+        // Return a failed diagnostic separately from the independently
+        // proven process cleanup. Explicit RELEASE and a fresh empty Job
+        // sample are still mandatory; the result never reports login.
         Ok((report,job))
     }
     #[cfg(feature="claude-windows-tracked-external-lab")]
@@ -614,7 +618,9 @@ impl WindowsCatalog<local_access::LocalAccess>{
         let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
         let (result,job)=run(self,review,&fence)?;
         // The Job stays owned across the user's separate release decision.
-        // No release after crash, failed launch, failed wait or unknown job.
+        // No release after crash, failed launch or unknown process/job.
+        // A diagnostic failure may reach this point only after separate
+        // proof of root exit, empty Job and completion of its reader.
         self.access.confirm_finished(&fence)?;
         job.wait_empty(std::time::Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
         self.check_external_fence(review,&fence)?;
@@ -623,6 +629,16 @@ impl WindowsCatalog<local_access::LocalAccess>{
         // Keep this catalog faulted even after successful release. A new
         // process/selection must re-open the durable idle record.
         Ok(result)
+    }
+}
+
+#[cfg(feature="claude-windows-tracked-external-lab")]
+fn diagnostic_outcome(code:Option<i32>,signed_in:Result<status::Report,status::Error>,
+    signed_out:Result<status::Report,status::Error>)->Result<status::Report,Error>{
+    match code{
+        Some(0)=>signed_in.map_err(|_|Error::Corrupt),
+        Some(1)=>signed_out.map_err(|_|Error::Corrupt),
+        _=>Err(Error::Uncertain),
     }
 }
 
@@ -890,6 +906,19 @@ mod tests{
             sha256:[1;32],token:String::new(),root:PathBuf::from(r"C:\store"),
             catalog_stamp:Some([3;32]),idle_stamp:Some([4;32])};
         r.token=token(&r).unwrap();r
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    #[test]
+    fn diagnostic_failure_cannot_turn_termination_into_signed_out(){
+        let signed_in=status::Report{login:status::Login::ReportedClaudeAi,plan:status::Plan::Max,
+            identity_present:true,expiry_present:false};
+        let signed_out=status::Report{login:status::Login::SignedOut,plan:status::Plan::Unknown,
+            identity_present:false,expiry_present:false};
+        assert_eq!(diagnostic_outcome(None,Ok(signed_in),Ok(signed_out)),Err(Error::Uncertain));
+        assert_eq!(diagnostic_outcome(Some(2),Ok(signed_in),Ok(signed_out)),Err(Error::Uncertain));
+        assert_eq!(diagnostic_outcome(Some(0),Ok(signed_in),Ok(signed_out)),Ok(signed_in));
+        assert_eq!(diagnostic_outcome(Some(1),Ok(signed_in),Ok(signed_out)),Ok(signed_out));
+        assert_eq!(diagnostic_outcome(Some(0),Err(status::Error::Malformed),Ok(signed_out)),Err(Error::Corrupt));
     }
     #[test]
     fn authentication_is_explicit_and_never_uses_api_billing_flags(){
