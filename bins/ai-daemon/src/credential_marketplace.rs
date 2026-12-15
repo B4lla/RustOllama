@@ -367,6 +367,55 @@ pub mod mcp_sessions {
             )
         }
 
+        /// Persist the reviewed catalog and its descriptors before any
+        /// durable selection can be enabled. Initial tool modes are Off.
+        /// Session and account authority remain external to this projection.
+        pub async fn publish_persisted(
+            &mut self,db:&mut Instance,uid:u32,scope:&saved::SessionScope,
+            manager:&mut ConnectorManager,book:&mut Book,target:&Target,
+            discovery:&Discovery,reviewed:&[ReviewedTool],expected:[u8;32],
+            expected_catalog_no:u64,
+        )->Result<u64,Error>{
+            self.check_target(target)?;
+            let binding=self.host.binding;
+            if binding.scope.conversation.as_ref()!=Some(&scope.conversation)
+                ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
+                return Err(Error::Denied);
+            }
+            self.publish(manager,book,target,discovery,reviewed,expected)?;
+            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let (_,account)=self.selections(fence.manager,book,target)?;
+            if account.tools.iter().any(|t|t.mode!=ToolExposureMode::Off){return Err(Error::Stale);}
+            let mut tools:Vec<saved::Tool>=account.tools.iter().map(|t|saved::Tool{
+                id:t.descriptor.key.name.clone(),schema:t.descriptor.schema_sha256,
+                action:action(t.descriptor.action).into(),version:0,mode:saved::Mode::Off,
+            }).collect();
+            tools.sort_by(|a,b|a.id.cmp(&b.id));
+            let catalog=saved::Catalog{installation:binding.connector.clone(),account:binding.account.clone(),
+                epoch:binding.account_epoch,digest:expected,manifest:binding.manifest};
+            let now=self.host.current().ok_or(Error::Expired)?;
+            if fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=expected{
+                return Err(Error::Stale);
+            }
+            let saved=db.seal_remote_tool_catalog(uid,binding.scope.owner.as_str(),scope,&catalog,
+                expected_catalog_no,account.expires_ms,&tools,now).await.map_err(|_|Error::Stale)?;
+            let revision=self.host.effective.revision;
+            for schema in reviewed{
+                if !self.host.authority.allows_schema(binding,revision,&target.binding,schema){
+                    return Err(Error::Denied);
+                }
+                self.host.current().filter(|n|*n<saved.expires_ms).ok_or(Error::Expired)?;
+            }
+            let (_,live)=self.selections(fence.manager,book,target)?;
+            if !exact_saved_modes(&saved,&live.tools){return Err(Error::Stale);}
+            let now=self.host.current().ok_or(Error::Expired)?;
+            if now>=saved.expires_ms||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=expected{
+                return Err(Error::Stale);
+            }
+            fence.armed=false;
+            Ok(saved.catalog_no)
+        }
+
         /// Restrict every account-scoped operation to this authenticated
         /// credential binding, not merely the conversation identity.
         fn check_target(&self, target: &Target) -> Result<(), Error> {
