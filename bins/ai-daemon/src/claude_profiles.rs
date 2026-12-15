@@ -177,20 +177,18 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
             let account=key(&owner,account)?;
             let mode=mode.to_str().and_then(external::Mode::parse).ok_or_else(||error("invalid fixed CLI mode"))?;
             let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
-            let mut catalog=Catalog::open(journal,owner).map_err(error)?;
-            let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let prepared=external::PreparedRun::new(catalog,account,Path::new(exe),&workspace,mode).map_err(error)?;
             let hash=hash.to_str().ok_or_else(||error("invalid reviewed hash"))?;
-            let mut command=preview.foreground_command(hash).map_err(error)?;
+            if prepared.sha256_hex()!=hash{return Err(error("reviewed executable changed"));}
             println!("Unmanaged official CLI: {mode:?}. Authenticate only in Claude Code's own flow. RustOllama does not capture prompts, responses or credentials. Verify the selected account and billing in the native UI.");
             println!("This is not registered account activation, and a native logout does not itself revoke local F01/F18 registration.");
             io::stdout().flush()?;
-            catalog.begin_external_run(&account).map_err(error)?;
-            let result=command.status()?;
-            drop(catalog);
+            let result=prepared.start(hash).map_err(error)?.wait().map_err(error)?;
             println!("external_direct_child_exited=true process_tree_release=unverified external_fence=true");
             println!("Review and release the external fence only after all Claude processes and background sessions have exited.");
-            println!("native_mode={mode:?} direct_exit_code={:?} authorization=unverified",result.code());
-            if !mode.completed(result.code()){return Err(error("external CLI returned a non-success status"));}
+            println!("native_mode={mode:?} direct_exit_code={:?} authorization=unverified",result.code);
+            if !result.completed(){return Err(error("external CLI returned a non-success status"));}
         }
         ("lab-claude-profile-external-review",[])=>{
             let recovery=ExternalRecovery::inspect(journal,owner).map_err(error)?;
