@@ -288,6 +288,41 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=p;false}
     }
+    pub(crate) fn offline_chat_configured(&self)->bool{self.database_panel(Panel::Chat)}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn selected_chat_id(&self)->Option<ConversationId>{Some(self.db.as_ref()?.chat().clone())}
+    pub(crate) fn offline_composer_generation(&self,p:Panel)->Option<u64>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if p!=Panel::Chat||self.pending.is_some()||self.catalog.is_some()||self.write_pending.is_some()||self.revision==u64::MAX{return None;}
+            // Keep the text editor available for a reviewed append and reuse, but
+            // never enable it while another database mutation is being reviewed.
+            if self.write_plan.as_ref().is_some_and(|(_,op)|!matches!(op,ai_persistence::OfflineMutation::AppendUserMessage{..})){return None;}
+            match &self.result{
+                Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.chat()==chat)=>Some(self.revision),
+                _=>None,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=p;None}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn changes_chat_scope(&self,p:Panel,c:Command)->bool{
+        if p!=Panel::Chat||!self.offline_chat_configured(){return false;}
+        match c{
+            Command::CatalogOpen=>matches!(self.catalog_candidate(p),Some(CatalogChoice::Chat(id)) if self.db.as_ref().is_some_and(|db|db.chat()!=&id)),
+            Command::PrepareChat|Command::PrepareDeleteChat=>true,
+            Command::ConfirmWrite=>matches!(&self.write_plan,Some((Panel::Chat,ai_persistence::OfflineMutation::CreateChat{..}|ai_persistence::OfflineMutation::DeleteChat{..}))),
+            _=>false,
+        }
+    }
+    pub(crate) fn database_write_in_flight(&self)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.write_pending.is_some()}
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {false}
+    }
     fn database_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
@@ -661,8 +696,8 @@ impl View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn message_confirmation_matches(&self,revision:u64,body:&str,confirming:bool)->bool{
         match &self.write_plan{
-            Some((_,ai_persistence::OfflineMutation::AppendUserMessage{body:planned,..}))=>
-                !confirming&&self.draft_revision==Some(revision)&&planned==body,
+            Some((_,ai_persistence::OfflineMutation::AppendUserMessage{chat,body:planned,..}))=>
+                !confirming&&self.db.as_ref().is_some_and(|db|db.chat()==chat)&&self.draft_revision==Some(revision)&&planned==body,
             _=>true,
         }
     }
@@ -720,7 +755,9 @@ impl View{
                         }
                     }
                     self.draft_revision=None;
+                    let reload=!failed&&p==Panel::Chat&&matches!(&operation,ai_persistence::OfflineMutation::AppendUserMessage{..}|ai_persistence::OfflineMutation::CreateChat{..}|ai_persistence::OfflineMutation::BindProject{..});
                     self.write_receipt=Some((operation,result));
+                    if reload{return self.read(p);}
                     failed.then_some(Notice::Failed)
                 }
                 _=>match self.build_write_plan(c){
@@ -1353,6 +1390,26 @@ mod tests{
         assert!(v.apply(Panel::Settings,v.revision,Command::DiscardWrite).0);
         assert!(v.apply(Panel::Settings,v.revision,Command::PrepareClearTheme).0);
         assert!(matches!(&v.write_plan,Some((Panel::Settings,M::ClearPreference{scope:s,..})) if s==&scope));
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn offline_composer_is_bound_to_verified_chat_not_fixture()->io::Result<()>{
+        use ai_persistence::OfflineSnapshot as S;
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db-write-lab".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let id=|s|ConversationId::parse(s).map_err(|_|io::Error::other("test id"));
+        assert!(v.offline_chat_configured());assert!(v.offline_composer_generation(Panel::Chat).is_none());
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat:id("other")?,after:0,conversations:vec![],messages:vec![],project:None}))));
+        assert!(v.offline_composer_generation(Panel::Chat).is_none());
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat:id("c")?,after:0,conversations:vec![],messages:vec![],project:None}))));
+        let rev=v.offline_composer_generation(Panel::Chat).ok_or_else(||io::Error::other("composer"))?;
+        assert!(v.prepare_message(Panel::Chat,rev,7,"hello",false).0);
+        assert!(v.offline_composer_generation(Panel::Chat).is_some_and(|n|n>rev));
+        assert!(v.message_confirmation_matches(7,"hello",false));
+        v.db.as_mut().ok_or_else(||io::Error::other("db"))?.select_chat(id("other")?);
+        assert!(!v.message_confirmation_matches(7,"hello",false));assert!(v.offline_composer_generation(Panel::Chat).is_none());
         Ok(())
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
