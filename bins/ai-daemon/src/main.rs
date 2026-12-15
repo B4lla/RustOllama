@@ -16,6 +16,8 @@ mod catalog;
 mod preferences;
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 mod claude_profiles;
+#[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+mod claude_windows_profiles;
 mod supervisor;
 mod stop_signals;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
@@ -28,6 +30,8 @@ fn print_help() {
     print!("{HELP}");
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
     print!("{}", claude_profiles::HELP);
+    #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+    print!("{}", claude_windows_profiles::HELP);
     #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
     print!("  ai-daemon lab-claude-recover-socket <dir> --confirm (offline only)\n");
 }
@@ -54,6 +58,8 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if preferences::run(args).await? { return Ok(true); }
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
     if claude_profiles::run(args).await? { return Ok(true); }
+    #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
+    if claude_windows_profiles::run(args).await? { return Ok(true); }
     match args {
         [] => print_help(),
         [cmd] if cmd == "--help" => print_help(),

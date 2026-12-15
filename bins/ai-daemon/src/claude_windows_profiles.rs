@@ -1,0 +1,162 @@
+//! Windows offline profile CLI. No provider launch, privilege elevation,
+//! automatic login, external fence release or remote command.
+use ai_persistence::Instance;
+use ai_provider_gateway::{AccountId,claude::manual::native::{
+    catalog::windows::{WindowsCatalog,WindowsRecovery,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
+use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
+
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nNo provider execution or automatic fence release. Create/remove require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+fn error(e:impl std::fmt::Debug)->io::Error{
+    io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
+}
+fn account(raw:&OsStr)->Result<AccountId,io::Error>{
+    AccountId::parse(raw.to_str().ok_or_else(||error("invalid account reference"))?).map_err(error)
+}
+fn mode(raw:&OsStr)->Option<Mode>{
+    match raw.to_str()?{
+        "open"=>Some(Mode::Open),"resume"=>Some(Mode::ResumePicker),
+        "status"=>Some(Mode::AuthStatus),"login"=>Some(Mode::AuthLogin),
+        "logout"=>Some(Mode::AuthLogout),_=>None,
+    }
+}
+enum Operation{
+    Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode},
+    Report{account:AccountId,exit:i32},FenceReview,Create(AccountId),Remove(AccountId),
+}
+fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
+    // Require explicit absolute local path; the gateway additionally
+    // verifies canonical ancestry and rejects reparse/device/network paths.
+    let path=Path::new(path);
+    if !path.is_absolute(){return Err(error("absolute path required"));}
+    std::fs::canonicalize(path)
+}
+fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error>{
+    let Some(command)=args.first().and_then(|x|x.to_str()) else{return Ok(None);};
+    if !command.starts_with("lab-claude-win-"){return Ok(None);}
+    let invalid=||error("invalid operation or arguments");
+    if command=="lab-claude-win-verify"{
+        let [_,exe]=args else{return Err(invalid());};
+        return Ok(Some((None,Operation::Verify(canonical(exe)?))));
+    }
+    let [_,dir,rest @ ..]=args else{return Err(invalid());};
+    // Parse the complete grammar before opening any storage.
+    let op=match (command,rest){
+        ("lab-claude-win-list",[])=>Operation::List,
+        ("lab-claude-win-preview",[id,exe,workspace,kind,flag]) if flag=="--confirm"=>
+            Operation::Preview{account:account(id)?,exe:canonical(exe)?,workspace:canonical(workspace)?,
+                mode:mode(kind).ok_or_else(invalid)?},
+        ("lab-claude-win-auth-report",[id,exit]) if exit=="0"||exit=="1"=>
+            Operation::Report{account:account(id)?,exit:if exit=="0"{0}else{1}},
+        ("lab-claude-win-fence-review",[])=>Operation::FenceReview,
+        ("lab-claude-win-create",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Create(account(id)?),
+        ("lab-claude-win-remove",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Remove(account(id)?),
+        _=>return Err(invalid()),
+    };
+    Ok(Some((Some(canonical(dir)?),op)))
+}
+fn hex(bytes:[u8;32])->String{bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+fn report_input()->Result<Vec<u8>,io::Error>{
+    let mut bytes=Vec::new();
+    io::stdin().lock().take((status::MAX_REPORT_BYTES+1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty()||bytes.len()>status::MAX_REPORT_BYTES{
+        bytes.fill(0);return Err(error("invalid diagnostic report size"));
+    }
+    Ok(bytes)
+}
+fn local_console()->bool{
+    io::stdin().is_terminal()&&io::stdout().is_terminal()&&io::stderr().is_terminal()
+}
+fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
+    if matches!(&op,Operation::FenceReview){
+        let recovery=WindowsRecovery::inspect(root,access).map_err(error)?;
+        println!("external_fence=true process_tree_release=unverified review_token={}",recovery.review().token);
+        println!("No release performed. Independent proof that all processes have ended is required.");
+        return Ok(());
+    }
+    let mut catalog=WindowsCatalog::open(root,access).map_err(error)?;
+    match op{
+        Operation::List=>{
+            for item in catalog.status().map_err(error)?{
+                println!("account={} paths_available={} authorization=unverified",
+                    item.account.account.as_str(),item.paths_available);
+            }
+        }
+        Operation::Preview{account,exe,workspace,mode}=>{
+            let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
+                system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
+            println!("external_only=true executed=false authorization=unverified publisher_verified=true");
+            println!("account={} executable_sha256={} review_token={}",review.account().account.as_str(),
+                hex(review.executable_sha256()),review.token());
+            println!("executable={:?} workspace={:?} args={:?}",review.executable(),review.workspace(),review.args());
+            // Only already-reviewed local nonsecret paths. No shell text,
+            // credentials, output capture or executable command generation.
+            for (key,value) in review.environment(){println!("{key}={value:?}");}
+            println!("Review only. No account login, billing or shared credential-store isolation verified.");
+        }
+        Operation::Report{account,exit}=>{
+            let report=catalog.auth_report(account,raw.ok_or_else(||error("missing report"))?,exit)
+                .map_err(error)?;
+            println!("login={:?} plan={:?} identity_present={} expiry_present={} authorization=unverified",
+                report.login,report.plan,report.identity_present,report.expiry_present);
+        }
+        Operation::Create(id)=>{catalog.create(id).map_err(error)?;println!("profile_created=true logged_in=unverified");}
+        Operation::Remove(id)=>{catalog.remove(id).map_err(error)?;println!("registration_removed=true native_files_preserved=true");}
+        Operation::Verify(_)|Operation::FenceReview=>return Err(error("invalid catalog operation")),
+    }
+    Ok(())
+}
+pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    let Some((root,op))=parse(args)? else{return Ok(false);};
+    let op=match op{
+        Operation::Verify(exe)=>{
+            let binary=VerifiedBinary::claude(&exe).map_err(error)?;
+            println!("publisher_verified=true sha256={} executed=false",hex(binary.sha256()));
+            return Ok(true);
+        }
+        op=>op,
+    };
+    let root=root.ok_or_else(||error("missing private store"))?;
+    let maintenance=matches!(&op,Operation::Create(_)|Operation::Remove(_));
+    if (maintenance||matches!(&op,Operation::Preview{..}|Operation::FenceReview))&&!local_console(){
+        return Err(error("local interactive console required").into());
+    }
+    // Probe the actual volume barrier before opening or modifying the
+    // catalog. Inspection mode cannot perform any mutation or launch.
+    let access=if maintenance{LocalAccess::maintenance(&root)}else{LocalAccess::inspect(&root)}.map_err(error)?;
+    let owner=access.owner_id().clone();
+    let mut access=access;
+    WindowsCatalog::check_store_before_open(&root,&mut access,&owner).map_err(error)?;
+    let mut raw=if matches!(&op,Operation::Report{..}){Some(report_input()?)}else{None};
+    // Retain the application's existing instance lease while using the
+    // journal. No Linux UID surrogate and no implicit database creation.
+    let instance=match Instance::open(&root).await{
+        Ok(instance)=>instance,
+        Err(e)=>{if let Some(bytes)=&mut raw{bytes.fill(0);}return Err(e.into());}
+    };
+    let result=apply(&root,access,op,raw.as_deref());
+    if let Some(bytes)=&mut raw{bytes.fill(0);}
+    instance.close().await;
+    result?;
+    io::stdout().flush()?;
+    Ok(true)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn only_fixed_modes(){
+        assert_eq!(mode(OsStr::new("login")),Some(Mode::AuthLogin));
+        assert_eq!(mode(OsStr::new("resume")),Some(Mode::ResumePicker));
+        for value in ["--print","--dangerously-skip-permissions","api","login --console",""]{
+            assert!(mode(OsStr::new(value)).is_none());
+        }
+    }
+    #[test]
+    fn unknown_and_unconfirmed_commands_refuse_before_storage(){
+        let args=|items:&[&str]|items.iter().map(|x|OsString::from(*x)).collect::<Vec<_>>();
+        assert!(parse(&args(&["lab-claude-win-run",r"C:\missing"])).is_err());
+        assert!(parse(&args(&["lab-claude-win-create",r"C:\missing","a","--confirm"])).is_err());
+        assert!(parse(&args(&["lab-claude-win-fence-release",r"C:\missing","token"])).is_err());
+        assert!(matches!(parse(&args(&["--help"])),Ok(None)));
+    }
+}

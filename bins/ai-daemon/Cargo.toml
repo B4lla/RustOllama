@@ -22,6 +22,7 @@ claude-profile-lab = ["dep:ai-provider-gateway"]
 claude-session-lab = ["claude-profile-lab", "ai-provider-gateway/claude-linux-ipc-lab"]
 claude-native-linux-lab = ["claude-session-lab", "ai-provider-gateway/claude-linux-platform-lab"]
 claude-native-windows-lab = ["dep:ai-provider-gateway", "ai-provider-gateway/claude-windows-ipc-lab"]
+claude-windows-profile-lab = ["dep:ai-provider-gateway", "ai-provider-gateway/claude-windows-local-access-lab"]
 
 [dev-dependencies]
 tempfile.workspace = true
