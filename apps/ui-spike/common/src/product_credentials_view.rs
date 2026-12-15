@@ -12,6 +12,49 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
     let tail=args.split_off(i);let path=PathBuf::from(&tail[1]);
     if !path.is_absolute(){return Err(invalid());}Ok((args,Some(path)))
 }
+/// Explicit profile, not a registered account ID inferred from inventory.
+pub(crate) fn split_diagnostic_profile(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<String>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--claude-diagnostic-profile").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--claude-diagnostic-profile requires a final explicit profile ID after --product-credentials-dir DIR");
+    let i=positions[0];if i==0||positions.len()!=1||i.checked_add(2)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);
+    let id=tail[1].to_str().ok_or_else(invalid)?;
+    if ai_domain::JobId::parse(id).is_err(){return Err(invalid());}
+    Ok((args,Some(id.to_owned())))
+}
+pub(crate) struct DiagnosticReview{profile:String,sample:Option<wire::ClaudeDiagnosticSnapshot>}
+impl DiagnosticReview{
+    pub(crate) fn remaining(&self)->Option<std::time::Duration>{self.sample.as_ref().map(|s|s.remaining())}
+    pub(crate) fn expire(&mut self)->bool{
+        if self.remaining().is_some_and(|d|d.is_zero()){self.sample=None;true}else{false}
+    }
+    pub(crate) fn lines(&self,l:Locale)->Vec<String>{
+        let mut rows=vec![format!("{}: {}",tr(l,"Explicit Claude native profile","Perfil nativo Claude explícito"),self.profile)];
+        if let Some(d)=self.sample.as_ref().and_then(|s|s.current(&self.profile)){
+            let login=match d.login.as_str(){
+                "signed_out"=>tr(l,"Reported signed out","Sesión cerrada según CLI"),
+                "reported_claude_ai"=>tr(l,"Reported Claude.ai login","Login Claude.ai declarado por CLI"),
+                "other_method"=>tr(l,"Other authentication method","Otro método de autenticación"),
+                _=>tr(l,"Unknown","Desconocido"),
+            };
+            rows.push(format!("{}: {login}",tr(l,"Native diagnostic","Diagnóstico nativo")));
+            rows.push(format!("{}: {}",tr(l,"Reported plan","Plan declarado"),d.plan));
+            rows.push(format!("{}: {} · {}: {}",tr(l,"Identity field present","Campo identidad presente"),if d.identity_present{tr(l,"yes","sí")}else{tr(l,"no","no")},
+                tr(l,"Expiry field present","Campo caducidad presente"),if d.expiry_present{tr(l,"yes","sí")}else{tr(l,"no","no")}));
+        }else{rows.push(tr(l,"Diagnostic expired; no current login observation","Diagnóstico caducado; sin observación vigente de login").into());}
+        rows.push(tr(l,"Redacted CLI claim only; not verified identity, entitlement, registered account or dispatch permission.",
+            "Solo declaración redactada de CLI; no acredita identidad, suscripción, cuenta registrada ni permiso de ejecución.").into());
+        rows
+    }
+}
+pub(crate) fn run_diagnostic(dir:&Path,profile:String,cancel:&AtomicBool)->Result<DiagnosticReview,Failure>{
+    catalog_capture::check(cancel)?;
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+    let sample=rt.block_on(ai_ipc::linux::product_claude_diagnostic_request(dir,&profile,1)).map_err(|_|Failure::Io)?;
+    catalog_capture::check(cancel)?;
+    Ok(DiagnosticReview{profile,sample:Some(sample)})
+}
 pub(crate) fn first()->Request{
     Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
 }
@@ -33,7 +76,7 @@ pub(crate) struct Snapshot{request:Request,reply:Reply,previous:Vec<Request>}
 impl Snapshot{
     pub(crate) fn new(request:Request,reply:Reply,previous:Vec<Request>)->Option<Self>{
         wire::validate_reply(&request,&reply).ok()?;
-        if previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
+        if request.operation==Operation::ClaudeDiagnostic as i32||previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
         if previous.iter().any(|q|wire::validate_request(q).is_err()||!paged(q.operation)){return None;}
         if paged(request.operation)&&previous.iter().any(|q|q.operation!=request.operation){return None;}
         if request.operation==Operation::Status as i32&&!previous.is_empty(){return None;}
@@ -140,6 +183,18 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn diagnostic_is_not_inventory_and_expired_claim_is_not_rendered(){
+        let q=Request{version:wire::VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,after_id:"profile".into(),..Default::default()};
+        let r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,claude_diagnostic:Some(wire::ClaudeDiagnostic{
+            profile_id:"profile".into(),login:"reported_claude_ai".into(),plan:"max".into(),identity_present:true,expiry_present:false,remaining_ms:10_000}),..Default::default()};
+        assert!(Snapshot::new(q.clone(),r.clone(),vec![]).is_none());
+        let sample=wire::ClaudeDiagnosticSnapshot::from_reply(&q,r,std::time::Instant::now()).unwrap();
+        let mut review=DiagnosticReview{profile:"profile".into(),sample:Some(sample)};
+        assert!(review.lines(Locale::En).iter().any(|l|l.contains("Reported plan: max")));
+        review.sample=None;assert!(review.lines(Locale::En).iter().any(|l|l.contains("expired")));
+        assert!(!review.lines(Locale::En).iter().any(|l|l.contains("max")));
+        assert!(split_diagnostic_profile(vec!["fixtures".into(),"--claude-diagnostic-profile".into(),"/bad".into()]).is_err());
+    }
     #[test]fn status_is_distinct_from_empty_inventory_and_cursors_are_fresh(){
         let reply=Reply{version:wire::VERSION,sequence:1,state:State::Recovery as i32,..Default::default()};
         let s=Snapshot::new(status(),reply.clone(),vec![]).unwrap();

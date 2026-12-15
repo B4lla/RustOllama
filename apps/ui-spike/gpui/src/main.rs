@@ -158,8 +158,8 @@ impl Shell {
         }).detach();
     }
     fn arm_service_read_poll(&mut self,cx:&mut Context<Self>){
-        let Some(ticket)=self.model.arm_service_read_poll()else{return;};
-        let timer=cx.background_executor().timer(std::time::Duration::from_millis(150));
+        let Some((ticket,delay))=self.model.arm_service_read_poll()else{return;};
+        let timer=cx.background_executor().timer(delay);
         cx.spawn(async move|entity,cx|{
             timer.await;
             let _=entity.update(cx,|this,cx|{

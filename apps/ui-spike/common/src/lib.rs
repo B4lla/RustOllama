@@ -981,7 +981,10 @@ impl Model {
     pub fn arm_auth_poll(&mut self)->Option<u64>{self.service_review.arm_auth_poll()}
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     pub fn wake_auth_poll(&mut self,sequence:u64)->bool{self.service_review.wake_auth_poll(sequence)}
-    pub fn arm_service_read_poll(&mut self)->Option<u64>{self.service_review.arm_read_poll()}
+    pub fn arm_service_read_poll(&mut self)->Option<(u64,std::time::Duration)>{
+        let delay=self.service_review.read_poll_delay()?;
+        Some((self.service_review.arm_read_poll()?,delay))
+    }
     pub fn wake_service_read_poll(&mut self,ticket:u64)->bool{
         let panel=self.display.panel;
         #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1899,7 +1902,13 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,claude_runtime)=claude_runtime_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args, claude_diagnostic_profile) = product_credentials_view::split_diagnostic_profile(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if claude_diagnostic_profile.is_some()&&product_credentials_dir.is_none(){
+        return Err(invalid("Claude diagnostic requires explicit product credentials endpoint"));
+    }
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
@@ -1966,6 +1975,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(profile)=claude_diagnostic_profile{model.service_review.configure_claude_diagnostic(profile);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]

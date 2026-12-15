@@ -10,10 +10,12 @@ pub enum Operation {
     Unknown = 0,
     Status = 1,
     Accounts = 2,
-    /// Latest epoch per account, compatible with the PR32 catalogue.
     CurrentAccounts = 3,
     /// Exact historical account lookup, never activation.
     Account = 4,
+    /// Read an explicitly published, redacted native Claude diagnostic.
+    /// This operation never launches a process or authorizes a profile.
+    ClaudeDiagnostic = 5,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -22,7 +24,7 @@ pub enum State {
     Suspended = 1,
     Recovery = 2,
     Unavailable = 3,
-    /// Broker available with no held dispatch; not provider login proof.
+    /// Metadata-only inventory while the broker is enabled and unheld.
     Ready = 4,
 }
 #[derive(Clone, PartialEq, prost::Message)]
@@ -33,7 +35,6 @@ pub struct Request {
     pub sequence: u64,
     #[prost(enumeration = "Operation", tag = "3")]
     pub operation: i32,
-    /// Keyset cursor for Accounts; exact account ID for Account.
     #[prost(string, tag = "4")]
     pub after_id: String,
     #[prost(uint64, tag = "5")]
@@ -54,6 +55,23 @@ pub struct Account {
     #[prost(uint64, optional, tag = "6")]
     pub revoked_ms: Option<u64>,
 }
+/// Diagnostic only: a local CLI claim, not identity, entitlement, or
+/// a canonical registered account epoch. No provider identifiers or paths.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClaudeDiagnostic {
+    #[prost(string, tag="1")]
+    pub profile_id:String,
+    #[prost(string, tag="2")]
+    pub login:String,
+    #[prost(string, tag="3")]
+    pub plan:String,
+    #[prost(bool, tag="4")]
+    pub identity_present:bool,
+    #[prost(bool, tag="5")]
+    pub expiry_present:bool,
+    #[prost(uint32, tag="6")]
+    pub remaining_ms:u32,
+}
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Reply {
     #[prost(uint32, tag = "1")]
@@ -66,6 +84,31 @@ pub struct Reply {
     pub accounts: Vec<Account>,
     #[prost(bool, tag = "5")]
     pub more: bool,
+    #[prost(message, optional, tag="6")]
+    pub claude_diagnostic:Option<ClaudeDiagnostic>,
+}
+/// Client-side lifetime starts before the exchange, never after receipt.
+pub struct ClaudeDiagnosticSnapshot{
+    diagnostic:ClaudeDiagnostic,
+    requested_at:std::time::Instant,
+}
+impl ClaudeDiagnosticSnapshot{
+    pub fn from_reply(request:&Request,reply:Reply,requested_at:std::time::Instant)->Result<Self,ControlError>{
+        if validate_request(request)?!=Operation::ClaudeDiagnostic{return Err(ControlError::Invalid);}
+        validate_reply(request,&reply)?;
+        let diagnostic=reply.claude_diagnostic.ok_or(ControlError::Unavailable)?;
+        let sample=Self{diagnostic,requested_at};
+        if sample.current(&request.after_id).is_none(){return Err(ControlError::Unavailable);}
+        Ok(sample)
+    }
+    pub fn remaining(&self)->std::time::Duration{
+        std::time::Duration::from_millis(u64::from(self.diagnostic.remaining_ms)).saturating_sub(self.requested_at.elapsed())
+    }
+    pub fn current(&self,profile_id:&str)->Option<&ClaudeDiagnostic>{
+        (profile_id==self.diagnostic.profile_id&&
+            self.requested_at.elapsed()<std::time::Duration::from_millis(u64::from(self.diagnostic.remaining_ms)))
+            .then_some(&self.diagnostic)
+    }
 }
 fn valid_id(id: &str) -> bool {
     JobId::parse(id).is_ok()
@@ -81,6 +124,7 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
         Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
         Operation::CurrentAccounts if empty || (valid_id(&r.after_id) && r.after_epoch == 0) => Ok(op),
         Operation::Account if valid_id(&r.after_id) && r.after_epoch > 0 => Ok(op),
+        Operation::ClaudeDiagnostic if valid_id(&r.after_id) && r.after_epoch==0 => Ok(op),
         _ => Err(ControlError::Invalid),
     }
 }
@@ -98,20 +142,24 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
     {
         return Err(ControlError::Invalid);
     }
-    if op == Operation::Account && (r.more || r.accounts.len() > 1) {
-        return Err(ControlError::Invalid);
+    if op==Operation::ClaudeDiagnostic{
+        if !r.accounts.is_empty()||r.more{return Err(ControlError::Invalid);}
+        return match (state,&r.claude_diagnostic){
+            (State::Unavailable,None)=>Ok(()),
+            (State::Suspended,Some(d)) if d.profile_id==request.after_id
+                &&(1..=30_000).contains(&d.remaining_ms)
+                &&matches!(d.login.as_str(),"signed_out"|"reported_claude_ai"|"other_method"|"unknown")
+                &&matches!(d.plan.as_str(),"free"|"pro"|"max"|"ultra"|"team"|"enterprise"|"unknown")
+                &&(d.login=="reported_claude_ai"||(d.plan=="unknown"&&!d.identity_present&&!d.expiry_present))=>Ok(()),
+            _=>Err(ControlError::Invalid),
+        };
     }
+    if r.claude_diagnostic.is_some()|| (op==Operation::Account&&(r.more||r.accounts.len()>1)){return Err(ControlError::Invalid);}
     let mut previous = (request.after_id.as_str(), request.after_epoch);
     for a in &r.accounts {
         if !valid_id(&a.id)
             || a.epoch == 0
-            || if op == Operation::Account {
-                a.id != request.after_id || a.epoch != request.after_epoch
-            } else if op == Operation::CurrentAccounts {
-                a.id.as_str() <= previous.0
-            } else {
-                (a.id.as_str(), a.epoch) <= previous
-            }
+            || if op==Operation::Account { a.id!=request.after_id||a.epoch!=request.after_epoch } else if op == Operation::CurrentAccounts { a.id.as_str() <= previous.0 } else { (a.id.as_str(), a.epoch) <= previous }
             || !matches!(a.provider.as_str(), "codex" | "claude" | "local" | "other")
             || !matches!(a.billing.as_str(), "subscription" | "local" | "api")
             || a.revoked_ms.is_some_and(|at| at < a.bound_ms)
@@ -132,7 +180,7 @@ mod tests {
         let old_exact = Request { after_id: "a".into(), after_epoch: 2, ..q.clone() };
         assert!(validate_request(&old_exact).is_err());
         let row = Account { id: "a".into(), epoch: 2, provider: "codex".into(), billing: "subscription".into(), bound_ms: 10, revoked_ms: None };
-        let mut r = Reply { version: VERSION, sequence: 1, state: State::Ready as i32, accounts: vec![row.clone()], more: false };
+        let mut r = Reply { version: VERSION, sequence: 1, state: State::Ready as i32, accounts: vec![row.clone()], more: false, ..Default::default() };
         assert!(validate_reply(&q, &r).is_ok());
         r.accounts.push(Account { epoch: 3, ..row });
         assert!(validate_reply(&q, &r).is_err());
@@ -157,7 +205,7 @@ mod tests {
         };
         let mut r = Reply {
             version: VERSION, sequence: 1, state: State::Suspended as i32,
-            accounts: vec![row.clone()], more: false,
+            accounts: vec![row.clone()], more: false, ..Default::default()
         };
         assert!(validate_reply(&q, &r).is_ok());
         r.accounts[0].epoch = 3;
@@ -172,6 +220,51 @@ mod tests {
         assert!(validate_reply(&q, &r).is_ok());
         let missing = Request { after_epoch: 0, ..q };
         assert!(validate_request(&missing).is_err());
+    }
+    #[test]
+    fn native_diagnostic_is_exact_read_only_and_bounded(){
+        let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,
+            after_id:"one".into(),..Default::default()};
+        let mut r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,
+            claude_diagnostic:Some(ClaudeDiagnostic{profile_id:"one".into(),login:"reported_claude_ai".into(),
+                plan:"max".into(),identity_present:true,expiry_present:false,remaining_ms:10_000}),..Default::default()};
+        assert!(validate_reply(&q,&r).is_ok());
+        let Some(d)=r.claude_diagnostic.as_mut()else{panic!("missing diagnostic");};
+        d.profile_id="two".into();
+        assert!(validate_reply(&q,&r).is_err());
+        let Some(d)=r.claude_diagnostic.as_mut()else{panic!("missing diagnostic");};
+        d.profile_id="one".into();d.remaining_ms=30_001;
+        assert!(validate_reply(&q,&r).is_err());
+        let Some(d)=r.claude_diagnostic.as_mut()else{panic!("missing diagnostic");};
+        d.remaining_ms=100;d.login="signed_out".into();
+        assert!(validate_reply(&q,&r).is_err());
+        r.claude_diagnostic=None;r.state=State::Unavailable as i32;
+        assert!(validate_reply(&q,&r).is_ok());
+    }
+    #[test]
+    fn client_diagnostic_cannot_outlive_exchange_or_change_profile(){
+        use std::time::{Duration,Instant};
+        let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeDiagnostic as i32,
+            after_id:"one".into(),..Default::default()};
+        let r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,
+            claude_diagnostic:Some(ClaudeDiagnostic{profile_id:"one".into(),login:"signed_out".into(),
+                plan:"unknown".into(),identity_present:false,expiry_present:false,remaining_ms:10_000}),..Default::default()};
+        let sample=ClaudeDiagnosticSnapshot::from_reply(&q,r.clone(),Instant::now())
+            .expect("fresh exact diagnostic");
+        assert!(sample.current("one").is_some());
+        assert!(sample.current("two").is_none());
+        assert!(ClaudeDiagnosticSnapshot::from_reply(&q,r.clone(),Instant::now()-Duration::from_secs(11)).is_err());
+        let ordinary=Request{operation:Operation::CurrentAccounts as i32,after_id:String::new(),..q};
+        assert!(validate_reply(&ordinary,&r).is_err());
+    }
+    #[test]
+    fn current_catalogue_rejects_repeated_ids_even_with_new_epoch() {
+        let q = Request {version:VERSION,sequence:1,operation:Operation::CurrentAccounts as i32,..Default::default()};
+        let row=Account{id:"a".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:10,revoked_ms:None};
+        let mut r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![row.clone()],more:false,..Default::default()};
+        assert!(validate_reply(&q,&r).is_ok());
+        r.accounts.push(Account{epoch:3,..row});
+        assert!(validate_reply(&q,&r).is_err());
     }
     #[test]
     fn refuses_uncorrelated_or_nonmonotonic_pages() {
@@ -196,6 +289,7 @@ mod tests {
             state: State::Suspended as i32,
             accounts: vec![row.clone()],
             more: false,
+            ..Default::default()
         };
         assert!(validate_reply(&q, &r).is_ok());
         r.accounts.push(row);

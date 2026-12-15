@@ -223,8 +223,8 @@ impl ReadUi {
         });
     }
     fn arm_service_read_poll(self){
-        let Some(Some(ticket))=self.model.try_update(Model::arm_service_read_poll)else{return;};
-        let _=floem::action::exec_after(std::time::Duration::from_millis(150),move |_|{
+        let Some(Some((ticket,delay)))=self.model.try_update(Model::arm_service_read_poll)else{return;};
+        let _=floem::action::exec_after(delay,move |_|{
             if self.model.try_update(|m|m.wake_service_read_poll(ticket)).is_some(){self.arm_service_read_poll();}
         });
     }
