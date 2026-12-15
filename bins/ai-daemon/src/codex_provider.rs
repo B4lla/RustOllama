@@ -286,6 +286,7 @@ async fn resolve<A: Authority, S: AnchorStore>(
             .as_ref()
             .is_some_and(|s| route.native().as_str() != s.binding.thread_ref.as_str())
         || route.binding().revision() != &expected.negotiation
+        || crate::canonical_provider::negotiation_digest(route.negotiated()) != expected.capability_hash
         || route.segment().generation != expected.runtime_generation
         || route.profile() != expected.profile_root
         || route.binding().billing() != pg::Billing::Subscription
@@ -325,6 +326,34 @@ pub async fn bind_session<A: Authority, S: AnchorStore>(
         now,
     )
     .await?;
+    Ok(())
+}
+
+/// First native publication is fenced by the canonical first-run slot
+/// and exact scope in the same transaction. The caller has already
+/// obtained the acknowledged native thread and reviewed Book mapping.
+pub async fn bind_first_session_until<A:Authority,S:AnchorStore>(
+    db:&Instance,uid:u32,expected:&ExpectedBinding,run:&mut ActiveRun<'_,A,S>,
+    decoder:&Decoder,review_expires_ms:u64,mut clock:impl FnMut()->u64,
+)->Result<(),Error>{
+    let usage=resolve(db,uid,expected,run,decoder,&mut clock,false).await?;
+    let scope=db.browser_session_scope(uid,&expected.session).await?.ok_or(Error::Scope)?;
+    let now=clock();
+    let route=run.review_text_route(now,decoder)?;
+    let selected=&route.binding().selection().scope;
+    if &route!=usage.route()||selected.owner!=scope.owner||selected.workspace!=scope.workspace
+        ||selected.project.as_ref()!=Some(&scope.project)||selected.conversation!=scope.conversation{
+        return Err(Error::Binding);
+    }
+    let deadline=review_expires_ms.min(route.lease().deadline_ms)
+        .min(route.account().valid_until_ms).min(route.negotiated().valid_until_ms)
+        .min(now.checked_add(5_000).ok_or(Error::Binding)?);
+    if now>=deadline{return Err(Error::Binding);}
+    tokio::time::timeout(std::time::Duration::from_millis(deadline-now),
+        db.bind_first_codex_session(uid,&scope,&expected.run,&expected.account,
+            expected.capability_revision,expected.capability_hash,route.native().as_str(),deadline,&mut clock))
+        .await.map_err(|_|Error::ReconciliationRequired)??;
+    if clock()>=deadline{return Err(Error::ReconciliationRequired);}
     Ok(())
 }
 
