@@ -406,3 +406,55 @@ async fn legacy_delete_mismatched_network_review_is_not_sent_then_oauth_revocati
     assert_eq!(outcome,Outcome::NotSent);assert!(batch.is_some());
     assert_eq!(book.view(&b,20).unwrap().state,o::custody::State::Revoking);
 }
+
+
+#[cfg(feature="mcp-http-lab")]
+#[test]
+fn reviewed_read_plan_enforces_strict_schema_and_live_generation(){
+    use ai_tool_broker::{mcp_call::{Plan,Profile,Error},toolset::{ToolKey,ToolExposureMode}};
+    let(mut manager,target)=manager();
+    let mut discovery=d::Session::start(&mut manager,target.clone(),[5;32],1,1000,true).unwrap();
+    let p=discovery.next(&target,2).unwrap();
+    let raw=br#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","ttlMs":1000,"tools":[{"name":"a","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["limit"],"additionalProperties":false}}]}}"#;
+    assert!(discovery.accept(p,raw,&target,3,true).unwrap());
+    let snap=discovery.finish(&target,4).unwrap();
+    let digest=snap.candidates(&target,5).unwrap()[0].schema_hash;
+    snap.publish(&mut manager,&target,&[d::ReviewedTool{name:"a".into(),schema_hash:digest,action:Action::Read}],snap.digest(),6,true).unwrap();
+    let key=ToolKey{connector:"example".into(),account:"account".into(),name:"a".into(),version:"1".into()};
+    assert!(manager.exposure(&target.binding,&key,7).is_err());
+    let revision=manager.selection_snapshot(8,true).unwrap().revision;
+    let changes=[c::selection::Change{key:key.clone(),schema:digest,mode:ToolExposureMode::OnDemand}];
+    let review=manager.preview_selection_fresh(&target.binding,revision,&changes,false,9,true).unwrap();
+    let policy=ask(review.request());
+    let approval=review.approve(&policy,10,true).unwrap();
+    manager.apply_selection(review,&target.binding,&policy,approval,10,true,|_,_|true).unwrap();
+    let exposure=manager.exposure(&target.binding,&key,11).unwrap();
+    for invalid in [r#"{"limit":0}"#,r#"{"limit":11}"#,r#"{"limit":1,"limit":2}"#,r#"{"limit":2,"extra":1}"#]{
+        let mut reached=false;
+        let result=Plan::prepare_json(&mut manager,&target,Profile::Stateless(&snap),exposure.clone(),invalid,12,100,
+            |_,_,_|{reached=true;true});
+        assert!(matches!(result,Err(Error::Invalid)));
+        assert!(!reached);
+    }
+    let plan=Plan::prepare_json(&mut manager,&target,Profile::Stateless(&snap),exposure.clone(),r#"{"limit":2}"#,13,100,
+        |_,_,args|args["limit"]==2).unwrap();
+    assert_eq!(plan.name(),"a");
+    assert_eq!(plan.request().action,Action::Read);
+    manager.select(&target.binding,&key,ToolExposureMode::Off,14).unwrap();
+    assert!(matches!(Plan::prepare_json(&mut manager,&target,Profile::Stateless(&snap),exposure,r#"{"limit":2}"#,15,100,|_,_,_|true),Err(Error::Stale)));
+}
+
+#[test]
+fn discovery_preserves_duplicate_schema_keys_for_strict_review(){
+    let(mut manager,target)=manager();
+    let mut discovery=d::Session::start(&mut manager,target.clone(),[5;32],1,1000,true).unwrap();
+    let p=discovery.next(&target,2).unwrap();
+    let raw=br#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","ttlMs":1000,"tools":[{"name":"a","inputSchema":{"type":"object","type":"object","properties":{},"additionalProperties":false}}]}}"#;
+    assert!(discovery.accept(p,raw,&target,3,true).unwrap());
+    let snap=discovery.finish(&target,4).unwrap();
+    let tool=snap.candidates(&target,5).unwrap()[0].schema_hash;
+    let schema=snap.schema(&target,"a",tool,5,true).unwrap();
+    let text=std::str::from_utf8(schema).unwrap();
+    assert_eq!(text.matches(r#""type""#).count(),2);
+    assert!(ai_tool_broker::schema::Schema::parse(text).is_err());
+}
