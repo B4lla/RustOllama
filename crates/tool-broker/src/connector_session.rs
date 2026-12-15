@@ -56,6 +56,15 @@ async fn resolve<C:Future<Output=()>>(h:&mut impl Host,p:&Policy,d:http::Dns,des
 /// outcomes separately; failure here is never an instruction to retry.
 pub async fn connect<H,C,F>(manager:&mut ConnectorManager,book:&mut Book,entry:&Entry,binding:&oauth::Binding,
     metadata:oauth::Metadata,remote:&RemotePolicy,policy:&Policy,deadline:u64,host:&mut H,
+    host_authorized:bool,cancel:F)->Result<oauth::custody::View>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    connect_with_rotation(manager,book,entry,binding,metadata,None,remote,policy,deadline,host,host_authorized,cancel).await
+}
+
+/// Rotating refresh is opt-in and must be bound to the exact browser
+/// approval. The caller verifies provider support and consent evidence.
+pub async fn connect_with_rotation<H,C,F>(manager:&mut ConnectorManager,book:&mut Book,entry:&Entry,binding:&oauth::Binding,
+    metadata:oauth::Metadata,rotation:Option<oauth::Rotation>,remote:&RemotePolicy,policy:&Policy,deadline:u64,host:&mut H,
     host_authorized:bool,mut cancel:F)->Result<oauth::custody::View>
 where H:Host,C:Future<Output=()>,F:FnMut()->C{
     if !host_authorized{return Err(Error::Denied);}
@@ -68,8 +77,12 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     let key=AccountKey{connector:binding.connector.clone(),account:binding.account.clone()};
     manager.disconnect(&key).map_err(|_|Error::Stale)?;
     let plan=oauth::Plan::new(binding.clone(),entry,metadata,listener.port(),now,deadline,true).map_err(Error::OAuth)?;
-    let a=ask(host,policy,plan.request(),&format!("Authorize account {} for resource {} via issuer {} with scopes {:?}",
-        binding.account,plan.metadata().resource(),plan.metadata().issuer(),plan.metadata().scopes()),deadline)?;
+    let plan=match rotation{
+        Some(review)=>plan.rotating_refresh(review).map_err(Error::OAuth)?,
+        None=>plan,
+    };
+    let a=ask(host,policy,plan.request(),&format!("Authorize account {} for resource {} via issuer {} with scopes {:?}; reviewed refresh rotation until {:?}",
+        binding.account,plan.metadata().resource(),plan.metadata().issuer(),plan.metadata().scopes(),plan.refresh_until()),deadline)?;
     let browser=plan.authorize_browser(policy,a,binding,clock(host,deadline)?).map_err(Error::OAuth)?;
     host.open_authorization(&browser.authorization_url())?;
     let exchange=listener.receive(browser,binding,||host.current(),cancel()).await.map_err(Error::Loopback)?;
