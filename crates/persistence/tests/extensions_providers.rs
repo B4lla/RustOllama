@@ -133,10 +133,25 @@ async fn usage_unknown_is_not_zero_and_exact_session() -> TestResult {
     let first=db.list_provider_usage(UID,&s,&r,0,1).await?;
     assert_eq!(first.records[0].observation,TokenObservation::Unknown);
     assert_eq!(db.list_provider_usage(UID,&s,&r,first.next.ok_or(StoreError::Integrity)?,1).await?.records[0].observation,TokenObservation::Measured(0));
+    let drafts=[
+        UsageDraft{metric:UsageMetric::Input,observation:TokenObservation::Measured(5),evidence_ref:"batch".into()},
+        UsageDraft{metric:UsageMetric::Output,observation:TokenObservation::Measured(3),evidence_ref:"batch".into()},
+    ];
+    assert_eq!(db.append_provider_usage_batch(UID,&s,&r,2,&drafts,110).await?,4);
+    assert_eq!(db.append_provider_usage_batch(UID,&s,&r,2,&drafts,110).await?,4);
+    assert!(db.append_provider_usage_batch(UID,&s,&r,4,&drafts,111).await.is_err());
+    assert!(db.append_provider_usage_batch(UID,&s,&r,3,&drafts,110).await.is_err());
+    let partial=[drafts[0].clone(),UsageDraft{metric:UsageMetric::Context,observation:TokenObservation::Unknown,evidence_ref:"other_evidence".into()}];
+    assert!(db.append_provider_usage_batch(UID,&s,&r,2,&partial,110).await.is_err());
+    assert!(db.append_provider_usage_batch(UID,&s,&r,4,&[drafts[0].clone(),drafts[0].clone()],111).await.is_err());
+    assert!(db.matches_provider_turn(UID,&s,&r,&k,1,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&s,&r,&k,2,"turn").await?);
     db.revoke_provider_account(UID,&k,111).await?;
+    let cancelled=RunEvent::new(RunEventInput{owner:OwnerId::parse("alice")?,run:r.clone(),correlation:CorrelationId::parse("corr")?,version:Version::V1,sequence:2,created_ms:102,timestamp_ms:111,origin:Origin::Local,state:RunState::Cancelled})?;
+    db.append_event(&cancelled).await?;
     db.close_session(UID,&s,112).await?;
     let historical=db.list_provider_usage(UID,&s,&r,0,10).await?;
-    assert_eq!(historical.records.len(),2);
+    assert_eq!(historical.records.len(),4);
     let (turn, page)=db.inspect_provider_run_usage(UID,&r,113,0,1).await?.ok_or(StoreError::Integrity)?;
     assert_eq!(turn.capability_revision,Some(1));
     assert_eq!(turn.session.state,ProviderSessionState::SessionClosed);
@@ -402,6 +417,9 @@ async fn provider_turn_recovery_is_exact_across_accounts_and_restart() -> TestRe
     db.append_provider_capability(UID, &codex, 1, &capability(), 108).await?;
     assert!(db.bind_provider_turn(UID, &s, &run, &codex, 1, "turn", 108).await.is_err());
     db.bind_provider_turn(UID, &s, &run, &codex, 2, "turn", 108).await?;
+    assert!(db.matches_provider_turn(UID,&s,&run,&codex,2,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&s,&run,&codex,1,"turn").await?);
+    assert!(!db.matches_provider_turn(UID,&s,&run,&claude,2,"turn").await?);
     let run2 = RunId::parse("run_claude")?;
     let event = RunEvent::new(RunEventInput {
         owner: OwnerId::parse("alice")?, run: run2.clone(), correlation: CorrelationId::parse("corr2")?,

@@ -492,6 +492,11 @@ async fn offline_provider_usage_preserves_unknown_and_hides_evidence() -> Result
     draft.observation = TokenObservation::Measured(0);
     db.append_provider_usage(uid, &session, &run, 1, &draft, 108).await?;
     db.revoke_provider_account(uid, &account, 109).await?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        owner: OwnerId::parse("local")?, run: run.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 2, created_ms: 102, timestamp_ms: 109,
+        origin: Origin::Local, state: RunState::Cancelled,
+    })?).await?;
     db.close_session(uid, &session, 110).await?;
     db.close().await;
     let call = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ai-daemon"))

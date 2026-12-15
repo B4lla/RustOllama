@@ -136,6 +136,28 @@ impl Instance {
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())
     }
+    /// Verify the immutable turn receipt without exposing provider IDs.
+    /// Exact match only, with the original session and owner; legacy unknown
+    /// turn revisions never match a claimed capability.
+    pub async fn matches_provider_turn(
+        &self,
+        uid: u32,
+        session: &SessionId,
+        run: &RunId,
+        k: &ProviderAccountKey,
+        capability: u64,
+        turn: &str,
+    ) -> Result<bool> {
+        if !valid_key(k) || capability == 0 || !valid_id(turn) {
+            return Err(StoreError::ProviderTransition);
+        }
+        let mut tx = self.pool.begin().await?;
+        let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding t JOIN provider_session_binding s USING(owner_id,session_id) WHERE t.owner_id=? AND t.session_id=? AND t.run_id=? AND t.turn_ref=? AND s.account_id=? AND s.epoch=? AND t.capability_revision=?)")
+            .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(turn).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(yes == 1)
+    }
     /// Historical binding metadata; not proof of a currently connected session.
     pub async fn read_provider_binding(&self,uid:u32,session:&SessionId)->Result<Option<ProviderBinding>> {
         let mut tx=self.pool.begin().await?;
@@ -143,6 +165,88 @@ impl Instance {
         let row:Option<(String,i64,i64,String,i64)>=sqlx::query_as("SELECT account_id,epoch,capability_revision,thread_ref,created_ms FROM provider_session_binding WHERE owner_id=? AND session_id=?").bind(&owner).bind(session.as_str()).fetch_optional(&mut *tx).await?;
         let result=row.map(|(id,e,r,t,at)|Ok::<_,StoreError>(ProviderBinding{account:ProviderAccountKey{id,epoch:uint(e)?},capability_revision:uint(r)?,thread_ref:t,created_ms:uint(at)?})).transpose()?;
         tx.commit().await?;Ok(result)
+    }
+    /// Atomic, bounded set of distinct metrics from one observation.
+    /// Exact receipt replay returns the original last sequence, even if later
+    /// observations were appended. Changed or partial receipts never append.
+    pub async fn append_provider_usage_batch(
+        &mut self,
+        uid: u32,
+        session: &SessionId,
+        run: &RunId,
+        expected: u64,
+        drafts: &[UsageDraft],
+        now: u64,
+    ) -> Result<u64> {
+        if drafts.is_empty()
+            || drafts.len() > 5
+            || drafts.iter().enumerate().any(|(i, d)| {
+                !valid_id(&d.evidence_ref) || drafts[..i].iter().any(|p| p.metric == d.metric)
+            })
+        {
+            return Err(StoreError::ProviderTransition);
+        }
+        let end = expected
+            .checked_add(drafts.len() as u64)
+            .ok_or(StoreError::IntegerRange)?;
+        let mut tx = self.pool.begin().await?;
+        let owner = owner(&mut tx, uid, &PreferenceScope::Session(session.clone())).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding WHERE owner_id=? AND session_id=? AND run_id=?)")
+            .bind(&owner).bind(session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
+        if exists != 1 {
+            return Err(StoreError::ProviderTransition);
+        }
+        let current: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(seq),0) FROM provider_usage_receipt WHERE owner_id=? AND run_id=?",
+        )
+        .bind(&owner)
+        .bind(run.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if current != int(expected)? {
+            if current < int(end)? {
+                return Err(StoreError::ProviderTransition);
+            }
+            let rows:Vec<(String,Option<i64>,String,String,i64)>=sqlx::query_as(
+                "SELECT metric,value,observation,evidence_ref,recorded_ms FROM provider_usage_receipt WHERE owner_id=? AND run_id=? AND seq>? AND seq<=? ORDER BY seq")
+                .bind(&owner).bind(run.as_str()).bind(int(expected)?).bind(int(end)?).fetch_all(&mut *tx).await?;
+            if rows.len() != drafts.len() {
+                return Err(StoreError::ProviderTransition);
+            }
+            for (row, d) in rows.iter().zip(drafts) {
+                let (kind, value) = d.observation.parts()?;
+                if row.0 != d.metric.as_str()
+                    || row.1 != value
+                    || row.2 != kind
+                    || row.3 != d.evidence_ref
+                    || row.4 != int(now)?
+                {
+                    return Err(StoreError::ProviderTransition);
+                }
+            }
+        } else {
+            for (i, d) in drafts.iter().enumerate() {
+                let seen:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_usage_receipt WHERE owner_id=? AND run_id=? AND metric=? AND evidence_ref=?)")
+                    .bind(&owner).bind(run.as_str()).bind(d.metric.as_str()).bind(&d.evidence_ref).fetch_one(&mut *tx).await?;
+                if seen != 0 {
+                    return Err(StoreError::ProviderTransition);
+                }
+                let (kind, value) = d.observation.parts()?;
+                sqlx::query("INSERT INTO provider_usage_receipt VALUES(?,?,?,?,?,?,?,?)")
+                    .bind(&owner)
+                    .bind(run.as_str())
+                    .bind(int(expected + i as u64 + 1)?)
+                    .bind(d.metric.as_str())
+                    .bind(value)
+                    .bind(kind)
+                    .bind(&d.evidence_ref)
+                    .bind(int(now)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(end)
     }
     /// Observations remain distinct; no cost calculation or summing repeated
     /// counters. Historical usage may arrive after revocation, with evidence.
