@@ -868,7 +868,9 @@ impl<'a> HostedRuntime<'a> {
         review:impl FnOnce(&pg::lifecycle::process::reuse::Retention,&pg::lifecycle::Lease)
             ->Result<pg::lifecycle::process::reuse::Review,pg::lifecycle::process::Error>,
     )->Result<(),HostError>{
-        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Active
+        let post_compaction=matches!(&self.controller,Controller::Maintenance(e) if !e.has_plan());
+        if self.closed||self.reconcile||!self.published_terminal
+            ||(self.mode()!=Mode::Active&&!post_compaction)
             ||self.controller.pending()||self.worker!=Some(run.worker())
             ||self.history.as_ref().is_some_and(|h|!h.same_instance(db))
             ||next_run==self.expected.run||run.lease().run!=self.expected.run{
@@ -916,9 +918,16 @@ impl<'a> HostedRuntime<'a> {
         let seed=next_revision(self.controller.high_water())?;
         let history=self.history.take();
         self.seal();
-        db.create_successor_codex_model_run(uid,&scope,&self.expected.run,initial.native.as_str(),
-            &next_run,correlation,&self.expected.account,self.expected.capability_revision,
-            self.expected.capability_hash,deadline,||Ok(clock())).await.map_err(Error::from)?;
+        if post_compaction{
+            db.create_post_compaction_codex_model_run(uid,&scope,&self.expected.run,initial.native.as_str(),
+                initial.mapping.checkpoint,initial.retention.segment.generation,&next_run,correlation,
+                &self.expected.account,self.expected.capability_revision,self.expected.capability_hash,
+                deadline,||Ok(clock())).await.map_err(Error::from)?;
+        }else{
+            db.create_successor_codex_model_run(uid,&scope,&self.expected.run,initial.native.as_str(),
+                &next_run,correlation,&self.expected.account,self.expected.capability_revision,
+                self.expected.capability_hash,deadline,||Ok(clock())).await.map_err(Error::from)?;
+        }
         let at=clock();
         if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
             return Err(Error::ReconciliationRequired.into());
