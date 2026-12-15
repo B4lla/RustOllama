@@ -4132,6 +4132,14 @@ mod tests {
         assert_eq!(book.view(&scope).unwrap().current, destination);
         assert!(pool.views().is_empty());
         assert!(!j.view(&b).unwrap().unwrap().held);
+        // A switch authorizes only its exact fresh destination, not
+        // another Handoff or the superseded source.
+        assert!(j.review_fresh_opening(&mut store,&destination,1).is_ok());
+        assert!(j.review_fresh_opening(&mut store,&source,1).is_err());
+        assert!(j.review_fresh_opening(&mut store,&destination,2).is_err());
+        let mut changed=destination.clone();
+        changed.history=[11;32];
+        assert!(j.review_fresh_opening(&mut store,&changed,1).is_err());
         drop(j);
         let mut j = Journal::open(&path, [9; 32]).unwrap();
         assert!(
