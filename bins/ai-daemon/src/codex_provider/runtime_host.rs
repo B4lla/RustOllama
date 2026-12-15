@@ -544,6 +544,51 @@ impl<'a> HostedRuntime<'a> {
         self.pin_worker(run.worker())?;
         Ok(plan)
     }
+    /// Concrete local terminal review of the exact native outcome and
+    /// optional complete assistant content. Derive event sequence from F01
+    /// instead of accepting a guessed sequence from the client.
+    #[cfg(feature="canonical-provider-host")]
+    pub async fn finish_terminal<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        store_text:bool,terminal:&mut crate::provider_auth_launcher::Terminal,
+        mut clock:impl FnMut()->u64,
+    )->Result<Option<ImportedHistory>,HostError>{
+        let uid=linux::local_uid()?;
+        if self.history.as_ref().is_some_and(|h|!h.same_instance(db)){return Err(Error::Scope.into());}
+        let seq=db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
+            .map_err(Error::from)?.ok_or(Error::Binding)?;
+        let plan=self.review_terminal(db,run,decoder,seq,store_text,&mut clock).await?;
+        let live=resolve(db,uid,&self.expected,run,decoder,&mut clock,true).await?;
+        let receipt=live.receipt().ok_or(Error::Binding)?;
+        let (outcome,at)=receipt.terminal().ok_or(Error::Binding)?;
+        if live.route()!=&plan.route||receipt.turn()!=&plan.turn||at!=plan.observed_ms
+            ||terminal_state(outcome)?!=plan.state{return Err(Error::Binding.into());}
+        let mut description=format!(
+            "Publish Codex terminal {:?} / account {} epoch {} / run {} / model sequence {} / local conversation {}. Store completed response: {}.",
+            plan.state,self.expected.account.id.escape_default(),self.expected.account.epoch,
+            self.expected.run.as_str().escape_default(),seq,
+            plan.route.binding().selection().scope.conversation.as_str().escape_default(),store_text);
+        if store_text{
+            use std::fmt::Write as _;
+            if Some(completed_digest(&live)?)!=plan.text_digest{return Err(Error::Binding.into());}
+            let _=write!(description,"\nCompleted messages: {}; omitted: {}. Exact escaped text follows.",
+                live.public_text().len(),live.omitted_public_text());
+            for message in live.public_text(){
+                let _=write!(description,"\nMessage {} ({} bytes):\n{}",
+                    message.id().as_str().escape_default(),message.body().len(),message.body().escape_default());
+            }
+        }
+        let remaining=plan.expires_ms().checked_sub(clock()).ok_or(Error::Binding)?;
+        if remaining==0{return Err(Error::Binding.into());}
+        if !terminal.challenge(&description,Duration::from_millis(remaining.min(30_000))).await.unwrap_or(false){
+            return Ok(None);
+        }
+        let reviewed=clock();
+        if reviewed>=plan.expires_ms()||db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
+            .map_err(Error::from)?!=Some(seq){return Err(Error::Binding.into());}
+        let confirmation=PromptConfirmation{digest:plan.digest(),confirmed:true,reviewed_ms:reviewed};
+        self.publish_terminal(db,plan,confirmation,run,decoder,clock).await.map(Some)
+    }
     /// Seal control before the terminal transaction. A lost commit reply
     /// must be reconciled from F01, never retried automatically.
     pub async fn publish_terminal<A: Authority, S: AnchorStore>(
@@ -608,6 +653,8 @@ impl<'a> HostedRuntime<'a> {
         }
         // Seal cached IPC before moving the physical transport. On error
         // the owner remains in reconciliation, not a second park attempt.
+        // On success the same local composer remains available.
+        let history=self.history.take();
         self.seal();
         run.park(now, observation, checkpoint, decoder)
             .map_err(Error::from)?;
@@ -621,7 +668,88 @@ impl<'a> HostedRuntime<'a> {
             return Err(Error::ReconciliationRequired.into());
         }
         self.expected.runtime_generation = retained.retention.segment.generation;
+        self.history=history;
         self.reconcile = false;
+        Ok(())
+    }
+    /// Explicit successor on the exact retained child. Preserve the same
+    /// account, negotiation, local conversation and native thread. Create
+    /// F01 metadata before a physical lease transition. Seal both surfaces
+    /// on any partial effect; no fallback to another account or new thread.
+    #[cfg(feature="canonical-provider-host")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_successor_terminal<A:Authority,S:AnchorStore,B:pg::credential_vault::OsStore>(
+        &mut self,db:&Instance,broker:&mut pg::credential_broker::host::Service<B>,
+        run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,next_run:RunId,
+        correlation:&ai_domain::CorrelationId,access:pg::lifecycle::AccessReview,
+        resume:pg::lifecycle::sessions::ResumeReview,frame_limit:usize,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        review:impl FnOnce(&pg::lifecycle::process::reuse::Retention,&pg::lifecycle::Lease)
+            ->Result<pg::lifecycle::process::reuse::Review,pg::lifecycle::process::Error>,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Active
+            ||self.controller.pending()||self.worker!=Some(run.worker())
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db))
+            ||next_run==self.expected.run||run.lease().run!=self.expected.run{
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let initial=run.review_retained_route(clock(),decoder).map_err(Error::from)?;
+        let s=initial.retention.segment.thread.binding().selection();
+        if initial.retention.previous.run!=self.expected.run
+            ||initial.retention.segment.generation!=self.expected.runtime_generation
+            ||initial.mapping.profile!=self.expected.profile_root
+            ||s.account.account.as_str()!=self.expected.account.id||s.account.provider.as_str()!="codex"
+            ||initial.account.key!=s.account||initial.negotiated.revision!=self.expected.negotiation
+            ||crate::canonical_provider::negotiation_digest(&initial.negotiated)!=self.expected.capability_hash
+            ||resume.segment!=initial.retention.segment||resume.native!=initial.mapping
+            ||!resume.confirmed||!resume.official_ownership_verified||!resume.no_unresolved_effects
+            ||access.binding!=*initial.retention.segment.thread.binding()
+            ||access.surface!=pg::lifecycle::Surface::CodexAppServer
+            ||access.profile_root!=initial.mapping.profile||access.native_identity!=initial.mapping.identity
+            ||access.release!=initial.release||access.policy_revision!=initial.retention.segment.policy_revision{
+            return Err(Error::Binding.into());
+        }
+        let scope=db.browser_session_scope(uid,&self.expected.session).await.map_err(Error::from)?.ok_or(Error::Scope)?;
+        if s.scope.owner!=scope.owner||s.scope.workspace!=scope.workspace
+            ||s.scope.project.as_ref()!=Some(&scope.project)||s.scope.conversation!=scope.conversation{
+            return Err(Error::Scope.into());
+        }
+        let deadline=resume.expires_ms.min(access.expires_at_ms)
+            .min(initial.account.valid_until_ms).min(initial.negotiated.valid_until_ms);
+        let at=clock();
+        let remaining=deadline.checked_sub(at).ok_or(Error::Binding)?;
+        if remaining==0{return Err(Error::Binding.into());}
+        crate::canonical_auth::check_native_broker(broker,&s.account,at).await.map_err(|_|Error::Binding)?;
+        let description=format!("Resume retained Codex conversation {} on same account {} epoch {}, previous run {}, next run {}. No automatic prompt or context transfer.",
+            scope.conversation.as_str().escape_default(),self.expected.account.id.escape_default(),
+            self.expected.account.epoch,self.expected.run.as_str().escape_default(),next_run.as_str().escape_default());
+        if !terminal.challenge(&description,Duration::from_millis(remaining.min(15_000))).await.unwrap_or(false){
+            return Err(Error::Binding.into());
+        }
+        let now=clock();
+        if now<at||now>=deadline||run.review_retained_route(now,decoder).map_err(Error::from)?!=initial{
+            return Err(Error::Binding.into());
+        }
+        crate::canonical_auth::check_native_broker(broker,&s.account,now).await.map_err(|_|Error::Binding)?;
+        let seed=next_revision(self.controller.high_water())?;
+        let history=self.history.take();
+        self.seal();
+        db.create_successor_codex_model_run(uid,&scope,&self.expected.run,initial.native.as_str(),
+            &next_run,correlation,&self.expected.account,self.expected.capability_revision,
+            self.expected.capability_hash,deadline,||Ok(clock())).await.map_err(Error::from)?;
+        let at=clock();
+        if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
+            return Err(Error::ReconciliationRequired.into());
+        }
+        run.resume(at,next_run.clone(),access,resume,initial.account.clone(),initial.negotiated.clone(),
+            frame_limit,decoder,review).map_err(Error::from)?;
+        let mut expected=self.expected.clone();expected.run=next_run;
+        let mut next=controls::Endpoint::new_seeded(expected.clone(),clock(),seed)?;
+        next.sample(db,run,decoder,&mut clock).await?;
+        self.pin_worker(run.worker())?;
+        self.controller=Controller::Active(next);self.expected=expected;
+        self.history=history;self.published_terminal=false;self.reconcile=false;
         Ok(())
     }
     /// Execute the retained maintenance intent and publish its distinct

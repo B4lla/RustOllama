@@ -9,6 +9,13 @@ pub struct RunSessionRef {
     pub project: Option<ProjectRef>,
 }
 impl Instance {
+    /// Exact model event head for a live session/run. No native outcome
+    /// or permission is inferred from this local metadata.
+    pub async fn model_run_sequence(&self,uid:u32,session:&SessionId,run:&RunId)->Result<Option<u64>>{
+        let seq:Option<i64>=sqlx::query_scalar("SELECT r.last_seq FROM run_session b JOIN local_owner l USING(owner_id) JOIN conversation_session s USING(owner_id,session_id) JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id JOIN run r ON r.owner_id=b.owner_id AND r.run_id=b.run_id WHERE l.singleton=1 AND l.linux_uid=?1 AND b.session_id=?2 AND b.run_id=?3 AND r.state='model' AND s.closed_ms IS NULL AND c.deleted_ms IS NULL")
+            .bind(i64::from(uid)).bind(session.as_str()).bind(run.as_str()).fetch_optional(&self.pool).await?;
+        seq.map(|n|u64::try_from(n).ok().filter(|n|*n>0).ok_or(StoreError::Integrity)).transpose()
+    }
     /// First native admission only. The caller must separately authenticate
     /// the provider, account, capability, workspace and physical process.
     /// No earlier or competing run, existing binding or terminal event can

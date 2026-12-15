@@ -336,6 +336,43 @@ impl ProductCredentials {
         let (db,_)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
         runtime.drive_active_terminal(db,run,decoder,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
     }
+    /// Complete the exact native turn and optionally store all reviewed
+    /// completed assistant messages using the existing canonical transaction.
+    pub async fn finish_codex_terminal<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,store_text:bool,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<Option<crate::codex_provider::ImportedHistory>,crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (db,_)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        runtime.finish_terminal(db,run,decoder,store_text,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Same-account continuation on the exact retained native thread.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_codex_successor<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,next_run:ai_domain::RunId,
+        correlation:&ai_domain::CorrelationId,access:ai_provider_gateway::lifecycle::AccessReview,
+        resume:ai_provider_gateway::lifecycle::sessions::ResumeReview,frame_limit:usize,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        review:impl FnOnce(&ai_provider_gateway::lifecycle::process::reuse::Retention,&ai_provider_gateway::lifecycle::Lease)
+            ->Result<ai_provider_gateway::lifecycle::process::reuse::Review,ai_provider_gateway::lifecycle::process::Error>,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
+        let (db,broker)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        runtime.resume_successor_terminal(db,broker,run,decoder,next_run,correlation,access,resume,frame_limit,
+            terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),review).await
+    }
     /// Product local revocation uses the same durable broker, including
     /// registered stop delivery. Never interprets revocation as logout.
     pub async fn revoke_codex<S:ai_provider_gateway::codex::profile_journal::AnchorStore>(

@@ -576,3 +576,5 @@ PR #32: admisión primer run Codex product owner, selección antes del run, pref
 PR #32: creación atómica del primer run F01 y reserva con una confirmación, revisión de scope/account/capability/clock dentro de transacción; no replay. Historial conservado tras terminal publicado. Pendiente wiring de launcher/autoridad y GUI, recuperación/turnos posteriores. Regresión escrita, no ejecutada.
 
 PR #32: apertura inicial Codex read-only con confirmación local, ACK nativo acotado, enlace Book independiente, publicación F01 y gate de runtime sobre binding guardado/capability vigente. Revisión incierta sin replay. Pendiente autoridad de mapping/checkpoint y launcher ejecutable, turnos sucesivos, adjuntos, Claude y Windows. Sin ejecución ni validación.
+
+PR #32: confirmación terminal nativa y guardado transaccional de respuestas, creación de sucesor F01 con binding inmutable y resume del mismo proceso/hilo, conservación de IPC de historial tras park exitoso. Limitado a predecesor completado y capability vigente; pendiente autoridad/checkpoint, selección GUI, otros sucesores, launcher Claude y Windows. Sin ejecución ni validación.
