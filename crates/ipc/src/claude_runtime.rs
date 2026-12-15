@@ -58,6 +58,10 @@ pub struct Request {
     pub operation: i32,
     #[prost(uint64, tag = "7")]
     pub revision: u64,
+    /// Optional exact local conversation fence. Empty supports legacy
+    /// Providers clients; contextual Chat clients always supply this.
+    #[prost(string, tag = "8")]
+    pub conversation: String,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Reply {
@@ -282,6 +286,9 @@ pub fn validate_request(q: &Request) -> Result<Operation, ControlError> {
     }
     SessionId::parse(&q.session).map_err(|_| ControlError::Invalid)?;
     JobId::parse(&q.account).map_err(|_| ControlError::Invalid)?;
+    if !q.conversation.is_empty(){
+        ai_domain::ConversationId::parse(&q.conversation).map_err(|_|ControlError::Invalid)?;
+    }
     match Operation::try_from(q.operation).map_err(|_| ControlError::Unsupported)? {
         Operation::Status if q.revision == 0 => Ok(Operation::Status),
         o @ (Operation::ReadObservation | Operation::ProposeStop | Operation::WithdrawStop)
@@ -320,6 +327,7 @@ pub fn validate_exchange(q: &Request, r: &Reply) -> Result<(), ControlError> {
     if r.code != Code::Ok as i32
         || r.session != q.session
         || r.account != q.account
+        || (!q.conversation.is_empty()&&r.conversation!=q.conversation)
         || r.epoch != q.epoch
         || r.revision == 0
         || r.expires_ms <= r.observed_ms
@@ -510,6 +518,8 @@ impl ClientSnapshot {
             epoch: 1,
             operation: op as i32,
             revision,
+            conversation:self.expected_conversation.clone().or_else(||
+                self.status.as_ref().map(|r|r.conversation.clone())).unwrap_or_default(),
         };
         validate_request(&q)?;
         self.next_sequence = self
@@ -659,6 +669,7 @@ mod tests {
             epoch: 1,
             operation: Operation::ProposeStop as i32,
             revision: 2,
+            conversation:String::new(),
         };
         assert!(validate_request(&q).is_ok());
         q.epoch = 2;
@@ -677,6 +688,7 @@ mod tests {
             epoch: 1,
             operation: Operation::ReadObservation as i32,
             revision: 2,
+            conversation:String::new(),
         };
         let mut r = Reply {
             version: VERSION,
