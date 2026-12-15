@@ -2164,7 +2164,10 @@ mod integrated_startup_tests {
         assert!(model.provider_controls().is_empty());
         assert!(model.display.rows.is_empty());
         assert!(model.diagnostic_visible());
-        assert!(!model.diagnostic_controls().is_empty());
+        let controls=model.diagnostic_controls();
+        for id in ["service-review-read","credential-status","credential-current"]{
+            assert!(controls.iter().any(|c|c.id==id&&c.action.is_some()));
+        }
         assert!(!instance.exists());
         Ok(())
     }

@@ -170,6 +170,17 @@ impl Config{
         snapshot.verified_sequence=Some(receipt.sequence);
         Ok(snapshot)
     }
+    /// Read only the saved history following an independently verified append
+    /// receipt. This does not publish runtime output or prove causal linkage.
+    pub(crate) fn run_after_receipt(&self,receipt:ReceiptRead,cancel:&AtomicBool)->Result<Snapshot,Failure>{
+        let sequence=receipt.sequence;
+        let verified=self.run_receipt(receipt,cancel)?;
+        let query=verified.after_verified_receipt(self,sequence).ok_or(Failure::Invalid)?;
+        catalog_capture::check(cancel)?;
+        let mut snapshot=self.run_page(query,cancel)?;
+        snapshot.verified_sequence=Some(sequence);
+        Ok(snapshot)
+    }
 }
 fn discover_grants(directory:&std::path::Path)->io::Result<(Vec<ConversationId>,Vec<history::GrantInfo>)>{
     let invalid=||io::Error::other("daemon conversation grants unavailable");
@@ -309,6 +320,11 @@ impl Snapshot{
         display.rows=std::sync::Arc::new(rows);display.has_more=reply.next.is_some();
         Self{reply,display,verified_sequence:None,previous:Vec::new(),search:None,selected:None,body_offset:0}
     }
+    fn after_verified_receipt(&self,config:&Config,sequence:u64)->Option<PageQuery>{
+        if !self.matches(config)||self.verified_sequence!=Some(sequence)||sequence==0||self.search.is_some()
+            ||self.reply.after!=sequence.checked_sub(1)?||self.reply.entries.first()?.sequence!=sequence{return None;}
+        Some(PageQuery{after:sequence,previous:vec![self.reply.after],search:None,open_match:None})
+    }
     pub(crate) fn display(&self)->&crate::Display{&self.display}
     pub(crate) fn sequence(&self,index:usize)->Option<u64>{Some(self.reply.entries.get(index)?.sequence)}
     pub(crate) fn copy_original(&self,index:usize,expected:&str)->Option<String>{
@@ -390,6 +406,7 @@ impl Snapshot{
         let mut rows=vec![format!("{}: {} · {}: {}",tr("Daemon conversation","Conversación del daemon"),self.reply.chat,tr("After sequence","Después de secuencia"),self.reply.after)];
         if let Some(seq)=self.verified_sequence{
             rows.push(format!("{}: #{seq}",tr("Exact saved message verified by daemon readback","Mensaje guardado exacto verificado mediante lectura del daemon")));
+            if self.reply.after==seq{rows.push(tr("Messages saved after this receipt; no claim that a particular provider run produced them.","Mensajes guardados después de este recibo; no se atribuyen a una ejecución concreta del proveedor.").into());}
         }
         if let Some((query,role))=&self.search{
             rows.push(tr("Conversation search · bounded window (not a total)","Búsqueda en conversación · bloque acotado (no es el total)").into());
@@ -462,6 +479,20 @@ mod tests{
         snapshot.reply.entries[0].sequence=9;snapshot.reply.chat="b".into();assert!(receipt.verify(&snapshot).is_err());
         snapshot.reply.chat="a".into();snapshot.reply.after=0;assert!(receipt.verify(&snapshot).is_err());
         snapshot.reply.after=8;snapshot.reply.entries.clear();assert!(receipt.verify(&snapshot).is_err());
+    }
+    #[test]fn after_receipt_requires_verified_same_chat_and_preserves_return_cursor()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
+        let receipt=ReceiptRead{chat:"a".into(),id:"stable".into(),body:"hello".into(),sequence:9};
+        let mut snapshot=Snapshot::new(Reply{chat:"a".into(),after:8,entries:vec![history::Entry{sequence:9,id:"stable".into(),role:"user".into(),body:"hello".into(),created_ms:1}],..Default::default()});
+        assert!(snapshot.after_verified_receipt(&c,9).is_none());
+        assert!(receipt.verify(&snapshot).is_ok());snapshot.verified_sequence=Some(9);
+        let q=snapshot.after_verified_receipt(&c,9).expect("verified cursor");
+        assert_eq!(q.after,9);assert_eq!(q.previous,vec![8]);assert!(q.search.is_none());
+        assert!(snapshot.after_verified_receipt(&c,10).is_none());
+        let other=c.for_chat(&c.chats()[1]).ok_or_else(||io::Error::other("chat"))?;
+        assert!(snapshot.after_verified_receipt(&other,9).is_none());
+        snapshot.reply.entries.clear();assert!(snapshot.after_verified_receipt(&c,9).is_none());Ok(())
     }
     #[test]fn history_page_moves_are_exact_and_message_detail_is_bounded()->io::Result<()>{
         let dir=tempfile::tempdir()?;
