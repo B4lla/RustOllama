@@ -225,8 +225,73 @@ pub enum McpRevocationError {
 pub struct McpRevocation {
     pub stopped_grants:Vec<ai_provider_gateway::credential_broker::Grant>,
 }
+/// Single-use local account-wide revocation review. Never serialize the
+/// credential reference or accept a review reconstructed from IPC fields.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpRevocationReview{
+    uid:u32,
+    scope:ai_persistence::PreferenceScope,
+    key:ai_persistence::ConnectorAccountKey,
+    credential:ai_provider_gateway::credential_broker::CredentialRef,
+    saved:(ai_domain::OwnerId,ai_tool_broker::connector_oauth::broker_record::StoredSlot),
+    revisions:(u64,u64),
+    already_revoked:bool,
+    reviewed_ms:u64,
+    until:std::time::Instant,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl McpRevocationReview{
+    pub fn account_key(&self)->&ai_persistence::ConnectorAccountKey{&self.key}
+    /// True means F18 was revoked at review time, not F01 or remote OAuth.
+    pub fn already_revoked_locally(&self)->bool{self.already_revoked}
+    pub fn reviewed_ms(&self)->u64{self.reviewed_ms}
+}
+#[cfg(feature="credential-mcp-oauth")]
+fn revocation_review_fresh(reviewed:u64,now:u64,until:std::time::Instant)->bool{
+    now.checked_sub(reviewed).is_some_and(|age|age<60_000)&&std::time::Instant::now()<until
+}
 #[cfg(feature="credential-mcp-oauth")]
 impl<B:OsStore> Runtime<B>{
+    /// Prepare a local account-wide revoke using only the selected F01
+    /// identity. Expired slots and an F18-revoked/F01-live split are valid
+    /// review targets. No mutation, secret retrieval or implicit approval.
+    pub async fn plan_oauth_mcp_revocation(&self,uid:u32,scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,clock:&impl host::Clock)
+        ->std::result::Result<McpRevocationReview,McpRevocationError>{
+        use ai_provider_gateway::credential_vault::Purpose;
+        use McpRevocationError as E;
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let saved=self.instance.brokered_connector_status_slot(uid,scope,key,before).await.map_err(E::Storage)?;
+        let credential=self.resolve_mcp_slot_hint(key,&saved,before,clock).await?;
+        let mut service=self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before{return Err(E::Denied);}
+        let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
+        if inventory.slots.iter().filter(|s|s.slot.locator==credential.id
+            &&s.slot.generation==credential.generation&&s.slot.account==credential.account
+            &&s.slot.purpose==Purpose::Connector&&s.slot.expires_ms==saved.1.expires_ms).count()!=1{
+            return Err(E::Denied);
+        }
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||self.instance.brokered_connector_status_slot(uid,scope,key,at).await.map_err(E::Storage)?!=saved{
+            return Err(E::Denied);
+        }
+        let reviewed_ms=clock.now_ms().map_err(E::Authority)?;
+        if reviewed_ms<at{return Err(E::Denied);}
+        let until=std::time::Instant::now().checked_add(std::time::Duration::from_secs(60)).ok_or(E::Denied)?;
+        Ok(McpRevocationReview{uid,scope:scope.clone(),key:key.clone(),credential,saved,
+            revisions:service.revisions(),already_revoked:inventory.revoked,reviewed_ms,until})
+    }
+
+    /// Consume the exact review after fresh authenticated confirmation.
+    /// If either journal changed, require a new review. When F18 was
+    /// already revoked, finish only the outstanding F01 publication.
+    pub async fn confirm_oauth_mcp_revocation(&self,uid:u32,review:McpRevocationReview,
+        clock:&impl host::Clock,confirmed:bool)->std::result::Result<McpRevocation,McpRevocationError>{
+        if !confirmed||uid!=review.uid{return Err(McpRevocationError::Denied);}
+        self.revoke_oauth_mcp_account_inner(uid,&review.scope,&review.key,&review.credential,clock,true,Some(&review)).await
+    }
+
     /// Trusted operator path, using the canonical service lock. No tool
     /// permission or active exposure is required to revoke. The exact
     /// credential reference and epoch are rechecked before either write.
@@ -236,6 +301,14 @@ impl<B:OsStore> Runtime<B>{
         key:&ai_persistence::ConnectorAccountKey,
         credential:&ai_provider_gateway::credential_broker::CredentialRef,
         clock:&impl host::Clock,confirmed:bool)->std::result::Result<McpRevocation,McpRevocationError>{
+        self.revoke_oauth_mcp_account_inner(uid,installation_scope,key,credential,clock,confirmed,None).await
+    }
+
+    async fn revoke_oauth_mcp_account_inner(&self,uid:u32,installation_scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,
+        credential:&ai_provider_gateway::credential_broker::CredentialRef,
+        clock:&impl host::Clock,confirmed:bool,review:Option<&McpRevocationReview>)
+        ->std::result::Result<McpRevocation,McpRevocationError>{
         use ai_provider_gateway::{credential_broker::Service as PurposeService,credential_vault::Purpose};
         use crate::connector_dispatch_backend::credential_ref;
         use McpRevocationError as E;
@@ -251,9 +324,10 @@ impl<B:OsStore> Runtime<B>{
         let inventory=service.account_inventory(observed,&credential.account,0).await.map_err(E::Authority)?;
         // An expired or revoked exact slot may still need removal; do not
         // substitute an unrelated generation. Cleanup remains separate.
-        if !inventory.slots.iter().any(|status|status.slot.locator==credential.id
+        if inventory.slots.iter().filter(|status|status.slot.locator==credential.id
             &&status.slot.generation==credential.generation
-            &&status.slot.account==credential.account&&status.slot.purpose==Purpose::Connector){
+            &&status.slot.account==credential.account&&status.slot.purpose==Purpose::Connector
+            &&review.is_none_or(|r|status.slot.expires_ms==r.saved.1.expires_ms)).count()!=1{
             return Err(E::Denied);
         }
         let at=clock.now_ms().map_err(E::Authority)?;
@@ -261,15 +335,29 @@ impl<B:OsStore> Runtime<B>{
         let current=self.instance.connector_revocation_reference(uid,installation_scope,key,at)
             .await.map_err(E::Storage)?;
         if current!=(owner.clone(),reference.clone()){return Err(E::Denied);}
+        if let Some(r)=review{
+            if r.uid!=uid||&r.scope!=installation_scope||&r.key!=key||&r.credential!=credential
+                ||r.revisions!=service.revisions()||r.already_revoked!=inventory.revoked
+                ||!revocation_review_fresh(r.reviewed_ms,at,r.until)
+                ||self.instance.brokered_connector_status_slot(uid,installation_scope,key,at).await.map_err(E::Storage)?!=r.saved{
+                return Err(E::Denied);
+            }
+        }
+        let write_at=clock.now_ms().map_err(E::Authority)?;
+        if write_at<at||review.is_some_and(|r|!revocation_review_fresh(r.reviewed_ms,write_at,r.until)){
+            return Err(E::Denied);
+        }
         // This is the existing durable, anchored revocation and stop
         // registry. Never replace it with a flag in the marketplace.
         let stopped_grants=if inventory.revoked{Vec::new()}else{
-            service.revoke_account(at,&credential.account).await.map_err(E::Authority)?
+            service.revoke_account(write_at,&credential.account).await.map_err(E::Authority)?
         };
         // If the process crashes here, F18 remains revoked. All mounted
         // permissions/credential selection fail closed. No rollback of F18.
-        let recorded=clock.now_ms().map_err(E::Authority)?;
-        if recorded<at{return Err(E::Denied);}
+        // Clock failure after this point is a partial publication, not
+        // a rejected preflight. A new review can finish F01 only.
+        let recorded=clock.now_ms().map_err(|_|E::F01Pending(StoreError::IntegerRange))?;
+        if recorded<write_at{return Err(E::F01Pending(StoreError::IntegerRange));}
         self.instance.revoke_connector_account_exact(uid,installation_scope,key,&owner,&reference,recorded)
             .await.map_err(E::F01Pending)?;
         Ok(McpRevocation{stopped_grants})
@@ -1163,5 +1251,19 @@ impl<B:OsStore> Runtime<B>{
         };
         Ok(McpCredentialObservation{state,observed_ms:observed,expires_ms,
             broker_available:inventory.available,reconciliation_required:service.reconciliation_required()})
+    }
+}
+
+#[cfg(all(test,feature="credential-mcp-oauth"))]
+mod mcp_revocation_review_tests{
+    use super::revocation_review_fresh;
+    #[test]
+    fn review_requires_both_clock_fences(){
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(60);
+        assert!(revocation_review_fresh(100,100,until));
+        assert!(revocation_review_fresh(100,60_099,until));
+        assert!(!revocation_review_fresh(100,60_100,until));
+        assert!(!revocation_review_fresh(100,99,until));
+        assert!(!revocation_review_fresh(100,100,std::time::Instant::now()));
     }
 }
