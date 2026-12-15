@@ -85,6 +85,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 if let Some(p)=&project{active_project(&db,uid,&workspace,p).await?;}
                 if let Some(c)=&chat{
                     let Some(p)=&project else{return Err(StoreError::CatalogUnavailable);};
+                    let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_owner l JOIN conversation c ON c.owner_id=l.owner_id WHERE l.singleton=1 AND l.linux_uid=?1 AND c.conversation_id=?2 AND c.deleted_ms IS NULL)").bind(i64::from(uid)).bind(c.as_str()).fetch_one(&db.pool).await?;
+                    if exists!=1{return Err(StoreError::HistoryUnavailable);}
                     if db.conversation_project(uid,c).await?!=Some(ProjectRef{workspace:workspace.clone(),project:p.clone()}){return Err(StoreError::CatalogUnavailable);}
                 }
                 Ok(OfflineSnapshot::MappingScope{workspace,project,chat})
@@ -259,6 +261,10 @@ mod tests{
         mutate_existing(dir.path(),OfflineMutation::CreateProject{workspace:w.clone(),project:p.clone()}).await?;
         mutate_existing(dir.path(),OfflineMutation::CreateChat{chat:c.clone()}).await?;
         mutate_existing(dir.path(),OfflineMutation::BindProject{chat:c.clone(),workspace:w.clone(),project:p.clone()}).await?;
+        let mapping=OfflineRequest::MappingScope{workspace:w.clone(),project:Some(p.clone()),chat:Some(c.clone())};
+        assert!(matches!(review_existing(dir.path(),mapping.clone()).await?,OfflineSnapshot::MappingScope{workspace,project:Some(project),chat:Some(chat)} if workspace==w&&project==p&&chat==c));
+        let wrong=OfflineRequest::MappingScope{workspace:w.clone(),project:None,chat:Some(c.clone())};
+        assert!(review_existing(dir.path(),wrong).await.is_err());
         let retire_p=OfflineMutation::RetireProject{workspace:w.clone(),project:p.clone()};
         let retire_w=OfflineMutation::RetireWorkspace{workspace:w.clone()};
         assert!(mutate_existing(dir.path(),retire_p.clone()).await.is_err());
@@ -272,10 +278,13 @@ mod tests{
             else{return Err(StoreError::Integrity);};
         assert_eq!(theme.map(|v|(v.value,v.source)),Some((Setting::Theme(Theme::Dark),PreferenceScope::Workspace(w.clone()))));
         mutate_existing(dir.path(),OfflineMutation::DeleteChat{chat:c.clone()}).await?;
+        assert!(review_existing(dir.path(),mapping).await.is_err());
         assert!(review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await.is_err());
         mutate_existing(dir.path(),retire_p).await?;
+        assert!(review_existing(dir.path(),OfflineRequest::MappingScope{workspace:w.clone(),project:Some(p.clone()),chat:None}).await.is_err());
         assert!(mutate_existing(dir.path(),OfflineMutation::SetPreference{scope,setting:Setting::Theme(Theme::Light)}).await.is_err());
         mutate_existing(dir.path(),retire_w).await?;
+        assert!(review_existing(dir.path(),OfflineRequest::MappingScope{workspace:w.clone(),project:None,chat:None}).await.is_err());
         let OfflineSnapshot::WorkspaceCatalog{records,..}=review_existing(dir.path(),OfflineRequest::WorkspaceCatalog{after:None}).await?
             else{return Err(StoreError::Integrity);};
         assert!(records.iter().any(|r|r.id==w&&r.retired));Ok(())
