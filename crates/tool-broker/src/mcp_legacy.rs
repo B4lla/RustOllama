@@ -162,6 +162,7 @@ impl Completed{
     pub fn snapshot(&self)->&Snapshot{&self.snapshot}
     pub fn version(&self)->Version{self.version}
     pub fn stateful(&self)->bool{self.session.is_some()}
+    #[cfg(feature="mcp-http-lab")]
     pub(crate) fn call_session(&self)->Option<&str>{self.session.as_deref()}
     /// Consume the snapshot so this handle cannot republish tools after close.
     pub fn prepare_close(self,live:&Target,now:u64,host_authorized:bool)->Result<Option<close::Plan>,Error>{
