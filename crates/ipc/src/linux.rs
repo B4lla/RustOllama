@@ -21,6 +21,7 @@ pub const PROVIDER_AUTH_SOCKET_NAME: &str = "provider-auth-v1.sock";
 pub const CLAUDE_RUNTIME_SOCKET_NAME: &str = "claude-runtime-v1.sock";
 pub const CLAUDE_CATALOG_SOCKET_NAME: &str = "claude-catalog-v1.sock";
 pub const PRODUCT_CREDENTIALS_SOCKET_NAME: &str = "product-credentials-v1.sock";
+pub const CONNECTOR_CONSENT_SOCKET_NAME: &str = "connector-consent-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
@@ -176,6 +177,11 @@ impl Listener {
         Self::bind_named(dir, PRODUCT_CREDENTIALS_SOCKET_NAME)
     }
 
+    /// Separate private UI consent endpoint. Never reuse diagnostic IPC
+    /// or accept a consent from a model/provider/worker connection.
+    pub fn bind_connector_consent(dir:&Path)->Result<Self,ControlError>{
+        Self::bind_named(dir,CONNECTOR_CONSENT_SOCKET_NAME)
+    }
     fn bind_named(dir: &Path, name: &'static str) -> Result<Self, ControlError> {
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(name);
@@ -731,4 +737,80 @@ pub async fn product_credentials_request(
     })
     .await
     .map_err(|_| ControlError::Timeout)?
+}
+
+/// One authenticated foreground consent channel, with strict sequence and
+/// a single outstanding challenge. The trusted UI is a separate process.
+/// Same-UID malicious code is outside the local IPC threat model.
+pub struct ConnectorConsentPeer{
+    peer:AuthenticatedPeer,next:u64,closed:bool,
+}
+impl ConnectorConsentPeer{
+    pub fn new(peer:AuthenticatedPeer)->Self{Self{peer,next:1,closed:false}}
+    pub fn uid(&self)->u32{self.peer.uid()}
+    pub async fn review(&mut self,challenge:&crate::connector_consent::Challenge,remaining:Duration)
+        ->Result<bool,ControlError>{
+        use crate::connector_consent as wire;
+        if self.closed||challenge.sequence!=self.next||remaining.is_zero()||remaining>Duration::from_secs(60){
+            self.closed=true;return Err(ControlError::Invalid);
+        }
+        let result=timeout(remaining,async{
+            verify_peer(&self.peer.0,self.peer.1)?;
+            wire::validate_challenge(challenge)?;
+            control::send(&mut self.peer.0,challenge).await?;
+            let answer:wire::Answer=control::receive(&mut self.peer.0).await?;
+            verify_peer(&self.peer.0,self.peer.1)?;
+            wire::validate_answer(challenge,&answer)
+        }).await.map_err(|_|ControlError::Timeout).and_then(|r|r);
+        match result{
+            Ok(v)=>{self.next=self.next.checked_add(1).ok_or(ControlError::Invalid)?;Ok(v)},
+            Err(e)=>{self.closed=true;Err(e)},
+        }
+    }
+}
+/// Private UI client: the decision only echoes the currently displayed
+/// challenge. No arbitrary request/approval generation from this endpoint.
+pub struct ConnectorConsentClient{
+    stream:UnixStream,uid:u32,next:u64,pending:Option<crate::connector_consent::Challenge>,closed:bool,
+}
+impl ConnectorConsentClient{
+    pub async fn connect(dir:&Path)->Result<Self,ControlError>{
+        timeout(SESSION_DEADLINE,async{
+            let uid=local_uid()?;let path=checked_directory(dir)?.join(CONNECTOR_CONSENT_SOCKET_NAME);
+            check_socket(&path,uid)?;
+            let stream=UnixStream::connect(path).await?;verify_peer(&stream,uid)?;
+            Ok(Self{stream,uid,next:1,pending:None,closed:false})
+        }).await.map_err(|_|ControlError::Timeout)?
+    }
+    pub async fn next_review(&mut self)->Result<crate::connector_consent::Challenge,ControlError>{
+        use crate::connector_consent as wire;
+        if self.closed||self.pending.is_some(){self.closed=true;return Err(ControlError::Invalid);}
+        let result=timeout(Duration::from_secs(300),async{
+            verify_peer(&self.stream,self.uid)?;
+            let c:wire::Challenge=control::receive(&mut self.stream).await?;
+            wire::validate_challenge(&c)?;
+            if c.sequence!=self.next{return Err(ControlError::Invalid);}
+            Ok(c)
+        }).await.map_err(|_|ControlError::Timeout).and_then(|r|r);
+        match result{
+            Ok(c)=>{self.pending=Some(c.clone());Ok(c)},
+            Err(e)=>{self.closed=true;Err(e)},
+        }
+    }
+    pub async fn respond(&mut self,displayed:&crate::connector_consent::Challenge,approved:bool)
+        ->Result<(),ControlError>{
+        if self.closed||self.pending.as_ref()!=Some(displayed){
+            self.closed=true;return Err(ControlError::Invalid);
+        }
+        let c=self.pending.take().ok_or(ControlError::Invalid)?;
+        let answer=crate::connector_consent::Answer::for_challenge(&c,approved);
+        let result=timeout(SESSION_DEADLINE,async{
+            verify_peer(&self.stream,self.uid)?;
+            control::send(&mut self.stream,&answer).await
+        }).await.map_err(|_|ControlError::Timeout).and_then(|r|r);
+        match result{
+            Ok(())=>{self.next=self.next.checked_add(1).ok_or(ControlError::Invalid)?;Ok(())},
+            Err(e)=>{self.closed=true;Err(e)},
+        }
+    }
 }

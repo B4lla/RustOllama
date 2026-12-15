@@ -121,3 +121,7 @@ The completed reviewed discovery can now be consumed to prepare the existing Rem
 
 ## Correlated output evidence
 F10 emits an opaque projected receipt with session, fingerprint, evidence identity, outcome and the exact redacted metadata digest/size. F18 retains it alongside the original returned flight and consumes it only with matching terminal audit. No terminal assertion can substitute an unrelated output. Preserve latest monotonic checkpoint for Unknown. Receipt is not independent proof of remote effects or billing. Tests not run.
+
+## Authenticated foreground consent
+
+Separate Linux same-UID socket with bounded protobuf framing, one outstanding challenge, sequence/nonce/fingerprint correlation, exact owner/project/conversation/action and expiring decision. Client can answer only its displayed challenge; no serialized approval or raw OAuth URL. ProductCredentials resolves F01 scope before creating a channel. ConsentHost implements the existing connector_session::Host, mints Policy::approve only after an affirmative exact response, and latches disconnect/timeout; independent live-check and browser handoff remain required. No listener startup or UI integration automatically enabled. Same-UID hostile code outside IPC threat model. Source regressions, no tests executed.
