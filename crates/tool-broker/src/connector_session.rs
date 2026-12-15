@@ -9,7 +9,7 @@ use crate::{Approval,Decision,Policy,Request,connector_http as http,
 use std::{future::Future,net::{IpAddr,Ipv4Addr}};
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Expired,Stale,Random,Discovery(crate::oauth_discovery::Error),OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error),Legacy(crate::mcp_legacy::Error)}
+pub enum Error{Denied,Expired,Stale,Random,Discovery(crate::oauth_discovery::Error),OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error),Legacy(crate::mcp_legacy::Error),Call(crate::mcp_call::Error)}
 type Result<T>=std::result::Result<T,Error>;
 /// Callback belongs to the authenticated host/UI. It must return a fresh
 /// exact Approval only after genuine user consent. Never synthesize Ask
@@ -575,5 +575,51 @@ mod legacy_session_tests {
         assert!(legacy_clock(100, 300_100, 300_000).is_ok());
         assert!(legacy_clock(100, 60_101, 60_000).is_err());
         assert!(legacy_clock(100, 60_100, 60_000).is_ok());
+    }
+}
+
+
+/// Execute an already prepared, one-shot read-only MCP call. The trusted
+/// host must serialize this with revocation, journal ambiguous outcomes
+/// where required, and present exact canonical arguments privately during
+/// approval. No model-supplied approval, automatic retry or fallback.
+pub async fn invoke_read<H,C,F>(
+    manager:&mut ConnectorManager,book:&mut Book,binding:&oauth::Binding,
+    target:&mcp::Target,plan:crate::mcp_call::Plan,remote:&RemotePolicy,
+    policy:&Policy,host:&mut H,mut cancel:F,
+)->Result<crate::mcp_call::Output>
+where H:Host,C:Future<Output=()>,F:FnMut()->C{
+    use crate::mcp_call::Error as CallError;
+    if !matches_target(binding,target){return Err(Error::Denied);}
+    let now=clock(host,plan.expires())?;
+    plan.check(manager,target,now).map_err(Error::Call)?;
+    let token=book.token(manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
+    let deadline=plan.expires().min(token.expires());
+    let mut time=legacy_clock(now,deadline,60_000)?;
+    let body=std::str::from_utf8(plan.body()).map_err(|_|Error::Call(CallError::Invalid))?;
+    let description=format!("Run reviewed read-only MCP tool {} at {} with exact request: {}",
+        plan.name(),target.endpoint,body);
+    let approval=legacy_ask(host,policy,plan.request(),&description,&mut time)?;
+    let now=time.now(host)?;
+    let dns=http::calls::plan_dns(remote,&plan,target,token,now).map_err(Error::Http)?;
+    let answers=legacy_resolve(host,policy,dns,&format!("Resolve reviewed MCP endpoint {}",target.endpoint),
+        &mut time,&mut cancel).await?;
+    let selected=answers.iter().find_map(|ip|match ip{IpAddr::V4(v)=>Some(*v),_=>None})
+        .ok_or(Error::Denied)?;
+    let now=time.now(host)?;
+    let post=http::calls::plan_post(remote,&plan,target,token,now,&answers,selected).map_err(Error::Http)?;
+    let post_approval=legacy_ask(host,policy,post.request(),
+        &format!("POST exact tools/call to {} via {}",post.endpoint(),post.peer()),&mut time)?;
+    drop(post);
+    let remaining=time.remaining(host)?;
+    let outcome=tokio::time::timeout(remaining,http::calls::invoke(
+        remote,manager,plan,target,token,&answers,selected,policy,approval,post_approval,
+        ||time.observe(host),cancel(),
+    )).await;
+    match outcome{
+        Ok(Ok(output)) if time.now(host).is_ok()=>Ok(output),
+        Ok(Err(CallError::Remote)) if time.now(host).is_ok()=>Err(Error::Call(CallError::Remote)),
+        Ok(Err(e))=>Err(Error::Call(e)),
+        _=>Err(Error::Call(CallError::Unknown)),
     }
 }
