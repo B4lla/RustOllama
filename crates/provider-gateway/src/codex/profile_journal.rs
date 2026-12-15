@@ -1037,6 +1037,8 @@ pub struct Journal {
     journal_id: Digest,
     recovery_path: Option<PathBuf>,
     last: Option<Entry>,
+    #[cfg(target_os = "linux")]
+    private_binding: Option<(PathBuf, u32)>,
 }
 impl Journal {
     /// Explicit initialization only, never overwrite. The host must persist
@@ -1073,6 +1075,8 @@ impl Journal {
             journal_id: journal,
             recovery_path: None,
             last: None,
+            #[cfg(target_os = "linux")]
+            private_binding: None,
         })
     }
     pub fn open(path: &Path, expected_journal: Digest) -> Result<Self, Error> {
@@ -1097,14 +1101,17 @@ impl Journal {
             journal_id: expected_journal,
             recovery_path: Some(path.to_path_buf()),
             last,
+            #[cfg(target_os = "linux")]
+            private_binding: None,
         })
     }
     fn healthy(&self) -> Result<(), Error> {
-        if self.poisoned {
-            Err(Error::Uncertain)
-        } else {
-            Ok(())
+        if self.poisoned { return Err(Error::Uncertain); }
+        #[cfg(target_os = "linux")]
+        if let Some((path, uid)) = &self.private_binding {
+            self.verify_private_handle(path, *uid)?;
         }
+        Ok(())
     }
     fn append(&mut self, now: u64, evidence: &EvidenceId, change: Change) -> Result<(), Error> {
         self.healthy()?;
@@ -1141,6 +1148,10 @@ impl Journal {
         self.length = length;
         self.recovery_path = None;
         self.last = None;
+        #[cfg(target_os = "linux")]
+        if let Some((path, uid)) = &self.private_binding {
+            self.verify_private_handle(path, *uid).map_err(|_| Error::Uncertain)?;
+        }
         self.poisoned = false;
         Ok(())
     }
@@ -1148,8 +1159,24 @@ impl Journal {
     /// private canonical pathname, not just a pre-open path observation.
     #[cfg(target_os = "linux")]
     pub fn check_private_path(&self, path: &Path, uid: u32) -> Result<(), Error> {
-        use std::os::unix::fs::MetadataExt;
         self.healthy()?;
+        self.verify_private_handle(path, uid)
+    }
+    /// Latch the product path for every later healthy/append/anchor check.
+    /// No rebinding to a substitute pathname after activation.
+    #[cfg(target_os = "linux")]
+    pub fn bind_private_path(&mut self, path: &Path, uid: u32) -> Result<(), Error> {
+        self.check_private_path(path, uid)?;
+        if let Some((bound, owner)) = &self.private_binding {
+            if bound != path || *owner != uid { return Err(Error::Path); }
+        } else {
+            self.private_binding = Some((path.to_owned(), uid));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn verify_private_handle(&self, path: &Path, uid: u32) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
         let parent = path.parent().ok_or(Error::Path)?;
         if !path.is_absolute()
             || std::fs::canonicalize(parent).map_err(|_| Error::Path)? != parent
