@@ -102,8 +102,8 @@ impl Model {
 
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
     pub fn composer_token(&self) -> Option<ComposerToken> {
-        self.chat_token()?;
-        Some(ComposerToken { chat_generation:self.chat_generation,revision:self.composer.revision() })
+        let generation=if self.service_review.offline_chat_configured(){self.service_review.offline_composer_generation(self.display.panel)?}else{self.chat_token()?.generation};
+        Some(ComposerToken { chat_generation:generation,revision:self.composer.revision() })
     }
     pub fn compose_route(&self) -> Route { self.composer.route() }
     pub fn compose_has_context(&self, item: ContextRef) -> bool { self.composer.has_context(item) }
@@ -112,6 +112,7 @@ impl Model {
     pub fn compose_excerpt(&self) -> String { self.composer.excerpt() }
     pub fn compose_status(&self) -> String {
         let mut status=self.composer.status(self.locale());
+        if self.service_review.offline_chat_configured(){status.push('\n');status.push_str(self.text(Text::OfflineComposerLocalOnly));}
         if let Some(review)=self.reuse_status(){status.push('\n');status.push_str(&review);}
         status
     }
@@ -121,6 +122,7 @@ impl Model {
     }
     pub fn compose_action(&self, command: ComposeCommand) -> Option<Action> {
         let token=self.composer_token()?;
+        if self.service_review.offline_chat_configured()&&!matches!(command,ComposeCommand::Undo|ComposeCommand::Redo|ComposeCommand::RequestClear|ComposeCommand::ConfirmClear|ComposeCommand::CancelClear){return None;}
         self.composer.enabled(command).then_some(Action::Compose { token,command })
     }
     pub fn compose_key(&mut self, token: ComposerToken, key: Key<'_>) -> bool {
@@ -132,7 +134,7 @@ impl Model {
         self.composer.apply(command)
     }
     pub fn chat_token(&self) -> Option<ChatToken> {
-        if self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() { return None; }
+        if self.service_review.offline_chat_configured()||self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() { return None; }
         self.chat.as_ref()?;
         Some(ChatToken { generation:self.chat_generation,start:self.display.start })
     }
