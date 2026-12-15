@@ -313,7 +313,9 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         group: cgroup::Group,
         terminal: &mut Terminal,
         mut clock: impl FnMut() -> u64,
+        check_local: impl Fn() -> bool,
     ) -> Result<Self, Error> {
+        if !check_local() { return Err(Error::Denied); }
         let before = clock();
         let durable = crate::native_registration::Registry::open(db).await.map_err(Error::Registry)?;
         durable.ensure_fresh(&prepared.review().account).map_err(Error::Registry)?;
@@ -332,7 +334,7 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
             .await?;
         durable.ensure_fresh(&prepared.review().account).map_err(Error::Registry)?;
         let current = clock();
-        if current < after || current >= prepared.review().expires_ms {
+        if current < after || current >= prepared.review().expires_ms || !check_local() {
             return Err(Error::Denied);
         }
         Self::launch_confirmed(
@@ -440,6 +442,7 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         broker: &mut Service<B>,
         registry: &mut impl RegistrationAuthority,
         mut clock: impl FnMut() -> u64,
+        check_local: impl Fn() -> bool,
     ) -> Result<Tick, Error> {
         if !self.matches_broker(broker) {
             return Err(Error::Denied);
@@ -467,7 +470,8 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
             let _ = self.endpoint.pending_at(after)?;
             return Ok(Tick::Denied);
         }
-        let live = if human && !matches!(intent.step(), Step::Cancel | Step::Abort) {
+        let cleanup = matches!(intent.step(), Step::Cancel | Step::Abort);
+        let live = if human && !cleanup && check_local() {
             crate::canonical_auth::scope(
                 self.db,
                 self.endpoint.account_key(),
@@ -542,6 +546,10 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
             let _ = self.endpoint.pending_at(current)?;
             return Ok(Tick::Denied);
         }
+        // Do not admit effects after a physical change during terminal or registry review.
+        // Explicit Cancel/Abort remains available even when the profile is no longer trusted.
+        let physical_ok = cleanup || check_local();
+        approved &= physical_ok;
         let mut confirmation = Approved(approved.then_some(intent.clone()));
         let result = self
             .endpoint
@@ -559,6 +567,10 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
                 selection.as_ref(),
             )
             .await;
+        if !physical_ok {
+            let _ = broker.suspend_registered(&SystemClock).await;
+            return Err(Error::Denied);
+        }
         match result {
             Ok(()) => Ok(Tick::EffectCompleted),
             Err(crate::provider_auth_intents::Error::Rejected) if !approved => Ok(Tick::Denied),
@@ -581,6 +593,7 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
         registry: &mut impl RegistrationAuthority,
         max_ticks: u32,
         mut clock: impl FnMut() -> u64,
+        check_local: impl Fn() -> bool,
     ) -> Result<DriveOutcome, Error> {
         if !self.matches_broker(broker) || !(1..=64).contains(&max_ticks) {
             return Err(Error::Denied);
@@ -603,7 +616,7 @@ impl<'a, H: Host, S: AnchorStore> HostedLogin<'a, H, S> {
                 .map_err(Error::Broker)?;
             let result = async {
                 if self.endpoint.pending_at(clock())?.is_some() {
-                    self.review_product(terminal, broker, registry, &mut clock)
+                    self.review_product(terminal, broker, registry, &mut clock, &check_local)
                         .await
                 } else {
                     self.serve(1_000, &mut clock).await
