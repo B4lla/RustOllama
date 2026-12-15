@@ -9,7 +9,7 @@ use crate::{Approval,Decision,Policy,Request,connector_http as http,
 use std::{future::Future,net::{IpAddr,Ipv4Addr}};
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Expired,Stale,Random,Discovery(crate::oauth_discovery::Error),OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error)}
+pub enum Error{Denied,Expired,Stale,Random,Discovery(crate::oauth_discovery::Error),OAuth(oauth::Error),Loopback(oauth_loopback::Error),Http(http::Error),Mcp(mcp::Error),Legacy(crate::mcp_legacy::Error)}
 type Result<T>=std::result::Result<T,Error>;
 /// Callback belongs to the authenticated host/UI. It must return a fresh
 /// exact Approval only after genuine user consent. Never synthesize Ask
@@ -321,4 +321,205 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     let t=time.now(host)?;
     installed(manager,binding,entry)?;
     session.finish(scope,entry,selection.client_id,selection.scopes,t,true).map_err(Error::Discovery)
+}
+
+
+/// Explicitly select a Streamable HTTP 2025 handshake. Never fall back
+/// from the stateless profile or another version after a network failure.
+/// The authenticated host must hold the account fence until completion.
+/// The resulting session ID stays private to the protocol implementation.
+pub async fn discover_legacy<H, C, F>(
+    manager: &mut ConnectorManager,
+    book: &mut Book,
+    binding: &oauth::Binding,
+    target: &mcp::Target,
+    version: crate::mcp_legacy::Version,
+    remote: &RemotePolicy,
+    policy: &Policy,
+    deadline: u64,
+    host: &mut H,
+    host_authorized: bool,
+    mut cancel: F,
+) -> Result<crate::mcp_legacy::Completed>
+where
+    H: Host,
+    C: Future<Output = ()>,
+    F: FnMut() -> C,
+{
+    if !host_authorized || !matches_target(binding, target) {
+        return Err(Error::Denied);
+    }
+    let now = clock(host, deadline)?;
+    let token = book
+        .token(manager, binding, &target.endpoint, target.authorization, now)
+        .map_err(Error::OAuth)?;
+    let deadline = deadline.min(token.expires());
+    let mut time = legacy_clock(now, deadline, 300_000)?;
+    let mut session = crate::mcp_legacy::Session::start(
+        manager, target.clone(), version, fresh()?, now, deadline, true,
+    )
+    .map_err(Error::Legacy)?;
+    loop {
+        let now = time.now(host)?;
+        let page = session.next(target, now).map_err(Error::Legacy)?;
+        let step = ask(
+            host, policy, page.request(),
+            &format!("Review MCP {:?} ({}) for {}", page.step(), version.as_str(), page.endpoint()),
+            deadline,
+        )?;
+        let now = time.now(host)?;
+        let dns = http::legacy_dns(remote, &page, target, token, now).map_err(Error::Http)?;
+        let description = format!("Resolve reviewed MCP endpoint {}", page.endpoint());
+        let answers = legacy_resolve(host, policy, dns, &description, &mut time, &mut cancel).await?;
+        let selected = answers.iter().find_map(|ip| match ip {
+            IpAddr::V4(v) => Some(*v),
+            _ => None,
+        }).ok_or(Error::Denied)?;
+        let now = time.now(host)?;
+        let post = http::legacy_post(remote, &page, target, token, now, &answers, selected)
+            .map_err(Error::Http)?;
+        let approval = ask(
+            host, policy, &post,
+            &format!("POST reviewed MCP {:?} to {} via {selected}:443", page.step(), page.endpoint()),
+            deadline,
+        )?;
+        let remaining = time.remaining(host)?;
+        let done = tokio::time::timeout(
+            remaining,
+            http::fetch_legacy(
+                remote, &mut session, page, target, token, &answers, selected,
+                policy, step, approval, || time.observe(host), cancel(),
+            ),
+        ).await.map_err(|_| Error::Expired)?.map_err(Error::Http)?;
+        time.now(host)?;
+        if done {
+            return session.finish(target, time.now(host)?).map_err(Error::Legacy);
+        }
+    }
+}
+
+fn legacy_clock(now: u64, deadline: u64, maximum: u64) -> Result<DiscoveryClock> {
+    if now == 0 || deadline.checked_sub(now).is_none_or(|d| d == 0 || d > maximum) {
+        return Err(Error::Expired);
+    }
+    Ok(DiscoveryClock { last: now, deadline, blocked: false })
+}
+
+async fn legacy_resolve<H, C, F>(
+    host: &mut H,
+    policy: &Policy,
+    dns: http::Dns,
+    description: &str,
+    time: &mut DiscoveryClock,
+    cancel: &mut F,
+) -> Result<Vec<IpAddr>>
+where
+    H: Host,
+    C: Future<Output = ()>,
+    F: FnMut() -> C,
+{
+    time.now(host)?;
+    let approval = ask(host, policy, dns.request(), description, time.deadline)?;
+    let now = time.now(host)?;
+    let authorized = policy.authorize(dns.request(), Some(approval), now)
+        .map_err(|_| Error::Denied)?;
+    let remaining = time.remaining(host)?;
+    let answers = tokio::time::timeout(remaining, http::resolve(dns, authorized, now, cancel()))
+        .await.map_err(|_| Error::Expired)?.map_err(Error::Http)?;
+    time.now(host)?;
+    Ok(answers)
+}
+
+/// Close a discovered stateful session exactly once after explicit review.
+/// Consume the completed handle, so it cannot be reused after closure.
+/// None means no session was allocated; Unknown never authorizes a retry.
+/// No provider logout, token revocation or tool invocation is implied.
+pub async fn close_legacy<H, C, F>(
+    manager: &mut ConnectorManager,
+    book: &mut Book,
+    binding: &oauth::Binding,
+    target: &mcp::Target,
+    completed: crate::mcp_legacy::Completed,
+    remote: &RemotePolicy,
+    policy: &Policy,
+    deadline: u64,
+    host: &mut H,
+    host_authorized: bool,
+    mut cancel: F,
+) -> Result<Option<crate::mcp_legacy::close::Outcome>>
+where
+    H: Host,
+    C: Future<Output = ()>,
+    F: FnMut() -> C,
+{
+    use crate::mcp_legacy::close::Outcome;
+    if !host_authorized || !matches_target(binding, target) {
+        return Err(Error::Denied);
+    }
+    let now = clock(host, deadline)?;
+    let token = book.token(manager, binding, &target.endpoint, target.authorization, now)
+        .map_err(Error::OAuth)?;
+    let deadline = deadline.min(token.expires()).min(now.checked_add(60_000).ok_or(Error::Expired)?);
+    let mut time = legacy_clock(now, deadline, 60_000)?;
+    let Some(plan) = completed.prepare_close(target, now, true).map_err(Error::Legacy)? else {
+        return Ok(None);
+    };
+    let approval = ask(
+        host, policy, plan.request(),
+        &format!("Close the exact reviewed MCP session for {}", target.endpoint),
+        deadline,
+    )?;
+    let now = time.now(host)?;
+    let attempt = plan.authorize(target, policy, approval, now).map_err(Error::Legacy)?;
+    let id = attempt.id();
+    let dns = http::session_close::plan_dns(remote, &attempt, binding, token, now)
+        .map_err(Error::Http)?;
+    let answers = legacy_resolve(
+        host, policy, dns, &format!("Resolve reviewed close endpoint {}", target.endpoint),
+        &mut time, &mut cancel,
+    ).await?;
+    let selected = answers.iter().find_map(|ip| match ip {
+        IpAddr::V4(v) => Some(*v),
+        _ => None,
+    }).ok_or(Error::Denied)?;
+    let now = time.now(host)?;
+    let delete = http::session_close::plan_delete(remote, &attempt, binding, token, now, &answers, selected)
+        .map_err(Error::Http)?;
+    let approval = ask(
+        host, policy, delete.request(),
+        &format!("DELETE exact MCP session at {} via {selected}:443", target.endpoint),
+        deadline,
+    )?;
+    drop(delete);
+    let remaining = time.remaining(host)?;
+    let receipt = tokio::time::timeout(
+        remaining,
+        http::session_close::send(
+            remote, attempt, binding, token, &answers, selected, policy, approval,
+            |observed| if observed == id { time.observe(host) } else { None },
+            cancel(),
+        ),
+    ).await;
+    match receipt {
+        Ok(r) if r.id() == id && time.now(host).is_ok() => Ok(Some(r.outcome())),
+        // Timeout or lost authority after dispatch is ambiguous, not a
+        // positive acknowledgement or a reason to retry the DELETE.
+        _ => Ok(Some(Outcome::Unknown)),
+    }
+}
+
+#[cfg(test)]
+mod legacy_session_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_windows_are_bounded_and_nonempty() {
+        assert!(legacy_clock(0, 100, 300_000).is_err());
+        assert!(legacy_clock(100, 100, 300_000).is_err());
+        assert!(legacy_clock(100, 99, 300_000).is_err());
+        assert!(legacy_clock(100, 300_101, 300_000).is_err());
+        assert!(legacy_clock(100, 300_100, 300_000).is_ok());
+        assert!(legacy_clock(100, 60_101, 60_000).is_err());
+        assert!(legacy_clock(100, 60_100, 60_000).is_ok());
+    }
 }
