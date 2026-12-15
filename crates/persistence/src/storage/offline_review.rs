@@ -1,7 +1,7 @@
 //! Explicit offline review of a trusted private Linux instance.
 //! No IPC, migrations or logical writes. SQLite may manage WAL/SHM sidecars.
 use super::{DATABASE, SCHEMA, connect, lease_with_create, local_uid, schema_version, validate_db_files, verify_schema};
-use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ResolvedPreference,
+use crate::{ConversationSummary,HistoryMessage,Instance,PreferenceScope,ProjectRecord,ProjectRef,ResolvedPreference,
     Result,SettingKey,StoreError,WorkspaceRecord,MAX_MESSAGE_BYTES};
 use ai_domain::{ConversationId,WorkspaceId,ProjectId};
 use std::path::Path;
@@ -16,7 +16,7 @@ pub enum OfflineRequest {
 }
 // No Debug: messages may contain private content.
 pub enum OfflineSnapshot {
-    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>},
+    Chat{chat:ConversationId,after:u64,conversations:Vec<ConversationSummary>,messages:Vec<HistoryMessage>,project:Option<ProjectRef>},
     Library{workspace:WorkspaceId,workspaces:Vec<WorkspaceRecord>,projects:Vec<ProjectRecord>},
     Preferences{scope:PreferenceScope,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>},
     ConversationCatalog{after:Option<ConversationId>,records:Vec<ConversationSummary>},
@@ -48,7 +48,8 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
                 let messages=db.read_messages(uid,&chat,after,4).await?;
                 if messages.iter().any(|m|m.body.is_empty()||m.body.len()>MAX_MESSAGE_BYTES||m.sequence<=after)
                     ||messages.windows(2).any(|p|p[0].sequence>=p[1].sequence){return Err(StoreError::Integrity);}
-                Ok(OfflineSnapshot::Chat{chat,after,conversations,messages})
+                let project=db.conversation_project(uid,&chat).await?;
+                Ok(OfflineSnapshot::Chat{chat,after,conversations,messages,project})
             }
             OfflineRequest::Library{workspace}=>{
                 let workspaces=db.list_workspaces(uid,None,16).await?;
@@ -146,13 +147,15 @@ mod tests{
         db.bind_local_owner(uid,&owner).await?;
         db.create_workspace(uid,&w).await?;db.create_project(uid,&p,&w).await?;
         db.create_conversation(uid,&c,1).await?;
+        db.bind_conversation_project(uid,&c,&p).await?;
         let id=MessageId::parse("m").map_err(|_|StoreError::Integrity)?;
         db.append_message(uid,&c,&id,MessageRole::User,"actual\nmessage",2).await?;
         db.set_owner_preference(uid,&PreferenceScope::Global,Setting::Theme(Theme::Dark)).await?;
         db.close().await;
-        let OfflineSnapshot::Chat{conversations,messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
+        let OfflineSnapshot::Chat{conversations,messages,project,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(conversations.len(),1);assert_eq!(messages.len(),1);assert_eq!(messages[0].body,"actual\nmessage");
+        assert_eq!(project,Some(ProjectRef{workspace:w.clone(),project:p.clone()}));
         let OfflineSnapshot::Library{projects,..}=review_existing(dir.path(),OfflineRequest::Library{workspace:w.clone()}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(projects[0].id,p);
