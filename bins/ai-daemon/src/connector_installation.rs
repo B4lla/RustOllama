@@ -98,14 +98,40 @@ impl ManifestStage {
     }
 }
 
-struct Clock { last: u64, deadline: u64, blocked: bool }
+struct Clock { last: u64, deadline: u64, blocked: bool, wall: tokio::time::Instant }
 impl Clock {
+    fn new(deadline:u64)->Self{
+        Self{last:0,deadline,blocked:false,wall:tokio::time::Instant::now()+std::time::Duration::from_secs(60)}
+    }
     fn now(&mut self, authority: &mut impl Authority, scope: &Scope, revision: u64) -> Result<u64, Error> {
-        if self.blocked { return Err(Error::Expired); }
+        if self.blocked||tokio::time::Instant::now()>=self.wall {
+            self.blocked=true;return Err(Error::Expired);
+        }
         match authority.current(scope, revision).filter(|n| *n > 0 && *n >= self.last && *n < self.deadline) {
-            Some(n) => { self.last = n; Ok(n) }
+            Some(n) => {
+                if self.last==0{
+                    let budget=self.deadline.checked_sub(n).filter(|v|*v<=60_000).ok_or(Error::Expired)?;
+                    self.wall=self.wall.min(tokio::time::Instant::now()+std::time::Duration::from_millis(budget));
+                }
+                self.last = n;
+                if tokio::time::Instant::now()>=self.wall{self.blocked=true;return Err(Error::Expired);}
+                Ok(n)
+            }
             None => { self.blocked = true; Err(Error::Expired) }
         }
+    }
+    fn narrow(&mut self,deadline:u64,now:u64)->Result<(),Error>{
+        self.deadline=self.deadline.min(deadline);
+        let budget=self.deadline.checked_sub(now).filter(|n|*n>0).ok_or(Error::Expired)?;
+        self.wall=self.wall.min(tokio::time::Instant::now()+std::time::Duration::from_millis(budget));
+        Ok(())
+    }
+    fn until(&self,now:u64)->Result<tokio::time::Instant,Error>{
+        let remaining=self.deadline.checked_sub(now).filter(|n|*n>0).ok_or(Error::Expired)?;
+        let current=tokio::time::Instant::now();
+        let limit=self.wall.min(current+std::time::Duration::from_millis(remaining));
+        if self.blocked||current>=limit{return Err(Error::Expired);}
+        Ok(limit)
     }
 }
 
@@ -115,10 +141,9 @@ pub async fn restore(
     expected: u64, effective: &Effective, deadline: u64, authority: &mut impl Authority,
 ) -> Result<u64, Error> {
     if manager.scope() != scope { return Err(Error::Denied); }
-    let mut time = Clock { last: 0, deadline, blocked: false };
+    let mut time = Clock::new(deadline);
     let now = time.now(authority, scope, effective.revision)?;
-    let remaining = deadline.checked_sub(now).filter(|n| *n <= 60_000).ok_or(Error::Expired)?;
-    let records = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+    let records = tokio::time::timeout_at(time.until(now)?,
         authority.read_remote_installations(scope)).await.map_err(|_| Error::Expired)??;
     let now = time.now(authority, scope, effective.revision)?;
     catalog.restore_remote_installations(scope, expected, manager, records, now, true)
@@ -138,7 +163,7 @@ pub async fn install_saved_custom(
         ||manager.scope()!=scope||scope.conversation.is_none()
         ||!effective.restrictions.filesystem_writes||!effective.restrictions.installation
         ||!effective.restrictions.credential_operations{return Err(Error::Denied);}
-    let mut time=Clock{last:0,deadline,blocked:false};
+    let mut time=Clock::new(deadline);
     let now=time.now(authority,scope,effective.revision)?;
     if deadline.checked_sub(now).is_none_or(|n|n==0||n>60_000){return Err(Error::Expired);}
     let mut nonce=[0;32];
@@ -152,9 +177,11 @@ pub async fn install_saved_custom(
         key.id,key.version,review.entry().endpoint);
     let approval=authority.approve(review.request(),&description,review_deadline)?;
     let now=time.now(authority,scope,effective.revision)?;
+    if now>=review_deadline{return Err(Error::Expired);}
     let revision=catalog.apply_custom_remote(scope,review,&effective.policy,approval,now,true).map_err(Error::Catalog)?;
-    // Separate installation and journal approvals, even after re-review.
-    change_remote(catalog,manager,book,scope,revision,operation,&key,effective,deadline,authority).await
+    // Separate installation and journal approvals, with the original
+    // monotonic operation deadline retained across the re-review.
+    change_remote_inner(catalog,manager,book,scope,revision,operation,&key,effective,time,authority).await
 }
 
 /// For install/update/rollback/remove: two independent exact approvals
@@ -165,6 +192,13 @@ pub async fn change_remote(
     scope: &Scope, expected: u64, operation: Operation, key: &Key,
     effective: &Effective, deadline: u64, authority: &mut impl Authority,
 ) -> Result<u64, Error> {
+    change_remote_inner(catalog,manager,book,scope,expected,operation,key,effective,Clock::new(deadline),authority).await
+}
+async fn change_remote_inner(
+    catalog:&mut Catalog,manager:&mut ConnectorManager,book:&mut Book,
+    scope:&Scope,expected:u64,operation:Operation,key:&Key,
+    effective:&Effective,mut time:Clock,authority:&mut impl Authority,
+)->Result<u64,Error>{
     if manager.scope() != scope || scope.conversation.is_none() ||
         !effective.restrictions.credential_operations ||
         match operation {
@@ -172,13 +206,9 @@ pub async fn change_remote(
             _ => !effective.restrictions.installation,
         }
     { return Err(Error::Denied); }
-    let mut time = Clock { last: 0, deadline, blocked: false };
     let now = time.now(authority, scope, effective.revision)?;
-    if deadline.checked_sub(now).is_none_or(|n| n == 0 || n > 60_000) {
-        return Err(Error::Expired);
-    }
-    let deadline=if operation==Operation::Remove{deadline}else{deadline.min(catalog.expires_ms())};
-    time.deadline=deadline;
+    let deadline=if operation==Operation::Remove{time.deadline}else{time.deadline.min(catalog.expires_ms())};
+    time.narrow(deadline,now)?;
     let change = catalog.prepare_fresh(scope, expected, operation, key, now)
         .map_err(Error::Catalog)?;
     if change.entry().is_some_and(|e| e.channel != catalog::Channel::RemoteHttp) {
@@ -190,8 +220,7 @@ pub async fn change_remote(
         catalog::remote_manifest::bytes(entry).map_err(Error::Catalog)?;
     }
     let now = time.now(authority, scope, effective.revision)?;
-    let remaining = deadline.checked_sub(now).ok_or(Error::Expired)?;
-    let prepared = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+    let prepared = tokio::time::timeout_at(time.until(now)?,
         authority.prepare(scope, &change)).await.map_err(|_| Error::Expired)??;
     let now = time.now(authority, scope, effective.revision)?;
     let plan = Plan::prepare(scope, &change, prepared.head, prepared.rollback,
@@ -208,8 +237,8 @@ pub async fn change_remote(
     }
     let approval = authority.approve(change.request(), &description, deadline)?;
     let deadline=deadline.min(approval.expires_ms());
-    time.deadline=deadline;
     let now = time.now(authority, scope, effective.revision)?;
+    time.narrow(deadline,now)?;
     let authorized = catalog.authorize_remote(scope, change, manager, policy, approval, now, deadline)
         .map_err(Error::Catalog)?;
     let request = journal::journal_request(scope, &plan).map_err(Error::Journal)?;
@@ -223,8 +252,8 @@ pub async fn change_remote(
     );
     let approval = authority.approve(&request, &description, deadline)?;
     let deadline=deadline.min(approval.expires_ms());
-    time.deadline=deadline;
     let now = time.now(authority, scope, effective.revision)?;
+    time.narrow(deadline,now)?;
     // Revalidate the exact catalog/manager state again before durable dispatch.
     catalog.check_authorized_remote(scope, &authorized, manager, now).map_err(Error::Catalog)?;
     plan.authorize_commit(scope, policy, approval, now).map_err(Error::Journal)?;
@@ -232,8 +261,7 @@ pub async fn change_remote(
     // verify actual readback and revalidate the fence before activation.
     if let Some(stage) = ManifestStage::from_plan(&plan)? {
         let now = time.now(authority, scope, effective.revision)?;
-        let remaining = deadline.checked_sub(now).ok_or(Error::Expired)?;
-        let raw = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+        let raw = tokio::time::timeout_at(time.until(now)?,
             authority.stage_manifest(scope, &stage, now, deadline))
             .await.map_err(|_| Error::ReconciliationRequired)??;
         stage.check_readback(&raw)?;
@@ -243,8 +271,7 @@ pub async fn change_remote(
     book.invalidate_connector(manager, &key.id, now, true).map_err(|_| Error::Denied)?;
     let result = async {
         let now = time.now(authority, scope, effective.revision)?;
-        let remaining = deadline.checked_sub(now).ok_or(Error::Expired)?;
-        let committed = tokio::time::timeout(std::time::Duration::from_millis(remaining),
+        let committed = tokio::time::timeout_at(time.until(now)?,
             authority.commit(scope, &plan, now, deadline))
             .await.map_err(|_| Error::ReconciliationRequired)??;
         let now = time.now(authority, scope, effective.revision)?;
@@ -518,5 +545,22 @@ mod manifest_stage_tests {
         assert!(stage.check_readback(&changed).is_err());
         assert!(stage.check_readback(&[]).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod installation_clock_tests{
+    use super::*;
+    #[test]
+    fn shorter_review_never_extends_monotonic_budget(){
+        let mut clock=Clock::new(1000);
+        let original=clock.wall;
+        assert!(clock.narrow(900,100).is_ok());
+        let narrowed=clock.wall;
+        assert!(narrowed<=original);
+        assert!(clock.narrow(999,101).is_ok());
+        assert_eq!(clock.deadline,900);
+        assert!(clock.wall<=narrowed);
+        assert!(clock.narrow(101,101).is_err());
     }
 }
