@@ -41,8 +41,12 @@ fn key(owner: &OwnerId, account: &OsString) -> Result<AccountKey, io::Error> {
 fn valid(command: &str, rest: &[OsString]) -> bool {
     match (command, rest) {
         ("lab-claude-profile-list" | "lab-claude-profile-staging" | "lab-claude-profile-external-review", []) => true,
-        ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&mode.to_str().and_then(external::Mode::parse).is_some(),
-        ("lab-claude-profile-run-external",[_,_,_,mode,hash,flag])=>flag=="--confirm-unmanaged"&&mode.to_str().and_then(external::Mode::parse).is_some()&&valid_hash(hash),
+        ("lab-claude-profile-launch-preview",[_,exe,workspace,mode,flag])=>flag=="--confirm"
+            &&Path::new(exe).is_absolute()
+            &&mode.to_str().and_then(external::Mode::parse).is_some_and(|m|m.accepts_workspace(Path::new(workspace))),
+        ("lab-claude-profile-run-external",[_,exe,workspace,mode,hash,flag])=>flag=="--confirm-unmanaged"
+            &&Path::new(exe).is_absolute()&&mode.to_str().and_then(external::Mode::parse)
+                .is_some_and(|m|m.accepts_workspace(Path::new(workspace)))&&valid_hash(hash),
         ("lab-claude-profile-external-release",[token,flag])=>flag=="--confirm-no-processes"&&valid_hash(token),
         ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect", [_, _]) => true,
