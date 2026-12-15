@@ -254,6 +254,18 @@ impl<B: BoundaryObserver> VaultGitSupervisor
     }
 }
 impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>> {
+    /// Acquire before redeem/launch. The authenticated daemon retains
+    /// the returned guard outside the replaceable service. No recovery
+    /// by reopening a path and pretending it was continuously owned.
+    pub fn retain_restart_custody(&self, grant:&Grant)
+        -> Result<super::restart::Custody,Error>{
+        let target=self.target.as_ref().ok_or(Error::Configuration)?;
+        let graph=&self.verifier.attestor;
+        let cleanup=graph.cleanup_ref();
+        cleanup.https_preflight(grant,&target.access,target.staging,&target.review.cwd)?;
+        super::restart::Custody::pin(&cleanup.lease,&target.review.group,graph.probe_group()?)
+    }
+
     pub async fn start_vault_read<S:OsStore>(
         self, service:Arc<Mutex<Service<S>>>,clock:&impl Clock,grant:Grant,peer:Node,
         live:&Live,repo:&Repository,request:&Request,host:&HostObservation,
@@ -267,6 +279,15 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
             &target.access,target.staging,&target.review.cwd)?;
         self.verifier.attestor.cleanup_ref().https_preflight(&grant, &target.access,
             target.staging, &target.review.cwd)?;
+        // Reject shared/ancestor probe groups even when the caller
+        // chooses not to retain a restart guard.
+        let execution=crate::credential_broker::local_process::linux_tree::EmptyGroupWitness::pin(
+            &target.review.group).map_err(|_|Error::Configuration)?;
+        let probe=crate::credential_broker::local_process::linux_tree::EmptyGroupWitness::pin(
+            self.verifier.attestor.probe_group()?).map_err(|_|Error::Configuration)?;
+        if !execution.distinct(&probe).map_err(|_|Error::Configuration)? {
+            return Err(Error::Configuration);
+        }
         RegisteredRun::start_vault_git(service,clock,grant,peer,live,repo,request,host,self).await
     }
 }

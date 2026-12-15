@@ -5,7 +5,8 @@
 //! Reboot, changed mount, missing custody or ambiguous aliases fail closed.
 use super::{Lease, Artifact, Error, private_dir, private_file, directory,
     still_directory, tmpfs, absent, same, list, check_time, BUDGET};
-use crate::credential_broker::{Operation, recovery::{Effect,LinuxGitInventory}};
+use crate::credential_broker::{Access, Grant, Operation, recovery::{Effect,LinuxGitInventory},
+    local_process::linux_tree::EmptyGroupWitness};
 use std::{fs::{self, File}, io::Read, os::unix::fs::MetadataExt,
     path::Path, ffi::OsString, time::{Duration,Instant}};
 
@@ -59,6 +60,129 @@ fn matches(e:&Evidence,effect:&Effect,inventory:&LinuxGitInventory)->bool{
         && e.missing_originals_have_no_links_or_handles
         && e.all_writers_and_helpers_stopped && e.no_external_credential_copies
         && e.no_pending_external_effects
+}
+
+/// Retained by the principal daemon BEFORE launching Git, not reopened
+/// from the checkpoint after the original daemon has died. The caller
+/// keeps this guard outside the replaceable broker/service instance.
+/// Original fds are never read. Keep exclusive mount/UID policy in force.
+pub struct Custody {
+    inventory: LinuxGitInventory,
+    grant: Grant,
+    access: Access,
+    directory: File,
+    credential: Option<File>,
+    marker: Option<File>,
+    execution: EmptyGroupWitness,
+    probe: EmptyGroupWitness,
+}
+
+impl Custody {
+    pub(super) fn pin(lease: &Lease, execution: &Path, probe: &Path) -> Result<Self,Error> {
+        let inventory = capture(lease)?;
+        let execution = EmptyGroupWitness::pin(execution).map_err(|_|Error::Recovery)?;
+        let probe = EmptyGroupWitness::pin(probe).map_err(|_|Error::Recovery)?;
+        if !execution.distinct(&probe).map_err(|_|Error::Recovery)? { return Err(Error::Configuration); }
+        let clone = |kind| lease.files.get(&kind).ok_or(Error::Recovery)?
+            .file.try_clone().map_err(|_|Error::Recovery);
+        Ok(Self {
+            inventory, grant: lease.grant, access: lease.access.clone(),
+            directory: lease.directory.try_clone().map_err(|_|Error::Recovery)?,
+            credential: Some(clone(Artifact::Credential)?),
+            marker: Some(clone(Artifact::SessionMarker)?),
+            execution, probe,
+        })
+    }
+
+    pub fn inventory(&self) -> &LinuxGitInventory { &self.inventory }
+
+    fn exact(&self,effect:&Effect,inventory:&LinuxGitInventory)->bool {
+        self.inventory==*inventory && effect.git_inventory.as_ref()==Some(inventory)
+            && effect.epoch==self.grant.broker_epoch && effect.grant_id==self.grant.id
+            && effect.node==self.access.node.id && effect.job==self.access.job.id
+            && effect.locator==self.access.credential.id
+            && effect.generation==self.access.credential.generation
+            && effect.account==self.access.credential.account
+            && effect.service==crate::credential_broker::Service::Git && effect.vault_use
+    }
+
+    fn check(&mut self,effect:&Effect,inventory:&LinuxGitInventory)->Result<(),Error>{
+        if !self.exact(effect,inventory){return Err(Error::Recovery);}
+        root_check(inventory,&self.directory,Instant::now()+BUDGET)?;
+        self.execution.require_empty().map_err(|_|Error::Recovery)?;
+        self.probe.require_empty().map_err(|_|Error::Recovery)?;
+        // An absent pathname must refer to an unlinked, empty original
+        // inode. If it has vanished but remains readable, fail closed.
+        // On success drop our own handles to those absent originals.
+        for (kind,ino,slot) in [
+            (Artifact::Credential,inventory.credential_inode,&mut self.credential),
+            (Artifact::SessionMarker,inventory.marker_inode,&mut self.marker),
+        ] {
+            let path=Path::new(&inventory.root).join(kind.name());
+            if absent(&path)? {
+                if let Some(fd)=slot.as_ref(){
+                    let meta=fd.metadata().map_err(|_|Error::Recovery)?;
+                    if meta.ino()!=ino || meta.dev()!=inventory.device || meta.nlink()!=0
+                        || (kind==Artifact::Credential && meta.len()!=0)
+                    {return Err(Error::Recovery);}
+                }
+                *slot=None;
+            } else {
+                let fd=slot.as_ref().ok_or(Error::Recovery)?;
+                let meta=fs::symlink_metadata(&path).map_err(|_|Error::Recovery)?;
+                if meta.ino()!=ino || !private_file(&meta,inventory.uid,inventory.device)
+                    || !same(&meta,&fd.metadata().map_err(|_|Error::Recovery)?)
+                {return Err(Error::Recovery);}
+            }
+        }
+        Ok(())
+    }
+
+    /// A concrete local observer for a retained service restart. It
+    /// independently verifies the two original process groups and inode
+    /// custody; still needs evidence of external effects, namespace/UID
+    /// exclusivity, and copies/handles outside these retained fds.
+    pub fn observer<'a,B: Boundary>(&'a mut self,boundary:&'a mut B)->RetainedObserver<'a,B>{
+        RetainedObserver { custody:self,boundary }
+    }
+}
+
+/// External fence observation must not be a worker-supplied claim.
+/// No new network operation, credential read or replay during recovery.
+pub struct BoundaryEvidence {
+    pub effect: Effect,
+    pub inventory: LinuxGitInventory,
+    pub exclusive_mount_and_uid_retained: bool,
+    pub no_other_links_or_handles: bool,
+    pub all_external_helpers_stopped: bool,
+    pub no_external_credential_copies: bool,
+    pub no_pending_external_effects: bool,
+}
+pub trait Boundary {
+    fn observe<'a>(&'a mut self,effect:&'a Effect,inventory:&'a LinuxGitInventory)
+        -> impl std::future::Future<Output=Result<BoundaryEvidence,Error>> + 'a;
+}
+pub struct RetainedObserver<'a,B> {
+    custody: &'a mut Custody,
+    boundary: &'a mut B,
+}
+impl<B:Boundary> Observer for RetainedObserver<'_,B> {
+    async fn observe<'a>(&'a mut self,effect:&'a Effect,inventory:&'a LinuxGitInventory)
+        -> Result<Evidence,Error>{
+        self.custody.check(effect,inventory)?;
+        let proof=self.boundary.observe(effect,inventory).await?;
+        if proof.effect!=*effect || proof.inventory!=*inventory
+            || !proof.exclusive_mount_and_uid_retained || !proof.no_other_links_or_handles
+            || !proof.all_external_helpers_stopped || !proof.no_external_credential_copies
+            || !proof.no_pending_external_effects
+        {return Err(Error::Recovery);}
+        self.custody.check(effect,inventory)?;
+        Ok(Evidence { effect:effect.clone(), inventory:inventory.clone(),
+            continuous_original_directory_custody:true,
+            missing_originals_have_no_links_or_handles:true,
+            all_writers_and_helpers_stopped:true,
+            no_external_credential_copies:true,no_pending_external_effects:true })
+    }
 }
 
 struct Pinned {
@@ -123,6 +247,19 @@ pub(crate) async fn clear(effect:&Effect,record:&LinuxGitInventory,observer:&mut
         let meta=fs::symlink_metadata(&path).map_err(|_|Error::Recovery)?;
         if !same(&meta,&pinned.file.metadata().map_err(|_|Error::Recovery)?)
             || !private_file(&meta,record.uid,record.device){return Err(Error::Recovery);}
+        // Clear readable credential bytes while the original inode is
+        // still pinned. Do not claim cryptographic erase.
+        if pinned.kind==Artifact::Credential {
+            let output=fs::OpenOptions::new().write(true).open(&path)
+                .map_err(|_|Error::Recovery)?;
+            if !same(&meta,&output.metadata().map_err(|_|Error::Recovery)?) {
+                return Err(Error::Recovery);
+            }
+            output.set_len(0).map_err(|_|Error::Recovery)?;
+            if output.metadata().map_err(|_|Error::Recovery)?.len()!=0 {
+                return Err(Error::Recovery);
+            }
+        }
         fs::remove_file(&path).map_err(|_|Error::Recovery)?;
         if !absent(&path)?||pinned.file.metadata().map_err(|_|Error::Recovery)?.nlink()!=0{
             return Err(Error::Recovery);

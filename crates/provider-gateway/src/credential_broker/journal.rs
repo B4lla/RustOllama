@@ -1587,9 +1587,27 @@ impl DurableBroker {
         vault_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), JournalError> {
+        self.reconcile_recovered_checked(now, evidence, confirmed, effects_resolved,
+            vault_resolved, zero_additional_cost, None).await
+    }
+
+    /// The composed recovery session is the only caller that can supply
+    /// the exact physically cleared inventory. Legacy direct recovery
+    /// must never bypass the additional physical cleanup requirement.
+    pub(super) async fn reconcile_recovered_checked(
+        &mut self,
+        now: u64,
+        evidence: EvidenceId,
+        confirmed: bool,
+        effects_resolved: bool,
+        vault_resolved: bool,
+        zero_additional_cost: bool,
+        cleared_inventory: Option<&super::recovery::LinuxGitInventory>,
+    ) -> Result<(), JournalError> {
         self.healthy()?;
         let h = self.hold.as_ref().ok_or(JournalError::Recovery)?;
         if self.live.is_some()
+            || h.git_inventory.as_ref() != cleared_inventory
             || !confirmed
             || !effects_resolved
             || (h.vault_use && !vault_resolved)

@@ -316,6 +316,10 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
     }
     pub(super) fn cleanup_mut(&mut self) -> &mut C { &mut self.cleanup }
     pub(super) fn cleanup_ref(&self) -> &C { &self.cleanup }
+    pub(super) fn probe_group(&self) -> Result<&Path, Error> {
+        let review = self.review.as_ref().ok_or(Error::Configuration)?;
+        Ok(&review.tree.group)
+    }
 }
 
 #[cfg(test)]

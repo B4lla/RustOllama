@@ -35,9 +35,10 @@ impl LinuxGitInventory {
     pub fn boot_id(&self) -> &str { &self.boot_id }
     pub fn staging(&self) -> Hash { self.staging }
     pub(crate) fn valid(&self) -> bool {
-        let path = std::path::Path::new(&self.root);
-        self.root.len() <= 1024 && path.is_absolute()
-            && self.root.starts_with('/') && !self.root.ends_with('/')
+        // Interpret the persisted Linux path as wire syntax even when
+        // inspecting a checkpoint on Windows. Do not reinterpret it as
+        // a native path or allow cross-platform physical cleanup.
+        self.root.len() <= 1024 && self.root.starts_with('/') && !self.root.ends_with('/')
             && !self.root.contains("//")
             && self.root.split('/').skip(1).all(|p| !p.is_empty() && p != "." && p != "..")
             && self.root.bytes().all(|b| b.is_ascii_alphanumeric()
@@ -279,13 +280,14 @@ impl<B: OsStore> Session<B> {
         }
         if plan.effect.is_some() {
             self.broker
-                .reconcile_recovered(
+                .reconcile_recovered_checked(
                     now,
                     approval.evidence,
                     true,
                     true,
                     true,
                     approval.zero_additional_cost,
+                    cleared_inventory.as_ref(),
                 )
                 .await?;
         }

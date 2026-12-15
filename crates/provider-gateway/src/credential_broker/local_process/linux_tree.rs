@@ -187,6 +187,47 @@ impl Review {
     }
 }
 
+/// Read-only observation of the original dedicated cgroup. Retaining
+/// these handles across a service restart prevents silently adopting a
+/// replacement group. Does not kill, move processes, or confer ownership.
+pub(crate) struct EmptyGroupWitness {
+    path: PathBuf,
+    directory: File,
+    events: File,
+    procs: File,
+}
+impl EmptyGroupWitness {
+    pub(crate) fn pin(path: &Path) -> io::Result<Self> {
+        let mut witness = Self {
+            path: path.to_owned(),
+            directory: checked_group(path)?,
+            events: checked_file(&path.join("cgroup.events"), false)?,
+            procs: checked_file(&path.join("cgroup.procs"), false)?,
+        };
+        witness.require_empty()?;
+        Ok(witness)
+    }
+    pub(crate) fn distinct(&self, other: &Self) -> io::Result<bool> {
+        let a = self.directory.metadata()?;
+        let b = other.directory.metadata()?;
+        Ok((a.dev(),a.ino()) != (b.dev(),b.ino())
+            && !self.path.starts_with(&other.path)
+            && !other.path.starts_with(&self.path))
+    }
+    pub(crate) fn require_empty(&mut self) -> io::Result<()> {
+        same(&self.path,&self.directory,true)?;
+        same(&self.path.join("cgroup.events"),&self.events,false)?;
+        same(&self.path.join("cgroup.procs"),&self.procs,false)?;
+        if population(&read(&mut self.events)?)? || !members(&read(&mut self.procs)?)?.is_empty() {
+            return Err(invalid());
+        }
+        // Check the hierarchy twice, under the retained exclusive
+        // host review. Empty alone does not prevent a later migration.
+        if population(&read(&mut self.events)?)? { return Err(invalid()); }
+        same(&self.path,&self.directory,true)
+    }
+}
+
 struct Group {
     path: PathBuf,
     directory: File,

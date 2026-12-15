@@ -129,6 +129,34 @@ pub enum Started<B> {
     Recovery(recovery::Session<LeasedStore<B>>),
 }
 
+impl<B:OsStore> Started<B> {
+    /// Local management can inspect the anchored pending recovery without
+    /// enabling the service or relinquishing the canonical writer lease.
+    pub async fn recovery_plan(&self) -> Result<Option<recovery::Plan>,Error>{
+        match self {
+            Self::Suspended(_) => Ok(None),
+            Self::Recovery(session) => session.plan().await.map(Some).map_err(Error::Recovery),
+        }
+    }
+
+    /// Compose retained Git custody with startup recovery; on success
+    /// return the same leased store in a suspended service. This is not
+    /// a way to recreate custody after the owning daemon has exited.
+    #[cfg(target_os="linux")]
+    pub async fn reconcile_retained_git(
+        self, clock:&impl host::Clock, approval:recovery::Approval,
+        custody:&mut host::contained_git::staging::cleanup::restart::Custody,
+        boundary:&mut impl host::contained_git::staging::cleanup::restart::Boundary,
+    ) -> Result<Self,Error>{
+        let Self::Recovery(session)=self else {return Err(Error::Invalid);};
+        let now=clock.now_ms().map_err(Error::Host)?;
+        let mut observer=custody.observer(boundary);
+        let service=session.reconcile_git_inventory(now,approval,&mut observer)
+            .await.map_err(Error::Recovery)?;
+        Ok(Self::Suspended(service))
+    }
+}
+
 pub struct Configuration {
     pool: SqlitePool,
     owner: OwnerId,
