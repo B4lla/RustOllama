@@ -1,0 +1,123 @@
+//! Observe an actual Windows security descriptor via GetSecurityInfo on
+//! the opened object. Strict opt-in policy; never rewrite existing ACLs.
+//! No path-name/user-name assertion, elevation or unsafe in this workspace.
+use super::{Error,OwnerId,canonical,principal::Principal};
+use std::{fs::{self,OpenOptions},os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},path::Path};
+use windows_permissions::{LocalBox,SecurityDescriptor,Sid,
+    constants::{AceType,SecurityInformation,SeObjectType},wrappers::{
+        ConvertSecurityDescriptorToStringSecurityDescriptor,GetSecurityInfo}};
+
+const READ_CONTROL:u32=0x0002_0000;
+const READ_ATTRIBUTES:u32=0x80;
+const REPARSE:u32=0x400;
+const OPEN_REPARSE_POINT:u32=0x0020_0000;
+const BACKUP_SEMANTICS:u32=0x0200_0000;
+const MAX_ACES:u32=32;
+
+fn validate(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Result<(),Error>{
+    if sd.owner()!=Some(user){return Err(Error::Identity);}
+    let acl=sd.dacl().ok_or(Error::Path)?;
+    if acl.len()==0||acl.len()>MAX_ACES{return Err(Error::Path);}
+    let sddl=ConvertSecurityDescriptorToStringSecurityDescriptor(sd,SecurityInformation::Dacl)
+        .map_err(|_|Error::Path)?;
+    let sddl=sddl.to_str().ok_or(Error::Path)?;
+    let flags=sddl.strip_prefix("D:").and_then(|s|s.split_once('(')).map(|(f,_)|f)
+        .ok_or(Error::Path)?;
+    if protected&&!matches!(flags,"P"|"PAI"|"PAR"|"PARAI"|"PAIAR"){return Err(Error::Path);}
+    let system:LocalBox<Sid>="S-1-5-18".parse().map_err(|_|Error::Path)?;
+    let mut usable_owner=false;
+    for index in 0..acl.len(){
+        let ace=acl.get_ace(index).ok_or(Error::Path)?;
+        // Reject unknown/conditional/object/deny ACEs, all foreign trustees
+        // and inherited entries in protected roots or named pipes.
+        if ace.ace_type()!=AceType::ACCESS_ALLOWED_ACE_TYPE{return Err(Error::Path);}
+        let sid=ace.sid().ok_or(Error::Path)?;
+        if sid!=user&&sid!=system.as_ref(){return Err(Error::Path);}
+        let f=ace.flags().bits();
+        if f&!0x1f!=0||(protected&&f&0x10!=0)||(pipe&&f!=0){return Err(Error::Path);}
+        if ace.mask().bits()==0{return Err(Error::Path);}
+        // At least one real grant to the selected user, not inherit-only.
+        if sid==user&&f&0x08==0{usable_owner=true;}
+    }
+    if !usable_owner{return Err(Error::Path);}
+    Ok(())
+}
+fn check_handle<H:AsRawHandle>(principal:&Principal,handle:&H,protected:bool,pipe:bool)->Result<(),Error>{
+    principal.recheck()?;
+    let user:LocalBox<Sid>=principal.sid().parse().map_err(|_|Error::Identity)?;
+    let sd=GetSecurityInfo(handle,SeObjectType::SE_FILE_OBJECT,SecurityInformation::Owner|SecurityInformation::Dacl)
+        .map_err(|_|Error::Path)?;
+    validate(&sd,user.as_ref(),protected,pipe)?;
+    principal.recheck()
+}
+pub fn check_pipe<H:AsRawHandle>(principal:&Principal,pipe:&H)->Result<(),Error>{
+    check_handle(principal,pipe,true,true)
+}
+fn check_path(principal:&Principal,path:&Path,directory:bool,protected:bool)->Result<(),Error>{
+    canonical(path,!directory)?;
+    let mut opts=OpenOptions::new();
+    opts.access_mode(READ_CONTROL|READ_ATTRIBUTES).share_mode(0x1|0x2)
+        .custom_flags(OPEN_REPARSE_POINT|if directory{BACKUP_SEMANTICS}else{0});
+    let handle=opts.open(path).map_err(|_|Error::Path)?;
+    let meta=handle.metadata().map_err(|_|Error::Path)?;
+    if meta.is_dir()!=directory||(!directory&&!meta.is_file())||meta.file_attributes()&REPARSE!=0{
+        return Err(Error::Path);
+    }
+    check_handle(principal,&handle,protected,false)?;
+    // No-delete handle remains held for both samples. Canonicalization also
+    // refuses redirected ancestors; this is not protection from malicious
+    // same-owner ACL changes after the handle closes.
+    canonical(path,!directory)?;
+    check_handle(principal,&handle,protected,false)
+}
+pub fn check_private_directory(owner:&OwnerId,path:&Path)->Result<(),Error>{
+    let principal=Principal::current()?;
+    if principal.owner()!=owner{return Err(Error::Identity);}
+    check_path(&principal,path,true,true)
+}
+pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
+    check_path(principal,root,true,true)?;
+    // Only the known local control metadata. Never read credentials,
+    // enumerate home contents, or follow a reparse point.
+    for name in ["claude-manual.lock","claude-manual.pending","claude-manual.lifecycle",
+        "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending",
+        "instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm"]{
+        let path=root.join(name);
+        match fs::symlink_metadata(&path){
+            Ok(m) if m.is_file()&&m.file_attributes()&REPARSE==0=>check_path(principal,&path,false,false)?,
+            Ok(_)=>return Err(Error::Path),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>return Err(Error::Io),
+        }
+    }
+    check_path(principal,root,true,true)
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests{
+    use super::*;
+    const USER:&str="S-1-5-21-1-2-3-1001";
+    fn policy(sddl:&str,protected:bool,pipe:bool)->Result<(),Error>{
+        let sd:LocalBox<SecurityDescriptor>=sddl.parse().unwrap();
+        let user:LocalBox<Sid>=USER.parse().unwrap();
+        validate(&sd,user.as_ref(),protected,pipe)
+    }
+    #[test]
+    fn protected_exact_owner_and_system_allowed(){
+        assert!(policy(&format!("O:{USER}D:P(A;OICI;FA;;;{USER})(A;OICI;FA;;;SY)"),true,false).is_ok());
+        assert!(policy(&format!("O:{USER}D:P(A;;GA;;;{USER})"),true,true).is_ok());
+    }
+    #[test]
+    fn foreign_owner_world_admin_inherited_or_empty_rejected(){
+        for s in [
+            format!("O:SYD:P(A;;GA;;;{USER})"),
+            format!("O:{USER}D:P(A;;GA;;;{USER})(A;;GR;;;WD)"),
+            format!("O:{USER}D:P(A;;GA;;;{USER})(A;;GA;;;BA)"),
+            format!("O:{USER}D:(A;;GA;;;{USER})"),
+            format!("O:{USER}D:P"),
+            format!("O:{USER}D:P(A;ID;GA;;;{USER})"),
+            format!("O:{USER}D:P(D;;GA;;;WD)(A;;GA;;;{USER})"),
+        ]{assert!(policy(&s,true,false).is_err(),"{s}");}
+        assert!(policy(&format!("O:{USER}D:P(A;OI;GA;;;{USER})"),true,true).is_err());
+    }
+}

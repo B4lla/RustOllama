@@ -3,7 +3,7 @@
 //! product activation requires an independent concrete SID/DACL verifier.
 use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::principal::{Principal as NativePrincipal,PeerPin}};
+    native::catalog::windows::{acl,principal::{Principal as NativePrincipal,PeerPin}}};
 use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
 use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
 
@@ -72,7 +72,10 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         if native.owner()!=super::super::current_binding(&self.worker.control).owner(){
             return Err(Error::Security);
         }
-        check_shape(&pipe)?;self.security.verify_listener(&pipe)?;
+        check_shape(&pipe)?;
+        acl::check_pipe(&native,&pipe).map_err(|_|Error::Security)?;
+        self.security.verify_listener(&pipe)?;
+        acl::check_pipe(&native,&pipe).map_err(|_|Error::Security)?;
         native.recheck().map_err(|_|Error::Security)?;
         if let Some(old)=&self.native{old.recheck().map_err(|_|Error::Security)?;}
         self.native=Some(native);
@@ -95,10 +98,12 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         if native.owner()!=&peer.connection.principal.owner{return Err(Error::Security);}
         let process=peer.stream.client.process();
         peer.stream.client.require_alive(None).map_err(|_|Error::Security)?;
+        acl::check_pipe(native,&peer.stream.pipe).map_err(|_|Error::Security)?;
         self.security.revalidate(&peer.stream.pipe,&peer.connection.principal)?;
         if self.security.client_process(&peer.stream.pipe,&peer.connection.principal)?!=*process{
             return Err(Error::Security);
         }
+        acl::check_pipe(native,&peer.stream.pipe).map_err(|_|Error::Security)?;
         native.recheck_peer(&peer.stream.token).map_err(|_|Error::Security)?;
         peer.stream.client.require_alive(None).map_err(|_|Error::Security)
     }
@@ -142,6 +147,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.security.verify_listener(&pipe)?;
         let principal=self.security.admit(&pipe)?;
         let native=self.native.as_ref().ok_or(Error::Security)?;
+        acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;
         if native.owner()!=&principal.owner{return Err(Error::Security);}
         let process=self.security.client_process(&pipe,&principal)?;
         let client=WindowsRetained::open(&process,None).map_err(|_|Error::Security)?;
@@ -152,6 +158,7 @@ impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
         self.security.revalidate(&pipe,&principal)?;
         if self.security.client_process(&pipe,&principal)?!=process{return Err(Error::Security);}
         native.recheck_peer(&token).map_err(|_|Error::Security)?;
+        acl::check_pipe(native,&pipe).map_err(|_|Error::Security)?;
         self.worker.attach(Stream{pipe,client,token},principal).map_err(Error::Worker)?;
         Ok(progress)
     }

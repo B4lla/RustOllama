@@ -70,6 +70,8 @@ impl Principal{
     }
     pub fn owner(&self)->&OwnerId{&self.owner}
     pub fn session(&self)->u32{self.token.session}
+    #[cfg(feature="claude-windows-acl-lab")]
+    pub(super) fn sid(&self)->&str{&self.token.sid}
     pub fn recheck(&self)->Result<(),Error>{
         if process_token()?!=self.token{return Err(Error::Identity);}
         Ok(())

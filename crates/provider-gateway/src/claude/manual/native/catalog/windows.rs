@@ -6,6 +6,8 @@ use super::{AccountKey,AccountId,Catalog,Error,ExternalReview,Journal,OwnerId,Pr
 use super::super::{binary_sha256,status};
 #[cfg(feature="claude-windows-principal-lab")]
 pub mod principal;
+#[cfg(feature="claude-windows-acl-lab")]
+pub mod acl;
 use sha2::{Digest,Sha256};
 use std::{ffi::OsString,io::{self,IsTerminal},path::{Path,PathBuf},process::{Command,ExitStatus}};
 
@@ -72,7 +74,11 @@ fn store<A:Access>(access:&mut A,root:&Path,owner:&OwnerId)->Result<(),Error>{
     let before=principal::Principal::current()?;
     #[cfg(feature="claude-windows-principal-lab")]
     if before.owner()!=owner{return Err(Error::Identity);}
+    #[cfg(feature="claude-windows-acl-lab")]
+    acl::check_store(&before,root)?;
     access.store(root,owner)?;
+    #[cfg(feature="claude-windows-acl-lab")]
+    acl::check_store(&before,root)?;
     if access.owner()?!=*owner{return Err(Error::Identity);}
     #[cfg(feature="claude-windows-principal-lab")]
     before.recheck()?;
@@ -81,7 +87,11 @@ fn store<A:Access>(access:&mut A,root:&Path,owner:&OwnerId)->Result<(),Error>{
 fn private<A:Access>(access:&mut A,p:&Profile,owner:&OwnerId)->Result<(),Error>{
     p.check()?;
     for path in [&p.home,&p.config,&p.temp]{
+        #[cfg(feature="claude-windows-acl-lab")]
+        acl::check_private_directory(owner,path)?;
         access.private_directory(path,owner)?;
+        #[cfg(feature="claude-windows-acl-lab")]
+        acl::check_private_directory(owner,path)?;
     }
     p.check()?;
     Ok(())
@@ -205,7 +215,11 @@ impl<A:Access> WindowsCatalog<A>{
             [&roaming,&local].iter().any(|a|overlap(a,&p.config)||overlap(a,&p.temp)){
             return Err(Error::Path);
         }
-        for path in [&roaming,&local]{self.access.private_directory(path,&self.catalog.owner)?;}
+        for path in [&roaming,&local]{
+            #[cfg(feature="claude-windows-acl-lab")]
+            acl::check_private_directory(&self.catalog.owner,path)?;
+            self.access.private_directory(path,&self.catalog.owner)?;
+        }
         let path=std::env::join_paths([&system32,&system_root]).map_err(|_|Error::Path)?;
         let mut env=vec![
             ("SystemRoot",system_root.as_os_str().to_owned()),("WINDIR",system_root.as_os_str().to_owned()),
@@ -248,6 +262,8 @@ impl<A:Access> WindowsCatalog<A>{
         private(&mut self.access,&profile,&self.catalog.owner)?;
         for suffix in [["AppData","Roaming"],["AppData","Local"]]{
             let path=canonical(&profile.home.join(suffix[0]).join(suffix[1]),false)?;
+            #[cfg(feature="claude-windows-acl-lab")]
+            acl::check_private_directory(&self.catalog.owner,&path)?;
             self.access.private_directory(&path,&self.catalog.owner)?;
         }
         let (system_root,_,_,git_bash)=runtime_paths(&review.runtime)?;

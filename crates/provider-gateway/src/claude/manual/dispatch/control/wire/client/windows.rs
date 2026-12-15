@@ -3,7 +3,7 @@
 //! This adapter never opens an arbitrary path or inherits an unverified pipe.
 use super::{Client,ConnectionBinding,Operation,Snapshot,MAX_FRAME};
 use crate::claude::manual::{ProcessRef,os_identity::WindowsRetained,
-    native::catalog::windows::principal::{Principal as NativePrincipal,PeerPin}};
+    native::catalog::windows::{acl,principal::{Principal as NativePrincipal,PeerPin}}};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
@@ -25,7 +25,9 @@ impl<B:Security> Session<B>{
             return Err(Error::Shape);
         }
         self.daemon.require_alive(None).map_err(|_|Error::Peer)?;
+        acl::check_pipe(&self.native,&self.pipe).map_err(|_|Error::Security)?;
         self.security.verify_server(&self.pipe,self.daemon.process())?;
+        acl::check_pipe(&self.native,&self.pipe).map_err(|_|Error::Security)?;
         if self.native.owner()!=self.client.binding().owner(){return Err(Error::Security);}
         self.native.recheck_peer(&self.token).map_err(|_|Error::Security)?;
         self.daemon.require_alive(None).map_err(|_|Error::Peer)
