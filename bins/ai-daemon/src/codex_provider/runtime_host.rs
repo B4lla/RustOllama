@@ -32,7 +32,10 @@ pub enum Mode {
 enum Controller<'a> {
     Active(controls::Endpoint),
     Maintenance(maintenance::Endpoint),
+    #[cfg(feature = "codex-attachment-service")]
+    Attachments(attachments::Endpoint<'a>),
     // Keep lifetime even in the feature-minimal build.
+    #[cfg(not(feature = "codex-attachment-service"))]
     Marker(std::marker::PhantomData<&'a ()>),
 }
 impl Controller<'_> {
@@ -40,6 +43,9 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.high_water(),
             Self::Maintenance(e) => e.high_water(),
+            #[cfg(feature = "codex-attachment-service")]
+            Self::Attachments(e) => e.high_water(),
+            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => u64::MAX,
         }
     }
@@ -47,6 +53,9 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.pending().is_some(),
             Self::Maintenance(e) => e.pending().is_some(),
+            #[cfg(feature = "codex-attachment-service")]
+            Self::Attachments(e) => e.pending().is_some(),
+            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => true,
         }
     }
@@ -54,6 +63,9 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.dispatch(uid, r, now),
             Self::Maintenance(e) => e.dispatch(uid, r, now),
+            #[cfg(feature = "codex-attachment-service")]
+            Self::Attachments(e) => e.dispatch(uid, r, now),
+            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => wire::Reply {
                 version: wire::VERSION,
                 sequence: r.sequence,
@@ -62,6 +74,12 @@ impl Controller<'_> {
             },
         }
     }
+}
+// Discovery can locate an explicitly prepared maintenance offer after
+// terminal publication. It cannot resurrect a consumed plan or ordinary
+// terminal cache. The existing controller still validates UID and expiry.
+fn discoverable(pinned:bool,published:bool,maintenance_offer:bool)->bool{
+    pinned&&(!published||maintenance_offer)
 }
 fn next_revision(high: u64) -> Result<u64, Error> {
     high.checked_add(1)
@@ -120,6 +138,13 @@ impl<'a> HostedRuntime<'a> {
         if !history.same_instance(db){return Err(Error::Scope.into());}
         Ok(history.serve(&self.expected,clock).await?)
     }
+    #[cfg(feature="linux-product-credentials")]
+    pub(crate) fn check_product_instance(&self,db:&Instance)->Result<(),HostError>{
+        if self.closed||self.reconcile||self.history.as_ref().is_none_or(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        Ok(())
+    }
     pub fn reconciliation_required(&self) -> bool {
         self.reconcile
     }
@@ -138,6 +163,11 @@ impl<'a> HostedRuntime<'a> {
         self.worker = Some(worker);
         Ok(())
     }
+    /// A supervisor may close both IPC surfaces before attempting
+    /// physical cleanup; this never publishes a terminal or releases a hold.
+    #[cfg(feature="linux-product-credentials")]
+    pub(crate) fn fence_supervision(&mut self){self.seal();}
+    #[cfg(feature="linux-product-credentials")]
     pub(crate) fn claim_supervision<A:Authority,S:AnchorStore>(
         &mut self,db:&Instance,run:&ActiveRun<'_,A,S>,
     )->Result<(),HostError>{
@@ -164,6 +194,9 @@ impl<'a> HostedRuntime<'a> {
         match &self.controller {
             Controller::Active(_) => Mode::Active,
             Controller::Maintenance(_) => Mode::Maintenance,
+            #[cfg(feature = "codex-attachment-service")]
+            Controller::Attachments(_) => Mode::Attachments,
+            #[cfg(not(feature = "codex-attachment-service"))]
             Controller::Marker(_) => Mode::Active,
         }
     }
@@ -190,6 +223,17 @@ impl<'a> HostedRuntime<'a> {
             None
         }
     }
+    #[cfg(feature = "codex-attachment-service")]
+    pub fn attachments(&mut self) -> Option<&mut attachments::Endpoint<'a>> {
+        if self.closed || self.reconcile {
+            return None;
+        }
+        if let Controller::Attachments(e) = &mut self.controller {
+            Some(e)
+        } else {
+            None
+        }
+    }
     pub async fn enter_maintenance<A: Authority, S: AnchorStore>(
         &mut self,
         db: &Instance,
@@ -210,18 +254,35 @@ impl<'a> HostedRuntime<'a> {
     }
     async fn enter_maintenance_inner<A:Authority,S:AnchorStore>(
         &mut self,db:&Instance,maintenance_run:RunId,run:&mut ActiveRun<'_,A,S>,
-        decoder:&Decoder,nonce:[u8;32],deferred:Option<ai_domain::CorrelationId>,clock:impl FnMut()->u64,
+        decoder:&Decoder,nonce:[u8;32],deferred:Option<ai_domain::CorrelationId>,mut clock:impl FnMut()->u64,
     )->Result<(),HostError>{
+        let consumed=matches!(&self.controller,Controller::Maintenance(e) if !e.has_plan());
         if self.closed
             || self.reconcile
             || !self.published_terminal
-            || self.mode() != Mode::Active
+            || (self.mode()!=Mode::Active&&!consumed)
             || self.controller.pending()
         {
             return Err(Error::Busy.into());
         }
-        if self.worker != Some(run.worker()) {
+        if self.worker != Some(run.worker())
+            ||run.lease().run!=self.expected.run
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
             return Err(Error::Binding.into());
+        }
+        if consumed{
+            let uid=linux::local_uid()?;
+            let now=clock();
+            let route=run.review_retained_route(now,decoder).map_err(Error::from)?;
+            let receipt=db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run)
+                .await.map_err(Error::from)?.ok_or(Error::Binding)?;
+            let at=clock();
+            if at<now||receipt.observed_ms>now
+                ||receipt.checkpoint_after!=route.mapping.checkpoint
+                ||receipt.runtime_generation!=route.retention.segment.generation
+                ||run.review_retained_route(at,decoder).map_err(Error::from)?!=route{
+                return Err(Error::Binding.into());
+            }
         }
         let seed = next_revision(self.controller.high_water())?;
         let next = maintenance::Endpoint::prepare_inner(
@@ -253,6 +314,53 @@ impl<'a> HostedRuntime<'a> {
         self.controller=Controller::Active(controls::Endpoint::new_seeded(self.expected.clone(),at,seed)?);
         Ok(())
     }
+    #[cfg(feature = "codex-attachment-service")]
+    pub fn enter_attachments(
+        &mut self,
+        batch: ai_domain::JobId,
+        plan: attachments::SavedAttachments<'a>,
+        now: u64,
+    ) -> Result<(), HostError> {
+        if self.closed
+            || self.reconcile
+            || self.published_terminal
+            || self.mode() != Mode::Active
+            || self.controller.pending()
+            || plan.expected() != &self.expected
+        {
+            return Err(Error::Binding.into());
+        }
+        let seed = next_revision(self.controller.high_water())?;
+        self.controller =
+            Controller::Attachments(attachments::Endpoint::new(batch, plan, seed, now)?);
+        Ok(())
+    }
+    /// Prepare a single batch from the canonical saved message and real
+    /// F09 prepared fragments. No arbitrary client path or approval is
+    /// accepted by the runtime. The host retains the registry and leases.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_attachment_offer<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        batch:ai_domain::JobId,message:&MessageId,sequence:u64,
+        selected:&[ai_context_engine::attachment_export::codex::Attachment<'a,'_>],
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_read:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        expires_ms:u64,mut clock:impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Active
+            ||self.controller.pending()||self.worker!=Some(run.worker())
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Binding)?;
+        let plan=attachments::prepare(db,uid,&self.expected,run,decoder,message,sequence,selected,
+            registry,resolve_destination,check_read,nonce,expires_ms,&mut clock).await?;
+        self.enter_attachments(batch,plan,clock())
+    }
+
     /// Explicit local transition only, never automatic fallback after an
     /// attachment/compaction failure. An outstanding plan requires explicit
     /// discard. A fresh exact ActiveRun is revalidated before publication.
@@ -277,6 +385,8 @@ impl<'a> HostedRuntime<'a> {
         }
         let has_plan = match &self.controller {
             Controller::Maintenance(e) => e.has_plan(),
+            #[cfg(feature = "codex-attachment-service")]
+            Controller::Attachments(e) => e.has_plan(),
             _ => false,
         };
         if has_plan && !discard_confirmed {
@@ -291,6 +401,117 @@ impl<'a> HostedRuntime<'a> {
         self.published_terminal = false;
         Ok(())
     }
+    /// One bounded poll, canonical check and local exchange in attachment
+    /// mode. Never service the ordinary text controller while a batch
+    /// exists, including during independent terminal confirmation.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    async fn observe_attachments<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        tick:&mut AttachmentTick,clock:&mut impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||self.published_terminal||self.mode()!=Mode::Attachments
+            ||self.worker!=Some(run.worker())||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let uid=linux::local_uid()?;
+        let result=async{
+            self.attachments().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            let mut polled=poll_recorded(db,uid,&self.expected,run,decoder,20,&mut *clock).await?;
+            if tick.evidence.len().saturating_add(polled.evidence.len())>1024{
+                return Err(Error::ReconciliationRequired.into());
+            }
+            tick.evidence.append(&mut polled.evidence);
+            tick.handled|=self.serve_history_once(db,&mut *clock).await?;
+            self.attachments().ok_or(Error::Binding)?.revalidate(db,run,decoder,&mut *clock).await?;
+            tick.handled|=self.serve_one(20,&mut *clock).await?;
+            Ok::<(),HostError>(())
+        }.await;
+        // A failed observation is not permission to downgrade to text.
+        if result.is_err(){self.seal();}
+        result
+    }
+    /// Drive the exclusive attachment offer through a real local human
+    /// review. During review keep polling and allow withdrawal. Send only
+    /// after a fresh canonical check and exact one-use F09 confirmation.
+    /// No implicit text-only fallback, no replay after a partial effect.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_attachments_terminal<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut crate::provider_auth_launcher::Terminal,clock:impl FnMut()->u64,
+    )->Result<AttachmentTick,HostError>{
+        self.drive_attachments_terminal_guarded(db,run,decoder,registry,current,policy,
+            resolve_destination,check_acl,terminal,clock,async ||Ok(())).await
+    }
+    /// Product callers keep their credential broker live throughout the
+    /// human review, including the final observation before native I/O.
+    #[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_attachments_terminal_guarded<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&TextRoute)->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
+        mut gate:impl std::ops::AsyncFnMut()->Result<(),HostError>,
+    )->Result<AttachmentTick,HostError>{
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        let mut tick=AttachmentTick{handled:false,evidence:Vec::new(),ticket:None};
+        self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+        let Some(intent)=self.attachments().and_then(|e|e.pending().cloned()) else{return Ok(tick);};
+        let now=clock();
+        let (description,digest)=self.attachments().ok_or(Error::Binding)?.local_review(&intent,now)?;
+        let remaining=intent.expires_ms().checked_sub(now).ok_or(Error::Binding)?;
+        if remaining==0{return Err(Error::Binding.into());}
+        let challenge=terminal.challenge(&description,Duration::from_millis(remaining.min(30_000)));
+        tokio::pin!(challenge);
+        let mut timer=tokio::time::interval(Duration::from_millis(20));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approved=loop{
+            if clock()>=intent.expires_ms()||self.attachments().and_then(|e|e.pending())!=Some(&intent){break false;}
+            tokio::select!{
+                biased;
+                result=&mut challenge=>break result.unwrap_or(false),
+                _=timer.tick()=>{
+                    if let Err(e)=gate().await{self.seal();return Err(e);}
+                    self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+                },
+            }
+        };
+        if !approved||clock()>=intent.expires_ms()||self.attachments().and_then(|e|e.pending())!=Some(&intent){
+            if let Some(e)=self.attachments(){e.discard_pending(&intent)?;}
+            return Ok(tick);
+        }
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        self.observe_attachments(db,run,decoder,&mut tick,&mut clock).await?;
+        if let Err(e)=gate().await{self.seal();return Err(e);}
+        if self.attachments().and_then(|e|e.pending())!=Some(&intent){return Ok(tick);}
+        let (_,fresh)=self.attachments().ok_or(Error::Binding)?.local_review(&intent,clock())?;
+        if fresh!=digest{return Err(Error::Binding.into());}
+        let mut confirmation=AttachmentApproval{intent:Some(intent.clone()),digest};
+        // Install the uncertainty fence BEFORE the consuming async call.
+        // Keep the existing history only on fully successful send/sample.
+        let history=self.history.take();self.seal();
+        let ticket=match &mut self.controller{
+            Controller::Attachments(e)=>e.execute(&intent,&mut confirmation,db,run,decoder,
+                registry,current,policy,resolve_destination,check_acl,2_000,&mut clock).await?,
+            _=>return Err(Error::Binding.into()),
+        };
+        let seed=next_revision(self.controller.high_water())?;
+        let mut next=controls::Endpoint::new_seeded(self.expected.clone(),clock(),seed)?;
+        next.sample(db,run,decoder,&mut clock).await?;
+        self.pin_worker(run.worker())?;
+        self.controller=Controller::Active(next);self.history=history;self.reconcile=false;
+        tick.ticket=Some(ticket);Ok(tick)
+    }
+
     /// One product-facing active tick on the already admitted and bound
     /// native owner. There is no worker creation or hidden task. A terminal
     /// receipt is not polled again. The caller retains cleanup authority.
@@ -325,7 +546,6 @@ impl<'a> HostedRuntime<'a> {
         // poll_pinned has its own internal bounded read. Do not externally
         // cancel it with a select/timeout; interrupted I/O is uncertain.
         // A terminal receipt can precede the outstanding interrupt acknowledgement.
-        // Drain that exact pending native reply before attempting publication.
         let poll = if terminal && !run.native_reply_pending() {
             None
         } else {
@@ -555,6 +775,8 @@ impl<'a> HostedRuntime<'a> {
         self.pin_worker(run.worker())?;
         Ok(plan)
     }
+    /// Concrete local terminal review of the exact native outcome and
+    /// optional complete assistant content. Derive event sequence from F01
     /// instead of accepting a guessed sequence from the client.
     #[cfg(feature="canonical-provider-host")]
     pub async fn finish_terminal<A:Authority,S:AnchorStore>(
@@ -781,15 +1003,69 @@ impl<'a> HostedRuntime<'a> {
         if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
             return Err(Error::ReconciliationRequired.into());
         }
+        crate::canonical_auth::check_native_broker(broker,&s.account,at).await
+            .map_err(|_|Error::ReconciliationRequired)?;
+        let at=clock();
+        if at>=deadline||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
+            return Err(Error::ReconciliationRequired.into());
+        }
         run.resume(at,next_run.clone(),access,resume,initial.account.clone(),initial.negotiated.clone(),
             frame_limit,decoder,review).map_err(Error::from)?;
         let mut expected=self.expected.clone();expected.run=next_run;
         let mut next=controls::Endpoint::new_seeded(expected.clone(),clock(),seed)?;
         next.sample(db,run,decoder,&mut clock).await?;
+        let at=clock();
+        if at>=deadline{return Err(Error::ReconciliationRequired.into());}
+        crate::canonical_auth::check_native_broker(broker,&s.account,at).await
+            .map_err(|_|Error::ReconciliationRequired)?;
+        if clock()>=deadline{return Err(Error::ReconciliationRequired.into());}
         self.pin_worker(run.worker())?;
         self.controller=Controller::Active(next);self.expected=expected;
         self.history=history;self.published_terminal=false;self.reconcile=false;
         Ok(())
+    }
+
+    /// Bounded local composer service after a terminal has been parked
+    /// or maintenance has completed. No native poll, no provider proposal
+    /// and no automatic continuation. The product owner checks F18 around
+    /// this call; a changed native route seals the endpoint.
+    pub async fn serve_retained_idle<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        mut clock:impl FnMut()->u64,
+    )->Result<bool,HostError>{
+        let consumed=matches!(&self.controller,Controller::Maintenance(e) if !e.has_plan());
+        if self.closed||self.reconcile||!self.published_terminal
+            ||(self.mode()!=Mode::Active&&!consumed)||self.controller.pending()
+            ||self.worker!=Some(run.worker())||run.lease().run!=self.expected.run
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let result=async{
+            let uid=linux::local_uid()?;
+            let now=clock();
+            let route=run.review_retained_route(now,decoder).map_err(Error::from)?;
+            retained_owner_binding(db,uid,&self.expected,&route,now).await?;
+            let receipt=db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run)
+                .await.map_err(Error::from)?;
+            if (consumed&&receipt.is_none())||receipt.as_ref().is_some_and(|r|
+                r.observed_ms>now||r.checkpoint_after!=route.mapping.checkpoint
+                ||r.runtime_generation!=route.retention.segment.generation){
+                return Err(Error::Binding.into());
+            }
+            let at=clock();
+            if at<now||run.review_retained_route(at,decoder).map_err(Error::from)?!=route{
+                return Err(Error::Binding.into());
+            }
+            let handled=self.serve_history_once(db,&mut clock).await?;
+            let after=clock();
+            if after<at||run.review_retained_route(after,decoder).map_err(Error::from)?!=route{
+                return Err(Error::Binding.into());
+            }
+            retained_owner_binding(db,uid,&self.expected,&route,after).await?;
+            Ok::<bool,HostError>(handled)
+        }.await;
+        if result.is_err(){self.seal();}
+        result
     }
 
     /// One bounded retained-plan observation, never a provider turn poll.
@@ -1136,7 +1412,8 @@ impl<'a> HostedRuntime<'a> {
         };
         let controller = &mut self.controller;
         let expected=&self.expected;
-        let discoverable=self.worker.is_some()&&!self.published_terminal;
+        let discoverable=discoverable(self.worker.is_some(),self.published_terminal,
+            matches!(&*controller,Controller::Maintenance(e) if e.has_plan()));
         match tokio::time::timeout(
             Duration::from_millis(20),
             linux::provider_runtime_session(peer, |uid, mut r| {
@@ -1168,6 +1445,37 @@ impl<'a> HostedRuntime<'a> {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Ok(false),
         }
+    }
+}
+
+#[cfg(feature="canonical-provider-host")]
+struct MaintenanceApproval(Option<maintenance::Intent>);
+#[cfg(feature="canonical-provider-host")]
+impl maintenance::Confirmation for MaintenanceApproval{
+    fn confirm(&mut self,intent:&maintenance::Intent,preview:&CompactPreview,now:u64)->bool{
+        self.0.take().as_ref()==Some(intent)&&now<intent.expires_ms()
+            &&now<preview.expires_ms&&preview.session==intent.session().as_str()
+            &&preview.maintenance_run==intent.maintenance_run().as_str()
+    }
+}
+/// Attachment driver result. A ticket is only a native request receipt,
+/// not a completed response. All observed evidence remains bounded.
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+pub struct AttachmentTick{
+    pub handled:bool,
+    pub evidence:Vec<EvidenceId>,
+    pub ticket:Option<Ticket>,
+}
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+struct AttachmentApproval{
+    intent:Option<attachments::BatchIntent>,
+    digest:[u8;32],
+}
+#[cfg(all(feature="codex-attachment-service",feature="canonical-provider-host"))]
+impl attachments::Confirmation for AttachmentApproval{
+    fn confirm(&mut self,intent:&attachments::BatchIntent,plan:&attachments::SavedAttachments<'_>,now:u64)->bool{
+        self.intent.take().as_ref()==Some(intent)&&now<intent.expires_ms()
+            &&now<plan.expires_ms()&&plan.digest()==self.digest
     }
 }
 /// Keep the latest full preview while retaining all newly accepted evidence
@@ -1229,20 +1537,17 @@ pub enum ActiveTick {
     },
     TerminalPublished,
 }
-#[cfg(feature="canonical-provider-host")]
-struct MaintenanceApproval(Option<maintenance::Intent>);
-#[cfg(feature="canonical-provider-host")]
-impl maintenance::Confirmation for MaintenanceApproval{
-    fn confirm(&mut self,intent:&maintenance::Intent,preview:&CompactPreview,now:u64)->bool{
-        self.0.take().as_ref()==Some(intent)&&now<intent.expires_ms()
-            &&now<preview.expires_ms&&preview.session==intent.session().as_str()
-            &&preview.maintenance_run==intent.maintenance_run().as_str()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_only_exposes_live_or_offered_owner(){
+        assert!(!discoverable(false,false,false));
+        assert!(!discoverable(false,true,true));
+        assert!(discoverable(true,false,false));
+        assert!(!discoverable(true,true,false));
+        assert!(discoverable(true,true,true));
+    }
     #[test]
     fn transition_revisions_are_monotonic_and_never_wrap() {
         assert_eq!(next_revision(42).ok(), Some(43));
