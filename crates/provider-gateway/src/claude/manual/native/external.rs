@@ -21,6 +21,13 @@ impl Mode{
             "auth-logout"=>Some(Self::AuthLogout),_=>None,
         }
     }
+    /// Same account/project distinction as the Windows native controller.
+    pub fn requires_workspace(self)->bool{matches!(self,Self::Open|Self::ResumePicker)}
+    /// '-' is the explicit absence of a project, never a relative path.
+    /// Older callers may still supply a real workspace for auth actions.
+    pub fn accepts_workspace(self,path:&Path)->bool{
+        path.is_absolute()||(!self.requires_workspace()&&path==Path::new("-"))
+    }
     fn args(self)->&'static [&'static str]{
         match self{
             Self::Open=>&[],Self::ResumePicker=>&["--resume"],
@@ -51,12 +58,15 @@ fn quote(path:&Path)->Result<String,Error>{
 }
 impl Preview{
     pub(super) fn new(paths:ExternalPaths,exe:&Path,workspace:&Path,mode:Mode)->Result<Self,Error>{
+        if !mode.accepts_workspace(workspace){return Err(Error::Path);}
+        let cwd=if mode.requires_workspace(){workspace}else{paths.home.as_path()};
         let sha256=binary_sha256(exe)?;
         let cmd=format!(
             r#"(cd -- {} && /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin TERM="${{TERM:-xterm}}" HOME={} CLAUDE_CONFIG_DIR={} TMPDIR={} {}{})"#,
-            quote(workspace)?,quote(&paths.home)?,quote(&paths.config)?,quote(&paths.temp)?,quote(exe)?,
+            quote(cwd)?,quote(&paths.home)?,quote(&paths.config)?,quote(&paths.temp)?,quote(exe)?,
             mode.suffix());
-        Ok(Self{command:cmd,sha256,paths,exe:exe.to_owned(),workspace:workspace.to_owned(),mode})
+        let working_directory=cwd.to_owned();
+        Ok(Self{command:cmd,sha256,paths,exe:exe.to_owned(),workspace:working_directory,mode})
     }
     /// Only an explicit foreground operator path may construct this command.
     /// No stdin/stdout redirection, shell, prompt, login options or automatic
@@ -81,6 +91,8 @@ impl Preview{
     }
     /// Private operator output, not a model-facing tool or automatic command.
     pub fn command(&self)->&str{&self.command}
+    pub fn working_directory(&self)->&Path{&self.workspace}
+    pub fn executable(&self)->&Path{&self.exe}
     pub fn sha256_hex(&self)->String{
         self.sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")
     }
@@ -129,6 +141,8 @@ impl PreparedRun{
     }
     pub fn sha256_hex(&self)->String{self.preview.sha256_hex()}
     pub fn mode(&self)->Mode{self.preview.mode}
+    pub fn working_directory(&self)->&Path{self.preview.working_directory()}
+    pub fn executable(&self)->&Path{self.preview.executable()}
     /// Official CLI JSON diagnostic only; not a native login or
     /// authorization proof. Same profile, hash and durable fence as run.
     /// No raw report, email, organization or stderr reaches the caller.
@@ -137,11 +151,13 @@ impl PreparedRun{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
         }
+        self.preview.command_with_args(confirmed_hash,&["auth","status"])
+            .map_err(RunError::Native)?;
+        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
+        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
         let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status"])
             .map_err(RunError::Native)?;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
-        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
         let mut command=tokio::process::Command::from(command);
         command.kill_on_drop(true);
         let mut child=command.spawn().map_err(RunError::Spawn)?;
@@ -251,10 +267,15 @@ mod tests{
             let command=preview.foreground_command(&preview.sha256_hex()).unwrap();
             assert_eq!(command.get_args().collect::<Vec<_>>(),
                 argv.iter().map(|s|std::ffi::OsStr::new(s)).collect::<Vec<_>>());
+            assert_eq!(command.get_current_dir(),Some(base.join("home").as_path()));
+            assert!(mode.accepts_workspace(Path::new("-")));
             assert!(mode.completed(Some(0)));
             assert_eq!(mode.completed(Some(1)),mode==Mode::AuthStatus);
             assert!(!mode.completed(None));
         }
+        assert!(!Mode::Open.accepts_workspace(Path::new("-")));
+        assert!(!Mode::ResumePicker.accepts_workspace(Path::new("-")));
+        assert!(!Mode::AuthLogin.accepts_workspace(Path::new("relative")));
         assert_eq!(Mode::parse("auth-login"),Some(Mode::AuthLogin));
         assert!(Mode::parse("auth-login --console").is_none());
         assert!(Mode::parse("--print").is_none());
