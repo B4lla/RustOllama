@@ -212,6 +212,51 @@ impl ProductCredentials {
         }
     }
 
+    /// Recover only an already-recorded first model run whose native
+    /// reservation never became a held worker. F01's unbound-run check,
+    /// the protected journal and physical slot all still have to agree.
+    /// No new run, implicit retry or reset of an uncertain journal hold.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_existing_first_codex_anchored(
+        &mut self,journal:&mut ProductCodexJournal,pool:&mut Pool,book:&mut Book,
+        authority:&mut impl process::admission::Authority,request:admission::FirstRun,
+        terminal:&mut Terminal,
+    )->Result<ProductReserved,admission::Error>{
+        use admission::Error as E;
+        self.check_codex_anchored(journal).await.map_err(|_|E::Review)?;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let remaining=request.selection.expires_ms.min(request.access.expires_at_ms)
+            .checked_sub(clock()).filter(|v|*v>0).ok_or(E::Review)?;
+        let prompt=format!("Reserve the existing unbound first Codex run {} / account {} epoch {} / session {}. No new canonical run or prompt. An unresolved hold cannot be retried.",
+            request.selection.run.as_str().escape_default(),request.account.id.escape_default(),
+            request.account.epoch,request.session.as_str().escape_default());
+        if !terminal.challenge(&prompt,Duration::from_millis(remaining.min(20_000))).await.map_err(|_|E::Review)?{
+            return Err(E::Review);
+        }
+        self.check_codex_anchored(journal).await.map_err(|_|E::Review)?;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let result=async{
+            let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+            let uid=linux::local_uid().map_err(|_|E::Review)?;
+            let registry=Registry::open(db.as_ref()).await.map_err(|_|E::Review)?;
+            registry.review_existing(&journal.journal,&mut journal.anchor,&request.selection,
+                &request.account,clock()).await.map_err(|_|E::Review)?;
+            let account=request.selection.snapshot.key.clone();
+            let inner=admission::reserve(db,uid,broker,pool,book,&mut journal.journal,
+                &mut journal.anchor,authority,request,clock).await?;
+            Ok(ProductReserved{restored:false,inner,account,instance:Arc::clone(db)})
+        }.await;
+        let checked=self.check_codex_anchored(journal).await.map_err(|_|E::Review);
+        let maintained=self.maintain_once().await.map_err(|_|E::Review);
+        match(result,checked,maintained){
+            (Ok(owner),Ok(()),Ok(()))=>Ok(owner),
+            (Err(e),_,_)|(_,Err(e),_)|(_,_,Err(e))=>{
+                let _=self.suspend().await;
+                Err(e)
+            }
+        }
+    }
+
     /// Cold restart uses the original journal/OS witness and an exact
     /// checkpoint, never a new conversation or implicit prompt.
     #[allow(clippy::too_many_arguments)]
