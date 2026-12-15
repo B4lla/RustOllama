@@ -13,7 +13,7 @@ credential-linux = ["credential-host", "ai-persistence/credential-linux", "ai-pr
 credential-result-host = ["credential-host", "ai-ipc/credential-result-tls", "dep:ai-node-agent", "ai-node-agent/credential-pairing", "dep:sha2", "dep:getrandom"]
 credential-connector-https = ["credential-result-host", "ai-provider-gateway/connector-https"]
 
-credential-mcp-oauth = ["credential-host", "dep:ai-tool-broker", "ai-provider-gateway/connector-mcp-oauth"]
+credential-mcp-oauth = ["credential-host", "dep:ai-tool-broker", "dep:getrandom", "ai-provider-gateway/connector-mcp-oauth"]
 
 [dependencies]
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }

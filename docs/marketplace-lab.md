@@ -156,3 +156,8 @@ mount construye la sesión F10 sobre el mismo Instance/F18, agrupa manifests y m
 ### Reconciliación de dependencias F01 y registro opt-in
 
 Se incorporan los blobs exactos de persistence (migraciones 0013–0044, queries, fuentes y fixtures), daemon, IPC, node-agent y performance necesarios del head #1 6cd2c1bf2c92eff3e93433369243e14f3e7baa36. Se conservan connector_call y connector_dispatch específicos de #13; se registran ambos y se exporta DispatchIdentity. Se registra connector_dispatch_backend en la biblioteca daemon con feature credential-mcp-oauth, sólo Linux como el runtime F01 existente. Se conservan versión raíz y MSRV; se añaden las dependencias TLS ya declaradas por #1. No se crean otra base, migraciones alternativas, listeners ni activación automática. Es una reconciliación de fuentes, no un merge de #1 ni una garantía de compilación. Lockfile, integración restante con el host y verificación siguen pendientes; no se ejecutan migraciones ni validadores.
+
+
+### Entrada de montaje desde el Runtime canónico
+
+Runtime::mount_oauth_mcp conserva el Instance y Service F18 del arranque existente, exige UID de host autenticado, scope sin holds y broker disponible, genera encarnación aleatoria y usa reloj local común. DaemonBackend exige schema 44/WAL, no sólo 0032. LocalOAuthAuthority compara en montaje y antes de reservar el CredentialRef con la selección F18 real (generación exacta y una única credencial vigente de propósito Connector); no admite alternativa ni habilita broker suspendido. La función es in-process opt-in y no un endpoint IPC, requiere aún LocalHost/autoridad de red físicos y flujo de login. Sin compilación ni validaciones.

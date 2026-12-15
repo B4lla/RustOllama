@@ -149,7 +149,9 @@ impl<'a,A:Authority> DaemonBackend<'a,A>{
         let this=Self{instance,runtime,uid,scope:scope.clone(),authority,last:Cell::new(0),
             clock_failed:Cell::new(false),active:None,completed:None};
         let status=this.db(instance.status())?;
-        if status.schema_version<32||!this.clear(&scope)?{return Err(JournalError);}
+        // F01 0032 alone is insufficient: F18 requires the anchored journals
+        // at 0044 as well. Never enable the combined path on a partial schema.
+        if status.schema_version!=44||!status.wal_enabled||!this.clear(&scope)?{return Err(JournalError);}
         F01Journal::new(scope,this)
     }
     fn db<T:Send>(&self,future:impl Future<Output=ai_persistence::Result<T>>+Send)->Result<T>{

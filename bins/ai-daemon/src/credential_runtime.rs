@@ -160,3 +160,43 @@ impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
         Ok(Self::classify(instance, installation, started))
     }
 }
+
+
+// Only this already-authenticated local Runtime can supply both the
+// canonical Instance and its paired F18 Service to the product composition.
+// A suspended/recovery startup is not an implicit authorization to run MCP.
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore+Send> Runtime<B>{
+    pub fn mount_oauth_mcp<H,A>(&self,uid:u32,scope:ai_tool_broker::Scope,
+        run:ai_domain::RunId,host:H,accounts:Vec<crate::connector_dispatch_backend::RemoteAccount<A>>)
+        ->std::result::Result<
+            crate::connector_dispatch_backend::LocalService<'_,startup::LeasedStore<B>,H>,
+            ai_tool_broker::connectors::invocation::dispatcher::JournalError>
+    where H:crate::connector_dispatch_backend::LocalHost,
+        A:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Authority+'static
+    {
+        use ai_tool_broker::connectors::invocation::dispatcher::JournalError;
+        use crate::connector_dispatch_backend::{LocalOAuthAuthority,mount};
+        use ai_provider_gateway::credential_broker::host::Clock;
+        // The caller must be a trusted host with the authenticated UID.
+        // Never call this from an arbitrary IPC payload or async task.
+        if tokio::runtime::Handle::try_current().is_ok(){return Err(JournalError);}
+        let now=host::SystemClock.now_ms().map_err(|_|JournalError)?;
+        let mut epoch=[0;32];
+        getrandom::fill(&mut epoch).map_err(|_|JournalError)?;
+        if epoch==[0;32]{return Err(JournalError);}
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all()
+            .build().map_err(|_|JournalError)?;
+        runtime.block_on(async{
+            if self.instance.local_owner_summary(uid).await.map_err(|_|JournalError)?.is_none()
+                ||!self.instance.connector_dispatch_clear(uid,&scope).await.map_err(|_|JournalError)?{
+                return Err(JournalError);
+            }
+            let service=self.service.lock().await;
+            if !service.available()||service.dispatch_held(){return Err(JournalError);}
+            Ok(())
+        })?;
+        let authority=LocalOAuthAuthority::new(self.instance(),uid,scope,self.service(),host)?;
+        mount(authority,run,epoch,accounts,now)
+    }
+}

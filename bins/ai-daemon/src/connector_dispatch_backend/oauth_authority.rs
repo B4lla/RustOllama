@@ -9,7 +9,7 @@ use ai_provider_gateway::{credential_broker::{Access,CredentialRef,Grant,Live,
     host::{Clock,Error as HostError,Service,McpSettlement},
     mcp_adapter::{McpOperation,TerminalEvidence,oauth::{self,Registered,Observations},
         route::{Slot,Route}}},
-    credential_vault::OsStore};
+    credential_vault::{OsStore,Purpose}};
 use ai_tool_broker::{Scope,connectors::{Binding,invocation::{Output,dispatcher::{
     Intent,JournalError,Permissions,f01::{Projection,Reservation},
     mcp::{Session,SdkSession}}}},toolset::ToolKey,connector_oauth::broker_record::Stage};
@@ -93,6 +93,18 @@ impl<B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'_,B,H>{
             })
         }else{self.runtime.block_on(f).map_err(|_|JournalError)}
     }
+    /// Verify the actual current F18 slot, not just the host's opaque
+    /// reference. Ambiguous active slots, revocation and disabled service
+    /// all deny; no fallback to another credential generation.
+    fn current_credential(&self,account:&ReviewedAccount,now:u64)->Result<()>{
+        let service=&self.service;
+        let key=&account.credential.account;
+        let selected=self.wait(async move{
+            service.lock().await.select_credential(now,key,Purpose::Connector).await
+        })?;
+        if selected!=account.credential{return Err(JournalError);}
+        Ok(())
+    }
     fn account(&self,b:&Binding,now:u64)->Result<&ReviewedAccount>{
         let a=self.accounts.get(&(b.key.connector.clone(),b.key.account.clone())).ok_or(JournalError)?;
         a.check(&self.scope,now)?;
@@ -103,7 +115,7 @@ impl<B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'_,B,H>{
     }
 }
 impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
-    pub fn new(db:&'a Instance,uid:u32,scope:Scope,service:Arc<Mutex<Service<B>>>,host:H)->Result<Self>{
+    pub(crate) fn new(db:&'a Instance,uid:u32,scope:Scope,service:Arc<Mutex<Service<B>>>,host:H)->Result<Self>{
         if Handle::try_current().is_ok()||scope.project.is_none()||scope.conversation.is_none(){
             return Err(JournalError);
         }
@@ -115,6 +127,7 @@ impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
     /// requires reconnect, never overwrite a live account's stage or route.
     pub fn install(&mut self,account:ReviewedAccount,now:u64)->Result<()>{
         account.check(&self.scope,now)?;
+        self.current_credential(&account,now)?;
         let b=&account.session.binding;
         let k=(b.key.connector.clone(),b.key.account.clone());
         if self.held.is_some()||self.accounts.len()>=32||self.accounts.contains_key(&k){
@@ -125,7 +138,8 @@ impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
 }
 impl<B,H:Clock> Clock for LocalOAuthAuthority<'_,B,H>{
     fn now_ms(&self)->std::result::Result<u64,HostError>{
-        self.host.try_borrow().map_err(|_|HostError::Recovery)?.now_ms()
+        // F01 and F18 must observe the same principal-local wall clock.
+        HostClock.now_ms()
     }
 }
 impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
@@ -160,6 +174,8 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
     fn mcp_identity(&mut self,r:&Reservation,now:u64)->Result<(Session,CredentialRef)>{
         if self.project(&r.intent,&r.live.binding,now)?!=r.live{return Err(JournalError);}
         let a=self.account(&r.live.binding,now)?;
+        self.current_credential(a,now)?;
+        a.check(&self.scope,self.local_now(now)?)?;
         Ok((a.session.clone(),a.credential.clone()))
     }
     fn admit(&mut self,r:&Reservation,op:&McpOperation,now:u64)->Result<RegisteredStop>{
