@@ -1,7 +1,8 @@
 //! Durable checkpoint metadata for the existing Codex profile journal.
-//! No raw native IDs, paths, prompt, credential, lease or permission is
-//! restored. The principal must resolve references and verify the live
-//! registry, authoritative history, process exit and storage anchor.
+//! Optional raw thread reference is private journal metadata only; never
+//! exported in CheckpointView, IPC, logs or credentials. Restoring it does
+//! not restore permission, lease or authentication. Registry, authoritative
+//! history, process exit and independent anchor are still mandatory.
 use crate::{Billing, Mode, ThreadOrigin, ThreadId, lifecycle::{Digest, sessions::{Segment, NativeRef}}};
 use ai_domain::{EvidenceId, RunId};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,17 @@ pub struct Anchor { pub sequence: u64, pub tail: Digest }
 
 fn field(h:&mut Sha256,b:&[u8]) {h.update((b.len() as u64).to_le_bytes());h.update(b);}
 fn nonzero(d:Digest)->bool{d!=[0;32]}
+/// Keep the same canonical projection in journal replay and wire handling.
+pub(crate) fn projected_thread_scope(owner:&str,provider:&str,account:&str,profile:Digest,identity:Digest)->Digest{
+    let mut h=Sha256::new();h.update(b"rust-ai/codex-thread-projection/v1");
+    for b in [owner.as_bytes(),provider.as_bytes(),account.as_bytes(),&profile,&identity]{field(&mut h,b);}
+    h.finalize().into()
+}
+pub(crate) fn projected_thread_digest(scope:Digest,raw:&str)->Option<Digest>{
+    if raw.is_empty()||raw.len()>256||raw.chars().any(char::is_control){return None;}
+    let mut h=Sha256::new();h.update(b"thread");field(&mut h,&scope);field(&mut h,raw.as_bytes());
+    Some(h.finalize().into())
+}
 fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 
 /// Stable selection identity across a new negotiation and process epoch.
@@ -52,12 +64,22 @@ pub(crate) struct Saved {
     pub stamp:Stamp,pub profile_generation:u64,pub profile:Digest,pub identity:Digest,
     pub release:Digest,pub native:Digest,pub checkpoint:Digest,pub run:String,
     pub mapping_evidence:String,pub terminal_evidence:String,pub checkpoint_evidence:String,
+    // Preserve canonical bytes of old records on replay. The field is
+    // present only for newly verified projected threads.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) wire_thread:Option<String>,
 }
 impl Saved {
     pub(crate) fn valid(&self)->bool{
         self.stamp.valid()&&self.profile_generation>0&&[self.profile,self.identity,self.release,self.native,self.checkpoint].into_iter().all(nonzero)
             &&valid_id(&self.run)&&[&self.mapping_evidence,&self.terminal_evidence,&self.checkpoint_evidence].into_iter().all(|s|valid_id(s))
             &&self.mapping_evidence!=self.terminal_evidence&&self.mapping_evidence!=self.checkpoint_evidence&&self.terminal_evidence!=self.checkpoint_evidence
+    }
+    pub(crate) fn wire_matches(&self,owner:&str,provider:&str,account:&str)->bool{
+        self.wire_thread.as_ref().is_none_or(|raw| {
+            let scope=projected_thread_scope(owner,provider,account,self.profile,self.identity);
+            projected_thread_digest(scope,raw)==Some(self.native)
+        })
     }
     pub(crate) fn mapping(&self)->Option<NativeRef>{
         Some(NativeRef{thread:ThreadId::parse(&self.stamp.thread).ok()?,native:self.native,profile:self.profile,identity:self.identity,

@@ -19,6 +19,9 @@ pub trait Authority: Host {
     /// the verified protocol reference. Legacy adapters remain responsible
     /// for their own independently reviewed mapping.
     fn projected_native_digest(&mut self,_:&NativeThreadRef)->Result<Option<Digest>,Error>{Ok(None)}
+    /// Only a verified mapper may supply the raw thread reference to the
+    /// existing protected checkpoint transaction. Never a token or path.
+    fn projected_wire_thread(&mut self)->Result<Option<String>,Error>{Ok(None)}
     fn review_park(&mut self, retention: &Retention, generation: u64, now: u64)
         -> Result<ParkReview, Error>;
     fn review_successor(&mut self, retention: &Retention, next: &Lease, generation: u64, now: u64)
@@ -295,7 +298,8 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
             else { return Err(Error::Unsupported); };
         let review = self.authority.review_park(retention, run.generation, now)?;
         if review.generation != run.generation { return Err(Error::Correlation); }
-        self.journal.commit_retention(now, self.store, retention, &review, book)
+        let wire=self.authority.projected_wire_thread()?;
+        self.journal.commit_retention_with_wire(now, self.store, retention, &review, book,wire.as_deref())
             .map_err(|_| Error::Unsupported)?;
         self.state = State::Retained { retention: retention.clone(),
             generation: run.generation, connection: run.connection };

@@ -50,9 +50,9 @@ impl Projection{
             ||[selection.profile,selection.identity,selection.release,selection.policy].contains(&[0;32]){
             return Err(Error::Correlation);
         }
-        let thread_scope=hash(b"rust-ai/codex-thread-projection/v1",&[
-            b.scope.owner.as_str().as_bytes(),b.account.provider.as_str().as_bytes(),
-            b.account.account.as_str().as_bytes(),&selection.profile,&selection.identity]);
+        let thread_scope=crate::codex::checkpoint::projected_thread_scope(
+            b.scope.owner.as_str(),b.account.provider.as_str(),b.account.account.as_str(),
+            selection.profile,selection.identity);
         let turn_scope=hash(b"rust-ai/codex-turn-projection/v1",&[&thread_scope,
             binding.id().as_str().as_bytes(),connection.as_str().as_bytes(),
             selection.run.as_str().as_bytes(),&selection.generation.to_le_bytes()]);
@@ -67,7 +67,8 @@ impl Projection{
         if let Some((saved,id))=&self.thread{
             return if saved==raw{Ok(id.clone())}else{self.reject()};
         }
-        let id=NativeThreadRef::parse(&format!("ct-{}",hex(hash(b"thread",&[&self.thread_scope,raw.as_bytes()]))))
+        let digest=crate::codex::checkpoint::projected_thread_digest(self.thread_scope,raw).ok_or(Error::Decode)?;
+        let id=NativeThreadRef::parse(&format!("ct-{}",hex(digest)))
             .map_err(|_|Error::Decode)?;
         if self.expected.as_ref().is_some_and(|e|e!=&id){return self.reject();}
         self.thread=Some((raw.into(),id.clone()));Ok(id)
@@ -186,6 +187,10 @@ impl<A:journal_host::Authority> journal_host::Authority for Projected<'_,A>{
     fn projected_native_digest(&mut self,thread:&NativeThreadRef)->Result<Option<Digest>,Error>{
         self.projection.wire_thread(thread)?;
         Ok(Some(mapping_digest(thread)?))
+    }
+    fn projected_wire_thread(&mut self)->Result<Option<String>,Error>{
+        let id=self.projection.thread.as_ref().ok_or(Error::Correlation)?.1.clone();
+        Ok(Some(self.projection.wire_thread(&id)?))
     }
     fn review_park(&mut self,r:&Retention,g:u64,now:u64)->Result<ParkReview,Error>{
         self.projection.healthy()?;self.inner.review_park(r,g,now)
