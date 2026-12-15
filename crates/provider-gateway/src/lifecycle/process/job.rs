@@ -7,7 +7,7 @@
 //! independent host cleanup review is still mandatory after direct exit.
 use super::Error;
 use crate::lifecycle::Digest;
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicU8, Ordering}}};
 use tokio::{process::{Child, ChildStdin, ChildStdout, Command},
     io::{AsyncReadExt, AsyncWriteExt}, time::{Instant, timeout_at}};
 use win32job::{ExtendedLimitInfo, Job};
@@ -37,6 +37,15 @@ enum GateState { Waiting, Attempted, Released }
 const RELEASE: &[u8; 8] = b"RACDX01!";
 const ACK: &[u8; 8] = b"RACDXOK!";
 
+/// Read-only lifecycle witness. Does not duplicate the job handle or
+/// prevent kill-on-close. Only Group can publish observations.
+#[derive(Clone)]
+pub struct Witness { fingerprint: Digest, state: Arc<AtomicU8> }
+impl Witness {
+    pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    pub fn attached(&self) -> bool { self.state.load(Ordering::Acquire) == 1 }
+    pub fn closed_empty(&self) -> bool { self.state.load(Ordering::Acquire) == 2 }
+}
 pub struct Group {
     job: Option<Job>,
     fingerprint: Digest,
@@ -45,6 +54,7 @@ pub struct Group {
     gate: Option<Gate>,
     gate_state: GateState,
     empty_observed: bool,
+    state: Arc<AtomicU8>,
 }
 impl Group {
     pub fn new(review: Review) -> Result<Self, Error> {
@@ -56,11 +66,15 @@ impl Group {
         // Fresh anonymous job, only kill-on-close requested. Never enable
         // either breakaway flag; raw job handles never leave this module.
         let job = Job::create_with_limit_info(&limits).map_err(|_| Error::Io)?;
-        let group = Self { job: Some(job), fingerprint: review.fingerprint, attached: false, closed: false, gate: None, gate_state: GateState::Waiting, empty_observed: false };
+        let group = Self { job: Some(job), fingerprint: review.fingerprint, attached: false, closed: false, gate: None, gate_state: GateState::Waiting, empty_observed: false, state: Arc::new(AtomicU8::new(0)) };
         group.require_empty()?;
         Ok(group)
     }
     pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    pub fn witness(&self) -> Result<Witness, Error> {
+        self.require_empty()?;
+        Ok(Witness { fingerprint: self.fingerprint, state: self.state.clone() })
+    }
     pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
         if review.fingerprint != self.fingerprint || review.digest == [0;32]
             || !review.release_verified || !review.immutable_paths_verified
@@ -166,6 +180,7 @@ impl Group {
         if result.is_err() { self.request_close(); return Err(Error::Io); }
         self.attached = true;
         if let Err(e) = self.check_member(child) { self.request_close(); return Err(e); }
+        self.state.store(1, Ordering::Release);
         Ok(())
     }
     pub(super) fn check_member(&self, child: &mut Child) -> Result<(), Error> {
@@ -179,12 +194,53 @@ impl Group {
     /// Request termination through kill-on-last-close. This is intentionally
     /// not an acknowledgement of termination or an empty job observation.
     pub(super) fn request_close(&mut self) {
+        if self.closed { return; }
+        // A successful pre-close query is necessary; closing a populated
+        // job is a stop request, never proof that every member exited.
+        let proven = self.attached && self.observe_empty().unwrap_or(false);
         drop(self.job.take());
         self.closed = true;
+        self.state.store(if proven { 2 } else { 3 }, Ordering::Release);
     }
+    pub(super) fn is_closed(&self) -> bool { self.closed }
     pub(super) fn require_closed(&self) -> Result<(), Error> {
         if !self.attached || !self.closed || self.job.is_some() { return Err(Error::State); }
         Ok(())
+    }
+    /// Close stdin first in the caller, reap the directly owned helper,
+    /// then wait for a positive empty-job observation before closing.
+    /// No arbitrary PID termination and no post-close inference.
+    pub(super) async fn drain_and_close(&mut self, child: &mut Child, wall: Instant)
+        -> Result<Option<i32>, Error> {
+        if self.closed || !self.attached { return Err(Error::State); }
+        // Reserve a small part of the deadline for fallback cleanup.
+        let graceful = wall.min(Instant::now() + std::time::Duration::from_secs(3));
+        let status = match timeout_at(graceful, child.wait()).await {
+            Ok(Ok(status)) => status,
+            _ => {
+                self.request_close();
+                let _ = child.start_kill();
+                let _ = timeout_at(wall, child.wait()).await;
+                return Err(Error::Timeout);
+            }
+        };
+        loop {
+            if Instant::now() >= graceful {
+                self.request_close();
+                return Err(Error::Timeout);
+            }
+            if self.observe_empty()? {
+                self.request_close();
+                if self.state.load(Ordering::Acquire) != 2 { return Err(Error::Review); }
+                return Ok(status.code());
+            }
+            tokio::time::sleep_until(graceful.min(Instant::now()+std::time::Duration::from_millis(20))).await;
+        }
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        if !self.closed { self.request_close(); }
     }
 }
 

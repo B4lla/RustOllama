@@ -115,6 +115,15 @@ impl Tree {
     }
     pub(super) async fn stop(&mut self, child: &mut Child, wall: Instant) -> Result<Option<i32>, Error> {
         if Instant::now() >= wall { return Err(Error::Timeout); }
+        #[cfg(windows)]
+        if let Some(job) = &mut self.job {
+            if !job.is_closed() { return job.drain_and_close(child, wall).await; }
+            // Emergency close already happened. Reap direct child, but
+            // never turn that into proof of empty job.
+            let status = timeout_at(wall, child.wait()).await
+                .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
+            return Ok(status.code());
+        }
         self.signal(child)?;
         let status = timeout_at(wall, child.wait()).await
             .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
