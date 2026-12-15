@@ -300,6 +300,33 @@ impl<'a> Registry<'a> {
         }
         Ok(())
     }
+    /// Verify current selection against the durable native registration,
+    /// its published journal anchor and the exact latest F01 account epoch.
+    /// No grant, launch, account change or implicit renewal is produced.
+    pub async fn review_existing(
+        &self,
+        journal: &Journal,
+        store: &mut impl AnchorStore,
+        selection: &SelectionReview,
+        epoch: &ProviderAccountKey,
+        now: u64,
+    ) -> Result<()> {
+        let key = &selection.snapshot.key;
+        let staged = journal.published_registration_receipt(store, key)
+            .map_err(|_| process::Error::Review)?
+            .ok_or(process::Error::Review)?;
+        self.validate_selection(selection, &staged)?;
+        let saved = self.read(key)?;
+        let view = journal.view(key).map_err(|_| process::Error::Review)?
+            .ok_or(process::Error::Review)?;
+        if saved.schema != view.schema || saved.verified_ms > now {
+            return Err(process::Error::Review);
+        }
+        crate::canonical_auth::review_codex_epoch(
+            self._db, journal, store, selection, epoch, now,
+        ).await.map_err(|_| process::Error::Review)
+    }
+
     /// Recover only a published RegistrationPending state. Never recover
     /// Uncertain, Enrolling or an unpublished anchor by guessing an outcome.
     /// Physical profile identity and absence of workers must be independently
