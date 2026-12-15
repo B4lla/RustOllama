@@ -79,6 +79,16 @@ impl ConnectorManager{
                 .map(|a|snapshot_account(a,now)).collect()}).collect();
         Ok(SelectionSnapshot{revision:self.revision,observed_ms:now,connectors})
     }
+    /// Generate the review nonce inside the trusted process; callers
+    /// cannot replay a chosen nonce or import a serialized review.
+    pub fn preview_selection_fresh(&mut self,binding:&Binding,expected:u64,changes:&[Change],
+        disable_all:bool,now:u64,host_authorized:bool)->Result<Review>{
+        if !host_authorized{return Err(Error::Denied);}
+        let mut nonce=[0u8;32];
+        getrandom::fill(&mut nonce).map_err(|_|Error::Invalid)?;
+        self.preview_selection(binding,expected,changes,disable_all,nonce,now,true)
+    }
+
     /// Review selected tool changes, or disable all current tools with one
     /// atomic revision. No implicit enabling of unseen/new tools. The
     /// caller must intersect upper grants before review and again at apply.
