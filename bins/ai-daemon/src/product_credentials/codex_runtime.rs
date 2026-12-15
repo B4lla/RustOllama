@@ -475,6 +475,14 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
 /// A completed turn has not yet been committed to F01.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriveExit { TerminalReady, Stopped }
+/// Physical close, durable release and kernel population are independent
+/// results. Empty cgroup alone never certifies release or logout.
+pub struct RetainedClose {
+    pub report: Result<process::retirement::CloseReport,HostError>,
+    pub group_empty: std::io::Result<bool>,
+    pub broker: Result<(),super::Error>,
+    pub suspension: Option<Result<(),super::Error>>,
+}
 /// Final result of one supervised turn; no automatic successor.
 pub enum TurnEnd {
     Published { history: provider::ImportedHistory, inventory_fault: bool },
@@ -840,6 +848,36 @@ impl<'a> ProductRuntime<'a> {
         active.expected.run = next;
         active.expected.runtime_generation = active.run.segment().generation;
         Ok(())
+    }
+    /// Explicit clean retirement of a parked worker, including one parked
+    /// after compaction. Cleanup is available with the broker suspended.
+    /// Keep publication, kernel observation and broker maintenance distinct.
+    pub async fn close_retained<A>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_,A>,
+        terminal: &mut Terminal,
+    ) -> Result<RetainedClose,HostError>
+    where A: wire_v2::journal_host::Authority + process::retirement::RetainedExitAuthority {
+        if !Arc::ptr_eq(&self.instance,&owner.instance)
+            || !Arc::ptr_eq(&self.instance,&active.instance)
+            || self.worker!=active.run.worker() || !active.run.retained() {
+            return Err(provider::Error::Binding.into());
+        }
+        let prompt=format!("Close retained Codex worker for account {} epoch {}, run {}. No logout or automatic restart.",
+            active.expected.account.id.escape_default(),active.expected.account.epoch,
+            active.expected.run.as_str().escape_default());
+        if !terminal.challenge(&prompt,Duration::from_secs(20)).await.unwrap_or(false) {
+            return Err(provider::Error::Binding.into());
+        }
+        let report=self.hosted.close_retained(&mut active.run,true,clock).await;
+        let group_empty=active.physical.observe_empty();
+        let broker=owner.maintain_once().await;
+        if report.as_ref().map_or(true,|r|r.publication.is_err())
+            || !matches!(&group_empty,Ok(true)) || broker.is_err() {
+            self.hosted.seal();
+            let suspension=owner.suspend().await;
+            return Ok(RetainedClose { report,group_empty,broker,suspension:Some(suspension) });
+        }
+        Ok(RetainedClose { report,group_empty,broker,suspension:None })
     }
     /// Completed history remains readable without reissuing a provider RPC.
     pub async fn serve_published_history(&self, owner: &mut ProductCredentials) -> Result<bool, HostError> {
