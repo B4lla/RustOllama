@@ -10,6 +10,8 @@ pub enum Operation {
     Unknown = 0,
     Status = 1,
     Accounts = 2,
+    /// Exact historical account lookup, never activation.
+    Account = 3,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -27,6 +29,7 @@ pub struct Request {
     pub sequence: u64,
     #[prost(enumeration = "Operation", tag = "3")]
     pub operation: i32,
+    /// Keyset cursor for Accounts; exact account ID for Account.
     #[prost(string, tag = "4")]
     pub after_id: String,
     #[prost(uint64, tag = "5")]
@@ -72,6 +75,7 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
     match op {
         Operation::Status if empty => Ok(op),
         Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
+        Operation::Account if valid_id(&r.after_id) && r.after_epoch > 0 => Ok(op),
         _ => Err(ControlError::Invalid),
     }
 }
@@ -89,11 +93,18 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
     {
         return Err(ControlError::Invalid);
     }
+    if op == Operation::Account && (r.more || r.accounts.len() > 1) {
+        return Err(ControlError::Invalid);
+    }
     let mut previous = (request.after_id.as_str(), request.after_epoch);
     for a in &r.accounts {
         if !valid_id(&a.id)
             || a.epoch == 0
-            || (a.id.as_str(), a.epoch) <= previous
+            || if op == Operation::Account {
+                a.id != request.after_id || a.epoch != request.after_epoch
+            } else {
+                (a.id.as_str(), a.epoch) <= previous
+            }
             || !matches!(a.provider.as_str(), "codex" | "claude" | "local" | "other")
             || !matches!(a.billing.as_str(), "subscription" | "local" | "api")
             || a.revoked_ms.is_some_and(|at| at < a.bound_ms)
@@ -107,6 +118,34 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_lookup_cannot_return_another_account_or_epoch() {
+        let q = Request {
+            version: VERSION, sequence: 1, operation: Operation::Account as i32,
+            after_id: "a".into(), after_epoch: 2,
+        };
+        let row = Account {
+            id: "a".into(), epoch: 2, provider: "codex".into(),
+            billing: "subscription".into(), bound_ms: 10, revoked_ms: None,
+        };
+        let mut r = Reply {
+            version: VERSION, sequence: 1, state: State::Suspended as i32,
+            accounts: vec![row.clone()], more: false,
+        };
+        assert!(validate_reply(&q, &r).is_ok());
+        r.accounts[0].epoch = 3;
+        assert!(validate_reply(&q, &r).is_err());
+        r.accounts[0] = row.clone();
+        r.accounts[0].id = "b".into();
+        assert!(validate_reply(&q, &r).is_err());
+        r.accounts[0] = row.clone();
+        r.accounts.push(row);
+        assert!(validate_reply(&q, &r).is_err());
+        r.accounts.clear();
+        assert!(validate_reply(&q, &r).is_ok());
+        let missing = Request { after_epoch: 0, ..q };
+        assert!(validate_request(&missing).is_err());
+    }
     #[test]
     fn refuses_uncorrelated_or_nonmonotonic_pages() {
         let q = Request {
