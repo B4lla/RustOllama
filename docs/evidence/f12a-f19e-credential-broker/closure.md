@@ -177,3 +177,12 @@ EmptyGroupWitness conserva descriptor de cgroup.kill (sin escribirlo) además de
 ### Sincronización F01 del pin físico de grupos — 2026-12-15
 
 Cinco blobs de F18 (1437780) sincronizados sin modificar los cambios concurrentes F01 a866881 de sesiones, metadatos y smoke. El constructor y gate HTTPS ya conectados a F01 emplean ahora comprobación de ejecutables previa al canje, pin de directorio/control de ambos cgroups incluido cgroup.kill y comparación exacta al abrir cada grupo de ejecución/probe. Sin nuevas dependencias, sin activación de listener, sin afirmar aislamiento de red/UID ni ejecutar pruebas o compilaciones.
+
+
+### Continuidad local UID/namespace y montaje de credenciales — 2026-12-15
+
+Lease fija descriptores de namespaces mount/user/net/pid del thread actual, exige UID real/efectivo/saved/fs idéntico al propietario revisado y verifica continuidad en preflight, aprovisionamiento y limpieza. Custody comparte los mismos descriptores, los comprueba antes/después de observación y recuperación; no reconstruye identidad tras pérdida de custodia. mountinfo del thread actual rechaza vistas adicionales del mismo tmpfs, incluso fuera del directorio, y subraíces montadas; conserva comprobación de montaje/UID/inodo. La recuperación de inventario rechaza credencial desvinculada pero aún legible. Observaciones externas de terminal con límite de dos segundos, igual que recuperación. Regresiones de alias y UID escritas, no ejecutadas. Restricción deliberada: daemon debe operar como el UID propietario, sin asumir que una vista local detecta otras namespaces, sin establecer aislamiento de red ni ausencia de otras copias. Boundary externo y aprovisionamiento de namespaces/política siguen pendientes. Sin nuevas dependencias, compilaciones ni pruebas.
+
+### Sincronización F01 de continuidad UID y namespaces — 2026-12-15
+
+Dos blobs exactos de F18 (42d5d66) sincronizados sobre c7676da tras comprobar coincidencia de ambos originales con 1437780. El aprovisionamiento y la recuperación de F01 reutilizan los mismos descriptores de namespace y comprobaciones de UID/alias de tmpfs. No se toca el código independiente de F01 ni se afirma aislamiento externo. Sin pruebas, compilaciones ni validadores.
