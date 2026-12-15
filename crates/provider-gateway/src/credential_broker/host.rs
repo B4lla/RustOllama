@@ -21,6 +21,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 pub mod codex_accounts;
+pub mod codex_supervisor;
 mod registered;
 pub use registered::{RegisteredCollector, RegisteredRun};
 

@@ -4467,6 +4467,41 @@ mod durable_vault_tests {
     }
 
     #[tokio::test]
+    async fn codex_supervisor_transfers_only_one_work_item_and_rejects_foreign_terminal() {
+        use c::host::{RegisteredRun, codex_supervisor::CodexSupervisor};
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        let (mut a, mut l) = native(p::Billing::Subscription);
+        a.job.deadline_ms = 20_000;
+        a.limits.effect_ms = 10_000;
+        l.access = a.clone();
+        l.valid_until_ms = 20_000;
+        let mut host = native_host(&a);
+        host.valid_until_ms = 20_000;
+        let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let (supervisor, work) = CodexSupervisor::pair();
+        let mut run = RegisteredRun::start_native(
+            shared.clone(), &HostClock(3), g, a.node, &l, b"fixture prompt", &host,
+            supervisor,
+        ).await.unwrap();
+        let (_permit, text, publisher) = work.await.unwrap().into_parts();
+        assert_eq!(text, "fixture prompt");
+        assert!(publisher.publish(c::native_adapter::Terminal {
+            outcome: c::Outcome::Completed, session: [99; 32],
+            request_sha256: host.request_sha256, tokens: Some(12),
+            zero_additional_cost: true, effects_resolved: true,
+            permissions_resolved: true, terminal_event_verified: true,
+        }).is_err());
+        assert!(run.collect_native(&HostClock(4), ||
+            std::future::ready(Ok((l.clone(), host.clone())))).await.is_err());
+        assert!(shared.lock().await.dispatch_held());
+        assert!(run.finish(&HostClock(5), &l, ev("done")).await.is_err());
+    }
+
+    #[tokio::test]
     async fn registered_native_checkpoint_fences_changed_session_or_account() {
         use c::host::RegisteredRun;
         for change in 0..6 {

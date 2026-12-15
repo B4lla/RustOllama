@@ -68,6 +68,7 @@ pub struct Control {
     deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
     native_grant: Option<Grant>,
+    stop_sender: watch::Sender<bool>,
 }
 impl Control {
     pub(super) fn bind_native(mut self, grant: Grant) -> Self {
@@ -75,6 +76,7 @@ impl Control {
         self
     }
     pub(super) fn native_grant(&self) -> Option<Grant> { self.native_grant }
+    pub(super) fn stop_sender(&self) -> watch::Sender<bool> { self.stop_sender.clone() }
 
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
@@ -148,12 +150,13 @@ impl StopSource {
             .unwrap_or(now);
         let (sender, receiver) = watch::channel(false);
         (
-            Self { sender, deadline },
+            Self { sender: sender.clone(), deadline },
             Control {
                 deadline_ms,
                 deadline,
                 receiver,
                 native_grant: None,
+                stop_sender: sender,
             },
         )
     }
