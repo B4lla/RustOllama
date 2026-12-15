@@ -1,10 +1,11 @@
 //! F17 lab: metadata, explicit account bindings and revocable exposure.
 //! Trusted host inputs only. No auth, transport, vault, persistence or execution.
-pub mod invocation;
-pub mod preferences;
 use crate::toolset::{ToolDescriptor, ToolExposureMode, ToolKey};
 use crate::{Action, Scope};
 use std::collections::BTreeMap;
+pub mod selection;
+pub mod invocation;
+pub mod preferences;
 
 /// Offline seeds are labels only: no endpoint, OAuth or tool claims.
 pub const INITIAL_CATALOG: [&str; 5] = ["vercel", "stripe", "neon", "clerk", "supabase"];
@@ -46,9 +47,14 @@ pub struct Exposure {
     binding: Binding,
     descriptor: ToolDescriptor,
 }
+impl Exposure {
+    #[cfg(feature="mcp-http-lab")]
+    pub(crate) fn descriptor(&self) -> &ToolDescriptor { &self.descriptor }
+}
 struct Account {
     binding: Binding,
     expires_ms: u64,
+    discovery: Option<[u8; 32]>,
     // Host-filtered intersection of upstream discovery and effective upper grants.
     tools: BTreeMap<ToolKey, (ToolDescriptor, ToolExposureMode)>,
 }
@@ -105,6 +111,15 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
+    /// Invalidate selected account observations without changing installed
+    /// metadata. One revision fence for the entire set.
+    pub(crate) fn invalidate_connectors(&mut self,ids:&std::collections::BTreeSet<String>)->Result<(),Error>{
+        if ids.is_empty(){return Ok(());}
+        self.bump()?;
+        self.accounts.retain(|key,_|!ids.contains(&key.connector));
+        Ok(())
+    }
+    pub fn scope(&self) -> &Scope { &self.scope }
     pub fn installed(&self) -> impl Iterator<Item = &Manifest> { self.installed.values() }
     /// Revokes old observations before processing refresh. Never fall back to an
     /// earlier account or cached schema when validation fails. Host must supply
@@ -128,7 +143,20 @@ impl ConnectorManager {
             }
             if tools.insert(d.key.clone(), (d, ToolExposureMode::Off)).is_some() { return Err(Error::Duplicate); }
         }
-        self.accounts.insert(binding.key.clone(), Account { binding, expires_ms, tools });
+        self.accounts.insert(binding.key.clone(), Account { binding, expires_ms, tools, discovery: None });
+        Ok(())
+    }
+    pub(crate) fn observe_discovered_connection(&mut self, binding: Binding, descriptors: Vec<ToolDescriptor>,
+        now: u64, expires: u64, discovery: [u8; 32]) -> Result<(), Error> {
+        if discovery == [0; 32] { return Err(Error::Invalid); }
+        let key = binding.key.clone();
+        self.observe_connection(binding, descriptors, now, expires)?;
+        self.accounts.get_mut(&key).ok_or(Error::Stale)?.discovery = Some(discovery);
+        Ok(())
+    }
+    #[cfg(feature="mcp-http-lab")]
+    pub(crate) fn check_discovery(&self, binding: &Binding, now: u64, digest: [u8; 32]) -> Result<(), Error> {
+        if self.account(binding, now)?.discovery != Some(digest) { return Err(Error::Stale); }
         Ok(())
     }
     pub fn disconnect(&mut self, key: &AccountKey) -> Result<(), Error> {
@@ -199,7 +227,6 @@ impl ConnectorManager {
         } else { Review::SeparatePolicy })
     }
 }
-
 
 /// Metadata-only host/UI view. Connection state is not an execution grant.
 #[derive(Debug, Clone, PartialEq, Eq)]

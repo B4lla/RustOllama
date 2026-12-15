@@ -8,14 +8,34 @@ license.workspace = true
 
 [features]
 mcp-stdio-lab = []
+mcp-authorized-http-lab = ["mcp-http-lab", "oauth-loopback-lab"]
+connector-vault-lab = ["dep:keyring", "dep:zeroize"]
+signed-package-lab = ["dep:ed25519-dalek"]
+oauth-loopback-lab = []
+mcp-http-lab = ["registry-http-lab"]
+registry-http-lab = ["dep:reqwest"]
 
 [dependencies]
+ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false, features = ["std"] }
 ai-domain = { path = "../domain" }
 sha2.workspace = true
+getrandom.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
+tokio = { workspace = true, features = ["net"] }
 sqlx.workspace = true
-tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "=3.6.3", optional = true, default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", optional = true, default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[dependencies.zeroize]
+version = "=1.8.1"
+optional = true
 
 [dev-dependencies]
 tempfile.workspace = true
