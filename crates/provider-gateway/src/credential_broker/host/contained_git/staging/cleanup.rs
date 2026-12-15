@@ -403,11 +403,16 @@ pub struct EphemeralCleanup<B> {
     lease: Lease,
     boundary: B,
     https: Option<https::Review>,
+    // Sticky: taking the one-shot review on delivery must not enable
+    // the generic non-vault route afterward.
+    https_required: bool,
 }
 impl<B: BoundaryObserver> EphemeralCleanup<B> {
-    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary,https: None } }
+    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary,https: None,https_required:false } }
 }
 impl<B: BoundaryObserver> CleanupAttestor for EphemeralCleanup<B> {
+    fn allows_plain_launch(&self) -> bool { !self.https_required }
+
     fn preflight(&self,access: &Access,staging: Hash,root: &Path) -> Result<(), Error> {
         self.lease.preflight(access,staging,root)
     }

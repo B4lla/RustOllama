@@ -119,6 +119,10 @@ pub enum VerifiedResult {
 /// contained, read-only offline probes are permitted. No remote mutation,
 /// credential use or automatic retry to manufacture a postcondition.
 pub trait PostconditionVerifier {
+    /// A configured secret delivery route must never fall back to
+    /// ordinary Git or push when called through a generic supervisor.
+    fn allows_plain_launch(&self) -> bool { true }
+
     /// Optional synchronous preflight against the actual immutable target,
     /// before the physical effect. Existing host verifiers still have to
     /// establish their own trusted evidence. No network or process launch.
@@ -206,7 +210,7 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
         request: &git_adapter::Request, host: &git_adapter::HostObservation,
     ) -> Result<RegisteredRun<B, Self>, Error> {
         let op = request.operation(repo).map_err(|_| Error::Configuration)?;
-        if !matches!(op.action, GitAction::Clone | GitAction::Fetch)
+        if !self.verifier.allows_plain_launch() || !matches!(op.action, GitAction::Clone | GitAction::Fetch)
             || !self.target.as_ref().is_some_and(|t| t.matches_host(live, &op, host))
         {
             return Err(Error::Configuration);
@@ -222,7 +226,8 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
         plan: &git_adapter::PushPlan, host: &git_adapter::PushObservation,
     ) -> Result<RegisteredRun<B, Self>, Error> {
         let op = plan.operation(repo);
-        if !self.target.as_ref().is_some_and(|t| t.matches_host(live, &op, &host.base))
+        if !self.verifier.allows_plain_launch()
+            || !self.target.as_ref().is_some_and(|t| t.matches_host(live, &op, &host.base))
             || !host.fast_forward_verified || !host.isolated_object_graph_verified
             || !host.exact_lease_supported || !host.mutation_policy_verified
         {
@@ -262,6 +267,7 @@ impl<V: PostconditionVerifier> GitSupervisor for ContainedGit<V> {
     fn launch(&mut self, grant: &Grant, prepared: &Prepared, control: Control)
         -> Result<Hash, LaunchError>
     {
+        if !self.verifier.allows_plain_launch() { return Err(LaunchError::Unavailable); }
         let Invocation::Git { args, staging, .. } = prepared.invocation() else {
             return Err(LaunchError::Unavailable);
         };
@@ -272,6 +278,7 @@ impl<V: PostconditionVerifier> PushSupervisor for ContainedGit<V> {
     fn launch(&mut self, grant: &Grant, prepared: &PreparedPush, control: Control)
         -> Result<Hash, LaunchError>
     {
+        if !self.verifier.allows_plain_launch() { return Err(LaunchError::Unavailable); }
         self.launch_exact(grant, prepared.access(), prepared.staging(),
             prepared.args(), prepared.deadline_ms(), control)
     }

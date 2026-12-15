@@ -200,6 +200,8 @@ pub struct CleanupEvidence {
     pub no_pending_external_effects: bool,
 }
 pub trait CleanupAttestor {
+    fn allows_plain_launch(&self) -> bool { true }
+
     fn preflight(&self, _access: &Access, _staging: Hash, _root: &Path) -> Result<(), Error> {
         Ok(())
     }
@@ -241,6 +243,8 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
     }
 }
 impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
+    fn allows_plain_launch(&self) -> bool { self.cleanup.allows_plain_launch() }
+
     fn preflight(&self, access: &Access, staging: Hash, root: &Path) -> Result<(), Error> {
         let review = self.review.as_ref().ok_or(Error::Configuration)?;
         if review.tree.cwd != root { return Err(Error::Configuration); }

@@ -308,6 +308,8 @@ pub struct ReadAttestation {
     pub no_pending_external_effects: bool,
 }
 pub trait ReadAttestor {
+    fn allows_plain_launch(&self) -> bool { true }
+
     fn preflight(&self, _access: &Access, _staging: Hash, _root: &Path) -> Result<(), Error> {
         Ok(())
     }
@@ -329,6 +331,8 @@ impl<A: ReadAttestor> ReadVerifier<A> {
     }
 }
 impl<A: ReadAttestor> PostconditionVerifier for ReadVerifier<A> {
+    fn allows_plain_launch(&self) -> bool { self.attestor.allows_plain_launch() }
+
     fn preflight(&self, access: &Access, staging: Hash, root: &Path) -> Result<(), Error> {
         self.staging.before(access, staging, root)?;
         self.attestor.preflight(access, staging, root)
