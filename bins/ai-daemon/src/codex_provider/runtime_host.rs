@@ -988,6 +988,12 @@ impl<'a> HostedRuntime<'a> {
             self.serve_one(20,&mut *clock).await?;
             Ok::<(),HostError>(())
         }.await;
+        if self.maintenance().is_some_and(|e|e.expired_deferred(clock())){
+            if let Err(e)=self.discard_deferred_maintenance(db,run,decoder,&mut *clock).await{
+                self.seal();return Err(e);
+            }
+            return Ok(());
+        }
         if result.is_err(){self.seal();}
         result
     }
@@ -1009,12 +1015,20 @@ impl<'a> HostedRuntime<'a> {
     )->Result<Option<CompactResult>,HostError>{
         if let Err(e)=gate().await{self.seal();return Err(e);}
         if self.maintenance().is_some_and(|e|e.expired_deferred(clock())){
-            self.discard_deferred_maintenance(db,run,decoder,&mut clock).await?;
+            if let Err(e)=self.discard_deferred_maintenance(db,run,decoder,&mut clock).await{
+                self.seal();return Err(e);
+            }
             return Ok(None);
         }
         self.observe_maintenance(db,run,decoder,&mut clock).await?;
         let Some(intent)=self.maintenance().and_then(|e|e.pending().cloned()) else{return Ok(None);};
         let now=clock();
+        if self.maintenance().is_some_and(|e|e.expired_deferred(now)){
+            if let Err(e)=self.discard_deferred_maintenance(db,run,decoder,&mut clock).await{
+                self.seal();return Err(e);
+            }
+            return Ok(None);
+        }
         let (description,digest)=self.maintenance().ok_or(Error::Binding)?.local_review(&intent,now)?;
         let remaining=intent.expires_ms().checked_sub(now).ok_or(Error::Binding)?;
         if remaining==0{return Err(Error::Binding.into());}
@@ -1035,6 +1049,12 @@ impl<'a> HostedRuntime<'a> {
         };
         if !approved||clock()>=intent.expires_ms()||self.maintenance().and_then(|e|e.pending())!=Some(&intent){
             if let Some(e)=self.maintenance(){e.reject(&intent)?;}
+            if self.maintenance().is_some_and(|e|e.expired_deferred(clock())){
+                if let Err(e)=gate().await{self.seal();return Err(e);}
+                if let Err(e)=self.discard_deferred_maintenance(db,run,decoder,&mut clock).await{
+                    self.seal();return Err(e);
+                }
+            }
             return Ok(None);
         }
         if let Err(e)=gate().await{self.seal();return Err(e);}
