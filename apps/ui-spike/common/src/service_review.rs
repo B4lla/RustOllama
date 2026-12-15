@@ -827,6 +827,10 @@ impl View{
         if worker.is_err(){self.result=Some((Panel::Chat,Err(Failure::Io)));return true;}
         self.pending=Some(Pending{panel:Panel::Chat,cancel,rx});true
     }
+    #[cfg(all(target_os="linux",feature="history-ipc",feature="diagnostic-ipc"))]
+    pub(crate) fn codex_saved_receipt(&self)->Option<crate::codex_runtime_view::SavedReceipt>{
+        self.history_outbox.receipt(self.history_ipc.as_ref()?)
+    }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
     #[cfg(all(target_os="linux",feature="history-ipc"))]

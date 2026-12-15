@@ -590,6 +590,14 @@ impl Outbox{
     pub(crate) fn uncertain(&self)->bool{matches!(self.phase,Phase::Uncertain(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(..))}
     pub(crate) fn saved(&self)->bool{matches!(self.phase,Phase::Saved(..))}
+    #[cfg(feature="diagnostic-ipc")]
+    pub(crate) fn receipt(&self,config:&Config)->Option<crate::codex_runtime_view::SavedReceipt>{
+        // Only a committed, still-unacknowledged append receipt can propose
+        // text. The runtime owner independently reviews the exact saved ID.
+        let Phase::Saved(f,seq)=&self.phase else{return None;};
+        (f.request.chat==config.chat.as_str()&&*seq>0).then(||crate::codex_runtime_view::SavedReceipt{
+            dir:config.directory.clone(),conversation:f.request.chat.clone(),message:f.request.message_id.clone(),sequence:*seq})
+    }
     pub(crate) fn receipt_read(&self)->Option<ReceiptRead>{
         let Phase::Saved(f,sequence)=&self.phase else{return None;};
         Some(ReceiptRead{chat:f.request.chat.clone(),id:f.request.message_id.clone(),body:f.request.body.clone(),sequence:*sequence})
