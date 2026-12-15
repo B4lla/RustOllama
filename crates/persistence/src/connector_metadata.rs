@@ -1,6 +1,7 @@
 //! Offline connector account/catalog declarations. No OAuth, credentials,
 //! network, MCP processes, schema execution or effective tool exposure.
 use crate::{Instance,PreferenceScope,Result,StoreError,ToolAction};
+use ai_domain::OwnerId;
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::extension_metadata::{installation,version_after};
@@ -42,6 +43,47 @@ impl Instance {
         sqlx::query("INSERT INTO connector_account(owner_id,installation_id,account_id,epoch,environment,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
             .bind(&owner).bind(inst).bind(account).bind(next).bind(environment.as_str()).bind(vault_ref).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;Ok(ConnectorAccountKey{installation:inst.into(),account:account.into(),epoch:uint(next)?})
+    }
+    /// Resolve the exact non-revoked account epoch for an authenticated
+    /// revocation review, independently of tool exposure or invocation policy.
+    /// The reference is metadata only; no credential lookup or grant.
+    pub async fn connector_revocation_reference(&self,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,now:u64)->Result<(OwnerId,String)> {
+        if !key_ok(k){return Err(StoreError::ExtensionTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner_id=owner(&mut tx,uid,scope).await?;
+        installation(&mut tx,&owner_id,scope,&k.installation).await?;
+        let reference:Option<String>=sqlx::query_scalar(
+            "SELECT a.credential_ref FROM connector_account a WHERE a.owner_id=? AND a.installation_id=?
+             AND a.account_id=? AND a.epoch=? AND a.revoked_ms IS NULL AND a.bound_ms<=?
+             AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id
+                 AND q.installation_id=a.installation_id AND q.account_id=a.account_id)")
+            .bind(&owner_id).bind(&k.installation).bind(&k.account).bind(int(k.epoch)?)
+            .bind(int(now)?).fetch_optional(&mut *tx).await?;
+        let reference=reference.filter(|v|valid_id(v)).ok_or(StoreError::ExtensionTransition)?;
+        let owner_id=OwnerId::parse(&owner_id).map_err(|_|StoreError::Integrity)?;
+        tx.commit().await?;Ok((owner_id,reference))
+    }
+    /// F18 already revoked the exact credential account. Recheck the
+    /// F01 reference in the same write transaction; never revoke a newer
+    /// epoch as compensation for a partially completed cross-journal stop.
+    pub async fn revoke_connector_account_exact(&self,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,expected_owner:&OwnerId,expected_ref:&str,now:u64)->Result<()> {
+        if !key_ok(k)||!valid_id(expected_ref){return Err(StoreError::ExtensionTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner_id=owner(&mut tx,uid,scope).await?;
+        if owner_id!=expected_owner.as_str(){return Err(StoreError::OwnerBinding);}
+        installation(&mut tx,&owner_id,scope,&k.installation).await?;
+        let at=int(now)?;
+        let changed=sqlx::query("UPDATE connector_account AS a SET revoked_ms=? WHERE a.owner_id=?
+            AND a.installation_id=? AND a.account_id=? AND a.epoch=? AND a.revoked_ms IS NULL
+            AND a.credential_ref=? AND a.bound_ms<=? AND a.epoch=(SELECT max(q.epoch)
+                FROM connector_account q WHERE q.owner_id=a.owner_id AND q.installation_id=a.installation_id
+                AND q.account_id=a.account_id)")
+            .bind(at).bind(&owner_id).bind(&k.installation).bind(&k.account).bind(int(k.epoch)?)
+            .bind(expected_ref).bind(at).execute(&mut *tx).await?.rows_affected();
+        if changed!=1{return Err(StoreError::ExtensionTransition);}
+        tx.commit().await?;Ok(())
     }
     pub async fn revoke_connector_account(&mut self,uid:u32,scope:&PreferenceScope,k:&ConnectorAccountKey,now:u64)->Result<()> {
         if !key_ok(k) {return Err(StoreError::ExtensionTransition);}

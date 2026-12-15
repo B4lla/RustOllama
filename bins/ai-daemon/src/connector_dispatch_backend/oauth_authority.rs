@@ -159,6 +159,12 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
                 ||project.workspace!=scope.workspace||Some(&project.project)!=scope.project.as_ref(){
                 return Err(JournalError);
             }
+            // A locally revoked F18 account must not remain advertised even
+            // if the F01 revocation CAS has not yet been completed.
+            for account in self.accounts.values(){
+                account.check(scope,now)?;
+                self.current_credential(account,now)?;
+            }
             for (key,expected) in &self.identities{
                 let account=self.accounts.get(&(key.connector.clone(),key.account.clone())).ok_or(JournalError)?;
                 account.check(scope,now)?;

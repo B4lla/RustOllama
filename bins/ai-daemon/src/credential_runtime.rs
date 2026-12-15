@@ -200,3 +200,72 @@ impl<B:OsStore+Send> Runtime<B>{
         mount(authority,run,epoch,accounts,now)
     }
 }
+
+
+/// Explicit, principal-wide revocation of a reviewed OAuth account, not
+/// a conversation visibility change. The existing F18 cleanup plan owns
+/// physical deletion and needs separate confirmation after effects settle.
+#[cfg(feature="credential-mcp-oauth")]
+#[derive(Debug)]
+pub enum McpRevocationError {
+    Denied,
+    Storage(StoreError),
+    Authority(host::Error),
+    /// F18 revocation succeeded, but F01 CAS could not be completed.
+    /// Exposure must stay disabled; authenticate a new recovery review.
+    F01Pending(StoreError),
+}
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpRevocation {
+    pub stopped_grants:Vec<ai_provider_gateway::credential_broker::Grant>,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Trusted operator path, using the canonical service lock. No tool
+    /// permission or active exposure is required to revoke. The exact
+    /// credential reference and epoch are rechecked before either write.
+    /// A retry of the F01 half requires a NEW explicit confirmation; an
+    /// already revoked F18 account never receives another grant here.
+    pub async fn revoke_oauth_mcp_account(&self,uid:u32,installation_scope:&ai_persistence::PreferenceScope,
+        key:&ai_persistence::ConnectorAccountKey,
+        credential:&ai_provider_gateway::credential_broker::CredentialRef,
+        clock:&impl host::Clock,confirmed:bool)->std::result::Result<McpRevocation,McpRevocationError>{
+        use ai_provider_gateway::{credential_broker::Service as PurposeService,credential_vault::Purpose};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpRevocationError as E;
+        if !confirmed||credential.service!=PurposeService::Connector||credential.id==[0;32]
+            ||credential.generation==0{return Err(E::Denied);}
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let (owner,reference)=self.instance.connector_revocation_reference(uid,installation_scope,key,before)
+            .await.map_err(E::Storage)?;
+        if owner!=credential.account.owner||reference!=credential_ref(credential){return Err(E::Denied);}
+        let mut service=self.service.lock().await;
+        let observed=clock.now_ms().map_err(E::Authority)?;
+        if observed<before{return Err(E::Denied);}
+        let inventory=service.account_inventory(observed,&credential.account,0).await.map_err(E::Authority)?;
+        // An expired or revoked exact slot may still need removal; do not
+        // substitute an unrelated generation. Cleanup remains separate.
+        if !inventory.slots.iter().any(|status|status.slot.locator==credential.id
+            &&status.slot.generation==credential.generation
+            &&status.slot.account==credential.account&&status.slot.purpose==Purpose::Connector){
+            return Err(E::Denied);
+        }
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<observed{return Err(E::Denied);}
+        let current=self.instance.connector_revocation_reference(uid,installation_scope,key,at)
+            .await.map_err(E::Storage)?;
+        if current!=(owner.clone(),reference.clone()){return Err(E::Denied);}
+        // This is the existing durable, anchored revocation and stop
+        // registry. Never replace it with a flag in the marketplace.
+        let stopped_grants=if inventory.revoked{Vec::new()}else{
+            service.revoke_account(at,&credential.account).await.map_err(E::Authority)?
+        };
+        // If the process crashes here, F18 remains revoked. All mounted
+        // permissions/credential selection fail closed. No rollback of F18.
+        let recorded=clock.now_ms().map_err(E::Authority)?;
+        if recorded<at{return Err(E::Denied);}
+        self.instance.revoke_connector_account_exact(uid,installation_scope,key,&owner,&reference,recorded)
+            .await.map_err(E::F01Pending)?;
+        Ok(McpRevocation{stopped_grants})
+    }
+}
