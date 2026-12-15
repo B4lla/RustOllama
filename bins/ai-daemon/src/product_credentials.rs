@@ -230,6 +230,29 @@ impl ProductCredentials {
             terminal, broker, || SystemClock.now_ms().unwrap_or(u64::MAX),
         ).await
     }
+    /// Open, acknowledge and publish the exact first native thread on the
+    /// retained product credentials. The caller retains the ActiveRun and
+    /// FirstThread state even if the operation is cancelled or uncertain.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_first_codex_thread<A,S>(
+        &mut self,opening:&mut crate::codex_admission::FirstThread,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&mut ai_provider_gateway::codex::wire_v2::Decoder,
+        review:ai_provider_gateway::codex::wire_v2::threads::Review,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        map:impl FnOnce(&ai_provider_gateway::lifecycle::process::managed::UnboundThread)
+            ->Result<ai_provider_gateway::lifecycle::dispatch::NativeLink,crate::codex_admission::Error>,
+    )->Result<(),crate::codex_admission::Error>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_admission::Error as E;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        opening.open_and_publish(db,uid,broker,run,decoder,review,terminal,map,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
     /// Bind the native Codex runtime and its local history surface to the
     /// exact product lease. An authenticated native ActiveRun is still
     /// required to drive the runtime; this method creates no worker.
@@ -252,9 +275,24 @@ impl ProductCredentials {
             !db.is_latest_provider_epoch(uid,&expected.account).await.map_err(RuntimeError::from)? {
             return Err(RuntimeError::Binding.into());
         }
+        let link=db.run_session(uid,&expected.run).await.map_err(RuntimeError::from)?.ok_or(RuntimeError::Scope)?;
+        if link.session!=expected.session||link.conversation!=scope.conversation
+            ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project){
+            return Err(RuntimeError::Scope.into());
+        }
+        let observed=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
+        let saved=db.inspect_provider_session(uid,&expected.session,observed).await
+            .map_err(RuntimeError::from)?.ok_or(RuntimeError::Binding)?;
+        let capability=db.current_provider_capability(uid,&expected.account,observed).await
+            .map_err(RuntimeError::from)?.ok_or(RuntimeError::Binding)?;
+        if saved.state!=ai_persistence::ProviderSessionState::Saved||saved.provider!=ai_persistence::ProviderKind::Codex
+            ||saved.binding.account!=expected.account||saved.binding.capability_revision!=expected.capability_revision
+            ||capability.revision!=expected.capability_revision||capability.hash!=expected.capability_hash{
+            return Err(RuntimeError::Binding.into());
+        }
         let description=format!("Bind Codex runtime account {} / epoch {} / session {} / run {} / local conversation {}",
-            expected.account.id,expected.account.epoch,expected.session.as_str(),
-            expected.run.as_str(),scope.conversation.as_str());
+            expected.account.id.escape_default(),expected.account.epoch,expected.session.as_str().escape_default(),
+            expected.run.as_str().escape_default(),scope.conversation.as_str().escape_default());
         if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
             .map_err(|_|RuntimeError::Binding)? {return Err(RuntimeError::Binding.into());}
         if db.browser_session_scope(uid,&expected.session).await.map_err(RuntimeError::from)?.as_ref()!=Some(&scope)
@@ -263,7 +301,12 @@ impl ProductCredentials {
             return Err(RuntimeError::Binding.into());
         }
         let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
-        if account.bound_ms>now {return Err(RuntimeError::Binding.into());}
+        if account.bound_ms>now||now<observed
+            ||db.inspect_provider_session(uid,&expected.session,now).await.map_err(RuntimeError::from)?.as_ref()!=Some(&saved)
+            ||db.current_provider_capability(uid,&expected.account,now).await.map_err(RuntimeError::from)?.as_ref()!=Some(&capability)
+            ||db.run_session(uid,&expected.run).await.map_err(RuntimeError::from)?.as_ref()!=Some(&link){
+            return Err(RuntimeError::Binding.into());
+        }
         let key=ai_provider_gateway::AccountKey {
             owner:scope.owner,
             provider:ai_provider_gateway::ProviderId::parse("codex").map_err(|_|RuntimeError::Binding)?,

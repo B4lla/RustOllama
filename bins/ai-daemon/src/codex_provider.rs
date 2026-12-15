@@ -288,6 +288,7 @@ async fn resolve<A: Authority, S: AnchorStore>(
             .as_ref()
             .is_some_and(|s| route.native().as_str() != s.binding.thread_ref.as_str())
         || route.binding().revision() != &expected.negotiation
+        || crate::canonical_provider::negotiation_digest(route.negotiated()) != expected.capability_hash
         || route.segment().generation != expected.runtime_generation
         || route.profile() != expected.profile_root
         || route.binding().billing() != pg::Billing::Subscription

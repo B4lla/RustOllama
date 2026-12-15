@@ -3,7 +3,7 @@
 //! No fabricated review, arbitrary process command, account fallback or
 //! automatic retry. Every physical owner is returned or retained on failure.
 use crate::{canonical_provider, codex_provider};
-use ai_domain::{CorrelationId, SessionId};
+use ai_domain::{CorrelationId, EvidenceId, SessionId};
 use ai_persistence::{BillingKind,Instance,ProviderAccountKey,ProviderKind,StoreError};
 use ai_provider_gateway as pg;
 use pg::{
@@ -14,7 +14,8 @@ use pg::{
     lifecycle::{AccessReview,Observation,Pool,Surface,WorkerId,
         sessions::{Book,Segment},
         process::{self,Prepared,LaunchReview,admission::{self,Reservation,StartingProcess,ReadyProcess},
-            bootstrap,cgroup,managed::{ActiveRun,Rejected},retirement::RetiringProcess}},
+            bootstrap,cgroup,managed::{self,ActiveRun,OpeningIdentity,UnboundThread,Rejected},retirement::RetiringProcess},
+        dispatch::NativeLink},
 };
 use std::path::Path;
 
@@ -25,6 +26,8 @@ pub enum Error {
     Admission(admission::Failure),
     Process(process::Error),
     Gateway(codex_provider::Error),
+    Managed(managed::Error),
+    Host(codex_provider::runtime_host::HostError),
     Review,
 }
 impl From<StoreError> for Error{fn from(e:StoreError)->Self{Self::Store(e)}}
@@ -32,6 +35,8 @@ impl From<host::Error> for Error{fn from(e:host::Error)->Self{Self::Broker(e)}}
 impl From<admission::Failure> for Error{fn from(e:admission::Failure)->Self{Self::Admission(e)}}
 impl From<process::Error> for Error{fn from(e:process::Error)->Self{Self::Process(e)}}
 impl From<codex_provider::Error> for Error{fn from(e:codex_provider::Error)->Self{Self::Gateway(e)}}
+impl From<managed::Error> for Error{fn from(e:managed::Error)->Self{Self::Managed(e)}}
+impl From<codex_provider::runtime_host::HostError> for Error{fn from(e:codex_provider::runtime_host::HostError)->Self{Self::Host(e)}}
 
 /// Fresh, independently authenticated reviews supplied by the owning host.
 /// The scope and account are also derived from canonical storage.
@@ -254,5 +259,152 @@ pub async fn publish_first_thread<A:wire_v2::journal_host::Authority,S:AnchorSto
         return Err(Error::Review);
     }
     codex_provider::bind_session(db,uid,expected,run,decoder,clock).await?;
+    Ok(())
+}
+
+/// One lifecycle for opening the first native thread. Keep this state
+/// next to the retained ActiveRun. Cancellation after the first native
+/// write leaves Uncertain; neither the open nor the publication is retried.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ThreadStage{Fresh,Uncertain,Published}
+pub struct FirstThread{
+    expected:codex_provider::ExpectedBinding,
+    worker:WorkerId,
+    stage:ThreadStage,
+}
+impl FirstThread{
+    pub fn new<A:wire_v2::journal_host::Authority,S:AnchorStore>(
+        expected:codex_provider::ExpectedBinding,run:&ActiveRun<'_,A,S>,
+    )->Result<Self,Error>{
+        if expected.run!=run.lease().run||expected.runtime_generation!=run.segment().generation
+            ||run.phase()!=Some(codex::Phase::Ready){return Err(Error::Review);}
+        Ok(Self{expected,worker:run.worker(),stage:ThreadStage::Fresh})
+    }
+    pub fn expected(&self)->&codex_provider::ExpectedBinding{&self.expected}
+    pub fn stage(&self)->ThreadStage{self.stage}
+    fn check_owner<A:wire_v2::journal_host::Authority,S:AnchorStore>(
+        &self,run:&ActiveRun<'_,A,S>,
+    )->Result<(),Error>{
+        if self.stage!=ThreadStage::Fresh||self.worker!=run.worker()
+            ||self.expected.run!=run.lease().run{return Err(Error::Review);}
+        Ok(())
+    }
+    /// Independent host must establish the mapping from the actual
+    /// acknowledged native ID, profile and checkpoint; no fabricated
+    /// checkpoint digest from an IPC id is accepted here.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_and_publish<A:wire_v2::journal_host::Authority,S:AnchorStore,B:OsStore>(
+        &mut self,db:&Instance,uid:u32,broker:&mut host::Service<B>,
+        run:&mut ActiveRun<'_,A,S>,decoder:&mut wire_v2::Decoder,
+        review:wire_v2::threads::Review,terminal:&mut crate::provider_auth_launcher::Terminal,
+        map:impl FnOnce(&UnboundThread)->Result<NativeLink,Error>,
+        mut clock:impl FnMut()->u64,
+    )->Result<(),Error>{
+        self.check_owner(run)?;
+        let initial=run.review_first_opening(clock(),decoder)?;
+        check_open_review(&initial,&review)?;
+        check_opening(db,uid,broker,&self.expected,&initial,&mut clock).await?;
+        let deadline=review.expires_ms.min(initial.lease.deadline_ms)
+            .min(initial.account.valid_until_ms).min(initial.negotiated.valid_until_ms);
+        let remaining=deadline.checked_sub(clock()).ok_or(Error::Review)?;
+        if remaining==0{return Err(Error::Review);}
+        let selection=initial.segment.thread.binding().selection();
+        let description=format!("Open first read-only Codex thread. Account {} epoch {}; local conversation {}; run {}; model {}; workspace {}; effort {}. No automatic transfer or first prompt.",
+            self.expected.account.id.escape_default(),self.expected.account.epoch,
+            selection.scope.conversation.as_str().escape_default(),self.expected.run.as_str().escape_default(),
+            review.model.escape_default(),review.cwd.escape_default(),
+            review.reasoning_effort.as_deref().unwrap_or("default").escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_millis(remaining.min(15_000))).await
+            .map_err(|_|Error::Review)?{return Err(Error::Review);}
+        check_opening(db,uid,broker,&self.expected,&initial,&mut clock).await?;
+        if run.review_first_opening(clock(),decoder)?!=initial||clock()>=deadline{return Err(Error::Review);}
+        // Mark before the first potentially effectful await. Even a failed
+        // or cancelled request can have reached the actual App Server.
+        self.stage=ThreadStage::Uncertain;
+        let review_evidence=review.evidence.clone();
+        let remaining=deadline.checked_sub(clock()).ok_or(Error::Review)?;
+        if remaining==0{return Err(Error::Review);}
+        let ticket=run.open_thread(review,decoder,remaining.min(2_000),&mut clock).await?;
+        if ticket.operation()!=codex::Operation::StartThread||ticket.connection()!=&initial.connection{
+            return Err(Error::Review);
+        }
+        let mut evidence:Vec<EvidenceId>=Vec::new();
+        // A bounded poll without cancellation of an in-progress read.
+        // Never open another thread after timeout or a rejected response.
+        for _ in 0..256{
+            if run.phase()==Some(codex::Phase::ThreadReady){break;}
+            if run.phase()!=Some(codex::Phase::Ready){return Err(Error::Review);}
+            let remaining=deadline.checked_sub(clock()).ok_or(Error::Review)?;
+            if remaining==0{return Err(Error::Review);}
+            run.poll(decoder,remaining.min(100),&mut clock,|id|{
+                if evidence.len()>=1024{return Err(pg::lifecycle::dispatch::transport::Error::Limit);}
+                evidence.push(id);Ok(())
+            }).await?;
+        }
+        let proof=run.review_unbound_first_thread(clock(),decoder)?;
+        if proof.opening!=initial||proof.evidence==review_evidence||clock()>=deadline{return Err(Error::Review);}
+        let mapping=map(&proof)?;
+        if mapping.protocol!=proof.native||mapping.mapping.evidence==proof.evidence
+            ||mapping.mapping.evidence==review_evidence||mapping.mapping.thread!=*initial.segment.thread.id()
+            ||mapping.mapping.profile!=initial.profile||mapping.mapping.identity!=initial.identity
+            ||mapping.mapping.history!=initial.segment.history{return Err(Error::Review);}
+        check_opening(db,uid,broker,&self.expected,&initial,&mut clock).await?;
+        let now=clock();
+        if now>=deadline||run.review_unbound_first_thread(now,decoder)?!=proof{return Err(Error::Review);}
+        run.bind_native(now,mapping,decoder)?;
+        publish_first_thread(db,uid,&self.expected,run,decoder,&mut clock).await?;
+        self.stage=ThreadStage::Published;
+        Ok(())
+    }
+}
+fn check_open_review(opening:&OpeningIdentity,r:&wire_v2::threads::Review)->Result<(),Error>{
+    if r.lease!=opening.lease||r.connection!=opening.connection||r.binding!=opening.segment.thread
+        ||r.release!=opening.release||r.native_identity!=opening.identity
+        ||r.policy_revision!=opening.segment.policy_revision||r.resume.is_some()
+        ||!r.configuration_verified||!r.ordinary_subscription_verified||!r.history_verified{
+        return Err(Error::Review);
+    }
+    Ok(())
+}
+async fn check_opening<B:OsStore>(
+    db:&Instance,uid:u32,broker:&mut host::Service<B>,expected:&codex_provider::ExpectedBinding,
+    opening:&OpeningIdentity,clock:&mut impl FnMut()->u64,
+)->Result<(),Error>{
+    let s=opening.segment.thread.binding().selection();
+    let scope=db.browser_session_scope(uid,&expected.session).await?.ok_or(Error::Review)?;
+    let link=db.run_session(uid,&expected.run).await?.ok_or(Error::Review)?;
+    if expected.account.epoch!=1||opening.lease.run!=expected.run||opening.segment.generation!=expected.runtime_generation
+        ||opening.profile!=expected.profile_root||opening.negotiated.revision!=expected.negotiation
+        ||canonical_provider::negotiation_digest(&opening.negotiated)!=expected.capability_hash
+        ||s.account!=opening.account.key||s.account.provider.as_str()!="codex"
+        ||s.account.account.as_str()!=expected.account.id||s.account.owner!=scope.owner
+        ||s.scope.owner!=scope.owner||s.scope.workspace!=scope.workspace
+        ||s.scope.project.as_ref()!=Some(&scope.project)||s.scope.conversation!=scope.conversation
+        ||link.session!=scope.session||link.conversation!=scope.conversation
+        ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project)
+        ||!db.first_unbound_model_run(uid,&expected.session,&expected.run).await?{
+        return Err(Error::Review);
+    }
+    let at=clock();
+    let account=db.provider_account(uid,&expected.account).await?.ok_or(Error::Review)?;
+    let capability=db.current_provider_capability(uid,&expected.account,at).await?.ok_or(Error::Review)?;
+    let inventory=broker.account_inventory(at,&opening.account.key,0).await?;
+    if !db.is_latest_provider_epoch(uid,&expected.account).await?
+        ||db.provider_account(uid,&expected.account).await?.as_ref()!=Some(&account)
+        ||!db.first_unbound_model_run(uid,&expected.session,&expected.run).await?
+        ||db.browser_session_scope(uid,&expected.session).await?.as_ref()!=Some(&scope){
+        return Err(Error::Review);
+    }
+    let now=clock();
+    if now<at||now>=opening.lease.deadline_ms||account.provider!=ProviderKind::Codex
+        ||account.billing!=BillingKind::Subscription||account.revoked_ms.is_some()||account.bound_ms>now
+        ||capability.revision!=expected.capability_revision||capability.hash!=expected.capability_hash
+        ||capability.observed_ms>now||capability.expires_ms.is_none_or(|t|t<=now)
+        ||inventory.account!=opening.account.key||!inventory.available||inventory.revoked||broker.dispatch_held()
+        ||db.current_provider_capability(uid,&expected.account,now).await?.as_ref()!=Some(&capability){
+        return Err(Error::Review);
+    }
+    opening.segment.thread.binding().revalidate(&opening.account,&opening.negotiated,now)
+        .map_err(|_|Error::Review)?;
     Ok(())
 }

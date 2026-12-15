@@ -210,6 +210,27 @@ impl LiveUsage {
     }
 }
 
+/// Host-only observation before canonical publication. Not a permission
+/// to start a turn, nor evidence of physical cleanup or checkpoint creation.
+/// No raw provider identifier or credential is exposed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpeningIdentity {
+    pub segment: Segment,
+    pub lease: Lease,
+    pub connection: codex::ConnectionId,
+    pub account: AccountSnapshot,
+    pub negotiated: Negotiated,
+    pub release: Digest,
+    pub profile: Digest,
+    pub identity: Digest,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnboundThread {
+    pub opening: OpeningIdentity,
+    pub native: codex::NativeThreadRef,
+    pub evidence: EvidenceId,
+}
+
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
     process: Option<Process>,
     transport: Option<Transport>,
@@ -424,6 +445,50 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             negotiated: self.negotiated.clone(),
             release: process.start.release,
         })
+    }
+
+    /// Revalidate the actual process before opening a fresh thread.
+    /// Only the quiet bootstrap or acknowledged-but-unbound phase is
+    /// accepted; never return a text route before Book has the mapping.
+    fn opening_identity(
+        &mut self, now:u64,decoder:&wire_v2::Decoder,phase:codex::Phase,
+    )->Result<OpeningIdentity,Error>{
+        if self.status()!=OwnerStatus::Active{return Err(Error::State);}
+        let process=self.process.as_mut().ok_or(Error::State)?;
+        let transport=self.transport.as_mut().ok_or(Error::State)?;
+        process.revalidate_pinned_auth(self.pool,transport,now,decoder,&mut self.host)?;
+        if transport.phase()!=phase||transport.pending().is_some()||transport.native_bound()
+            ||transport.terminal().is_some()||transport.approval_unresolved(){
+            return Err(Error::State);
+        }
+        let worker=self.pool.worker(self.lease.worker).map_err(ProcessError::from)?;
+        Ok(OpeningIdentity{
+            segment:self.segment.clone(),lease:self.lease.clone(),
+            connection:transport.connection().clone(),account:self.account.clone(),
+            negotiated:self.negotiated.clone(),release:process.start.release,
+            profile:process.start.profile_root,identity:worker.review.native_identity,
+        })
+    }
+    pub fn review_first_opening(
+        &mut self,now:u64,decoder:&wire_v2::Decoder,
+    )->Result<OpeningIdentity,Error>{
+        if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
+            return Err(Error::State);
+        }
+        self.opening_identity(now,decoder,codex::Phase::Ready)
+    }
+    pub fn review_unbound_first_thread(
+        &mut self,now:u64,decoder:&wire_v2::Decoder,
+    )->Result<UnboundThread,Error>{
+        if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
+            return Err(Error::State);
+        }
+        let opening=self.opening_identity(now,decoder,codex::Phase::ThreadReady)?;
+        let transport=self.transport.as_ref().ok_or(Error::State)?;
+        let proof=transport.verified_native(self.pool,now,&self.account,&self.negotiated,
+            self.segment.policy_revision)?;
+        if proof.resumed()||!transport.history_ready(){return Err(Error::State);}
+        Ok(UnboundThread{opening,native:proof.native().clone(),evidence:proof.evidence().clone()})
     }
 
     pub async fn open_thread(
