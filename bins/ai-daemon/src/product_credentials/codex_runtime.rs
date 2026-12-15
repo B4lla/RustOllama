@@ -18,16 +18,19 @@ fn clock() -> u64 {
 }
 
 pub struct ProductReserved {
+    restored: bool,
     inner: admission::Reserved,
     account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub struct ProductStarting {
+    restored: bool,
     inner: admission::Starting,
     account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub struct ProductReady {
+    restored: bool,
     inner: admission::Ready,
     account: pg::AccountKey,
     instance: Arc<Instance>,
@@ -39,6 +42,8 @@ pub enum AttachFailure {
 pub struct ProductActive<'a, A: wire_v2::journal_host::Authority> {
     run: ActiveRun<'a, A, LinuxCodexAnchor>,
     opening: Option<admission::FirstThread>,
+    restored: bool,
+    restored_opening: Option<admission::RestoredThread>,
     runtime_bound: bool,
     expected: provider::ExpectedBinding,
     instance: Arc<Instance>,
@@ -112,11 +117,44 @@ impl ProductCredentials {
             let account = request.selection.snapshot.key.clone();
             let inner = admission::create_and_reserve(db, uid, broker, pool, book, &mut journal.journal,
                 &mut journal.anchor, authority, request, correlation, clock).await?;
-            Ok(ProductReserved { inner, account, instance: Arc::clone(db) })
+            Ok(ProductReserved { restored: false, inner, account, instance: Arc::clone(db) })
         }.await;
         // A failed post-check leaves a durable reservation, not a live child.
         let checked = self.check_codex_anchored(journal).await.map_err(|_| E::Review);
         let maintained = self.maintain_once().await.map_err(|_| E::Review);
+        match (result, checked, maintained) {
+            (Ok(owner), Ok(()), Ok(())) => Ok(owner),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        }
+    }
+
+    /// Cold restart uses the original journal/OS witness and an exact
+    /// checkpoint, never a new conversation or implicit prompt.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_codex_after_restart(
+        &mut self, journal: &mut ProductCodexJournal, pool: &mut Pool, book: &mut Book,
+        authority: &mut impl process::admission::Authority, cold: admission::ColdResume,
+        correlation: &ai_domain::CorrelationId, terminal: &mut Terminal,
+    ) -> Result<ProductReserved, admission::Error> {
+        use admission::Error as E;
+        self.check_codex_anchored(journal).await.map_err(|_| E::Review)?;
+        self.maintain_once().await.map_err(|_| E::Review)?;
+        let result = async {
+            let (db, broker) = self.ready_parts().map_err(|_| E::Review)?;
+            let uid = linux::local_uid().map_err(|_| E::Review)?;
+            let registry = Registry::open(db.as_ref()).await.map_err(|_| E::Review)?;
+            registry.review_existing(&journal.journal, &mut journal.anchor,
+                &cold.request.selection, &cold.request.account, clock()).await.map_err(|_| E::Review)?;
+            let account = cold.request.selection.snapshot.key.clone();
+            let inner = admission::restore_and_reserve(db, uid, broker, pool, book,
+                &mut journal.journal, &mut journal.anchor, authority, cold, correlation, terminal, clock).await?;
+            Ok(ProductReserved { restored: true, inner, account, instance: Arc::clone(db) })
+        }.await;
+        let checked = self.check_codex_anchored(journal).await.map_err(|_| E::Review);
+        let maintained = self.maintain_once().await.map_err(|_| E::Review);
+        if result.is_err() || checked.is_err() || maintained.is_err() {
+            let _ = self.suspend().await;
+        }
         match (result, checked, maintained) {
             (Ok(owner), Ok(()), Ok(())) => Ok(owner),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
@@ -156,7 +194,7 @@ impl ProductReserved {
         owner.check_process_owner(&self.instance, journal, &self.account).await?;
         let inner = self.inner.launch(pool, prepared, review, &journal.journal,
             &mut journal.anchor, authority, group, clock)?;
-        Ok(ProductStarting { inner, account: self.account, instance: self.instance })
+        Ok(ProductStarting { restored: self.restored, inner, account: self.account, instance: self.instance })
     }
 }
 impl ProductStarting {
@@ -175,7 +213,7 @@ impl ProductStarting {
         result.and(checked)
     }
     pub fn take_ready(&mut self) -> Option<ProductReady> {
-        Some(ProductReady { inner: self.inner.take_ready()?, account: self.account.clone(), instance: Arc::clone(&self.instance) })
+        Some(ProductReady { restored: self.restored, inner: self.inner.take_ready()?, account: self.account.clone(), instance: Arc::clone(&self.instance) })
     }
     pub fn into_retirement(self) -> Option<RetiringProcess> { self.inner.into_retirement() }
 }
@@ -191,7 +229,7 @@ impl ProductReady {
         let Ok(now) = SystemClock.now_ms() else { return Err(AttachFailure::Denied(self)); };
         let (run, expected) = self.inner.attach(pool, book, &mut journal.journal,
             &mut journal.anchor, authority, now, frame_limit).map_err(AttachFailure::Rejected)?;
-        Ok(ProductActive { run, opening: None, runtime_bound: false, expected, instance: self.instance })
+        Ok(ProductActive { run, opening: None, restored: self.restored, restored_opening: None, runtime_bound: false, expected, instance: self.instance })
     }
 }
 impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
@@ -209,7 +247,7 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
             -> Result<pg::lifecycle::dispatch::NativeLink, admission::Error>,
     ) -> Result<(), admission::Error> {
         self.gate(owner).await.map_err(|_| admission::Error::Review)?;
-        if self.runtime_bound { return Err(admission::Error::Review); }
+        if self.restored || self.runtime_bound { return Err(admission::Error::Review); }
         if self.opening.is_none() {
             self.opening = Some(admission::FirstThread::new(self.expected.clone(), &self.run)?);
         }
@@ -225,13 +263,47 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
         }
         result.and(maintained)
     }
+    /// Resume the exact previously saved thread. All native history pages
+    /// must pass independent verification before a runtime can be bound.
+    pub async fn resume_restored_thread(&mut self, owner: &mut ProductCredentials,
+        review: wire_v2::threads::Review, decoder: &mut wire_v2::Decoder,
+        terminal: &mut Terminal,
+        verify_history: impl FnOnce(&wire_v2::history::Snapshot, &Segment)
+            -> Result<bool, admission::Error>,
+    ) -> Result<Vec<ai_domain::EvidenceId>, admission::Error> {
+        self.gate(owner).await.map_err(|_| admission::Error::Review)?;
+        if !self.restored || self.runtime_bound { return Err(admission::Error::Review); }
+        if self.restored_opening.is_none() {
+            self.restored_opening = Some(admission::RestoredThread::new(self.expected.clone(), &self.run)?);
+        }
+        let opening = self.restored_opening.as_mut().ok_or(admission::Error::Review)?;
+        let result = async {
+            let (db, broker) = owner.ready_parts().map_err(|_| admission::Error::Review)?;
+            let uid = linux::local_uid().map_err(|_| admission::Error::Review)?;
+            opening.resume_and_verify(db, uid, broker, &mut self.run, decoder, review,
+                terminal, verify_history, clock).await
+        }.await;
+        let maintained = owner.maintain_once().await.map_err(|_| admission::Error::Review);
+        if opening.stage() == admission::ThreadStage::Uncertain || maintained.is_err() {
+            let _ = owner.suspend().await;
+        }
+        match (result, maintained) {
+            (Ok(evidence), Ok(())) => Ok(evidence),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
     /// Publish sockets only after the native mapping is durably bound.
     /// No repeat of the native opening on a failed listener bind.
     pub async fn bind_published_runtime(&mut self, owner: &mut ProductCredentials,
         decoder: &wire_v2::Decoder,
     ) -> Result<ProductRuntime<'a>, HostError> {
         self.gate(owner).await?;
-        if self.runtime_bound || self.opening.as_ref().map(|o| o.stage()) != Some(admission::ThreadStage::Published) {
+        let stage = if self.restored {
+            self.restored_opening.as_ref().map(|o| o.stage())
+        } else {
+            self.opening.as_ref().map(|o| o.stage())
+        };
+        if self.runtime_bound || stage != Some(admission::ThreadStage::Published) {
             return Err(provider::Error::Binding.into());
         }
         self.runtime_bound = true;
