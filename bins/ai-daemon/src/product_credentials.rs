@@ -973,7 +973,18 @@ impl ProductCredentials {
         );
         let approved = terminal.challenge(&description, std::time::Duration::from_secs(20))
             .await.map_err(|_| crate::claude_accounts::Error::Review)?;
-        crate::claude_accounts::register(db, uid, session, broker, selection, approved, native_clock).await
+        if !approved{return Err(crate::claude_accounts::Error::Review);}
+        broker.maintain_once(&SystemClock,0).await.map_err(crate::claude_accounts::Error::Broker)?;
+        let result=crate::claude_accounts::register(db,uid,session,broker,selection,true,native_clock).await;
+        let maintained=broker.maintain_once(&SystemClock,0).await;
+        if matches!(&result,Err(crate::claude_accounts::Error::ReconciliationRequired))||maintained.is_err(){
+            let _=broker.suspend_registered(&SystemClock).await;
+        }
+        match(result,maintained){
+            (Ok(account),Ok(()))=>Ok(account),
+            (Err(error),_)=>Err(error),
+            (Ok(_),Err(_))=>Err(crate::claude_accounts::Error::ReconciliationRequired),
+        }
     }
     /// Transfer the exact broker and database to the shared registered
     /// Claude host. No second database open, vault or credential startup.
@@ -1006,7 +1017,7 @@ impl SharedProductCredentials {
     /// count alone is not evidence that a dropped native owner cleaned up.
     /// The returned owner must independently review cleanup before enabling.
     pub fn try_into_exclusive(self) -> Result<ProductCredentials, Self> {
-        let suspended = self.credentials.try_lock().is_ok_and(|broker| !broker.available());
+        let suspended = self.credentials.try_lock().is_ok_and(|broker| !broker.available() && !broker.dispatch_held());
         if !suspended {return Err(self);}
         let Self {instance, credentials, installation, witness_collection} = self;
         match Arc::try_unwrap(credentials) {
