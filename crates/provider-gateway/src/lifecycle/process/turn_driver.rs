@@ -74,6 +74,8 @@ pub struct Request {
     /// a host-defined account/model response projection.
     #[cfg(target_os = "linux")]
     pub linux_startup: super::linux_enrollment::RunPolicy,
+    #[cfg(windows)]
+    pub windows_startup: super::windows_enrollment::RunPolicy,
 }
 
 /// Built from the actual allocated Start (worker/epoch/deadline), not
@@ -293,20 +295,23 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         super::linux_enrollment::LinuxRunProfile::new(&launch.prepared, reservation.selection(), &negotiated,
             request.linux_startup, witness, clock.now_ms()?)?
     };
+    #[cfg(windows)]
+    let mut physical_profile = {
+        if request.windows_startup.schema != launch.bootstrap.schema { return Err(Error::Review); }
+        let witness = launch.containment.witness()?;
+        super::windows_enrollment::WindowsRunProfile::new(&launch.prepared, reservation.selection(), &negotiated,
+            request.windows_startup, witness, clock.now_ms()?)?
+    };
     #[cfg(target_os = "linux")]
     let mut starting = reservation.launch_with_cgroup(pool, launch.prepared, launch.review,
         journal, store, authority, launch.containment, || stamp(clock))?;
     #[cfg(windows)]
     let mut starting = reservation.launch_with_job(pool, launch.prepared, launch.review,
         journal, store, authority, launch.containment, || stamp(clock))?;
-    #[cfg(target_os = "linux")]
     let bootstrap_host = &mut physical_profile;
-    #[cfg(windows)]
-    let bootstrap_host = &mut *host;
     let boot = starting.bootstrap(pool, journal, store, authority, launch.bootstrap,
         request.connection.clone(), resume_native, startup_decoder, bootstrap_host,
         launch.observation, request.timeout_ms, || stamp(clock)).await;
-    #[cfg(target_os = "linux")]
     let boot = boot.and_then(|value| {
         physical_profile.check_live(stamp(clock)).map_err(admission::Failure::from)?;
         Ok(value)
@@ -340,7 +345,6 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         }
     };
     if active.status() != managed::OwnerStatus::Closed { return Err(Error::Recovery); }
-    #[cfg(target_os = "linux")]
     physical_profile.check_closed(clock.now_ms()?)?;
     let terminal = native_adapter::Terminal {
         outcome: clean_outcome(report.outcome)?, session: publisher.session(),

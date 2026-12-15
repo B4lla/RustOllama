@@ -129,10 +129,34 @@ impl Principal {
     pub fn profile_identity(&self,path:&Path)->Result<Digest,Error>{
         self.private(path,true,true)?;
         let mut h=Sha256::new();h.update(b"rust-ai/codex-windows-profile/v1");
-        for x in [self.sid.as_bytes(),path.to_str().ok_or(Error::Path)?.as_bytes()]{
+        let mut marker=self.private_file(&path.join(".rustollama-profile"),32)?;
+        let mut random=[0u8;32];
+        std::io::Read::read_exact(&mut marker,&mut random).map_err(|_|Error::Io)?;
+        if marker.metadata().map_err(|_|Error::Io)?.len()!=32 || random==[0;32]{return Err(Error::Review);}
+        for x in [self.sid.as_bytes(),path.to_str().ok_or(Error::Path)?.as_bytes(),random.as_slice()]{
             h.update((x.len() as u64).to_le_bytes());h.update(x);
         }
         Ok(h.finalize().into())
+    }
+    /// Explicit new slot marker, not a way to adopt an existing native
+    /// auth directory. The private root must already have reviewed ACLs.
+    pub fn initialize_profile(&self,path:&Path,config:&[u8],expected:Digest,confirmed:bool)->Result<Digest,Error>{
+        use std::io::Write;
+        self.revalidate()?;
+        self.private(path,true,true)?;
+        let actual:Digest=Sha256::digest(config).into();
+        if !confirmed || config.is_empty() || config.len()>64*1024 || actual!=expected
+            || fs::read_dir(path).map_err(|_|Error::Io)?.next().is_some(){return Err(Error::Review);}
+        let mut random=[0u8;32];
+        getrandom::fill(&mut random).map_err(|_|Error::Io)?;
+        if random==[0;32]{return Err(Error::Review);}
+        for (name,bytes) in [(".rustollama-profile",random.as_slice()),("config.toml",config)]{
+            let target=path.join(name);
+            let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|_|Error::Io)?;
+            file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_|Error::Io)?;
+            self.private(&target,false,false)?;
+        }
+        self.profile_identity(path)
     }
     pub fn private_file(&self,path:&Path,limit:u64)->Result<File,Error>{
         self.private(path,false,false)?;
