@@ -117,7 +117,8 @@ fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>
 struct LocalBranch{name:String,oid:String}
 #[derive(Clone)]
 struct BranchPlan{target:LocalBranch,observed:Snapshot}
-fn parse_local_branches(raw:&[u8])->Result<Vec<LocalBranch>,Failure>{
+fn parse_local_branches(raw:&[u8])->Result<Vec<LocalBranch>,Failure>{parse_branch_refs(raw,"refs/heads/")}
+fn parse_branch_refs(raw:&[u8],prefix:&str)->Result<Vec<LocalBranch>,Failure>{
     if raw.len()>MAX_BYTES{return Err(Failure::Limit);}
     if !raw.is_empty()&&!raw.ends_with(b"\n"){return Err(Failure::Invalid);}
     let text=std::str::from_utf8(raw).map_err(|_|Failure::Invalid)?;
@@ -125,7 +126,7 @@ fn parse_local_branches(raw:&[u8])->Result<Vec<LocalBranch>,Failure>{
     for line in text.split_terminator('\n'){
         if branches.len()>=ai_git_inspect::MAX_RECORDS{return Err(Failure::Limit);}
         let (reference,oid)=line.split_once('\0').ok_or(Failure::Invalid)?;
-        let name=reference.strip_prefix("refs/heads/").ok_or(Failure::Invalid)?;
+        let name=reference.strip_prefix(prefix).ok_or(Failure::Invalid)?;
         if name.is_empty()||name.len()>1024||name.chars().any(|c|c.is_control())||
             !matches!(oid.len(),40|64)||!oid.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))||
             branches.last().is_some_and(|b|b.name.as_str()>=name){return Err(Failure::Invalid);}
@@ -148,6 +149,37 @@ fn clean_for_switch(s:&Snapshot,target:&LocalBranch)->bool{
 fn read_local_branches(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Vec<LocalBranch>,Failure>{
     let raw=run_git(root,binary,&["for-each-ref","--sort=refname","--format=%(refname)%00%(objectname)","refs/heads/"],flag)?;
     parse_local_branches(&raw)
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn read_remote_branches(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Vec<LocalBranch>,Failure>{
+    let raw=run_git(root,binary,&["for-each-ref","--sort=refname","--format=%(refname)%00%(objectname)","refs/remotes/"],flag)?;
+    parse_branch_refs(&raw,"refs/remotes/")
+}
+#[derive(Clone)]
+struct ComparePlan{target:LocalBranch,head:String,remote:bool}
+#[derive(Clone)]
+struct BranchComparison{target:LocalBranch,head:String,ahead:u64,behind:u64}
+fn parse_divergence(raw:&[u8])->Result<(u64,u64),Failure>{
+    let s=std::str::from_utf8(raw).map_err(|_|Failure::Invalid)?.strip_suffix('\n').ok_or(Failure::Invalid)?;
+    let (a,b)=s.split_once('\t').ok_or(Failure::Invalid)?;
+    let number=|v:&str|if !v.is_empty()&&v.len()<=20&&v.bytes().all(|c|c.is_ascii_digit()){v.parse::<u64>().map_err(|_|Failure::Invalid)}else{Err(Failure::Invalid)};
+    Ok((number(a)?,number(b)?))
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn compare_branches(root:&Path,binary:&Path,plan:ComparePlan,flag:&AtomicBool)->Result<BranchComparison,Failure>{
+    let verify=||->Result<(),Failure>{
+        let current=read_live(root,binary,flag)?;
+        if current.head!=Head::Commit(plan.head.clone()){return Err(Failure::Changed);}
+        let refs=if plan.remote{read_remote_branches(root,binary,flag)?}else{read_local_branches(root,binary,flag)?};
+        if !refs.contains(&plan.target){return Err(Failure::Changed);}Ok(())
+    };
+    // Only observed full object IDs, never user-supplied revision expressions.
+    let valid=|id:&str|matches!(id.len(),40|64)&&id.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'));
+    if !valid(&plan.head)||!valid(&plan.target.oid){return Err(Failure::Invalid);}
+    verify()?;
+    let range=format!("{}...{}",plan.head,plan.target.oid);
+    let (ahead,behind)=parse_divergence(&run_git(root,binary,&["rev-list","--left-right","--count",&range,"--"],flag)?)?;
+    verify()?;Ok(BranchComparison{target:plan.target,head:plan.head,ahead,behind})
 }
 #[cfg(all(target_os="linux",feature="offline-db"))]
 fn switch_branch(root:&Path,binary:&Path,plan:BranchPlan,flag:&AtomicBool)->GitResult{
@@ -373,7 +405,7 @@ impl GitCaptureFilter {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize), DiffStaged, DiffUnstaged, DiffBack, DiffPrevious, DiffNext, PrepareStage, PrepareUnstage, ConfirmIndex, DiscardIndex, Branches, BranchBack, BranchPrevious, BranchNext, BranchSelect(usize), PrepareSwitch, ConfirmSwitch, DiscardSwitch, BeginCommit, BeginBranch, ReviewCommit, ConfirmCommit, DiscardCommit }
+pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize), DiffStaged, DiffUnstaged, DiffBack, DiffPrevious, DiffNext, PrepareStage, PrepareUnstage, ConfirmIndex, DiscardIndex, Branches, BranchBack, BranchPrevious, BranchNext, BranchSelect(usize), RemoteBranches, CompareBranch, PrepareSwitch, ConfirmSwitch, DiscardSwitch, BeginCommit, BeginBranch, ReviewCommit, ConfirmCommit, DiscardCommit }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled, Repository, Timeout }
 
@@ -489,10 +521,12 @@ pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicB
     diff_kind:Option<ProjectDiffKind>,
     index_plan:Option<IndexPlan>,
     branch_list:bool,
+    remote_list:bool,
+    compare_plan:Option<ComparePlan>,
     branch_plan:Option<BranchPlan>,
     commit_plan:Option<CommitPlan>,
 }
-enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview),Index(IndexReceipt,Option<Snapshot>),Branches(Vec<LocalBranch>)}
+enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview),Index(IndexReceipt,Option<Snapshot>),Branches(Vec<LocalBranch>),Comparison(BranchComparison)}
 pub struct GitCaptureCompletion { revision: u64, result: Result<GitResult, Failure> }
 impl GitCaptureRequest {
     pub fn revision(&self) -> u64 { self.revision }
@@ -503,8 +537,10 @@ impl GitCaptureRequest {
                 Ok(if plan.create_branch{create_local_branch(&self.path,binary,plan,&self.cancel)}else{commit_index(&self.path,binary,plan,&self.cancel)})
             }else if let Some(plan)=self.branch_plan{
                 Ok(switch_branch(&self.path,binary,plan,&self.cancel))
+            }else if let Some(plan)=self.compare_plan{
+                compare_branches(&self.path,binary,plan,&self.cancel).map(GitResult::Comparison)
             }else if self.branch_list{
-                read_local_branches(&self.path,binary,&self.cancel).map(GitResult::Branches)
+                if self.remote_list{read_remote_branches(&self.path,binary,&self.cancel).map(GitResult::Branches)}else{read_local_branches(&self.path,binary,&self.cancel).map(GitResult::Branches)}
             }else if let Some(plan)=self.index_plan{
                 Ok(mutate_index(&self.path,binary,plan,&self.cancel))
             }else if let Some(kind)=self.diff_kind{
@@ -528,6 +564,9 @@ pub(crate) struct GitCapture {
     index_receipt:Option<IndexReceipt>,
     branches:Option<Vec<LocalBranch>>,
     branch_loading:bool,
+    remote_list:bool,
+    comparison_loading:bool,
+    comparison:Option<BranchComparison>,
     branch_start:usize,
     branch_selected:Option<usize>,
     branch_plan:Option<BranchPlan>,
@@ -555,7 +594,7 @@ pub(crate) struct GitCapture {
 }
 impl Default for GitCapture {
     fn default() -> Self {
-        Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, git_write_opt_in:false,scope_write:false,index_plan:None,index_inflight:false,index_receipt:None,branches:None,branch_loading:false,branch_start:0,branch_selected:None,branch_plan:None,switch_receipt:false,commit_receipt:false,create_receipt:false,branch_draft:false,commit_draft:None,commit_plan:None, active:false, revision:0, pending:None, running:None, failure:None,
+        Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, git_write_opt_in:false,scope_write:false,index_plan:None,index_inflight:false,index_receipt:None,branches:None,branch_loading:false,remote_list:false,comparison_loading:false,comparison:None,branch_start:0,branch_selected:None,branch_plan:None,switch_receipt:false,commit_receipt:false,create_receipt:false,branch_draft:false,commit_draft:None,commit_plan:None, active:false, revision:0, pending:None, running:None, failure:None,
             snapshot:None, diff:None,diff_loading:None,diff_start:0, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
             selected:None, view:Display::empty(Panel::Changes,0) }
     }
@@ -626,8 +665,14 @@ impl GitCapture {
         if !self.advance(){return false;}
         self.commit_draft=Some(draft);self.rebuild(locale);true
     }
+    fn selected_comparison(&self)->Option<ComparePlan>{
+        if self.project_scope.is_none()||self.busy(){return None;}
+        let Head::Commit(head)=&self.snapshot.as_ref()?.head else{return None;};
+        let target=self.branches.as_ref()?.get(self.branch_selected?)?.clone();
+        Some(ComparePlan{target,head:head.clone(),remote:self.remote_list})
+    }
     fn selected_branch_plan(&self)->Option<BranchPlan>{
-        if !self.git_write_opt_in||!self.scope_write||self.project_scope.is_none()||
+        if self.remote_list||!self.git_write_opt_in||!self.scope_write||self.project_scope.is_none()||
             self.busy()||self.index_receipt==Some(IndexReceipt::Uncertain){return None;}
         let snapshot=self.snapshot.as_ref()?;
         let target=self.branches.as_ref()?.get(self.branch_selected?)?;
@@ -663,6 +708,7 @@ impl GitCapture {
                 BranchPrevious=>self.active&&!self.busy()&&self.branch_start>0,
                 BranchNext=>self.active&&!self.busy()&&self.branches.as_ref().is_some_and(|b|self.branch_start.saturating_add(PAGE)<b.len()),
                 BranchSelect(i)=>self.active&&!self.busy()&&self.branches.as_ref().is_some_and(|b|i<b.len()&&i>=self.branch_start&&i<self.branch_start.saturating_add(PAGE))&&self.branch_selected!=Some(i),
+                CompareBranch=>self.active&&self.selected_comparison().is_some(),
                 PrepareSwitch=>self.active&&self.selected_branch_plan().is_some(),
                 _=>false,
             };
@@ -684,8 +730,8 @@ impl GitCapture {
             BeginCommit=>self.active&&self.commit_allowed(),
             BeginBranch=>self.active&&self.branch_creation_allowed(),
             ReviewCommit|ConfirmCommit|DiscardCommit=>false,
-            Branches=>self.active&&!self.busy()&&self.project_scope.is_some()&&self.snapshot.is_some(),
-            BranchBack|BranchPrevious|BranchNext|BranchSelect(_)|PrepareSwitch|ConfirmSwitch|DiscardSwitch|ConfirmIndex|DiscardIndex|DiffBack|DiffPrevious|DiffNext=>false,
+            Branches|RemoteBranches=>self.active&&!self.busy()&&self.project_scope.is_some()&&self.snapshot.is_some(),
+            BranchBack|BranchPrevious|BranchNext|BranchSelect(_)|CompareBranch|PrepareSwitch|ConfirmSwitch|DiscardSwitch|ConfirmIndex|DiscardIndex|DiffBack|DiffPrevious|DiffNext=>false,
             Open => !self.active,
             Close => self.active,
             Load => self.active && !self.busy(),
@@ -723,7 +769,8 @@ impl GitCapture {
             controls.push(spec("git-branch-back",Text::GitProjectDiffBack,BranchBack,false));
             controls.push(spec("git-branch-prev",Text::Previous,BranchPrevious,false));
             controls.push(spec("git-branch-next",Text::Next,BranchNext,false));
-            if self.git_write_opt_in&&self.scope_write{controls.push(spec("git-branch-prepare",Text::GitBranchPrepare,PrepareSwitch,false));}
+            controls.push(spec("git-branch-compare",Text::GitCompareBranch,CompareBranch,false));
+            if !self.remote_list&&self.git_write_opt_in&&self.scope_write{controls.push(spec("git-branch-prepare",Text::GitBranchPrepare,PrepareSwitch,false));}
             return controls;
         }
         if self.diff.is_some()||self.diff_loading.is_some(){
@@ -736,6 +783,7 @@ impl GitCapture {
         if self.snapshot.is_some() {
             if self.project_scope.is_some(){
                 controls.push(spec("git-branches",Text::GitBranches,Branches,false));
+                controls.push(spec("git-remote-branches",Text::GitRemoteBranches,RemoteBranches,false));
                 controls.push(spec("git-diff-staged",Text::GitProjectDiffStaged,DiffStaged,false));
                 controls.push(spec("git-diff-unstaged",Text::GitProjectDiffUnstaged,DiffUnstaged,false));
                 if self.git_write_opt_in&&self.scope_write{
@@ -754,7 +802,7 @@ impl GitCapture {
     }
     fn clear_snapshot(&mut self) {
         self.commit_draft=None;self.commit_plan=None;self.branch_draft=false;
-        self.branches=None;self.branch_loading=false;self.branch_start=0;self.branch_selected=None;self.branch_plan=None;
+        self.branches=None;self.branch_loading=false;self.remote_list=false;self.comparison_loading=false;self.comparison=None;self.branch_start=0;self.branch_selected=None;self.branch_plan=None;
         self.index_plan=None;self.diff=None;self.diff_loading=None;self.diff_start=0;
         self.snapshot = None; self.indices.clear(); self.counts = [0;6]; self.start = 0;
         self.filter = GitCaptureFilter::All; self.selected = None;
@@ -792,7 +840,7 @@ impl GitCapture {
                 self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
-                    diff_kind:None,index_plan:None,branch_list:false,branch_plan:None,commit_plan:None,
+                    diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None,
                 });
             }
             BeginCommit|BeginBranch=>{self.branch_draft=command==BeginBranch;self.commit_draft=Some(String::new());},
@@ -809,19 +857,27 @@ impl GitCapture {
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=false;self.commit_receipt=!create_branch;self.create_receipt=create_branch;
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
-                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,branch_plan:None,commit_plan:Some(plan)});
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:Some(plan)});
             }
-            Branches=>{
+            Branches|RemoteBranches=>{
                 let Some(path)=self.path.clone()else{return false;};
+                self.remote_list=command==RemoteBranches;self.comparison=None;
                 self.branches=None;self.branch_loading=true;self.branch_start=0;self.branch_selected=None;self.failure=None;
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
-                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:true,branch_plan:None,commit_plan:None});
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:true,remote_list:self.remote_list,compare_plan:None,branch_plan:None,commit_plan:None});
             }
-            BranchBack=>{self.branches=None;self.branch_loading=false;self.branch_start=0;self.branch_selected=None;self.failure=None;},
-            BranchPrevious=>{self.branch_start=self.branch_start.saturating_sub(PAGE);self.branch_selected=None;},
-            BranchNext=>{self.branch_start=self.branch_start.saturating_add(PAGE);self.branch_selected=None;},
-            BranchSelect(i)=>self.branch_selected=Some(i),
+            BranchBack=>{self.branches=None;self.branch_loading=false;self.remote_list=false;self.comparison=None;self.branch_start=0;self.branch_selected=None;self.failure=None;},
+            BranchPrevious=>{self.branch_start=self.branch_start.saturating_sub(PAGE);self.branch_selected=None;self.comparison=None;},
+            BranchNext=>{self.branch_start=self.branch_start.saturating_add(PAGE);self.branch_selected=None;self.comparison=None;},
+            BranchSelect(i)=>{self.branch_selected=Some(i);self.comparison=None;self.failure=None;},
+            CompareBranch=>{
+                let Some(path)=self.path.clone()else{return false;};let Some(plan)=self.selected_comparison()else{return false;};
+                self.comparison=None;self.comparison_loading=true;self.failure=None;
+                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                    #[cfg(all(target_os="linux",feature="offline-db"))]
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:Some(plan),branch_plan:None,commit_plan:None});
+            }
             PrepareSwitch=>{self.branch_plan=self.selected_branch_plan();if self.branch_plan.is_none(){return false;}},
             DiscardSwitch=>self.branch_plan=None,
             ConfirmSwitch=>{
@@ -830,7 +886,7 @@ impl GitCapture {
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=true;self.commit_receipt=false;self.create_receipt=false;
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
-                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,branch_plan:Some(plan),commit_plan:None});
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:Some(plan),commit_plan:None});
             }
             PrepareStage|PrepareUnstage=>{
                 let kind=if command==PrepareStage{IndexKind::Stage}else{IndexKind::Unstage};
@@ -844,7 +900,7 @@ impl GitCapture {
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=false;self.commit_receipt=false;self.create_receipt=false;
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
-                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:Some(plan),branch_list:false,branch_plan:None,commit_plan:None});
+                    live_binary:self.live_binary.clone(),diff_kind:None,index_plan:Some(plan),branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None});
             }
             DiffStaged|DiffUnstaged=>{
                 let Some(path)=self.path.clone()else{return false;};
@@ -853,7 +909,7 @@ impl GitCapture {
                 self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
-                    diff_kind:Some(kind),index_plan:None,branch_list:false,branch_plan:None,commit_plan:None,
+                    diff_kind:Some(kind),index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None,
                 });
             }
             DiffBack=>{self.diff=None;self.diff_loading=None;self.diff_start=0;self.failure=None;},
@@ -897,6 +953,12 @@ impl GitCapture {
             if self.index_receipt!=Some(IndexReceipt::Applied){self.failure=Some(Failure::Changed);}
             let _=self.advance();self.rebuild(locale);return true;
         }
+        if self.comparison_loading{
+            self.comparison_loading=false;self.comparison=None;self.failure=None;
+            if cancelled{self.clear_snapshot();if self.active{self.failure=Some(Failure::Cancelled);}}
+            else{match completion.result{Ok(GitResult::Comparison(c))=>self.comparison=Some(c),Ok(_)=>self.failure=Some(Failure::Invalid),Err(f)=>self.failure=Some(f)}}
+            let _=self.advance();self.rebuild(locale);return true;
+        }
         if self.branch_loading{
             self.branch_loading=false;self.branch_start=0;self.branch_selected=None;self.failure=None;
             if cancelled{self.clear_snapshot();if self.active{self.failure=Some(Failure::Cancelled);}}
@@ -930,7 +992,7 @@ impl GitCapture {
                     self.index_receipt=None;self.switch_receipt=false;self.commit_receipt=false;self.create_receipt=false;
                     self.reindex();
                 }
-                Ok(GitResult::Diff(..)|GitResult::Index(..)|GitResult::Branches(..))=>self.failure=Some(Failure::Invalid),
+                Ok(GitResult::Diff(..)|GitResult::Index(..)|GitResult::Branches(..)|GitResult::Comparison(..))=>self.failure=Some(Failure::Invalid),
                 Err(failure) => self.failure = Some(failure),
             }
         }
@@ -953,7 +1015,7 @@ impl GitCapture {
                 let end=self.branch_start.saturating_add(PAGE).min(branches.len());
                 let rows=branches.get(self.branch_start..end).unwrap_or_default().iter().enumerate().map(|(slot,b)|{
                     let i=self.branch_start+slot;
-                    let current=self.snapshot.as_ref().is_some_and(|s|s.branch==Branch::Named(b.name.as_bytes().to_vec()));
+                    let current=!self.remote_list&&self.snapshot.as_ref().is_some_and(|s|s.branch==Branch::Named(b.name.as_bytes().to_vec()));
                     Row{index:i,text:format!("{}{} · {}",if current{"* "}else if self.branch_selected==Some(i){"▶ "}else{"  "},escaped(b.name.as_bytes(),1024),b.oid),
                         action:self.action(GitCaptureCommand::BranchSelect(i)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}
                 }).collect();
@@ -1035,9 +1097,13 @@ impl GitCapture {
             return lines;
         }
         if let Some(branches)=&self.branches{
-            lines.push(format!("{}: {}",tr(locale,"Local branches (observed)","Ramas locales (observadas)"),branches.len()));
-            lines.push(tr(locale,"* current branch. Select an existing branch; switching requires both write permissions and a clean repository.",
-                "* rama actual. Selecciona una rama existente; cambiar requiere ambos permisos de escritura y repositorio limpio.").into());
+            lines.push(format!("{}: {}",if self.remote_list{tr(locale,"Remote-tracking refs (local cache)","Referencias remotas (caché local)")}else{tr(locale,"Local branches (observed)","Ramas locales (observadas)")},branches.len()));
+            lines.push(if self.remote_list{tr(locale,"Cached refs may be stale or symbolic aliases. No network request, checkout or push.","Las referencias en caché pueden estar obsoletas o ser alias simbólicos. Sin conexión de red, checkout ni push.")}else{tr(locale,"* current branch. Select a branch to compare or switch with both write permissions and a clean repository.","* rama actual. Selecciona una rama para comparar o cambiar con ambos permisos de escritura y repositorio limpio.")}.into());
+            if let Some(c)=&self.comparison{
+                lines.push(format!("HEAD {} · {} {}",c.head,escaped(c.target.name.as_bytes(),1024),c.target.oid));
+                lines.push(format!("{}: {} · {}: {}",tr(locale,"HEAD-only commits","Commits solo en HEAD"),c.ahead,tr(locale,"Target-only commits","Commits solo en destino"),c.behind));
+                lines.push(tr(locale,"Local commit graph observation, not a server or mergeability check.","Observación del grafo local de commits, no consulta del servidor ni comprobación de fusionabilidad.").into());
+            }
             return lines;
         }
         if let Some((kind,review))=&self.diff{
@@ -1275,6 +1341,26 @@ mod tests {
         let mut s=parse(&raw(b""))?;assert!(!clean_for_switch(&s,&b[1]));
         s.head=Head::Commit(oid);assert!(clean_for_switch(&s,&b[1]));assert!(!clean_for_switch(&s,&b[0]));
         s.entries=parse(&raw(b"? dirty\0"))?.entries;assert!(!clean_for_switch(&s,&b[1]));Ok(())
+    }
+    #[test]
+    fn remote_refs_and_divergence_are_bounded()->Result<(),Failure>{
+        let oid="a".repeat(40);let bytes=format!("refs/remotes/origin/main\0{oid}\n");
+        assert_eq!(parse_branch_refs(bytes.as_bytes(),"refs/remotes/")?[0].name,"origin/main");assert!(parse_local_branches(bytes.as_bytes()).is_err());
+        assert_eq!(parse_divergence(b"12\t3\n")?,(12,3));assert!(parse_divergence(b"1\t2\textra\n").is_err());assert!(parse_divergence(b"-1\t2\n").is_err());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn remote_catalog_cannot_switch_and_comparison_is_revision_bound()->Result<(),Failure>{
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"),true);c.map_project(PathBuf::from("/first"),"w/p".into(),true);
+        let mut status=parse(&raw(b""))?;status.head=Head::Commit("a".repeat(40));inject(&mut c,status);
+        assert!(apply(&mut c,GitCaptureCommand::RemoteBranches));let req=c.take().ok_or(Failure::Worker)?;assert!(req.remote_list);
+        let target=LocalBranch{name:"origin/main".into(),oid:"b".repeat(40)};
+        assert!(c.complete(GitCaptureCompletion{revision:req.revision,result:Ok(GitResult::Branches(vec![target.clone()]))},Locale::En));
+        assert!(apply(&mut c,GitCaptureCommand::BranchSelect(0)));assert!(!apply(&mut c,GitCaptureCommand::PrepareSwitch));
+        let rev=c.revision;assert!(apply(&mut c,GitCaptureCommand::CompareBranch));assert!(!c.apply(rev,GitCaptureCommand::CompareBranch,Locale::En));
+        let req=c.take().ok_or(Failure::Worker)?;assert!(req.compare_plan.as_ref().is_some_and(|p|p.remote&&p.target==target));
+        assert!(c.complete(GitCaptureCompletion{revision:req.revision,result:Ok(GitResult::Comparison(BranchComparison{target,head:"a".repeat(40),ahead:2,behind:3}))},Locale::En));
+        assert!(c.comparison.is_some());assert!(apply(&mut c,GitCaptureCommand::BranchBack));assert!(c.comparison.is_none());Ok(())
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     #[test]
