@@ -93,9 +93,17 @@ impl Endpoint {
         Ok(())
     }
     fn observe(&mut self, now: u64) -> Result<(), Error> {
-        if now < self.last_now || self.plan.as_ref().is_none_or(|p| now >= p.expires_ms()) {
-            self.plan = None;
-            self.pending = None;
+        if now < self.last_now || self.plan.is_none(){
+            self.plan=None;self.pending=None;
+            return Err(Error::Binding);
+        }
+        if self.expired_deferred(now){
+            // Preserve only the unadmitted plan for independent discard.
+            // No Status, Propose, or execute succeeds after expiry.
+            return Err(Error::Binding);
+        }
+        if self.plan.as_ref().is_some_and(|p|now>=p.expires_ms()){
+            self.plan=None;self.pending=None;
             return Err(Error::Binding);
         }
         self.last_now = now;
@@ -167,8 +175,12 @@ impl Endpoint {
                 Ok(())
             }
             Err(e) => {
-                self.plan = None;
-                self.pending = None;
+                // An expiry during an awaited observation may still be
+                // discarded after a fresh route/absence review. Other
+                // failures invalidate the plan immediately.
+                if !self.expired_deferred(clock()){
+                    self.plan=None;self.pending=None;
+                }
                 Err(e)
             }
         }
