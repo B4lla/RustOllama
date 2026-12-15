@@ -17,6 +17,8 @@ pub mod approvals;
 pub mod file_changes;
 pub mod history_text;
 pub mod journal_host;
+#[cfg(any(windows,target_os="linux"))]
+pub mod projection;
 pub mod chat_stream;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};

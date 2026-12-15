@@ -603,6 +603,27 @@ impl<B: OsStore> Runtime<B> {
             clock,registration_evidence,progress).await
     }
 
+    /// Opt-in concrete native-ID projection for the foreground route.
+    /// The installed host must use the same projected IDs for NativeLink,
+    /// history proof and checkpoint evidence. Existing legacy mappings
+    /// are not silently reinterpreted.
+    pub async fn prepare_and_send_projected<A,H,I>(&mut self,session:&SessionId,correlation:CorrelationId,
+        input:crate::codex_intent::Input,intent_authority:&mut I,authority:&mut A,driver:&mut H,
+        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
+        clock:&impl Clock,registration_evidence:EvidenceId,progress:crate::codex_progress::Writer,
+    )->Result<codex_runner::Completed,Error>
+    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,
+        H:turn_driver::Host,I:crate::codex_intent::Authority,
+    {
+        let request=&input.request;
+        let projection=wire_v2::projection::Projection::new(&request.selection,&request.segment.thread,
+            request.connection.clone(),request.existing_link.as_ref().map(|l|l.protocol.clone()))
+            .map_err(|_|Error::RecoveryRequired)?;
+        let mut mapped=wire_v2::projection::Projected::new(authority,projection);
+        self.prepare_and_send(session,correlation,input,intent_authority,&mut mapped,driver,
+            startup_decoder,decoder,clock,registration_evidence,progress).await
+    }
+
     /// Local UI stream and cancellation channel. Commit is reported only
     /// after the broker receipt and F01 assistant-message transaction.
     pub async fn send_with_progress<A,H>(&mut self,session:&SessionId,correlation:CorrelationId,
