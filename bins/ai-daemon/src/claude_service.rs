@@ -476,6 +476,9 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
     pub(crate) fn logical_session(&self) -> &SessionId {
         self.binding.session()
     }
+    pub(crate) fn logical_conversation(&self)->&ai_domain::ConversationId{
+        self.binding.conversation()
+    }
     pub(crate) fn account_id(&self) -> &str {
         self.binding.pin().verified().account.key.account.as_str()
     }
