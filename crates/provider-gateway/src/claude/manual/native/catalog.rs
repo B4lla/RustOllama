@@ -1006,8 +1006,22 @@ mod tests {
         for path in [base.join("first"),base.join("first/config"),base.join("first/temp")]{
             fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let prepared=PreparedRun::new(catalog,key("first"),&binary,&workspace,Mode::AuthLogin).unwrap();
+        let profile_home=base.join("first");
+        for mode in [Mode::AuthLogin,Mode::AuthLogout,Mode::AuthStatus]{
+            let review=catalog.external_launch_preview(&key("first"),&binary,Path::new("-"),mode).unwrap();
+            assert_eq!(review.working_directory(),profile_home.as_path());
+            let legacy=catalog.external_launch_preview(&key("first"),&binary,&workspace,mode).unwrap();
+            assert_eq!(legacy.working_directory(),profile_home.as_path());
+            assert!(catalog.external_launch_preview(&key("first"),&binary,&profile_home,mode).is_err());
+        }
+        for mode in [Mode::Open,Mode::ResumePicker]{
+            assert!(catalog.external_launch_preview(&key("first"),&binary,Path::new("-"),mode).is_err());
+            let review=catalog.external_launch_preview(&key("first"),&binary,&workspace,mode).unwrap();
+            assert_eq!(review.working_directory(),workspace.as_path());
+        }
+        let prepared=PreparedRun::new(catalog,key("first"),&binary,Path::new("-"),Mode::AuthLogin).unwrap();
         assert_eq!(prepared.mode(),Mode::AuthLogin);
+        assert_eq!(prepared.working_directory(),profile_home.as_path());
         assert_eq!(prepared.sha256_hex().len(),64);
         assert!(Journal::open(&base).is_err());
         assert!(!base.join(EXTERNAL).exists());
