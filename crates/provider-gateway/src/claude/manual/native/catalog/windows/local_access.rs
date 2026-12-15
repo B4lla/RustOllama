@@ -8,6 +8,7 @@ use std::{fs::{File,OpenOptions},os::windows::fs::{MetadataExt,OpenOptionsExt},
 use verifysign::{CodeSignVerifier,Name,Revocation,VerifyPolicy};
 use winsafe::{self as w,co,prelude::*};
 use std::io::{self,BufRead,IsTerminal,Read,Write};
+use sha2::{Digest,Sha256};
 
 const ANTHROPIC:&str="Anthropic, PBC";
 const MICROSOFT:&str="Microsoft Corporation";
@@ -137,6 +138,38 @@ impl LocalAccess{
         let mut access=Self::inspect(root)?;
         access.foreground=true;
         Ok(access)
+    }
+    /// Correlation metadata, not hardware attestation. Never display the
+    /// underlying Windows installation identifier.
+    pub(super) fn restart_sample(&mut self)->Result<([u8;8],u64),Error>{
+        let owner=self.principal.owner().clone();
+        let root=self.root.clone();
+        self.store(&root,&owner)?;
+        let (drive,serial)=volume_identity(&root)?;
+        let w::RegistryValue::Sz(machine)=w::HKEY::LOCAL_MACHINE.RegGetValue(
+            Some(r"SOFTWARE\Microsoft\Cryptography"),Some("MachineGuid"),
+            co::RRF::RT_REG_SZ|co::RRF::SUBKEY_WOW6464KEY).map_err(|_|Error::Identity)?
+            else{return Err(Error::Identity);};
+        if machine.len()!=36||!machine.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){
+            return Err(Error::Identity);
+        }
+        let mut hash=Sha256::new();
+        hash.update(b"rustollama-fixed-fence-restart-v1\0");
+        hash.update(machine.to_ascii_lowercase().as_bytes());
+        hash.update([drive]);hash.update(serial.to_le_bytes());
+        hash.update(owner.as_str().as_bytes());
+        hash.update(root.to_str().ok_or(Error::Path)?.as_bytes());
+        let digest=hash.finalize();
+        let binding=digest[..8].try_into().map_err(|_|Error::Identity)?;
+        self.principal.recheck()?;
+        Ok((binding,w::GetTickCount64()))
+    }
+    pub(super) fn confirm_restart(&mut self,review:&ExternalReview)->Result<(),Error>{
+        if !self.foreground{return Err(Error::Identity);}
+        require_normal_console()?;self.principal.recheck()?;
+        println!("Recovery requires a full restart of the same Windows installation, no snapshot restore, cloned disk or migrated store. Close any independently started Claude sessions.");
+        prompt_exact("To confirm those conditions and release the old fence, enter",&format!("RECOVER {}",review.token))?;
+        self.principal.recheck()
     }
     pub(super) fn confirm_finished(&mut self,review:&ExternalReview)->Result<(),Error>{
         if !self.foreground{return Err(Error::Identity);}

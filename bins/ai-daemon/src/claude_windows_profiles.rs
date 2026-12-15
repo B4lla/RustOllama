@@ -5,7 +5,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Component,Path,PathBuf},os::windows::fs::MetadataExt};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nRun requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nRun requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -22,7 +22,7 @@ fn mode(raw:&OsStr)->Option<Mode>{
 enum Operation{
     Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode},
     Run{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode,token:String},
-    Report{account:AccountId,exit:i32},FenceReview,FenceInit,Create(AccountId),Remove(AccountId),
+    Report{account:AccountId,exit:i32},FenceReview,FenceInit,FenceRecover(String),Create(AccountId),Remove(AccountId),
 }
 fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
     // Require explicit absolute local path; the gateway additionally
@@ -60,6 +60,11 @@ fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error
         ("lab-claude-win-auth-report",[id,exit]) if exit=="0"||exit=="1"=>
             Operation::Report{account:account(id)?,exit:if exit=="0"{0}else{1}},
         ("lab-claude-win-fence-review",[])=>Operation::FenceReview,
+        ("lab-claude-win-fence-recover",[token,flag]) if flag=="--confirm-restart"=>{
+            let token=token.to_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+                .ok_or_else(invalid)?.to_owned();
+            Operation::FenceRecover(token)
+        }
         ("lab-claude-win-fence-init",[flag]) if flag=="--confirm-maintenance"=>Operation::FenceInit,
         ("lab-claude-win-run",[id,exe,workspace,kind,token,flag]) if flag=="--confirm-interactive"=>{
             let token=token.to_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
@@ -92,6 +97,15 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
         println!("No release performed. Independent proof that all processes have ended is required.");
         return Ok(());
     }
+    let op=match op{
+        Operation::FenceRecover(token)=>{
+            WindowsRecovery::inspect(root,access).map_err(error)?
+                .recover_after_restart(&token).map_err(error)?;
+            println!("fixed_fence_recovered=true state=idle prior_boot=true");
+            return Ok(());
+        }
+        op=>op,
+    };
     let mut catalog=WindowsCatalog::open(root,access).map_err(error)?;
     match op{
         Operation::List=>{
@@ -132,7 +146,7 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
         }
         Operation::Create(id)=>{catalog.create(id).map_err(error)?;println!("profile_created=true logged_in=unverified");}
         Operation::Remove(id)=>{catalog.remove(id).map_err(error)?;println!("registration_removed=true native_files_preserved=true");}
-        Operation::Verify(_)|Operation::FenceReview=>return Err(error("invalid catalog operation")),
+        Operation::Verify(_)|Operation::FenceReview|Operation::FenceRecover(_)=>return Err(error("invalid catalog operation")),
     }
     Ok(())
 }
@@ -148,7 +162,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     };
     let root=root.ok_or_else(||error("missing private store"))?;
     let maintenance=matches!(&op,Operation::Create(_)|Operation::Remove(_)|Operation::FenceInit);
-    let foreground=matches!(&op,Operation::Run{..});
+    let foreground=matches!(&op,Operation::Run{..}|Operation::FenceRecover(_));
     if (maintenance||foreground||matches!(&op,Operation::Preview{..}|Operation::FenceReview))&&!local_console(){
         return Err(error("local interactive console required").into());
     }
@@ -191,6 +205,7 @@ mod tests{
         assert!(parse(&args(&["lab-claude-win-run",r"C:\missing"])).is_err());
         assert!(parse(&args(&["lab-claude-win-create",r"C:\missing","a","--confirm"])).is_err());
         assert!(parse(&args(&["lab-claude-win-fence-release",r"C:\missing","token"])).is_err());
+        assert!(parse(&args(&["lab-claude-win-fence-recover",r"C:\missing","bad-token","--confirm-restart"])).is_err());
         assert!(parse(&args(&["lab-claude-win-fence-init",r"C:\missing","--confirm"])).is_err());
         assert!(parse(&args(&["lab-claude-win-run",r"C:\missing","a",r"C:\missing.exe",r"C:\workspace","login","bad-token","--confirm-interactive"])).is_err());
         assert!(matches!(parse(&args(&["--help"])),Ok(None)));

@@ -446,7 +446,8 @@ impl WindowsCatalog<local_access::LocalAccess>{
         let root=self.catalog.journal.root().to_owned();
         let mut guard=super::fixed_fence::Guard::open_idle(&root)?;
         self.catalog.fault=true;
-        guard.begin()?;
+        let (binding,uptime)=self.access.restart_sample()?;
+        guard.begin_recoverable(binding,uptime)?;
         self.catalog.journal.check_root().map_err(|_|Error::Uncertain)?;
         let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
         let (status,job)=self.run_tracked_reviewed(review,&fence)?;
@@ -549,6 +550,34 @@ impl<A:Access> WindowsRecovery<A>{
             #[cfg(feature="claude-windows-principal-lab")]
             principal,
         })
+    }
+}
+
+#[cfg(feature="claude-windows-local-access-lab")]
+impl WindowsRecovery<local_access::LocalAccess>{
+    /// Only a new-format fixed Pending record with demonstrably lower OS
+    /// uptime on the same local installation can be recovered.
+    pub fn recover_after_restart(mut self,confirmed:&str)->Result<(),Error>{
+        if confirmed!=self.review.token{return Err(Error::Identity);}
+        let root=self.journal.root().to_owned();
+        store(&mut self.access,&root,&self.owner)?;
+        if checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
+        let (binding,uptime)=self.access.restart_sample()?;
+        let mut guard=super::fixed_fence::Guard::open_recovery(&root,binding,uptime)?;
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        self.access.confirm_restart(&self.review)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        store(&mut self.access,&root,&self.owner)?;
+        if external_review(&self.journal,&self.owner)?!=self.review||
+            checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
+        let (fresh_binding,fresh_uptime)=self.access.restart_sample()?;
+        if fresh_binding!=binding||fresh_uptime<uptime{return Err(Error::Uncertain);}
+        guard.finish_recovery(fresh_binding,fresh_uptime)?;
+        store(&mut self.access,&root,&self.owner)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        drop(guard);
+        Catalog::open(self.journal,self.owner)?;
+        Ok(())
     }
 }
 
