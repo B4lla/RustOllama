@@ -21,10 +21,13 @@ pub fn parse_chat_grants(raw:&str)->Result<Vec<ConversationId>,ControlError>{
 pub const MAX_BODY:usize=65_536;
 pub const MAX_TITLE:usize=256;
 pub const PAGE_SIZE:u32=4;
+pub const MAX_SEARCH_BYTES:usize=256;
+/// One request examines at most fifteen saved messages; one extra row is lookahead.
+pub const SEARCH_SCAN_SIZE:u32=15;
 pub const MAX_FRAME:usize=300*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2,Describe=3,Create=4,Rename=5,Delete=6,ListGrants=7}
+pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2,Describe=3,Create=4,Rename=5,Delete=6,ListGrants=7,SearchPage=8}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
@@ -85,6 +88,12 @@ pub struct Reply{
     #[prost(string,repeated,tag="11")] pub grants:Vec<String>,
     #[prost(message,repeated,tag="12")] pub grant_info:Vec<GrantInfo>,
 }
+/// SearchPage uses body for the literal query and message_id for the exact
+/// role selector (empty means all). These fields are never a write receipt.
+pub fn valid_search(query:&str,role:&str)->bool{
+    query.len()<=MAX_SEARCH_BYTES&&!query.chars().any(char::is_control)
+        &&matches!(role,""|"user"|"assistant")&&(!query.is_empty()||!role.is_empty())
+}
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION{return Err(ControlError::Incompatible);}
     let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
@@ -103,6 +112,7 @@ pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
                 _=>Err(ControlError::Invalid),
             }
         }
+        Operation::SearchPage if !admin_fields&&r.after<=i64::MAX as u64&&valid_search(&r.body,&r.message_id)=>Ok(op),
         Operation::ReadPage if !admin_fields&&r.after<=i64::MAX as u64&&r.body.is_empty()&&r.message_id.is_empty()=>Ok(op),
         Operation::AppendUser if !admin_fields&&r.after==0&&!r.body.trim().is_empty()&&r.body.len()<=MAX_BODY=>{
             MessageId::parse(&r.message_id).map_err(|_|ControlError::Invalid)?;Ok(op)
@@ -148,14 +158,17 @@ pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
             }
         }
         Operation::AppendUser if r.chat_info.is_none()&&r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence>0&&r.committed_sequence<=i64::MAX as u64=>Ok(()),
-        Operation::ReadPage if r.chat_info.is_none()&&r.committed_sequence==0&&r.entries.len()<=PAGE_SIZE as usize=>{
+        Operation::ReadPage|Operation::SearchPage if r.chat_info.is_none()&&r.committed_sequence==0&&r.entries.len()<=PAGE_SIZE as usize=>{
             let mut last=request.after;
             for e in &r.entries{
                 if e.sequence<=last||e.sequence>i64::MAX as u64||e.created_ms>i64::MAX as u64||e.body.is_empty()||e.body.len()>MAX_BODY||
                     !matches!(e.role.as_str(),"user"|"assistant")||MessageId::parse(&e.id).is_err(){return Err(ControlError::Invalid);}
+                if op==Operation::SearchPage&&(!e.body.contains(&request.body)||(!request.message_id.is_empty()&&e.role!=request.message_id)){return Err(ControlError::Invalid);}
                 last=e.sequence;
             }
-            if r.next.is_some_and(|n|n!=last||r.entries.len()!=PAGE_SIZE as usize){return Err(ControlError::Invalid);}
+            if op==Operation::SearchPage{
+                if r.next.is_some_and(|n|n<=request.after||n<last||n>i64::MAX as u64||(r.entries.len()==PAGE_SIZE as usize&&n!=last)){return Err(ControlError::Invalid);}
+            }else if r.next.is_some_and(|n|n!=last||r.entries.len()!=PAGE_SIZE as usize){return Err(ControlError::Invalid);}
             Ok(())
         }
         _=>Err(ControlError::Invalid),
@@ -200,6 +213,16 @@ mod tests{
         r.grants.clear();validate_reply(&q,&r)?;
         q.chat="a".into();assert!(validate_request(&q).is_err());
         q.chat.clear();q.confirm=true;assert!(validate_request(&q).is_err());Ok(())
+    }
+    #[test]fn search_cursor_can_cross_empty_windows_but_never_regress()->Result<(),ControlError>{
+        let mut q=Request{version:VERSION,operation:Operation::SearchPage as i32,chat:"a".into(),after:5,body:"needle".into(),message_id:"assistant".into(),..Default::default()};
+        let mut r=Reply{version:VERSION,operation:q.operation,chat:q.chat.clone(),after:q.after,message_id:q.message_id.clone(),code:Code::Ok as i32,next:Some(20),..Default::default()};
+        validate_reply(&q,&r)?;r.next=Some(5);assert!(validate_reply(&q,&r).is_err());r.next=Some(20);
+        r.entries.push(Entry{sequence:10,id:"m".into(),role:"assistant".into(),body:"a needle".into(),created_ms:1});
+        validate_reply(&q,&r)?;r.entries[0].role="user".into();assert!(validate_reply(&q,&r).is_err());
+        r.entries[0].role="assistant".into();r.entries[0].body="unrelated".into();assert!(validate_reply(&q,&r).is_err());
+        q.confirm=true;assert!(validate_request(&q).is_err());q.confirm=false;q.body.clear();q.message_id.clear();assert!(validate_request(&q).is_err());
+        Ok(())
     }
     #[test]fn rejects_cross_chat_reply_and_unrelated_fields()->Result<(),ControlError>{
         let mut req=Request{version:VERSION,operation:Operation::AppendUser as i32,chat:"chat".into(),message_id:"m".into(),body:"hello".into(),..Default::default()};

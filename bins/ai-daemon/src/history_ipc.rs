@@ -68,6 +68,20 @@ pub(super) async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admi
                 reply.entries=rows.into_iter().map(|m|Entry{sequence:m.sequence,id:m.id.as_str().into(),
                     role:m.role.as_str().into(),body:m.body,created_ms:m.created_ms}).collect();
             }
+            Operation::SearchPage=>{
+                // Scan at most one bounded window; do not make a sparse search
+                // monopolize the serialized host or return unrelated bodies.
+                let rows=db.read_messages(uid,&chat,request.after,history::SEARCH_SCAN_SIZE+1).await?;
+                let count=rows.len();let mut scanned=0usize;let mut last=request.after;
+                for m in rows.into_iter().take(history::SEARCH_SCAN_SIZE as usize){
+                    scanned+=1;last=m.sequence;
+                    if m.body.contains(&request.body)&&(request.message_id.is_empty()||m.role.as_str()==request.message_id){
+                        reply.entries.push(Entry{sequence:m.sequence,id:m.id.as_str().into(),role:m.role.as_str().into(),body:m.body,created_ms:m.created_ms});
+                        if reply.entries.len()==history::PAGE_SIZE as usize{break;}
+                    }
+                }
+                if scanned<count{reply.next=Some(last);}
+            }
             Operation::AppendUser=>{
                 let id=MessageId::parse(&request.message_id).map_err(|_|StoreError::InvalidHistory)?;
                 reply.committed_sequence=db.append_message(uid,&chat,&id,MessageRole::User,&request.body,crate::now_ms()?).await?;
@@ -121,11 +135,17 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     }
     let [cmd,dir,chat,rest @ ..]=args else{return Ok(false);};
     if cmd=="lab-history-describe"||cmd=="lab-history-create"||cmd=="lab-history-rename"||cmd=="lab-history-delete"{return admin_client(args).await;}
-    if cmd!="lab-history-read"&&cmd!="lab-history-append"{return Ok(false);}
+    if cmd!="lab-history-read"&&cmd!="lab-history-append"&&cmd!="lab-history-search"{return Ok(false);}
     let chat:ConversationId=crate::parse_id(chat)?;
     let mut r=Request{version:history::VERSION,chat:chat.as_str().into(),..Default::default()};
     match (cmd.to_str(),rest){
         (Some("lab-history-read"),[after])=>{r.operation=Operation::ReadPage as i32;r.after=crate::parse_number(after)?;}
+        (Some("lab-history-search"),[after,role])=>{
+            r.operation=Operation::SearchPage as i32;r.after=crate::parse_number(after)?;
+            r.message_id=if role=="all"{String::new()}else{role.to_str().ok_or(StoreError::InvalidHistory)?.into()};
+            let mut bytes=Vec::new();io::stdin().lock().take((history::MAX_SEARCH_BYTES+1) as u64).read_to_end(&mut bytes)?;
+            r.body=String::from_utf8(bytes).map_err(|_|StoreError::InvalidHistory)?;
+        }
         (Some("lab-history-append"),[id,confirm]) if confirm=="--confirm"=>{
             let id:MessageId=crate::parse_id(id)?;r.message_id=id.as_str().into();r.operation=Operation::AppendUser as i32;
             let mut bytes=Vec::new();io::stdin().lock().take((history::MAX_BODY+1) as u64).read_to_end(&mut bytes)?;
@@ -201,6 +221,27 @@ mod tests{
         assert_eq!(deleted.state,ChatState::Deleted as i32);
         r.operation=Operation::Create as i32;r.title=Some("First".into());r.expected=Some(ChatInfo{state:ChatState::Absent as i32,..Default::default()});
         assert_eq!(dispatch(&mut db,uid,&chat,true,r).await.code,Code::Unavailable as i32);
+        db.close().await;Ok(())
+    }
+    #[tokio::test]async fn search_sparse_windows_respect_chat_uid_role_and_tombstone()->Result<(),Box<dyn std::error::Error>>{
+        let dir=tempfile::tempdir()?;use std::{fs,os::unix::fs::PermissionsExt};
+        fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;
+        let mut db=Instance::initialize(dir.path()).await?;let uid=linux::local_uid()?;
+        db.bind_local_owner(uid,&ai_domain::OwnerId::parse("owner")?).await?;
+        let a=ConversationId::parse("a")?;let b=ConversationId::parse("b")?;
+        db.create_conversation(uid,&a,1).await?;db.create_conversation(uid,&b,1).await?;
+        for i in 0..15{db.append_message(uid,&a,&MessageId::parse(&format!("m{i}"))?,MessageRole::User,"other",1).await?;}
+        db.append_message(uid,&a,&MessageId::parse("match")?,MessageRole::Assistant,"needle",1).await?;
+        db.append_message(uid,&b,&MessageId::parse("hidden")?,MessageRole::Assistant,"needle",1).await?;
+        let mut q=Request{version:history::VERSION,operation:Operation::SearchPage as i32,chat:"a".into(),body:"needle".into(),message_id:"assistant".into(),..Default::default()};
+        let first=dispatch(&mut db,uid,&a,false,q.clone()).await;
+        history::validate_reply(&q,&first)?;assert!(first.entries.is_empty());q.after=first.next.ok_or(StoreError::Integrity)?;
+        let second=dispatch(&mut db,uid,&a,false,q.clone()).await;
+        history::validate_reply(&q,&second)?;assert_eq!(second.entries.len(),1);assert_eq!(second.entries[0].id,"match");assert!(second.next.is_none());
+        assert_eq!(dispatch(&mut db,uid.saturating_add(1),&a,false,q.clone()).await.code,Code::Unavailable as i32);
+        q.chat="b".into();q.after=0;assert_eq!(dispatch(&mut db,uid,&a,false,q.clone()).await.code,Code::Unavailable as i32);
+        q.chat="a".into();db.delete_conversation(uid,&a,2).await?;
+        assert_eq!(dispatch(&mut db,uid,&a,false,q).await.code,Code::Unavailable as i32);
         db.close().await;Ok(())
     }
     #[tokio::test]async fn exact_grant_and_idempotent_append()->Result<(),Box<dyn std::error::Error>>{
