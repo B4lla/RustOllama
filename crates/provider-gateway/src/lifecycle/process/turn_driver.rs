@@ -68,6 +68,8 @@ pub struct Request {
     pub connection: codex::ConnectionId,
     pub timeout_ms: u64,
     pub frame_limit: usize,
+    /// Explicit local conversation response capture. No remote output.
+    pub capture_response: bool,
 }
 
 /// Built from the actual allocated Start (worker/epoch/deadline), not
@@ -119,6 +121,10 @@ pub trait Host: startup::Host {
         native: &codex::NativeThreadRef, evidence: &EvidenceId, now: u64)
         -> Result<NativeLink, Error>;
     fn persist_event(&mut self, evidence: EvidenceId) -> Result<(), WireError>;
+    /// Local UI only. Updates are tentative until the durable broker receipt
+    /// and chat transaction complete; no private reasoning or tool output.
+    fn publish_chat_update(&mut self, _update: &wire_v2::chat_stream::Update)
+        -> Result<(), WireError> { Ok(()) }
     /// Return a decision only from the actual local policy/explicit user
     /// approval. None fails closed; no automatic acceptance.
     fn approval<'a>(&'a mut self, challenge: &'a Challenge, now: u64)
@@ -135,6 +141,7 @@ pub struct Report {
     pub outcome: codex::Outcome,
     pub tokens: u64,
     pub usage: Option<TokenSnapshot>,
+    pub responses: Vec<String>,
 }
 
 fn stamp(clock: &impl Clock) -> u64 { clock.now_ms().unwrap_or(u64::MAX) }
@@ -167,7 +174,10 @@ async fn wait_pending<A: journal_host::Authority, S: AnchorStore>(
         if active.approval().is_some() || active.authentication_fault().is_some() {
             return Err(Error::Review);
         }
-        active.poll(decoder, timeout, || stamp(clock), |e| host.persist_event(e)).await?;
+        let updates = active.poll_chat(decoder, timeout, || stamp(clock), |e| host.persist_event(e)).await?;
+        for update in &updates {
+            host.publish_chat_update(update).map_err(|e| Error::Managed(e.into()))?;
+        }
     }
     Ok(())
 }
@@ -233,14 +243,18 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                 if !completion.zero_additional_cost || !completion.effects_resolved
                     || !completion.permissions_resolved { return Err(Error::Review); }
                 let tokens = completion.tokens;
+                let responses = active.take_chat_messages()?;
                 active.park(clock.now_ms()?, completion.observation, completion.checkpoint, decoder)?;
                 let segment = active.segment().clone();
                 let close = active.close_retained(|| stamp(clock)).await?;
                 close.publication.map_err(|_| Error::Recovery)?;
-                return Ok(Report { segment, outcome, tokens, usage });
+                return Ok(Report { segment, outcome, tokens, usage, responses });
             }
         }
-        active.poll(decoder, timeout, || stamp(clock), |e| host.persist_event(e)).await?;
+        let updates = active.poll_chat(decoder, timeout, || stamp(clock), |e| host.persist_event(e)).await?;
+        for update in &updates {
+            host.publish_chat_update(update).map_err(|e| Error::Managed(e.into()))?;
+        }
     }
 }
 
@@ -296,6 +310,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     let mut active = managed::ActiveRun::attach(ready, pool, book, journal, store, authority,
         account, negotiated, request.existing_link.as_ref(), clock.now_ms()?, request.frame_limit)
         .map_err(|rejected| Error::Managed(rejected.error))?;
+    if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
         resumed, &text, request.timeout_ms).await {
         Ok(report) => report,

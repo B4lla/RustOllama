@@ -57,6 +57,7 @@ pub struct JournalHost<'a, A: Authority, S: AnchorStore> {
     store: &'a mut S,
     authority: &'a mut A,
     state: State,
+    chat: Option<super::chat_stream::Capture>,
 }
 impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
     /// Initial intent must have been durably published via commit_acquire.
@@ -70,7 +71,27 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             lease.clone(), connection.clone(), now)?;
         Ok(Self { journal, store, authority, state: State::Active(Run {
             lease, segment, connection, generation, scope,
-        }) })
+        }), chat: None })
+    }
+    pub(crate) fn enable_chat_capture(&mut self) -> Result<(), Error> {
+        self.active()?;
+        if self.chat.is_some() { return Err(Error::Correlation); }
+        self.chat = Some(super::chat_stream::Capture::default());
+        Ok(())
+    }
+    pub(crate) fn commit_chat_batch(&mut self, accepted: &[EvidenceId])
+        -> Result<Vec<super::chat_stream::Update>, Error> {
+        match &mut self.chat {
+            Some(chat) => chat.commit(accepted),
+            None => Ok(Vec::new()),
+        }
+    }
+    pub(crate) fn discard_chat(&mut self) { self.chat = None; }
+    pub(crate) fn take_chat_messages(&mut self) -> Result<Vec<String>, Error> {
+        match self.chat.take() {
+            Some(chat) => chat.finish(),
+            None => Ok(Vec::new()),
+        }
     }
     pub fn phase(&self) -> Phase {
         match &self.state {
@@ -304,7 +325,14 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
     }
     fn delta(&mut self, method: Method, thread: &NativeThreadRef, turn: &NativeTurnRef,
         item: &str, text: &str) -> Result<EvidenceId, Error> {
-        self.active()?; self.authority.delta(method, thread, turn, item, text)
+        self.active()?;
+        let evidence = self.authority.delta(method, thread, turn, item, text)?;
+        if method == Method::TextDelta {
+            if let Some(chat) = &mut self.chat {
+                chat.stage(evidence.clone(), events::Key::new(item)?, super::chat_stream::Kind::Delta, text)?;
+            }
+        }
+        Ok(evidence)
     }
     fn telemetry_evidence(&mut self, method: Method) -> Result<EvidenceId, Error> {
         self.active()?; self.authority.telemetry_evidence(method)
@@ -347,7 +375,15 @@ impl<A: Authority, S: AnchorStore> Host for JournalHost<'_, A, S> {
     }
     fn item(&mut self, thread: &NativeThreadRef, turn: &NativeTurnRef, view: events::ItemView<'_>)
         -> Result<EvidenceId, Error> {
-        self.active()?; self.authority.item(thread, turn, view)
+        self.active()?;
+        let public = if view.kind == events::Kind::AgentMessage && view.stage == events::Stage::Completed {
+            view.public_text.map(|text| (view.key, text))
+        } else { None };
+        let evidence = self.authority.item(thread, turn, view)?;
+        if let (Some(chat), Some((key, text))) = (&mut self.chat, public) {
+            chat.stage(evidence.clone(), key, super::chat_stream::Kind::Completed, text)?;
+        }
+        Ok(evidence)
     }
 }
 impl<A: Authority + process::compact::Host, S: AnchorStore> process::compact::Host for JournalHost<'_, A, S> {

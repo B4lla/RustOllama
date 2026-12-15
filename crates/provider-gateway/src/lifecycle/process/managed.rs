@@ -204,6 +204,41 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             self.transport.as_mut().ok_or(Error::State)?, timeout_ms, clock, decoder, &mut self.host, evidence).await?)
     }
 
+    /// Explicit local-chat capture. Never forwarded to remote receipts.
+    pub(crate) fn enable_chat_capture(&mut self) -> Result<(), Error> {
+        self.host.enable_chat_capture()?;
+        Ok(())
+    }
+    pub(crate) async fn poll_chat(&mut self, decoder: &mut wire_v2::Decoder, timeout_ms: u64,
+        clock: impl FnMut() -> u64, mut evidence: impl FnMut(EvidenceId) -> Result<(), WireError>,
+    ) -> Result<Vec<wire_v2::chat_stream::Update>, Error> {
+        let mut accepted = Vec::new();
+        let result = self.poll(decoder, timeout_ms, clock, |e| {
+            evidence(e.clone())?;
+            accepted.push(e);
+            Ok(())
+        }).await;
+        if let Err(error) = result {
+            self.host.discard_chat();
+            return Err(error);
+        }
+        match self.host.commit_chat_batch(&accepted) {
+            Ok(updates) => Ok(updates),
+            Err(error) => {
+                self.host.discard_chat();
+                let _ = self.pool.disconnect(self.pool.now, self.lease.worker);
+                if let Some(process) = &mut self.process { let _ = process.emergency_stop(self.lease.worker); }
+                Err(error.into())
+            }
+        }
+    }
+    pub(crate) fn take_chat_messages(&mut self) -> Result<Vec<String>, Error> {
+        if self.terminal().is_none() || self.pending() || self.approvals_unresolved() {
+            return Err(Error::State);
+        }
+        Ok(self.host.take_chat_messages()?)
+    }
+
     pub async fn read_quota(&mut self, decoder: &wire_v2::Decoder, timeout_ms: u64,
         clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.read_quota_pinned(self.pool,
