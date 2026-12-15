@@ -23,21 +23,23 @@ pub trait Host{
 }
 pub struct Context<'a>{
     db:&'a Instance,uid:u32,scope:&'a Scope,session:&'a SessionScope,
-    base:RunBudget,ceiling:RunBudget,last:u64,
+    base:RunBudget,ceiling:RunBudget,last:u64,blocked:bool,
 }
 impl<'a> Context<'a>{
     pub async fn new(db:&'a Instance,uid:u32,scope:&'a Scope,session:&'a SessionScope,
         base:RunBudget,ceiling:RunBudget,host:&mut impl Host)->Result<Self>{
         if scope.workspace!=session.workspace||scope.project!=session.project
             ||scope.conversation.as_ref()!=Some(&session.conversation){return Err(Error::Denied);}
-        let mut context=Self{db,uid,scope,session,base,ceiling,last:0};
+        let mut context=Self{db,uid,scope,session,base,ceiling,last:0,blocked:false};
         context.resolve(host).await?;
         Ok(context)
     }
     fn sample(&mut self,host:&mut impl Host)->Result<u64>{
-        let now=host.current(self.uid,self.scope,self.session).filter(|n|*n>0&&*n>=self.last)
-            .ok_or(Error::Stale)?;
-        self.last=now;Ok(now)
+        if self.blocked{return Err(Error::Stale);}
+        match host.current(self.uid,self.scope,self.session).filter(|n|*n>0&&*n>=self.last){
+            Some(now)=>{self.last=now;Ok(now)}
+            None=>{self.blocked=true;Err(Error::Stale)}
+        }
     }
     async fn resolve(&mut self,host:&mut impl Host)->Result<(RunBudget,u64)>{
         self.sample(host)?;
@@ -105,6 +107,27 @@ impl<'a> Context<'a>{
         enabled:BTreeSet<ToolKind>,test_profiles:BTreeSet<String>,require_tests:bool,
         children:Option<Children>)->Result<RunControl>{
         let(budget,_)=self.resolve(host).await?;
+        self.build_run(budget,run,revision,enabled,test_profiles,require_tests,children)
+    }
+    /// Build the exact admitted job's harness, then transition its existing
+    /// claim to Running. If configuration/child reservation fails, it remains
+    /// Claimed. Never dispatch a provider or replay a Running lease here.
+    pub async fn start_run(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host,
+        lease:&scheduler::Lease,auth:&scheduler::Authorization,run:RunId,revision:agent::Revision,
+        enabled:BTreeSet<ToolKind>,test_profiles:BTreeSet<String>,require_tests:bool,
+        children:Option<Children>)->Result<RunControl>{
+        let budget=self.refresh(queue,host).await?;
+        let job=queue.admitted_job(self.scope,&lease.job).map_err(Error::Scheduler)?;
+        let budget=scheduled_budget(budget,job,self.last,auth.valid_until_ms)?;
+        let control=self.build_run(budget,run,revision,enabled,test_profiles,require_tests,children)?;
+        // start checks the exact lease, current target, policy, account
+        // authorization and scheduler state again before transition.
+        queue.start(self.scope,lease,auth).map_err(Error::Scheduler)?;
+        Ok(control)
+    }
+    fn build_run(&self,budget:RunBudget,run:RunId,revision:agent::Revision,
+        enabled:BTreeSet<ToolKind>,test_profiles:BTreeSet<String>,require_tests:bool,
+        children:Option<Children>)->Result<RunControl>{
         let parent_tokens=parent_tokens(budget.total_tokens,children.as_ref().map_or(0,|c|c.limits.tokens))?;
         let delegated=match children{
             None=>None,
@@ -136,9 +159,32 @@ fn parent_tokens(total:u64,children:u64)->Result<u64>{
 fn job_within(job:&scheduler::Job,budget:RunBudget)->bool{
     job.max_tokens<=budget.total_tokens&&job.max_runtime_ms<=budget.deadline_ms
 }
+fn scheduled_budget(mut budget:RunBudget,job:&scheduler::Job,now:u64,auth_until:u64)->Result<RunBudget>{
+    if !job_within(job,budget){return Err(Error::Denied);}
+    let remaining=job.expires_ms.min(auth_until).checked_sub(now).filter(|n|*n>0).ok_or(Error::Denied)?;
+    budget.total_tokens=job.max_tokens;
+    budget.deadline_ms=job.max_runtime_ms.min(remaining);
+    if budget.total_tokens==0||budget.deadline_ms==0{return Err(Error::Denied);}
+    Ok(budget)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn scheduled_run_keeps_job_budget_and_authorization_deadline(){
+        let budget=RunBudget{model_steps:4,tool_calls:4,total_tokens:1000,deadline_ms:500,
+            repeats:2,parallel_children:2,parallel_jobs:4};
+        let job=scheduler::Job{id:"job".into(),revision:[1;32],policy:[2;32],prompt:[3;32],
+            target:scheduler::Target::Local{model:"model".into()},context:scheduler::Context::Live,
+            timezone:"UTC".into(),recurring:false,occurrences:vec![scheduler::Occurrence{due_ms:10,latest_start_ms:20}],
+            missed:scheduler::Missed::Skip,expires_ms:200,max_tokens:200,max_runtime_ms:100,cost:None,
+            max_attempts:1,retry_delay_ms:1,notify_local:false};
+        let resolved=scheduled_budget(budget,&job,10,50).ok();
+        assert_eq!(resolved.map(|b|(b.total_tokens,b.deadline_ms)),Some((200,40)));
+        assert!(scheduled_budget(budget,&job,50,50).is_err());
+        let mut smaller=budget;smaller.total_tokens=199;
+        assert!(scheduled_budget(smaller,&job,10,50).is_err());
+    }
     #[test]
     fn child_allocations_never_duplicate_parent_budget(){
         assert_eq!(parent_tokens(100,0).ok(),Some(100));
