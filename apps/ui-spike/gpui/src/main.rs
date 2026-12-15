@@ -75,6 +75,8 @@ impl Shell {
         if changed&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::CodexRuntime{..}|Action::CodexChatTarget{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenCodex,..}){self.pump_codex_runtime(cx);}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if changed&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeChatTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_)|ai_ui_spike_common::ServiceReviewCommand::CredentialsOpenClaude,..}){self.pump_claude_runtime(cx);}
+        #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+        if changed{self.arm_auth_poll(cx);}
         if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
         changed
     }
@@ -139,6 +141,18 @@ impl Shell {
             timer.await;
             let _=entity.update(cx,|this,cx|{
                 if this.model.wake_codex_runtime(wake){this.pump_codex_runtime(cx);cx.notify();}
+            });
+        }).detach();
+    }
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    fn arm_auth_poll(&mut self,cx:&mut Context<Self>){
+        let Some(sequence)=self.model.arm_auth_poll()else{return;};
+        let timer=cx.background_executor().timer(std::time::Duration::from_millis(150));
+        cx.spawn(async move|entity,cx|{
+            timer.await;
+            let _=entity.update(cx,|this,cx|{
+                if this.model.wake_auth_poll(sequence){cx.notify();}
+                this.arm_auth_poll(cx);
             });
         }).detach();
     }

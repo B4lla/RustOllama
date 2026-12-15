@@ -1034,6 +1034,15 @@ impl View{
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     pub(crate) fn configure_provider_auth_ipc(&mut self,c:crate::provider_auth_ipc::Config){self.provider_auth_view.configure(&c);self.provider_auth_ipc=Some(c);}
     pub(crate) fn auth_panel(&self,p:Panel)->bool{self.provider_auth_panel(p)}
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    pub(crate) fn arm_auth_poll(&mut self)->Option<u64>{
+        self.provider_auth_ipc.as_ref()?;self.provider_auth_view.arm_poll()
+    }
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    pub(crate) fn wake_auth_poll(&mut self,sequence:u64)->bool{
+        if self.provider_auth_ipc.is_none()||self.revision==u64::MAX||!self.provider_auth_view.wake_poll(sequence){return false;}
+        self.advance()
+    }
     pub(crate) fn auth_close_state(&self)->Option<(u64,u8,bool)>{
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
         {self.provider_auth_ipc.as_ref()?;self.provider_auth_view.close_state().map(|(phase,running)|(self.revision,phase,running))}

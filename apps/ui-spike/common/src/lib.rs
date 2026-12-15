@@ -977,6 +977,10 @@ impl Model {
         if accepted&&self.git_capture.failed(){self.notify(Panel::Changes,notifications::Kind::GitReadFailed);}
         accepted
     }
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    pub fn arm_auth_poll(&mut self)->Option<u64>{self.service_review.arm_auth_poll()}
+    #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+    pub fn wake_auth_poll(&mut self,sequence:u64)->bool{self.service_review.wake_auth_poll(sequence)}
     pub fn diagnostic_ready(&self) -> bool { self.diagnostic.ready() }
     pub fn take_diagnostic(&mut self) -> Option<DiagnosticRequest> { self.diagnostic.take() }
     pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool {

@@ -43,9 +43,20 @@ fn correlate(pin:Option<&Pin>,q:&wire::Request,r:&wire::Reply,min_revision:u64)-
         _=>Err(Failure::Invalid),
     }
 }
+fn preflight(pin:&Pin,q:&wire::Request,r:&wire::Reply,min_revision:u64)->Result<(),Failure>{
+    let status=wire::Request{version:wire::VERSION,sequence:q.sequence,operation:wire::Operation::Status as i32,..Default::default()};
+    correlate(Some(pin),&status,r,min_revision)?;
+    if q.attempt!=pin.attempt||r.revision!=q.revision{return Err(Failure::Invalid);}
+    let permitted=match wire::validate_request(q).map_err(|_|Failure::Invalid)?{
+        wire::Operation::Propose=>r.pending==0&&r.allowed.contains(&q.step),
+        wire::Operation::Withdraw=>r.pending==q.step,
+        _=>false,
+    };
+    if !permitted{return Err(Failure::Invalid);}Ok(())
+}
 enum Phase{Idle,Candidate(wire::Reply),Observed(wire::Reply),Review(wire::Request),Running(Receiver<Result<wire::Reply,Failure>>),Unknown}
-pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64,pin:Option<Pin>,finished:Vec<Pin>}
-impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0,pin:None,finished:Vec::new()}}}
+pub(crate) struct View{phase:Phase,sequence:u64,min_revision:u64,pin:Option<Pin>,finished:Vec<Pin>,poll_armed:Option<u64>}
+impl Default for View{fn default()->Self{Self{phase:Phase::Idle,sequence:0,min_revision:0,pin:None,finished:Vec::new(),poll_armed:None}}}
 impl View{
     pub(crate) fn configure(&mut self,c:&Config){*self=Self::default();self.pin=c.pin.clone();}
     pub(crate) fn can_bind(&self)->bool{self.pin.is_none()&&matches!(&self.phase,Phase::Candidate(r) if !self.finished.contains(&Pin::from_reply(r)))}
@@ -72,10 +83,10 @@ impl View{
     }
     pub(crate) fn can_status(&self)->bool{!matches!(self.phase,Phase::Review(_)|Phase::Running(_))&&self.sequence<u64::MAX}
     pub(crate) fn can_propose(&self,step:u8)->bool{
-        matches!(&self.phase,Phase::Observed(r) if r.pending==0&&r.allowed.contains(&i32::from(step)))&&self.sequence<u64::MAX
+        matches!(&self.phase,Phase::Observed(r) if r.pending==0&&r.allowed.contains(&i32::from(step)))&&self.sequence.checked_add(2).is_some()
     }
     pub(crate) fn can_withdraw(&self)->bool{
-        matches!(&self.phase,Phase::Observed(r) if r.pending!=0)&&self.sequence<u64::MAX
+        matches!(&self.phase,Phase::Observed(r) if r.pending!=0)&&self.sequence.checked_add(2).is_some()
     }
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(_))}
@@ -115,16 +126,27 @@ impl View{
     }
     fn launch(&mut self,c:&Config,q:wire::Request)->bool{
         if self.sequence.checked_add(1)!=Some(q.sequence)||wire::validate_request(&q).is_err(){return false;}
-        let sequence=q.sequence;let c=c.clone();let min=self.min_revision;let pin=self.pin.clone();let(tx,rx)=mpsc::sync_channel(1);
+        let intent=q.operation!=wire::Operation::Status as i32;
+        // Reserve two distinct sequence numbers for a reviewed effect: fresh
+        // readback first, then the unchanged intent with its next sequence.
+        let sequence=if intent{let Some(s)=q.sequence.checked_add(1)else{return false;};s}else{q.sequence};
+        let c=c.clone();let min=self.min_revision;let pin=self.pin.clone();let(tx,rx)=mpsc::sync_channel(1);
         let spawn=std::thread::Builder::new().name("rust-ai-auth-intent".into()).spawn(move||{
             let result=(||{
                 let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+                let mut q=q;
+                if intent{
+                    let status=wire::Request{version:wire::VERSION,sequence:q.sequence,operation:wire::Operation::Status as i32,..Default::default()};
+                    let fresh=rt.block_on(linux::provider_auth_request(&c.directory,status)).map_err(|_|Failure::Io)?;
+                    preflight(pin.as_ref().ok_or(Failure::Invalid)?,&q,&fresh,min)?;
+                    q.sequence=sequence;
+                }
                 let r=rt.block_on(linux::provider_auth_request(&c.directory,q.clone())).map_err(|_|Failure::Io)?;
                 correlate(pin.as_ref(),&q,&r,min)?;Ok(r)
             })();let _=tx.send(result);
         });
         if spawn.is_err(){return false;}
-        self.sequence=sequence;self.phase=Phase::Running(rx);true
+        self.sequence=sequence;self.poll_armed=None;self.phase=Phase::Running(rx);true
     }
     pub(crate) fn status(&mut self,c:&Config)->bool{
         if !self.can_status(){return false;}
@@ -133,9 +155,19 @@ impl View{
     pub(crate) fn confirm(&mut self,c:&Config)->bool{
         let Phase::Review(q)=&self.phase else{return false;};self.launch(c,q.clone())
     }
+    /// A one-shot receipt collection wake; never sends another IPC request.
+    pub(crate) fn arm_poll(&mut self)->Option<u64>{
+        if !self.running()||self.poll_armed.is_some(){return None;}
+        self.poll_armed=Some(self.sequence);Some(self.sequence)
+    }
+    pub(crate) fn wake_poll(&mut self,sequence:u64)->bool{
+        if self.poll_armed!=Some(sequence)||self.sequence!=sequence||!self.running(){return false;}
+        self.poll_armed=None;self.poll()
+    }
     pub(crate) fn poll(&mut self)->bool{
         let Phase::Running(rx)=&self.phase else{return false;};
         let result=match rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return false,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+        self.poll_armed=None;
         self.phase=match result{Ok(r) if self.pin.is_some()=>{self.min_revision=r.revision;Phase::Observed(r)},Ok(r)=>Phase::Candidate(r),Err(_)=>Phase::Unknown};true
     }
     pub(crate) fn lines(&self,c:&Config,l:Locale)->Vec<String>{
@@ -162,7 +194,7 @@ impl View{
                 if !r.allowed.is_empty(){rows.push(format!("{}: {}",tr("Allowed proposals","Propuestas permitidas"),r.allowed.iter().map(|s|step_label(*s,l)).collect::<Vec<_>>().join(", ")));}
             }
             Phase::Review(q)=>rows.push(format!("{}: {} · r{} · {}",if q.operation==wire::Operation::Withdraw as i32{tr("Review withdrawal","Revisar retirada")}else{tr("Review proposal","Revisar propuesta")},step_label(q.step,l),q.revision,tr("Not execution approval","No es autorización de ejecución"))),
-            Phase::Running(_)=>rows.push(tr("Intent exchange in progress; poll for receipt.","Intercambio de intención en curso; consulta el recibo.").into()),
+            Phase::Running(_)=>rows.push(tr("Intent exchange in progress; collecting receipt (manual poll also available).","Intercambio de intención en curso; recogiendo recibo (también puedes consultarlo manualmente).").into()),
             Phase::Unknown=>rows.push(tr("Unavailable or uncertain; refresh status for the exact attempt. No automatic retry.","No disponible o incierto; consulta el estado del intento exacto. Sin reintento automático.").into()),
         }
         rows
@@ -191,6 +223,22 @@ fn phase_label(phase:i32,l:Locale)->&'static str{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn reviewed_intent_requires_fresh_exact_permission_and_receipt_wake_is_single_use(){
+        let pin=Pin{attempt:"attempt".into(),account:"account".into()};
+        let mut q=wire::Request{version:wire::VERSION,sequence:2,operation:wire::Operation::Propose as i32,attempt:pin.attempt.clone(),revision:4,step:3};
+        let mut r=wire::Reply{version:wire::VERSION,sequence:2,code:wire::Code::Ok as i32,attempt:pin.attempt.clone(),account:pin.account.clone(),
+            revision:4,phase:wire::Phase::Empty as i32,allowed:vec![3],..Default::default()};
+        assert!(preflight(&pin,&q,&r,4).is_ok());
+        r.revision=5;assert!(preflight(&pin,&q,&r,4).is_err());r.revision=4;
+        r.allowed.clear();assert!(preflight(&pin,&q,&r,4).is_err());r.pending=3;
+        assert!(preflight(&pin,&q,&r,4).is_err());q.operation=wire::Operation::Withdraw as i32;
+        assert!(preflight(&pin,&q,&r,4).is_ok());r.account="other".into();assert!(preflight(&pin,&q,&r,4).is_err());
+        let mut v=View::default();let(tx,rx)=mpsc::sync_channel(1);v.sequence=7;v.phase=Phase::Running(rx);
+        assert_eq!(v.arm_poll(),Some(7));assert!(v.arm_poll().is_none());
+        assert!(!v.wake_poll(6));assert!(!v.wake_poll(7));assert_eq!(v.arm_poll(),Some(7));
+        r.account="account".into();tx.send(Ok(r)).unwrap();
+        assert!(v.wake_poll(7));assert!(!v.running());assert!(v.arm_poll().is_none());assert!(!v.wake_poll(7));
+    }
     #[test]fn published_identity_and_close_state_are_distinct(){
         let mut v=View::default();
         let reply=wire::Reply{attempt:"attempt".into(),account:"account".into(),phase:wire::Phase::Published as i32,published_epoch:2,..Default::default()};
