@@ -50,6 +50,7 @@ pub struct ProductActive<'a, A: wire_v2::journal_host::Authority> {
 }
 pub struct ProductRuntime<'a> {
     hosted: HostedRuntime<'a>,
+    inventory: CredentialInventory,
     instance: Arc<Instance>,
     worker: pg::lifecycle::WorkerId,
 }
@@ -312,7 +313,8 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
             provider::read(&self.instance, uid, &self.expected, &mut self.run, decoder, clock).await?;
             let mut hosted = HostedRuntime::bind_with_history(Arc::clone(&self.instance), self.expected.clone(), clock()).await?;
             hosted.pin_worker(self.run.worker())?;
-            Ok(ProductRuntime { hosted, instance: Arc::clone(&self.instance), worker: self.run.worker() })
+            let inventory = owner.bind_inventory()?;
+            Ok(ProductRuntime { hosted, inventory, instance: Arc::clone(&self.instance), worker: self.run.worker() })
         }.await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
         if result.is_err() || maintained.is_err() { let _ = owner.suspend().await; }
@@ -405,7 +407,10 @@ impl<'a> ProductRuntime<'a> {
             let _ = owner.suspend().await;
             return Err(e.into());
         }
-        let result = self.hosted.drive_active_terminal(&self.instance, &mut active.run, decoder, terminal, clock).await;
+        let result = async {
+            self.inventory.serve_once(owner).await?;
+            self.hosted.drive_active_terminal(&self.instance, &mut active.run, decoder, terminal, clock).await
+        }.await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
         if result.is_err() || maintained.is_err() {
             self.hosted.seal();
@@ -489,6 +494,7 @@ impl<'a> ProductRuntime<'a> {
             return Err(provider::Error::Binding.into());
         }
         owner.maintain_once().await.map_err(|_| provider::Error::Binding)?;
+        self.inventory.serve_once(owner).await?;
         self.hosted.serve_history_once(&self.instance, clock).await
     }
     /// Preserve the underlying runtime for explicitly reviewed terminal
