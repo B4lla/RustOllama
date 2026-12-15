@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -485,6 +485,14 @@ impl View{
                 Command::PrepareBinding=>p==Panel::Chat&&matches!(&self.result,
                     Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,project:None,..}))))
                     if self.db.as_ref().is_some_and(|db|db.chat()==chat&&db.project().is_some())),
+                Command::PrepareDeleteChat=>p==Panel::Chat&&matches!(&self.result,
+                    Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.chat()==chat)),
+                Command::PrepareRetire=>p==Panel::Library&&matches!(self.catalog_candidate(p),Some(CatalogChoice::Workspace(_)|CatalogChoice::Project(_))),
+                Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>
+                    p==Panel::Settings&&matches!(&self.result,
+                        Some((Panel::Settings,Ok(Review::Database(ai_persistence::OfflineSnapshot::Preferences{scope,..}))))
+                        if self.db.as_ref().is_some_and(|db|db.preference_scope()==*scope)),
                 _=>false,
             }
         }
@@ -500,6 +508,26 @@ impl View{
             Command::PrepareWorkspace=>M::CreateWorkspace{workspace:WorkspaceId::parse(&crate::db_review::generated_id("workspace")?).map_err(|_|Failure::Invalid)?},
             Command::PrepareProject=>M::CreateProject{workspace:db.workspace().clone(),project:ProjectId::parse(&crate::db_review::generated_id("project")?).map_err(|_|Failure::Invalid)?},
             Command::PrepareBinding=>M::BindProject{chat:db.chat().clone(),workspace:db.workspace().clone(),project:db.project().cloned().ok_or(Failure::Invalid)?},
+            Command::PrepareDeleteChat=>M::DeleteChat{chat:db.chat().clone()},
+            Command::PrepareRetire=>match self.catalog_candidate(Panel::Library).ok_or(Failure::Invalid)?{
+                CatalogChoice::Workspace(workspace)=>M::RetireWorkspace{workspace},
+                CatalogChoice::Project(project)=>M::RetireProject{workspace:db.workspace().clone(),project},
+                _=>return Err(Failure::Invalid),
+            },
+            Command::PrepareClearTheme|Command::PrepareClearLanguage=>M::ClearPreference{scope:db.preference_scope(),
+                key:if c==Command::PrepareClearTheme{ai_persistence::SettingKey::Theme}else{ai_persistence::SettingKey::Language}},
+            Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish=>{
+                use ai_persistence::{Setting,Theme,Language};
+                let setting=match c{
+                    Command::PrepareThemeLight=>Setting::Theme(Theme::Light),
+                    Command::PrepareThemeDark=>Setting::Theme(Theme::Dark),
+                    Command::PrepareThemeSystem=>Setting::Theme(Theme::System),
+                    Command::PrepareEnglish=>Setting::Language(Language::English),
+                    Command::PrepareSpanish=>Setting::Language(Language::Spanish),
+                    _=>return Err(Failure::Invalid),
+                };
+                M::SetPreference{scope:db.preference_scope(),setting}
+            }
             _=>return Err(Failure::Invalid),
         })
     }
@@ -537,7 +565,16 @@ impl View{
                                 M::CreateChat{chat}=>{db.select_chat(chat.clone());self.history_pages.clear();}
                                 M::CreateWorkspace{workspace}=>db.select_workspace(workspace.clone()),
                                 M::CreateProject{project,..}=>db.select_project(project.clone()),
-                                M::BindProject{..}=>{}
+                                M::DeleteChat{chat}=>{
+                                    if db.chat()==chat{self.history_pages.clear();}
+                                }
+                                M::RetireWorkspace{workspace}=>{
+                                    if db.workspace()==workspace{db.clear_project();}
+                                }
+                                M::RetireProject{project,..}=>{
+                                    if db.project()==Some(project){db.clear_project();}
+                                }
+                                M::BindProject{..}|M::SetPreference{..}|M::ClearPreference{..}=>{}
                             }
                         }
                     }
@@ -600,7 +637,7 @@ impl View{
             return self.write_enabled(p,c);
         }
         match c{
-            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite=>self.write_enabled(p,c),
+            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_enabled(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
             Command::Read=>self.pending.is_none(),
@@ -631,12 +668,25 @@ impl View{
                 controls.extend([
                     ("offline-prepare-chat",Text::OfflinePrepareChat,Command::PrepareChat,false),
                     ("offline-prepare-binding",Text::OfflinePrepareBinding,Command::PrepareBinding,false),
+                    ("offline-prepare-delete-chat",Text::OfflinePrepareDeleteChat,Command::PrepareDeleteChat,false),
                 ]);
             }
             if p==Panel::Library{
                 controls.extend([
                     ("offline-prepare-workspace",Text::OfflinePrepareWorkspace,Command::PrepareWorkspace,false),
                     ("offline-prepare-project",Text::OfflinePrepareProject,Command::PrepareProject,false),
+                    ("offline-prepare-retire",Text::OfflinePrepareRetire,Command::PrepareRetire,false),
+                ]);
+            }
+            if p==Panel::Settings{
+                controls.extend([
+                    ("offline-preference-0",Text::OfflinePrepareThemeLight,Command::PrepareThemeLight,false),
+                    ("offline-preference-1",Text::OfflinePrepareThemeDark,Command::PrepareThemeDark,false),
+                    ("offline-preference-2",Text::OfflinePrepareThemeSystem,Command::PrepareThemeSystem,false),
+                    ("offline-preference-3",Text::OfflinePrepareEnglish,Command::PrepareEnglish,false),
+                    ("offline-preference-4",Text::OfflinePrepareSpanish,Command::PrepareSpanish,false),
+                    ("offline-preference-5",Text::OfflinePrepareClearTheme,Command::PrepareClearTheme,false),
+                    ("offline-preference-6",Text::OfflinePrepareClearLanguage,Command::PrepareClearLanguage,false),
                 ]);
             }
             controls.extend([
@@ -772,7 +822,7 @@ impl View{
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
         if c==Command::ApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite=>self.write_apply(p,c),
+            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
             Command::ApplyAppearance=>None,
@@ -1103,6 +1153,39 @@ mod tests{
         assert!(v.action(Panel::Library,Command::ConfirmWrite).is_none());
         v.navigate(Panel::Chat,Panel::Library);assert!(v.write_plan.is_none());
         assert!(v.action(Panel::Library,Command::ConfirmWrite).is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn destructive_and_preference_plans_require_observed_targets()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot as S,OfflineMutation as M,OfflineRequest as R,WorkspaceRecord,PreferenceScope,Setting,Theme};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db-write-lab".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        assert!(v.action(Panel::Chat,Command::PrepareDeleteChat).is_none());
+        assert!(v.action(Panel::Library,Command::PrepareRetire).is_none());
+        assert!(v.action(Panel::Settings,Command::PrepareThemeDark).is_none());
+        let invalid=||io::Error::new(io::ErrorKind::InvalidData,"test id");
+        let w=WorkspaceId::parse("w").map_err(|_|invalid())?;
+        let chat=ConversationId::parse("c").map_err(|_|invalid())?;
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat:chat.clone(),after:0,conversations:vec![],messages:vec![],project:None}))));
+        assert!(v.apply(Panel::Chat,v.revision,Command::PrepareDeleteChat).0);
+        assert!(matches!(&v.write_plan,Some((Panel::Chat,M::DeleteChat{chat:id})) if id==&chat));
+        assert!(v.apply(Panel::Chat,v.revision,Command::DiscardWrite).0);
+        v.catalog=Some(R::WorkspaceCatalog{after:None});
+        v.result=Some((Panel::Library,Ok(Review::Database(S::WorkspaceCatalog{after:None,records:vec![WorkspaceRecord{id:w.clone(),retired:true}]}))));
+        assert!(v.action(Panel::Library,Command::PrepareRetire).is_none());
+        v.result=Some((Panel::Library,Ok(Review::Database(S::WorkspaceCatalog{after:None,records:vec![WorkspaceRecord{id:w.clone(),retired:false}]}))));
+        assert!(v.apply(Panel::Library,v.revision,Command::PrepareRetire).0);
+        assert!(matches!(&v.write_plan,Some((Panel::Library,M::RetireWorkspace{workspace})) if workspace==&w));
+        v.navigate(Panel::Library,Panel::Settings);
+        let scope=PreferenceScope::Workspace(w);
+        v.result=Some((Panel::Settings,Ok(Review::Database(S::Preferences{scope:scope.clone(),theme:None,language:None}))));
+        assert!(v.apply(Panel::Settings,v.revision,Command::PrepareThemeDark).0);
+        assert!(matches!(&v.write_plan,Some((Panel::Settings,M::SetPreference{scope:s,setting:Setting::Theme(Theme::Dark)})) if s==&scope));
+        assert!(v.apply(Panel::Settings,v.revision,Command::DiscardWrite).0);
+        assert!(v.apply(Panel::Settings,v.revision,Command::PrepareClearTheme).0);
+        assert!(matches!(&v.write_plan,Some((Panel::Settings,M::ClearPreference{scope:s,..})) if s==&scope));
+        Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
