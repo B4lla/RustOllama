@@ -84,6 +84,14 @@ impl View{
         self.project_template.is_some()&&(matches!(self.review,Review::Preparing{..})||
             (self.attempted&&(!self.finished()||self.lost||uncertain(self.phase))))
     }
+    pub(crate) fn can_unmap_project(&self)->bool{
+        self.project_template.is_none()||self.project_scope.is_none()||(!self.blocks_project_mutation()&&self.revision<u64::MAX)
+    }
+    pub(crate) fn unmap_project(&mut self)->bool{
+        if !self.can_unmap_project(){return false;}
+        if self.project_template.is_none()||self.project_scope.is_none(){return true;}
+        let mut next=Self::default();next.revision=self.revision+1;next.project_template=self.project_template.clone();*self=next;true
+    }
     pub(crate) fn can_map_project(&self,root:&std::path::Path,scope:&str,write:bool)->bool{
         if self.project_template.is_none(){return true;}
         if self.project_scope.as_deref()==Some(scope)&&
@@ -282,7 +290,7 @@ mod tests{
         assert!(v.map_project(root.clone(),"w/q".into(),true));assert!(v.revision>rev);
         assert!(!v.apply(Panel::Terminal,rev,Command::Launch));
         v.attempted=true;v.lost=true;assert!(!v.can_map_project(&root,"w/r",true));
-        v.acknowledged=true;assert!(!v.can_map_project(&root,"w/r",true));Ok(())
+        v.acknowledged=true;assert!(!v.can_map_project(&root,"w/r",true));assert!(!v.unmap_project());Ok(())
     }
     #[test]fn mapped_startup_has_no_cwd_and_no_implicit_launch()->io::Result<()>{
         let c=config()?;let a=vec!["fixtures".into(),"--project-human-pty-lab".into(),c.executable.into_os_string(),hex(&c.expected).into()];
