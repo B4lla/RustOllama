@@ -1633,3 +1633,25 @@ mod tests {
         assert!(configuration_valid([1; 32], "w", "v", true));
     }
 }
+
+impl ProductCredentials {
+    /// Compose marketplace lifecycle with the exact leased F01/F18 pair.
+    /// Broker must already be suspended and accounts separately retired.
+    /// Does not turn on the broker, reconnect accounts or expose an IPC action.
+    pub async fn commit_connector_installation(
+        &mut self,scope:&ai_tool_broker::Scope,
+        catalog:&mut ai_tool_broker::marketplace_catalog::Catalog,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,
+        book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        change:ai_tool_broker::marketplace_catalog::Change,
+        plan:ai_tool_broker::installation_journal::Plan,
+        policy:&ai_tool_broker::Policy,
+        review:ai_tool_broker::marketplace_catalog::Review,
+        journal_review:ai_tool_broker::Approval,deadline:u64,
+    )->Result<u64,crate::connector_installation::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|crate::connector_installation::Error::Denied)?;
+        let (instance,broker)=self.management_parts().map_err(|_|crate::connector_installation::Error::Denied)?;
+        crate::connector_installation::commit_f01(instance.as_ref(),uid,broker,scope,catalog,manager,
+            book,change,plan,policy,review,journal_review,deadline).await
+    }
+}

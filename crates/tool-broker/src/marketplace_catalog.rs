@@ -157,6 +157,11 @@ pub struct Review {
     approval: Approval,
     expires: u64,
 }
+/// Linear catalog authorization consumed before durable effects.
+pub struct RemoteCommitPermit {
+    change: Change,
+    expires:u64,
+}
 impl Change {
     pub fn operation(&self) -> Operation {
         self.op
@@ -759,34 +764,68 @@ impl Catalog {
     }
     /// Consume the catalog review for an inert CAS stage only. The activation
     /// path still needs its own live approvals and resident credential fence.
-    pub fn authorize_manifest_stage(&self, scope:&Scope, change:&Change, review:Review,
-        manager:&ConnectorManager, policy:&Policy, now:u64, deadline:u64)->Result<(),Error>{
+    fn check_remote_change(&self,scope:&Scope,change:&Change,manager:&ConnectorManager,
+        now:u64,deadline:u64)->Result<(),Error>{
         self.check(scope,change.revision,now)?;
         if manager.scope()!=scope||&change.scope!=scope||change.epoch!=self.epoch
-            ||scope.conversation.is_none()||policy.decide(&change.request)!=Decision::Ask{
+            ||scope.conversation.is_none(){
             return Err(Error::Denied);
         }
-        if now>=review.expires||now>=self.expires||now>=deadline||deadline>review.expires||deadline>self.expires{
+        if now>=deadline|| (change.op!=Operation::Remove&&(now>=self.expires||deadline>self.expires)){
             return Err(Error::Expired);
         }
-        let entry=change.entry().ok_or(Error::Invalid)?;
-        remote_manifest::bytes(entry)?;
-        let next=change.next().ok_or(Error::Invalid)?;
-        let (current,digest,trust)=self.entries.get(&next.key).ok_or(Error::Stale)?;
-        if current!=entry||*digest!=next.digest||*trust==Trust::Unverified
-            ||entry_digest(entry)?!=next.digest||self.installed.get(&next.key.id)!=change.previous(){
-            return Err(Error::Stale);
+        let id=&change.previous().or(change.next()).ok_or(Error::Invalid)?.key.id;
+        match (change.entry(),change.next()){
+            (Some(entry),Some(next))=>{
+                remote_manifest::bytes(entry)?;
+                let (current,digest,trust)=self.entries.get(&next.key).ok_or(Error::Stale)?;
+                if current!=entry||*digest!=next.digest||*trust==Trust::Unverified||entry_digest(entry)?!=next.digest{
+                    return Err(Error::Stale);
+                }
+            }
+            (None,None) if change.op==Operation::Remove=>{},
+            _=>return Err(Error::Invalid),
         }
-        let live=manager.installed().find(|m|m.connector==next.key.id);
+        if self.installed.get(id)!=change.previous(){return Err(Error::Stale);}
+        let live=manager.installed().find(|m|&m.connector==id);
         if match (change.previous(),live){
             (None,None)=>false,
             (Some(p),Some(m))=>p.key.version!=m.version||p.manifest!=m.manifest_sha256
                 ||m.transport!=Transport::RemoteHttp,
             _=>true,
         }{return Err(Error::Stale);}
-        if !policy.authorize(&change.request,Some(review.approval),now)
-            .map_err(|_|Error::Denied)?.matches(&change.request,now){return Err(Error::Denied);}
+        self.next()?;
         Ok(())
+    }
+    pub fn authorize_manifest_stage(&self,scope:&Scope,change:&Change,review:Review,
+        manager:&ConnectorManager,policy:&Policy,now:u64,deadline:u64)->Result<(),Error>{
+        if change.op==Operation::Remove{return Err(Error::Denied);}
+        self.consume_remote_review(scope,change,review,manager,policy,now,deadline)
+    }
+    fn consume_remote_review(&self,scope:&Scope,change:&Change,review:Review,
+        manager:&ConnectorManager,policy:&Policy,now:u64,deadline:u64)->Result<(),Error>{
+        self.check_remote_change(scope,change,manager,now,deadline)?;
+        if now>=review.expires||deadline>review.expires||policy.decide(change.request())!=Decision::Ask
+            ||!policy.authorize(change.request(),Some(review.approval),now)
+                .map_err(|_|Error::Denied)?.matches(change.request(),now){
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn authorize_remote_commit(&self,scope:&Scope,change:Change,review:Review,
+        manager:&ConnectorManager,policy:&Policy,now:u64,deadline:u64)->Result<RemoteCommitPermit,Error>{
+        self.consume_remote_review(scope,&change,review,manager,policy,now,deadline)?;
+        Ok(RemoteCommitPermit{change,expires:deadline})
+    }
+    /// No new approval minted after commit. Recheck the same linear permit,
+    /// receipt and catalog; failure requires authoritative reconciliation.
+    pub fn project_remote_commit(&mut self,scope:&Scope,permit:RemoteCommitPermit,
+        manager:&mut ConnectorManager,receipt:crate::installation_journal::Receipt,now:u64)->Result<u64,Error>{
+        if !receipt.validates(scope,&permit.change){return Err(Error::Denied);}
+        self.check_remote_change(scope,&permit.change,manager,now,permit.expires)?;
+        let id=permit.change.previous().or(permit.change.next()).ok_or(Error::Invalid)?.key.id.clone();
+        let next=self.next()?;
+        self.project_change(permit.change,manager,id,next,now)
     }
 
     /// Product candidate for own signed local packages. Persistence is
@@ -924,6 +963,9 @@ impl Catalog {
         if !auth.matches(&change.request, now) {
             return Err(Error::Denied);
         }
+        self.project_change(change,manager,id,next,now)
+    }
+    fn project_change(&mut self,change:Change,manager:&mut ConnectorManager,id:String,next:u64,now:u64)->Result<u64,Error>{
         match (&change.next, &change.entry) {
             (Some(n), Some(e)) => {
                 let (_, d, t) = self.entries.get(&n.key).ok_or(Error::Stale)?;

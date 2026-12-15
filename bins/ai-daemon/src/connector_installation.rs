@@ -126,3 +126,93 @@ pub async fn stage_f01(db:&mut Instance,uid:u32,scope:&Scope,catalog:&Catalog,
     if at<now||at>=deadline||tokio::time::Instant::now()>=until{return Err(Error::Reconcile);}
     Ok(())
 }
+
+#[cfg(feature="linux-product-credentials")]
+pub(crate) async fn commit_f01<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,uid:u32,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    scope:&Scope,catalog:&mut Catalog,manager:&mut ConnectorManager,
+    book:&mut ai_tool_broker::connector_oauth::custody::Book,
+    change:Change,plan:Plan,policy:&Policy,review:Review,journal_review:Approval,deadline:u64,
+)->Result<u64,Error>{
+    if !plan.matches_change(scope,&change){return Err(Error::Denied);}
+    let id=plan.step().installation.clone();
+    if !matches!(id.as_str(),"vercel"|"neon"|"stripe")||!book.connector_quiescent(scope,&id){
+        return Err(Error::Denied);
+    }
+    // Only the typed connector registry, not arbitrary endpoints using its name.
+    let profile=catalog::initial::profile(&id).ok_or(Error::Denied)?;
+    if change.entry().is_some_and(|e|e.endpoint.as_deref()!=Some(profile.endpoint)
+        ||e.channel!=catalog::Channel::RemoteHttp){return Err(Error::Denied);}
+    let first=clock()?;
+    let deadline=deadline.min(journal_review.expires_ms());
+    let budget=deadline.checked_sub(first).filter(|v|*v>0&&*v<=60_000).ok_or(Error::Expired)?;
+    let until=tokio::time::Instant::now()+std::time::Duration::from_millis(budget);
+    let time=||->Result<u64,Error>{
+        let at=clock()?;
+        if at<first||at>=deadline||tokio::time::Instant::now()>=until{return Err(Error::Expired);}
+        Ok(at)
+    };
+    let new_review=match change.operation(){
+        Operation::Rollback=>None,
+        _=>Some((plan.step().permissions,plan.step().review_ref.clone())),
+    };
+    let current=prepare_f01(db,uid,scope,&change,new_review).await?;
+    if current.step()!=plan.step()||current.prior()!=plan.prior(){return Err(Error::Reconcile);}
+    let preference=scope_for(scope);
+    let accounts=db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,&id).await?;
+    let provider=ai_provider_gateway::ProviderId::parse(&id).map_err(|_|Error::Denied)?;
+    let mut fence=broker.connector_retirement_fence(time()?,&scope.owner,&provider,store::account_ids(&accounts))
+        .await.map_err(|_|Error::Denied)?;
+    let stage=remote_manifest::ManifestStage::from_plan(&plan)?;
+    if let Some(stage)=&stage{
+        let raw=db.read_cas_bytes(uid,&preference,&ai_persistence::CasObject{
+            namespace:ai_persistence::CasNamespace::Artifact,id:stage.reference.clone()
+        },stage.hash,remote_manifest::MAX_BYTES as u64).await.map_err(|_|Error::Reconcile)?;
+        stage.verify_readback(&raw)?;
+    }
+    let step=plan.step();
+    let command=store::Step{
+        installation:id.clone(),
+        operation:match step.operation{
+            Operation::Install=>store::Operation::Install,Operation::Update=>store::Operation::Update,
+            Operation::Rollback=>store::Operation::Rollback,Operation::Remove=>store::Operation::Remove,
+        },
+        expected:plan.prior().map(to_store),
+        target:match (&step.next,step.target_revision){
+            (Some(i),Some(number))=>Some(store::Revision{number,version:i.key.version.clone(),manifest_hash:i.manifest}),
+            (None,None)=>None,_=>return Err(Error::Denied),
+        },
+        manifest_ref:step.manifest_ref.clone(),manifest_bytes:stage.as_ref().map(|s|s.bytes.len() as u64),
+        permissions:step.permissions,review_ref:step.review_ref.clone(),fingerprint:step.fingerprint,
+        expected_accounts:accounts,
+    };
+    live(db,uid,scope).await?;
+    let now=time()?;
+    let permit=catalog.authorize_remote_commit(scope,change,review,manager,policy,now,deadline)?;
+    plan.authorize_commit(scope,policy,journal_review,now)?;
+    // No cancel/timeout of the write future: uncertain effects are never retried.
+    // Invalidate only the process-local projection before attempting commit.
+    book.invalidate_connector(manager,&id,now,true).map_err(|_|Error::Reconcile)?;
+    let result=async{
+        let at=time()?;
+        let committed=db.commit_remote_installation(uid,scope.owner.as_str(),&preference,&command,at,deadline,&mut fence).await?;
+        let at=time()?;
+        fence.recheck(at).await.map_err(|_|Error::Reconcile)?;
+        live(db,uid,scope).await?;
+        if committed.head.active!=command.target||!committed.accounts_revoked{return Err(Error::Reconcile);}
+        let active=match (committed.head.active,&plan.step().next){
+            (Some(r),Some(i))=>Some(Version{revision:r.number,installed:i.clone()}),
+            (None,None)=>None,_=>return Err(Error::Reconcile),
+        };
+        let receipt=plan.confirm(scope,ai_tool_broker::installation_journal::Committed{
+            step:command.fingerprint,head:Head{installation:id.clone(),revision:committed.head.revision,
+                activation:committed.head.activation,active,retired:committed.head.retired},
+            evidence:committed.evidence,accounts_revoked:committed.accounts_revoked,
+        },true)?;
+        Ok(catalog.project_remote_commit(scope,permit,manager,receipt,time()?)?)
+    }.await;
+    match result{
+        Ok(revision)=>Ok(revision),
+        Err(_)=>{let _=manager.uninstall(&id);Err(Error::Reconcile)}
+    }
+}

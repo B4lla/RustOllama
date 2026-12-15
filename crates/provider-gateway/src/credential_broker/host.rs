@@ -65,6 +65,27 @@ impl AccountCleanup {
     }
 }
 
+/// A linear, borrowed F18 barrier for the exact F01 connector lifecycle.
+//// No token material or implicit revocation. Holds the existing service lock.
+pub struct ConnectorRetirementFence<'a, B> {
+    service: &'a mut Service<B>,
+    owner: ai_domain::OwnerId,
+    provider: crate::ProviderId,
+    accounts: Vec<String>,
+    revisions: (u64,u64),
+}
+impl<B: OsStore> ConnectorRetirementFence<'_,B> {
+    pub fn matches(&self, owner:&str, provider:&str, accounts:&[String])->bool {
+        self.owner.as_str()==owner && self.provider.as_str()==provider
+            && self.accounts.as_slice()==accounts
+    }
+    pub async fn recheck(&mut self, now:u64)->Result<(),Error>{
+        self.service.verify_connector_retirement(now,&self.owner,&self.provider,&self.accounts).await?;
+        if self.service.revisions()!=self.revisions { return Err(Error::Recovery); }
+        Ok(())
+    }
+}
+
 /// No mutable journal references are exposed. A single host lock serializes
 /// maintenance, grants, revocations and adapter effects in this process.
 pub struct Service<B> {
@@ -161,6 +182,40 @@ impl<B: OsStore> Service<B> {
             available: self.broker.available(),
             slots,
         })
+    }
+
+    async fn verify_connector_retirement(&mut self, now:u64, owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId, accounts:&[String])->Result<(),Error>{
+        self.verify().await?;
+        if self.broker.owner()!=owner || self.available() || self.dispatch_held()
+            || self.vault.pending().is_some() || !self.emergency.is_empty()
+            || !self.broker.stop_required().is_empty()
+            || !matches!(provider.as_str(),"vercel"|"neon"|"stripe")
+            || !self.broker.connector_accounts_retired(provider.as_str())
+            || accounts.len()>4096 || accounts.windows(2).any(|w|w[0]>=w[1]) {
+            return Err(Error::Recovery);
+        }
+        for id in accounts {
+            let account=AccountKey{owner:owner.clone(),provider:provider.clone(),
+                account:crate::AccountId::parse(id).map_err(|_|Error::Configuration)?};
+            if !self.broker.account_revoked(&account){return Err(Error::Recovery);}
+        }
+        for status in self.inspect(now,0)? {
+            if status.slot.account.provider==*provider
+                && (!self.broker.account_revoked(&status.slot.account)
+                    || status.health==Health::Uncertain){
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(())
+    }
+    /// No automatic principal-wide revocation or reactivation. Account
+    /// retirement is a separately reviewed effect; stop delivery is not proof.
+    pub async fn connector_retirement_fence(&mut self,now:u64,owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId,accounts:Vec<String>)->Result<ConnectorRetirementFence<'_,B>,Error>{
+        self.verify_connector_retirement(now,owner,provider,&accounts).await?;
+        let revisions=self.revisions();
+        Ok(ConnectorRetirementFence{service:self,owner:owner.clone(),provider:provider.clone(),accounts,revisions})
     }
 
     /// Resolve exactly one current local slot, without reading secret bytes.

@@ -614,6 +614,16 @@ impl DurableBroker {
         !self.broker.evidence.contains(evidence.as_str())
             && self.broker.evidence.len() < MAX_EVIDENCE
     }
+    /// Verify every known provider account, including historical locator
+    /// bindings that may not be represented in the current vault inventory.
+    pub(crate) fn connector_accounts_retired(&self, provider: &str) -> bool {
+        let retired = |account: &AccountIndex| {
+            account.1 != provider || self.broker.revoked_accounts.contains(account)
+        };
+        self.broker.locator_accounts.values().all(|(a,_,_)| retired(a))
+            && self.broker.entries.values().all(|e| retired(&account_index(&e.review.access.credential.account)))
+    }
+
     pub(crate) fn account_revoked(&self, account: &AccountKey) -> bool {
         self.broker
             .revoked_accounts

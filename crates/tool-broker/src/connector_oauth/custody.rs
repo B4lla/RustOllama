@@ -536,6 +536,13 @@ impl Book {
     /// Explicit host hook before update/rollback/removal or permission drift.
     /// Removes all affected local tokens, pending operations and exposures.
     /// Host must call even when a manifest is replaced by the same digest.
+    /// Do not equate dropping a token with completed remote effects.
+    /// The caller holds this book exclusively through lifecycle publication.
+    pub fn connector_quiescent(&self,scope:&Scope,connector:&str)->bool{
+        &self.scope==scope && self.slots.iter().all(|(key,slot)|
+            key.connector!=connector || matches!(&slot.state,SlotState::Disconnected))
+    }
+
     pub fn invalidate_connector(
         &mut self,
         manager: &mut ConnectorManager,
