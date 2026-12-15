@@ -4054,6 +4054,7 @@ mod durable_vault_tests {
                 },
             };
             h.accept_terminal(5, &d, &l, ticket, event).await.unwrap();
+            assert!(!supervisor.control.as_ref().unwrap().stop_requested());
             if monotonic {
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
@@ -4063,6 +4064,7 @@ mod durable_vault_tests {
                 zero_additional_cost: true, effects_resolved: true,
             }, &l).await.is_err());
             assert!(h.dispatch_held());
+            assert!(supervisor.control.as_ref().unwrap().stop_requested());
         }
     }
 

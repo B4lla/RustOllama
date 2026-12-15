@@ -130,6 +130,7 @@ impl Control {
 pub(super) struct StopSource {
     sender: watch::Sender<bool>,
     deadline: std::time::Instant,
+    armed: bool,
 }
 impl StopSource {
     pub(super) fn pair(now_ms: u64, deadline_ms: u64) -> (Self, Control) {
@@ -141,7 +142,7 @@ impl StopSource {
             .unwrap_or(now);
         let (sender, receiver) = watch::channel(false);
         (
-            Self { sender, deadline },
+            Self { sender, deadline, armed: true },
             Control {
                 deadline_ms,
                 deadline,
@@ -155,13 +156,22 @@ impl StopSource {
     pub(super) fn expired(&self) -> bool {
         std::time::Instant::now() >= self.deadline
     }
-    pub(super) fn deadline(&self) -> std::time::Instant {
-        self.deadline
+    pub(super) fn requested(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    /// Only after successful durable closure of the exact accepted
+    /// terminal. Do not send a false cancellation to a registered
+    /// supervisor that shares this channel. All other drops stop.
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 impl Drop for StopSource {
     fn drop(&mut self) {
-        self.request();
+        if self.armed {
+            self.request();
+        }
     }
 }
 
@@ -311,6 +321,19 @@ mod tests {
     async fn observation_before_deadline_is_not_a_stop() {
         let (_source, mut control) = StopSource::pair(10, 60_010);
         assert_eq!(control.observe(future::ready(7)).await, Ok(7));
+    }
+
+    #[test]
+    fn successful_durable_close_does_not_stop_shared_channel() {
+        let (mut source, control) = StopSource::pair(0, 60_000);
+        // Model the physical supervisor's retained stop sender.
+        let registered = source.sender.clone();
+        source.disarm();
+        drop(source);
+        assert!(!*registered.borrow());
+        assert!(!control.stop_requested());
+        registered.send_replace(true);
+        assert!(control.stop_requested());
     }
 
     #[test]
