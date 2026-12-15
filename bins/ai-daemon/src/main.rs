@@ -58,8 +58,6 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if preferences::run(args).await? { return Ok(true); }
     #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
     if claude_profiles::run(args).await? { return Ok(true); }
-    #[cfg(all(windows, feature = "claude-windows-profile-lab"))]
-    if claude_windows_profiles::run(args).await? { return Ok(true); }
     match args {
         [] => print_help(),
         [cmd] if cmd == "--help" => print_help(),
@@ -367,6 +365,12 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(all(windows,feature="claude-windows-profile-lab"))]
+    match claude_windows_profiles::run(&args).await{
+        Ok(Some(code))=>return ExitCode::from(code),
+        Ok(None)=>{},
+        Err(error)=>{eprintln!("ai-daemon: {error}");return ExitCode::FAILURE;}
+    }
     match run(&args).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => { eprintln!("Invalid arguments. See ai-daemon --help."); ExitCode::from(2) }

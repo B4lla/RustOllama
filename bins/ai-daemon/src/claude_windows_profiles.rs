@@ -2,7 +2,7 @@
 //! No privilege elevation, automatic login, crash release or remote command.
 use ai_persistence::Instance;
 use ai_provider_gateway::{AccountId,claude::manual::native::{
-    catalog::windows::{WindowsCatalog,WindowsRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
+    catalog::windows::{WindowsCatalog,WindowsRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root},desktop::{REPORT_FLAG,diagnostic_exit}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
 pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
@@ -21,7 +21,7 @@ fn mode(raw:&OsStr)->Option<Mode>{
 }
 enum Operation{
     Verify(PathBuf),List,Preview{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode},
-    Run{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode,token:String},
+    Run{account:AccountId,exe:PathBuf,workspace:PathBuf,mode:Mode,token:String,report_exit:bool},
     Report{account:AccountId,exit:i32},FenceReview,FenceInit,FenceRecover(String),Create(AccountId),Remove(AccountId),
 }
 fn canonical(path:&OsStr)->Result<PathBuf,io::Error>{
@@ -51,11 +51,15 @@ fn parse(args:&[OsString])->Result<Option<(Option<PathBuf>,Operation)>,io::Error
             Operation::FenceRecover(token)
         }
         ("lab-claude-win-fence-init",[flag]) if flag=="--confirm-maintenance"=>Operation::FenceInit,
-        ("lab-claude-win-run",[id,exe,workspace,kind,token,flag]) if flag=="--confirm-interactive"=>{
+        ("lab-claude-win-run",[id,exe,workspace,kind,token,flag])
+            if flag=="--confirm-interactive"||flag==REPORT_FLAG=>{
             let token=token.to_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
                 .ok_or_else(invalid)?.to_owned();
+            let mode=mode(kind).ok_or_else(invalid)?;
+            let report_exit=flag==REPORT_FLAG;
+            if report_exit&&mode!=Mode::AuthDiagnostic{return Err(invalid());}
             Operation::Run{account:account(id)?,exe:canonical(exe)?,workspace:canonical(workspace)?,
-                mode:mode(kind).ok_or_else(invalid)?,token}
+                mode,token,report_exit}
         }
         ("lab-claude-win-create",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Create(account(id)?),
         ("lab-claude-win-remove",[id,flag]) if flag=="--confirm-maintenance"=>Operation::Remove(account(id)?),
@@ -103,7 +107,7 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,_raw:Option<&[u8]>)->Result<
     }
     Ok(())
 }
-fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
+fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<Option<u8>,io::Error>{
     let mut catalog=if matches!(&op,Operation::Run{..}){
         LocalCatalog::foreground(root)
     }else{LocalCatalog::inspect(root)}.map_err(error)?;
@@ -133,7 +137,7 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
             println!("login={:?} plan={:?} identity_present={} expiry_present={} authorization=unverified",
                 report.login,report.plan,report.identity_present,report.expiry_present);
         }
-        Operation::Run{account,exe,workspace,mode,token}=>{
+        Operation::Run{account,exe,workspace,mode,token,report_exit}=>{
             let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
                 system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
             if token!=review.token(){return Err(error("review changed; run preview again"));}
@@ -141,6 +145,7 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
                 let report=catalog.run_diagnostic(&review,&token).map_err(error)?;
                 println!("login={:?} plan={:?} identity_present={} expiry_present={} authorization=unverified",
                     report.login,report.plan,report.identity_present,report.expiry_present);
+                if report_exit{return Ok(Some(diagnostic_exit(report).ok_or_else(||error("invalid report projection"))?));}
             }else{
                 let status=catalog.run(&review,&token).map_err(error)?;
                 println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
@@ -149,16 +154,16 @@ fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
         }
         _=>return Err(error("invalid native-only operation")),
     }
-    Ok(())
+    Ok(None)
 }
 
-pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
-    let Some((root,op))=parse(args)? else{return Ok(false);};
+pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error::Error>>{
+    let Some((root,op))=parse(args)? else{return Ok(None);};
     let op=match op{
         Operation::Verify(exe)=>{
             let binary=VerifiedBinary::claude(&exe).map_err(error)?;
             println!("publisher_verified=true sha256={} executed=false",hex(binary.sha256()));
-            return Ok(true);
+            return Ok(Some(0));
         }
         op=>op,
     };
@@ -175,9 +180,9 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
         let mut raw=if matches!(&op,Operation::Report{..}){Some(report_input()?)}else{None};
         let result=apply_local(&root,op,raw.as_deref());
         if let Some(bytes)=&mut raw{bytes.fill(0);}
-        result?;
+        let exit=result?;
         io::stdout().flush()?;
-        return Ok(true);
+        return Ok(Some(exit.unwrap_or(0)));
     }
     // Probe the actual volume barrier before opening or modifying the
     // catalog. Maintenance and crash recovery still require both leases.
@@ -194,7 +199,7 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     instance.close().await;
     result?;
     io::stdout().flush()?;
-    Ok(true)
+    Ok(Some(0))
 }
 #[cfg(test)]
 mod tests{
@@ -216,6 +221,8 @@ mod tests{
         assert!(parse(&args(&["lab-claude-win-fence-recover",r"C:\missing","bad-token","--confirm-restart"])).is_err());
         assert!(parse(&args(&["lab-claude-win-fence-init",r"C:\missing","--confirm"])).is_err());
         assert!(parse(&args(&["lab-claude-win-run",r"C:\missing","a",r"C:\missing.exe",r"C:\workspace","login","bad-token","--confirm-interactive"])).is_err());
+        let token="a".repeat(64);
+        assert!(parse(&args(&["lab-claude-win-run",r"C:\missing","a",r"C:\missing.exe",r"C:\workspace","login",&token,REPORT_FLAG])).is_err());
         assert!(matches!(parse(&args(&["--help"])),Ok(None)));
     }
 }

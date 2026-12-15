@@ -4,12 +4,50 @@
 //! the persistent fence before launching the official CLI.
 use super::{Error,Mode,Review,canonical,overlap,within,principal::Principal,
     local_access::{require_non_elevated,system_root}};
-use crate::claude::manual::native::binary_sha256;
+use crate::claude::manual::native::{binary_sha256,status::{Report,Login,Plan}};
 use std::{fs::{File,OpenOptions},os::windows::fs::{MetadataExt,OpenOptionsExt},
     path::{Path,PathBuf},time::{Duration,Instant}};
 use winsafe::{self as w,co,prelude::*};
 
 pub const REVIEW_TTL:Duration=Duration::from_secs(60);
+/// Conservative age bound from console creation, not when the UI polls.
+pub const DIAGNOSTIC_TTL:Duration=Duration::from_secs(120);
+pub const REPORT_FLAG:&str="--confirm-interactive-report-v1";
+/// Closed v1 exit-code projection. Only the pinned wrapper uses these
+/// codes after native Job cleanup and local release confirmation. They
+/// are neither provider exit codes nor an authorization/identity grant.
+pub fn diagnostic_exit(report:Report)->Option<u8>{
+    match report.login{
+        Login::ReportedClaudeAi=>{
+            let plan=match report.plan{
+                Plan::Unknown=>0,Plan::Free=>1,Plan::Pro=>2,Plan::Max=>3,
+                Plan::Ultra=>4,Plan::Team=>5,Plan::Enterprise=>6,
+            };
+            Some(144+plan*4+u8::from(report.identity_present)+2*u8::from(report.expiry_present))
+        }
+        login if report.plan==Plan::Unknown&&!report.identity_present&&!report.expiry_present=>
+            match login{Login::SignedOut=>Some(128),Login::OtherMethod=>Some(129),
+                Login::Unknown=>Some(130),Login::ReportedClaudeAi=>None},
+        _=>None,
+    }
+}
+fn decode_diagnostic_exit(code:u32)->Option<Report>{
+    match code{
+        128..=130=>Some(Report{login:match code{128=>Login::SignedOut,129=>Login::OtherMethod,_=>Login::Unknown},
+            plan:Plan::Unknown,identity_present:false,expiry_present:false}),
+        144..=171=>{
+            let bits=code-144;
+            let plan=match bits/4{
+                0=>Plan::Unknown,1=>Plan::Free,2=>Plan::Pro,3=>Plan::Max,
+                4=>Plan::Ultra,5=>Plan::Team,6=>Plan::Enterprise,_=>return None,
+            };
+            Some(Report{login:Login::ReportedClaudeAi,plan,
+                identity_present:bits&1!=0,expiry_present:bits&2!=0})
+        }
+        _=>None,
+    }
+}
+
 /// The installed application supplies the expected digest from its trusted
 /// distribution metadata, never a hash entered by the model/provider.
 pub struct InstalledDaemon{path:PathBuf,digest:[u8;32],_pin:File}
@@ -89,8 +127,10 @@ impl ConsoleRequest{
         let root=self.root.to_str().ok_or(Error::Path)?;
         let provider=self.review.executable().to_str().ok_or(Error::Path)?;
         let workspace=self.review.workspace().to_str().ok_or(Error::Path)?;
+        let mode=self.mode();
+        let flag=if mode==Mode::AuthDiagnostic{REPORT_FLAG}else{"--confirm-interactive"};
         let args=[exe,"lab-claude-win-run",root,self.account(),provider,workspace,
-            mode_name(self.mode()),self.review.token(),"--confirm-interactive"];
+            mode_name(mode),self.review.token(),flag];
         let line=args.iter().map(|arg|quote(arg)).collect::<Result<Vec<_>,_>>()?.join(" ");
         if line.encode_utf16().count()>=32767{return Err(Error::Path);}
         // Fresh environment of the wrapper, not of Claude. The wrapper
@@ -105,24 +145,40 @@ impl ConsoleRequest{
         principal.recheck()?;daemon.check()?;
         if self.expired(){return Err(Error::Uncertain);}
         let mut startup=w::STARTUPINFO::default();
+        let started=Instant::now();
         let process=w::CreateProcess(Some(exe),Some(&line),None,None,false,
             co::CREATE::NEW_CONSOLE,Some(env),Some(cwd),&mut startup).map_err(|_|Error::Io)?;
-        Ok(ConsoleProcess{process})
+        Ok(ConsoleProcess{process,mode,started})
     }
 }
 /// Only a retained native process handle, no PID-based adoption, kill,
 /// terminal access, or session success inference.
-pub struct ConsoleProcess{process:w::guard::CloseHandlePiGuard}
+pub struct ConsoleProcess{process:w::guard::CloseHandlePiGuard,mode:Mode,started:Instant}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ConsoleState{WaitingForExit,WrapperExited(u32)}
+pub enum ConsoleState{
+    WaitingForExit,WrapperExited(u32),
+    /// Remaining lifetime measured from original launch. UI must expire
+    /// the projection and invalidate it on any account/selection change.
+    DiagnosticCompleted{report:Report,remaining:Duration},
+    DiagnosticUnavailable,
+}
 impl ConsoleProcess{
     pub fn poll(&self)->Result<ConsoleState,Error>{
         match self.process.hProcess.WaitForSingleObject(Some(0)).map_err(|_|Error::Io)?{
             co::WAIT::TIMEOUT=>Ok(ConsoleState::WaitingForExit),
-            co::WAIT::OBJECT_0=>Ok(ConsoleState::WrapperExited(
-                self.process.hProcess.GetExitCodeProcess().map_err(|_|Error::Io)?)),
+            co::WAIT::OBJECT_0=>{
+                let code=self.process.hProcess.GetExitCodeProcess().map_err(|_|Error::Io)?;
+                if self.mode!=Mode::AuthDiagnostic{return Ok(ConsoleState::WrapperExited(code));}
+                Ok(diagnostic_completion(code,self.started.elapsed()))
+            }
             _=>Err(Error::Uncertain),
         }
+    }
+}
+fn diagnostic_completion(code:u32,age:Duration)->ConsoleState{
+    match (decode_diagnostic_exit(code),DIAGNOSTIC_TTL.checked_sub(age)){
+        (Some(report),Some(remaining)) if !remaining.is_zero()=>ConsoleState::DiagnosticCompleted{report,remaining},
+        _=>ConsoleState::DiagnosticUnavailable,
     }
 }
 #[cfg(test)]
@@ -135,6 +191,22 @@ mod tests{
         assert_eq!(quote(r"C:\Program Files\Rust AI\").unwrap(), "\"C:\\Program Files\\Rust AI\\\\\"");
         assert_eq!(quote("a\"b").unwrap(),"\"a\\\"b\"");
         assert!(quote("a\nb").is_err());
+    }
+    #[test]
+    fn diagnostic_exit_projection_is_closed_and_canonical(){
+        for code in 0..=255u32{
+            if let Some(report)=decode_diagnostic_exit(code){
+                assert_eq!(diagnostic_exit(report),Some(code as u8));
+            }else{
+                assert!(!(128..=130).contains(&code)&&!(144..=171).contains(&code));
+            }
+        }
+        assert_eq!(decode_diagnostic_exit(0xC0000005),None);
+        assert_eq!(diagnostic_exit(Report{login:Login::SignedOut,plan:Plan::Max,
+            identity_present:false,expiry_present:false}),None);
+        assert_eq!(diagnostic_completion(128,DIAGNOSTIC_TTL),ConsoleState::DiagnosticUnavailable);
+        assert!(matches!(diagnostic_completion(128,Duration::from_secs(1)),
+            ConsoleState::DiagnosticCompleted{report:Report{login:Login::SignedOut,..},..}));
     }
     #[test]
     fn fixed_modes_match_existing_cli(){
