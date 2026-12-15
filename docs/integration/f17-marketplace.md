@@ -104,3 +104,7 @@ Reused #13's private MCP read plan, SDK adapter and fenced host on the existing 
 ## Resident OAuth authority and conversation router
 
 Ported #13 conversation router, service, manager CAS/registry projection and LocalOAuthAuthority, without replacing existing manager or dispatcher. Exact selected tool map is reconstructed from F01 including Off rows; F18 record/credential and manifest bytes/typed endpoint are checked on mount. ProductCredentials exposes a synchronous scoped mount callback borrowing the original resident broker (no Arc of a second broker or database). LocalHost remains responsible for authenticated approvals, live physical observations and egress. No automatic startup, IPC, or real invocation; no builds/tests run.
+
+## Reviewed durable tool selection
+
+Kept a single F01 exposure append helper; added product-specific selection CAS requiring exact current sealed catalog, account epoch, pinned credential metadata and physical input schema, effective read policy, existing mode/version and live session. Selection review binds the target, account, schema, catalog and mode; ProductCredentials checks the actual F18 slot. Off, OnDemand and AlwaysExposed remain selection metadata, not execution approvals. Existing mounts re-read exposure versions and require remount. No UI/IPC invocation or network performed; no tests/builds executed.

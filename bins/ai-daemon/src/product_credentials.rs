@@ -1833,3 +1833,6 @@ impl ProductCredentials{
         consume(&mut service)
     }
 }
+
+#[cfg(feature="linux-mcp-oauth")]
+pub mod connector_selection;

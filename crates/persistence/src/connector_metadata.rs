@@ -9,7 +9,6 @@ use std::collections::BTreeSet;
 use ai_domain::SessionId;
 #[cfg(feature="credential-mcp-oauth")]
 use ai_tool_broker::Scope;
-#[cfg(feature="credential-mcp-oauth")]
 use sqlx::{Sqlite,Transaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +105,43 @@ pub struct ConnectorAccountPage {
     pub records:Vec<ConnectorAccountSummary>,
     pub next:Option<String>,
 }
+async fn set_exposure_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,scope:&PreferenceScope,
+    k:&CatalogKey,tool:&str,expected:u64,mode:ExposureMode,now:u64)->Result<u64>{
+    if !key_ok(&k.account)||k.revision==0||!valid_id(tool){return Err(StoreError::ExtensionTransition);}
+        let (kind, id) = scope.parts();
+        let a = &k.account;
+        let epoch = int(a.epoch)?;
+        let rev = int(k.revision)?;
+        let at = int(now)?;
+        let row:Option<(i64,i64)>=sqlx::query_as("SELECT version_no,recorded_ms FROM tool_exposure_revision WHERE owner_id=? AND scope_kind=? AND scope_id=? AND installation_id=? AND account_id=? AND epoch=? AND catalog_no=? AND tool_id=? ORDER BY version_no DESC LIMIT 1")
+            .bind(owner).bind(kind).bind(id).bind(&a.installation).bind(&a.account).bind(epoch).bind(rev).bind(tool).fetch_optional(&mut **tx).await?;
+        let next = version_after(row.map_or(0, |r| r.0), expected)?;
+        if row.is_some_and(|r| r.1 > at) {
+            return Err(StoreError::ExtensionTransition);
+        }
+        // Ensure installation scope is still live; v21 ancestry alone is not enough.
+        let live:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_installation i JOIN owner_preference_scope s ON s.owner_id=i.owner_id AND s.kind=i.scope_kind AND s.id=i.scope_id WHERE i.owner_id=? AND i.installation_id=? AND s.live=1)")
+            .bind(owner).bind(&a.installation).fetch_one(&mut **tx).await?;
+        if live != 1 {
+            return Err(StoreError::ExtensionTransition);
+        }
+        sqlx::query("INSERT INTO tool_exposure_revision VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(owner)
+            .bind(kind)
+            .bind(id)
+            .bind(&a.installation)
+            .bind(&a.account)
+            .bind(epoch)
+            .bind(rev)
+            .bind(tool)
+            .bind(next)
+            .bind(mode.as_str())
+            .bind(at)
+            .execute(&mut **tx)
+            .await?;
+    uint(next)
+}
+
 fn key_ok(k: &ConnectorAccountKey) -> bool {
     valid_id(&k.installation) && valid_id(&k.account) && k.epoch > 0
 }
@@ -355,56 +391,13 @@ impl Instance {
     }
     /// Selection only; the database also checks scope ancestry and freshness.
     pub async fn set_tool_exposure(
-        &mut self,
-        uid: u32,
-        scope: &PreferenceScope,
-        k: &CatalogKey,
-        tool: &str,
-        expected: u64,
-        mode: ExposureMode,
-        now: u64,
-    ) -> Result<u64> {
-        if !key_ok(&k.account) || k.revision == 0 || !valid_id(tool) {
-            return Err(StoreError::ExtensionTransition);
-        }
-        let mut tx = self.pool.begin().await?;
-        let owner = owner(&mut tx, uid, scope).await?;
-        let (kind, id) = scope.parts();
-        let a = &k.account;
-        let epoch = int(a.epoch)?;
-        let rev = int(k.revision)?;
-        let at = int(now)?;
-        let row:Option<(i64,i64)>=sqlx::query_as("SELECT version_no,recorded_ms FROM tool_exposure_revision WHERE owner_id=? AND scope_kind=? AND scope_id=? AND installation_id=? AND account_id=? AND epoch=? AND catalog_no=? AND tool_id=? ORDER BY version_no DESC LIMIT 1")
-            .bind(&owner).bind(kind).bind(id).bind(&a.installation).bind(&a.account).bind(epoch).bind(rev).bind(tool).fetch_optional(&mut *tx).await?;
-        let next = version_after(row.map_or(0, |r| r.0), expected)?;
-        if row.is_some_and(|r| r.1 > at) {
-            return Err(StoreError::ExtensionTransition);
-        }
-        // Ensure installation scope is still live; v21 ancestry alone is not enough.
-        let live:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM extension_installation i JOIN owner_preference_scope s ON s.owner_id=i.owner_id AND s.kind=i.scope_kind AND s.id=i.scope_id WHERE i.owner_id=? AND i.installation_id=? AND s.live=1)")
-            .bind(&owner).bind(&a.installation).fetch_one(&mut *tx).await?;
-        if live != 1 {
-            return Err(StoreError::ExtensionTransition);
-        }
-        sqlx::query("INSERT INTO tool_exposure_revision VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&owner)
-            .bind(kind)
-            .bind(id)
-            .bind(&a.installation)
-            .bind(&a.account)
-            .bind(epoch)
-            .bind(rev)
-            .bind(tool)
-            .bind(next)
-            .bind(mode.as_str())
-            .bind(at)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        uint(next)
+        &self,uid:u32,scope:&PreferenceScope,k:&CatalogKey,tool:&str,expected:u64,mode:ExposureMode,now:u64
+    )->Result<u64>{
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,scope).await?;
+        let next=set_exposure_on(&mut tx,&owner,scope,k,tool,expected,mode,now).await?;
+        tx.commit().await?;Ok(next)
     }
-    /// Exact scope and exact catalog/tool; stale/expired/revoked returns None.
-    /// No selection is interpreted as a permission or inherited automatically.
     pub async fn current_tool_exposure(
         &self,
         uid: u32,
@@ -420,7 +413,7 @@ impl Instance {
         let owner = owner(&mut tx, uid, scope).await?;
         let (kind, id) = scope.parts();
         let a = &k.account;
-        let row:Option<(i64,String)>=sqlx::query_as("SELECT e.version_no,e.mode FROM tool_exposure_revision e JOIN connector_catalog_revision c USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_account a USING(owner_id,installation_id,account_id,epoch) JOIN extension_current_revision x USING(owner_id,installation_id) JOIN extension_installation i USING(owner_id,installation_id) JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id JOIN owner_preference_scope target ON target.owner_id=e.owner_id AND target.kind=e.scope_kind AND target.id=e.scope_id WHERE e.owner_id=?1 AND e.scope_kind=?2 AND e.scope_id=?3 AND e.installation_id=?4 AND e.account_id=?5 AND e.epoch=?6 AND e.catalog_no=?7 AND e.tool_id=?8 AND e.recorded_ms<=?9 AND source.live=1 AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=target.workspace_id) OR (i.scope_kind=2 AND i.scope_id=target.project_id)) AND a.revoked_ms IS NULL AND a.bound_ms<=?9 AND z.sealed_ms<=?9 AND c.expires_ms>?9 AND c.installation_revision=x.revision_no AND c.catalog_no=(SELECT max(p.catalog_no) FROM connector_catalog_revision p WHERE p.owner_id=c.owner_id AND p.installation_id=c.installation_id AND p.account_id=c.account_id AND p.epoch=c.epoch) AND e.version_no=(SELECT max(p.version_no) FROM tool_exposure_revision p WHERE p.owner_id=e.owner_id AND p.scope_kind=e.scope_kind AND p.scope_id=e.scope_id AND p.installation_id=e.installation_id AND p.account_id=e.account_id AND p.epoch=e.epoch AND p.catalog_no=e.catalog_no AND p.tool_id=e.tool_id)")
+        let row:Option<(i64,String)>=sqlx::query_as("SELECT e.version_no,e.mode FROM tool_exposure_revision e JOIN connector_catalog_revision c USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_account a USING(owner_id,installation_id,account_id,epoch) JOIN extension_current_revision x USING(owner_id,installation_id) JOIN extension_installation i USING(owner_id,installation_id) JOIN extension_activation v ON v.owner_id=i.owner_id AND v.installation_id=i.installation_id AND v.version_no=(SELECT max(q.version_no) FROM extension_activation q WHERE q.owner_id=i.owner_id AND q.installation_id=i.installation_id) JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id JOIN owner_preference_scope target ON target.owner_id=e.owner_id AND target.kind=e.scope_kind AND target.id=e.scope_id WHERE e.owner_id=?1 AND e.scope_kind=?2 AND e.scope_id=?3 AND e.installation_id=?4 AND e.account_id=?5 AND e.epoch=?6 AND e.catalog_no=?7 AND e.tool_id=?8 AND e.recorded_ms<=?9 AND source.live=1 AND target.live=1 AND i.retired_ms IS NULL AND v.revision_no=c.installation_revision AND v.recorded_ms<=?9 AND c.observed_ms>=v.recorded_ms AND c.observed_ms<=?9 AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id AND q.installation_id=a.installation_id AND q.account_id=a.account_id) AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=target.workspace_id) OR (i.scope_kind=2 AND i.scope_id=target.project_id)) AND a.revoked_ms IS NULL AND a.bound_ms<=?9 AND z.sealed_ms<=?9 AND c.expires_ms>?9 AND c.installation_revision=x.revision_no AND c.catalog_no=(SELECT max(p.catalog_no) FROM connector_catalog_revision p WHERE p.owner_id=c.owner_id AND p.installation_id=c.installation_id AND p.account_id=c.account_id AND p.epoch=c.epoch) AND e.version_no=(SELECT max(p.version_no) FROM tool_exposure_revision p WHERE p.owner_id=e.owner_id AND p.scope_kind=e.scope_kind AND p.scope_id=e.scope_id AND p.installation_id=e.installation_id AND p.account_id=e.account_id AND p.epoch=e.epoch AND p.catalog_no=e.catalog_no AND p.tool_id=e.tool_id)")
             .bind(&owner).bind(kind).bind(id).bind(&a.installation).bind(&a.account).bind(int(a.epoch)?).bind(int(k.revision)?).bind(tool).bind(int(now)?).fetch_optional(&mut *tx).await?;
         let result = row
             .map(|(v, m)| {
@@ -720,5 +713,71 @@ impl Instance {
                 .bind(epoch).bind(next).bind(&name).bind(1_i64).bind("off").bind(at).execute(&mut *tx).await?;
         }
         tx.commit().await?;Ok(CatalogKey{account:key.clone(),revision:uint(next)?})
+    }
+}
+
+#[cfg(feature="credential-mcp-oauth")]
+impl Instance {
+    /// Product selection uses the same exposure journal as the metadata API.
+    /// The exact reviewed account record, sealed catalog, schema bytes, policy
+    /// and existing selection must still be current in the publication CAS.
+    pub async fn select_brokered_mcp_tool(&self,uid:u32,scope:&PreferenceScope,session:&SessionId,
+        k:&CatalogKey,record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ConnectorEnvironment,catalog_hash:[u8;32],target_hash:[u8;32],tool:&str,schema_hash:[u8;32],
+        expected:&ExposureSelection,mode:ExposureMode,now:u64)->Result<u64>{
+        use sha2::{Digest,Sha256};
+        let b=record.binding();
+        if !key_ok(&k.account)||k.revision==0||!valid_id(tool)||b.connector!=k.account.installation
+            ||b.account!=k.account.account||b.account_epoch!=k.account.epoch||expected.version==0
+            ||!valid_hash(&catalog_hash)||!valid_hash(&target_hash)||!valid_hash(&schema_hash){
+            return Err(StoreError::AuthorityTransition);
+        }
+        let reference=broker_locator(record.locator());
+        self.verify_brokered_connector_record(uid,scope,session,&k.account,record,environment,&reference,now).await?;
+        let metadata_hash:[u8;32]=Sha256::digest(record.metadata_bytes(now).map_err(|_|StoreError::AuthorityTransition)?).into();
+        let object=broker_object(&reference)?;
+        let (kind,id)=scope.parts();let at=int(now)?;
+        let mut tx=self.pool.begin().await?;
+        let principal=broker_context_on(&mut tx,uid,scope,session,&b.scope,&k.account.installation,&k.account.account,k.account.epoch,b.manifest,now).await?;
+        let row:Option<(String,i64,String,i64)>=sqlx::query_as("SELECT p.object_ref,p.bytes,e.mode,e.version_no
+            FROM connector_schema_binding p JOIN connector_tool t USING(owner_id,installation_id,account_id,epoch,catalog_no,tool_id)
+            JOIN connector_catalog_revision c USING(owner_id,installation_id,account_id,epoch,catalog_no)
+            JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no)
+            JOIN connector_account a USING(owner_id,installation_id,account_id,epoch)
+            JOIN extension_current_revision x USING(owner_id,installation_id)
+            JOIN extension_activation v ON v.owner_id=x.owner_id AND v.installation_id=x.installation_id AND v.version_no=(SELECT max(q.version_no) FROM extension_activation q WHERE q.owner_id=x.owner_id AND q.installation_id=x.installation_id)
+            JOIN cas_ref r ON r.owner_id=p.owner_id AND r.scope_kind=p.scope_kind AND r.scope_id=p.scope_id AND r.namespace=p.namespace AND r.object_id=p.object_ref AND r.blob_hash=p.schema_hash
+            JOIN cas_ref m ON m.owner_id=p.owner_id AND m.scope_kind=p.scope_kind AND m.scope_id=p.scope_id AND m.namespace='artifact' AND m.object_id=?1 AND m.blob_hash=?2
+            JOIN tool_exposure_revision e USING(owner_id,installation_id,account_id,epoch,catalog_no,tool_id)
+            WHERE p.owner_id=?3 AND p.installation_id=?4 AND p.account_id=?5 AND p.epoch=?6 AND p.catalog_no=?7 AND p.tool_id=?8
+            AND p.scope_kind=?9 AND p.scope_id=?10 AND p.schema_hash=?11 AND t.schema_hash=p.schema_hash AND t.action='read'
+            AND a.credential_ref=?12 AND a.environment=?13 AND a.revoked_ms IS NULL AND a.bound_ms<=?14
+            AND a.epoch=(SELECT max(q.epoch) FROM connector_account q WHERE q.owner_id=a.owner_id AND q.installation_id=a.installation_id AND q.account_id=a.account_id)
+            AND c.catalog_hash=?15 AND c.catalog_no=(SELECT max(q.catalog_no) FROM connector_catalog_revision q WHERE q.owner_id=c.owner_id AND q.installation_id=c.installation_id AND q.account_id=c.account_id AND q.epoch=c.epoch)
+            AND c.installation_revision=x.revision_no AND v.revision_no=c.installation_revision AND v.recorded_ms<=?14
+            AND c.observed_ms>=v.recorded_ms AND c.observed_ms<=?14 AND c.expires_ms>?14 AND z.sealed_ms<=?14
+            AND r.deleted_ms IS NULL AND r.pinned=1 AND p.created_ms<=?14 AND m.deleted_ms IS NULL AND m.pinned=1 AND m.created_ms=a.bound_ms
+            AND e.scope_kind=3 AND e.scope_id=?16 AND e.recorded_ms<=?14
+            AND e.version_no=(SELECT max(q.version_no) FROM tool_exposure_revision q WHERE q.owner_id=e.owner_id AND q.scope_kind=e.scope_kind AND q.scope_id=e.scope_id AND q.installation_id=e.installation_id AND q.account_id=e.account_id AND q.epoch=e.epoch AND q.catalog_no=e.catalog_no AND q.tool_id=e.tool_id)")
+            .bind(&object.id).bind(metadata_hash.as_slice()).bind(&principal).bind(&k.account.installation)
+            .bind(&k.account.account).bind(int(k.account.epoch)?).bind(int(k.revision)?).bind(tool)
+            .bind(kind).bind(id).bind(schema_hash.as_slice()).bind(&reference).bind(environment.as_str()).bind(at)
+            .bind(catalog_hash.as_slice()).bind(session.as_str()).fetch_optional(&mut *tx).await?;
+        let (schema,bytes,current,version)=row.ok_or(StoreError::AuthorityTransition)?;
+        if uint(version)?!=expected.version||ExposureMode::parse(&current)?!=expected.mode||bytes<=0||bytes>65536{
+            return Err(StoreError::AuthorityTransition);
+        }
+        let policy=crate::effective_tool_policy::evaluate_on(&mut tx,uid,session,ToolAction::Read,target_hash,now).await?;
+        if mode!=ExposureMode::Off&&(policy.decision==crate::PolicyDecision::Deny||policy.workspace_revision.is_none()){
+            return Err(StoreError::AuthorityTransition);
+        }
+        // Physical schema is immutable and pinned; do not authorize a mere
+        // hash declaration. The independent physical read is within this
+        // transaction's exact binding snapshot.
+        let raw=self.read_cas_bytes(uid,scope,&crate::CasObject{namespace:crate::CasNamespace::Artifact,id:schema},schema_hash,65536).await?;
+        if raw.len() as i64!=bytes{return Err(StoreError::AuthorityTransition);}
+        crate::validate_schema_document(std::str::from_utf8(&raw).map_err(|_|StoreError::AuthorityTransition)?)?;
+        let next=set_exposure_on(&mut tx,&principal,&PreferenceScope::Session(session.clone()),k,tool,expected.version,mode,now).await?;
+        tx.commit().await?;Ok(next)
     }
 }
