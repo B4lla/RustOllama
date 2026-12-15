@@ -137,7 +137,7 @@ impl PreparedRun{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
         }
-        let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status","--json"])
+        let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status"])
             .map_err(RunError::Native)?;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
@@ -168,7 +168,7 @@ impl PreparedRun{
         if self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?!=fence{
             return Err(RunError::Fence(catalog::Error::Uncertain));
         }
-        self.preview.command_with_args(confirmed_hash,&["auth","status","--json"]).map_err(RunError::Native)?;
+        self.preview.command_with_args(confirmed_hash,&["auth","status"]).map_err(RunError::Native)?;
         // Child exit (or kill-on-drop) is not process-tree release. Never
         // remove the external fence here, including on timeout.
         Ok(DiagnosticExit{report,fence})
@@ -177,20 +177,30 @@ impl PreparedRun{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
         }
-        let mut command=self.preview.foreground_command(confirmed_hash).map_err(RunError::Native)?;
+        // Verify before the durable effect and again immediately before spawn.
+        self.preview.foreground_command(confirmed_hash).map_err(RunError::Native)?;
         self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
+        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
+        let mut command=self.preview.foreground_command(confirmed_hash).map_err(RunError::Native)?;
         let child=command.spawn().map_err(RunError::Spawn)?;
-        Ok(ForegroundRun{_catalog:self.catalog,child,mode:self.preview.mode})
+        Ok(ForegroundRun{catalog:self.catalog,account:self.account,fence,child,mode:self.preview.mode})
     }
 }
 /// Dropping this value does not prove child or descendant release. The
 /// durable external fence remains even after wait, error or cancellation.
 pub struct ForegroundRun{
-    _catalog:Catalog,
+    catalog:Catalog,
+    account:AccountKey,
+    fence:catalog::ExternalReview,
     child:Child,
     mode:Mode,
 }
 impl ForegroundRun{
+    /// Read native profile metadata without dropping the running owner's
+    /// exact lease or claiming authorization, release or child success.
+    pub fn profile_status(&self)->Result<Vec<(catalog::ProfileStatus,bool)>,RunError>{
+        self.catalog.foreground_profile_status(&self.account,&self.fence).map_err(RunError::Fence)
+    }
     pub fn try_wait(&mut self)->Result<Option<DirectExit>,RunError>{
         self.child.try_wait().map(|status|status.map(|s|DirectExit{mode:self.mode,code:s.code()}))
             .map_err(RunError::Wait)
