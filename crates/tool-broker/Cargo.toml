@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 mcp-stdio-lab = []
 mcp-authorized-http-lab = ["mcp-http-lab", "oauth-loopback-lab"]
+mcp-broker-custody = ["mcp-authorized-http-lab", "dep:zeroize"]
 connector-vault-lab = ["dep:keyring", "dep:zeroize"]
 signed-package-lab = ["dep:ed25519-dalek"]
 oauth-loopback-lab = []

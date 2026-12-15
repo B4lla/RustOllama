@@ -100,6 +100,8 @@ pub struct RemoteSession<A: Authority> {
     binding: oauth::Binding,
     manager: ConnectorManager,
     book: Option<Book>,
+    #[cfg(feature="mcp-broker-custody")]
+    stage: Option<oauth::broker_record::Stage>,
     discovery: Discovery,
     policy: Policy,
     remote: RemotePolicy,
@@ -114,8 +116,24 @@ pub struct RemoteSession<A: Authority> {
 impl<A: Authority> RemoteSession<A> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(catalog: &ReviewedCatalog, target: Target, binding: oauth::Binding,
-        mut book: Book, discovery: Discovery, policy: Policy, remote: RemotePolicy,
-        mut authority: A) -> Result<Self, Error> {
+        book: Book, discovery: Discovery, policy: Policy, remote: RemotePolicy,
+        authority: A) -> Result<Self, Error> {
+        Self::build(catalog,target,binding,Some(book),
+            #[cfg(feature="mcp-broker-custody")] None,discovery,policy,remote,authority)
+    }
+    /// F18 mode: discovery is already reviewed, but no access token is
+    /// resident until a particular durable grant stages its credential.
+    #[cfg(feature="mcp-broker-custody")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_brokered(catalog:&ReviewedCatalog,target:Target,binding:oauth::Binding,
+        stage:oauth::broker_record::Stage,discovery:Discovery,policy:Policy,remote:RemotePolicy,
+        authority:A)->Result<Self,Error>{
+        Self::build(catalog,target,binding,None,Some(stage),discovery,policy,remote,authority)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn build(catalog:&ReviewedCatalog,target:Target,binding:oauth::Binding,mut book:Option<Book>,
+        #[cfg(feature="mcp-broker-custody")] stage:Option<oauth::broker_record::Stage>,
+        discovery:Discovery,policy:Policy,remote:RemotePolicy,mut authority:A)->Result<Self,Error>{
         if tokio::runtime::Handle::try_current().is_ok() { return Err(Error::Invalid); }
         let session = catalog.session().clone();
         if catalog.transport_kind() != Transport::RemoteHttp
@@ -136,8 +154,22 @@ impl<A: Authority> RemoteSession<A> {
         let mut manager = ConnectorManager::new(target.scope.clone(), session.incarnation)
             .map_err(|_| Error::Invalid)?;
         manager.install_reviewed(target.manifest.clone()).map_err(|_| Error::Stale)?;
-        let credential_expiry = book.token(&manager, &binding, &target.endpoint, target.authorization, after)
-            .map_err(|_| Error::Stale)?.expires();
+        let credential_expiry=if let Some(book)=book.as_mut(){
+            if !book.single_account(&binding){return Err(Error::Invalid);}
+            book.token(&manager,&binding,&target.endpoint,target.authorization,after)
+                .map_err(|_|Error::Stale)?.expires()
+        }else{
+            #[cfg(feature="mcp-broker-custody")]
+            {
+                let r=stage.as_ref().ok_or(Error::Invalid)?.record();
+                if r.binding()!=&binding||r.resource()!=target.endpoint||r.authorization()!=target.authorization{
+                    return Err(Error::Stale);
+                }
+                r.expires_ms()
+            }
+            #[cfg(not(feature="mcp-broker-custody"))]
+            {return Err(Error::Invalid);}
+        };
         let expires = discovery.snapshot().expires_ms().min(credential_expiry);
         if after >= expires { return Err(Error::Stale); }
         let reviewed: Vec<_> = catalog.descriptors().iter().map(|d| mcp_discovery::ReviewedTool {
@@ -157,7 +189,8 @@ impl<A: Authority> RemoteSession<A> {
             keys.insert(d.key.name.clone(), d.key.clone());
         }
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Error::Invalid)?;
-        Ok(Self { session, target, binding, manager, book:Some(book), discovery, policy, remote,
+        Ok(Self { session, target, binding, manager, book,
+            #[cfg(feature="mcp-broker-custody")] stage, discovery, policy, remote,
             authority, runtime, keys, used:BTreeSet::new(), expires, last:after, closed:false })
     }
     pub fn expires_ms(&self) -> u64 { self.expires }
@@ -167,6 +200,8 @@ impl<A: Authority> RemoteSession<A> {
         // Dropping the owned Book retires local token material, not proof
         // of remote OAuth revocation or that the server stopped.
         drop(self.book.take());
+        #[cfg(feature="mcp-broker-custody")]
+        if let Some(stage)=&self.stage{stage.clear();}
         let _ = self.manager.revoke_all();
         self.authority.retired(&self.session, fingerprint);
     }
@@ -186,7 +221,15 @@ impl<A: Authority> RemoteSession<A> {
         let fingerprint = call.request_id;
         self.used.insert(fingerprint);
         let cap = call.max_output_bytes;
-        let book = self.book.as_mut().ok_or(Error::Closed)?;
+        #[cfg(feature="mcp-broker-custody")]
+        let mut staged=match &self.stage{
+            Some(s)=>Some(s.take(fingerprint,now,deadline).map_err(|_|Error::Stale)?),
+            None=>None,
+        };
+        #[cfg(feature="mcp-broker-custody")]
+        let book=if let Some(s)=staged.as_mut(){&mut s.0}else{self.book.as_mut().ok_or(Error::Closed)?};
+        #[cfg(not(feature="mcp-broker-custody"))]
+        let book=self.book.as_mut().ok_or(Error::Closed)?;
         let fence = RefCell::new(Fence {authority:&mut self.authority,call,last:now,deadline,blocked:false});
         let manager = &mut self.manager;
         let binding = &self.binding;

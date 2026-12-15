@@ -32,6 +32,27 @@ fn key(b: &Binding) -> AccountKey {
     AccountKey { connector: b.connector.clone(), account: b.account.clone() }
 }
 impl Book {
+    pub(crate) fn single_account(&self,b:&Binding)->bool {
+        self.slots.len()==1&&self.slot(b).is_ok()
+    }
+    #[cfg(feature="mcp-broker-custody")]
+    pub(super) fn from_broker_token(t:Token,now:u64)->Self {
+        let b=t.binding.clone();
+        let mut slots=BTreeMap::new();
+        slots.insert(key(&b),Slot{binding:b.clone(),state:SlotState::Ready(t)});
+        Self{scope:b.scope,observed:now,slots}
+    }
+    #[cfg(feature="mcp-broker-custody")]
+    pub(super) fn wipe_broker_token(&mut self){
+        use zeroize::Zeroize;
+        for slot in self.slots.values_mut(){
+            if let SlotState::Ready(t)=&mut slot.state{
+                t.access.zeroize();
+                if let Some(r)=&mut t.refresh{r.secret.zeroize();}
+            }
+        }
+        self.slots.clear();
+    }
     pub fn new(scope: Scope) -> Result<Self, Error> {
         if scope.conversation.is_none() { return Err(Error::Invalid); }
         Ok(Self { scope, observed: 0, slots: BTreeMap::new() })
