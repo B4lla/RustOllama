@@ -193,6 +193,27 @@ pub(crate) fn run(dir:&Path,request:OfflineRequest,cancel:&AtomicBool)->Result<O
     let result=rt.block_on(ai_persistence::review_existing(dir,request)).map_err(error)?;
     catalog_capture::check(cancel)?;Ok(result)
 }
+/// Immutable, window-issued preflight for a single already reviewed local operation.
+pub(crate) struct OperationScope{
+    pub directory:PathBuf,pub binding:FileBinding,pub chat:Option<ConversationId>,pub source:Option<MappingSource>,
+    pub observed:std::time::Instant,pub blocked:std::sync::Arc<AtomicBool>,pub revoked:std::sync::Arc<AtomicBool>,
+}
+impl OperationScope{
+    pub(crate) fn verify(&self,root:&Path,control:Option<&Path>,write:bool,cancel:&AtomicBool)->Result<(),Failure>{
+        use std::sync::atomic::Ordering;
+        catalog_capture::check(cancel)?;
+        if self.blocked.load(Ordering::Acquire)||self.revoked.load(Ordering::Acquire)||self.observed.elapsed()>=std::time::Duration::from_secs(120){return Err(Failure::Changed);}
+        if root!=self.binding.root||control.is_some_and(|p|p!=self.binding.control)||(write&&!self.binding.write_lab){return Err(Failure::Invalid);}
+        let result=verify_activation(&self.directory,self.binding.clone(),self.chat.clone(),self.source.clone(),cancel).map(|_|());
+        if let Err(f)=result{
+            if f!=Failure::Cancelled{self.blocked.store(true,Ordering::Release);}
+            if matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile){self.revoked.store(true,Ordering::Release);}
+        }
+        result?;
+        if self.revoked.load(Ordering::Acquire)||self.blocked.load(Ordering::Acquire)||self.observed.elapsed()>=std::time::Duration::from_secs(120){return Err(Failure::Changed);}
+        catalog_capture::check(cancel)
+    }
+}
 pub(crate) fn verify_activation(dir:&Path,binding:FileBinding,chat:Option<ConversationId>,source:Option<MappingSource>,cancel:&AtomicBool)->Result<FileBinding,Failure>{
     let validate_paths=||->Result<(),Failure>{
         for path in [&binding.root,&binding.control]{binding_path(&path.as_os_str().to_owned()).map_err(|_|Failure::UnsafeFile)?;}
