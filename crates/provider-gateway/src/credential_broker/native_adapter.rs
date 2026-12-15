@@ -173,6 +173,7 @@ impl CodexPermit {
         self.check(now, run, self.generation, thread, policy)
     }
     pub(crate) fn deadline_ms(&self) -> u64 { self.control.deadline_ms() }
+    pub(crate) fn stop_requested(&self) -> bool { self.control.stop_requested() }
     pub(crate) fn claim_text(&mut self, text: &str) -> Result<(), Error> {
         let digest: Hash = Sha256::digest(text.as_bytes()).into();
         if self.sent || digest != self.request_sha256 || self.control.stop_requested() {
@@ -313,5 +314,63 @@ impl Terminal {
             return Err(Error::Budget);
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod permit_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{AccountId, AccountSnapshot, AccountState, Binding, Capabilities, Mode,
+        ModelId, Negotiated, NegotiationId, ProviderId, Scope, Selection, ThreadId,
+        ThreadOrigin, credential_broker::{Node, supervised::StopSource}};
+    use ai_domain::{ConversationId, OwnerId, Support, Version, WorkspaceId};
+
+    fn fixture() -> Prepared {
+        let owner = OwnerId::parse("owner").unwrap();
+        let account = AccountKey { owner: owner.clone(), provider: ProviderId::parse("codex").unwrap(),
+            account: AccountId::parse("a").unwrap() };
+        let scope = Scope { owner, workspace: WorkspaceId::parse("ws").unwrap(),
+            project: None, conversation: ConversationId::parse("chat").unwrap() };
+        let snapshot = AccountSnapshot { key: account.clone(), scope: scope.clone(),
+            state: AccountState::Active, billing: Billing::Subscription, valid_until_ms: 60_000 };
+        let model = ModelId::parse("model").unwrap();
+        let negotiated = Negotiated { account: account.clone(), model: model.clone(),
+            revision: NegotiationId::parse("negotiation").unwrap(), contract: Version::V1,
+            valid_until_ms: 60_000, capabilities: Capabilities { agent: Support::Supported,
+                ..Capabilities::default() }, efforts: vec![] };
+        let binding = Binding::admit(Selection { scope, account: account.clone(), model,
+            mode: Mode::NativeAgent, effort: None }, &snapshot, &negotiated, 0).unwrap();
+        let thread = ThreadBinding::new(ThreadId::parse("thread").unwrap(), binding,
+            ThreadOrigin::New).unwrap();
+        Prepared { surface: Surface::CodexAppServer, account, thread, session: [1;32],
+            request_sha256: Sha256::digest(b"one message").into(), deadline_ms: 60_000,
+            max_tokens: 100, max_result_bytes: 4096, host_observed_ms: 0,
+            host_valid_until_ms: 60_000, grant: Grant { broker_epoch: [2;32], incarnation: 1,
+                id: 1, nonce: [3;32], audience: Node { id: [4;32], epoch: 1,
+                    certificate_spki: [5;32] }, expires_ms: 60_000 },
+            run: RunId::parse("run").unwrap(), generation: 1, policy: [6;32],
+            permit_taken: AtomicBool::new(false) }
+    }
+
+    #[tokio::test]
+    async fn exact_permit_rejects_replay_foreign_control_and_revocation() {
+        let prepared = fixture();
+        let (_wrong_source, wrong) = StopSource::pair(0, 60_000);
+        assert!(prepared.take_codex_permit(wrong).is_err());
+        let (source, control) = StopSource::pair(0, 60_000);
+        let mut permit = prepared.take_codex_permit(control.bind_native(prepared.grant)).unwrap();
+        let (_other_source, second) = StopSource::pair(0, 60_000);
+        assert!(prepared.take_codex_permit(second.bind_native(prepared.grant)).is_err());
+        assert!(permit.check(1, &prepared.run, 1, &prepared.thread, prepared.policy).is_ok());
+        assert!(permit.check(1, &prepared.run, 2, &prepared.thread, prepared.policy).is_err());
+        assert!(permit.check(1, &RunId::parse("other").unwrap(), 1, &prepared.thread, prepared.policy).is_err());
+        assert!(permit.check(60_000, &prepared.run, 1, &prepared.thread, prepared.policy).is_err());
+        assert!(permit.claim_text("other message").is_err());
+        assert!(permit.claim_text("one message").is_ok());
+        assert!(permit.claim_text("one message").is_err());
+        source.request();
+        assert!(permit.stop_requested());
+        assert!(permit.observe(std::future::ready(())).await.is_err());
     }
 }

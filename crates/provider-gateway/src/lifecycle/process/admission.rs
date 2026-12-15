@@ -149,6 +149,10 @@ fn reserve_inner(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
     let Admission::Start(start) = admission else { return Err(Failure::ReuseRequired); };
     if now >= start.deadline_ms { return Err(Error::Timeout.into()); }
     authority.revalidate(&selection, &segment, &access, now)?;
+    if let Some(permit) = &permit {
+        permit.check(now, &selection.run, selection.generation, &segment.thread,
+            segment.policy_revision).map_err(|_| Error::Review)?;
+    }
     let anchor = journal.commit_acquire(now, store, &selection, &segment, previous)?;
     *pool = next_pool;
     *book = next_book;

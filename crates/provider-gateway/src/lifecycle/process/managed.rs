@@ -126,7 +126,8 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn authentication_fence_reported(&self) -> Option<bool> { self.transport.as_ref()?.authentication_fence_reported() }
     pub fn status(&self) -> OwnerStatus {
         let worker = self.pool.worker(self.lease.worker).ok();
-        let process_healthy = self.process.as_ref().is_some_and(|p| !p.closed && !p.interrupted_io);
+        let process_healthy = self.process.as_ref().is_some_and(|p| !p.closed && !p.interrupted_io
+            && p.broker_permit.as_ref().is_none_or(|permit| !permit.stop_requested()));
         let active = process_healthy && self.transport.as_ref().is_some_and(|t| !t.failed())
             && self.host.phase() == wire_v2::journal_host::Phase::Active
             && worker.is_some_and(|w| !w.uncertain
