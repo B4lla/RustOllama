@@ -128,6 +128,7 @@ pub async fn change_remote(
         plan.step().expected_activation, plan.step().target_revision,
     );
     let approval = authority.approve(&request, &description, deadline)?;
+    if approval.expires_ms()<deadline{return Err(Error::Expired);}
     let now = time.now(authority, scope, effective.revision)?;
     // Revalidate the exact catalog/manager state again before durable dispatch.
     catalog.check_authorized_remote(scope, &authorized, manager, now).map_err(Error::Catalog)?;
@@ -155,4 +156,65 @@ pub async fn change_remote(
             Err(Error::ReconciliationRequired)
         }
     }
+}
+
+
+/// Concrete transaction adapter for an Authority implementation. The
+/// authenticated host must verify CAS bytes, review and account fences
+/// before calling; F01's existing migration is required. No runtime DDL.
+pub async fn commit_f01(
+    db: &mut ai_persistence::Instance, uid: u32, scope: &Scope,
+    plan: &Plan, now: u64,
+) -> Result<Committed, Error> {
+    use ai_persistence::{PreferenceScope, remote_installation as store};
+    let preference = match &scope.project {
+        Some(id) => PreferenceScope::Project(id.clone()),
+        None => PreferenceScope::Workspace(scope.workspace.clone()),
+    };
+    let step = plan.step();
+    let revision = |v: &Version| store::Revision {
+        number: v.revision, version: v.installed.key.version.clone(),
+        manifest_hash: v.installed.manifest,
+    };
+    let expected = plan.prior().map(|h| store::Head {
+        revision: h.revision, activation: h.activation,
+        active: h.active.as_ref().map(revision), retired: h.retired,
+    });
+    let target = match (&step.next, step.target_revision) {
+        (Some(i), Some(number)) => Some(store::Revision {
+            number, version: i.key.version.clone(), manifest_hash: i.manifest,
+        }),
+        (None, None) => None,
+        _ => return Err(Error::Denied),
+    };
+    let command = store::Step {
+        installation: step.installation.clone(),
+        operation: match step.operation {
+            Operation::Install => store::Operation::Install,
+            Operation::Update => store::Operation::Update,
+            Operation::Rollback => store::Operation::Rollback,
+            Operation::Remove => store::Operation::Remove,
+        },
+        expected, target, manifest_ref: step.manifest_ref.clone(),
+        permissions: step.permissions, review_ref: step.review_ref.clone(),
+        fingerprint: step.fingerprint,
+    };
+    let committed = db.commit_remote_installation(uid, scope.owner.as_str(), &preference, &command, now)
+        .await.map_err(|_| Error::JournalUnavailable)?;
+    if committed.head.active != command.target || !committed.accounts_revoked {
+        return Err(Error::ReconciliationRequired);
+    }
+    let active = match (committed.head.active, &step.next) {
+        (Some(r), Some(i)) => Some(Version { revision: r.number, installed: i.clone() }),
+        (None, None) => None,
+        _ => return Err(Error::ReconciliationRequired),
+    };
+    Ok(Committed {
+        step: step.fingerprint,
+        head: Head {
+            installation: step.installation.clone(), revision: committed.head.revision,
+            activation: committed.head.activation, active, retired: committed.head.retired,
+        },
+        evidence: committed.evidence, accounts_revoked: committed.accounts_revoked,
+    })
 }
