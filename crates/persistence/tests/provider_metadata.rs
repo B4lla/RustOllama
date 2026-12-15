@@ -1282,7 +1282,7 @@ async fn first_native_codex_run_is_atomic_and_never_replayed()->TestResult{
     let mut samples=[114,150].into_iter();
     assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,
         &account,1,H,150,||samples.next().ok_or(StoreError::InvalidEvent)).await.is_err());
-    assert_eq!(db.run_session(UID,&successor).await?,None);
+    assert!(db.run_session(UID,&successor).await?.is_none());
     db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await?;
     assert_eq!(db.model_run_sequence(UID,&s,&successor).await?,Some(3));
     assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&RunId::parse("duplicate-next")?,&next_corr,&account,1,H,150,||Ok(115)).await.is_err());
