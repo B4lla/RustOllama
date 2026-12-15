@@ -11,6 +11,7 @@ credential-host = ["ai-persistence/credential-host", "dep:ai-provider-gateway"]
 credential-linux = ["credential-host", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
 
 credential-result-host = ["credential-host", "ai-ipc/credential-result-tls", "dep:ai-node-agent", "ai-node-agent/credential-pairing", "dep:sha2", "dep:getrandom"]
+credential-connector-https = ["credential-result-host", "ai-provider-gateway/connector-https"]
 
 [dependencies]
 getrandom = { workspace = true, optional = true }

@@ -274,6 +274,25 @@ impl LocalTask {
         Ok(())
     }
 
+    /// Explicit shutdown of this exact physical task. Stop is latched
+    /// before awaiting; if the wait is cancelled the caller retains the
+    /// JoinHandle and can collect again. A previously completed exit can
+    /// still be returned: this report never authorizes broker completion.
+    pub async fn stop_and_collect(
+        &mut self,
+        grant: &Grant,
+        handle: Hash,
+    ) -> Result<TaskReport, TaskError> {
+        if *grant != self.grant || handle != self.handle {
+            return Err(TaskError::Scope);
+        }
+        if self.join.is_none() {
+            return Err(TaskError::Consumed);
+        }
+        self.request_stop(grant)?;
+        self.collect(grant, handle).await
+    }
+
     /// Cancellation-safe collection: borrow the join handle across await
     /// and consume it only once ready. A panic or lost task stays uncertain.
     /// No mapping to effects_resolved or automatic broker reconciliation.
@@ -519,6 +538,35 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[tokio::test]
+    async fn stop_and_collect_is_exact_and_consumes_only_the_physical_report() {
+        let (_source, control) = StopSource::pair(0, 60_000);
+        let first = grant(1);
+        let other = grant(2);
+        let mut task = task(&first, control);
+        let handle = task.handle();
+        assert_eq!(
+            task.stop_and_collect(&other, handle).await,
+            Err(TaskError::Scope)
+        );
+        assert_eq!(
+            task.stop_and_collect(&first, [0; 32]).await,
+            Err(TaskError::Scope)
+        );
+        assert!(!*task.stop.borrow());
+        assert!(matches!(
+            task.stop_and_collect(&first, handle).await,
+            Ok(TaskReport::Child(Observation::Stopped {
+                cleanup: Cleanup::Reaped(_),
+                ..
+            }))
+        ));
+        assert_eq!(
+            task.stop_and_collect(&first, handle).await,
+            Err(TaskError::Consumed)
+        );
     }
 
     #[tokio::test]

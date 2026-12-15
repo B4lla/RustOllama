@@ -16,17 +16,6 @@ pub trait RegisteredCollector {
     fn stop_signal(&self) -> Result<StopSignal, Error>;
 }
 
-/// Signal the exact launched supervisor on drop, even if the registry
-/// retains its sender. This never removes the registration or the hold.
-struct StopOnDrop(Option<StopSignal>);
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        if let Some(signal) = &self.0 {
-            signal.sender.send_replace(true);
-        }
-    }
-}
-
 /// Linear host-only session. The caller must await all journal operations.
 /// Cancellation of collect is safe; dropping a session requests stop and
 /// leaves the exact durable hold for explicit reconciliation.
@@ -180,6 +169,15 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 
     pub fn deadline_ms(&self) -> u64 { self.ticket.deadline_ms() }
 
+    /// Explicit cancellation of this exact registered execution; leave
+    /// physical cleanup and collection outside the service mutex.
+    pub async fn request_stop(&self, clock: &impl Clock) -> Result<(), Error> {
+        self.stop.request();
+        let mut authority = self.service.lock().await;
+        let now = Self::sample(&mut authority, clock)?;
+        authority.request_registered_stop(now, &self.dispatch.grant(), self.ticket.handle).await
+    }
+
     pub async fn collect(&mut self) -> Result<(), Error> {
         if self.collection_failed || self.terminal.is_some() {
             return Err(Error::Recovery);
@@ -191,6 +189,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             }
             Err(error) => {
                 self.collection_failed = true;
+                self.stop.request();
                 Err(error)
             }
         }
@@ -229,11 +228,11 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         let receipt = authority.complete(now, dispatch, evidence, remote_result::Completion {
             outcome, tokens, zero_additional_cost, effects_resolved: true,
         }, live).await?;
-        if let Err(error) = registry.release(&grant, handle) {
+        if let Err(error) = registry.release_completed(&grant, handle) {
             authority.fail_closed();
             return Err(error);
         }
-        stop.0 = None;
+        stop.disarm();
         Ok(receipt)
     }
 }

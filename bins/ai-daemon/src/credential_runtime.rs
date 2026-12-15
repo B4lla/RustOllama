@@ -3,6 +3,7 @@
 //! claim. The production host must supply an independent anchor and real
 //! OS credential backend. The canonical writer lease remains held by
 //! the runtime and all live service/recovery guards.
+use ai_domain::EvidenceId;
 use ai_persistence::{Instance, StoreError};
 use ai_provider_gateway::{
     credential_broker::{Hash, anchor, host, recovery, startup},
@@ -95,6 +96,26 @@ impl<B: OsStore> Runtime<B> {
         &self.instance
     }
 
+    /// Trusted local recovery only, under the canonical F01 lease.
+    pub async fn plan_registered_recovery(&self, clock: &impl host::Clock)
+        -> Result<host::RegisteredRecoveryPlan, host::Error> {
+        let mut service = self.service.lock().await;
+        let now = clock.now_ms()?;
+        service.plan_registered_recovery(now).await
+    }
+
+    pub async fn reconcile_registered(&self, clock: &impl host::Clock,
+        plan: host::RegisteredRecoveryPlan, evidence: EvidenceId, confirmed: bool,
+        effects_resolved: bool, zero_additional_cost: bool) -> Result<(), host::Error> {
+        let mut service = self.service.lock().await;
+        if service.available() {
+            return Err(host::Error::Recovery);
+        }
+        let now = clock.now_ms()?;
+        service.reconcile_registered(now, plan, evidence, confirmed,
+            effects_resolved, zero_additional_cost).await
+    }
+
     /// The daemon shutdown coordinator owns the watch sender. Await this
     /// future to completion; never abort it during a durable write. A pending
     /// dispatch is NOT evidence of clean shutdown. Keep this runtime/lease
@@ -106,11 +127,11 @@ impl<B: OsStore> Runtime<B> {
         shutdown: watch::Receiver<bool>,
     ) -> Result<Shutdown, host::Error> {
         host::maintain_registered(self.service.clone(), clock, schedule, shutdown).await?;
-        let service = self.service.lock().await;
-        Ok(if service.dispatch_held() {
-            Shutdown::ReconciliationRequired
-        } else {
+        let mut service = self.service.lock().await;
+        Ok(if service.shutdown_ready().await? {
             Shutdown::Suspended
+        } else {
+            Shutdown::ReconciliationRequired
         })
     }
 }

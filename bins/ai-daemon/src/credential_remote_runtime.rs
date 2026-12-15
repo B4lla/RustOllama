@@ -56,7 +56,7 @@ impl<B: OsStore> RemoteRuntime<B> {
         {
             let service = this.runtime.service();
             let mut authority = service.lock().await;
-            if authority.available() || authority.dispatch_held() {
+            if !authority.shutdown_ready().await.map_err(Error::Authority)? {
                 return Err(Error::Recovery);
             }
             transport::recover_revocations(&mut authority, &mut this.registry,
@@ -119,7 +119,7 @@ impl<B: OsStore> RemoteRuntime<B> {
         let now = clock.now_ms().map_err(Error::Authority)?;
         let service = self.runtime.service();
         let mut authority = service.lock().await;
-        if authority.dispatch_held() { return Err(Error::Recovery); }
+        if authority.reconciliation_required() { return Err(Error::Recovery); }
         authority.set_available(now, true, true).await.map_err(Error::Authority)?;
         self.enabled = true;
         Ok(())
@@ -193,6 +193,41 @@ impl<B: OsStore> RemoteRuntime<B> {
             &live, request, observed, supervisor, registry).await.map_err(Error::Authority)?;
         Ok(Connector { inner, grant, session })
     }
+    /// Concrete read-only HTTPS consumer. The trusted marketplace/host
+    /// registry supplies the exact target and independently verified
+    /// account, scope, cost and egress observation, never a worker URL.
+    #[cfg(feature = "credential-connector-https")]
+    pub async fn start_https(
+        &mut self, session: Session, grant: Grant, mut live: Live,
+        target: ai_provider_gateway::credential_broker::connector_https::Target,
+        observed: &connector_adapter::HostObservation, clock: &impl host::Clock,
+    ) -> Result<Connector<B, ai_provider_gateway::credential_broker::connector_https::HttpsSupervisor>, Error> {
+        use ai_provider_gateway::credential_broker::connector_https::HttpsSupervisor;
+        if grant.audience != live.access.node || !target.matches_live(&live) {
+            return Err(Error::Scope);
+        }
+        let bounded = self.gate(session, &mut live, clock)?;
+        let service = self.runtime.service();
+        let registry = service.lock().await.stop_registry();
+        let inner = HttpsSupervisor::start_registered(service, &bounded, grant,
+            grant.audience, &live, observed, target, registry).await.map_err(Error::Authority)?;
+        Ok(Connector { inner, grant, session })
+    }
+
+    /// Local administrative recovery, not an incoming remote command.
+    pub async fn plan_registered_recovery(&self, clock: &impl host::Clock)
+        -> Result<host::RegisteredRecoveryPlan, Error> {
+        self.runtime.plan_registered_recovery(clock).await.map_err(Error::Authority)
+    }
+
+    pub async fn reconcile_registered(&self, clock: &impl host::Clock,
+        plan: host::RegisteredRecoveryPlan, evidence: EvidenceId, confirmed: bool,
+        effects_resolved: bool, zero_additional_cost: bool) -> Result<(), Error> {
+        if self.enabled { return Err(Error::Recovery); }
+        self.runtime.reconcile_registered(clock, plan, evidence, confirmed,
+            effects_resolved, zero_additional_cost).await.map_err(Error::Authority)
+    }
+
     pub async fn finish<S: host::RegisteredCollector>(&mut self, run: Run<B,S>,
         mut live: Live, evidence: EvidenceId, clock: &impl host::Clock) -> Result<PendingReceipt, Error> {
         if run.grant.audience != live.access.node { return Err(Error::Scope); }
@@ -314,6 +349,10 @@ pub struct Run<B,S> {
     grant: Grant, session: Session,
 }
 impl<B: OsStore,S: host::RegisteredCollector> Run<B,S> {
+    /// Local stop must remain available after heartbeat or peer expiry.
+    pub async fn request_stop(&self, clock: &impl host::Clock) -> Result<(), Error> {
+        self.inner.request_stop(clock).await.map_err(Error::Authority)
+    }
     pub async fn collect(&mut self) -> Result<(), Error> {
         self.inner.collect().await.map_err(Error::Authority)
     }
@@ -323,6 +362,10 @@ pub struct Connector<B,S> {
     grant: Grant, session: Session,
 }
 impl<B: OsStore,S: host::ConnectorCollector> Connector<B,S> {
+    /// Local stop must remain available after heartbeat or peer expiry.
+    pub async fn request_stop(&self, clock: &impl host::Clock) -> Result<(), Error> {
+        self.inner.request_stop(clock).await.map_err(Error::Authority)
+    }
     pub async fn collect(&mut self) -> Result<(), Error> {
         self.inner.collect().await.map_err(Error::Authority)
     }

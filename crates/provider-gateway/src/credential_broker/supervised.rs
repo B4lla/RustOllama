@@ -155,6 +155,9 @@ impl StopSource {
     pub(super) fn expired(&self) -> bool {
         std::time::Instant::now() >= self.deadline
     }
+    pub(super) fn deadline(&self) -> std::time::Instant {
+        self.deadline
+    }
 }
 impl Drop for StopSource {
     fn drop(&mut self) {
