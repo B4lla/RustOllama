@@ -57,21 +57,22 @@ impl Endpoint {
         decoder: &Decoder,
         nonce: [u8; 32],
         revision: u64,
-        mut clock: impl FnMut() -> u64,
+        clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
+        Self::prepare_inner(db,expected,maintenance,run,decoder,nonce,revision,None,clock).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_inner<A:Authority,S:AnchorStore>(
+        db:&Instance,expected:&ExpectedBinding,maintenance:RunId,
+        run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],revision:u64,
+        deferred:Option<ai_domain::CorrelationId>,mut clock:impl FnMut()->u64,
+    )->Result<Self,Error>{
         if revision == 0 || revision == u64::MAX {
             return Err(Error::Binding);
         }
         let uid = linux::local_uid().map_err(|_| Error::Scope)?;
-        let (plan, preview) = prepare_manual_compact(
-            db,
-            uid,
-            expected,
-            maintenance,
-            run,
-            decoder,
-            nonce,
-            &mut clock,
+        let (plan, preview) = prepare_manual_compact_inner(
+            db,uid,expected,maintenance,run,decoder,nonce,deferred,&mut clock,
         )
         .await?;
         let now = clock();
@@ -92,9 +93,17 @@ impl Endpoint {
         Ok(())
     }
     fn observe(&mut self, now: u64) -> Result<(), Error> {
-        if now < self.last_now || self.plan.as_ref().is_none_or(|p| now >= p.expires_ms()) {
-            self.plan = None;
-            self.pending = None;
+        if now < self.last_now || self.plan.is_none(){
+            self.plan=None;self.pending=None;
+            return Err(Error::Binding);
+        }
+        if self.expired_deferred(now){
+            // Preserve only the unadmitted plan for independent discard.
+            // No Status, Propose, or execute succeeds after expiry.
+            return Err(Error::Binding);
+        }
+        if self.plan.as_ref().is_some_and(|p|now>=p.expires_ms()){
+            self.plan=None;self.pending=None;
             return Err(Error::Binding);
         }
         self.last_now = now;
@@ -102,6 +111,32 @@ impl Endpoint {
     }
     pub fn pending(&self) -> Option<&Intent> {
         self.pending.as_ref()
+    }
+
+    /// The local operator reviews the immutable retained plan, not fields
+    /// provided by the proposing peer. Unknown occupancy remains unknown.
+    pub(super) fn local_review(&self,intent:&Intent,now:u64)->Result<(String,[u8;32]),Error>{
+        let plan=self.plan.as_ref().ok_or(Error::Binding)?;
+        if self.pending.as_ref()!=Some(intent)||now<self.last_now
+            ||now>=intent.expires_ms()||now>=plan.expires_ms(){
+            return Err(Error::Binding);
+        }
+        let preview=&self.preview;
+        let digest=plan.digest();
+        let occupancy=preview.occupied_context_tokens.map_or_else(||"unknown".to_owned(),|n|n.to_string());
+        Ok((format!("Compact retained Codex conversation context (no new prompt)\nAccount: {} epoch {}\nSession: {}\nPrevious run: {}\nMaintenance run: {}\nModel: {}\nObserved occupied context tokens: {}\nRevision: {}\nExpires: {}\nExact plan digest: {:02x?}",
+            preview.account.escape_default(),plan.expected.account.epoch,
+            preview.session.escape_default(),intent.previous_run().as_str().escape_default(),
+            preview.maintenance_run.escape_default(),preview.model.escape_default(),
+            occupancy,intent.revision(),intent.expires_ms(),digest),digest))
+    }
+    /// Declining a local challenge must not consume a replacement intent.
+    pub(super) fn reject(&mut self,intent:&Intent)->Result<(),Error>{
+        if self.pending.as_ref()==Some(intent){
+            self.advance()?;
+            self.pending=None;
+        }
+        Ok(())
     }
     pub(super) fn high_water(&self) -> u64 {
         self.revision
@@ -126,7 +161,7 @@ impl Endpoint {
             if route != p.route {
                 return Err(Error::Binding);
             }
-            retained_binding(db, self.uid, &p.expected, &route, &p.maintenance, now).await?;
+            retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,p.deferred.is_none()).await?;
             let at = clock();
             if at < now || at >= p.expires_ms || run.review_retained_route(at, decoder)? != route {
                 return Err(Error::Binding);
@@ -140,11 +175,66 @@ impl Endpoint {
                 Ok(())
             }
             Err(e) => {
-                self.plan = None;
-                self.pending = None;
+                // An expiry during an awaited observation may still be
+                // discarded after a fresh route/absence review. Other
+                // failures invalidate the plan immediately.
+                if !self.expired_deferred(clock()){
+                    self.plan=None;self.pending=None;
+                }
                 Err(e)
             }
         }
+    }
+    /// Admit a deferred plan only after the owner has reviewed the exact
+    /// intent. The caller seals on failure; no retry of a possibly committed
+    /// transaction. Existing pre-admitted plans remain supported.
+    pub(super) async fn admit_deferred<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,intent:&Intent,run:&mut ActiveRun<'_,A,S>,
+        decoder:&Decoder,mut clock:impl FnMut()->u64,
+    )->Result<Option<u64>,Error>{
+        let now=clock();
+        self.observe(now)?;
+        if self.pending.as_ref()!=Some(intent){return Err(Error::Binding);}
+        let p=self.plan.as_ref().ok_or(Error::Binding)?;
+        let Some(correlation)=p.deferred.as_ref() else{return Ok(None);};
+        let route=run.review_retained_route(now,decoder)?;
+        if route!=p.route{return Err(Error::Binding);}
+        retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,false).await?;
+        let scope=db.browser_session_scope(self.uid,&p.expected.session).await?.ok_or(Error::Scope)?;
+        let at=clock();
+        if at<now||at>=p.expires_ms||run.review_retained_route(at,decoder)?!=route{
+            return Err(Error::Binding);
+        }
+        let prior=&p.expected.run;
+        if db.provider_compaction_receipt(self.uid,&p.expected.session,prior).await?.is_some(){
+            db.create_post_compaction_codex_model_run(self.uid,&scope,prior,route.native.as_str(),
+                route.mapping.checkpoint,route.retention.segment.generation,&p.maintenance,
+                correlation,&p.expected.account,p.expected.capability_revision,p.expected.capability_hash,
+                p.expires_ms,||Ok(clock())).await?;
+        }else{
+            db.create_successor_codex_model_run(self.uid,&scope,prior,route.native.as_str(),
+                &p.maintenance,correlation,&p.expected.account,p.expected.capability_revision,
+                p.expected.capability_hash,p.expires_ms,||Ok(clock())).await?;
+        }
+        // No plan may be admitted twice. Preserve the digest reviewed by
+        // the human, and require the now-existing run in subsequent checks.
+        self.plan.as_mut().ok_or(Error::Binding)?.deferred=None;
+        Ok(Some(3))
+    }
+    /// Only unadmitted plans may be discarded without a durable transition.
+    /// No pending client request may be dropped before its own expiry.
+    pub(super) async fn verify_discard<A:Authority,S:AnchorStore>(
+        &self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,now:u64,
+    )->Result<(),Error>{
+        let p=self.plan.as_ref().ok_or(Error::Binding)?;
+        if p.deferred.is_none()||now<self.last_now
+            ||(self.pending.is_some()&&now<p.expires_ms){return Err(Error::Binding);}
+        let route=run.review_retained_route(now,decoder)?;
+        if route!=p.route{return Err(Error::Binding);}
+        retained_binding_inner(db,self.uid,&p.expected,&route,&p.maintenance,now,false).await
+    }
+    pub(super) fn expired_deferred(&self,now:u64)->bool{
+        self.plan.as_ref().is_some_and(|p|p.deferred.is_some()&&now>=p.expires_ms)
     }
     fn request(&mut self, uid: u32, r: &wire::Request, now: u64) -> Result<wire::Reply, Error> {
         if uid != self.uid {
@@ -300,5 +390,31 @@ impl Endpoint {
             review,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn intent(revision:u64)->Intent {
+        Intent{session:SessionId::parse("session").unwrap(),run:RunId::parse("previous").unwrap(),
+            maintenance:RunId::parse("maintenance").unwrap(),revision,expires_ms:100}
+    }
+    #[test]
+    fn declining_old_review_preserves_replacement_intent(){
+        let old=intent(3);
+        let current=intent(5);
+        let mut endpoint=Endpoint{uid:1,plan:None,preview:CompactPreview{
+            account:"account".into(),session:"session".into(),model:"model".into(),
+            maintenance_run:"maintenance".into(),expires_ms:100,occupied_context_tokens:None,
+        },revision:5,last_now:10,pending:Some(current.clone())};
+        endpoint.reject(&old).unwrap();
+        assert!(endpoint.pending()==Some(&current));
+        assert_eq!(endpoint.high_water(),5);
+        endpoint.reject(&current).unwrap();
+        assert!(endpoint.pending().is_none());
+        assert_eq!(endpoint.high_water(),6);
+        endpoint.reject(&current).unwrap();
+        assert_eq!(endpoint.high_water(),6);
     }
 }
