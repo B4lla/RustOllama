@@ -415,9 +415,7 @@ impl ExternalRecovery{
     }
 }
 
-/// Owns the cooperative reservation lease. A live dispatcher cannot open the
-/// same journal concurrently. Never open separate roots for the same daemon.
-/// OS ACLs and hostile same-user replacement are external security gates.
+/// Native catalogue metadata, not an admission or identity decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileStatus {
     pub account: AccountKey,
@@ -435,6 +433,9 @@ fn private_profile_paths(root:&Path,p:&Profile)->Result<(),Error>{
     p.check()?;
     Ok(())
 }
+/// Owns the cooperative reservation lease. A live dispatcher cannot open the
+/// same journal concurrently. Never open separate roots for the same daemon.
+/// OS ACLs and hostile same-user replacement are external security gates.
 pub struct Catalog {
     journal: Journal,
     owner: OwnerId,
@@ -996,6 +997,31 @@ mod tests {
         drop(prepared);
         let catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
         assert_eq!(catalog.accounts().unwrap(),vec![key("first")]);
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn retained_external_fence_permits_only_native_profile_inspection(){
+        use std::os::unix::fs::PermissionsExt;
+        let d=root();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let mut catalog=Catalog::open(Journal::open(&base).unwrap(),owner()).unwrap();
+        for id in ["first","second"]{
+            catalog.register(profile(&base,id)).unwrap();
+            for path in [base.join(id),base.join(id).join("config"),base.join(id).join("temp")]{
+                fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        catalog.begin_external_run(&key("first")).unwrap();
+        assert!(catalog.status().is_err());
+        drop(catalog);
+        let recovery=ExternalRecovery::inspect(Journal::open_existing(&base).unwrap(),owner()).unwrap();
+        let rows=recovery.profile_status().unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|(p,private)|p.paths_available&&*private));
+        assert!(base.join(EXTERNAL).exists());
+        assert!(Journal::open_existing(&base).is_err());
+        drop(recovery);
+        assert!(Catalog::open(Journal::open_existing(&base).unwrap(),owner()).is_err());
     }
     #[test]
     fn foreign_owner_and_duplicate_profiles_are_rejected() {
