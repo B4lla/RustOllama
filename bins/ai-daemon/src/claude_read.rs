@@ -7,7 +7,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-pub(super) const HELP: &str = "  ai-daemon lab-claude-status <dir> <session> <account>\n  ai-daemon lab-claude-catalog <dir> <session> <account> [--after <account>]\n  ai-daemon lab-claude-observation <dir> <session> <account>\n  ai-daemon lab-claude-propose-stop <dir> <session> <account> <revision>\n  ai-daemon lab-claude-withdraw-stop <dir> <session> <account> <revision>\n";
+pub(super) const HELP: &str = "  ai-daemon lab-claude-status <dir> <session> <account>\n  ai-daemon lab-claude-catalog <dir> <session> <account> [--after <account>]\n  ai-daemon lab-claude-observation <dir> <session> <account>\n  ai-daemon lab-claude-propose-stop <dir> <session> <account> <revision>\n  ai-daemon lab-claude-withdraw-stop <dir> <session> <account> <revision>\n  Runtime commands optionally accept final --conversation <chat> (strict local binding; not catalog)\n";
 fn value(v: &OsString) -> Result<String, ControlError> {
     v.to_str().map(str::to_owned).ok_or(ControlError::Invalid)
 }
@@ -37,6 +37,16 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
     }
     let session = value(session)?;
     let account = value(account)?;
+    // Optional strict conversation fence for the existing runtime commands.
+    // Catalog remains metadata-only and never accepts a chat selector.
+    let (rest,conversation)=match rest{
+        [prefix @ ..,flag,id] if flag=="--conversation"&&cmd!="lab-claude-catalog"=>{
+            let chat=value(id)?;
+            ai_domain::ConversationId::parse(&chat).map_err(|_|ControlError::Invalid)?;
+            (prefix,chat)
+        }
+        _=>(rest,String::new()),
+    };
     if cmd != "lab-claude-catalog" {
         let requested_revision = match (cmd, rest) {
             ("lab-claude-status" | "lab-claude-observation", []) => None,
@@ -51,7 +61,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
             epoch: 1,
             operation: wire::Operation::Status as i32,
             revision: 0,
-            conversation:String::new(),
+            conversation,
         };
         let anchor = Instant::now();
         let r = linux::claude_runtime_request(dir, q.clone()).await?;
@@ -85,10 +95,11 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
         }
         let stage = wire::Stage::try_from(r.stage).map_err(|_| ControlError::Invalid)?;
         println!(
-            "session={} account={} epoch={} stage={stage:?} revision={} stopping={} recovery_required={} observation_available={}",
+            "session={} account={} epoch={} conversation={} stage={stage:?} revision={} stopping={} recovery_required={} observation_available={}",
             r.session,
             r.account,
             r.epoch,
+            if r.conversation.is_empty(){"unverified"}else{r.conversation.as_str()},
             r.revision,
             r.stopping,
             r.recovery_required,
