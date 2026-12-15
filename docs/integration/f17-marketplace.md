@@ -92,3 +92,7 @@ Opt-in `linux-mcp-oauth`: ported #13 access-only sealed OAuth record, bounded ze
 ## Reviewed discovery publication
 
 Ported #13 ReviewedCatalog and Discovery identity independently of transport. Existing stateless and legacy discovery snapshots retain their profile distinction. The physical input schema bytes and reviewed output disclosure policy are bound to one digest; F01 checks the exact account/manifest/credential metadata and publishes catalog, schemas, seal and initial Off exposures in one transaction. ProductCredentials uses the original lease, F18 current credential selection, independent expiring review and live scope. No automatic tool exposure, browser login, network call, or runtime mount. Next: connect the real OAuth account adoption and HTTPS/SSE producer, not a second SDK stack. No builds/tests run.
+
+## Product OAuth adoption
+
+Separate expiring Credential approval for transferring a previously approved access-only login into the actual F18 slot. Checks F01 next account epoch, physically verified typed installed endpoint, exact Book authorization/expiry, no existing F18 account slots, live owner/scope. Original Book epoch retired before vault creation. F18 create, select, F01 atomic publication, physical metadata readback and repeat F18 selection; only then disconnect the original in-memory epoch. Partial writes return Reconcile, no retry or automatic deletion. An orphaned F18 slot after process loss still needs reviewed cleanup; no remote OAuth refresh or login launch. No tests run.

@@ -1789,3 +1789,21 @@ pub fn connector_discovery_review(scope:&ai_persistence::PreferenceScope,
     ai_tool_broker::Request{scope:record.binding().scope.clone(),action:ai_tool_broker::Action::Install,
         fingerprint:h.finalize().into()}
 }
+
+#[cfg(feature="linux-mcp-oauth")]
+pub mod connector_oauth_adoption;
+#[cfg(feature="linux-mcp-oauth")]
+impl ProductCredentials{
+    pub async fn adopt_connector_oauth(&mut self,scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,binding:&ai_tool_broker::connector_oauth::Binding,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        slot:ai_provider_gateway::credential_vault::Slot,environment:ai_persistence::ConnectorEnvironment,
+        policy:&ai_tool_broker::Policy,approval:ai_tool_broker::Approval,deadline:u64,limits:ai_persistence::CasPhysicalLimits,
+    )->Result<(ai_persistence::ConnectorAccountKey,ai_tool_broker::connector_oauth::broker_record::Record),
+        connector_oauth_adoption::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|connector_oauth_adoption::Error::Denied)?;
+        let (db,broker)=self.ready_parts().map_err(|_|connector_oauth_adoption::Error::Denied)?;
+        connector_oauth_adoption::adopt(db.as_ref(),uid,broker,scope,session,binding,manager,book,slot,
+            environment,policy,approval,deadline,limits).await
+    }
+}

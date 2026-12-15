@@ -244,6 +244,19 @@ impl Book {
         manager.disconnect(&k).map_err(|_|Error::Denied)?;
         Ok(())
     }
+    /// Called only after the host verifies the exact F01 publication and F18 slot.
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn finish_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding,
+        record:&super::broker_record::Record,now:u64)->Result<(),Error>{
+        self.observe(now)?;
+        self.installed(manager,b)?;
+        if record.binding()!=b||now>=record.expires_ms(){return Err(Error::Stale);}
+        let k=key(b);
+        if !matches!(&self.slot(b)?.state,SlotState::Uncertain){return Err(Error::Stale);}
+        manager.disconnect(&k).map_err(|_|Error::Denied)?;
+        self.slots.get_mut(&k).ok_or(Error::Stale)?.state=SlotState::Disconnected;
+        Ok(())
+    }
     pub fn view(&mut self, b: &Binding, now: u64) -> Result<View, Error> {
         self.observe(now)?;
         let slot = self.slot(b)?;
