@@ -70,7 +70,7 @@ pub(crate) fn split_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, 
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
-    PreviousTarget, NextTarget, PreviousResponse, NextResponse,
+    PreviousTarget, NextTarget, PreviousResponse, NextResponse, LatestResponse,
     RefreshQuota, Interrupt, Compact, Withdraw, SendSaved, SendAttachments,
 }
 /// Canonical local-save receipt, not a composer token or raw prompt.
@@ -95,6 +95,8 @@ enum Payload {
     None,
     Saved(SavedReceipt),
     Attachments(wire::AttachmentOffer),
+    PendingSaved { message:String, sequence:u64 },
+    Maintenance(String),
 }
 #[derive(Clone)]
 enum Work {
@@ -152,7 +154,7 @@ impl Request {
             let _=deadline(anchor,&discovered)?;
             if discovered.run!=self.target.run{
                 self.target.run=discovered.run;
-                self.index=0;
+                self.index=u32::MAX;
             }
         }
         let q = wire::Request {
@@ -181,7 +183,10 @@ impl Request {
                 Payload::Attachments(offer) if action==wire::Action::SendAttachments&&status.attachment_offer.as_ref()==Some(offer)=>{
                     request.attachment_batch=offer.batch.clone();
                 }
-                Payload::None if action!=wire::Action::SendAttachments&&(withdraw||action!=wire::Action::SendSavedText)=>{}
+                Payload::PendingSaved{message,sequence} if withdraw&&action==wire::Action::SendSavedText
+                    &&status.pending_message_id==*message&&status.pending_message_sequence==*sequence=>{}
+                Payload::Maintenance(run) if action==wire::Action::Compact&&status.maintenance_run==*run=>{}
+                Payload::None if matches!(action,wire::Action::RefreshQuota|wire::Action::Interrupt)=>{}
                 _=>return Err(ControlError::Invalid),
             }
             wire::validate_request(&request)?;
@@ -189,7 +194,8 @@ impl Request {
                 linux::provider_runtime_request(&self.target.dir,request))
                 .await.map_err(|_|ControlError::Timeout)??;
             if !self.target.matches(&reply) || reply.revision<=revision
-                || matches!(&payload,Payload::Attachments(a) if reply.attachment_offer.as_ref()!=Some(a)) {
+                || matches!(&payload,Payload::Attachments(a) if reply.attachment_offer.as_ref()!=Some(a))
+                || matches!(&payload,Payload::Maintenance(run) if reply.maintenance_run!=*run) {
                 return Err(ControlError::Identity);
             }
             let end = end.min(deadline(anchor,&reply)?);
@@ -215,7 +221,7 @@ impl Request {
 }
 #[derive(Default)]
 pub struct View {
-    targets: Vec<Target>, active: usize, generation: u64, index: u32,
+    targets: Vec<Target>, active: usize, generation: u64, index: u32, follow_latest:bool,
     busy: bool, pending: Option<Work>, live: Option<Live>, failed: bool,
     uncertain_intent: bool, inflight_intent: bool, wake: Option<u64>,
     // Bound attempts to this UI lifetime; never auto-replay ambiguous sends.
@@ -240,7 +246,7 @@ impl View {
                 a.dir==t.dir || (a.session==t.session && a.run==t.run))) {
             return Err(ControlError::Invalid);
         }
-        self.targets=targets; self.active=0; self.index=0; Ok(())
+        self.targets=targets; self.active=0; self.index=0; self.follow_latest=true; Ok(())
     }
     pub fn suspend(&mut self) {
         self.uncertain_intent|=self.inflight_intent;self.inflight_intent=false;
@@ -262,7 +268,7 @@ impl View {
     }
     pub(crate) fn open_account(&mut self,dir:&std::path::Path,row:&ai_ipc::product_credentials::Account)->bool{
         let Some(index)=self.account_target(dir,row)else{return false;};
-        self.suspend();self.active=index;self.index=0;true
+        self.suspend();self.active=index;self.index=0;self.follow_latest=true;true
     }
     fn adjacent(&self, next: bool) -> Option<usize> {
         if next {self.active.checked_add(1).filter(|i|*i<self.targets.len())}
@@ -283,7 +289,19 @@ impl View {
         let eligible=||receipt.filter(|r|self.targets.get(self.active).is_some_and(|t|r.matches(t))
             &&self.attempted.len()<256&&!self.attempted.contains(r));
         let payload=match action{
-            wire::Action::SendSavedText if !withdraw=>Payload::Saved(eligible()?.clone()),
+            wire::Action::SendSavedText if !withdraw=>{
+                if live.status.attachment_offer.is_some(){return None;}
+                Payload::Saved(eligible()?.clone())
+            }
+            wire::Action::SendSavedText=>{
+                if ai_domain::MessageId::parse(&live.status.pending_message_id).is_err()||live.status.pending_message_sequence==0{return None;}
+                Payload::PendingSaved{message:live.status.pending_message_id.clone(),sequence:live.status.pending_message_sequence}
+            }
+            wire::Action::Compact=>{
+                let run=&live.status.maintenance_run;
+                if ai_domain::RunId::parse(run).is_err()||run==&live.status.run{return None;}
+                Payload::Maintenance(run.clone())
+            }
             wire::Action::SendAttachments=>{
                 let offer=live.status.attachment_offer.as_ref()?;
                 if !withdraw&&!eligible()?.matches_offer(offer){return None;}
@@ -299,14 +317,20 @@ impl View {
         match command {
             Command::PreviousTarget|Command::NextTarget=>{
                 let Some(i)=self.adjacent(command==Command::NextTarget)else{return false;};
-                self.suspend(); self.active=i; self.index=0;
+                self.suspend(); self.active=i; self.index=0; self.follow_latest=true;
             }
             Command::PreviousResponse|Command::NextResponse=>{
                 let Some(live)=self.current()else{return false;};
                 let index=if command==Command::NextResponse {
                     live.response_index.checked_add(1).filter(|i|*i<live.status.message_count)
                 }else{live.response_index.checked_sub(1)};
-                let Some(i)=index else{return false;}; self.index=i; self.live=None;
+                let Some(i)=index else{return false;};
+                self.follow_latest=command==Command::NextResponse&&i+1==live.status.message_count;
+                self.index=i; self.live=None;
+            }
+            Command::LatestResponse=>{
+                if self.follow_latest||!self.current().is_some_and(|v|v.status.message_count>0){return false;}
+                self.follow_latest=true;self.live=None;
             }
             _=>{
                 let Some(work)=self.effect(command,receipt)else{return false;};
@@ -325,7 +349,7 @@ impl View {
         self.busy=true; self.failed=false; self.live=None; self.wake=None;
         let work=self.pending.take().unwrap_or(Work::Read);
         self.inflight_intent=matches!(&work,Work::Intent{..});
-        Some(Request{generation:self.generation,target,index:self.index,work})
+        Some(Request{generation:self.generation,target,index:if self.follow_latest{u32::MAX}else{self.index},work})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
@@ -334,7 +358,10 @@ impl View {
             Ok(v) if Instant::now()<v.deadline && self.targets.get(self.active).is_some_and(|t|
                 t.matches(&v.status)||!c.intent&&t.can_follow(&v.status))=>{
                 if let Some(t)=self.targets.get_mut(self.active){
-                    if !c.intent&&t.can_follow(&v.status){t.run=v.status.run.clone();}
+                    if !c.intent&&t.can_follow(&v.status){
+                        if t.run!=v.status.run{self.follow_latest=true;}
+                        t.run=v.status.run.clone();
+                    }
                 }
                 self.index=v.response_index; self.live=Some(v); self.failed=false;
                 // A later successful intent does not resolve an earlier ambiguous effect.
@@ -366,6 +393,7 @@ impl View {
             ("codex-next",Text::CodexNextTarget,Command::NextTarget),
             ("codex-response-prev",Text::CodexPreviousResponse,Command::PreviousResponse),
             ("codex-response-next",Text::CodexNextResponse,Command::NextResponse),
+            ("codex-response-latest",Text::CodexLatestResponse,Command::LatestResponse),
             ("codex-quota",Text::CodexRefreshQuota,Command::RefreshQuota),
             ("codex-interrupt",Text::CodexInterrupt,Command::Interrupt),
             ("codex-compact",Text::CodexCompact,Command::Compact),
@@ -378,6 +406,7 @@ impl View {
                 Command::NextTarget=>self.adjacent(true).is_some(),
                 Command::PreviousResponse=>self.current().is_some_and(|v|v.response_index>0),
                 Command::NextResponse=>self.current().is_some_and(|v|v.response_index+1<v.status.message_count),
+                Command::LatestResponse=>!self.follow_latest&&self.current().is_some_and(|v|v.status.message_count>0),
                 _=>self.effect(command,receipt).is_some(),
             };
             controls.push(ControlSpec{id,label,selected:false,
@@ -407,10 +436,31 @@ impl View {
             return rows;
         };
         rows.push(format!("{}: {:?} · r{}",tr("State","Estado"),wire::Phase::try_from(v.status.phase).unwrap_or(wire::Phase::Unknown),v.status.revision));
-        if v.status.pending!=0{rows.push(tr("Intent pending independent confirmation","Intención pendiente de confirmación independiente"));}
+        if v.status.phase==wire::Phase::Terminal as i32{
+            let outcome=match wire::Outcome::try_from(v.status.outcome){
+                Ok(wire::Outcome::Completed)=>tr("Completed","Completado"),
+                Ok(wire::Outcome::Interrupted)=>tr("Interrupted","Interrumpido"),
+                Ok(wire::Outcome::Failed)=>tr("Failed","Fallido"),
+                Ok(wire::Outcome::Uncertain)=>tr("Uncertain","Incierto"),
+                _=>tr("Unknown","Desconocido"),
+            };
+            rows.push(format!("{}: {outcome}",tr("Observed terminal outcome (not a saved history receipt)","Resultado terminal observado (no es recibo de historial)")));
+        }
+        if !v.status.maintenance_run.is_empty(){
+            rows.push(format!("{}: {}",tr("Host-proposed maintenance run","Ejecución de mantenimiento propuesta por host"),v.status.maintenance_run));
+        }
+        if v.status.pending!=0{
+            rows.push(format!("{}: {:?}",tr("Intent pending independent confirmation","Intención pendiente de confirmación independiente"),wire::Action::try_from(v.status.pending).unwrap_or(wire::Action::Unknown)));
+            if v.status.pending==wire::Action::SendSavedText as i32{
+                rows.push(format!("{}: {} / #{}",tr("Pending saved message","Mensaje guardado pendiente"),v.status.pending_message_id,v.status.pending_message_sequence));
+            }
+        }
         if let Some(a)=&v.status.attachment_offer{
             rows.push(format!("{}: {} · {} #{} · {} · {} B",tr("Host-reviewed attachment offer","Oferta de adjuntos revisada por host"),a.batch,a.message_id,a.message_sequence,a.attachment_count,a.outgoing_bytes));
             rows.push(tr("File contents and export approval remain with the host","Contenido y aprobación de exportación permanecen en el host"));
+            if !receipt.is_some_and(|r|r.matches(t)&&r.matches_offer(a)){
+                rows.push(tr("Select the exact saved message receipt before proposing this batch; no text fallback","Selecciona el recibo exacto del mensaje guardado antes de proponer el lote; sin alternativa de texto"));
+            }
         }
         let count=|v:&wire::Count|match wire::CountState::try_from(v.state){
             Ok(wire::CountState::Reported)=>v.value.map_or_else(||tr("Unknown","Desconocido"),|n|n.to_string()),
@@ -436,6 +486,7 @@ impl View {
             }
         }else{rows.push(tr("Usage unavailable","Consumo no disponible"));}
         if let Some(r)=&v.response{
+            rows.push(if self.follow_latest{tr("Following latest observed response","Siguiendo la última respuesta observada")}else{tr("Browsing an earlier response; select latest to resume following","Consultando una respuesta anterior; selecciona última para volver al seguimiento")});
             rows.push(format!("{} {}/{} · {} · {}",tr("Reviewed response","Respuesta revisada"),v.response_index+1,v.status.message_count,r.id,
                 if r.complete{tr("Complete","Completa")}else{tr("Preview","Vista previa")}));
             // Bounded presentation only; never splice items across snapshots.
@@ -500,6 +551,26 @@ mod tests{
         let mut unmapped=target;unmapped.conversation=None;
         assert!(!unmapped.can_follow(&reply));
         assert!(v.configure(vec![]).is_err());assert!(!v.configured());
+    }
+    #[test]
+    fn latest_response_and_review_payloads_are_exact(){
+        let mut v=View::default();
+        let target=Target{dir:PathBuf::from("/runtime"),session:"s".into(),run:"r".into(),account:"a".into(),epoch:1,conversation:Some("chat".into())};
+        assert!(v.configure(vec![target]).is_ok());
+        let request=v.begin().unwrap();assert_eq!(request.index,u32::MAX);v.suspend();
+        let live=|status,index|Live{status,deadline:Instant::now()+Duration::from_secs(10),usage:vec![],response:None,response_index:index};
+        v.live=Some(live(wire::Reply{message_count:3,..Default::default()},2));
+        assert!(v.apply(v.generation,Command::PreviousResponse,None));assert!(!v.follow_latest);assert_eq!(v.index,1);
+        v.live=Some(live(wire::Reply{message_count:4,..Default::default()},1));
+        assert!(v.apply(v.generation,Command::LatestResponse,None));assert!(v.follow_latest);
+        v.live=Some(live(wire::Reply{run:"r".into(),maintenance_run:"maint".into(),allowed:vec![wire::Action::Compact as i32],..Default::default()},0));
+        assert!(matches!(v.effect(Command::Compact,None),Some(Work::Intent{payload:Payload::Maintenance(run),..}) if run=="maint"));
+        v.live.as_mut().unwrap().status.maintenance_run="r".into();assert!(v.effect(Command::Compact,None).is_none());
+        v.live=Some(live(wire::Reply{pending:wire::Action::SendSavedText as i32,pending_message_id:"m".into(),pending_message_sequence:4,..Default::default()},0));
+        assert!(matches!(v.effect(Command::Withdraw,None),Some(Work::Intent{payload:Payload::PendingSaved{message,sequence:4},..}) if message=="m"));
+        v.live.as_mut().unwrap().status.pending_message_sequence=0;assert!(v.effect(Command::Withdraw,None).is_none());
+        v.live=Some(live(wire::Reply{phase:wire::Phase::Terminal as i32,outcome:wire::Outcome::Uncertain as i32,..Default::default()},0));
+        assert!(v.lines(Locale::En,None).iter().any(|r|r.contains("Uncertain")&&r.contains("not a saved history receipt")));
     }
     #[test]
     fn exact_target_and_stale_generation(){

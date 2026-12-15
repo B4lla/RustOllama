@@ -12,7 +12,7 @@ pub struct Preferences { pub locale: Locale, pub theme: Theme }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Text {
     ClaudeProposeStop, ClaudeWithdrawStop, ClaudePreviousTarget, ClaudeNextTarget, ClaudePreviousPage, ClaudeNextPage, ClaudePreviousAccount, ClaudeNextAccount, ClaudeOpenTarget,
-    CodexPreviousTarget, CodexNextTarget, CodexPreviousResponse, CodexNextResponse, CodexRefreshQuota, CodexInterrupt, CodexCompact, CodexWithdraw, CodexSendSaved, CodexSendAttachments,
+    CodexPreviousTarget, CodexNextTarget, CodexPreviousResponse, CodexNextResponse, CodexLatestResponse, CodexRefreshQuota, CodexInterrupt, CodexCompact, CodexWithdraw, CodexSendSaved, CodexSendAttachments,
     NoticeTitle, NoticeUnread, NoticeRetained, NoticeEvicted, NoticeAll, NoticeAttention, NoticeRead, NoticeReadAll, NoticeClearRead, NoticeInfo, NoticeWarning, NoticeError, NoticePageFailed, NoticeSplitFailed, NoticeWorkerFailed, NoticeWorkspaceReadFailed, NoticeWorkspaceExternalChanged, NoticeWriteVerified, NoticeWriteRejected, NoticeWriteUncertain, NoticeGitFailed, NoticeDiagnosticFailed, NoticeEmpty, NoticeLocalOnly,
     Overview,
     Chat,
@@ -1387,6 +1387,8 @@ impl Text {
             (Self::CodexPreviousResponse, Locale::Es) => "Respuesta anterior",
             (Self::CodexNextResponse, Locale::En) => "Next response",
             (Self::CodexNextResponse, Locale::Es) => "Respuesta siguiente",
+            (Self::CodexLatestResponse, Locale::En) => "Follow latest response",
+            (Self::CodexLatestResponse, Locale::Es) => "Seguir última respuesta",
             (Self::CodexRefreshQuota, Locale::En) => "Request quota refresh",
             (Self::CodexRefreshQuota, Locale::Es) => "Solicitar actualización de cuota",
             (Self::CodexInterrupt, Locale::En) => "Request interrupt",
