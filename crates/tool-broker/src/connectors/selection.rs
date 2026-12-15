@@ -42,6 +42,15 @@ pub struct Review{
     epoch:Hash,revision:u64,binding:Binding,previous:Vec<ToolSetting>,next:Vec<ToolSetting>,
     issued:u64,expires:u64,request:Request,
 }
+/// Linear in-process approval, held across a durable settings write.
+/// It is not a tool invocation grant and cannot be serialized.
+pub struct AuthorizedSelection{review:Review,expires:u64}
+impl AuthorizedSelection{
+    pub fn previous(&self)->&[ToolSetting]{self.review.previous()}
+    pub fn requested(&self)->&[ToolSetting]{self.review.requested()}
+    pub fn request(&self)->&Request{self.review.request()}
+    pub fn expires_ms(&self)->u64{self.expires}
+}
 impl Review{
     pub fn previous(&self)->&[ToolSetting]{&self.previous}
     pub fn requested(&self)->&[ToolSetting]{&self.next}
@@ -133,8 +142,14 @@ impl ConnectorManager{
     /// Does not authorize a subsequent tools/call.
     pub fn apply_selection(&mut self,review:Review,live:&Binding,policy:&Policy,approval:Approval,
         now:u64,host_authorized:bool,mut upper_allows:impl FnMut(&ToolDescriptor,ToolExposureMode)->bool)->Result<u64>{
-        if !host_authorized||review.epoch!=self.epoch||review.binding!=*live||review.request.scope!=self.scope
-            ||policy.decide(&review.request)!=Decision::Ask{return Err(Error::Denied);}
+        let authorized=self.authorize_selection(review,live,policy,approval,now,host_authorized,&mut upper_allows)?;
+        self.project_selection(authorized,live,now,host_authorized,upper_allows)
+    }
+    fn check_review(&mut self,review:&Review,live:&Binding,now:u64,host_authorized:bool,
+        mut upper_allows:impl FnMut(&ToolDescriptor,ToolExposureMode)->bool)->Result<()>{
+        if !host_authorized||review.epoch!=self.epoch||review.binding!=*live||review.request.scope!=self.scope{
+            return Err(Error::Denied);
+        }
         self.observe(now)?;
         if review.revision!=self.revision||now<review.issued||now>=review.expires{return Err(Error::Stale);}
         let a=self.account(live,now)?;
@@ -142,13 +157,35 @@ impl ConnectorManager{
         if review.next.iter().any(|t|t.mode!=ToolExposureMode::Off&&!upper_allows(&t.descriptor,t.mode)){
             return Err(Error::Denied);
         }
+        Ok(())
+    }
+    /// Consume explicit consent before the host starts a durable write.
+    pub fn authorize_selection(&mut self,review:Review,live:&Binding,policy:&Policy,approval:Approval,
+        now:u64,host_authorized:bool,upper_allows:impl FnMut(&ToolDescriptor,ToolExposureMode)->bool)->Result<AuthorizedSelection>{
+        self.check_review(&review,live,now,host_authorized,upper_allows)?;
+        if policy.decide(&review.request)!=Decision::Ask{return Err(Error::Denied);}
+        let expires=review.expires.min(approval.expires_ms());
         let auth=policy.authorize(&review.request,Some(approval),now).map_err(|_|Error::Denied)?;
         if !auth.matches(&review.request,now){return Err(Error::Denied);}
-        // Build replacement before touching the manager; no partial apply.
+        Ok(AuthorizedSelection{review,expires})
+    }
+    /// Publish only after the trusted caller confirms the durable write.
+    /// The caller must fence the account on a failed or uncertain write.
+    pub fn project_selection(&mut self,authorized:AuthorizedSelection,live:&Binding,
+        now:u64,host_authorized:bool,upper_allows:impl FnMut(&ToolDescriptor,ToolExposureMode)->bool)->Result<u64>{
+        if now>=authorized.expires{return Err(Error::Stale);}
+        let review=authorized.review;
+        self.check_review(&review,live,now,host_authorized,upper_allows)?;
         let tools=review.next.into_iter().map(|t|(t.descriptor.key.clone(),(t.descriptor,t.mode))).collect();
         self.bump()?;
         let a=self.accounts.get_mut(&live.key).ok_or(Error::Unavailable)?;
         a.tools=tools;Ok(self.revision)
+    }
+    /// Exact current discovery digest for a trusted persistent projection.
+    /// A generic observation is not a sealed MCP discovery.
+    pub fn discovery_digest(&mut self,binding:&Binding,now:u64)->Result<Hash>{
+        self.observe(now)?;
+        self.account(binding,now)?.discovery.ok_or(Error::Stale)
     }
     /// Disconnect a known account observation; this removes every exposure
     /// immediately but does NOT revoke a provider token or erase the vault.
