@@ -9,7 +9,8 @@ use crate::{
     toolset::ToolDescriptor,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+pub use serde_json::Value;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 type Hash = [u8; 32];
@@ -73,6 +74,7 @@ impl Plan {
             return Err(Error::Stale);
         }
         manager.preflight(&exposure, &target.binding, now).map_err(|_| Error::Stale)?;
+        manager.check_discovery(&target.binding, now, snapshot.digest()).map_err(|_| Error::Stale)?;
         let descriptor = exposure.descriptor();
         if descriptor.action != Action::Read {
             return Err(Error::Unsupported);
@@ -138,6 +140,7 @@ impl Plan {
         if &self.target != target || self.snapshot == [0; 32] { return Err(Error::Stale); }
         if now < self.issued || now >= self.expires { return Err(Error::Expired); }
         manager.preflight(&self.exposure, &target.binding, now).map_err(|_| Error::Stale)?;
+        manager.check_discovery(&target.binding, now, self.snapshot).map_err(|_| Error::Stale)?;
         Ok(())
     }
 
