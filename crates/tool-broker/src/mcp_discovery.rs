@@ -4,7 +4,7 @@
 use crate::{Scope,Action,Request,Policy,Decision,Approval,connectors::{Binding,ConnectorManager,Manifest,Transport},toolset::{ToolDescriptor,ToolKey}};
 use sha2::{Digest,Sha256};
 use serde::Deserialize;
-use serde_json::{Value,json};
+use serde_json::{Value,json,value::RawValue};
 use std::collections::{BTreeMap,BTreeSet};
 pub type Hash=[u8;32];
 pub const VERSION:&str="2026-07-28";
@@ -46,13 +46,13 @@ impl Page{
     pub fn request(&self)->&Request{&self.request}
 }
 #[derive(Deserialize)]
-struct Envelope{jsonrpc:String,id:u64,result:Option<Value>,error:Option<Value>}
+struct Envelope{jsonrpc:String,id:u64,result:Option<Box<RawValue>>,error:Option<Value>}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct WirePage{result_type:String,tools:Vec<WireTool>,next_cursor:Option<String>,ttl_ms:Option<u64>,cache_scope:Option<String>}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
-struct WireTool{name:String,description:Option<String>,input_schema:Value}
+struct WireTool{name:String,description:Option<String>,input_schema:Box<RawValue>}
 struct Tool{name:String,description:Option<String>,schema:Vec<u8>,digest:Hash}
 pub struct Candidate<'a>{pub name:&'a str,pub description:Option<&'a str>,pub schema_hash:Hash}
 pub struct Session{target:Target,epoch:Hash,issued:u64,last:u64,deadline:u64,expires:u64,cursor:Option<String>,seen:BTreeSet<String>,
@@ -103,7 +103,7 @@ impl Session{
         let e:Envelope=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
         if e.jsonrpc!="2.0"||e.id!=id{return Err(Error::Invalid);}
         if e.error.is_some(){return Err(Error::Unsupported);}
-        let r:WirePage=serde_json::from_value(e.result.ok_or(Error::Parse)?).map_err(|_|Error::Unsupported)?;
+        let r:WirePage=serde_json::from_str(e.result.ok_or(Error::Parse)?.get()).map_err(|_|Error::Unsupported)?;
         if r.result_type!="complete"||r.cache_scope.as_deref().is_some_and(|s|!matches!(s,"public"|"private")){return Err(Error::Unsupported);}
         // No cache sharing across accounts even if public. Zero/absent TTL
         // means no usable exposure in this bounded discovery profile.
@@ -115,8 +115,8 @@ impl Session{
         let mut next=BTreeMap::new();
         for t in r.tools{
             if !crate::marketplace_catalog::part(&t.name)||t.description.as_ref().is_some_and(|s|s.len()>512||s.chars().any(char::is_control))
-                ||!t.input_schema.is_object(){return Err(Error::Invalid);}
-            let schema=serde_json::to_vec(&t.input_schema).map_err(|_|Error::Parse)?;
+                ||!t.input_schema.get().trim_start().starts_with('{'){return Err(Error::Invalid);}
+            let schema=t.input_schema.get().as_bytes().to_vec();
             if schema.len()>MAX_SCHEMA{return Err(Error::Capacity);}
             let name=t.name;let digest=hash(&schema);
             if self.tools.contains_key(&name)||next.insert(name.clone(),Tool{name,description:t.description,schema,digest}).is_some(){return Err(Error::Duplicate);}
