@@ -323,7 +323,12 @@ pub struct SharedProductCredentials {
 }
 #[cfg(feature = "claude-native-linux-lab")]
 impl SharedProductCredentials {
+    /// Require suspension as well as exclusive ownership. A reference
+    /// count alone is not evidence that a dropped native owner cleaned up.
+    /// The returned owner must independently review cleanup before enabling.
     pub fn try_into_exclusive(self) -> Result<ProductCredentials, Self> {
+        let suspended = self.credentials.try_lock().is_ok_and(|broker| !broker.available());
+        if !suspended {return Err(self);}
         let Self {instance, credentials} = self;
         match Arc::try_unwrap(credentials) {
             Ok(broker) => Ok(ProductCredentials {instance, state: Started::Suspended(broker.into_inner())}),

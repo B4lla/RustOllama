@@ -101,20 +101,22 @@ async fn revoke_broker<B: OsStore>(
         let inventory = broker.account_inventory(now, account, 0).await
             .map_err(|_| Error::ReconciliationRequired)?;
         if &inventory.account != account {return Err(Error::ReconciliationRequired);}
-        let unresolved = if !inventory.revoked {
-            !broker.revoke_account(now, account).await
-                .map_err(|_| Error::ReconciliationRequired)?.is_empty()
-        } else {false};
-        let after = broker.account_inventory(now, account, 0).await
-            .map_err(|_| Error::ReconciliationRequired)?;
-        if &after.account != account || !after.revoked || !after.available ||
-            broker.dispatch_held() || unresolved {
-            return Err(Error::ReconciliationRequired);
+        if inventory.revoked {Ok(false)} else {
+            Ok(!broker.revoke_account(now, account).await
+                .map_err(|_| Error::ReconciliationRequired)?.is_empty())
         }
-        Ok(())
     }.await;
+    // Deliver immediately, before any potentially slow readback.
     let delivered = broker.deliver_registered_stops().map_err(|_| Error::ReconciliationRequired);
-    result.and(delivered)
+    let unresolved = result?;
+    delivered?;
+    let after = broker.account_inventory(now, account, 0).await
+        .map_err(|_| Error::ReconciliationRequired)?;
+    if &after.account != account || !after.revoked || !after.available ||
+        broker.dispatch_held() || unresolved {
+        return Err(Error::ReconciliationRequired);
+    }
+    Ok(())
 }
 /// Keep the original format pinned for pre-existing registrations. New
 /// registrations use the shared native proof. No upgrade or fallback after
@@ -384,9 +386,13 @@ pub async fn register<A: Authority, B: OsStore>(
     {
         return Err(Error::ReconciliationRequired);
     }
-    if selection.revalidate(|| Ok(clock())).is_err() {
+    if !db.is_latest_provider_epoch(uid, &account).await?
+        || selection.revalidate(|| Ok(clock())).is_err() {
         return Err(Error::ReconciliationRequired);
     }
+    let at = storage_after(now, storage_now()?).map_err(|_| Error::ReconciliationRequired)?;
+    broker_check(broker, selection.account(), at).await.map_err(|_| Error::ReconciliationRequired)?;
+    selection.revalidate(|| Ok(clock())).map_err(|_| Error::ReconciliationRequired)?;
     Ok(account)
 }
 /// Canonical selection preserves the profile/journal lease and the same

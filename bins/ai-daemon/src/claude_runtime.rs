@@ -506,6 +506,12 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                 tokio::select! {
                     biased;
                     _ = &mut stop => break 'service None,
+                    // Ready terminal replies must not starve if every
+                    // bounded supervisor cycle overruns the tick interval.
+                    answer = &mut review => match answer {
+                        Ok(approved) => break approved,
+                        Err(_) => break 'service Some(Error::Denied),
+                    },
                     _ = ticks.tick() => {
                         // Do not publish a new observation while a review is
                         // active. Its old snapshot remains bounded by its TTL.
@@ -513,12 +519,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                         if let Err(e) = self.tick().await {break 'service Some(e);}
                         if let Err(e) = self.serve_one(20).await {break 'service Some(e);}
                     }
-                    answer = &mut review => match answer {
-                        Ok(approved) => break approved,
-                        Err(_) => break 'service Some(Error::Denied),
-                    }
                 }
             };
+            // Fresh custody check after the local reply and before any effect.
+            if let Err(e) = self.tick().await {break Some(e);}
             if self.pending() != Some(&intent) {continue;}
             let at = match self.owner.runtime_now() {
                 Ok(v) => v,

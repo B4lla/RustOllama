@@ -680,13 +680,18 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
         let mut broker = tokio::time::timeout(AUTHORITY_BUDGET, shared.lock())
             .await
             .map_err(|_| Error::AuthorityTimeout)?;
-        let revoked = tokio::time::timeout(
+        let revoked = match tokio::time::timeout(
             AUTHORITY_BUDGET,
             self.binding.revoke(&self.inner.instance, &mut *broker, now),
-        )
-        .await
-        .map_err(|_| Error::Canonical(claude_accounts::Error::ReconciliationRequired))?
-        .map_err(Error::Canonical);
+        ).await {
+            Ok(result) => result.map_err(Error::Canonical),
+            Err(_) => {
+                // A cancelled durable write can have queued emergency
+                // stops. Deliver known stops without replaying revocation.
+                let _ = broker.deliver_registered_stops();
+                Err(Error::Canonical(claude_accounts::Error::ReconciliationRequired))
+            }
+        };
         stopped.and(revoked)
     }
     pub fn stop_admission(&mut self) -> Result<(), Error> {
