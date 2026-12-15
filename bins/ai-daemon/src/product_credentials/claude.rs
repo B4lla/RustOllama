@@ -367,9 +367,12 @@ impl SharedProductCredentials{
                 recovery.revalidate().map_err(ExternalClaudeError::Catalog)?;
                 next=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
             }
-            inventory.serve_with(|uid,request|async{
+            let instance=&self.instance;
+            let diagnostic=&diagnostic;
+            let recovery=&recovery;
+            let served=inventory.serve_with(move |uid,request|async move{
                 if wire::validate_request(&request).ok()!=Some(wire::Operation::ClaudeDiagnostic){
-                    return super::inventory_reply(&self.instance,super::Summary{recovery_required:false,
+                    return super::inventory_reply(instance,super::Summary{recovery_required:false,
                         available:false,dispatch_held:Some(false)},uid,request).await;
                 }
                 let mut reply=wire::Reply{version:wire::VERSION,sequence:request.sequence,
@@ -393,6 +396,7 @@ impl SharedProductCredentials{
                 reply.state=wire::State::Suspended as i32;
                 reply
             }).await.map_err(|_|ExternalClaudeError::Denied)?;
+            if !served{tokio::time::sleep(std::time::Duration::from_millis(20)).await;}
         }
         // External fence intentionally remains; publication never releases it.
         Ok(())
@@ -710,7 +714,10 @@ mod tests{
         assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
         let diagnose:Vec<OsString>=["diagnose","account","/bin/claude","/workspace",hash.as_str()]
             .into_iter().map(OsString::from).collect();
-        assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{..})));
+        assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{publish:false,..})));
+        let mut publish=diagnose;
+        publish[0]="diagnose-serve".into();
+        assert!(matches!(NativeCli::parse(&publish),Some(NativeCli::Diagnose{publish:true,..})));
     }
     #[test]
     fn native_diagnostic_is_redacted_and_selection_bound(){
