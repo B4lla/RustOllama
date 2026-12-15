@@ -298,6 +298,18 @@ impl View{
         if matches!(operation,Operation::Create|Operation::ReviewRelease|Operation::Inventory){
             return self.claude_native_terminal.fallback_profile();
         }
+        if matches!(operation,Operation::RevokeLocal|Operation::ReconcileLocalRevoke){
+            // Exact canonical row only; native metadata and fallback IDs
+            // are insufficient for local F01/F18 revocation.
+            if self.pending.is_some(){return None;}
+            let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return None;};
+            if page.state!=ai_ipc::product_credentials::State::Suspended as i32{return None;}
+            let row=page.accounts.get(self.provider_selected?)?;
+            let reconcile=operation==Operation::ReconcileLocalRevoke;
+            if row.provider!="claude"||row.billing!="subscription"||row.epoch!=1||
+                row.revoked_ms.is_some()!=reconcile{return None;}
+            return Some(row.id.as_str());
+        }
         // Never silently switch from a selected non-Claude or revoked row
         // to the configured native profile. Fallback is explicit when no
         // selection exists (including offline product maintenance).
@@ -1113,6 +1125,8 @@ impl View{
                 ("claude-native-forget",Text::ClaudeNativeForget,Command::ClaudeNativePrepare(7),false),
                 ("claude-native-release",Text::ClaudeNativeRelease,Command::ClaudeNativePrepare(8),false),
                 ("claude-native-inventory",Text::ClaudeNativeInventory,Command::ClaudeNativePrepare(9),false),
+                ("claude-native-revoke",Text::ClaudeNativeRevoke,Command::ClaudeNativePrepare(10),false),
+                ("claude-native-reconcile",Text::ClaudeNativeReconcile,Command::ClaudeNativePrepare(11),false),
                 ("claude-native-launch",Text::ClaudeNativeLaunch,Command::ClaudeNativeLaunch,false),
                 ("claude-native-poll",Text::ClaudeNativePoll,Command::ClaudeNativePoll,false),
                 ("claude-native-cancel",Text::ClaudeNativeCancel,Command::ClaudeNativeCancel,false),
@@ -2349,6 +2363,27 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(1)).is_some());
         assert!(v.action(Panel::Providers,Command::ClaudeNativeLaunch).is_none());
         assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(255)).is_none());
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn local_claude_revocation_requires_exact_registered_epoch_and_state()->io::Result<()>{
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Account};
+        use crate::claude_native_terminal::Operation;
+        let mut v=View::default();
+        for (provider,epoch,revoked,expected) in [
+            ("codex",1,None,(false,false)),("claude",2,None,(false,false)),
+            ("claude",1,None,(true,false)),("claude",1,Some(12),(false,true)),
+        ]{
+            v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
+                state:State::Suspended as i32,accounts:vec![Account{id:"one".into(),epoch,
+                    provider:provider.into(),billing:"subscription".into(),bound_ms:1,revoked_ms:revoked}],
+                ..Default::default()}))));
+            v.provider_selected=Some(0);
+            assert_eq!(v.native_terminal_profile(Operation::RevokeLocal).is_some(),expected.0);
+            assert_eq!(v.native_terminal_profile(Operation::ReconcileLocalRevoke).is_some(),expected.1);
+        }
+        v.provider_selected=None;
+        assert!(v.native_terminal_profile(Operation::RevokeLocal).is_none());
         Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
