@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const HELP: &str = "\nCodex runtime (existing authenticated Linux host):\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> status|usage\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> response <index>\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> propose <revision> refresh|interrupt|compact\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> propose <revision> send <message-id> <message-sequence>\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> withdraw <revision> refresh|interrupt|compact|send\n  Proposals require independent native-owner confirmation; never replay an uncertain request.\n";
+pub(super) const HELP: &str = "\nCodex runtime (existing authenticated Linux host):\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> status|usage\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> response <index>\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> propose <revision> refresh|interrupt|compact\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> propose <revision> send <message-id> <message-sequence>\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> withdraw <revision> refresh|interrupt|compact|send\n  ai-daemon lab-codex-runtime <dir> <session> <run> <account> <epoch> propose|withdraw <revision> attachments <batch-id>\n  Proposals require independent native-owner confirmation; never replay an uncertain request.\n";
 
 fn value(v: &OsString) -> Result<&str, ControlError> {
     v.to_str().ok_or(ControlError::Invalid)
@@ -21,14 +21,16 @@ fn action(v: &OsString) -> Result<wire::Action, ControlError> {
         "interrupt" => Ok(wire::Action::Interrupt),
         "compact" => Ok(wire::Action::Compact),
         "send" => Ok(wire::Action::SendSavedText),
+        "attachments" => Ok(wire::Action::SendAttachments),
         _ => Err(ControlError::Invalid),
     }
 }
 fn remaining(anchor: Instant, r: &wire::Reply) -> Result<Duration, ControlError> {
+    let max = if matches!(wire::Phase::try_from(r.phase), Ok(wire::Phase::Retained | wire::Phase::AttachmentReview)) {120_000} else {15_000};
     let ttl = r.expires_ms.checked_sub(r.observed_ms)
-        .filter(|t| *t > 0 && *t <= 15_000)
+        .filter(|t| *t > 0 && *t <= max)
         .ok_or(ControlError::Invalid)?;
-    Duration::from_millis(ttl).checked_sub(anchor.elapsed())
+    Duration::from_millis(ttl.min(15_000)).checked_sub(anchor.elapsed())
         .filter(|t| !t.is_zero()).ok_or(ControlError::Timeout)
 }
 fn target(r: &wire::Reply, account: &str, epoch: u64) -> Result<(), ControlError> {
@@ -46,6 +48,7 @@ fn intent(
     op: wire::Operation,
     action: wire::Action,
     message: Option<(&str, u64)>,
+    batch: Option<&str>,
 ) -> Result<wire::Request, ControlError> {
     if revision != status.revision
         || match op {
@@ -54,6 +57,13 @@ fn intent(
             _ => true,
         }
     {
+        return Err(ControlError::Invalid);
+    }
+    if action == wire::Action::SendAttachments {
+        if batch.is_none() || status.attachment_offer.as_ref().map(|a|a.batch.as_str()) != batch {
+            return Err(ControlError::Invalid);
+        }
+    } else if batch.is_some() {
         return Err(ControlError::Invalid);
     }
     let (message_id, message_sequence) = message.unwrap_or(("", 0));
@@ -67,6 +77,7 @@ fn intent(
         action: action as i32,
         message_id: message_id.to_owned(),
         message_sequence,
+        attachment_batch: batch.unwrap_or_default().into(),
         ..Default::default()
     };
     wire::validate_request(&request)?;
@@ -103,13 +114,17 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
     let snapshot = wire::Snapshot::from_status(&status)?;
     let mut sequence = 1;
     match (value(operation)?, rest) {
-        ("status", []) => println!(
+        ("status", []) => {println!(
             "session={} run={} account={} epoch={} phase={:?} revision={} pending={} allowed={:?} snapshot={} responses={} omitted={} windows={} maintenance_run={}",
             status.session, status.run, status.account, status.account_epoch,
             snapshot.phase, status.revision, status.pending, status.allowed,
             status.snapshot, status.message_count, status.omitted_completed,
             status.window_count, status.maintenance_run
-        ),
+        );
+            if let Some(offer)=&status.attachment_offer {
+                println!("attachment_offer={offer:?}");
+            }
+        },
         ("usage", []) => {
             let pages = tokio::time::timeout(ttl, linux::provider_runtime_usage(dir, &snapshot, &mut sequence))
                 .await.map_err(|_| ControlError::Timeout)??;
@@ -129,20 +144,25 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
         (verb @ ("propose" | "withdraw"), [revision, name, extra @ ..]) => {
             let op = if verb == "propose" { wire::Operation::Propose } else { wire::Operation::Withdraw };
             let action = action(name)?;
-            let message = match (op, action, extra) {
+            let (message, batch) = match (op, action, extra) {
                 (wire::Operation::Propose, wire::Action::SendSavedText, [id, seq]) =>
-                    Some((value(id)?, number(seq)?)),
+                    (Some((value(id)?, number(seq)?)), None),
                 (wire::Operation::Propose, wire::Action::SendSavedText, _) =>
                     return Err(ControlError::Invalid),
-                (_, _, []) => None,
+                (_, wire::Action::SendAttachments, [id]) => (None, Some(value(id)?)),
+                (_, wire::Action::SendAttachments, _) => return Err(ControlError::Invalid),
+                (_, _, []) => (None, None),
                 _ => return Err(ControlError::Invalid),
             };
-            let request = intent(&status, number(revision)?, op, action, message)?;
+            let request = intent(&status, number(revision)?, op, action, message, batch)?;
             // The server binds effects to its current revision and run. A
             // lost reply is uncertainty, not permission to submit again.
             let reply = tokio::time::timeout(ttl, linux::provider_runtime_request(dir, request))
                 .await.map_err(|_| ControlError::Timeout)??;
             target(&reply, account, epoch)?;
+            if reply.revision <= status.revision || (action==wire::Action::SendAttachments && reply.attachment_offer!=status.attachment_offer) {
+                return Err(ControlError::Invalid);
+            }
             remaining(anchor, &status)?;
             remaining(anchor, &reply)?;
             println!("session={} run={} account={} epoch={} revision={} pending={} native_effect_confirmed=false",
@@ -171,10 +191,23 @@ mod tests {
         assert!(target(&status, "account-b", 1).is_err());
         assert!(target(&status, "account-a", 2).is_err());
         assert!(target(&status, "account-a", 1).is_ok());
-        assert!(intent(&status, 41, wire::Operation::Propose, wire::Action::SendSavedText, Some(("message-a", 1))).is_err());
-        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::SendSavedText, None).is_err());
-        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::SendSavedText, Some(("message-a", 1))).is_ok());
-        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::Interrupt, None).is_err());
+        assert!(intent(&status, 41, wire::Operation::Propose, wire::Action::SendSavedText, Some(("message-a", 1)), None).is_err());
+        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::SendSavedText, None, None).is_err());
+        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::SendSavedText, Some(("message-a", 1)), None).is_ok());
+        assert!(intent(&status, 42, wire::Operation::Propose, wire::Action::Interrupt, None, None).is_err());
+    }
+    #[test]
+    fn attachment_offer_is_exact_and_withdraw_uses_batch() {
+        let mut r=wire::Reply{session:"s".into(),run:"r".into(),revision:3,
+            phase:wire::Phase::AttachmentReview as i32,allowed:vec![wire::Action::SendAttachments as i32],
+            attachment_offer:Some(wire::AttachmentOffer{batch:"b".into(),message_id:"m".into(),message_sequence:7,attachment_count:1,outgoing_bytes:10}),
+            observed_ms:10,expires_ms:120_010,..Default::default()};
+        assert!(remaining(Instant::now(),&r).is_ok());
+        assert!(intent(&r,3,wire::Operation::Propose,wire::Action::SendAttachments,None,Some("other")).is_err());
+        assert!(intent(&r,3,wire::Operation::Propose,wire::Action::SendAttachments,None,Some("b")).is_ok());
+        r.allowed.clear();r.pending=wire::Action::SendAttachments as i32;
+        assert!(intent(&r,3,wire::Operation::Withdraw,wire::Action::SendAttachments,None,Some("b")).is_ok());
+        assert!(intent(&r,3,wire::Operation::Withdraw,wire::Action::SendAttachments,None,None).is_err());
     }
     #[test]
     fn expired_or_oversized_snapshot_is_rejected() {

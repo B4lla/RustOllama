@@ -152,7 +152,7 @@ impl<'a> HostedRuntime<'a> {
     }
     fn seal(&mut self) {
         self.reconcile = true;
-        self.history.take();
+        drop(self.history.take());
         if let Controller::Active(e) = &mut self.controller {
             let _ = e.invalidate();
         }
@@ -271,6 +271,7 @@ impl<'a> HostedRuntime<'a> {
     ) -> Result<(), HostError> {
         if self.closed
             || self.reconcile
+            || self.history.as_ref().is_some_and(|h|!h.same_instance(db))
             || self.controller.pending()
             || expected.session != self.expected.session
             || expected.account != self.expected.account

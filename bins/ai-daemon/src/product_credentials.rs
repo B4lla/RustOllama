@@ -158,13 +158,13 @@ impl ProductCredentials {
     ) -> Result<crate::codex_provider::runtime_host::HostedRuntime<'a>,
                 crate::codex_provider::runtime_host::HostError> {
         use crate::codex_provider::Error as RuntimeError;
-        let (db, _) = self.ready_parts().map_err(|_|RuntimeError::Binding)?;
+        let (db, broker) = self.ready_parts().map_err(|_|RuntimeError::Binding)?;
         let uid = linux::local_uid()?;
         let scope = db.browser_session_scope(uid,&expected.session).await
             .map_err(RuntimeError::from)?.ok_or(RuntimeError::Scope)?;
         let account = db.provider_account(uid,&expected.account).await
             .map_err(RuntimeError::from)?.ok_or(RuntimeError::Binding)?;
-        if account.provider!=ai_persistence::ProviderKind::Codex ||
+        if expected.account.epoch!=1 || account.provider!=ai_persistence::ProviderKind::Codex ||
             account.billing!=ai_persistence::BillingKind::Subscription ||
             account.revoked_ms.is_some() ||
             !db.is_latest_provider_epoch(uid,&expected.account).await.map_err(RuntimeError::from)? {
@@ -182,6 +182,13 @@ impl ProductCredentials {
         }
         let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
         if account.bound_ms>now {return Err(RuntimeError::Binding.into());}
+        let key=ai_provider_gateway::AccountKey {
+            owner:scope.owner,
+            provider:ai_provider_gateway::ProviderId::parse("codex").map_err(|_|RuntimeError::Binding)?,
+            account:ai_provider_gateway::AccountId::parse(&expected.account.id).map_err(|_|RuntimeError::Binding)?,
+        };
+        crate::canonical_auth::check_native_broker(broker,&key,now).await
+            .map_err(|_|RuntimeError::Binding)?;
         crate::codex_provider::runtime_host::HostedRuntime::bind_with_history(
             Arc::clone(db),expected,now,
         ).await
