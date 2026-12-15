@@ -924,8 +924,15 @@ impl<'a> ProductRuntime<'a> {
         active.gate(owner).await?;
         let result = async {
             let (db, broker) = owner.ready_parts().map_err(|_| provider::Error::Binding)?;
+            let physical=&active.physical;
             self.hosted.resume_successor_terminal(db, broker, &mut active.run, decoder,
-                next.clone(), correlation, access, resume, frame_limit, terminal, clock, review).await
+                next.clone(), correlation, access, resume, frame_limit, terminal, clock,
+                move |retention,lease|{
+                    physical.check().map_err(|_|process::Error::Review)?;
+                    let reviewed=review(retention,lease)?;
+                    physical.check().map_err(|_|process::Error::Review)?;
+                    Ok(reviewed)
+                }).await
         }.await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
             .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
@@ -967,6 +974,25 @@ impl<'a> ProductRuntime<'a> {
             return Ok(RetainedClose { report,group_empty,broker,suspension:Some(suspension) });
         }
         Ok(RetainedClose { report,group_empty,broker,suspension:None })
+    }
+    /// Service the retained conversation between completed turns and
+    /// after compaction, without starting a provider operation.
+    pub async fn serve_retained_idle<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&wire_v2::Decoder,
+    )->Result<bool,HostError>{
+        if !Arc::ptr_eq(&self.instance,&active.instance)||self.worker!=active.run.worker(){
+            return Err(provider::Error::Binding.into());
+        }
+        let result=async{
+            active.gate(owner).await?;
+            let _=self.inventory.serve_once(owner).await;
+            let handled=self.hosted.serve_retained_idle(&self.instance,&mut active.run,decoder,clock).await?;
+            active.gate(owner).await?;
+            Ok::<bool,HostError>(handled)
+        }.await;
+        if result.is_err(){self.hosted.seal();let _=owner.suspend().await;}
+        result
     }
     /// Completed history remains readable without reissuing a provider RPC.
     pub async fn serve_published_history(&self, owner: &mut ProductCredentials) -> Result<bool, HostError> {
