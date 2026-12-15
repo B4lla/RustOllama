@@ -1635,6 +1635,25 @@ mod tests {
 }
 
 impl ProductCredentials {
+    /// Stage inert reviewed bytes while retaining the same F01 lease as
+    /// final commit. This does not change installation or account metadata.
+    pub async fn stage_connector_installation(
+        &mut self,scope:&ai_tool_broker::Scope,
+        catalog:&ai_tool_broker::marketplace_catalog::Catalog,
+        manager:&ai_tool_broker::connectors::ConnectorManager,
+        change:&ai_tool_broker::marketplace_catalog::Change,
+        plan:&ai_tool_broker::installation_journal::Plan,
+        policy:&ai_tool_broker::Policy,
+        review:ai_tool_broker::marketplace_catalog::Review,
+        journal_review:ai_tool_broker::Approval,deadline:u64,limits:ai_persistence::CasPhysicalLimits,
+    )->Result<(),crate::connector_installation::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|crate::connector_installation::Error::Denied)?;
+        let (instance,broker)=self.management_parts().map_err(|_|crate::connector_installation::Error::Denied)?;
+        if broker.available()||broker.dispatch_held(){return Err(crate::connector_installation::Error::Denied);}
+        crate::connector_installation::stage_f01(instance.as_ref(),uid,scope,catalog,manager,change,
+            plan,policy,review,journal_review,deadline,limits).await
+    }
+
     /// Compose marketplace lifecycle with the exact leased F01/F18 pair.
     /// Broker must already be suspended and accounts separately retired.
     /// Does not turn on the broker, reconnect accounts or expose an IPC action.

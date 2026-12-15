@@ -66,7 +66,7 @@ impl AccountCleanup {
 }
 
 /// A linear, borrowed F18 barrier for the exact F01 connector lifecycle.
-//// No token material or implicit revocation. Holds the existing service lock.
+/// No token material or implicit revocation. Holds the existing service lock.
 pub struct ConnectorRetirementFence<'a, B> {
     service: &'a mut Service<B>,
     owner: ai_domain::OwnerId,

@@ -877,6 +877,17 @@ impl Broker {
         e.local_secret_claimed = true;
         Ok(true)
     }
+    /// Conservative completeness check includes historical locator bindings
+    /// and all in-memory grants. Revocation alone is not terminal evidence.
+    fn connector_accounts_retired(&self,provider:&str)->bool{
+        let retired=|a:&AccountIndex|a.1!=provider||self.revoked_accounts.contains(a);
+        self.locator_accounts.values().all(|(a,_,_)|retired(a))
+            &&self.entries.values().all(|e|{
+                let a=account_index(&e.review.access.credential.account);
+                retired(&a)&&(a.1!=provider||!matches!(e.phase,Phase::Issued|Phase::Dispatched|Phase::Unknown))
+            })
+    }
+
     pub fn has_unresolved_credential(&self, credential: Hash) -> bool {
         self.entries.values().any(|e| {
             e.review.access.credential.id == credential
@@ -923,5 +934,23 @@ impl Broker {
         }
         self.evidence.insert(evidence.as_str().to_owned());
         self.transition(g.id, Phase::Reconciled, Some(evidence), None)
+    }
+}
+
+#[cfg(test)]
+mod connector_retirement_tests {
+    use super::*;
+    #[test]
+    fn historical_locator_requires_exact_account_revocation() -> Result<(),Error> {
+        let mut broker=Broker::new([1;32],10)?;
+        let account=AccountKey{owner:ai_domain::OwnerId::parse("owner").map_err(|_|Error::Invalid)?,
+            provider:crate::ProviderId::parse("stripe").map_err(|_|Error::Invalid)?,
+            account:crate::AccountId::parse("account").map_err(|_|Error::Invalid)?};
+        broker.locator_accounts.insert([2;32],(account_index(&account),Service::Connector,1));
+        assert!(!broker.connector_accounts_retired("stripe"));
+        assert!(broker.connector_accounts_retired("neon"));
+        let _=broker.revoke_account(11,&account)?;
+        assert!(broker.connector_accounts_retired("stripe"));
+        Ok(())
     }
 }

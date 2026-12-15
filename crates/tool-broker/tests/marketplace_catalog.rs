@@ -257,3 +257,25 @@ fn restore_expired_catalog_without_extending_ttl_or_trust() {
         Some(m::Error::Expired)
     );
 }
+
+#[test]
+fn canonical_remote_commit_permit_requires_receipt_and_live_deadline() {
+    use ai_tool_broker::installation_journal::{Plan,Committed,Head,Version};
+    let s=scope("chat");
+    let mut c=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let mut manager=ConnectorManager::new(s.clone(),[2;32]).unwrap();
+    let e=m::initial::canonical_draft("stripe").unwrap();
+    let r=load(&mut c,&s,vec![e.clone()],&[proof(&e)],1);
+    let change=c.prepare(&s,r,m::Operation::Install,&e.key,[3;32],2).unwrap();
+    let policy=ask(&change);
+    let plan=Plan::prepare(&s,&change,None,None,&m::remote_manifest::reference(&e).unwrap(),[4;32],"review",false).unwrap();
+    let committed=Committed{step:plan.step().fingerprint,head:Head{installation:"stripe".into(),revision:1,
+        activation:1,active:Some(Version{revision:1,installed:change.next().unwrap().clone()}),retired:false},
+        evidence:[5;32],accounts_revoked:true};
+    let review=change.approve(&policy,2,100,true).unwrap();
+    let permit=c.authorize_remote_commit(&s,change,review,&manager,&policy,3,100).unwrap();
+    assert!(manager.installed().next().is_none());
+    let receipt=plan.confirm(&s,committed,true).unwrap();
+    assert_eq!(c.project_remote_commit(&s,permit,&mut manager,receipt,100),Err(m::Error::Expired));
+    assert!(manager.installed().next().is_none());
+}

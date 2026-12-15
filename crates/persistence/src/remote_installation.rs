@@ -210,7 +210,7 @@ impl Instance {
     /// a failed publication. A pre-existing reference is read-only and must
     /// match the exact bytes; a tombstone is never recreated.
     pub async fn stage_remote_manifest(
-        &mut self, uid:u32, expected_owner:&str, scope:&PreferenceScope,
+        &self, uid:u32, expected_owner:&str, scope:&PreferenceScope,
         installation:&str, expected_head:Option<&Head>, reference:&str,
         hash:Hash, raw:&[u8], now:u64, allow_create:bool, limits:crate::CasPhysicalLimits,
     )->Result<Vec<u8>>{

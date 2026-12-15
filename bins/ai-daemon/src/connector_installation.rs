@@ -90,7 +90,7 @@ pub async fn prepare_f01(db:&Instance,uid:u32,scope:&Scope,change:&Change,
 /// Consume both exact reviews, verify the live scope and expected head,
 /// then stage only the content-addressed manifest. Rollback is read-only.
 /// No installation commit, account change, dispatch or automatic retry.
-pub async fn stage_f01(db:&mut Instance,uid:u32,scope:&Scope,catalog:&Catalog,
+pub async fn stage_f01(db:&Instance,uid:u32,scope:&Scope,catalog:&Catalog,
     manager:&ConnectorManager,change:&Change,plan:&Plan,policy:&Policy,
     review:Review,journal_review:Approval,deadline:u64,limits:CasPhysicalLimits)->Result<(),Error>{
     if !plan.matches_change(scope,change){return Err(Error::Denied);}
@@ -159,6 +159,16 @@ pub(crate) async fn commit_f01<B:ai_provider_gateway::credential_vault::OsStore>
     let current=prepare_f01(db,uid,scope,&change,new_review).await?;
     if current.step()!=plan.step()||current.prior()!=plan.prior(){return Err(Error::Reconcile);}
     let preference=scope_for(scope);
+    // Verify the previous endpoint as well as the new one. An older
+    // untyped/custom manifest must not be retired using a typed F18 fence.
+    if let Some(prior)=db.remote_installation_record(uid,scope.owner.as_str(),&preference,&id,time()?).await?{
+        let raw=db.read_cas_bytes(uid,&preference,&ai_persistence::CasObject{
+            namespace:ai_persistence::CasNamespace::Artifact,id:prior.active.manifest_ref.clone()
+        },prior.active.revision.manifest_hash,remote_manifest::MAX_BYTES as u64).await.map_err(|_|Error::Reconcile)?;
+        let entry=remote_manifest::decode(&raw,prior.active.revision.manifest_hash)?;
+        if entry.key.id!=id||entry.endpoint.as_deref()!=Some(profile.endpoint)
+            ||Some(&prior.head)!=plan.prior().map(to_store).as_ref(){return Err(Error::Denied);}
+    } else if plan.prior().is_some(){return Err(Error::Reconcile);}
     let accounts=db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,&id).await?;
     let provider=ai_provider_gateway::ProviderId::parse(&id).map_err(|_|Error::Denied)?;
     let mut fence=broker.connector_retirement_fence(time()?,&scope.owner,&provider,store::account_ids(&accounts))
@@ -199,6 +209,10 @@ pub(crate) async fn commit_f01<B:ai_provider_gateway::credential_vault::OsStore>
         let at=time()?;
         fence.recheck(at).await.map_err(|_|Error::Reconcile)?;
         live(db,uid,scope).await?;
+        if db.remote_installation_head(uid,scope.owner.as_str(),&preference,&id).await?.as_ref()!=Some(&committed.head)
+            ||!db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,&id).await?.is_empty(){
+            return Err(Error::Reconcile);
+        }
         if committed.head.active!=command.target||!committed.accounts_revoked{return Err(Error::Reconcile);}
         let active=match (committed.head.active,&plan.step().next){
             (Some(r),Some(i))=>Some(Version{revision:r.number,installed:i.clone()}),

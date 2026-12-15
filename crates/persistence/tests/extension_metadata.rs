@@ -1042,3 +1042,20 @@ async fn remote_manifest_staging_preserves_exact_head_and_tombstones() -> TestRe
         107,true,physical_limits()).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_lifecycle_inventory_includes_unexposed_account_generations() -> TestResult {
+    let (_dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Workspace(WorkspaceId::parse("w")?);
+    install(&mut db,&scope,"inst",ExtensionKind::Mcp).await?;
+    let a=db.record_connector_account(UID,&scope,"inst","acc",0,ConnectorEnvironment::Test,"vault-ref",108).await?;
+    let accounts=db.remote_installation_live_accounts(UID,"alice",&scope,"inst").await
+        .map_err(|_|StoreError::ExtensionTransition)?;
+    assert_eq!(accounts,vec![("acc".into(),1)]);
+    assert_eq!(remote_installation::account_ids(&accounts),vec!["acc".to_string()]);
+    db.revoke_connector_account(UID,&scope,&a,109).await?;
+    assert!(db.remote_installation_live_accounts(UID,"alice",&scope,"inst").await
+        .map_err(|_|StoreError::ExtensionTransition)?.is_empty());
+    assert!(db.remote_installation_live_accounts(UID,"other",&scope,"inst").await.is_err());
+    Ok(())
+}
