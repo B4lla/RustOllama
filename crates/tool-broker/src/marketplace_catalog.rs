@@ -297,6 +297,11 @@ impl Catalog{
     /// Prepare a metadata install/update/rollback/removal. Unreviewed entries
     /// never install; local stdio additionally needs signature attestation,
     /// but this still registers metadata only and never launches a process.
+    pub fn prepare_fresh(&mut self,scope:&Scope,expected:u64,op:Operation,key:&Key,now:u64)->Result<Change,Error>{
+        let mut nonce=[0u8;32];
+        getrandom::fill(&mut nonce).map_err(|_|Error::Invalid)?;
+        self.prepare(scope,expected,op,key,nonce,now)
+    }
     pub fn prepare(&mut self,scope:&Scope,expected:u64,op:Operation,key:&Key,nonce:Hash,now:u64)->Result<Change,Error>{
         self.check(scope,expected,now)?;
         if nonce==[0;32]{return Err(Error::Invalid);}
@@ -407,6 +412,12 @@ impl Catalog{
             return Err(Error::Denied);
         }
         Ok(AuthorizedRemote{change,issued:now,deadline})
+    }
+
+    pub fn check_authorized_remote(&self,scope:&Scope,authorized:&AuthorizedRemote,manager:&ConnectorManager,now:u64)->Result<(),Error>{
+        if now<authorized.issued||now>=authorized.deadline{return Err(Error::Expired);}
+        self.validate_change(scope,&authorized.change,manager,now,true)?;
+        Ok(())
     }
 
     /// Project only a correlated authoritative journal receipt. No new
