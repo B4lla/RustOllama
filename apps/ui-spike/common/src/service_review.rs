@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64)}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -235,6 +235,10 @@ pub(crate) struct View{
     write_pending:Option<(ai_persistence::OfflineMutation,Receiver<Result<(),Failure>>)>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     write_receipt:Option<(ai_persistence::OfflineMutation,Result<(),Failure>)>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    draft_revision:Option<u64>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    saved_draft_revision:Option<u64>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -266,7 +270,7 @@ impl View{
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.write_plan=None;if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
+        {self.write_plan=None;if self.write_pending.is_none(){self.draft_revision=None;}if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
         let _=self.advance();
     }
     // A next cursor must originate in the current successful, bounded database page.
@@ -477,6 +481,9 @@ impl View{
                 return *origin==p&&matches!(c,Command::ConfirmWrite|Command::DiscardWrite);
             }
             match c{
+                Command::PrepareMessage(_)=>p==Panel::Chat&&matches!(&self.result,
+                    Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.chat()==chat)),
                 Command::PrepareChat=>p==Panel::Chat,
                 Command::PrepareWorkspace=>p==Panel::Library,
                 Command::PrepareProject=>p==Panel::Library&&matches!(&self.result,
@@ -531,21 +538,55 @@ impl View{
             _=>return Err(Failure::Invalid),
         })
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn draft_control(&self,p:Panel,revision:u64,body:&str,confirming:bool)->Option<ControlSpec>{
+        if p!=Panel::Chat||!self.db.as_ref().is_some_and(|db|db.write_lab()){return None;}
+        let action=if !confirming&&!body.trim().is_empty()&&body.len()<=crate::MAX_DRAFT_BYTES{
+            self.action(p,Command::PrepareMessage(revision))
+        }else{None};
+        Some(ControlSpec{id:"offline-prepare-message",label:Text::OfflinePrepareMessage,action,selected:false})
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn prepare_message(&mut self,p:Panel,revision:u64,draft_revision:u64,body:&str,confirming:bool)->(bool,Option<Notice>){
+        let command=Command::PrepareMessage(draft_revision);
+        if confirming||body.trim().is_empty()||body.len()>crate::MAX_DRAFT_BYTES||
+            self.action(p,command)!=Some(Action::ServiceReview{panel:p,revision,command})||!self.advance(){return (false,None);}
+        let Some(db)=self.db.as_ref()else{return (false,None);};
+        let chat=db.chat().clone();
+        let generated=crate::db_review::generated_id("message").and_then(|id|ai_domain::MessageId::parse(&id).map_err(|_|Failure::Invalid));
+        match generated{
+            Ok(message)=>{
+                self.write_plan=Some((p,ai_persistence::OfflineMutation::AppendUserMessage{chat,message,body:body.to_owned()}));
+                self.draft_revision=Some(draft_revision);(true,None)
+            }
+            Err(e)=>{self.result=Some((p,Err(e)));(true,Some(Notice::Failed))}
+        }
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn message_confirmation_matches(&self,revision:u64,body:&str,confirming:bool)->bool{
+        match &self.write_plan{
+            Some((_,ai_persistence::OfflineMutation::AppendUserMessage{body:planned,..}))=>
+                !confirming&&self.draft_revision==Some(revision)&&planned==body,
+            _=>true,
+        }
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn take_saved_draft(&mut self)->Option<u64>{self.saved_draft_revision.take()}
     fn write_apply(&mut self,p:Panel,c:Command)->Option<Notice>{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             match c{
-                Command::DiscardWrite=>{self.write_plan=None;None}
+                Command::DiscardWrite=>{self.write_plan=None;self.draft_revision=None;None}
                 Command::ConfirmWrite=>{
                     let (_,operation)=self.write_plan.take()?;
                     let path=self.db.as_ref()?.path().clone();
                     let work=operation.clone();let(tx,rx)=mpsc::sync_channel(1);
                     self.result=None;self.message=None;self.catalog=None;self.catalog_back.clear();self.catalog_index=0;
-                    self.write_receipt=None;
+                    self.write_receipt=None;self.saved_draft_revision=None;
                     if std::thread::Builder::new().name("rust-ai-offline-write".into()).spawn(move||{
                         let _=tx.send(crate::db_review::mutate(&path,work));
                     }).is_err(){
-                        self.write_receipt=Some((operation,Err(Failure::Io)));return Some(Notice::Failed);
+                        self.draft_revision=None;self.write_receipt=Some((operation,Err(Failure::Io)));return Some(Notice::Failed);
                     }
                     self.write_pending=Some((operation,rx));None
                 }
@@ -565,6 +606,10 @@ impl View{
                                 M::CreateChat{chat}=>{db.select_chat(chat.clone());self.history_pages.clear();}
                                 M::CreateWorkspace{workspace}=>db.select_workspace(workspace.clone()),
                                 M::CreateProject{project,..}=>db.select_project(project.clone()),
+                                M::AppendUserMessage{chat,..}=>{
+                                    if db.chat()==chat{self.history_pages.clear();}
+                                    self.saved_draft_revision=self.draft_revision;
+                                }
                                 M::DeleteChat{chat}=>{
                                     if db.chat()==chat{self.history_pages.clear();}
                                 }
@@ -578,6 +623,7 @@ impl View{
                             }
                         }
                     }
+                    self.draft_revision=None;
                     self.write_receipt=Some((operation,result));
                     failed.then_some(Notice::Failed)
                 }
@@ -637,7 +683,7 @@ impl View{
             return self.write_enabled(p,c);
         }
         match c{
-            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_enabled(p,c),
+            Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_enabled(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
             Command::Read=>self.pending.is_none(),
@@ -820,9 +866,9 @@ impl View{
     }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
-        if c==Command::ApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if matches!(c,Command::ApplyAppearance|Command::PrepareMessage(_))||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
+            Command::PrepareMessage(_)|Command::PrepareChat|Command::PrepareWorkspace|Command::PrepareProject|Command::PrepareBinding|Command::ConfirmWrite|Command::DiscardWrite|Command::PollWrite|Command::PrepareDeleteChat|Command::PrepareRetire|Command::PrepareThemeLight|Command::PrepareThemeDark|Command::PrepareThemeSystem|Command::PrepareEnglish|Command::PrepareSpanish|Command::PrepareClearTheme|Command::PrepareClearLanguage=>self.write_apply(p,c),
             Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
             Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
             Command::ApplyAppearance=>None,
@@ -1186,6 +1232,26 @@ mod tests{
         assert!(v.apply(Panel::Settings,v.revision,Command::PrepareClearTheme).0);
         assert!(matches!(&v.write_plan,Some((Panel::Settings,M::ClearPreference{scope:s,..})) if s==&scope));
         Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn local_message_plan_binds_draft_revision_and_exact_body()->io::Result<()>{
+        use ai_persistence::OfflineSnapshot as S;
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db-write-lab".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let chat=ConversationId::parse("c").map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"test id"))?;
+        assert!(v.draft_control(Panel::Chat,7,"hello",false).is_some_and(|c|c.action.is_none()));
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat,after:0,conversations:vec![],messages:vec![],project:None}))));
+        assert!(!v.apply(Panel::Chat,v.revision,Command::PrepareMessage(7)).0);
+        let rev=v.revision;
+        assert!(v.prepare_message(Panel::Chat,rev,7,"hello",false).0);
+        assert!(v.message_confirmation_matches(7,"hello",false));
+        assert!(!v.message_confirmation_matches(8,"hello",false));
+        assert!(!v.message_confirmation_matches(7,"different",false));
+        assert!(!v.message_confirmation_matches(7,"hello",true));
+        assert!(v.apply(Panel::Chat,v.revision,Command::DiscardWrite).0);
+        assert!(v.write_plan.is_none());assert!(v.draft_revision.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
