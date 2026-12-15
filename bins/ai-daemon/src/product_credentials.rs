@@ -271,6 +271,14 @@ pub struct ProductCodexJournal {
     path: std::path::PathBuf,
     uid: u32,
 }
+/// Restricted recovery handle: no launch, selection or ordinary lifecycle
+/// methods accept this type. Drop and reopen the normal journal after a
+/// successful independently authorized restrictive roll-forward.
+pub struct ProductCodexRecovery {
+    inner: ProductCodexJournal,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexJournalMode { Create, Open, Recovery }
 fn codex_journal_id(installation: Hash, owner: &ai_domain::OwnerId) -> Hash {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -282,9 +290,12 @@ fn codex_journal_id(installation: Hash, owner: &ai_domain::OwnerId) -> Hash {
     h.finalize().into()
 }
 impl ProductCodexJournal {
-    fn check(&mut self, instance: &Arc<Instance>) -> Result<(), Error> {
+    fn check_path(&mut self, instance: &Arc<Instance>) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.instance, instance) { return Err(Error::Denied); }
-        self.journal.bind_private_path(&self.path, self.uid).map_err(Error::CodexJournal)?;
+        self.journal.bind_private_path(&self.path, self.uid).map_err(Error::CodexJournal)
+    }
+    fn check(&mut self, instance: &Arc<Instance>) -> Result<(), Error> {
+        self.check_path(instance)?;
         self.journal.require_published(&mut self.anchor).map_err(Error::CodexJournal)?;
         Ok(())
     }
@@ -295,13 +306,52 @@ impl ProductCredentials {
     pub async fn initialize_codex_journal(&mut self, confirmed: bool) -> Result<(), Error> {
         if !confirmed || self.recovery_required() || self.summary().available
             || self.summary().dispatch_held != Some(false) { return Err(Error::Denied); }
-        let _journal = self.open_codex_journal_inner(true).await?;
+        let _journal = self.open_codex_journal_inner(CodexJournalMode::Create).await?;
         Ok(())
     }
     pub async fn open_codex_journal(&mut self) -> Result<ProductCodexJournal, Error> {
-        self.open_codex_journal_inner(false).await
+        self.open_codex_journal_inner(CodexJournalMode::Open).await
     }
-    async fn open_codex_journal_inner(&mut self, create: bool) -> Result<ProductCodexJournal, Error> {
+    /// Only a published witness one step behind an allowlisted restrictive
+    /// record can open this recovery path. No auto-repair or admission.
+    pub async fn open_codex_recovery(&mut self, confirmed: bool) -> Result<ProductCodexRecovery, Error> {
+        if !confirmed || self.recovery_required() || self.summary().available
+            || self.summary().dispatch_held != Some(false) { return Err(Error::Denied); }
+        let inner = self.open_codex_journal_inner(CodexJournalMode::Recovery).await?;
+        Ok(ProductCodexRecovery { inner })
+    }
+    pub async fn codex_anchor_recovery_plan(
+        &mut self, recovery: &mut ProductCodexRecovery,
+    ) -> Result<ai_provider_gateway::codex::profile_journal::AnchorRecoveryPlan, Error> {
+        if self.recovery_required() || self.summary().available
+            || self.summary().dispatch_held != Some(false) { return Err(Error::Denied); }
+        self.maintain_once().await?;
+        recovery.inner.check_path(&self.instance)?;
+        recovery.inner.journal.anchor_recovery_plan(&mut recovery.inner.anchor)
+            .map_err(Error::CodexJournal)
+    }
+    pub async fn recover_codex_anchor(
+        &mut self, recovery: &mut ProductCodexRecovery,
+        review: &ai_provider_gateway::codex::profile_journal::AnchorRecoveryReview,
+        authority: &mut impl ai_provider_gateway::codex::profile_journal::AnchorRecoveryAuthority,
+        confirmed: bool,
+    ) -> Result<ai_provider_gateway::codex::checkpoint::Anchor, Error> {
+        if !confirmed { return Err(Error::Denied); }
+        self.codex_anchor_recovery_plan(recovery).await?;
+        let now = SystemClock.now_ms().map_err(Error::Host)?;
+        let result = recovery.inner.journal.recover_anchor(
+            &mut recovery.inner.anchor, now, review, authority,
+        ).map_err(Error::CodexJournal);
+        let suspended = self.suspend().await;
+        match (result, suspended) {
+            (Ok(head), Ok(())) => {
+                recovery.inner.check(&self.instance)?;
+                Ok(head)
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+    async fn open_codex_journal_inner(&mut self, mode: CodexJournalMode) -> Result<ProductCodexJournal, Error> {
         use ai_provider_gateway::{codex::profile_journal::Journal,
             credential_vault::linux_store::LinuxCodexAnchor};
         if self.recovery_required() || self.summary().dispatch_held != Some(false) {
@@ -318,7 +368,7 @@ impl ProductCredentials {
             let id = codex_journal_id(self.installation, &owner);
             let mut anchor = LinuxCodexAnchor::open(&owner, self.installation, id,
                 &self.witness_collection, true).map_err(Error::CodexJournal)?;
-            let journal = if create {
+            let journal = if mode == CodexJournalMode::Create {
                 if self.summary().available || !anchor.absent().map_err(Error::CodexJournal)? {
                     return Err(Error::Denied);
                 }
@@ -337,7 +387,13 @@ impl ProductCredentials {
                 Journal::open(&path, id).map_err(Error::CodexJournal)?
             };
             let mut opened = ProductCodexJournal { journal, anchor, instance: Arc::clone(&self.instance), path, uid };
-            opened.check(&self.instance)?;
+            if mode == CodexJournalMode::Recovery {
+                if self.summary().available { return Err(Error::Denied); }
+                opened.check_path(&self.instance)?;
+                opened.journal.anchor_recovery_plan(&mut opened.anchor).map_err(Error::CodexJournal)?;
+            } else {
+                opened.check(&self.instance)?;
+            }
             Ok(opened)
         }.await;
         if result.is_err() { let _ = self.suspend().await; }
