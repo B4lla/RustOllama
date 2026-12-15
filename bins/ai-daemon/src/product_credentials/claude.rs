@@ -15,7 +15,7 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <revoke-local|reconcile-local-revoke> <account> <epoch>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review-release\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <revoke-local|reconcile-local-revoke> <account> <epoch>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace|-> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review-release\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  '-' is accepted only for auth operations; they always run in the private profile home. Open/resume require a workspace.\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
@@ -59,7 +59,7 @@ impl<'a> NativeCli<'a>{
                 ai_provider_gateway::AccountId::parse(account).ok()?;
                 let executable=std::path::Path::new(executable);
                 let workspace=std::path::Path::new(workspace);
-                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                if !executable.is_absolute()||!valid_native_scope(workspace,external::Mode::AuthStatus){return None;}
                 Some(Self::Diagnose{account,executable,workspace,hash:digest(hash)?,publish:op=="diagnose-serve"})
             }
             [op,account,executable,workspace,mode] if op=="preview"=>{
@@ -67,20 +67,26 @@ impl<'a> NativeCli<'a>{
                 ai_provider_gateway::AccountId::parse(account).ok()?;
                 let executable=std::path::Path::new(executable);
                 let workspace=std::path::Path::new(workspace);
-                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
-                Some(Self::Preview{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?})
+                let mode=external::Mode::parse(mode.to_str()?)?;
+                if !executable.is_absolute()||!valid_native_scope(workspace,mode){return None;}
+                Some(Self::Preview{account,executable,workspace,mode})
             }
             [op,account,executable,workspace,mode,hash] if op=="run"||op=="run-serve"=>{
                 let account=account.to_str()?;
                 ai_provider_gateway::AccountId::parse(account).ok()?;
                 let executable=std::path::Path::new(executable);
                 let workspace=std::path::Path::new(workspace);
-                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
-                Some(Self::Run{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?,hash:digest(hash)?,serve:op=="run-serve"})
+                let mode=external::Mode::parse(mode.to_str()?)?;
+                if !executable.is_absolute()||!valid_native_scope(workspace,mode){return None;}
+                Some(Self::Run{account,executable,workspace,mode,hash:digest(hash)?,serve:op=="run-serve"})
             }
             _=>None,
         }
     }
+}
+/// '-' denotes absence of workspace only for fixed account operations.
+fn valid_native_scope(workspace:&std::path::Path,mode:external::Mode)->bool{
+    workspace.is_absolute()||(mode.account_only()&&workspace==std::path::Path::new("-"))
 }
 fn valid_profile_component(id:&str)->bool{
     let mut parts=std::path::Path::new(id).components();
@@ -445,11 +451,13 @@ impl SharedProductCredentials{
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
             .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
             .map_err(|_|ExternalClaudeError::Denied)?};
-        let workspace=ai_ipc::linux::checked_directory(workspace)
-            .map_err(|_|ExternalClaudeError::Denied)?;
+        if !valid_native_scope(workspace,mode){return Err(ExternalClaudeError::Denied);}
+        let workspace=if workspace==std::path::Path::new("-"){None}else{
+            Some(ai_ipc::linux::checked_directory(workspace).map_err(|_|ExternalClaudeError::Denied)?)
+        };
         let catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
         let executable=std::fs::canonicalize(executable).map_err(|_|ExternalClaudeError::Denied)?;
-        external::PreparedRun::new(catalog,key,&executable,&workspace,mode)
+        external::PreparedRun::new_scoped(catalog,key,&executable,workspace.as_deref(),mode)
             .map_err(ExternalClaudeError::Run)
     }
     /// Retain the same catalog across human confirmation.
@@ -461,8 +469,8 @@ impl SharedProductCredentials{
         let prepared=self.select_external_claude(account,executable,workspace,mode).await?;
         if prepared.sha256_hex()!=confirmed_hash{return Err(ExternalClaudeError::Denied);}
         let action=if diagnostic{"auth status (JSON default, redacted diagnostic)".into()}else{format!("{mode:?}")};
-        let description=format!("Run unmanaged official Claude CLI: {}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
-            action,account.escape_default(),executable,workspace,confirmed_hash);
+        let description=format!("Run unmanaged official Claude CLI: {}, account {}, executable {:?}, requested workspace {:?}, effective cwd {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
+            action,account.escape_default(),executable,workspace,prepared.cwd(),confirmed_hash);
         if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
             .map_err(|_|ExternalClaudeError::Denied)?{
             return Err(ExternalClaudeError::Denied);
@@ -999,6 +1007,25 @@ mod tests{
             args[2]="0".into();assert!(NativeCli::parse(&args).is_none());
             args.pop();assert!(NativeCli::parse(&args).is_none());
         }
+    }
+    #[test]
+    fn account_operations_accept_absent_scope_but_chat_does_not(){
+        use std::ffi::OsString;
+        let hash="a".repeat(64);
+        for mode in ["auth-status","auth-login","auth-logout","open","resume"]{
+            let args:Vec<OsString>=["run","account","/bin/claude","-",mode,hash.as_str()]
+                .into_iter().map(OsString::from).collect();
+            assert_eq!(NativeCli::parse(&args).is_some(),mode.starts_with("auth-"));
+            let args:Vec<OsString>=["preview","account","/bin/claude","-",mode]
+                .into_iter().map(OsString::from).collect();
+            assert_eq!(NativeCli::parse(&args).is_some(),mode.starts_with("auth-"));
+        }
+        let args:Vec<OsString>=["diagnose-serve","account","/bin/claude","-",hash.as_str()]
+            .into_iter().map(OsString::from).collect();
+        assert!(NativeCli::parse(&args).is_some());
+        let mut bad=args;
+        bad[3]="relative".into();
+        assert!(NativeCli::parse(&bad).is_none());
     }
     #[test]
     fn native_product_cli_requires_exact_mode_and_hash(){

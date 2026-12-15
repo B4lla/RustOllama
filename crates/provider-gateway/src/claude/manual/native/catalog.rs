@@ -588,16 +588,31 @@ impl Catalog {
     #[cfg(target_os="linux")]
     pub fn external_launch_preview(&self,key:&AccountKey,executable:&Path,workspace:&Path,
         mode:super::external::Mode)->Result<super::external::Preview,Error>{
+        self.external_launch_preview_scoped(key,executable,Some(workspace),mode)
+    }
+    /// Account-only actions run in the selected private home, never a
+    /// conversation. A legacy supplied workspace is still checked but
+    /// cannot change cwd. Open/resume always require an explicit workspace.
+    #[cfg(target_os="linux")]
+    pub fn external_launch_preview_scoped(&self,key:&AccountKey,executable:&Path,workspace:Option<&Path>,
+        mode:super::external::Mode)->Result<super::external::Preview,Error>{
         let paths=self.external_paths(key)?;
         let executable=canonical(executable,true)?;
-        let workspace=canonical(workspace,false)?;
-        if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
-            within(&executable,&workspace)||
-            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace)||within(&executable,&p.home))||
-            self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
+        if within(&executable,self.journal.root())||
+            self.profiles.values.iter().any(|p|within(&executable,&p.home))||
+            self.retired_homes.iter().any(|home|within(&executable,home)){
             return Err(Error::Path);
         }
-        let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
+        let workspace=workspace.map(|p|canonical(p,false)).transpose()?;
+        if let Some(workspace)=workspace.as_ref(){
+            if overlap(self.journal.root(),workspace)||within(&executable,workspace)||
+                self.profiles.values.iter().any(|p|overlap(&p.home,workspace))||
+                self.retired_homes.iter().any(|home|overlap(home,workspace)){
+                return Err(Error::Path);
+            }
+        }
+        let cwd=if mode.account_only(){paths.home.clone()}else{workspace.ok_or(Error::Path)?};
+        let preview=super::external::Preview::new(paths,&executable,&cwd,mode)?;
         self.check_private_profile(key)?;
         Ok(preview)
     }
@@ -968,6 +983,37 @@ mod tests {
         fs::create_dir_all(&config).unwrap();
         fs::create_dir_all(&temp).unwrap();
         Profile::new(key(account), &home, &config, &temp).unwrap()
+    }
+    #[test]
+    #[cfg(target_os="linux")]
+    fn auth_cwd_is_private_home_and_chat_requires_workspace(){
+        use std::os::unix::fs::PermissionsExt;
+        use super::super::external::Mode;
+        let d=root();
+        let base=fs::canonicalize(d.path()).unwrap();
+        let state=base.join("state");
+        let workspace=base.join("workspace");
+        for path in [&state,&workspace]{fs::create_dir(path).unwrap();fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();}
+        let exe=base.join("claude");
+        fs::write(&exe,b"fixture").unwrap();fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c=Catalog::open(Journal::open(&state).unwrap(),owner()).unwrap();
+        let p=profile(&base,"first");
+        for path in [base.join("first"),base.join("first/config"),base.join("first/temp")]{
+            fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        c.register(p).unwrap();
+        for mode in [Mode::AuthStatus,Mode::AuthLogin,Mode::AuthLogout]{
+            for scope in [None,Some(workspace.as_path())]{
+                let preview=c.external_launch_preview_scoped(&key("first"),&exe,scope,mode).unwrap();
+                let command=preview.foreground_command(&preview.sha256_hex()).unwrap();
+                assert_eq!(command.get_current_dir(),Some(base.join("first").as_path()));
+            }
+        }
+        for mode in [Mode::Open,Mode::ResumePicker]{
+            assert!(c.external_launch_preview_scoped(&key("first"),&exe,None,mode).is_err());
+            let preview=c.external_launch_preview_scoped(&key("first"),&exe,Some(&workspace),mode).unwrap();
+            assert_eq!(preview.foreground_command(&preview.sha256_hex()).unwrap().get_current_dir(),Some(workspace.as_path()));
+        }
     }
     #[test]
     fn register_reopen_remove_without_deleting_native_files() {

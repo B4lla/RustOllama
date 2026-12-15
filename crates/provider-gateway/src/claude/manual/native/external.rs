@@ -21,6 +21,10 @@ impl Mode{
             "auth-logout"=>Some(Self::AuthLogout),_=>None,
         }
     }
+    /// Account operations must never start inside a project directory.
+    pub fn account_only(self)->bool{
+        matches!(self,Self::AuthStatus|Self::AuthLogin|Self::AuthLogout)
+    }
     fn args(self)->&'static [&'static str]{
         match self{
             Self::Open=>&[],Self::ResumePicker=>&["--resume"],
@@ -123,10 +127,16 @@ pub struct PreparedRun{
 impl PreparedRun{
     pub fn new(catalog:Catalog,account:AccountKey,executable:&Path,workspace:&Path,mode:Mode)
         ->Result<Self,RunError>{
-        let preview=catalog.external_launch_preview(&account,executable,workspace,mode)
+        Self::new_scoped(catalog,account,executable,Some(workspace),mode)
+    }
+    pub fn new_scoped(catalog:Catalog,account:AccountKey,executable:&Path,workspace:Option<&Path>,mode:Mode)
+        ->Result<Self,RunError>{
+        let preview=catalog.external_launch_preview_scoped(&account,executable,workspace,mode)
             .map_err(RunError::Catalog)?;
         Ok(Self{catalog,account,preview})
     }
+    /// Exact effective working directory, for the controlling terminal only.
+    pub fn cwd(&self)->&Path{&self.preview.workspace}
     pub fn sha256_hex(&self)->String{self.preview.sha256_hex()}
     pub fn mode(&self)->Mode{self.preview.mode}
     /// Official CLI JSON diagnostic only; not a native login or
@@ -137,11 +147,12 @@ impl PreparedRun{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
         }
+        self.preview.command_with_args(confirmed_hash,&["auth","status"]).map_err(RunError::Native)?;
+        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
+        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
         let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status"])
             .map_err(RunError::Native)?;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
-        let fence=self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?;
         let mut command=tokio::process::Command::from(command);
         command.kill_on_drop(true);
         let mut child=command.spawn().map_err(RunError::Spawn)?;
