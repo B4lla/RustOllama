@@ -258,7 +258,7 @@ pub async fn publish_first_thread<A:wire_v2::journal_host::Authority,S:AnchorSto
     if !db.first_unbound_model_run(uid,&expected.session,&expected.run).await?{
         return Err(Error::Review);
     }
-    codex_provider::bind_session(db,uid,expected,run,decoder,clock).await?;
+    codex_provider::bind_first_session_until(db,uid,expected,run,decoder,u64::MAX,clock).await?;
     Ok(())
 }
 
@@ -352,7 +352,7 @@ impl FirstThread{
         let now=clock();
         if now>=deadline||run.review_unbound_first_thread(now,decoder)?!=proof{return Err(Error::Review);}
         run.bind_native(now,mapping,decoder)?;
-        publish_first_thread(db,uid,&self.expected,run,decoder,&mut clock).await?;
+        codex_provider::bind_first_session_until(db,uid,&self.expected,run,decoder,deadline,&mut clock).await?;
         self.stage=ThreadStage::Published;
         Ok(())
     }

@@ -579,6 +579,50 @@ impl Instance {
         tx.commit().await?;
         Ok(())
     }
+    /// Publish the first acknowledged Codex native thread only against
+    /// the exact first model run, live scope and reviewed capability.
+    /// No generic binding retry: after an ambiguous commit the owner must
+    /// reconcile its native thread and F01 record instead of reopening it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_first_codex_session(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,run:&RunId,k:&ProviderAccountKey,
+        capability:u64,capability_hash:[u8;32],thread:&str,expires_ms:u64,
+        mut clock:impl FnMut()->u64,
+    )->Result<()>{
+        if !valid_key(k)||k.epoch!=1||capability==0||!valid_hash(&capability_hash)||!valid_id(thread){
+            return Err(StoreError::ProviderTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let row:Option<(String,String,String,String)>=sqlx::query_as(include_str!("../queries/browser_session_scope.sql"))
+            .bind(i64::from(uid)).bind(scope.session.as_str()).fetch_optional(&mut *tx).await?;
+        let Some((owner,chat,workspace,project))=row else{return Err(StoreError::InvalidScope);};
+        if owner!=scope.owner.as_str()||chat!=scope.conversation.as_str()||workspace!=scope.workspace.as_str()||project!=scope.project.as_str(){
+            return Err(StoreError::InvalidScope);
+        }
+        let first:i64=sqlx::query_scalar(crate::run_sessions::FIRST_UNBOUND_MODEL_RUN_SQL)
+            .bind(i64::from(uid)).bind(scope.session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
+        if first!=1{return Err(StoreError::ProviderTransition);}
+        let now=crate::events::guarded_clock_in_tx(&mut tx,||Ok(clock())).await?;
+        if now>=expires_ms{return Err(StoreError::ProviderTransition);}
+        let current:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch a JOIN provider_capability_revision c USING(owner_id,account_id,epoch) WHERE a.owner_id=?1 AND a.account_id=?2 AND a.epoch=?3 AND a.provider='codex' AND a.billing_kind='subscription' AND a.credential_ref LIKE 'native-%' AND a.revoked_ms IS NULL AND a.bound_ms<=?4 AND a.epoch=(SELECT max(x.epoch) FROM provider_account_epoch x WHERE x.owner_id=a.owner_id AND x.account_id=a.account_id) AND c.revision_no=?5 AND c.capability_hash=?6 AND c.observed_ms<=?4 AND c.expires_ms>?4 AND c.revision_no=(SELECT max(y.revision_no) FROM provider_capability_revision y WHERE y.owner_id=c.owner_id AND y.account_id=c.account_id AND y.epoch=c.epoch))")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(int(now)?)
+            .bind(int(capability)?).bind(capability_hash.as_slice()).fetch_one(&mut *tx).await?;
+        if current!=1{return Err(StoreError::ProviderTransition);}
+        let inserted=sqlx::query(include_str!("../queries/save_provider_session.sql"))
+            .bind(&owner).bind(scope.session.as_str()).bind(&k.id).bind(int(k.epoch)?)
+            .bind(thread).bind(int(capability)?).bind(int(now)?).execute(&mut *tx).await?.rows_affected();
+        if inserted!=1{return Err(StoreError::ProviderTransition);}
+        let after=crate::events::guarded_clock_in_tx(&mut tx,||Ok(clock())).await?;
+        if after<now||after>=expires_ms{return Err(StoreError::ProviderTransition);}
+        let saved=crate::provider_sessions::inspect_on(&mut tx,uid,&scope.session,after).await?
+            .ok_or(StoreError::ProviderTransition)?;
+        if saved.state!=crate::ProviderSessionState::Saved||saved.provider!=ProviderKind::Codex
+            ||&saved.binding.account!=k||saved.binding.capability_revision!=capability||saved.binding.thread_ref!=thread{
+            return Err(StoreError::ProviderTransition);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     /// Require exact expected account epoch and latest capability observation.
     /// No provider request is made by this declaration.
     pub async fn bind_provider_turn(

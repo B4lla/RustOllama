@@ -1260,10 +1260,28 @@ async fn first_native_codex_run_is_atomic_and_never_replayed()->TestResult{
     assert_eq!(events.iter().map(|e|e.event.state()).collect::<Vec<_>>(),vec![RunState::Queued,RunState::Preparing,RunState::Model]);
     assert!(db.create_first_codex_model_run(UID,&scope,&run,&corr,&account,1,H,150,||Ok(109)).await.is_err());
     assert!(db.create_first_codex_model_run(UID,&scope,&RunId::parse("another")?,&corr,&account,1,H,150,||Ok(109)).await.is_err());
-    db.bind_provider_session(UID,&s,&account,1,"native-thread",110).await?;
+    assert!(db.bind_first_codex_session(UID,&scope,&RunId::parse("another")?,&account,1,H,"native-thread",150,||110).await.is_err());
+    let mut samples=[110,150].into_iter();
+    assert!(db.bind_first_codex_session(UID,&scope,&run,&account,1,H,"native-thread",150,||samples.next().unwrap_or(150)).await.is_err());
+    assert!(db.first_unbound_model_run(UID,&s,&run).await?);
+    db.bind_first_codex_session(UID,&scope,&run,&account,1,H,"native-thread",150,||110).await?;
     assert!(!db.first_unbound_model_run(UID,&s,&run).await?);
-    db.revoke_provider_account(UID,&account,111).await?;
-    assert!(db.append_provider_capability(UID,&account,1,&capability(),112).await.is_err());
+    assert!(db.bind_first_codex_session(UID,&scope,&run,&account,1,H,"native-thread",150,||111).await.is_err());
+
+    let successor=RunId::parse("next-native")?;
+    let next_corr=CorrelationId::parse("next-corr")?;
+    assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,&account,1,H,150,||Ok(111)).await.is_err());
+    assert_eq!(db.model_run_sequence(UID,&s,&run).await?,Some(3));
+    db.bind_provider_turn(UID,&s,&run,&account,1,"native-turn",111).await?;
+    let terminal=ProviderTerminalDraft{expected_sequence:3,state:RunState::Completed,native_observed_ms:112,expires_ms:150};
+    db.append_provider_terminal(UID,&s,&scope.conversation,&account,1,"native-thread",&run,"native-turn",&[],terminal,||113).await?;
+    assert_eq!(db.model_run_sequence(UID,&s,&run).await?,None);
+    assert!(db.create_successor_codex_model_run(UID,&scope,&run,"wrong-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await.is_err());
+    db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await?;
+    assert_eq!(db.model_run_sequence(UID,&s,&successor).await?,Some(3));
+    assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&RunId::parse("duplicate-next")?,&next_corr,&account,1,H,150,||Ok(115)).await.is_err());
+    db.revoke_provider_account(UID,&account,116).await?;
+    assert!(db.append_provider_capability(UID,&account,1,&capability(),117).await.is_err());
     db.close().await;
     Ok(())
 }
