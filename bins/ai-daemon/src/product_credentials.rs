@@ -472,6 +472,74 @@ impl ProductCredentials {
         result.and(maintained)
     }
 
+    /// Revoke the exact current account across F01, the native journal and
+    /// the broker. Keep the owner available for explicit physical logout.
+    pub async fn revoke_codex(
+        &mut self,
+        journal: &mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        key: &ai_provider_gateway::AccountKey,
+        epoch: &ProviderAccountKey,
+        generation: u64,
+        confirmed: bool,
+        evidence: &ai_domain::EvidenceId,
+    ) -> Result<Vec<ai_provider_gateway::credential_broker::Grant>, crate::canonical_auth::Error> {
+        use crate::canonical_auth::{self, Error as AuthError};
+        if !confirmed { return Err(AuthError::Mismatch); }
+        let (instance, broker) = self.management_parts().map_err(|_| AuthError::Mismatch)?;
+        let now = match SystemClock.now_ms() {
+            Ok(now) => now,
+            Err(error) => {
+                let _ = broker.suspend_registered(&SystemClock).await;
+                return Err(AuthError::Broker(error));
+            }
+        };
+        let result = canonical_auth::revoke_codex_with_broker(
+            instance.as_ref(), journal, store, broker, key, epoch, generation,
+            now, true, evidence,
+        ).await;
+        if result.is_err() {
+            let _ = broker.suspend_registered(&SystemClock).await;
+        }
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+        match (result, maintained) {
+            (Ok(stops), Ok(())) => Ok(stops),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    /// Physical native logout is a distinct, explicitly reviewed operation
+    /// after all durable fences and supervisor release. No automatic retry.
+    pub async fn logout_codex(
+        &mut self,
+        journal: &mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        epoch: &ProviderAccountKey,
+        original_generation: u64,
+        prepared: ai_provider_gateway::lifecycle::process::logout::Prepared,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        host: &mut impl ai_provider_gateway::lifecycle::process::logout::Host,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        timeout_ms: u64,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ai_domain::EvidenceId, crate::canonical_auth::Error> {
+        use crate::canonical_auth::{self, Error as AuthError};
+        let (instance, broker) = self.management_parts().map_err(|_| AuthError::Mismatch)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker)?;
+        let result = canonical_auth::logout_codex_with_broker(
+            instance.as_ref(), journal, store, broker, epoch, original_generation,
+            prepared, decoder, host, group, timeout_ms, clock,
+        ).await;
+        if result.is_err() {
+            let _ = broker.suspend_registered(&SystemClock).await;
+        }
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
+        match (result, maintained) {
+            (Ok(evidence), Ok(())) => Ok(evidence),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
     /// An uncertain native effect is reconciled under the management gate,
     /// even when the broker is suspended. This cannot reactivate an epoch.
     pub async fn reconcile_codex_uncertain(
