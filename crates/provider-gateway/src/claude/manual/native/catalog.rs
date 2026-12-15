@@ -379,6 +379,11 @@ impl ExternalRecovery{
         Ok(Self{journal,owner,review})
     }
     pub fn review(&self)->&ExternalReview{&self.review}
+    /// Verify the retained fence without changing it or releasing the lease.
+    pub fn revalidate(&self)->Result<(),Error>{
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        Ok(())
+    }
     /// Trusted operator has independently checked all external processes
     /// and background sessions. A token alone is NOT evidence of absence.
     /// No signals, process adoption, or automatic release on child exit.

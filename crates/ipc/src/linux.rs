@@ -690,6 +690,18 @@ where
     .await
     .map_err(|_| ControlError::Timeout)?
 }
+/// Read an explicitly published native diagnostic; no authentication effect.
+pub async fn product_claude_diagnostic_request(
+    dir:&Path,profile_id:&str,sequence:u64,
+)->Result<crate::product_credentials::ClaudeDiagnosticSnapshot,ControlError>{
+    use crate::product_credentials as wire;
+    let request=wire::Request{version:wire::VERSION,sequence,operation:wire::Operation::ClaudeDiagnostic as i32,
+        after_id:profile_id.into(),after_epoch:0};
+    let requested_at=std::time::Instant::now();
+    let reply=product_credentials_request(dir,request.clone()).await?;
+    wire::ClaudeDiagnosticSnapshot::from_reply(&request,reply,requested_at)
+}
+
 pub async fn product_credentials_request(
     dir: &Path,
     request: crate::product_credentials::Request,
