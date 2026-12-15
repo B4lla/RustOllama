@@ -133,16 +133,17 @@ impl Session{
         let mut h=Sha256::new();h.update(b"f17-mcp-discovery-v1");self.target.feed(&mut h);h.update(self.epoch);
         h.update(self.expires.to_le_bytes());
         for t in self.tools.values(){field(&mut h,t.name.as_bytes());h.update(t.digest);field(&mut h,t.description.as_deref().unwrap_or("").as_bytes());}
-        Ok(Snapshot{target:self.target,expires:self.expires,observed:now,tools:self.tools,digest:h.finalize().into()})
+        Ok(Snapshot{stateless:true,target:self.target,expires:self.expires,observed:now,tools:self.tools,digest:h.finalize().into()})
     }
 }
-pub struct Snapshot{target:Target,expires:u64,observed:u64,tools:BTreeMap<String,Tool>,digest:Hash}
+pub struct Snapshot{stateless:bool,target:Target,expires:u64,observed:u64,tools:BTreeMap<String,Tool>,digest:Hash}
 /// Explicit host-reviewed action, not server annotation. Only intersected
 /// upper grants are allowed. No automatic exposure, modes start Off.
 #[derive(Debug,Clone)]
 pub struct ReviewedTool{pub name:String,pub schema_hash:Hash,pub action:Action}
 impl Snapshot{
     pub fn digest(&self)->Hash{self.digest}
+    pub(crate) fn is_stateless(&self)->bool{self.stateless}
     pub fn expires_ms(&self)->u64{self.expires}
     pub fn candidates(&self,live:&Target,now:u64)->Result<Vec<Candidate<'_>>,Error>{
         self.check(live,now)?;
@@ -196,5 +197,5 @@ pub(super) fn legacy_snapshot(target:Target,session:Hash,expires:u64,observed:u6
         let digest=hash(&schema);field(&mut h,name.as_bytes());h.update(digest);field(&mut h,description.as_deref().unwrap_or("").as_bytes());
         (name.clone(),Tool{name,description,schema,digest})
     }).collect();
-    Snapshot{target,expires,observed,tools,digest:h.finalize().into()}
+    Snapshot{stateless:false,target,expires,observed,tools,digest:h.finalize().into()}
 }
