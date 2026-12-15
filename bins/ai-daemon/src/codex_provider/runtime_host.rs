@@ -935,9 +935,32 @@ impl<'a> HostedRuntime<'a> {
             Ok(Err(e)) => return Err(e.into()),
         };
         let controller = &mut self.controller;
+        let expected=&self.expected;
+        let discoverable=self.worker.is_some()&&!self.published_terminal;
         match tokio::time::timeout(
             Duration::from_millis(20),
-            linux::provider_runtime_session(peer, |uid, r| controller.dispatch(uid, r, clock())),
+            linux::provider_runtime_session(peer, |uid, mut r| {
+                if r.operation!=wire::Operation::Discover as i32{
+                    return controller.dispatch(uid,r,clock());
+                }
+                // Validate the unmodified request before translating to
+                // the same controller's exact read-only status. Never
+                // discover another session or expose a stale owner.
+                if !discoverable||r.session!=expected.session.as_str()
+                    ||wire::validate_request(&r).ok()!=Some(wire::Operation::Discover){
+                    return wire::Reply{version:wire::VERSION,sequence:r.sequence,code:wire::Code::Unavailable as i32,..Default::default()};
+                }
+                r.operation=wire::Operation::Status as i32;
+                r.run=expected.run.as_str().into();
+                let mut reply=controller.dispatch(uid,r,clock());
+                if reply.code==wire::Code::Ok as i32{
+                    // Discovery is an address only. The client must
+                    // re-read exact status; no cached control permission.
+                    reply.allowed.clear();reply.pending=0;
+                    reply.pending_message_id.clear();reply.pending_message_sequence=0;
+                }
+                reply
+            }),
         )
         .await
         {
