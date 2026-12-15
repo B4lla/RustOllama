@@ -236,7 +236,7 @@ impl WorkspaceView{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn can_switch_files(&self,binding:&crate::db_review::FileBinding)->bool{
         if self.busy()||self.mutation_in_flight()||self.revision>=u64::MAX-1{return false;}
-        if self.mapped_scope.as_deref()==Some(binding.label().as_str())&&
+        if self.write_enabled==binding.write_lab&&self.mapped_scope.as_deref()==Some(binding.label().as_str())&&
             self.config.as_ref().is_some_and(|(root,control)|root==&binding.root&&control==&binding.control){return true;}
         // No silent loss of drafts, recovery or a receipt from another root.
         self.open_count()==0&&self.attention_count()==0&&self.recovery.is_none()&&!self.write_status.uncertain()
@@ -245,7 +245,7 @@ impl WorkspaceView{
     pub(crate) fn activate_files(&mut self,binding:crate::db_review::FileBinding,locale:Locale)->bool{
         if !self.can_switch_files(&binding){return false;}
         let label=binding.label();
-        if self.mapped_scope.as_deref()==Some(label.as_str())&&self.config.as_ref().is_some_and(|(root,control)|root==&binding.root&&control==&binding.control){
+        if self.write_enabled==binding.write_lab&&self.mapped_scope.as_deref()==Some(label.as_str())&&self.config.as_ref().is_some_and(|(root,control)|root==&binding.root&&control==&binding.control){
             if self.active{return true;}
             return self.apply(self.revision,WorkspaceCommand::Open,locale);
         }
@@ -253,6 +253,7 @@ impl WorkspaceView{
         // Move the entire fresh view, not fields out of a type with Drop.
         let mut next=Self::default();
         next.config=Some((binding.root,binding.control));next.mapped_scope=Some(label);
+        next.write_enabled=binding.write_lab;
         next.revision=revision;next.active=true;
         *self=next;
         if !self.enqueue(Location::Root){return false;}
@@ -1453,17 +1454,17 @@ mod tests{
     fn configure(v:&mut WorkspaceView,root:PathBuf,control:PathBuf){v.configure(root,control);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     #[test]
-    fn mapped_root_switch_is_read_only_and_invalidates_old_controls()->io::Result<()>{
+    fn mapped_root_switch_isolates_write_mode_and_invalidates_old_controls()->io::Result<()>{
         use ai_domain::WorkspaceId;
         let dir=tempfile::tempdir()?;
         let binding=|id:&str|->io::Result<crate::db_review::FileBinding>{
-            Ok(crate::db_review::FileBinding{workspace:WorkspaceId::parse(id).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"test id"))?,project:None,root:dir.path().join(id),control:dir.path().join(format!("{id}-control"))})
+            Ok(crate::db_review::FileBinding{workspace:WorkspaceId::parse(id).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"test id"))?,project:None,root:dir.path().join(id),control:dir.path().join(format!("{id}-control")),write_lab:false})
         };
-        let first=binding("one")?;let second=binding("two")?;
+        let mut first=binding("one")?;first.write_lab=true;let second=binding("two")?;
         let mut v=WorkspaceView::default();
         let rev=v.revision;
         assert!(v.activate_files(first.clone(),Locale::En));
-        assert!(v.ready());assert!(!v.write_enabled);assert_eq!(v.mapped_scope.as_deref(),Some("one"));
+        assert!(v.ready());assert!(v.write_enabled);assert_eq!(v.mapped_scope.as_deref(),Some("one"));
         assert!(!v.can_switch_files(&second));
         assert!(!v.apply(rev,WorkspaceCommand::Close,Locale::En));
         v.leave();assert!(v.can_switch_files(&second));
