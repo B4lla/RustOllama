@@ -1,0 +1,5 @@
+# Windows managed service composition
+
+Optional ai-daemon feature claude-native-windows-lab composes the Windows account catalog, native ACL checked inventory, existing exclusive SQLite instance lease, strict selected dispatcher, control worker, protected named pipe and process-pinned broker. The owner is the actual native SID-derived owner, not a synthetic Linux UID. The store is checked before SQLite opens. The launcher explicitly arms the rendezvous after selection. The owner can list available profiles, drive bounded ticks/drain/recovery, explicitly switch to a different account with a new epoch, and close only after quiescence. Periodic inventory checks once per second supplement native checks at effect boundaries. Pending listener is part of quiescence. Existing UI and platform implementations remain mandatory.
+
+No concrete durable directory barrier, platform/ConPTY, provider authority, real UI event implementation or offline Windows native recovery service is supplied. Therefore no native provider execution is claimed. No new package, no database migration. One owner-slot test written, not run; build and Windows validation pending.
