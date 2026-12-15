@@ -21,7 +21,7 @@ use std::{ffi::OsString, fs, io::{self, IsTerminal, Write, Read}, path::Path};
 #[cfg(test)]
 use std::os::unix::fs::DirBuilderExt;
 
-pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace|-> <open|resume|auth-status|auth-login|auth-logout> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -136,7 +136,11 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
             let account=key(&owner,account)?;
             let mode=mode.to_str().and_then(external::Mode::parse).ok_or_else(||error("invalid fixed CLI mode"))?;
             let catalog=Catalog::open(journal,owner).map_err(error)?;
-            let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
+            let workspace=Path::new(workspace);
+            if !mode.accepts_workspace(workspace){return Err(error("invalid workspace scope"));}
+            let workspace=if workspace==Path::new("-"){workspace.to_owned()}else{
+                ai_ipc::linux::checked_directory(workspace).map_err(error)?
+            };
             let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
             println!("external_only=true executed=false authorization=unverified sha256={}",preview.sha256_hex());
             println!("{}",preview.command());
@@ -145,11 +149,16 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
             local_tty()?;
             let account=key(&owner,account)?;
             let mode=mode.to_str().and_then(external::Mode::parse).ok_or_else(||error("invalid fixed CLI mode"))?;
-            let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
+            let workspace=Path::new(workspace);
+            if !mode.accepts_workspace(workspace){return Err(error("invalid workspace scope"));}
+            let workspace=if workspace==Path::new("-"){workspace.to_owned()}else{
+                ai_ipc::linux::checked_directory(workspace).map_err(error)?
+            };
             let catalog=Catalog::open(journal,owner).map_err(error)?;
             let prepared=external::PreparedRun::new(catalog,account,Path::new(exe),&workspace,mode).map_err(error)?;
             let hash=hash.to_str().ok_or_else(||error("invalid reviewed hash"))?;
             if prepared.sha256_hex()!=hash{return Err(error("reviewed executable changed"));}
+            println!("Actual working directory: {:?}",prepared.working_directory());
             println!("Unmanaged official CLI: {mode:?}. Authenticate only in Claude Code's own flow. RustOllama does not capture prompts, responses or credentials. Verify the selected account and billing in the native UI.");
             println!("This is not registered account activation, and a native logout does not itself revoke local F01/F18 registration.");
             io::stdout().flush()?;
