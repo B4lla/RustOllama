@@ -8,7 +8,7 @@ use ai_provider_gateway::{
         host, remote_result, Access, Live, Operation, Node, Job, Limits},
     credential_vault::{OsStore,Purpose,lifecycle::Health},
 };
-use ai_tool_broker::{Scope,connectors::{Binding,ConnectorManager,Transport}};
+use ai_tool_broker::{Action,Decision,Request,Scope,connectors::{Binding,ConnectorManager,Transport},web_policy::RemotePolicy};
 use ai_domain::EvidenceId;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -123,13 +123,29 @@ fn fresh(authority:&mut impl Authority,scope:&Scope,binding:&Binding,effective:&
 /// holds are retained and never retried automatically.
 pub async fn execute_read<B:OsStore>(
     manager:&ConnectorManager,service:Arc<Mutex<host::Service<B>>>,binding:&Binding,
-    effective:&Effective,spec:ReadSpec,authority:&mut impl Authority,
+    effective:&Effective,mut remote:RemotePolicy,spec:ReadSpec,authority:&mut impl Authority,
 )->Result<Vec<u8>,Error>{
     if !effective.restrictions.credential_operations||!effective.restrictions.remote_network
         ||effective.browser_ceiling.is_none(){return Err(Error::Denied);}
     let scope=manager.scope();
     let account=installed(manager,binding)?;
     check_target(scope,&account,&spec)?;
+    effective.restrict_browser(&mut remote,scope,true).map_err(|_|Error::Denied)?;
+    let (enabled,domains,budget)=remote.settings(scope,true).map_err(|_|Error::Denied)?;
+    if !enabled||!domains.iter().any(|d|d==spec.target.egress_domain())
+        ||budget.wire_bytes<spec.target.max_response_bytes()
+        ||budget.decoded_bytes<spec.target.max_response_bytes(){
+        return Err(Error::Denied);
+    }
+    // The F18 operation digest binds the typed provider, account, tenant
+    // and resource. Require non-denied exact-scope rules as an extra gate;
+    // F18's full Access review still requires real consent in every case.
+    let fingerprint=spec.target.request().operation().digest();
+    for action in [Action::Read,Action::Network,Action::Credential]{
+        if effective.policy.decide(&Request{scope:scope.clone(),action,fingerprint})==Decision::Deny{
+            return Err(Error::Denied);
+        }
+    }
     authority.current(scope,binding,effective.revision)?;
     let mut now=authority.now_ms().map_err(Error::Authority)?;
     if now==0||now>=spec.job.deadline_ms{return Err(Error::Expired);}
@@ -160,7 +176,10 @@ pub async fn execute_read<B:OsStore>(
     let live=fresh(authority,scope,binding,effective,&access,&mut now)?;
     let mut run=HttpsSupervisor::start_registered(service.clone(),authority,grant,spec.peer,&live,
         &observation,spec.target,registry).await.map_err(Error::Authority)?;
-    run.collect().await.map_err(Error::Authority)?;
+    let at=authority.now_ms().map_err(Error::Authority)?;
+    let remaining=run.deadline_ms().checked_sub(at).filter(|n|*n>0).ok_or(Error::Expired)?;
+    tokio::time::timeout(std::time::Duration::from_millis(remaining),run.collect())
+        .await.map_err(|_|Error::Expired)?.map_err(Error::Authority)?;
     let live=fresh(authority,scope,binding,effective,&access,&mut now)?;
     let evidence=authority.completion_evidence(&access)?;
     let pending:remote_result::PendingReceipt=run.finish(authority,&live,evidence).await.map_err(Error::Authority)?;
@@ -168,4 +187,37 @@ pub async fn execute_read<B:OsStore>(
     if !pending.matches_grant(&grant)||now>=pending.publication_deadline_ms(){return Err(Error::Expired);}
     let mut service=service.lock().await;
     service.publish(now,pending,spec.peer,&live).await.map_err(Error::Authority)
+}
+
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ai_tool_broker::connectors::{AccountKey as ToolAccount,Environment,Manifest};
+    use ai_provider_gateway::credential_broker::connector_adapter::ReadAction;
+
+    fn binding(provider:&str,account:&str)->Binding{
+        Binding{key:ToolAccount{connector:provider.into(),account:account.into()},
+            manifest_sha256:[1;32],target_sha256:[2;32],environment:Environment::Test,policy_revision:1}
+    }
+    #[test]
+    fn exact_installed_provider_and_account_without_tool_observations(){
+        let scope=Scope::parse_operator_scope("owner","workspace",None,"chat").unwrap();
+        let mut manager=ConnectorManager::new(scope,[3;32]).unwrap();
+        let b=binding("stripe","test-account");
+        assert!(matches!(installed(&manager,&b),Err(Error::Stale)));
+        manager.install_reviewed(Manifest{connector:"stripe".into(),version:"1".into(),
+            manifest_sha256:[1;32],transport:Transport::RemoteHttp}).unwrap();
+        let account=installed(&manager,&b).unwrap();
+        assert_eq!(account.account.as_str(),"test-account");
+        let target=Target::new(account.clone(),ReadAction::StripeProduct,"acct_test","prod_test").unwrap();
+        assert_eq!(target.account(),&account);
+        assert_eq!(target.egress_domain(),"api.stripe.com");
+        let other=installed(&manager,&binding("stripe","other-account")).unwrap();
+        assert_ne!(target.account(),&other);
+        let mut stale=b;stale.manifest_sha256=[4;32];
+        assert!(matches!(installed(&manager,&stale),Err(Error::Stale)));
+        assert!(matches!(identity(manager.scope(),&binding("clerk","test-account")),Err(Error::Unsupported)));
+    }
 }
