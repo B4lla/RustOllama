@@ -731,6 +731,95 @@ impl<'a> ProductRuntime<'a> {
         active.expected.runtime_generation = active.run.segment().generation;
         Ok(())
     }
+    /// Prepare a single batch of already-authorized F09 text derivatives.
+    /// No client-provided path, raw upload or approval becomes a grant.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_attachments<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&wire_v2::Decoder,batch:ai_domain::JobId,message:&ai_domain::MessageId,
+        sequence:u64,selected:&[ai_context_engine::attachment_export::codex::Attachment<'a,'_>],
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        resolve_destination:impl FnOnce(&process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_read:impl FnMut(&process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        expires_ms:u64,
+    )->Result<(),HostError>{
+        if !Arc::ptr_eq(&self.instance,&active.instance)||self.worker!=active.run.worker(){
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        self.hosted.prepare_attachment_offer(&self.instance,&mut active.run,decoder,
+            batch,message,sequence,selected,registry,resolve_destination,check_read,expires_ms,clock).await?;
+        if let Err(e)=active.gate(owner).await{
+            self.hosted.seal();let _=owner.suspend().await;return Err(e.into());
+        }
+        Ok(())
+    }
+    /// Consume an exact reviewed attachment batch under the original
+    /// physical custody and credential broker. No text-only fallback.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_attachments<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&mut wire_v2::Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        check_acl:impl FnMut(&process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<(bool,bool),ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut Terminal,
+    )->Result<provider::runtime_host::AttachmentTick,HostError>{
+        if !Arc::ptr_eq(&self.instance,&active.instance)||self.worker!=active.run.worker(){
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let key=active.run.segment().thread.binding().selection().account.clone();
+        let physical=&active.physical;
+        let instance=&self.instance;
+        let inventory=&self.inventory;
+        let result=self.hosted.drive_attachments_terminal_guarded(instance,&mut active.run,decoder,
+            registry,current,policy,resolve_destination,check_acl,terminal,clock,
+            async ||{
+                physical.check().map_err(|_|provider::Error::Binding)?;
+                owner.native_gate(instance,&key).await?;
+                let _=inventory.serve_once(owner).await;
+                Ok(())
+            }).await;
+        let maintained=owner.maintain_once().await.map_err(|_|HostError::from(provider::Error::Binding))
+            .and_then(|_|active.physical.check().map_err(|_|HostError::from(provider::Error::Binding)));
+        match(result,maintained){
+            (Ok(tick),Ok(()))=>Ok(tick),
+            (Err(e),_)|(_,Err(e))=>{
+                self.hosted.seal();let _=owner.suspend().await;Err(e)
+            }
+        }
+    }
+    /// Discard a prepared but unconsumed attachment batch only after a
+    /// separate operator decision; this does not send its saved prompt.
+    #[cfg(feature="codex-attachment-service")]
+    pub async fn discard_attachments<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&wire_v2::Decoder,terminal:&mut Terminal,
+    )->Result<(),HostError>{
+        if !Arc::ptr_eq(&self.instance,&active.instance)||self.worker!=active.run.worker()
+            ||self.hosted.mode()!=provider::runtime_host::Mode::Attachments{
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        if !terminal.challenge("Discard the prepared Codex attachment batch without sending anything?",Duration::from_secs(20)).await.unwrap_or(false){
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        self.hosted.enter_active(&self.instance,active.expected.clone(),&mut active.run,decoder,true,clock).await?;
+        if let Err(e)=active.gate(owner).await{
+            self.hosted.seal();let _=owner.suspend().await;return Err(e.into());
+        }
+        Ok(())
+    }
     /// Offer compaction on the exact retained worker. No F01 run is
     /// created until an independently reviewed maintenance intent is consumed.
     pub async fn offer_maintenance<A: wire_v2::journal_host::Authority>(
