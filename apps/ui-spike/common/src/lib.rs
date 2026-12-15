@@ -270,6 +270,20 @@ impl Panel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CloseScope { Tab(u64), Others(u64), AllTabs, Discard(u64), Window }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeCloseState {
+    observed:Vec<(usize,String,u64,i32)>,
+    queued:Option<(usize,u64)>,
+    inflight:Option<(usize,u64)>,
+    uncertain:bool,
+}
+impl RuntimeCloseState {
+    fn new(observed:&[(usize,String,u64,i32)],queued:Option<(usize,u64)>,inflight:Option<(usize,u64)>,uncertain:bool)->Option<Self>{
+        if observed.is_empty()&&queued.is_none()&&inflight.is_none()&&!uncertain{return None;}
+        Some(Self{observed:observed.to_vec(),queued,inflight,uncertain})
+    }
+    fn exchanging(&self)->bool{self.queued.is_some()||self.inflight.is_some()}
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CloseSnapshot {
     panel: Panel,
     active: Option<u64>,
@@ -281,6 +295,8 @@ struct CloseSnapshot {
     workspace: Option<(u64, bool)>,
     history_operations:Option<(u64,usize,bool)>,
     auth_operation:Option<(u64,u8,bool)>,
+    codex_operation:Option<RuntimeCloseState>,
+    claude_operation:Option<RuntimeCloseState>,
 }
 struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 

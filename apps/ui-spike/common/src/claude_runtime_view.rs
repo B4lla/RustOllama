@@ -52,7 +52,7 @@ impl Selection{
 struct StopReview{revision:u64,withdraw:bool,deadline:Instant,conversation:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<StopReview>,uncertain_stop:bool,inflight_stop:bool}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<StopReview>,uncertain_stop:bool,inflight_stop:bool,observed_pending:Vec<(usize,String,u64,i32)>}
 pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<StopReview>,include_catalog:bool}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>,intent:bool}
 /// A one-shot UI wake, fenced by the same generation as its observation.
@@ -155,6 +155,22 @@ impl Request{
 }
 impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
+    pub(crate) fn close_state(&self)->Option<crate::RuntimeCloseState>{
+        crate::RuntimeCloseState::new(&self.observed_pending,
+            self.stop.as_ref().map(|_|(self.active,self.generation)),
+            self.inflight_stop.then_some((self.active,self.generation)),self.uncertain_stop)
+    }
+    fn remember_pending(&mut self,v:&Presentation){
+        if let Some(i)=self.observed_pending.iter().position(|(index,_,_,_)|*index==self.active){
+            let (_,conversation,revision,_)=&self.observed_pending[i];
+            if conversation!=&v.conversation{
+                self.uncertain_stop=true;self.observed_pending.remove(i);
+            }else if v.revision<*revision{return;}
+            else if !v.stop_pending{self.observed_pending.remove(i);return;}
+            else{self.observed_pending[i]=(self.active,v.conversation.clone(),v.revision,1);return;}
+        }
+        if v.stop_pending{self.observed_pending.push((self.active,v.conversation.clone(),v.revision,1));}
+    }
     pub(crate) fn matches_chat(&self,dir:&Path,chat:&str)->bool{
         self.selection.as_ref().and_then(|s|s.mapping.as_ref())
             .is_some_and(|m|m.history_dir==dir&&m.chat==chat)
@@ -186,7 +202,7 @@ impl View{
         self.snapshot=None;self.catalog=None;self.cursors.clear();self.catalog_focus=0;self.busy=false;self.failed=false;self.wake=None;self.stop=None;
         self.generation=self.generation.saturating_add(1);
     }
-    pub fn disconnect(&mut self){self.suspend();self.selection=None;self.targets.clear();self.active=0;self.selection_revision=self.selection_revision.saturating_add(1);}
+    pub fn disconnect(&mut self){self.suspend();self.uncertain_stop|=!self.observed_pending.is_empty();self.observed_pending.clear();self.selection=None;self.targets.clear();self.active=0;self.selection_revision=self.selection_revision.saturating_add(1);}
     pub fn select(&mut self,dir:&Path,session:String,account:String)->Result<(),ControlError>{
         self.configure(vec![(dir.to_path_buf(),session,account)])
     }
@@ -334,7 +350,9 @@ impl View{
                 self.catalog=c.catalog.filter(|(page,end)|Instant::now()<*end
                     &&page.session==v.session&&page.account==v.account&&page.after.as_ref()==self.cursors.last()&&!v.stopping);
                 self.catalog_focus=0;
-                self.snapshot=Some((v,deadline));self.failed=false;if c.intent{self.uncertain_stop=false;}
+                self.remember_pending(&v);
+                self.snapshot=Some((v,deadline));self.failed=false;
+                // A later successful intent does not resolve an earlier ambiguous effect.
             }
             _=>{self.snapshot=None;self.failed=true;self.uncertain_stop|=c.intent;}
         }
@@ -476,6 +494,20 @@ mod tests{
         assert!(!r.include_catalog);
         assert!(v.complete(Completion{generation:r.generation,result:Ok((status("other"),deadline)),catalog:None,intent:true}));
         assert!(v.presentation().is_none());assert!(v.uncertain_stop);
+    }
+    #[test]fn pending_stop_review_survives_refresh_and_target_navigation(){
+        let mut v=View::default();
+        let status=|chat:&str,revision,stop_pending|Presentation{session:"s".into(),account:"a".into(),conversation:chat.into(),revision,stage:Stage::Idle,
+            expires_ms:10,stopping:false,recovery_required:false,can_reselect:false,can_stop:false,stop_pending,observation:None};
+        v.remember_pending(&status("chat",4,true));let before=v.close_state().unwrap();
+        v.suspend();assert_eq!(v.close_state(),Some(before.clone()));
+        v.remember_pending(&status("chat",3,false));assert_eq!(v.close_state(),Some(before));
+        v.active=1;v.remember_pending(&status("other",1,false));assert!(v.close_state().is_some());
+        v.active=0;v.remember_pending(&status("chat",5,false));assert!(v.close_state().is_none());
+        v.remember_pending(&status("chat",6,true));v.remember_pending(&status("other",1,false));
+        assert!(v.close_state().unwrap().uncertain);
+        v.inflight_stop=true;assert!(v.close_state().unwrap().exchanging());v.suspend();
+        assert!(!v.close_state().unwrap().exchanging());assert!(v.close_state().unwrap().uncertain);
     }
     #[test]fn inventory_navigation_requires_matching_host_and_supported_epoch(){
         let mut v=View::default();assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),(PathBuf::from("/two"),"t".into(),"b".into())]).is_ok());

@@ -50,6 +50,18 @@ impl Model {
         child.enable_background_reads();
         Ok(child)
     }
+    fn codex_close_state(&self)->Option<RuntimeCloseState>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.codex_runtime.close_state()}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {None}
+    }
+    fn claude_close_state(&self)->Option<RuntimeCloseState>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.claude_runtime.close_state()}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {None}
+    }
     pub(super) fn close_snapshot(&self, scope: CloseScope) -> Option<CloseSnapshot> {
         let window = scope == CloseScope::Window;
         if !window && self.display.panel != Panel::Source { return None; }
@@ -74,7 +86,9 @@ impl Model {
             studio:window.then(|| (self.studio.revision, self.studio.any_dirty())),
             workspace:window.then(||self.workspace_view.dirty_state()),
             history_operations:if window{self.service_review.history_close_state()}else{None},
-            auth_operation:if window{self.service_review.auth_close_state()}else{None} })
+            auth_operation:if window{self.service_review.auth_close_state()}else{None},
+            codex_operation:if window{self.codex_close_state()}else{None},
+            claude_operation:if window{self.claude_close_state()}else{None} })
     }
     pub fn close_request_action(&self, scope: CloseScope) -> Option<Action> {
         self.close_snapshot(scope)?;
@@ -97,7 +111,8 @@ impl Model {
         let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
         if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             && !snapshot.studio.is_some_and(|(_,dirty)| dirty)
-            && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) && snapshot.history_operations.is_none() && snapshot.auth_operation.is_none() {
+            && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) && snapshot.history_operations.is_none() && snapshot.auth_operation.is_none()
+            && snapshot.codex_operation.is_none() && snapshot.claude_operation.is_none() {
             #[cfg(feature="manual-pty")]
             if !self.manual_pty.allow_window_close(){self.window_notice=Some(Text::PtyWindowPending);return false;}
             self.close_review = None;
@@ -144,9 +159,17 @@ impl Model {
             summary.push_str(&format!(" · {}",self.text(Text::CloseAuthPending)));
             if running{summary.push_str(&format!(" · {}",self.text(Text::CloseAuthRunning)));}
         }
+        for (name,state) in [("Codex",r.snapshot.codex_operation.as_ref()),("Claude",r.snapshot.claude_operation.as_ref())]{
+            if let Some(state)=state{
+                summary.push_str(&format!(" · {name}: {}",self.text(Text::CloseRuntimePending)));
+                if state.uncertain{summary.push_str(&format!(" · {}",self.text(Text::CloseRuntimeUncertain)));}
+                if state.exchanging(){summary.push_str(&format!(" · {}",self.text(Text::CloseRuntimeRunning)));}
+            }
+        }
         if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             || r.snapshot.studio.is_some_and(|(_,dirty)| dirty)
-            || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) || r.snapshot.history_operations.is_some() || r.snapshot.auth_operation.is_some() {
+            || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) || r.snapshot.history_operations.is_some() || r.snapshot.auth_operation.is_some()
+            || r.snapshot.codex_operation.is_some() || r.snapshot.claude_operation.is_some() {
             summary.push_str(&format!(" · {}",self.text(Text::CloseLoss)));
         }
         summary
@@ -164,6 +187,10 @@ impl Model {
     pub fn confirm_window_close(&mut self, id: u64) -> bool {
         if self.workspace_view.mutation_in_flight() || self.close_review_scope() != Some(CloseScope::Window)
             || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
+        if self.codex_close_state().as_ref().is_some_and(RuntimeCloseState::exchanging)
+            ||self.claude_close_state().as_ref().is_some_and(RuntimeCloseState::exchanging){
+            self.window_notice=Some(Text::CloseRuntimeRunning);return false;
+        }
         if self.service_review.auth_close_state().is_some_and(|(_,_,running)|running){
             self.window_notice=Some(Text::CloseAuthRunning);return false;
         }

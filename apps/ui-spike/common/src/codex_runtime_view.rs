@@ -228,11 +228,28 @@ pub struct View {
     targets: Vec<Target>, active: usize, generation: u64, index: u32, follow_latest:bool,
     busy: bool, pending: Option<Work>, live: Option<Live>, failed: bool,
     uncertain_intent: bool, inflight_intent: bool, wake: Option<u64>,
+    observed_pending:Vec<(usize,String,u64,i32)>,
     // Bound attempts to this UI lifetime; never auto-replay ambiguous sends.
     attempted: Vec<SavedReceipt>,
 }
 impl View {
     pub fn configured(&self) -> bool { !self.targets.is_empty() }
+    pub(crate) fn close_state(&self)->Option<crate::RuntimeCloseState>{
+        crate::RuntimeCloseState::new(&self.observed_pending,
+            self.pending.as_ref().map(|_|(self.active,self.generation)),
+            self.inflight_intent.then_some((self.active,self.generation)),self.uncertain_intent)
+    }
+    fn remember_pending(&mut self,status:&wire::Reply){
+        if let Some(i)=self.observed_pending.iter().position(|(index,_,_,_)|*index==self.active){
+            let (_,run,revision,_)=&self.observed_pending[i];
+            if run!=&status.run{
+                self.uncertain_intent=true;self.observed_pending.remove(i);
+            }else if status.revision<*revision{return;}
+            else if status.pending==0{self.observed_pending.remove(i);return;}
+            else{self.observed_pending[i]=(self.active,status.run.clone(),status.revision,status.pending);return;}
+        }
+        if status.pending!=0{self.observed_pending.push((self.active,status.run.clone(),status.revision,status.pending));}
+    }
     pub(crate) fn matches_chat(&self,dir:&std::path::Path,chat:&str)->bool{
         self.targets.get(self.active).is_some_and(|t|t.dir==dir&&t.conversation.as_deref()==Some(chat))
     }
@@ -260,6 +277,8 @@ impl View {
     }
     pub(crate) fn configure(&mut self, targets: Vec<Target>) -> Result<(), ControlError> {
         self.suspend();
+        self.uncertain_intent|=!self.observed_pending.is_empty();
+        self.observed_pending.clear();
         self.targets.clear();self.active=0;self.index=0;
         if targets.is_empty() || targets.len()>MAX_TARGETS || targets.iter().any(|t|!t.valid())
             || targets.iter().enumerate().any(|(i,t)|targets[..i].iter().any(|a|
@@ -383,6 +402,7 @@ impl View {
                         t.run=v.status.run.clone();
                     }
                 }
+                self.remember_pending(&v.status);
                 self.index=v.response_index; self.live=Some(v); self.failed=false;
                 // A later successful intent does not resolve an earlier ambiguous effect.
             }
@@ -522,6 +542,20 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn pending_close_review_survives_refresh_and_target_navigation(){
+        let mut v=View::default();
+        let reply=|run:&str,revision,pending|wire::Reply{run:run.into(),revision,pending,..Default::default()};
+        v.remember_pending(&reply("r",4,wire::Action::Compact as i32));
+        let before=v.close_state().unwrap();v.suspend();assert_eq!(v.close_state(),Some(before.clone()));
+        v.remember_pending(&reply("r",3,0));assert_eq!(v.close_state(),Some(before));
+        v.active=1;v.remember_pending(&reply("other",1,0));assert!(v.close_state().is_some());
+        v.active=0;v.remember_pending(&reply("r",5,0));assert!(v.close_state().is_none());
+        v.remember_pending(&reply("r",6,wire::Action::Compact as i32));
+        v.remember_pending(&reply("next",1,0));assert!(v.close_state().unwrap().uncertain);
+        v.inflight_intent=true;assert!(v.close_state().unwrap().exchanging());v.suspend();
+        assert!(!v.close_state().unwrap().exchanging());assert!(v.close_state().unwrap().uncertain);
+    }
     #[test]
     fn same_history_host_accepts_distinct_mapped_sessions_but_not_ambiguous_routes(){
         let make=|s:&str,r:&str,chat:Option<&str>|Target{dir:PathBuf::from("/runtime"),session:s.into(),run:r.into(),account:"a".into(),epoch:1,conversation:chat.map(str::to_owned)};
