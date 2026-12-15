@@ -557,6 +557,7 @@ impl ProductCredentials {
         use crate::codex_provider::Error as RuntimeError;
         let key=run.segment().thread.binding().selection().account.clone();
         let db=self.instance_handle();
+        runtime.check_product_instance(&db)?;
         self.codex_gate(&key).await?;
         let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|RuntimeError::Binding)?;
         runtime.enter_maintenance(&db,maintenance,run,decoder,nonce,
@@ -578,12 +579,37 @@ impl ProductCredentials {
         use crate::codex_provider::Error as RuntimeError;
         let key=run.segment().thread.binding().selection().account.clone();
         let db=self.instance_handle();
+        runtime.check_product_instance(&db)?;
         self.codex_gate(&key).await?;
         let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|RuntimeError::Binding)?;
         runtime.enter_deferred_maintenance(&db,maintenance,correlation,run,decoder,nonce,
             ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
         if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
         Ok(())
+    }
+    /// Generate owner-local identifiers for an explicit new maintenance
+    /// offer. Do not trust a peer-supplied run or correlation identifier.
+    /// No persistence or provider dispatch occurs until reviewed admission.
+    pub async fn offer_fresh_codex_maintenance<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+    )->Result<ai_domain::RunId,crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::codex_provider::Error as RuntimeError;
+        use std::fmt::Write as _;
+        let mut bytes=[0u8;32];getrandom::fill(&mut bytes).map_err(|_|RuntimeError::Binding)?;
+        if bytes==[0;32]{return Err(RuntimeError::Binding.into());}
+        let mut run_id=String::from("maintenance-");
+        let mut corr_id=String::from("maintenance-corr-");
+        for byte in &bytes[..16]{write!(&mut run_id,"{byte:02x}").map_err(|_|RuntimeError::Binding)?;}
+        for byte in &bytes[16..]{write!(&mut corr_id,"{byte:02x}").map_err(|_|RuntimeError::Binding)?;}
+        let maintenance=ai_domain::RunId::parse(&run_id).map_err(|_|RuntimeError::Binding)?;
+        let correlation=ai_domain::CorrelationId::parse(&corr_id).map_err(|_|RuntimeError::Binding)?;
+        self.offer_codex_maintenance(runtime,run,decoder,maintenance.clone(),correlation).await?;
+        Ok(maintenance)
     }
     /// Discard an unadmitted offer after withdrawal or expiry, retaining
     /// the exact previous native owner and canonical conversation.
@@ -597,6 +623,7 @@ impl ProductCredentials {
     {
         let key=run.segment().thread.binding().selection().account.clone();
         let db=self.instance_handle();
+        runtime.check_product_instance(&db)?;
         self.codex_gate(&key).await?;
         runtime.discard_deferred_maintenance(&db,run,decoder,
             ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
