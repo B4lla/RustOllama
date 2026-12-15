@@ -552,6 +552,8 @@ fn read_capture(path: &Path, flag: &AtomicBool) -> Result<Snapshot, Failure> {
 
 pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicBool>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    scope:Option<Option<crate::db_review::OperationScope>>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     live_binary:Option<PathBuf>,
     diff_kind:Option<ProjectDiffKind>,
     index_plan:Option<IndexPlan>,
@@ -565,7 +567,17 @@ enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview),Index(IndexRece
 pub struct GitCaptureCompletion { revision: u64, result: Result<GitResult, Failure> }
 impl GitCaptureRequest {
     pub fn revision(&self) -> u64 { self.revision }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn bind_scope(&mut self,scope:Option<crate::db_review::OperationScope>){self.scope=Some(scope);}
     pub fn run(self) -> GitCaptureCompletion {
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if let Some(scope)=&self.scope{
+            let write=self.commit_plan.is_some()||self.branch_plan.is_some()||self.index_plan.is_some();
+            if !scope.as_ref().is_some_and(|s|s.verify(&self.path,None,write,&self.cancel).is_ok()){
+                let result=if write{Ok(GitResult::Index(IndexReceipt::Rejected,None))}else{Err(Failure::Changed)};
+                return GitCaptureCompletion{revision:self.revision,result};
+            }
+        }
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if let Some(binary)=&self.live_binary{
             let result=if let Some(plan)=self.commit_plan{
@@ -732,7 +744,7 @@ impl GitCapture {
         let Some(next) = self.revision.checked_add(1) else { return false; };
         self.revision = next; true
     }
-    fn busy(&self) -> bool { self.pending.is_some() || self.running.is_some() }
+    pub(crate) fn busy(&self) -> bool { self.pending.is_some() || self.running.is_some() }
     fn cancelling(&self) -> bool {
         self.running.as_ref().is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
     }
@@ -883,7 +895,7 @@ impl GitCapture {
             Load => {
                 let Some(path) = self.path.clone() else { return false; };
                 self.clear_snapshot(); self.failure = None;
-                self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
+                self.pending = Some(GitCaptureRequest { #[cfg(all(target_os="linux",feature="offline-db"))] scope:None, revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
                     diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None,
@@ -901,7 +913,7 @@ impl GitCapture {
                 let Some(plan)=self.commit_plan.take()else{return false;};
                 let create_branch=plan.create_branch;
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=false;self.fast_forward_receipt=false;self.commit_receipt=!create_branch;self.create_receipt=create_branch;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:Some(plan)});
             }
@@ -909,7 +921,7 @@ impl GitCapture {
                 let Some(path)=self.path.clone()else{return false;};
                 self.remote_list=command==RemoteBranches;self.comparison=None;
                 self.branches=None;self.branch_loading=true;self.branch_start=0;self.branch_selected=None;self.failure=None;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:true,remote_list:self.remote_list,compare_plan:None,branch_plan:None,commit_plan:None});
             }
@@ -920,7 +932,7 @@ impl GitCapture {
             CompareBranch=>{
                 let Some(path)=self.path.clone()else{return false;};let Some(plan)=self.selected_comparison()else{return false;};
                 self.comparison=None;self.comparison_loading=true;self.failure=None;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:Some(plan),branch_plan:None,commit_plan:None});
             }
@@ -930,7 +942,7 @@ impl GitCapture {
                 let Some(path)=self.path.clone()else{return false;};
                 let Some(plan)=self.branch_plan.take()else{return false;};
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=!plan.fast_forward;self.fast_forward_receipt=plan.fast_forward;self.commit_receipt=false;self.create_receipt=false;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),diff_kind:None,index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:Some(plan),commit_plan:None});
             }
@@ -944,7 +956,7 @@ impl GitCapture {
                 let Some(path)=self.path.clone()else{return false;};
                 let Some(plan)=self.index_plan.take()else{return false;};
                 self.clear_snapshot();self.failure=None;self.index_receipt=None;self.index_inflight=true;self.switch_receipt=false;self.fast_forward_receipt=false;self.commit_receipt=false;self.create_receipt=false;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),diff_kind:None,index_plan:Some(plan),branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None});
             }
@@ -952,7 +964,7 @@ impl GitCapture {
                 let Some(path)=self.path.clone()else{return false;};
                 let kind=if command==DiffStaged{ProjectDiffKind::Staged}else{ProjectDiffKind::Unstaged};
                 self.diff=None;self.diff_start=0;self.diff_loading=Some(kind);self.failure=None;
-                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                self.pending=Some(GitCaptureRequest{#[cfg(all(target_os="linux",feature="offline-db"))] scope:None,revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
                     diff_kind:Some(kind),index_plan:None,branch_list:false,remote_list:false,compare_plan:None,branch_plan:None,commit_plan:None,
