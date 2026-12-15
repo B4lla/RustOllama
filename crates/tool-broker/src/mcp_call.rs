@@ -2,7 +2,7 @@
 //! Read-only pilot; mutation requires the durable effect journal.
 //! No automatic retry, fallback, server requests or credential export.
 use crate::{
-    Action, Approval, Decision, Policy, Request,
+    Action, Approval, Decision, Policy, Request, schema::Schema,
     connectors::{ConnectorManager, Exposure},
     mcp_discovery::{Snapshot, Target, VERSION},
     mcp_legacy::Completed,
@@ -56,8 +56,9 @@ fn field(h: &mut Sha256, data: &[u8]) {
 }
 
 impl Plan {
-    /// The host validates the complete JSON Schema offline (no remote refs)
-    /// and exact upper grant for the canonical arguments. No model boolean.
+    /// Validate arguments using the same fail-closed schema subset as PR13,
+    /// then intersect with the host's exact upper grant. No remote refs or
+    /// fallback for unsupported schema keywords.
     pub fn prepare(
         manager: &mut ConnectorManager, target: &Target, profile: Profile<'_>,
         exposure: Exposure, arguments: Value, now: u64, deadline: u64,
@@ -81,9 +82,15 @@ impl Plan {
         }
         let schema = snapshot.schema(target, &descriptor.key.name, descriptor.schema_sha256, now, true)
             .map_err(|_| Error::Stale)?;
-        if serde_json::to_vec(&arguments).map_err(|_| Error::Invalid)?.len() > ARG_CAP {
+        let raw = serde_json::to_string(&arguments).map_err(|_| Error::Invalid)?;
+        if raw.len() > ARG_CAP {
             return Err(Error::Capacity);
         }
+        let schema_text = std::str::from_utf8(schema).map_err(|_| Error::Invalid)?;
+        let compiled = Schema::parse(schema_text).map_err(|_| Error::Unsupported)?;
+        if compiled.sha256() != descriptor.schema_sha256 { return Err(Error::Stale); }
+        let canonical = compiled.arguments(&raw).map_err(|_| Error::Invalid)?;
+        let arguments = serde_json::from_str(canonical.canonical()).map_err(|_| Error::Invalid)?;
         if !validate(descriptor, schema, &arguments) {
             return Err(Error::Denied);
         }
@@ -125,6 +132,17 @@ impl Plan {
             target: target.clone(), exposure, body, request, id, issued: now,
             expires, version, session, snapshot: snapshot.digest(),
         })
+    }
+
+    /// Raw ingress preserves duplicate-key detection before JSON becomes Value.
+    pub fn prepare_json(
+        manager: &mut ConnectorManager, target: &Target, profile: Profile<'_>,
+        exposure: Exposure, arguments_json: &str, now: u64, deadline: u64,
+        validate: impl FnOnce(&ToolDescriptor, &[u8], &Value) -> bool,
+    ) -> Result<Self, Error> {
+        if arguments_json.len() > ARG_CAP { return Err(Error::Capacity); }
+        let arguments = crate::schema::parse(arguments_json).map_err(|_| Error::Invalid)?;
+        Self::prepare(manager, target, profile, exposure, arguments, now, deadline, validate)
     }
 
     pub fn request(&self) -> &Request { &self.request }
