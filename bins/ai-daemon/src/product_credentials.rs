@@ -522,6 +522,28 @@ impl ProductCredentials {
         if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
         Ok(())
     }
+    /// Keep the already parked conversation and read-only inventory
+    /// available between explicit product actions using the same owner.
+    /// No new turn, no automatic compact, no native polling.
+    pub async fn serve_codex_retained_once<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+        inventory:Option<&CredentialInventory>,
+    )->Result<(bool,bool),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        let db=self.instance_handle();
+        runtime.check_product_instance(&db)?;
+        let key=run.segment().thread.binding().selection().account.clone();
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        let handled=runtime.serve_retained_idle(&db,run,decoder,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        let inventory_fault=if let Some(inventory)=inventory{inventory.serve_once(self).await.is_err()}else{false};
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        Ok((handled,inventory_fault))
+    }
     /// Same-account continuation on the exact retained native thread.
     #[allow(clippy::too_many_arguments)]
     pub async fn resume_codex_successor<A,S>(
