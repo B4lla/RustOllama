@@ -520,7 +520,7 @@ impl Model {
             lines.push(self.text(Text::OfflineDraftChanged).into());
         }
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        if self.service_review.file_binding(self.display.panel).is_some_and(|b|!self.workspace_view.can_switch_files(b)){
+        if self.service_review.file_binding(self.display.panel).is_some_and(|b|!self.can_activate_file_binding(b)){
             lines.push(self.text(Text::OfflineFilesBlocked).into());
         }
         lines
@@ -532,7 +532,7 @@ impl Model {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
-                if !self.workspace_view.can_switch_files(binding){
+                if !self.can_activate_file_binding(binding){
                     for control in &mut controls{if control.id=="offline-activate-files"{control.action=None;}}
                 }
             }
@@ -604,17 +604,32 @@ impl Model {
         if accepted{if let Some(kind)=self.workspace_view.completion_notice(was_write){self.notify(Panel::Explorer,kind);}}
         accepted
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn can_activate_file_binding(&self,binding:&db_review::FileBinding)->bool{
+        if !self.workspace_view.can_switch_files(binding){return false;}
+        #[cfg(feature="manual-pty")]
+        if !self.manual_pty.can_map_project(&binding.root,&binding.label(),binding.write_lab){return false;}
+        true
+    }
+    fn mapped_terminal_blocks_git(&self)->bool{
+        #[cfg(feature="manual-pty")]
+        {self.manual_pty.blocks_project_mutation()}
+        #[cfg(not(feature="manual-pty"))]
+        {false}
+    }
     pub fn git_capture_active(&self) -> bool { self.display.panel == Panel::Changes && self.git_capture.active() }
     pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
         if self.display.panel != Panel::Changes{return Vec::new();}
         let mut controls=self.git_capture.controls();
         if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"){c.action=None;}}}
+        if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
         controls
     }
     pub fn git_capture_summary(&self) -> Vec<String> {
         if !self.git_capture_active(){return Vec::new();}
         let mut rows=self.git_capture.summary(self.locale());
         if !self.workspace_view.can_change_worktree(){rows.push(self.locale().text(Text::GitBranchEditorBlocked).into());}
+        if self.mapped_terminal_blocks_git(){rows.push(self.text(Text::PtyGitBlocked).into());}
         rows
     }
     pub fn git_commit_token(&self)->Option<u64>{if self.git_capture_active(){self.git_capture.commit_token()}else{None}}
@@ -691,10 +706,12 @@ impl Model {
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 if command==ServiceReviewCommand::ActivateFiles{
                     let Some(binding)=self.service_review.file_binding(panel)else{return false;};
-                    if !self.workspace_view.can_switch_files(binding){return false;}
+                    if !self.can_activate_file_binding(binding){return false;}
                     let Some(binding)=self.service_review.activate_files(panel,revision)else{return false;};
                     let root=binding.root.clone();let scope=binding.label();let write=binding.write_lab;
                     if !self.workspace_view.activate_files(binding,self.preferences.locale){return false;}
+                    #[cfg(feature="manual-pty")]
+                    if !self.manual_pty.map_project(root.clone(),scope.clone(),write){return false;}
                     self.git_capture.map_project(root,scope,write);
                     self.update_display(Panel::Explorer,0,true);return true;
                 }
@@ -750,6 +767,7 @@ impl Model {
                 if self.display.panel != Panel::Changes { return false; }
                 let locale = self.locale();
                 if matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch)&&!self.workspace_view.can_change_worktree(){return false;}
+                if self.mapped_terminal_blocks_git()&&matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch|GitCaptureCommand::PrepareStage|GitCaptureCommand::PrepareUnstage|GitCaptureCommand::ConfirmIndex|GitCaptureCommand::BeginCommit|GitCaptureCommand::ReviewCommit|GitCaptureCommand::ConfirmCommit){return false;}
                 if !self.git_capture.apply(revision, command, locale) { return false; }
                 if command==GitCaptureCommand::ConfirmSwitch{self.workspace_view.leave();}
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
@@ -1383,7 +1401,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git|--project-git-write-lab <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> | --project-human-pty-lab <absolute-executable> <sha256> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git|--project-git-write-lab <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1428,6 +1446,10 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if !file_bindings.is_empty()&&(offline_db.is_none()||workspace_config.is_some()){return Err(invalid("project files require offline-db and cannot be combined with standalone workspace-view"));}
+    #[cfg(all(target_os="linux",feature="offline-db",feature="manual-pty"))]
+    if pty_config.as_ref().is_some_and(|c|c.mapped())&&file_bindings.is_empty(){return Err(invalid("project PTY requires explicit project file mappings"));}
+    #[cfg(all(feature="manual-pty",not(all(target_os="linux",feature="offline-db"))))]
+    if pty_config.as_ref().is_some_and(|c|c.mapped()){return Err(invalid("project PTY requires Linux offline-db"));}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if project_git.is_some()&&(file_bindings.is_empty()||git_capture_file.is_some()){return Err(invalid("project Git requires explicit project files and cannot be combined with Git capture"));}
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
