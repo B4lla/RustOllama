@@ -234,6 +234,83 @@ impl ProductCredentials {
         }
     }
 }
+/// Foreground native login retains both the hosted endpoint and the exact
+/// broker from the originating credential owner. A failed or paused drive
+/// does not consume either; the caller can explicitly suspend or reconcile.
+/// No new SQLite lease, implicit enablement or substitute vault.
+pub struct ProductCodexLogin<'a, H: ai_provider_gateway::lifecycle::process::onboarding::Host, S: ai_provider_gateway::codex::profile_journal::AnchorStore> {
+    hosted: crate::provider_auth_launcher::HostedLogin<'a, H, S>,
+    broker: &'a mut Broker,
+}
+
+impl ProductCredentials {
+    pub async fn launch_codex<'a, H, S>(
+        &'a mut self,
+        prepared: ai_provider_gateway::lifecycle::process::onboarding::Prepared,
+        scope: ai_provider_gateway::Scope,
+        journal: &'a mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &'a mut S,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        authority: &'a mut H,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ProductCodexLogin<'a, H, S>, crate::provider_auth_launcher::Error>
+    where
+        H: ai_provider_gateway::lifecycle::process::onboarding::Host,
+        S: ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        use crate::provider_auth_launcher::{Error as LaunchError, HostedLogin};
+        let (instance, broker) = self.ready_parts().map_err(|_| LaunchError::Denied)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker)?;
+        let result = HostedLogin::launch_product(
+            instance.as_ref(), prepared, scope, journal, store, decoder,
+            authority, broker, group, terminal, clock,
+        ).await;
+        match result {
+            Ok(hosted) => Ok(ProductCodexLogin { hosted, broker }),
+            Err(error) => {
+                // A failed launch may have changed native state. Fence the
+                // broker and retain the original failure, never auto-retry.
+                let _ = broker.suspend_registered(&SystemClock).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl<H, S> ProductCodexLogin<'_, H, S>
+where
+    H: ai_provider_gateway::lifecycle::process::onboarding::Host,
+    S: ai_provider_gateway::codex::profile_journal::AnchorStore,
+{
+    pub fn state(&self) -> crate::canonical_onboarding::State {
+        self.hosted.state()
+    }
+
+    pub fn epoch(&self) -> Option<&ProviderAccountKey> {
+        self.hosted.epoch()
+    }
+
+    /// The caller retains the session on failure and can decide whether to
+    /// perform independently approved cleanup. Never retry native effects.
+    pub async fn drive(
+        &mut self,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        registry: &mut impl crate::provider_auth_launcher::RegistrationAuthority,
+        max_ticks: u32,
+        clock: impl FnMut() -> u64,
+    ) -> Result<crate::provider_auth_launcher::DriveOutcome, crate::provider_auth_launcher::Error> {
+        self.hosted.drive_product(terminal, self.broker, registry, max_ticks, clock).await
+    }
+
+    /// Close admission and request registered stops; not proof of logout or
+    /// process exit. The hosted login is retained for explicit cleanup.
+    pub async fn suspend(&mut self) -> Result<(), Error> {
+        self.broker.suspend_registered(&SystemClock).await.map_err(Error::Host)
+    }
+}
+
 fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed: bool) -> bool {
     confirmed
         && installation != [0; 32]
