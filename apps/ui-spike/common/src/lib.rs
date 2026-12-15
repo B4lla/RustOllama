@@ -27,6 +27,8 @@ mod service_review;
 mod product_credentials_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 pub mod claude_runtime_view;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+pub mod codex_runtime_view;
 mod planning_review;
 mod browser_review;
 #[cfg(feature="local-resources")]
@@ -307,6 +309,10 @@ pub enum Action {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeTarget{revision:u64,next:bool},
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    CodexRuntime{generation:u64,command:codex_runtime_view::Command},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeStop{generation:u64,withdraw:bool},
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeCatalogPage{generation:u64,next:bool},
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeCatalogFocus{generation:u64,index:usize,next:bool},
@@ -445,6 +451,8 @@ pub struct Model {
     service_review: service_review::View,
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     claude_runtime: claude_runtime_view::View,
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    codex_runtime: codex_runtime_view::View,
     #[cfg(feature="manual-pty")]
     manual_pty: manual_pty::View,
     git_capture: git_capture::GitCapture,
@@ -558,7 +566,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), service_review: service_review::View::default(), #[cfg(all(target_os="linux",feature="diagnostic-ipc"))] claude_runtime: claude_runtime_view::View::default(), #[cfg(feature="manual-pty")] manual_pty: manual_pty::View::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] parked_history_drafts:std::collections::BTreeMap::new(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_title:Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_checkpoint_status:None, settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), service_review: service_review::View::default(), #[cfg(all(target_os="linux",feature="diagnostic-ipc"))] claude_runtime: claude_runtime_view::View::default(), #[cfg(all(target_os="linux",feature="diagnostic-ipc"))] codex_runtime: codex_runtime_view::View::default(), #[cfg(feature="manual-pty")] manual_pty: manual_pty::View::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] parked_history_drafts:std::collections::BTreeMap::new(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_title:Composer::default(), #[cfg(all(target_os="linux",feature="history-ipc"))] history_checkpoint_status:None, settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -582,7 +590,7 @@ impl Model {
     }
     pub fn diagnostic_visible(&self)->bool {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers&&self.claude_runtime.configured(){return true;}
+        if self.display.panel==Panel::Providers&&(self.claude_runtime.configured()||self.codex_runtime.configured()){return true;}
         self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -605,11 +613,31 @@ impl Model {
     pub fn wake_claude_runtime(&mut self,w:claude_runtime_view::Wake)->bool{
         self.display.panel==Panel::Providers&&self.claude_runtime.wake(w)
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn codex_runtime_view(&mut self)->&mut codex_runtime_view::View{&mut self.codex_runtime}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn take_codex_runtime(&mut self)->Option<codex_runtime_view::Request>{
+        if self.display.panel!=Panel::Providers{return None;}
+        self.codex_runtime.begin()
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn complete_codex_runtime(&mut self,c:codex_runtime_view::Completion)->bool{
+        self.display.panel==Panel::Providers&&self.codex_runtime.complete(c)
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn arm_codex_runtime(&mut self)->Option<codex_runtime_view::Wake>{
+        if self.display.panel!=Panel::Providers{return None;}
+        self.codex_runtime.arm()
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    pub fn wake_codex_runtime(&mut self,w:codex_runtime_view::Wake)->bool{
+        self.display.panel==Panel::Providers&&self.codex_runtime.wake(w)
+    }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers{lines.extend(self.claude_runtime.lines(self.locale()));}
+        if self.display.panel==Panel::Providers{lines.extend(self.codex_runtime.lines(self.locale()));lines.extend(self.claude_runtime.lines(self.locale()));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
@@ -720,7 +748,9 @@ impl Model {
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers&&self.claude_runtime.configured(){return self.claude_runtime.controls();}
+        if self.display.panel==Panel::Providers&&(self.claude_runtime.configured()||self.codex_runtime.configured()){
+            let mut controls=self.codex_runtime.controls();controls.extend(self.claude_runtime.controls());return controls;
+        }
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -865,6 +895,8 @@ impl Model {
         }
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         match action{
+            Action::CodexRuntime{generation,command}=>return self.display.panel==Panel::Providers&&self.codex_runtime.apply(generation,command),
+            Action::ClaudeStop{generation,withdraw}=>return self.display.panel==Panel::Providers&&self.claude_runtime.stop_intent(generation,withdraw),
             Action::ClaudeCatalogPage{generation,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.catalog_page(generation,next),
             Action::ClaudeCatalogFocus{generation,index,next}=>return self.display.panel==Panel::Providers&&self.claude_runtime.focus_account(generation,index,next),
             Action::ClaudeCatalogOpen{generation,index}=>return self.display.panel==Panel::Providers&&self.claude_runtime.open_account(generation,index),
@@ -1378,7 +1410,7 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.claude_runtime.suspend();}
+        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.claude_runtime.suspend();self.codex_runtime.suspend();}
         self.diagnostic.navigate(self.display.panel,panel);
         self.service_review.navigate(self.display.panel,panel);
         #[cfg(feature="manual-pty")]
@@ -1638,6 +1670,8 @@ pub fn model_from_args() -> io::Result<Model> {
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args,codex_runtime)=codex_runtime_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,claude_runtime)=claude_runtime_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
@@ -1647,7 +1681,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if (product_credentials_dir.is_some() && provider_auth_ipc.is_some())
-        || (!claude_runtime.is_empty() && (product_credentials_dir.is_some() || provider_auth_ipc.is_some())) {
+        || ((!claude_runtime.is_empty() || !codex_runtime.is_empty()) && (product_credentials_dir.is_some() || provider_auth_ipc.is_some())) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose credential inventory or authentication intent endpoint"));
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1667,7 +1701,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
-    if offline_db.is_some() && product_credentials_dir.is_some() {
+    if offline_db.is_some() && (product_credentials_dir.is_some() || !codex_runtime.is_empty() || !claude_runtime.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             "live provider IPC cannot be combined with an offline database lease"));
     }
@@ -1689,6 +1723,10 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if !codex_runtime.is_empty(){
+        model.codex_runtime.configure(codex_runtime).map_err(|_|invalid("invalid Codex runtime selection"))?;
+    }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if !claude_runtime.is_empty(){
         model.claude_runtime.configure(claude_runtime).map_err(|_|invalid("invalid Claude runtime selection"))?;

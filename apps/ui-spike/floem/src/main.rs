@@ -56,7 +56,9 @@ impl ReadUi {
         self.pump();
         self.pump_diagnostic();
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}){self.pump_claude_runtime();}
+        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}){self.pump_claude_runtime();}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::CodexRuntime{..}){self.pump_codex_runtime();}
         self.pump_git_capture();
         self.pump_workspace();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
@@ -179,6 +181,34 @@ impl ReadUi {
         let _=floem::action::exec_after(wake.delay(),move |_|{
             if self.model.try_update(|m|m.wake_claude_runtime(wake))==Some(true){
                 self.pump_claude_runtime();
+            }
+        });
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn pump_codex_runtime(self){
+        let mut request=None;
+        self.model.update(|m|request=m.take_codex_runtime());
+        let Some(request)=request else{return;};
+        let generation=request.generation();
+        let delivery_scope=self.scope.create_child();
+        let notify=create_ext_action(delivery_scope,move|completion|{
+            let accepted=self.model.try_update(|m|m.complete_codex_runtime(completion)).unwrap_or(false);
+            delivery_scope.dispose();
+            if accepted{self.arm_codex_runtime();}
+        });
+        if std::thread::Builder::new().name("codex-runtime-read".into())
+            .spawn(move||notify(request.run_local())).is_err(){
+            delivery_scope.dispose();
+            self.model.update(|m|m.codex_runtime_view().start_failed(generation));
+            self.arm_codex_runtime();
+        }
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn arm_codex_runtime(self){
+        let Some(Some(wake))=self.model.try_update(Model::arm_codex_runtime)else{return;};
+        let _=floem::action::exec_after(wake.delay(),move |_|{
+            if self.model.try_update(|m|m.wake_codex_runtime(wake))==Some(true){
+                self.pump_codex_runtime();
             }
         });
     }
