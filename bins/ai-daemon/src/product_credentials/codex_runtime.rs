@@ -489,7 +489,11 @@ impl<'a> ProductRuntime<'a> {
             };
             match active.run.review_live_usage(now, decoder) {
                 Ok(live) if live.receipt().is_some_and(|r| r.terminal().is_some()) => {
-                    break Ok(DriveExit::TerminalReady);
+                    if active.run.terminal() == Some(codex::Outcome::Unknown) {
+                        break Err(provider::Error::ReconciliationRequired.into());
+                    }
+                    // Interrupt acknowledgement can arrive after terminal.
+                    if !active.run.native_reply_pending() { break Ok(DriveExit::TerminalReady); }
                 }
                 Ok(_) => {}
                 Err(e) => break Err(provider::Error::from(e).into()),
@@ -541,8 +545,18 @@ impl<'a> ProductRuntime<'a> {
             return Err(e.into());
         }
         let result = async {
-            self.inventory.serve_once(owner).await?;
-            self.hosted.drive_active_terminal(&self.instance, &mut active.run, decoder, terminal, clock).await
+            let key = active.run.segment().thread.binding().selection().account.clone();
+            let physical = &active.physical;
+            let instance = &self.instance;
+            let inventory = &self.inventory;
+            self.hosted.drive_active_terminal_guarded(instance, &mut active.run, decoder, terminal, clock,
+                async || {
+                    physical.check().map_err(|_| provider::Error::Binding)?;
+                    owner.native_gate(instance, &key).await?;
+                    // Read-only transport faults must not stop native inference.
+                    let _ = inventory.serve_once(owner).await;
+                    Ok(())
+                }).await
         }.await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
             .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
@@ -562,8 +576,17 @@ impl<'a> ProductRuntime<'a> {
             return Err(provider::Error::Binding.into());
         }
         active.gate(owner).await?;
-        let result = self.hosted.finish_terminal(&self.instance, &mut active.run, decoder,
-            store_text, terminal, clock).await;
+        let key = active.run.segment().thread.binding().selection().account.clone();
+        let physical = &active.physical;
+        let instance = &self.instance;
+        let inventory = &self.inventory;
+        let result = self.hosted.finish_terminal_guarded(instance, &mut active.run, decoder,
+            store_text, terminal, clock, async || {
+                physical.check().map_err(|_| provider::Error::Binding)?;
+                owner.native_gate(instance, &key).await?;
+                let _ = inventory.serve_once(owner).await;
+                Ok(())
+            }).await;
         let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding))
             .and_then(|_| active.physical.check().map_err(|_| HostError::from(provider::Error::Binding)));
         if result.is_err() || maintained.is_err() {
