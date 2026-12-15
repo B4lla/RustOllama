@@ -136,13 +136,14 @@ impl Session{
         Ok(Snapshot{stateless:true,target:self.target,expires:self.expires,observed:now,tools:self.tools,digest:h.finalize().into()})
     }
 }
-pub struct Snapshot{stateless:bool,target:Target,expires:u64,observed:u64,tools:BTreeMap<String,Tool>,digest:Hash}
+pub struct Snapshot{#[cfg_attr(not(feature="mcp-http-lab"),allow(dead_code))] stateless:bool,target:Target,expires:u64,observed:u64,tools:BTreeMap<String,Tool>,digest:Hash}
 /// Explicit host-reviewed action, not server annotation. Only intersected
 /// upper grants are allowed. No automatic exposure, modes start Off.
 #[derive(Debug,Clone)]
 pub struct ReviewedTool{pub name:String,pub schema_hash:Hash,pub action:Action}
 impl Snapshot{
     pub fn digest(&self)->Hash{self.digest}
+    #[cfg(feature="mcp-http-lab")]
     pub(crate) fn is_stateless(&self)->bool{self.stateless}
     pub fn expires_ms(&self)->u64{self.expires}
     pub fn candidates(&self,live:&Target,now:u64)->Result<Vec<Candidate<'_>>,Error>{
@@ -179,7 +180,7 @@ impl Snapshot{
                 name:r.name.clone(),version:self.target.manifest.version.clone()},description:t.description.clone().filter(|s|!s.trim().is_empty()).unwrap_or_else(||r.name.clone()),
                 schema_sha256:t.digest,action:r.action});
         }
-        manager.observe_connection(self.target.binding.clone(),descriptors,now,self.expires.min(credential_expires)).map_err(|_|Error::Manager)
+        manager.observe_discovered_connection(self.target.binding.clone(),descriptors,now,self.expires.min(credential_expires),self.digest).map_err(|_|Error::Manager)
     }
 }
 /// Separate user review for exact page/target, then a DNS and POST-specific
