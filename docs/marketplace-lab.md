@@ -181,3 +181,8 @@ Runtime::plan_oauth_mcp_cleanup/cleanup_oauth_mcp_account reutilizan AccountClea
 ### Límites del grant antes de invocar el SDK
 
 Call::with_limits encadena el checkpoint original y estrecha plazo y bytes máximos de salida; McpArm::invoke aplica el mínimo entre límite F10 y grant F18 antes de llamar al SDK y rechaza respuestas Uncertain o superiores al límite (stop/cuarentena). Se amplía la regresión del fence y se escribe regresión F01 de limpieza con alias de locator vivo, scope/reference incorrectos y reloj anterior a revocación. No se ejecutan pruebas, compilaciones ni validadores.
+
+
+### Handoff del login OAuth existente al Runtime
+
+Book::take_broker_login retira exposición y transfiere linealmente el Token de acceso de connector_session::connect; el Book queda cercado, no se conserva una segunda copia ni se reutiliza el epoch. Runtime::adopt_oauth_mcp_login usa el Service F18 real para crear el slot y registra en F01 la cuenta sólo después de la escritura del vault, con CAS del epoch, sesión/owner/workspace/project, manifiesto activo y referencia CAS. Rechaza slots previos/huérfanos y cuentas revocadas, y devuelve el locator exacto en caso de publicación pendiente; no reintenta ni sobrescribe. Requiere verificación independiente de identidad del proveedor, confirmación local y token sin refresh. El Record no secreto queda en el host para montar la ruta; persistencia/restauración de metadata y revocación RFC7009 desde vault siguen pendientes. No se lee un secreto de cuenta revocada ni se desactiva el fence F18. Sin compilación ni validaciones.

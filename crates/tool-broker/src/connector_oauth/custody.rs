@@ -125,6 +125,27 @@ impl Book {
         self.slots.insert(k, Slot { binding: b.clone(), state: SlotState::Ready(token) });
         Ok(())
     }
+    /// Transfer the fresh OAuth exchange to the canonical F18 vault
+    /// consumer. Withdraw tools and leave this epoch fenced BEFORE moving
+    /// the opaque Token. No second Book or credential copy survives.
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn take_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding,
+        now:u64,host_authorized:bool)->Result<Token,Error>{
+        self.observe(now)?;self.installed(manager,b)?;
+        if !host_authorized{return Err(Error::Denied);}
+        let slot=self.slot(b)?;
+        let SlotState::Ready(t)=&slot.state else{return Err(Error::Stale);};
+        if t.generation!=0||t.refresh.is_some(){return Err(Error::Denied);}
+        t.bearer(b,&t.metadata.resource,now)?;
+        let k=key(b);
+        manager.disconnect(&k).map_err(|_|Error::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        let SlotState::Ready(token)=std::mem::replace(&mut slot.state,SlotState::Uncertain)
+            else{return Err(Error::Stale);};
+        // Even after a successful transfer the old Book remains retired.
+        // Its same epoch must never be logged in again; F18 now owns it.
+        Ok(token)
+    }
     pub fn view(&mut self, b: &Binding, now: u64) -> Result<View, Error> {
         self.observe(now)?;
         let slot = self.slot(b)?;

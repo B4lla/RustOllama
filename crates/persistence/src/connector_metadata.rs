@@ -1,7 +1,9 @@
 //! Offline connector account/catalog declarations. No OAuth, credentials,
 //! network, MCP processes, schema execution or effective tool exposure.
 use crate::{Instance,PreferenceScope,Result,StoreError,ToolAction};
-use ai_domain::OwnerId;
+use ai_domain::{OwnerId,SessionId};
+use ai_tool_broker::Scope;
+use sqlx::{Sqlite,Transaction};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::extension_metadata::{installation,version_after};
@@ -30,7 +32,73 @@ impl ExposureMode {
 pub struct ExposureSelection {pub version:u64,pub mode:ExposureMode}
 fn key_ok(k:&ConnectorAccountKey)->bool {valid_id(&k.installation)&&valid_id(&k.account)&&k.epoch>0}
 
+/// Shared check for preview and atomic F01 publication after F18 creation.
+/// No vault bytes, provider token, or new migration.
+async fn broker_login_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,
+    session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
+    manifest:[u8;32],now:u64)->Result<String>{
+    if !valid_id(account)||!valid_hash(&manifest)||epoch==0||conversation.conversation.is_none(){
+        return Err(StoreError::ExtensionTransition);
+    }
+    let principal=owner(tx,uid,scope).await?;
+    if principal!=conversation.owner.as_str(){return Err(StoreError::OwnerBinding);}
+    installation(tx,&principal,scope,inst).await?;
+    let chat=conversation.conversation.as_ref().ok_or(StoreError::InvalidScope)?;
+    let (kind,id)=scope.parts();
+    let at=int(now)?;
+    let live:i64=sqlx::query_scalar("SELECT EXISTS(
+        SELECT 1 FROM extension_installation x
+        JOIN extension_current_revision c USING(owner_id,installation_id)
+        JOIN extension_revision m USING(owner_id,installation_id,revision_no)
+        JOIN extension_activation v ON v.owner_id=x.owner_id AND v.installation_id=x.installation_id
+           AND v.version_no=(SELECT max(q.version_no) FROM extension_activation q
+             WHERE q.owner_id=x.owner_id AND q.installation_id=x.installation_id)
+        JOIN cas_ref cr ON cr.owner_id=m.owner_id AND cr.scope_kind=m.scope_kind
+           AND cr.scope_id=m.scope_id AND cr.namespace=m.namespace
+           AND cr.object_id=m.manifest_ref AND cr.blob_hash=m.manifest_hash
+        JOIN owner_preference_scope s ON s.owner_id=x.owner_id AND s.kind=3 AND s.id=?
+        JOIN conversation_session cs ON cs.owner_id=s.owner_id AND cs.session_id=s.id
+        WHERE x.owner_id=? AND x.installation_id=? AND x.scope_kind=? AND x.scope_id=?
+        AND x.kind IN ('connector','mcp') AND m.manifest_hash=? AND cr.deleted_ms IS NULL
+        AND m.reviewed_ms<=? AND v.recorded_ms<=? AND s.live=1 AND cs.conversation_id=?
+        AND s.workspace_id=? AND s.project_id IS ?
+        AND (x.scope_kind=0 OR (x.scope_kind=1 AND x.scope_id=s.workspace_id)
+          OR (x.scope_kind=2 AND x.scope_id=s.project_id)))")
+        .bind(session.as_str()).bind(&principal).bind(inst).bind(kind).bind(id)
+        .bind(manifest.as_slice()).bind(at).bind(at).bind(chat.as_str())
+        .bind(conversation.workspace.as_str()).bind(conversation.project.as_ref().map(|p|p.as_str()))
+        .fetch_one(&mut **tx).await?;
+    if live!=1{return Err(StoreError::AuthorityTransition);}
+    let (head,active):(i64,i64)=sqlx::query_as("SELECT coalesce(max(epoch),0),
+        coalesce(sum(CASE WHEN revoked_ms IS NULL THEN 1 ELSE 0 END),0)
+        FROM connector_account WHERE owner_id=? AND installation_id=? AND account_id=?")
+        .bind(&principal).bind(inst).bind(account).fetch_one(&mut **tx).await?;
+    if active!=0||head.checked_add(1)!=Some(int(epoch)?){return Err(StoreError::ExtensionTransition);}
+    Ok(principal)
+}
 impl Instance {
+    /// Check the exact next account epoch and current installed manifest.
+    /// Must be rechecked after login; this is not an executable grant.
+    pub async fn brokered_connector_login_ready(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
+        manifest:[u8;32],now:u64)->Result<()> {
+        let mut tx=self.pool.begin().await?;
+        broker_login_on(&mut tx,uid,scope,session,conversation,inst,account,epoch,manifest,now).await?;
+        tx.commit().await?;Ok(())
+    }
+    /// Publish only the already-created exact F18 locator. No fallback to
+    /// a different account epoch, manifest, or scope after the OS write.
+    pub async fn record_brokered_connector_account(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,conversation:&Scope,inst:&str,account:&str,epoch:u64,
+        manifest:[u8;32],environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<ConnectorAccountKey>{
+        if !valid_id(vault_ref){return Err(StoreError::ExtensionTransition);}
+        let mut tx=self.pool.begin().await?;
+        let principal=broker_login_on(&mut tx,uid,scope,session,conversation,inst,account,epoch,manifest,now).await?;
+        sqlx::query("INSERT INTO connector_account(owner_id,installation_id,account_id,epoch,environment,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
+            .bind(&principal).bind(inst).bind(account).bind(int(epoch)?)
+            .bind(environment.as_str()).bind(vault_ref).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;Ok(ConnectorAccountKey{installation:inst.into(),account:account.into(),epoch})
+    }
     /// Opaque vault reference only. The caller must not supply a credential.
     pub async fn record_connector_account(&mut self,uid:u32,scope:&PreferenceScope,inst:&str,account:&str,expected_epoch:u64,environment:ConnectorEnvironment,vault_ref:&str,now:u64)->Result<ConnectorAccountKey> {
         if !valid_id(account)||!valid_id(vault_ref) {return Err(StoreError::ExtensionTransition);}

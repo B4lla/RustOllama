@@ -349,3 +349,94 @@ impl<B:OsStore> Runtime<B>{
         service.cleanup_account(at,review.plan,true).await.map_err(E::Authority)
     }
 }
+
+
+/// Non-secret handoff result for reviewed discovery and construction of the
+/// existing RemoteAccount. Record remains host-local metadata; this profile
+/// still requires explicit metadata restoration after restart.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpLogin {
+    pub key:ai_persistence::ConnectorAccountKey,
+    pub credential:ai_provider_gateway::credential_broker::CredentialRef,
+    pub record:ai_tool_broker::connector_oauth::broker_record::Record,
+}
+#[cfg(feature="credential-mcp-oauth")]
+#[derive(Debug)]
+pub enum McpLoginError {
+    Denied,
+    OAuth(ai_tool_broker::connector_oauth::Error),
+    Storage(StoreError),
+    Authority(host::Error),
+    /// OS credential creation succeeded, but F01 publication did not.
+    /// Preserve the exact locator for a new operator recovery review;
+    /// never replay login or mint a substitute account.
+    PublicationPending {
+        credential:ai_provider_gateway::credential_broker::CredentialRef,
+        cause:Option<StoreError>,
+    },
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Connect the existing connector_session::connect/Book login to the
+    /// canonical F18 vault and F01 account binding. The trusted caller has
+    /// independently verified the provider account identity (a token alone
+    /// does not prove which account logged in) and reviewed this installation.
+    /// Initial access-only profile, no refresh or automatic re-login.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adopt_oauth_mcp_login(&self,uid:u32,installation_scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,installation:&str,
+        binding:&ai_tool_broker::connector_oauth::Binding,
+        environment:ai_persistence::ConnectorEnvironment,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,
+        book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        clock:&impl host::Clock,account_identity_confirmed:bool)
+        ->std::result::Result<McpLogin,McpLoginError>{
+        use ai_provider_gateway::{AccountKey,AccountId,ProviderId,
+            credential_broker::{CredentialRef,Service as PurposeService,mcp_adapter::oauth},
+            credential_vault::{Slot,Purpose}};
+        use ai_tool_broker::connector_oauth::custody::State;
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpLoginError as E;
+        if !account_identity_confirmed||manager.scope()!=&binding.scope{return Err(E::Denied);}
+        let before=clock.now_ms().map_err(E::Authority)?;
+        self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
+            installation,&binding.account,binding.account_epoch,binding.manifest,before)
+            .await.map_err(E::Storage)?;
+        let account=AccountKey{owner:binding.scope.owner.clone(),
+            provider:ProviderId::parse(&binding.connector).map_err(|_|E::Denied)?,
+            account:AccountId::parse(&binding.account).map_err(|_|E::Denied)?};
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before||!service.available()||service.dispatch_held(){return Err(E::Denied);}
+        let inventory=service.account_inventory(now,&account,0).await.map_err(E::Authority)?;
+        // This profile does not override an existing account's vault slots,
+        // including an orphan from an uncertain prior publication.
+        if inventory.revoked||!inventory.slots.is_empty(){return Err(E::Denied);}
+        let view=book.view(binding,now).map_err(E::OAuth)?;
+        if view.state!=State::Connected||view.generation!=Some(0){return Err(E::Denied);}
+        let expires_ms=view.expires_ms.filter(|n|*n>now).ok_or(E::Denied)?;
+        let mut locator=[0;32];getrandom::fill(&mut locator).map_err(|_|E::Denied)?;
+        if locator==[0;32]{return Err(E::Denied);}
+        let slot=Slot{locator,generation:1,account:account.clone(),purpose:Purpose::Connector,expires_ms};
+        let credential=CredentialRef{id:locator,generation:1,account,service:PurposeService::Connector};
+        // No resident Book token after take; no raw bearer leaves the
+        // typed F18 prepare_secret/Service::create path.
+        let token=book.take_broker_login(manager,binding,now,true).map_err(E::OAuth)?;
+        let (record,secret)=oauth::prepare_secret(token,&slot,now).map_err(E::Authority)?;
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||at>=expires_ms{return Err(E::Denied);}
+        self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
+            installation,&binding.account,binding.account_epoch,binding.manifest,at)
+            .await.map_err(E::Storage)?;
+        service.create(at,slot,secret,true).await.map_err(E::Authority)?;
+        let recorded=match clock.now_ms(){
+            Ok(n) if n>=at&&n<expires_ms=>n,
+            _=>return Err(E::PublicationPending{credential,cause:None}),
+        };
+        let key=self.instance.record_brokered_connector_account(uid,installation_scope,session,&binding.scope,
+            installation,&binding.account,binding.account_epoch,binding.manifest,environment,
+            &credential_ref(&credential),recorded).await
+            .map_err(|cause|E::PublicationPending{credential:credential.clone(),cause:Some(cause)})?;
+        Ok(McpLogin{key,credential,record})
+    }
+}
