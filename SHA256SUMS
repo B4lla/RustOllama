@@ -697,7 +697,7 @@ ba5b5d5b4a9fef6cd613d863141a463b4f7512fd5df93e02733e71c75535ab2a  docs/evidence/
 ae190699b255449c1881292caa44dcaa6868797fa9ceb796fe19db343bbb06c1  docs/evidence/f14-claude-ipc-wire/windows-restart-recovery.md
 6b7afcf62761994314dfd247aec6bdfda685df905fdbbc5ec3fdcf0470ee9be1  docs/evidence/f14-claude-ipc-wire/windows-powershell-runtime.md
 e3bc1b1b636e40bbfaf3b0a9f1fb2c37600c17025e6b6662a24b88b30befd1c7  crates/provider-gateway/src/claude/manual/native/catalog/windows/desktop.rs
-02102b34c75b181d44c7369c822910c71e9f1d33bbff32715738d191c4a9a9c8  bins/ai-daemon/src/claude_windows_desktop.rs
+1aca563a95067239bc1fcbfe13685e5ae52e4cc47babc8970d19835f364d5c0c  bins/ai-daemon/src/claude_windows_desktop.rs
 3bdddc3e365db4847759757d359cf9fcc93db8a1dd0a9537838d45025b4f4c37  docs/evidence/f14-claude-ipc-wire/windows-desktop-handoff.md
 7207b8c44df5f3dbdb0ec422fa0af4d114cd4626be771efd53cfa5a746710e90  docs/evidence/f14-claude-ipc-wire/windows-profile-readiness.md
 4a0f1def1a468a400c3bc644d125c4955c58cb7f922e285e683a9dbe55b61d21  docs/evidence/f14-claude-ipc-wire/windows-native-lease-coexistence.md

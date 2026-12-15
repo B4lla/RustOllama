@@ -121,6 +121,36 @@ pub struct Snapshot<'a>{
     pub inventory:Option<&'a Inventory>,pub activity:Activity,
     pub diagnostic:Option<Report>,
 }
+/// Owned display-only data for the local workbench worker boundary.
+/// It contains no executable request, environment, credential or process handle.
+/// Never send these private local paths to model, RPC or telemetry routes.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum ReviewView{
+    Provider{account:String,executable:PathBuf,workspace:Option<PathBuf>,
+        working_directory:PathBuf,mode:Mode,args:Vec<String>,executable_sha256:[u8;32]},
+    Recovery{store:PathBuf,token:String},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct UiSnapshot{
+    pub generation:u64,pub selection:Option<Selection>,pub inventory:Option<Inventory>,
+    pub activity:Activity,pub diagnostic:Option<Report>,pub review:Option<ReviewView>,
+}
+impl UiSnapshot{
+    fn inactive(&self)->bool{
+        !matches!(self.activity,Activity::ConsoleOpen|Activity::ObservationUnavailable)
+    }
+    /// Availability hints only; the worker rechecks every action.
+    pub fn can_prepare(&self,mode:Mode)->bool{
+        self.inactive()&&self.selection.as_ref().is_some_and(|s|
+            (!mode.requires_workspace()||s.workspace().is_some())&&
+            self.inventory.as_ref().is_some_and(|i|i.fixed_fence_ready&&i.catalog_stamp.is_some()&&
+                i.profiles.iter().any(|r|r.account==s.account().as_str()&&r.paths_available)))
+    }
+    pub fn can_launch(&self)->bool{self.inactive()&&self.review.is_some()}
+    pub fn can_refresh(&self)->bool{self.inactive()}
+    /// Eligibility still requires a new native recovery review.
+    pub fn can_request_recovery(&self)->bool{self.inactive()}
+}
 struct Pending{generation:u64,request:Request}
 enum Request{Provider(ConsoleRequest),Recovery(RecoveryRequest)}
 impl Request{
@@ -174,6 +204,25 @@ impl Controller{
             inventory:self.inventory.as_ref(),activity,
             diagnostic:self.diagnostic.as_ref().filter(|d|d.generation==self.generation&&Instant::now()<d.until)
                 .map(|d|d.report)}
+    }
+    /// Copy the current view across the local worker boundary without
+    /// transferring the single-use request or authority to launch it.
+    pub fn ui_snapshot(&self)->UiSnapshot{
+        let snapshot=self.snapshot();
+        let review=match snapshot.activity{
+            Activity::ReviewReady=>self.review(snapshot.generation).map(|r|ReviewView::Provider{
+                account:r.account().to_owned(),executable:r.executable().to_owned(),
+                workspace:r.workspace().map(Path::to_owned),working_directory:r.working_directory().to_owned(),
+                mode:r.mode(),args:r.args().iter().map(|arg|(*arg).to_owned()).collect(),
+                executable_sha256:r.executable_sha256(),
+            }),
+            Activity::RecoveryReady=>self.recovery_review(snapshot.generation).map(|r|ReviewView::Recovery{
+                store:r.store().to_owned(),token:r.token().to_owned(),
+            }),
+            _=>None,
+        };
+        UiSnapshot{generation:snapshot.generation,selection:snapshot.selection.cloned(),
+            inventory:snapshot.inventory.cloned(),activity:snapshot.activity,diagnostic:snapshot.diagnostic,review}
     }
     /// Refresh is explicit and never polls the locked catalogue while the
     /// wrapper is active. Errors invalidate earlier availability instead
@@ -271,8 +320,12 @@ impl Controller{
             self.advance()?;
             return Err(Error::Stale);
         }
-        if matches!(&pending.request,Request::Provider(_)){self.available()?;}
+        // Consuming a review invalidates its generation even if the
+        // cached availability check or native launch subsequently fails.
         self.advance()?;
+        if matches!(&pending.request,Request::Provider(_)){
+            if let Err(e)=self.available(){self.inventory=None;return Err(e);}
+        }
         self.inventory=None;
         self.observation_failed=false;
         let (process,catalog_stamp)=match pending.request{
@@ -298,13 +351,18 @@ impl Controller{
             Err(e)=>{self.observation_failed=true;return Err(e.into());}
         };
         if state==ConsoleState::WaitingForExit{return Ok(Completion::Pending);}
-        self.active=None;self.inventory=None;self.diagnostic=None;
-        if generation!=self.generation{return Ok(Completion::Discarded);}
+        // Completion changes which controls may be used. Invalidate
+        // queued actions from the active view, including after a selection
+        // change, before publishing any result for the new generation.
+        let same_selection=generation==self.generation;
+        self.advance()?;
+        self.active=None;self.inventory=None;
+        if !same_selection{return Ok(Completion::Discarded);}
         match state{
             ConsoleState::DiagnosticCompleted{report,remaining}=>{
                 let Some(until)=Instant::now().checked_add(remaining) else{return Ok(Completion::DiagnosticUnavailable);};
                 let Some(catalog_stamp)=catalog_stamp else{return Ok(Completion::DiagnosticUnavailable);};
-                self.diagnostic=Some(Diagnostic{generation,report,until,catalog_stamp});
+                self.diagnostic=Some(Diagnostic{generation:self.generation,report,until,catalog_stamp});
                 Ok(Completion::DiagnosticReady)
             }
             ConsoleState::DiagnosticUnavailable=>Ok(Completion::DiagnosticUnavailable),
@@ -355,6 +413,42 @@ mod controller_tests{
         c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
             fixed_fence_ready:true,catalog_stamp:Some([4;32])},prior);
         assert_eq!(c.snapshot().diagnostic,None);
+    }
+    #[test]
+    fn owned_view_keeps_exact_selection_and_never_grants_launch(){
+        let mut c=fixture();
+        c.selection=Some(Selection{
+            account:AccountId::parse("first").unwrap(),
+            executable:PathBuf::from(r"C:\fixture\claude.exe"),workspace:None,
+        });
+        c.inventory=Some(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
+            fixed_fence_ready:true,catalog_stamp:Some([3;32])});
+        let view=c.ui_snapshot();
+        assert!(view.can_prepare(Mode::AuthLogin));
+        assert!(view.can_prepare(Mode::AuthLogout));
+        assert!(!view.can_prepare(Mode::Open));
+        assert!(!view.can_prepare(Mode::ResumePicker));
+        assert!(!view.can_launch());
+        c.select(view.generation,None).unwrap();
+        assert!(matches!(c.select(view.generation,None),Err(Error::Stale)));
+        assert!(!c.ui_snapshot().can_prepare(Mode::AuthLogin));
+        assert_eq!(view.selection.as_ref().unwrap().account().as_str(),"first");
+    }
+    #[test]
+    fn owned_view_fails_closed_on_missing_catalog_stamp_or_active_wrapper(){
+        let mut c=fixture();
+        c.selection=Some(Selection{
+            account:AccountId::parse("first").unwrap(),
+            executable:PathBuf::from(r"C:\fixture\claude.exe"),workspace:None,
+        });
+        c.inventory=Some(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
+            fixed_fence_ready:true,catalog_stamp:None});
+        let mut view=c.ui_snapshot();
+        assert!(!view.can_prepare(Mode::AuthDiagnostic));
+        view.activity=Activity::ObservationUnavailable;
+        assert!(!view.can_refresh());
+        assert!(!view.can_request_recovery());
+        assert!(!view.can_launch());
     }
     #[test]
     fn expired_projection_cannot_reappear(){
