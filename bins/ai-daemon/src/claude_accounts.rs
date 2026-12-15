@@ -178,6 +178,10 @@ impl RegisteredBinding {
     pub(crate) fn session(&self) -> &SessionId {
         &self.session
     }
+    /// Logical chat from the exact scope checked on every metadata review.
+    pub(crate) fn conversation(&self)->&ai_domain::ConversationId{
+        &self.scope.conversation
+    }
     /// Active revocation uses the already pinned account, never an arbitrary
     /// requested ID. Caller has closed admission before this operation.
     pub(crate) async fn revoke<B: OsStore>(
