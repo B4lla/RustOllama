@@ -6,7 +6,7 @@
 use super::{ReadAttestation, ReadAttestor, RefWitness, read_optional, directory,
     require_local_objects, IO_BUDGET};
 use crate::credential_broker::{
-    Hash, host::{Error, contained_git::{Completed, clean_success}},
+    Access, Hash, host::{Error, contained_git::{Completed, clean_success}},
     local_process::{ContainedTask, TreeReview},
 };
 use sha2::{Digest, Sha256};
@@ -200,6 +200,10 @@ pub struct CleanupEvidence {
     pub no_pending_external_effects: bool,
 }
 pub trait CleanupAttestor {
+    fn preflight(&self, _access: &Access, _staging: Hash, _root: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn attest<'a>(&'a mut self, witness: &'a RefWitness)
         -> impl std::future::Future<Output=Result<CleanupEvidence,Error>> + 'a;
 }
@@ -236,6 +240,12 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
     }
 }
 impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
+    fn preflight(&self, access: &Access, staging: Hash, root: &Path) -> Result<(), Error> {
+        let review = self.review.as_ref().ok_or(Error::Configuration)?;
+        if review.tree.cwd != root { return Err(Error::Configuration); }
+        self.cleanup.preflight(access, staging, root)
+    }
+
     async fn attest<'a>(&'a mut self, witness: &'a RefWitness, completed: &'a Completed)
         -> Result<ReadAttestation, Error>
     {

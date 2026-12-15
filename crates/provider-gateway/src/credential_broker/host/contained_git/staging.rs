@@ -18,6 +18,7 @@ use std::{
 };
 
 pub mod graph;
+pub mod cleanup;
 
 const REF_LIMIT: u64 = 256;
 const PACKED_LIMIT: u64 = 2 * 1024 * 1024;
@@ -307,6 +308,10 @@ pub struct ReadAttestation {
     pub no_pending_external_effects: bool,
 }
 pub trait ReadAttestor {
+    fn preflight(&self, _access: &Access, _staging: Hash, _root: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn attest<'a>(&'a mut self, witness: &'a RefWitness, completed: &'a Completed)
         -> impl std::future::Future<Output = Result<ReadAttestation, Error>> + 'a;
 }
@@ -325,7 +330,8 @@ impl<A: ReadAttestor> ReadVerifier<A> {
 }
 impl<A: ReadAttestor> PostconditionVerifier for ReadVerifier<A> {
     fn preflight(&self, access: &Access, staging: Hash, root: &Path) -> Result<(), Error> {
-        self.staging.before(access, staging, root)
+        self.staging.before(access, staging, root)?;
+        self.attestor.preflight(access, staging, root)
     }
 
     async fn verify(&mut self, completed: &Completed) -> Result<Postcondition, Error> {
