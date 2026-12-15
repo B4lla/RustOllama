@@ -370,6 +370,23 @@ fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error
     let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
     Ok(ExternalReview{token})
 }
+/// Same metadata-only projection for a live foreground owner and an
+/// independently reviewed retained fence. No new journal or admission.
+#[cfg(target_os="linux")]
+fn external_profile_status(journal:&Journal,owner:&OwnerId,review:&ExternalReview)
+    ->Result<Vec<(ProfileStatus,bool)>,Error>{
+    if external_review(journal,owner)?!=*review{return Err(Error::Uncertain);}
+    let root=journal.root();
+    let raw=read_catalog(root)?;
+    let decoded=decode_catalog(root,owner,raw.as_deref())?;
+    let rows=decoded.profiles.values.iter().map(|p|{
+        let paths_available=p.check().is_ok();
+        let private_paths_ready=paths_available&&private_profile_paths(root,p).is_ok();
+        (ProfileStatus{account:p.account.clone(),paths_available},private_paths_ready)
+    }).collect();
+    if external_review(journal,owner)?!=*review{return Err(Error::Uncertain);}
+    Ok(rows)
+}
 #[cfg(target_os="linux")]
 pub struct ExternalRecovery{journal:Journal,owner:OwnerId,review:ExternalReview}
 #[cfg(target_os="linux")]
@@ -387,17 +404,7 @@ impl ExternalRecovery{
     /// Metadata-only inspection while the exact external fence is held.
     /// No Catalog::open, profile mutation, admission or release is permitted.
     pub fn profile_status(&self)->Result<Vec<(ProfileStatus,bool)>,Error>{
-        self.revalidate()?;
-        let root=self.journal.root();
-        let raw=read_catalog(root)?;
-        let decoded=decode_catalog(root,&self.owner,raw.as_deref())?;
-        let rows=decoded.profiles.values.iter().map(|p|{
-            let paths_available=p.check().is_ok();
-            let private_paths_ready=paths_available&&private_profile_paths(root,p).is_ok();
-            (ProfileStatus{account:p.account.clone(),paths_available},private_paths_ready)
-        }).collect();
-        self.revalidate()?;
-        Ok(rows)
+        external_profile_status(&self.journal,&self.owner,&self.review)
     }
     /// Trusted operator has independently checked all external processes
     /// and background sessions. A token alone is NOT evidence of absence.
@@ -632,6 +639,14 @@ impl Catalog {
         }
         self.check_private_paths(key)?;
         external_review(&self.journal,&self.owner)
+    }
+    /// Only the exact live foreground owner may inspect this fenced
+    /// catalogue. No profile mutation, authentication or release.
+    #[cfg(target_os="linux")]
+    pub(super) fn foreground_profile_status(&self,key:&AccountKey,review:&ExternalReview)
+        ->Result<Vec<(ProfileStatus,bool)>,Error>{
+        if self.diagnostic_fence(key)?!=*review{return Err(Error::Uncertain);}
+        external_profile_status(&self.journal,&self.owner,review)
     }
     /// A report supplied by a human is diagnostic, not trusted evidence.
     /// No account authentication, session admission or credential import.
