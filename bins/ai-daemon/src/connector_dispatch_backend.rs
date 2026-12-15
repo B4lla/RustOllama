@@ -5,12 +5,13 @@
 use ai_domain::RunId;
 use ai_persistence::{Instance, CatalogKey, ConnectorAccountKey, ConnectorEnvironment,
     ConnectorCallSpec, PolicyDecision, ToolAction, connector_dispatch::Classification};
-use ai_provider_gateway::credential_broker::host::Clock;
+use ai_provider_gateway::credential_broker::{CredentialRef,Dispatch,Grant,host::Clock,
+    mcp_adapter::McpOperation,supervised::{Control,StopObservation}};
 use ai_tool_broker::{Action, Scope, connectors::{Binding, Environment,
     invocation::{Outcome, Output, dispatcher::{Intent, JournalError, Permissions,
-        f01::{Backend, F01Journal, Projection, Reservation}}}}};
+        f01::{Backend, F01Journal, Projection, Reservation},mcp::Session},MAX_OUTPUT_BYTES}}};
 use std::{cell::Cell, future::Future, time::{Duration, Instant}};
-use tokio::{runtime::{Handle, Runtime}, sync::watch};
+use tokio::runtime::{Handle, Runtime};
 
 type Result<T> = std::result::Result<T, JournalError>;
 
@@ -19,15 +20,22 @@ type Result<T> = std::result::Result<T, JournalError>;
 /// Host must retain the registration/receipt until F01 closes and hands off.
 pub struct RegisteredStop {
     fingerprint: [u8;32],
+    operation: [u8;32],
+    grant: Grant,
     expires_ms: u64,
-    receiver: watch::Receiver<bool>,
+    observer: StopObservation,
 }
 impl RegisteredStop {
-    pub fn from_host(fingerprint:[u8;32],expires_ms:u64,receiver:watch::Receiver<bool>)->Result<Self>{
-        if fingerprint==[0;32]||expires_ms==0||*receiver.borrow()||receiver.has_changed().is_err(){
+    /// Only the registered MCP supervisor may supply the Control belonging
+    /// to this exact redeemed dispatch. No caller-created watch channel.
+    /// The producer must prove the association in F18's stop registry.
+    pub fn from_dispatch(op:&McpOperation,dispatch:&Dispatch,control:&Control,now:u64)->Result<Self>{
+        if !op.matches_dispatch(dispatch,now)||control.stop_requested()
+            ||control.deadline_ms()>dispatch.deadline_ms()||control.deadline_ms()<=now{
             return Err(JournalError);
         }
-        Ok(Self{fingerprint,expires_ms,receiver})
+        Ok(Self{fingerprint:op.fingerprint(),operation:op.digest(),grant:dispatch.grant(),
+            expires_ms:control.deadline_ms(),observer:control.stop_observation()})
     }
 }
 struct StopFence {
@@ -36,11 +44,13 @@ struct StopFence {
     latched: Cell<bool>,
 }
 impl StopFence {
-    fn new(r:&Reservation,registration:RegisteredStop,now:u64)->Result<Self>{
+    fn new(r:&Reservation,op:&McpOperation,registration:RegisteredStop,now:u64)->Result<Self>{
         let expires=registration.expires_ms.min(r.intent.approval_expires_ms).min(r.intent.review.deadline_ms);
         let remaining=expires.checked_sub(now).filter(|n|*n>0&&*n<=60_000).ok_or(JournalError)?;
-        if registration.fingerprint!=r.intent.review.request.fingerprint||
-            *registration.receiver.borrow()||registration.receiver.has_changed().is_err(){
+        if !op.matches_reservation(r)||registration.fingerprint!=op.fingerprint()
+            ||registration.operation!=op.digest()||registration.observer.stopped()
+            ||registration.expires_ms>registration.grant.expires_ms
+            ||registration.expires_ms>op.deadline_ms(){
             return Err(JournalError);
         }
         let until=Instant::now().checked_add(Duration::from_millis(remaining)).ok_or(JournalError)?;
@@ -48,7 +58,7 @@ impl StopFence {
     }
     fn check(&self,now:u64)->Result<()>{
         if self.latched.get()||now>=self.registration.expires_ms||Instant::now()>=self.until
-            ||*self.registration.receiver.borrow()||self.registration.receiver.has_changed().is_err(){
+            ||self.registration.observer.stopped(){
             self.latched.set(true);return Err(JournalError);
         }
         Ok(())
@@ -62,22 +72,29 @@ impl StopFence {
 pub trait Authority: Clock {
     fn permissions(&self,scope:&Scope)->Result<Permissions>;
     fn project(&mut self,intent:&Intent,binding:&Binding,now:u64)->Result<Projection>;
-    /// Consume actual authenticated approval; register exact stop authority
-    /// without starting physical I/O. F01 reserve must precede any effect.
-    fn admit(&mut self,reservation:&Reservation,now:u64)->Result<RegisteredStop>;
+    /// Resolve authenticated session and opaque credential slot, not a
+    /// model-provided name/locator. No vault material leaves the host.
+    fn mcp_identity(&mut self,reservation:&Reservation,now:u64)->Result<(Session,CredentialRef)>;
+    /// Called only AFTER the F01 transaction commits. Issue/redeem the exact
+    /// typed F18 grant and arm/register its stop source; no physical I/O yet.
+    fn admit(&mut self,reservation:&Reservation,operation:&McpOperation,now:u64)->Result<RegisteredStop>;
     /// Verify live scope, principal lease, account epoch, policy, F18 grant
     /// and credential generation. Do not use the stop flag as sole authority.
-    fn current(&self,reservation:&Reservation,now:u64)->Result<()>;
+    fn current(&self,reservation:&Reservation,operation:&McpOperation,grant:&Grant,now:u64)->Result<()>;
     fn stop(&self,reservation:&Reservation);
     /// Verify independent physical evidence and F18 durable terminal
     /// acceptance for this exact fingerprint. No synthetic evidence IDs.
-    fn terminal(&mut self,reservation:&Reservation,output:&Output,now:u64)->Result<()>;
+    fn terminal(&mut self,reservation:&Reservation,operation:&McpOperation,grant:&Grant,output:&Output,now:u64)->Result<()>;
     /// Explicit recovery of the original effect only, with independent
     /// classification. Cannot infer a success from an Ambiguous outcome.
     fn reconcile(&mut self,reservation:&Reservation,output:&Output,now:u64)->Result<Classification>;
-    fn delivery(&self,reservation:&Reservation,output:&Output,now:u64)->Result<()>;
+    fn delivery(&self,reservation:&Reservation,operation:&McpOperation,grant:&Grant,output:&Output,now:u64)->Result<()>;
 }
-struct Flight { reservation:Reservation, stop:StopFence }
+struct Flight { reservation:Reservation, operation:McpOperation, stop:Option<StopFence> }
+impl Flight {
+    fn stop_fence(&self)->Result<&StopFence>{self.stop.as_ref().ok_or(JournalError)}
+    fn grant(&self)->Result<Grant>{Ok(self.stop_fence()?.registration.grant)}
+}
 struct Completed { flight:Flight, audit:Output }
 
 pub struct DaemonBackend<'a,A:Authority> {
@@ -142,11 +159,12 @@ impl<'a,A:Authority> DaemonBackend<'a,A>{
     fn check_flight(&self,f:&Flight,floor:u64)->Result<u64>{
         let now=self.clock(floor)?;
         if now>=Self::deadline(&f.reservation){return Err(JournalError);}
-        f.stop.check(now)?;
-        self.authority.current(&f.reservation,now)?;
+        let stop=f.stop_fence()?;
+        stop.check(now)?;
+        self.authority.current(&f.reservation,&f.operation,&stop.registration.grant,now)?;
         let after=self.clock(now)?;
         if after>=Self::deadline(&f.reservation){return Err(JournalError);}
-        f.stop.check(after)?;Ok(after)
+        stop.check(after)?;Ok(after)
     }
     fn flight(&self,r:&Reservation)->Result<&Flight>{
         self.active.as_ref().filter(|f|&f.reservation==r).ok_or(JournalError)
@@ -204,17 +222,24 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
         self.completed=None;
         let now=self.clock(r.dispatch_ms)?;
         self.verify_projection(&r.intent,&r.live.binding,&r.live,now)?;
-        let admitted=self.clock(now)?;
-        let registration=self.authority.admit(r,admitted)?;
-        let stop=match StopFence::new(r,registration,admitted){
-            Ok(stop)=>stop,Err(e)=>{self.authority.stop(r);return Err(e);}
-        };
-        // Retain stop authority even when SQLite commit status is uncertain.
-        self.active=Some(Flight{reservation:r.clone(),stop});
+        let identity_at=self.clock(now)?;
+        let (session,credential)=self.authority.mcp_identity(r,identity_at)?;
+        let at=self.clock(identity_at)?;
+        let operation=McpOperation::new(r,&session,&credential,at,MAX_OUTPUT_BYTES as u64)
+            .map_err(|_|JournalError)?;
+        // Retain the exact declaration before the write, but do NOT mint a
+        // grant or arm a supervisor until the F01 transaction succeeds.
+        self.active=Some(Flight{reservation:r.clone(),operation:operation.clone(),stop:None});
         let result=(||{
-            self.check_flight(self.flight(r)?,admitted)?;
             self.db(self.instance.reserve_authenticated_connector_dispatch(self.uid,r,args))?;
-            self.active(r,r.dispatch_ms)
+            let admitted=self.clock(at)?;
+            self.db(self.instance.authoritative_connector_dispatch_active(self.uid,r,admitted))?;
+            let fresh=self.clock(admitted)?;
+            let registration=self.authority.admit(r,&operation,fresh)?;
+            let checked=self.clock(fresh)?;
+            let stop=StopFence::new(r,&operation,registration,checked)?;
+            self.active.as_mut().ok_or(JournalError)?.stop=Some(stop);
+            self.active(r,checked)
         })();
         if result.is_err(){self.authority.stop(r);}
         result
@@ -237,7 +262,8 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
     fn terminal(&mut self,r:&Reservation,o:&Output,now:u64)->Result<()>{
         self.active(r,now)?;
         let at=self.check_flight(self.flight(r)?,now)?;
-        self.authority.terminal(r,o,at)?;
+        let (operation,grant)={let f=self.flight(r)?;(f.operation.clone(),f.grant()?)};
+        self.authority.terminal(r,&operation,&grant,o,at)?;
         let checked=self.check_flight(self.flight(r)?,at)?;
         self.db(self.instance.authoritative_connector_dispatch_terminal(self.uid,r,o,checked))?;
         // DB terminal is irrevocable. Late stop suppresses egress rather
@@ -267,7 +293,7 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
         let at=self.check_flight(&done.flight,now)?;
         self.db(self.instance.authoritative_connector_dispatch_delivery(self.uid,&done.flight.reservation,&done.audit,at))?;
         let after=self.check_flight(&done.flight,at)?;
-        self.authority.delivery(&done.flight.reservation,&done.audit,after)?;
+        self.authority.delivery(&done.flight.reservation,&done.flight.operation,&done.flight.grant()?,&done.audit,after)?;
         self.check_flight(&done.flight,after)?;Ok(())
     }
 }
@@ -278,27 +304,5 @@ impl<A:Authority> Drop for DaemonBackend<'_,A>{
     }
 }
 
-#[cfg(test)]
-mod tests{
-    use super::*;
-    #[test]
-    fn registration_rejects_closed_or_requested_signal(){
-        let (sender,receiver)=watch::channel(false);
-        assert!(RegisteredStop::from_host([0;32],100,receiver.clone()).is_err());
-        assert!(RegisteredStop::from_host([1;32],100,receiver.clone()).is_ok());
-        sender.send_replace(true);
-        assert!(RegisteredStop::from_host([1;32],100,receiver).is_err());
-        let (sender,receiver)=watch::channel(false);
-        drop(sender);
-        assert!(RegisteredStop::from_host([1;32],100,receiver).is_err());
-    }
-    #[test]
-    fn stop_latches_even_if_sender_resets(){
-        let (sender,receiver)=watch::channel(false);
-        let stop=StopFence{registration:RegisteredStop{fingerprint:[1;32],expires_ms:100,receiver},
-            until:Instant::now()+Duration::from_secs(10),latched:Cell::new(false)};
-        assert!(stop.check(1).is_ok());
-        sender.send_replace(true);assert!(stop.check(2).is_err());
-        sender.send_replace(false);assert!(stop.check(3).is_err());
-    }
-}
+// StopObservation regression lives in F18 supervised.rs so tests use the
+// actual private StopSource rather than manufacturing a daemon watch channel.

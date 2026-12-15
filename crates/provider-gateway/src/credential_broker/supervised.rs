@@ -68,7 +68,27 @@ pub struct Control {
     deadline: std::time::Instant,
     receiver: watch::Receiver<bool>,
 }
+/// Read-only observation of the original F18 stop source, including its
+/// monotonic deadline. Cannot issue, reset or extend a stop signal.
+#[cfg(feature = "connector-mcp")]
+pub struct StopObservation {
+    deadline_ms: u64,
+    deadline: std::time::Instant,
+    receiver: watch::Receiver<bool>,
+}
+#[cfg(feature = "connector-mcp")]
+impl StopObservation {
+    pub fn deadline_ms(&self)->u64 { self.deadline_ms }
+    pub fn stopped(&self)->bool {
+        *self.receiver.borrow() || self.receiver.has_changed().is_err()
+            || std::time::Instant::now() >= self.deadline
+    }
+}
 impl Control {
+    #[cfg(feature = "connector-mcp")]
+    pub fn stop_observation(&self)->StopObservation {
+        StopObservation{deadline_ms:self.deadline_ms,deadline:self.deadline,receiver:self.receiver.clone()}
+    }
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
@@ -265,6 +285,19 @@ impl Flight {
 mod tests {
     use super::*;
     use std::{future, time::Duration};
+
+    #[cfg(feature = "connector-mcp")]
+    #[test]
+    fn mcp_observation_tracks_original_stop_and_channel_close() {
+        let (source,control)=StopSource::pair(10,60_010);
+        let observer=control.stop_observation();
+        assert_eq!(observer.deadline_ms(),60_010);
+        assert!(!observer.stopped());
+        source.request();assert!(observer.stopped());
+        let (source,control)=StopSource::pair(10,60_010);
+        let observer=control.stop_observation();
+        drop(source);assert!(observer.stopped());
+    }
 
     #[tokio::test]
     async fn deadline_wakes_without_maintenance() {

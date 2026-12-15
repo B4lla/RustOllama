@@ -4,7 +4,7 @@
 //! Only authenticated principal-local code may supply these metadata objects.
 //! Generic connector execution/completion is deliberately unavailable for MCP
 //! until a specialized, correlated supervisor and custody path are installed.
-use super::{Access, AccountKey, CredentialRef, Error, Hash, Job, Limits, Node, Operation, Service,
+use super::{Access, AccountKey, CredentialRef, Dispatch, Error, Hash, Job, Limits, Node, Operation, Service,
     connector_adapter::ConnectorOperation};
 use ai_tool_broker::{Action, connectors::invocation::{MAX_OUTPUT_BYTES,
     dispatcher::{f01::Reservation, mcp::{Call, Session}}}};
@@ -121,6 +121,12 @@ impl McpOperation {
             &&a.limits.effect_ms>0&&a.limits.effect_ms<=MAX_TTL_MS
             &&a.limits.max_result_bytes>0&&a.limits.max_result_bytes<=self.max_output_bytes
             &&matches!(&a.operation,Operation::Connector(op) if op.mcp()==Some(self))
+    }
+    /// Correlate a real redeemed F18 dispatch; this is not itself a launch.
+    pub fn matches_dispatch(&self,d:&Dispatch,now:u64)->bool{
+        self.valid_access(d.access(),now)&&d.grant().audience==d.access().node
+            &&now<d.deadline_ms()&&d.deadline_ms()<=self.deadline_ms
+            &&d.deadline_ms()<=d.grant().expires_ms
     }
     /// Check the exact authorized F10 Call before a future specialized
     /// supervisor sends it. Does NOT create a launch ticket or grant.
