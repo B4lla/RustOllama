@@ -588,3 +588,5 @@ PR #32: inventario concurrente en product owner retenido y navegación GUI hacia
 PR #32: restauración fría de Codex sobre checkpoint/anchor ya protegido, sucesor F01 de predecesor completado, reserva y bootstrap con NativeLink conservado, resume y lectura paginada de historial con verificación independiente antes de publicar runtime. Pendiente reconstrucción de reviews/autoridad real y composición ejecutable/GUI. Sin ejecución ni validación.
 
 PR #32: supervisor foreground de turno Codex admitido con gate F18 durante review, inventario concurrente, ACK pendiente tras terminal, publicación explícita y parada exacta conservando errores y hold. Pendiente arranque ejecutable, checkpoint físico y supervisor de demás modos/Claude/Windows. Sin ejecución ni validación.
+
+PR #32: composición ProductClaude del owner/Revocation exactos, supervisor guarded con mantenimiento F18 e inventario compartido, revocación UI antes de drain y cierre quiescente. Pendiente AtomicLauncher/NativeUi/observaciones oficiales y activación GUI/Windows. Sin ejecución ni validación.

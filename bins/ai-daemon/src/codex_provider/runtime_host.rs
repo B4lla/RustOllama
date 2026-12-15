@@ -579,7 +579,7 @@ impl<'a> HostedRuntime<'a> {
     pub async fn drive_active_terminal_guarded<A: Authority,S:AnchorStore>(
         &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&mut Decoder,
         terminal:&mut crate::provider_auth_launcher::Terminal,mut clock:impl FnMut()->u64,
-        mut gate:impl AsyncFnMut()->Result<(),HostError>,
+        mut gate:impl std::ops::AsyncFnMut()->Result<(),HostError>,
     )->Result<ActiveTick,HostError>{
         if let Err(e)=gate().await{self.seal();return Err(e);}
         let mut observed=self.observe_active(db,run,decoder,&mut clock).await?;
@@ -708,7 +708,7 @@ impl<'a> HostedRuntime<'a> {
     pub async fn finish_terminal_guarded<A:Authority,S:AnchorStore>(
         &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
         store_text:bool,terminal:&mut crate::provider_auth_launcher::Terminal,
-        mut clock:impl FnMut()->u64,mut gate:impl AsyncFnMut()->Result<(),HostError>,
+        mut clock:impl FnMut()->u64,mut gate:impl std::ops::AsyncFnMut()->Result<(),HostError>,
     )->Result<Option<ImportedHistory>,HostError>{
         if let Err(e)=gate().await{self.seal();return Err(e);}
         let uid=linux::local_uid()?;
@@ -738,10 +738,9 @@ impl<'a> HostedRuntime<'a> {
         }
         let remaining=plan.expires_ms().checked_sub(clock()).ok_or(Error::Binding)?;
         if remaining==0{return Err(Error::Binding.into());}
-        if !terminal.challenge(&description,Duration::from_millis(remaining.min(30_000))).await.unwrap_or(false){
-            return Ok(None);
-        }
+        let approved=terminal.challenge(&description,Duration::from_millis(remaining.min(30_000))).await.unwrap_or(false);
         if let Err(e)=gate().await{self.seal();return Err(e);}
+        if !approved{return Ok(None);}
         let reviewed=clock();
         if reviewed>=plan.expires_ms()||db.model_run_sequence(uid,&self.expected.session,&self.expected.run).await
             .map_err(Error::from)?!=Some(seq){return Err(Error::Binding.into());}

@@ -14,6 +14,9 @@ use std::{path::Path, sync::Arc};
 
 pub type Broker = host::Service<LeasedStore<LinuxStore>>;
 
+#[cfg(feature="claude-native-linux-lab")]
+pub mod claude;
+
 #[derive(Debug)]
 pub enum Error {
     Store(StoreError),
@@ -1081,19 +1084,32 @@ pub struct CredentialInventory{
 }
 impl CredentialInventory{
     pub async fn serve_once(&self,owner:&ProductCredentials)->Result<bool,ai_ipc::control::ControlError>{
-        use ai_ipc::control::ControlError;
         if !Arc::ptr_eq(&self.instance,&owner.instance){return Err(ControlError::Identity);}
+        self.serve_summary(owner.summary()).await
+    }
+    #[cfg(feature="claude-native-linux-lab")]
+    pub async fn serve_shared_once(&self,owner:&SharedProductCredentials)->Result<bool,ControlError>{
+        if !Arc::ptr_eq(&self.instance,&owner.instance){return Err(ControlError::Identity);}
+        let summary={
+            let broker=owner.credentials.try_lock().map_err(|_|ControlError::Unavailable)?;
+            Summary{recovery_required:false,available:broker.available(),dispatch_held:Some(broker.dispatch_held())}
+        };
+        // Do not hold the shared broker during read-only SQLite or peer I/O.
+        self.serve_summary(summary).await
+    }
+    async fn serve_summary(&self,summary:Summary)->Result<bool,ControlError>{
         let peer=match tokio::time::timeout(std::time::Duration::from_millis(5),self.listener.accept()).await{
             Err(_)=>return Ok(false),Ok(Err(e))=>return Err(e),Ok(Ok(peer))=>peer,
         };
         match tokio::time::timeout(std::time::Duration::from_millis(100),
-            linux::product_credentials_session(peer,|uid,request|inventory_reply(owner,uid,request))).await{
+            linux::product_credentials_session(peer,|uid,request|inventory_reply(&self.instance,summary,uid,request))).await{
             Err(_)=>Ok(false),Ok(Err(e))=>Err(e),Ok(Ok(()))=>Ok(true),
         }
     }
 }
 async fn inventory_reply(
-    owner: &ProductCredentials,
+    db: &Instance,
+    summary: Summary,
     uid: u32,
     request: wire::Request,
 ) -> wire::Reply {
@@ -1106,7 +1122,6 @@ async fn inventory_reply(
     if linux::local_uid().ok() != Some(uid) {
         return reply;
     }
-    let summary = owner.summary();
     let state = if summary.recovery_required {
         wire::State::Recovery
     } else if summary.available {
@@ -1123,8 +1138,8 @@ async fn inventory_reply(
                 epoch: request.after_epoch,
             });
             let page = if op == wire::Operation::CurrentAccounts {
-                owner.current_accounts((!request.after_id.is_empty()).then_some(request.after_id.as_str()), wire::PAGE_LIMIT).await
-            } else {owner.accounts(cursor.as_ref(), wire::PAGE_LIMIT).await};
+                db.list_current_provider_accounts(uid,None,(!request.after_id.is_empty()).then_some(request.after_id.as_str()),wire::PAGE_LIMIT).await
+            } else {db.list_provider_accounts(uid,cursor.as_ref(),wire::PAGE_LIMIT).await};
             let Ok(page) = page else {
                 return reply;
             };
@@ -1190,7 +1205,7 @@ async fn serve_inventory(
                                 biased;
                                 _=signals.wait()=>true,
                                 _=tokio::time::sleep_until(next)=>false,
-                                _=linux::product_credentials_session(peer,|uid,request|inventory_reply(owner,uid,request))=>false,
+                                _=linux::product_credentials_session(peer,|uid,request|inventory_reply(&owner.instance,owner.summary(),uid,request))=>false,
                             };
                             if stopped{break;}
                         }

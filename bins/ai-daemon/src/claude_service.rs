@@ -469,6 +469,10 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
     pub fn lifecycle_view(&self) -> LifecycleView {
         self.inner.lifecycle_view()
     }
+    #[cfg(all(feature="linux-product-credentials",feature="claude-native-linux-lab"))]
+    pub(crate) fn same_product(&self,instance:&Arc<Instance>,credentials:&SharedCredentials<V>)->bool{
+        Arc::ptr_eq(&self.inner.instance,instance)&&Arc::ptr_eq(&self.credentials,credentials)
+    }
     pub(crate) fn logical_session(&self) -> &SessionId {
         self.binding.session()
     }

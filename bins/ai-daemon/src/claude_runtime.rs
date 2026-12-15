@@ -268,6 +268,11 @@ pub struct HostedClaude<
 impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission, V: OsStore>
     HostedClaude<P, A, B, C, V>
 {
+    #[cfg(all(feature="linux-product-credentials",feature="claude-native-linux-lab"))]
+    pub(crate) fn same_product(&self,instance:&std::sync::Arc<ai_persistence::Instance>,
+        credentials:&crate::claude_service::SharedCredentials<V>)->bool{
+        self.owner.same_product(instance,credentials)
+    }
     pub fn new(
         mut owner: RegisteredService<P, A, B, C, V>,
         revision: u64,
@@ -473,6 +478,20 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
         terminal: &mut crate::provider_auth_launcher::Terminal,
         stop: impl Future<Output = ()>,
     ) -> Result<(), RunFailure> {
+        self.run_until_terminal_guarded(source,terminal,stop,async ||Ok(()),||{}).await
+    }
+    /// A product owner services its shared broker and optional inventory
+    /// between native cycles. The shutdown callback revokes the exact
+    /// physical UI principal before drain; no native tick is cancelled.
+    #[cfg(feature = "canonical-provider-host")]
+    pub async fn run_until_terminal_guarded(
+        &mut self,
+        source:&mut impl claude_observations::Observer,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        stop:impl Future<Output=()>,
+        mut gate:impl std::ops::AsyncFnMut()->Result<(),Error>,
+        before_drain:impl FnOnce(),
+    )->Result<(),RunFailure>{
         tokio::pin!(stop);
         let mut ticks = tokio::time::interval(Duration::from_millis(20));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -483,6 +502,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                 _ = &mut stop => break None,
                 _ = ticks.tick() => {}
             }
+            if let Err(e)=gate().await{break Some(e);}
             if let Err(e) = self.drive_cycle(Some(&mut *source), 20).await {
                 break Some(e);
             }
@@ -516,12 +536,14 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                         // Do not publish a new observation while a review is
                         // active. Its old snapshot remains bounded by its TTL.
                         // tick fences changed lifecycle/attempt before serving.
+                        if let Err(e)=gate().await{break 'service Some(e);}
                         if let Err(e) = self.tick().await {break 'service Some(e);}
                         if let Err(e) = self.serve_one(20).await {break 'service Some(e);}
                     }
                 }
             };
             // Fresh custody check after the local reply and before any effect.
+            if let Err(e)=gate().await{break Some(e);}
             if let Err(e) = self.tick().await {break Some(e);}
             if self.pending() != Some(&intent) {continue;}
             let at = match self.owner.runtime_now() {
@@ -536,6 +558,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
                 Err(e) => break Some(e),
             }
         };
+        before_drain();
         let cleanup = self.drain().await.err();
         if cause.is_some() || cleanup.is_some() {
             Err(RunFailure {cause, cleanup})
