@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, watch};
 
 pub mod codex_accounts;
 pub mod codex_supervisor;
+#[cfg(any(target_os = "linux", windows))]
+pub mod codex_runner;
 mod registered;
 pub use registered::{RegisteredCollector, RegisteredRun};
 

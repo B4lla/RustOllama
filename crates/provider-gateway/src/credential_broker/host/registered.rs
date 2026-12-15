@@ -37,6 +37,7 @@ pub struct RegisteredRun<B, S> {
     ticket: supervised::Ticket,
     supervisor: S,
     terminal: Option<supervised::Observation>,
+    native_host: Option<native_adapter::HostObservation>,
     collection_failed: bool,
     registry: StopRegistry,
 }
@@ -106,7 +107,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         (ticket, registry, stop): (supervised::Ticket, StopRegistry, StopOnDrop),
     ) -> Self {
         Self {
-            stop, service, dispatch, ticket, supervisor, terminal: None,
+            stop, service, dispatch, ticket, supervisor, terminal: None, native_host: None,
             collection_failed: false, registry,
         }
     }
@@ -248,6 +249,19 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<(Live, native_adapter::HostObservation), Error>>,
     {
+        self.collect_native_inner(clock, &mut ClosureObserver(&mut observe)).await
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub async fn collect_native_observed<O: super::codex_runner::Observer>(
+        &mut self, clock: &impl Clock, observer: &mut O,
+    ) -> Result<(), Error> {
+        self.collect_native_inner(clock, &mut DriverObserver(observer)).await
+    }
+
+    async fn collect_native_inner<O: NativeObservation>(
+        &mut self, clock: &impl Clock, observer: &mut O,
+    ) -> Result<(), Error> {
         if self.collection_failed || self.terminal.is_some()
             || self.ticket.kind() != supervised::Kind::Native
         {
@@ -257,7 +271,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         loop {
             self.collection_failed = true;
             let (live, host) = tokio::time::timeout(
-                Duration::from_secs(1), observe(),
+                Duration::from_secs(1), observer.observe(),
             ).await.map_err(|_| Error::Recovery)??;
             self.collection_failed = false;
             self.review_native_checkpoint(clock, &live, &host).await?;
@@ -273,10 +287,11 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
                     // Recheck the host after observing the terminal, before
                     // storing it for finish. A late terminal cannot undo a fence.
                     let (live, host) = tokio::time::timeout(
-                        Duration::from_secs(1), observe(),
+                        Duration::from_secs(1), observer.observe(),
                     ).await.map_err(|_| Error::Recovery)??;
                     self.collection_failed = false;
                     self.review_native_checkpoint(clock, &live, &host).await?;
+                    self.native_host = Some(host);
                     self.terminal = Some(terminal);
                     stop.0 = None;
                     return Ok(());
@@ -317,8 +332,23 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         live: &Live,
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
+        self.finish_inner(clock, live, None, evidence).await
+    }
+
+    /// Final independently authenticated observation, reviewed under the
+    /// same central lock that consumes the terminal and durable completion.
+    pub async fn finish_native(self, clock: &impl Clock, live: &Live,
+        host: &native_adapter::HostObservation, evidence: EvidenceId,
+    ) -> Result<remote_result::PendingReceipt, Error> {
+        if self.ticket.kind() != supervised::Kind::Native { return Err(Error::Recovery); }
+        self.finish_inner(clock, live, Some(host), evidence).await
+    }
+
+    async fn finish_inner(self, clock: &impl Clock, live: &Live,
+        final_host: Option<&native_adapter::HostObservation>, evidence: EvidenceId,
+    ) -> Result<remote_result::PendingReceipt, Error> {
         let Self { mut stop, service, dispatch, ticket, supervisor: _supervisor,
-            terminal, collection_failed, registry } = self;
+            terminal, native_host, collection_failed, registry } = self;
         let mut authority = service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
         let grant = dispatch.grant();
@@ -331,6 +361,23 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
                 return Err(Error::Recovery);
             }
         };
+        if ticket.kind() == supervised::Kind::Native {
+            let reviewed = async {
+                let proof = final_host.or(native_host.as_ref()).ok_or(Error::Recovery)?;
+                authority.verify().await?;
+                let after = Self::sample(&mut authority, clock)?;
+                if after < now { return Err(Error::Clock); }
+                authority.admit(after, dispatch.access())?;
+                authority.broker.review_native_flight(after, &dispatch, live, &ticket, proof)?;
+                Ok::<u64, Error>(after)
+            }.await;
+            if let Err(error) = reviewed {
+                let time = Self::sample(&mut authority, clock)?.max(now);
+                if authority.interrupt(time, &grant).await.is_err() { authority.fail_closed(); }
+                return Err(error);
+            }
+        }
+        let now = Self::sample(&mut authority, clock)?;
         let (tokens, zero_additional_cost) = match &event.terminal {
             supervised::Terminal::Native(terminal) => (terminal.tokens, terminal.zero_additional_cost),
             _ => (None, false),
@@ -347,5 +394,27 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         }
         stop.0 = None;
         Ok(receipt)
+    }
+}
+
+trait NativeObservation {
+    fn observe(&mut self) -> impl std::future::Future<
+        Output = Result<(Live, native_adapter::HostObservation), Error>> + '_;
+}
+struct ClosureObserver<'a, F>(&'a mut F);
+impl<F, Fut> NativeObservation for ClosureObserver<'_, F>
+where F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(Live, native_adapter::HostObservation), Error>>,
+{
+    async fn observe(&mut self) -> Result<(Live, native_adapter::HostObservation), Error> {
+        (self.0)().await
+    }
+}
+#[cfg(any(target_os = "linux", windows))]
+struct DriverObserver<'a, O>(&'a mut O);
+#[cfg(any(target_os = "linux", windows))]
+impl<O: super::codex_runner::Observer> NativeObservation for DriverObserver<'_, O> {
+    async fn observe(&mut self) -> Result<(Live, native_adapter::HostObservation), Error> {
+        self.0.observe().await
     }
 }

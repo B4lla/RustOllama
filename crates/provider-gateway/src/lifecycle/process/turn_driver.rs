@@ -121,8 +121,8 @@ pub trait Host: startup::Host {
     fn persist_event(&mut self, evidence: EvidenceId) -> Result<(), WireError>;
     /// Return a decision only from the actual local policy/explicit user
     /// approval. None fails closed; no automatic acceptance.
-    fn approval(&mut self, challenge: &Challenge, now: u64)
-        -> impl std::future::Future<Output = Result<ApprovalAnswer, Error>> + '_;
+    fn approval<'a>(&'a mut self, challenge: &'a Challenge, now: u64)
+        -> impl std::future::Future<Output = Result<ApprovalAnswer, Error>> + 'a;
     fn completion(&mut self, segment: &Segment, lease: &Lease, outcome: codex::Outcome,
         usage: Option<&TokenSnapshot>, now: u64) -> Result<CompletionReview, Error>;
     fn review_exit(&mut self, scope: &process::ExitScope, direct: process::DirectExit,
@@ -217,8 +217,9 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
             let now = clock.now_ms()?;
             let budget = challenge.expires_ms().min(active.lease().deadline_ms)
                 .checked_sub(now).filter(|n| *n > 0).ok_or(Error::Review)?;
-            let answer = tokio::time::timeout(std::time::Duration::from_millis(budget),
-                host.approval(&challenge, now)).await.map_err(|_| Error::Review)??;
+            let answer = active.wait_brokered(tokio::time::timeout(
+                std::time::Duration::from_millis(budget), host.approval(&challenge, now)))
+                .await?.map_err(|_| Error::Review)??;
             active.answer_approval(&challenge, answer.decision, &answer.policy, answer.grant,
                 decoder, timeout, || stamp(clock)).await?;
             continue;

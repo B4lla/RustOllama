@@ -134,6 +134,17 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     }
     pub fn history_ready(&self) -> bool { self.transport.as_ref().is_some_and(Transport::history_ready) }
 
+    /// User approval waits must be cancellable by the actual broker stop
+    /// signal as well as by the application timeout.
+    pub(crate) async fn wait_brokered<F: std::future::Future>(&mut self, future: F)
+        -> Result<F::Output, Error> {
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        match &mut process.broker_permit {
+            Some(permit) => permit.observe(future).await.map_err(|_| Error::State),
+            None => Err(Error::State),
+        }
+    }
+
     pub fn approval(&self) -> Option<&Challenge> { self.transport.as_ref()?.approval() }
     pub fn telemetry(&self) -> Option<&crate::telemetry::Ledger> { self.transport.as_ref().map(Transport::telemetry) }
     pub fn quota(&self, now: u64) -> Option<&wire_v2::quota::Snapshot> { self.transport.as_ref()?.codex_quota(now) }
