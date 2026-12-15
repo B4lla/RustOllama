@@ -146,6 +146,13 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.mapping_input_token(){
+            let handled=match key{
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.mapping_key(token,Key::Paste(&text))),
+                _=>self.model.mapping_key(token,key),
+            };
+            if handled{cx.stop_propagation();cx.notify();}return;
+        }
         if let Some(token)=self.model.git_commit_token(){
             let handled=match key{
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.git_commit_key(token,Key::Paste(&text))),
@@ -1009,6 +1016,11 @@ impl Render for Shell {
             .children(self.model.offline_markdown_blocks().iter().map(|block|markdown_block(block,palette,None)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
+            .children(self.model.mapping_input_token().is_some().then(||div().id("mapping-draft-input").track_focus(&self.editor_focus)
+                .tab_index(0).p(px(SPACE_SMALL)).bg(rgb(palette.control))
+                .child(locale.text(Text::OfflineMappingInput)).child(self.model.mapping_input())
+                .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                .on_key_down(cx.listener(Self::editor_key))))
             .children((!self.model.git_capture_active() && !self.model.workspace_active() && !manual_pty_visible).then_some(toolbar))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
