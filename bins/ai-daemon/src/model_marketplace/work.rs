@@ -100,11 +100,12 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
     library.recheck(instance,host).await?;
     if !host.quiescent(library.uid,&library.owner,library.snapshot.binding)||cancelled(){return Err(Error::Denied);}
     let now=clock.observe(host,scope,effective.revision).filter(|n|*n<review_deadline).ok_or(Error::Expired)?;
+    let approval_deadline=review_deadline.min(approval.expires_ms());
     let auth=effective.policy.authorize(&req,Some(approval),now).map_err(|_|Error::Denied)?;
-    if !auth.matches(&req,now){return Err(Error::Denied);}
-    let result=async{
+    if !auth.matches(&req,now)||now>=approval_deadline{return Err(Error::Denied);}
+    let result:Result<Step>=async{
         let mut session=review.claim(&mut library.store,spec,budget,quota,fingerprint,now,true,
-            ||cancelled()||clock.observe(host,scope,effective.revision).is_none_or(|t|t>=review_deadline||!auth.matches(&req,t)))?;
+            ||cancelled()||clock.observe(host,scope,effective.revision).is_none_or(|t|t>=approval_deadline))?;
         let now=clock.observe(host,scope,effective.revision).ok_or(Error::Expired)?;
         // Cancelled resumption can require a retry delay. Do not sleep
         // while holding the library lock or silently reset the retry gate.
