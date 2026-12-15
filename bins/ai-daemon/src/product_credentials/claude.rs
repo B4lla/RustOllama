@@ -299,6 +299,12 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
             return Err((owner,revocation));
         }
         self.ui_revoked=true;
+        // A close request before supervision must still close admission.
+        // Never silently release a live worker or pretend drain occurred.
+        if !self.host.stopping()&&self.host.stop_admission().is_err(){
+            let Self{host,revocation,..}=self;
+            return Err((host.into_owner(),revocation));
+        }
         let Self{host,revocation,..}=self;
         match host.close().await{
             Ok(())=>Ok(()),Err(owner)=>Err((owner,revocation)),
