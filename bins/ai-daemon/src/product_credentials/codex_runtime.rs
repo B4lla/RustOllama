@@ -19,14 +19,17 @@ fn clock() -> u64 {
 
 pub struct ProductReserved {
     inner: admission::Reserved,
+    account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub struct ProductStarting {
     inner: admission::Starting,
+    account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub struct ProductReady {
     inner: admission::Ready,
+    account: pg::AccountKey,
     instance: Arc<Instance>,
 }
 pub enum AttachFailure {
@@ -106,9 +109,10 @@ impl ProductCredentials {
             let registry = Registry::open(db.as_ref()).await.map_err(|_| E::Review)?;
             registry.review_existing(&journal.journal, &mut journal.anchor, &request.selection,
                 &request.account, clock()).await.map_err(|_| E::Review)?;
+            let account = request.selection.snapshot.key.clone();
             let inner = admission::create_and_reserve(db, uid, broker, pool, book, &mut journal.journal,
                 &mut journal.anchor, authority, request, correlation, clock).await?;
-            Ok(ProductReserved { inner, instance: Arc::clone(db) })
+            Ok(ProductReserved { inner, account, instance: Arc::clone(db) })
         }.await;
         // A failed post-check leaves a durable reservation, not a live child.
         let checked = self.check_codex_anchored(journal).await.map_err(|_| E::Review);
@@ -128,12 +132,11 @@ impl ProductCredentials {
         canonical_auth::check_native_broker(broker, key, now).await.map_err(|_| provider::Error::Binding)
     }
 
-    async fn check_process_owner(&mut self, instance: &Arc<Instance>, journal: &mut ProductCodexJournal)
+    async fn check_process_owner(&mut self, instance: &Arc<Instance>, journal: &mut ProductCodexJournal, account: &pg::AccountKey)
         -> Result<(), admission::Error> {
         if !Arc::ptr_eq(&self.instance, instance) { return Err(admission::Error::Review); }
         self.check_codex_anchored(journal).await.map_err(|_| admission::Error::Review)?;
-        self.maintain_once().await.map_err(|_| admission::Error::Review)?;
-        self.ready_parts().map_err(|_| admission::Error::Review)?;
+        self.native_gate(instance, account).await.map_err(|_| admission::Error::Review)?;
         Ok(())
     }
 }
@@ -150,10 +153,10 @@ impl ProductReserved {
         pool: &mut Pool, prepared: process::Prepared, review: process::LaunchReview,
         authority: &mut impl process::admission::Authority, group: process::cgroup::Group,
     ) -> Result<ProductStarting, admission::Error> {
-        owner.check_process_owner(&self.instance, journal).await?;
+        owner.check_process_owner(&self.instance, journal, &self.account).await?;
         let inner = self.inner.launch(pool, prepared, review, &journal.journal,
             &mut journal.anchor, authority, group, clock)?;
-        Ok(ProductStarting { inner, instance: self.instance })
+        Ok(ProductStarting { inner, account: self.account, instance: self.instance })
     }
 }
 impl ProductStarting {
@@ -164,15 +167,15 @@ impl ProductStarting {
         decoder: &mut wire_v2::startup::Decoder, host: &mut impl wire_v2::startup::Host,
         observation: pg::lifecycle::Observation, timeout_ms: u64,
     ) -> Result<(), admission::Error> {
-        owner.check_process_owner(&self.instance, journal).await?;
+        owner.check_process_owner(&self.instance, journal, &self.account).await?;
         let result = self.inner.bootstrap(pool, &journal.journal, &mut journal.anchor,
             authority, review, connection, decoder, host, observation, timeout_ms, clock).await;
-        let checked = owner.check_process_owner(&self.instance, journal).await;
+        let checked = owner.check_process_owner(&self.instance, journal, &self.account).await;
         if result.is_err() || checked.is_err() { let _ = owner.suspend().await; }
         result.and(checked)
     }
     pub fn take_ready(&mut self) -> Option<ProductReady> {
-        Some(ProductReady { inner: self.inner.take_ready()?, instance: Arc::clone(&self.instance) })
+        Some(ProductReady { inner: self.inner.take_ready()?, account: self.account.clone(), instance: Arc::clone(&self.instance) })
     }
     pub fn into_retirement(self) -> Option<RetiringProcess> { self.inner.into_retirement() }
 }
@@ -182,7 +185,7 @@ impl ProductReady {
         self, owner: &mut ProductCredentials, journal: &'a mut ProductCodexJournal,
         pool: &'a mut Pool, book: &'a mut Book, authority: &'a mut A, frame_limit: usize,
     ) -> Result<ProductActive<'a, A>, AttachFailure> {
-        if owner.check_process_owner(&self.instance, journal).await.is_err() {
+        if owner.check_process_owner(&self.instance, journal, &self.account).await.is_err() {
             return Err(AttachFailure::Denied(self));
         }
         let Ok(now) = SystemClock.now_ms() else { return Err(AttachFailure::Denied(self)); };
