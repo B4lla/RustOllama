@@ -17,11 +17,11 @@ pub(crate) struct Config{
     installation:String,witness:String,vault:String,profile:String,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Operation{Create,Login,Logout,Open,Resume,Diagnose,Forget,ReviewRelease,Inventory}
+pub(crate) enum Operation{Create,Login,Logout,Open,Resume,Diagnose,Forget,ReviewRelease,Inventory,RevokeLocal,ReconcileLocalRevoke}
 impl Operation{
     pub(crate) fn from_code(code:u8)->Option<Self>{
         Some(match code{1=>Self::Create,2=>Self::Login,3=>Self::Logout,4=>Self::Open,
-            5=>Self::Resume,6=>Self::Diagnose,7=>Self::Forget,8=>Self::ReviewRelease,9=>Self::Inventory,_=>return None})
+            5=>Self::Resume,6=>Self::Diagnose,7=>Self::Forget,8=>Self::ReviewRelease,9=>Self::Inventory,10=>Self::RevokeLocal,11=>Self::ReconcileLocalRevoke,_=>return None})
     }
     fn mode(self)->Option<&'static str>{
         match self{Self::Login=>Some("auth-login"),Self::Logout=>Some("auth-logout"),
@@ -39,6 +39,8 @@ impl Operation{
             Self::Forget=>tr(l,"Forget never-registered profile (keep files)","Olvidar perfil nunca registrado (conservar archivos)"),
             Self::ReviewRelease=>tr(l,"Review external fence; explicit release","Revisar bloqueo externo; liberación explícita"),
             Self::Inventory=>tr(l,"Open existing suspended inventory","Abrir inventario suspendido existente"),
+            Self::RevokeLocal=>tr(l,"Revoke local authorization (not logout)","Revocar autorización local (no logout)"),
+            Self::ReconcileLocalRevoke=>tr(l,"Reconcile existing local revocation","Reconciliar revocación local existente"),
         }
     }
 }
@@ -141,6 +143,8 @@ impl Prepared{
             Operation::Forget=>{command.arg("forget-unregistered").arg(&self.profile);}
             Operation::ReviewRelease=>{command.arg("review-release");}
             Operation::Inventory=>{},
+            Operation::RevokeLocal=>{command.arg("revoke-local").arg(&self.profile).arg("1");}
+            Operation::ReconcileLocalRevoke=>{command.arg("reconcile-local-revoke").arg(&self.profile).arg("1");}
             Operation::Diagnose=>{command.arg("diagnose-serve").arg(&self.profile).arg(&c.claude.path)
                 .arg(&c.workspace).arg(&c.claude.digest);}
             mode=>{if let Some(mode)=mode.mode(){command.arg("run-serve").arg(&self.profile)
@@ -263,7 +267,7 @@ mod tests{
     #[test]
     fn exact_arguments_are_native_product_commands_without_shell(){
         for operation in [Operation::Create,Operation::Login,Operation::Logout,Operation::Open,
-            Operation::Resume,Operation::Diagnose,Operation::Forget,Operation::ReviewRelease,Operation::Inventory]{
+            Operation::Resume,Operation::Diagnose,Operation::Forget,Operation::ReviewRelease,Operation::Inventory,Operation::RevokeLocal,Operation::ReconcileLocalRevoke]{
             let review=Prepared{config:config(),dir:"/instance".into(),operation,
                 profile:"profile-one".into(),reviewed:Instant::now()};
             let command=review.command();
@@ -275,6 +279,8 @@ mod tests{
             match operation{
                 Operation::ReviewRelease=>assert_eq!(&args[10..],["review-release"]),
                 Operation::Inventory=>assert!(args[10..].is_empty()),
+                Operation::RevokeLocal=>assert_eq!(&args[10..],["revoke-local","profile-one","1"]),
+                Operation::ReconcileLocalRevoke=>assert_eq!(&args[10..],["reconcile-local-revoke","profile-one","1"]),
                 Operation::Create=>assert_eq!(&args[10..],["create","profile-one"]),
                 Operation::Forget=>assert_eq!(&args[10..],["forget-unregistered","profile-one"]),
                 Operation::Diagnose=>assert_eq!(args[10],"diagnose-serve"),
