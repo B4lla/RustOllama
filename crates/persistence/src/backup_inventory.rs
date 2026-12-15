@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–44 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–45 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -793,6 +793,7 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (44, "trigger", "credential_authority_birth"),
     (44, "trigger", "credential_authority_revision"),
     (44, "trigger", "credential_authority_no_delete"),
+    (45, "trigger", "provider_turn_capability_birth"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -814,6 +815,7 @@ async fn verify_columns(conn: &mut SqliteConnection, table: &TableSpec, version:
     // xinfo also reports generated/hidden columns; unknown columns fail closed.
     let mut expected_columns = table.columns.to_vec();
     if version >= 13 && table.name == "maintenance_job" { expected_columns.push("cancel_reason"); }
+    if version >= 45 && table.name == "provider_turn_binding" { expected_columns.push("capability_revision"); }
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
         .bind(table.name).bind((expected_columns.len()+1) as i64).fetch_all(&mut *conn).await?;
     if !cols.iter().map(String::as_str).eq(expected_columns.into_iter()) {

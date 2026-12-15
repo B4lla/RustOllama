@@ -43,9 +43,10 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
             ("lab-provider-turn", [run]) => {
                 let id = parse_id::<Run>(run)?;
                 if let Some(record) = db.inspect_provider_turn(uid, &id, now_ms()?).await? {
-                    println!("run={} session={} provider={} session_state={} metadata_only=true",
+                    println!("run={} session={} provider={} session_state={} capability_revision={} metadata_only=true",
                         record.run.as_str(), record.session.session.as_str(),
-                        record.session.provider.as_str(), record.session.state.as_str());
+                        record.session.provider.as_str(), record.session.state.as_str(),
+                        record.capability_revision.map_or_else(|| "unknown".into(), |r| r.to_string()));
                 } else {
                     println!("binding=none");
                 }

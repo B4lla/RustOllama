@@ -131,7 +131,7 @@ impl Instance {
         if !valid_key(k)||capability==0||!valid_id(turn) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
-        let n=sqlx::query("INSERT INTO provider_turn_binding(owner_id,run_id,session_id,turn_ref,created_ms) SELECT p.owner_id,?1,p.session_id,?2,?3 FROM provider_session_binding p WHERE p.owner_id=?4 AND p.session_id=?5 AND p.account_id=?6 AND p.epoch=?7 AND ?8=(SELECT max(c.revision_no) FROM provider_capability_revision c WHERE c.owner_id=p.owner_id AND c.account_id=p.account_id AND c.epoch=p.epoch)")
+        let n=sqlx::query("INSERT INTO provider_turn_binding(owner_id,run_id,session_id,turn_ref,created_ms,capability_revision) SELECT p.owner_id,?1,p.session_id,?2,?3,?8 FROM provider_session_binding p WHERE p.owner_id=?4 AND p.session_id=?5 AND p.account_id=?6 AND p.epoch=?7 AND ?8=(SELECT max(c.revision_no) FROM provider_capability_revision c WHERE c.owner_id=p.owner_id AND c.account_id=p.account_id AND c.epoch=p.epoch)")
             .bind(run.as_str()).bind(turn).bind(int(now)?).bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).execute(&mut *tx).await?.rows_affected();
         if n!=1 {return Err(StoreError::ProviderTransition);}
         tx.commit().await?;Ok(())

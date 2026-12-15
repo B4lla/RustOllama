@@ -386,7 +386,9 @@ async fn provider_turn_recovery_is_exact_across_accounts_and_restart() -> TestRe
     db.bind_provider_session(UID, &s, &codex, 1, "same_thread", 107).await?;
     db.bind_provider_session(UID, &other, &claude, 1, "same_thread", 107).await?;
     assert!(db.bind_provider_turn(UID, &s, &run, &claude, 1, "turn", 108).await.is_err());
-    db.bind_provider_turn(UID, &s, &run, &codex, 1, "turn", 108).await?;
+    db.append_provider_capability(UID, &codex, 1, &capability(), 108).await?;
+    assert!(db.bind_provider_turn(UID, &s, &run, &codex, 1, "turn", 108).await.is_err());
+    db.bind_provider_turn(UID, &s, &run, &codex, 2, "turn", 108).await?;
     let run2 = RunId::parse("run_claude")?;
     let event = RunEvent::new(RunEventInput {
         owner: OwnerId::parse("alice")?, run: run2.clone(), correlation: CorrelationId::parse("corr2")?,
@@ -408,10 +410,13 @@ async fn provider_turn_recovery_is_exact_across_accounts_and_restart() -> TestRe
     assert_eq!(recovered.session.state, ProviderSessionState::AccountRevoked);
     assert_eq!(recovered.turn_ref, "turn");
     assert_eq!(recovered.created_ms, 108);
+    assert_eq!(recovered.session.binding.capability_revision, 1);
+    assert_eq!(recovered.capability_revision, Some(2));
     let recovered = db.inspect_provider_turn(UID, &run2, 112).await?.ok_or(StoreError::Integrity)?;
     assert_eq!(recovered.session.session, other);
     assert_eq!(recovered.session.binding.account, claude);
     assert_eq!(recovered.session.provider, ProviderKind::Claude);
+    assert_eq!(recovered.capability_revision, Some(1));
     assert_eq!(recovered.session.state, ProviderSessionState::Saved);
     assert!(db.inspect_provider_turn(UID + 1, &run, 112).await?.is_none());
     assert!(db.inspect_provider_turn(UID, &RunId::parse("missing")?, 112).await?.is_none());

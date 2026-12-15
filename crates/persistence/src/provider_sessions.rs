@@ -59,8 +59,8 @@ pub struct SavedProviderSessionPage {
 }
 
 /// Historical turn reference with the current local state of its immutable session.
-/// The schema does not record a per-turn capability revision; the nested binding
-/// describes the session at creation, not the capability used by this turn.
+/// The nested binding describes the session at creation. The separate turn
+/// revision is known only for bindings recorded at schema v45 or later.
 /// No Debug implementation and no authority to resume or send a request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SavedProviderTurn {
@@ -68,6 +68,8 @@ pub struct SavedProviderTurn {
     pub session: SavedProviderSession,
     pub turn_ref: String,
     pub created_ms: u64,
+    /// None means legacy history, never an inferred revision.
+    pub capability_revision: Option<u64>,
 }
 
 type SnapshotRow = (String, String, i64, i64, String, i64, String, String);
@@ -142,8 +144,8 @@ impl Instance {
         now: u64,
     ) -> Result<Option<SavedProviderTurn>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT t.session_id,t.turn_ref,t.created_ms FROM local_owner l
+        let row: Option<(String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT t.session_id,t.turn_ref,t.created_ms,t.capability_revision FROM local_owner l
              JOIN provider_turn_binding t USING(owner_id)
              JOIN run_session r ON r.owner_id=t.owner_id AND r.run_id=t.run_id
                  AND r.session_id=t.session_id
@@ -153,13 +155,13 @@ impl Instance {
         .bind(run.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        let result = if let Some((id, turn_ref, created)) = row {
+        let result = if let Some((id, turn_ref, created, capability)) = row {
             let session_id = SessionId::parse(&id).map_err(|_| StoreError::Integrity)?;
             let session = inspect_on(&mut tx, uid, &session_id, now)
                 .await?
                 .ok_or(StoreError::Integrity)?;
             let created_ms = uint(created)?;
-            if !valid_id(&turn_ref) || created_ms < session.binding.created_ms {
+            if !valid_id(&turn_ref) || created_ms < session.binding.created_ms || capability.is_some_and(|r| r <= 0) {
                 return Err(StoreError::Integrity);
             }
             Some(SavedProviderTurn {
@@ -167,6 +169,7 @@ impl Instance {
                 session,
                 turn_ref,
                 created_ms,
+                capability_revision: capability.map(uint).transpose()?,
             })
         } else {
             None

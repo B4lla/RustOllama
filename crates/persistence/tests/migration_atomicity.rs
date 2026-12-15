@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_project_display_name.sql"),
     include_str!("../migrations/0043_conversation_title.sql"),
     include_str!("../migrations/0044_credential_journal.sql"),
+    include_str!("../migrations/0045_provider_turn_capability.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -591,6 +592,39 @@ async fn credential_checkpoint_migration_is_single_owner_and_rejects_replace() -
     }
     sqlx::query("UPDATE credential_registry SET revision=1,snapshot=?").bind(r#"{"ok":true}"#).execute(&pool).await?;
     sqlx::query("UPDATE credential_authority SET revision=1,snapshot=?").bind(r#"{"ok":true}"#).execute(&pool).await?;
+    pool.close().await;
+    Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v44_provider_turn_capability_upgrade_preserves_unknown_history() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 44).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::raw_sql(
+        "INSERT INTO local_owner VALUES(1,42,'alice');
+         INSERT INTO conversation VALUES('alice','chat',100,NULL);
+         INSERT INTO conversation_session VALUES('alice','s','chat',101,NULL);
+         INSERT INTO run VALUES('alice','r','corr',102,102,1,'queued');
+         INSERT INTO run_session VALUES('alice','r','s');
+         INSERT INTO run_event VALUES('alice','r',1,102,1,0,'local','queued');
+         INSERT INTO provider_account_epoch VALUES('alice','sub',1,'codex','subscription','vault-ref',103,NULL);
+         INSERT INTO provider_capability_revision VALUES('alice','sub',1,1,'adapter',zeroblob(32),104,NULL);
+         INSERT INTO provider_session_binding VALUES('alice','s','sub',1,'thread',1,105);
+         INSERT INTO provider_capability_revision VALUES('alice','sub',1,2,'adapter',zeroblob(32),106,NULL);
+         INSERT INTO provider_turn_binding VALUES('alice','r','s','turn',107);"
+    ).execute(&pool).await?;
+    pool.close().await;
+    Instance::upgrade(dir.path()).await?;
+    let db = Instance::open(dir.path()).await?;
+    let record = db.inspect_provider_turn(42, &ai_domain::RunId::parse("r")?, 108).await?
+        .ok_or(ai_persistence::StoreError::Integrity)?;
+    assert_eq!(record.capability_revision, None);
+    assert_eq!(record.session.binding.capability_revision, 1);
+    db.close().await;
+    let pool = connect(dir.path(), false).await?;
+    assert!(sqlx::query("UPDATE provider_turn_binding SET capability_revision=2").execute(&pool).await.is_err());
     pool.close().await;
     Instance::check(dir.path()).await?;
     Ok(())
