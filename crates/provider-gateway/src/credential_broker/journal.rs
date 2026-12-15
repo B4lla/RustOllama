@@ -639,6 +639,19 @@ impl DurableBroker {
         Ok(effect)
     }
 
+    #[cfg(target_os="linux")]
+    pub(super) fn live_custodied_git_effect(&self,grant:&Grant)
+        ->Result<Option<super::recovery::Effect>,JournalError>{
+        self.same_live(grant)?;
+        if !self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some()){
+            return Ok(None);
+        }
+        let effect=self.held_effect().ok_or(JournalError::Recovery)?;
+        if effect.service!=Service::Git || effect.epoch!=grant.broker_epoch
+            || effect.grant_id!=grant.id {return Err(JournalError::Recovery);}
+        Ok(Some(effect))
+    }
+
     fn held_effect(&self)->Option<super::recovery::Effect>{
         let h = self.hold.as_ref()?;
         let (account, service, generation) = self.broker.locator_accounts.get(&h.locator)?;
@@ -1557,9 +1570,17 @@ impl DurableBroker {
         effects_resolved:bool,zero_additional_cost:bool,physical_git_recovered:bool,
     )->Result<(),JournalError>{
         self.same_live(grant)?;
+        let retire=self.hold.as_ref().filter(|h|h.git_inventory.is_some() && h.vault_use)
+            .map(|h|h.locator);
         if self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some())
             && !physical_git_recovered
         {return Err(JournalError::Recovery);}
+        if let Some(locator)=retire {
+            if self.broker.revoked_credentials.len()>=MAX_REVOCATIONS
+                && !self.broker.revoked_credentials.contains(&locator){
+                return Err(JournalError::Recovery);
+            }
+        }
         self.broker.reconcile(
             now,
             grant,
@@ -1568,7 +1589,26 @@ impl DurableBroker {
             effects_resolved,
             zero_additional_cost,
         )?;
+        // Same authority CAS records the Reconciled phase and locator
+        // tombstone, before any vault quarantine can clear its intent.
+        if let Some(locator)=retire{self.broker.revoke_credential(now,locator)?;}
         self.persist().await
+    }
+
+    #[cfg(target_os="linux")]
+    pub(super) async fn close_reconciled_git<B:OsStore>(
+        &mut self,vault:&mut DurableVault<B>,now:u64,grant:&Grant,
+        effect:&super::recovery::Effect,evidence:EvidenceId,
+    )->Result<(),JournalError>{
+        self.check_pair(vault)?;
+        self.terminal(grant)?;
+        if self.broker.phase(grant)!=Some(Phase::Reconciled)
+            || !effect.vault_use || !self.locator_revoked(effect.locator)
+            || self.live_custodied_git_effect(grant)?.as_ref()!=Some(effect)
+        {return Err(JournalError::Recovery);}
+        vault.quarantine_live_git_use(now,&self.broker,grant,effect,evidence)
+            .await.map_err(|_|JournalError::Vault)?;
+        self.clear().await
     }
 
     fn terminal(&self, grant: &Grant) -> Result<(), JournalError> {
@@ -1597,7 +1637,11 @@ impl DurableBroker {
     ) -> Result<(), JournalError> {
         self.check_pair(vault)?;
         self.terminal(grant)?;
-        if !self.hold.as_ref().is_some_and(|h| h.vault_use) {
+        if !self.hold.as_ref().is_some_and(|h| h.vault_use)
+            || (self.broker.phase(grant)==Some(Phase::Reconciled)
+                && self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some())) {
+            // Custodied recovery must quarantine, not finish a normal
+            // Use. A generic caller cannot bypass that close.
             return Err(JournalError::Vault);
         }
         {

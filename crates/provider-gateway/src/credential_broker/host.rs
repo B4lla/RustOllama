@@ -910,11 +910,23 @@ impl<B: OsStore> Service<B> {
         if self.custody_occupied() && !physical_git_recovered {
             return Err(Error::Recovery);
         }
+        #[cfg(target_os="linux")]
+        let git_effect=if physical_git_recovered {
+            let effect=self.broker.live_custodied_git_effect(grant)?;
+            if let Some(effect)=&effect{
+                self.git_custody.require_sealed(grant,effect)?;
+                if effect.vault_use && (!self.vault.matches_interrupted_git_use(grant,effect)
+                    || !self.vault.recovery_evidence_available(&evidence)){
+                    return Err(Error::Recovery);
+                }
+            }
+            effect
+        }else{None};
         let result = self.broker
             .reconcile_live_checked(
                 now,
                 grant,
-                evidence,
+                evidence.clone(),
                 confirmed,
                 effects_resolved,
                 zero_additional_cost,
@@ -923,7 +935,14 @@ impl<B: OsStore> Service<B> {
             .await;
         self.signal_registered_stops();
         result?;
-        if let Err(error) = self.broker.close_dispatch(&mut self.vault, grant).await {
+        #[cfg(target_os="linux")]
+        let closed=match git_effect.as_ref().filter(|effect|effect.vault_use){
+            Some(effect)=>self.broker.close_reconciled_git(&mut self.vault,now,grant,effect,evidence).await,
+            None=>self.broker.close_dispatch(&mut self.vault,grant).await,
+        };
+        #[cfg(not(target_os="linux"))]
+        let closed=self.broker.close_dispatch(&mut self.vault,grant).await;
+        if let Err(error) = closed {
             self.fail_closed();
             return Err(error.into());
         }
@@ -1029,8 +1048,8 @@ impl<B: OsStore> Service<B> {
         }
         let effect=self.broker.unregistered_git_effect(grant)?;
         if effect.vault_use {
-            // A Use dependency with no matching live vault intent cannot
-            // take the live release path. Reopen through startup recovery.
+            // A matching live Use or the exact idle slot is recoverable.
+            // A foreign intent or missing slot still fails closed.
             if !self.vault.matches_interrupted_git_use(grant,&effect){
                 return Err(Error::Recovery);
             }
@@ -1059,11 +1078,8 @@ impl<B: OsStore> Service<B> {
             return Err(Error::Recovery);
         }
         self.git_custody.clear_unregistered(&plan.grant,&plan.effect,boundary).await?;
-        // Never allow another operation to use a potentially exposed
-        // credential. Metadata revocation precedes release; no OS delete.
-        if plan.effect.vault_use && !self.broker.locator_revoked(plan.effect.locator){
-            self.broker.revoke_credential(now,plan.effect.locator).await?;
-        }
+        // The common registered/unregistered close verifies the seal,
+        // writes the authority tombstone and quarantines the vault.
         self.reconcile_checked(now,&plan.grant,evidence,confirmed,true,false,true).await?;
         if let Err(error)=self.git_custody.release_unregistered(&plan.grant,&plan.effect){
             self.fail_closed();

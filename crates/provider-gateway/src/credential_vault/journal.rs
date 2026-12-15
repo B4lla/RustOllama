@@ -630,15 +630,48 @@ impl<B: OsStore> DurableVault<B> {
     pub(crate) fn matches_interrupted_git_use(
         &self,grant:&Grant,effect:&crate::credential_broker::recovery::Effect,
     )->bool{
-        if self.poisoned || self.recovered || self.live_grant.as_ref()!=Some(grant) {
+        if self.poisoned || !effect.vault_use || effect.git_inventory.is_none()
+            || effect.service!=crate::credential_broker::Service::Git
+            || effect.epoch!=grant.broker_epoch || effect.grant_id!=grant.id
+            || effect.account.owner!=self.journal.owner {
             return false;
         }
-        self.pending.as_ref().is_some_and(|intent| {
-            intent.kind==IntentKind::Use &&
-                intent.slot.checked(&self.journal.owner).is_ok_and(|slot|
-                    slot.locator==effect.locator && slot.generation==effect.generation
-                    && slot.account==effect.account && slot.purpose==crate::credential_vault::Purpose::Git)
-        })
+        let Some(record)=self.vault.records.get(&effect.locator) else {return false;};
+        let slot=&record.slot;
+        if slot.generation!=effect.generation || slot.account!=effect.account
+            || slot.purpose!=Purpose::Git
+            || !matches!(record.state,State::Active|State::Revoked|State::Deleted){
+            return false;
+        }
+        match &self.pending {
+            // Authority persists its Use dependency first. Failure
+            // before the vault intent may leave this exact idle slot.
+            None=>self.live_grant.is_none(),
+            Some(intent)=>!self.recovered && self.live_grant.as_ref()==Some(grant)
+                && intent.kind==IntentKind::Use
+                && intent.slot.checked(&self.journal.owner).is_ok_and(|exact| &exact==slot),
+        }
+    }
+
+    /// Retire the exact Git locator after the authority has durably
+    /// reconciled the effect. Do not treat recovery as ordinary Use
+    /// completion: it must revoke vault metadata as well as the grant.
+    /// No secret read, backend deletion, or creation of a new intent.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn quarantine_live_git_use(
+        &mut self,now:u64,broker:&Broker,grant:&Grant,
+        effect:&crate::credential_broker::recovery::Effect,evidence:EvidenceId,
+    )->Result<(),Error>{
+        if broker.phase(grant)!=Some(Phase::Reconciled)
+            || !self.matches_interrupted_git_use(grant,effect)
+            || !self.recovery_evidence_available(&evidence){
+            return Err(Error::Recovery);
+        }
+        self.vault.advance(now).map_err(Error::Vault)?;
+        let record=self.vault.records.get_mut(&effect.locator).ok_or(Error::Invalid)?;
+        if record.state!=State::Deleted{record.state=State::Revoked;}
+        self.last_recovery=Some(evidence.as_str().to_owned());
+        self.clear().await
     }
     pub(crate) fn recovered_intent(
         &self,

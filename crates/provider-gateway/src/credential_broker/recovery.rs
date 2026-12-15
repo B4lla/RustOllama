@@ -208,9 +208,9 @@ impl<B: OsStore> Session<B> {
     /// This route accepts only a proof constructed by the local recovery
     /// implementation after checking the exact original inventory.
     #[cfg(target_os = "linux")]
-    pub async fn reconcile_git_inventory(
+    pub(super) async fn reconcile_git_inventory(
         self, now: u64, approval: Approval,
-        observer: &mut impl host::contained_git::staging::cleanup::restart::Observer,
+        observer: &mut host::contained_git::staging::cleanup::restart::RetainedObserver<'_, impl host::contained_git::staging::cleanup::restart::Boundary>,
     ) -> Result<host::Service<B>, Error> {
         let current = self.plan().await?;
         if current != approval.plan || !approval.confirmed || !approval.effects_stopped
