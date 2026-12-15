@@ -2323,6 +2323,34 @@ mod tests{
         assert!(v.selected_claude_profile().is_none());
         Ok(())
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn native_terminal_requires_explicit_review_and_does_not_target_codex()->io::Result<()>{
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Account};
+        let dir=tempfile::tempdir()?;
+        let hash="a".repeat(64);
+        let args:Vec<OsString>=["fixtures","--claude-native-terminal","/usr/bin/xterm",hash.as_str(),
+            "/opt/ai-daemon",hash.as_str(),"/opt/claude",hash.as_str(),"/workspace",hash.as_str(),
+            "/org/freedesktop/secrets/collection/witness","/org/freedesktop/secrets/collection/vault","native-only"]
+            .into_iter().map(OsString::from).collect();
+        let (_,config)=crate::claude_native_terminal::split_args(args)?;
+        let mut v=View::default();v.configure_credentials(dir.path().to_owned());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(2)).is_none());
+        v.configure_claude_native_terminal(config.ok_or_else(||io::Error::other("missing fixture config"))?);
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(1)).is_some());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativeLaunch).is_none());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePoll).is_none());
+        v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
+            state:State::Suspended as i32,accounts:vec![Account{id:"codex".into(),epoch:1,
+            provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],
+            ..Default::default()}))));
+        v.provider_selected=Some(0);
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(2)).is_none());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(3)).is_none());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(1)).is_some());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativeLaunch).is_none());
+        assert!(v.action(Panel::Providers,Command::ClaudeNativePrepare(255)).is_none());
+        Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];
