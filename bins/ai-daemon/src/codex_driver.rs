@@ -106,7 +106,7 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
 
     // No synthetic terminal event on an ambiguous provider/cleanup error.
     // The Preparing record remains recoverable and is not replayed.
-    let completed = codex_runner::execute(service, intent, pool, book, journal,
+    let completed = codex_runner::execute(service, registry, intent, pool, book, journal,
         store, authority, driver, startup_decoder, decoder, observer, clock)
         .await.map_err(Error::Driver)?;
     let state = terminal(completed.report.outcome).map_err(|_| Error::PublicationContract)?;

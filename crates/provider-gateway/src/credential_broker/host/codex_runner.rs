@@ -3,7 +3,8 @@
 //! trusted observer. No request may come directly from an untrusted client.
 use super::{Clock, Error as BrokerError, RegisteredRun, Service, OsStore,
     codex_accounts, codex_supervisor::CodexSupervisor};
-use crate::{codex::{profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
+use crate::{codex::{account_registry::Registry, anchor_store::Protection,
+    profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
     credential_broker::{Access, Hash, Live, Operation, native_adapter, remote_result},
     lifecycle::{Pool, sessions::Book, process::{admission, retirement, turn_driver}}};
 use ai_domain::EvidenceId;
@@ -16,6 +17,7 @@ pub enum Error {
     Broker(BrokerError),
     Account(codex_accounts::Error),
     Driver(turn_driver::Error),
+    Registry(crate::lifecycle::process::Error),
     Review,
 }
 impl From<BrokerError> for Error {
@@ -65,16 +67,20 @@ pub trait Observer {
 /// real process driver run concurrently without spawning/detaching either.
 /// If collection fails the broker stop channel interrupts process I/O;
 /// the driver still gets its cleanup path before this function returns.
-pub async fn execute<B, A, S, H, O>(
-    service: Arc<Mutex<Service<B>>>, intent: Intent, pool: &mut Pool, book: &mut Book,
+pub async fn execute<B, A, S, H, O, P, R>(
+    service: Arc<Mutex<Service<B>>>, registry: &mut Registry<P,R>,
+    intent: Intent, pool: &mut Pool, book: &mut Book,
     journal: &mut Journal, store: &mut S, authority: &mut A, host: &mut H,
     startup_decoder: &mut startup::Decoder, decoder: &mut wire_v2::Decoder,
     observer: &mut O, clock: &impl Clock,
 ) -> Result<Completed, Error>
 where B: OsStore, A: admission::Authority + journal_host::Authority + retirement::RetainedExitAuthority,
-    S: AnchorStore, H: turn_driver::Host, O: Observer,
+    S: AnchorStore, H: turn_driver::Host, O: Observer, P: Protection, R: AnchorStore,
 {
     check(&intent)?;
+    let account = intent.request.selection.snapshot.key.clone();
+    registry.review_selection(journal, store, &intent.request.selection, clock.now_ms()?)
+        .map_err(Error::Registry)?;
     let grant = service.lock().await.issue_codex_turn(journal, store, clock,
         &intent.request.selection, intent.access.clone(), &intent.live,
         intent.grant_evidence, intent.nonce, true).await?;
@@ -98,10 +104,31 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
             host, startup_decoder, decoder, clock),
         registered.collect_native_observed(clock, observer),
     );
-    let report = driven.map_err(Error::Driver)?;
-    collected?;
-    let (live, proof) = tokio::time::timeout(std::time::Duration::from_secs(1), observer.observe())
-        .await.map_err(|_| BrokerError::Recovery)??;
+    // Do not publish a terminal if the independent registry has changed
+    // or failed while the process was active. Its physical owner is now
+    // closed; central interruption preserves the hold for reconciliation.
+    let verified = async {
+        let report = driven.map_err(Error::Driver)?;
+        collected?;
+        if !registry.review_ready(journal, store, &account).map_err(Error::Registry)? {
+            return Err(Error::Review);
+        }
+        let (live, proof) = tokio::time::timeout(std::time::Duration::from_secs(1), observer.observe())
+            .await.map_err(|_| BrokerError::Recovery)??;
+        Ok::<_, Error>((report, live, proof))
+    }.await;
+    let (report, live, proof) = match verified {
+        Ok(result) => result,
+        Err(error) => {
+            drop(registered);
+            let mut authority = service.lock().await;
+            match clock.now_ms() {
+                Ok(now) => { if authority.interrupt(now, &grant).await.is_err() { authority.fail_closed(); } }
+                Err(_) => authority.fail_closed(),
+            }
+            return Err(error);
+        }
+    };
     let receipt = registered.finish_native(clock, &live, &proof, intent.completion_evidence).await?;
     Ok(Completed { report, receipt })
 }
