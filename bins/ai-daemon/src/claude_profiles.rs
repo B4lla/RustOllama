@@ -19,7 +19,7 @@ use ai_provider_gateway::{
 };
 use std::{ffi::OsString, fs, io::{self, IsTerminal, Write, Read}, os::unix::fs::DirBuilderExt, path::Path};
 
-pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> --confirm\n  ai-daemon lab-claude-profile-run-external <dir> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256> --confirm-unmanaged\n  ai-daemon lab-claude-profile-external-review <dir>\n  ai-daemon lab-claude-profile-external-release <dir> <review-token> --confirm-no-processes\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin, diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -39,8 +39,8 @@ fn key(owner: &OwnerId, account: &OsString) -> Result<AccountKey, io::Error> {
 fn valid(command: &str, rest: &[OsString]) -> bool {
     match (command, rest) {
         ("lab-claude-profile-list" | "lab-claude-profile-staging" | "lab-claude-profile-external-review", []) => true,
-        ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&(mode=="open"||mode=="resume"),
-        ("lab-claude-profile-run-external",[_,_,_,mode,hash,flag])=>flag=="--confirm-unmanaged"&&(mode=="open"||mode=="resume")&&valid_hash(hash),
+        ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&mode.to_str().and_then(external::Mode::parse).is_some(),
+        ("lab-claude-profile-run-external",[_,_,_,mode,hash,flag])=>flag=="--confirm-unmanaged"&&mode.to_str().and_then(external::Mode::parse).is_some()&&valid_hash(hash),
         ("lab-claude-profile-external-release",[token,flag])=>flag=="--confirm-no-processes"&&valid_hash(token),
         ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect", [_, _]) => true,
@@ -165,7 +165,7 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
         ("lab-claude-profile-launch-preview",[account,exe,workspace,mode,_])=>{
             local_tty()?;
             let account=key(&owner,account)?;
-            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let mode=mode.to_str().and_then(external::Mode::parse).ok_or_else(||error("invalid fixed CLI mode"))?;
             let catalog=Catalog::open(journal,owner).map_err(error)?;
             let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
             let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
@@ -175,20 +175,22 @@ fn apply(dir: &Path, owner: OwnerId, command: &str, rest: &[OsString]) -> Result
         ("lab-claude-profile-run-external",[account,exe,workspace,mode,hash,_])=>{
             local_tty()?;
             let account=key(&owner,account)?;
-            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let mode=mode.to_str().and_then(external::Mode::parse).ok_or_else(||error("invalid fixed CLI mode"))?;
             let workspace=ai_ipc::linux::checked_directory(Path::new(workspace)).map_err(error)?;
             let mut catalog=Catalog::open(journal,owner).map_err(error)?;
             let preview=catalog.external_launch_preview(&account,Path::new(exe),&workspace,mode).map_err(error)?;
             let hash=hash.to_str().ok_or_else(||error("invalid reviewed hash"))?;
             let mut command=preview.foreground_command(hash).map_err(error)?;
-            println!("Unmanaged external CLI. Verify the account and billing in official Claude Code. Use /usage for official usage. No captured prompts or responses.");
+            println!("Unmanaged official CLI: {mode:?}. Authenticate only in Claude Code's own flow. RustOllama does not capture prompts, responses or credentials. Verify the selected account and billing in the native UI.");
+            println!("This is not registered account activation, and a native logout does not itself revoke local F01/F18 registration.");
             io::stdout().flush()?;
             catalog.begin_external_run(&account).map_err(error)?;
             let result=command.status()?;
             drop(catalog);
             println!("external_direct_child_exited=true process_tree_release=unverified external_fence=true");
             println!("Review and release the external fence only after all Claude processes and background sessions have exited.");
-            if !result.success(){return Err(error("external CLI returned a non-success status"));}
+            println!("native_mode={mode:?} direct_exit_code={:?} authorization=unverified",result.code());
+            if !mode.completed(result.code()){return Err(error("external CLI returned a non-success status"));}
         }
         ("lab-claude-profile-external-review",[])=>{
             let recovery=ExternalRecovery::inspect(journal,owner).map_err(error)?;
