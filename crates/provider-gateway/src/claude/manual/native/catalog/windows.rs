@@ -880,6 +880,20 @@ impl WindowsRecovery<local_access::LocalAccess>{
         let access=local_access::LocalAccess::native_inspect(root,foreground)?;
         Self::inspect_scope(root,access,true)
     }
+    /// Prepare a desktop recovery handoff only after checking the actual
+    /// v3 record against the current installation and uptime. The child
+    /// repeats all checks and requires its own local RECOVER confirmation.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub fn prepare_fixed_recovery(mut self)->Result<desktop::RecoveryRequest,Error>{
+        if !self.native_only{return Err(Error::Identity);}
+        let root=self.journal.root().to_owned();
+        store_scoped(&mut self.access,&root,&self.owner,true)?;
+        let (binding,uptime)=self.access.restart_sample()?;
+        let guard=super::fixed_fence::Guard::open_recovery(&root,binding,uptime)?;
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        drop(guard);
+        desktop::RecoveryRequest::new(root,self.owner.clone(),self.review.token.clone())
+    }
     /// Only a new-format fixed Pending record with demonstrably lower OS
     /// uptime on the same local installation can be recovered.
     pub fn recover_after_restart(mut self,confirmed:&str)->Result<(),Error>{

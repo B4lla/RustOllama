@@ -3,7 +3,7 @@
 //! The child wrapper repeats its entire review, prompts locally, and owns
 //! the persistent fence before launching the official CLI.
 use super::{Error,Mode,Review,canonical,overlap,within,principal::Principal,
-    local_access::{require_non_elevated,system_root}};
+    local_access::{require_non_elevated,system_root},OwnerId};
 use crate::claude::manual::native::{binary_sha256,status::{Report,Login,Plan}};
 use std::{fs::{File,OpenOptions},os::windows::fs::{MetadataExt,OpenOptionsExt},
     path::{Path,PathBuf},time::{Duration,Instant}};
@@ -98,7 +98,7 @@ pub struct ConsoleRequest{root:PathBuf,review:Review,created:Instant}
 impl ConsoleRequest{
     pub fn new(root:&Path,review:Review)->Result<Self,Error>{
         let root=canonical(root,false)?;
-        if overlap(&root,review.workspace())||within(review.executable(),&root){return Err(Error::Path);}
+        if root!=review.root||overlap(&root,review.workspace())||within(review.executable(),&root){return Err(Error::Path);}
         let principal=Principal::current()?;
         if principal.owner()!=&review.account().owner{return Err(Error::Identity);}
         Ok(Self{root,review,created:Instant::now()})
@@ -131,6 +131,44 @@ impl ConsoleRequest{
         let flag=if mode==Mode::AuthDiagnostic{REPORT_FLAG}else{"--confirm-interactive"};
         let args=[exe,"lab-claude-win-run",root,self.account(),provider,workspace,
             mode_name(mode),self.review.token(),flag];
+        open_wrapper(daemon,&args,Some(mode),self.created,&principal)
+    }
+}
+
+/// A reviewed store-level recovery, deliberately independent of a provider
+/// account selection. Cannot run the provider or remove a legacy marker.
+pub struct RecoveryRequest{root:PathBuf,owner:OwnerId,token:String,created:Instant}
+impl RecoveryRequest{
+    pub(super) fn new(root:PathBuf,owner:OwnerId,token:String)->Result<Self,Error>{
+        if token.len()!=64||!token.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){
+            return Err(Error::Identity);
+        }
+        let principal=Principal::current()?;
+        if principal.owner()!=&owner||canonical(&root,false)?!=root{return Err(Error::Identity);}
+        Ok(Self{root,owner,token,created:Instant::now()})
+    }
+    pub fn store(&self)->&Path{&self.root}
+    pub fn token(&self)->&str{&self.token}
+    pub fn expired(&self)->bool{self.created.elapsed()>=REVIEW_TTL}
+    pub fn open_console(self,daemon:&InstalledDaemon)->Result<ConsoleProcess,Error>{
+        if self.expired(){return Err(Error::Uncertain);}
+        require_non_elevated()?;
+        let principal=Principal::current()?;
+        if principal.owner()!=&self.owner{return Err(Error::Identity);}
+        if within(&daemon.path,&self.root){return Err(Error::Path);}
+        let exe=daemon.path.to_str().ok_or(Error::Path)?;
+        let root=self.root.to_str().ok_or(Error::Path)?;
+        let args=[exe,"lab-claude-win-fence-recover",root,&self.token,"--confirm-restart"];
+        open_wrapper(daemon,&args,None,self.created,&principal)
+    }
+}
+/// Common pinned wrapper launch; only the two closed request types can
+/// reach this helper. Recovery never decodes provider diagnostic codes.
+fn open_wrapper(daemon:&InstalledDaemon,args:&[&str],mode:Option<Mode>,created:Instant,principal:&Principal)
+    ->Result<ConsoleProcess,Error>{
+        require_non_elevated()?;
+        principal.recheck()?;daemon.check()?;
+        let exe=daemon.path.to_str().ok_or(Error::Path)?;
         let line=args.iter().map(|arg|quote(arg)).collect::<Result<Vec<_>,_>>()?.join(" ");
         if line.encode_utf16().count()>=32767{return Err(Error::Path);}
         // Fresh environment of the wrapper, not of Claude. The wrapper
@@ -143,17 +181,16 @@ impl ConsoleRequest{
         let env=vec![("PATH",system_path),("SystemRoot",system_str),("WINDIR",system_str)];
         let cwd=daemon.path.parent().and_then(Path::to_str).ok_or(Error::Path)?;
         principal.recheck()?;daemon.check()?;
-        if self.expired(){return Err(Error::Uncertain);}
+        if created.elapsed()>=REVIEW_TTL{return Err(Error::Uncertain);}
         let mut startup=w::STARTUPINFO::default();
         let started=Instant::now();
         let process=w::CreateProcess(Some(exe),Some(&line),None,None,false,
             co::CREATE::NEW_CONSOLE,Some(env),Some(cwd),&mut startup).map_err(|_|Error::Io)?;
         Ok(ConsoleProcess{process,mode,started})
-    }
 }
 /// Only a retained native process handle, no PID-based adoption, kill,
 /// terminal access, or session success inference.
-pub struct ConsoleProcess{process:w::guard::CloseHandlePiGuard,mode:Mode,started:Instant}
+pub struct ConsoleProcess{process:w::guard::CloseHandlePiGuard,mode:Option<Mode>,started:Instant}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ConsoleState{
     WaitingForExit,WrapperExited(u32),
@@ -168,7 +205,7 @@ impl ConsoleProcess{
             co::WAIT::TIMEOUT=>Ok(ConsoleState::WaitingForExit),
             co::WAIT::OBJECT_0=>{
                 let code=self.process.hProcess.GetExitCodeProcess().map_err(|_|Error::Io)?;
-                if self.mode!=Mode::AuthDiagnostic{return Ok(ConsoleState::WrapperExited(code));}
+                if self.mode!=Some(Mode::AuthDiagnostic){return Ok(ConsoleState::WrapperExited(code));}
                 Ok(diagnostic_completion(code,self.started.elapsed()))
             }
             _=>Err(Error::Uncertain),

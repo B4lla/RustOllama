@@ -5,7 +5,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::catalog::{
     Error as CatalogError,windows::{LocalCatalog,WindowsRecovery,Runtime,local_access::system_root},
 }};
 pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
-    Mode,desktop::{ConsoleRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
+    Mode,desktop::{ConsoleRequest,RecoveryRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
 };
 pub use ai_provider_gateway::claude::manual::native::status::{Report,Login,Plan,MAX_REPORT_BYTES};
 use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt,time::Instant};
@@ -56,6 +56,11 @@ impl Panel{
         let recovery=WindowsRecovery::inspect_fixed_native(&self.root,false)?;
         Ok(recovery.review().token.clone())
     }
+    /// Prepare only an eligible fixed v3 recovery. No provider launch,
+    /// automatic release or access to the product database.
+    pub async fn prepare_recovery(&self)->Result<RecoveryRequest,Error>{
+        Ok(WindowsRecovery::inspect_fixed_native(&self.root,false)?.prepare_fixed_recovery()?)
+    }
     /// Explicit local import of an official diagnostic, not terminal
     /// scraping or a credential query. Caller owns the raw buffer and
     /// should discard it immediately; the projection holds no identity.
@@ -96,7 +101,7 @@ impl Selection{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Activity{
-    Idle,ReviewReady,ConsoleOpen,ObservationUnavailable,NeedsRefresh,
+    Idle,ReviewReady,RecoveryReady,ConsoleOpen,ObservationUnavailable,NeedsRefresh,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Completion{
@@ -108,7 +113,11 @@ pub struct Snapshot<'a>{
     pub inventory:Option<&'a Inventory>,pub activity:Activity,
     pub diagnostic:Option<Report>,
 }
-struct Pending{generation:u64,request:ConsoleRequest}
+struct Pending{generation:u64,request:Request}
+enum Request{Provider(ConsoleRequest),Recovery(RecoveryRequest)}
+impl Request{
+    fn expired(&self)->bool{match self{Self::Provider(r)=>r.expired(),Self::Recovery(r)=>r.expired()}}
+}
 struct Active{generation:u64,process:ConsoleProcess}
 struct Diagnostic{generation:u64,report:Report,until:Instant}
 /// Single owner on the local UI worker. No timer, scheduler, remote route,
@@ -148,7 +157,10 @@ impl Controller{
         let activity=if self.active.is_some(){
             if self.observation_failed{Activity::ObservationUnavailable}else{Activity::ConsoleOpen}
         }else if self.pending.as_ref().is_some_and(|p|p.generation==self.generation&&!p.request.expired()){
-            Activity::ReviewReady
+            match self.pending.as_ref().map(|p|&p.request){
+                Some(Request::Recovery(_))=>Activity::RecoveryReady,
+                _=>Activity::ReviewReady,
+            }
         }else if self.inventory.is_none(){Activity::NeedsRefresh}else{Activity::Idle};
         Snapshot{generation:self.generation,selection:self.selection.as_ref(),
             inventory:self.inventory.as_ref(),activity,
@@ -203,13 +215,29 @@ impl Controller{
         };
         if request.account()!=target.account.as_str()||request.executable()!=target.executable||
             request.workspace()!=target.workspace||request.mode()!=mode{return Err(Error::Stale);}
-        self.pending=Some(Pending{generation:self.generation,request});
+        self.pending=Some(Pending{generation:self.generation,request:Request::Provider(request)});
         Ok(())
     }
     /// Render this exact review before the human clicks the launch action.
     pub fn review(&self,generation:u64)->Option<&ConsoleRequest>{
         self.pending.as_ref().filter(|p|p.generation==generation&&generation==self.generation&&!p.request.expired())
-            .map(|p|&p.request)
+            .and_then(|p|match &p.request{Request::Provider(r)=>Some(r),_=>None})
+    }
+    /// Recovery is store-level, so it remains accessible when inventory
+    /// cannot open because the fixed fence is Pending. Same generation,
+    /// same single pending slot, and same active process ownership.
+    pub async fn prepare_recovery(&mut self,generation:u64)->Result<(),Error>{
+        self.expect_generation(generation)?;
+        if self.active.is_some(){return Err(Error::Busy);}
+        self.advance()?;
+        self.inventory=None;
+        let request=self.panel.prepare_recovery().await?;
+        self.pending=Some(Pending{generation:self.generation,request:Request::Recovery(request)});
+        Ok(())
+    }
+    pub fn recovery_review(&self,generation:u64)->Option<&RecoveryRequest>{
+        self.pending.as_ref().filter(|p|p.generation==generation&&generation==self.generation&&!p.request.expired())
+            .and_then(|p|match &p.request{Request::Recovery(r)=>Some(r),_=>None})
     }
     pub fn cancel_review(&mut self,generation:u64)->Result<(),Error>{
         self.expect_generation(generation)?;
@@ -221,16 +249,21 @@ impl Controller{
     pub fn launch(&mut self,generation:u64,daemon:&InstalledDaemon)->Result<(),Error>{
         self.expect_generation(generation)?;
         if self.active.is_some(){return Err(Error::Busy);}
-        self.available()?;
+        // A recovery request must not depend on a successful profile
+        // inventory (Pending deliberately blocks that inventory).
         let pending=self.pending.take().ok_or(Error::Stale)?;
         if pending.generation!=generation||pending.request.expired(){
             self.advance()?;
             return Err(Error::Stale);
         }
+        if matches!(&pending.request,Request::Provider(_)){self.available()?;}
         self.advance()?;
         self.inventory=None;
         self.observation_failed=false;
-        let process=pending.request.open_console(daemon)?;
+        let process=match pending.request{
+            Request::Provider(request)=>request.open_console(daemon)?,
+            Request::Recovery(request)=>request.open_console(daemon)?,
+        };
         self.active=Some(Active{generation:self.generation,process});
         Ok(())
     }
