@@ -656,7 +656,7 @@ bf5128615857ec3ab5692a34cfc7469f35db97e1f628c2c4812de2e3c3784335  scripts/valida
 d3bd05a881266982c8219813fc8cd83b1c4ac940e03d817c24b364722bde09c2  scripts/validation/retrieval_fixture_contract.py
 5f3b47ed06a6d221c9f95606ba708d3a115bdd54b3a19c0c7907736076188bfa  scripts/validation/sqlite_contract.py
 45643d1ea080d8affa5dceeb00877864fe6c10bc46007411284e0ac71317dc44  docs/evidence/f14-claude-ipc-wire/account-switch.md
-7e788ff9c9b721c83daa46241babfc262d202efb2fe3716e7b59838eaadba62f  crates/provider-gateway/src/claude/manual/native/status.rs
+963c0688445277a744fd43ba3ae3e2b6c7e5fb5339c59faada5d273ff9c23a27  crates/provider-gateway/src/claude/manual/native/status.rs
 ac46f07453dcf1471b384a9e731498c8ab929a16e7348f35754b95a7ad0e17c1  docs/evidence/f14-claude-ipc-wire/external-auth-diagnostics.md
 e39e708ece5b365c7f7aebe42328e12b1ec3f08a34bf2c5f460bef2a0a47ab1f  docs/evidence/f14-claude-ipc-wire/live-profile-selector.md
 e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/f14-claude-ipc-wire/account-bound-transport.md
@@ -667,7 +667,7 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
 3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
 fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
-e0d40673176960ddc924cd62f67083610451a5b28c98495c8d1e29fb1182338e  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
+1b56618c879007e21cb5e33153e2b27b9420aa581792e3db10056a11624e499e  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
 017bb8163cc6612b155b9ad5e584e8bce3d78deda2c5a2d007a93df8a988b22c  docs/evidence/f14-claude-ipc-wire/windows-external-profile.md
 3756d32d309f20df8e5f9118075c97d29c3c5707ef23d1b5c4f40d7ef67c4554  docs/evidence/f14-claude-ipc-wire/cancellation-safe-owner-close.md
 5cf8b0fc4c9c1486530eeeff5c532de27a8f805bcd45fb1b20904c149dbb4afe  crates/provider-gateway/src/claude/manual/native/catalog/windows/principal.rs
@@ -712,3 +712,4 @@ b1c4563e54c6e8cf716853180f5b079a392754932bbaf091a9e6a75763648dec  docs/evidence/
 2cc356b1e4063feaea410e8a60887d1fbb5b31bb627160598e8479bcc12d0df5  docs/evidence/f14-claude-ipc-wire/windows-offline-instance-lease.md
 93ff51e6cdfb91689ba1c3b4fdf68607d35bf6be572413953b116a0be099f7ba  docs/evidence/f14-claude-ipc-wire/windows-maintenance-recovery.md
 2f5db78bcfd961901739ddd6321c2e238e2d02857e3c4fa15608a6e9036f2c33  docs/evidence/f14-claude-ipc-wire/windows-diagnostic-cleanup.md
+3e8e80bea2539d2190dd53eff20a04767a38bfea757129418ac5f6c1d4c04b89  docs/evidence/f14-claude-ipc-wire/windows-diagnostic-cli-compatibility.md

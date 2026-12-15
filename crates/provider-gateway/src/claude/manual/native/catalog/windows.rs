@@ -54,14 +54,15 @@ impl Mode{
             Self::Open=>&[],
             Self::ResumePicker=>&["--resume"],
             Self::AuthStatus=>&["auth","status","--text"],
-            Self::AuthDiagnostic=>&["auth","status","--json"],
+            // Official CLI emits JSON by default; no undocumented format flag.
+            Self::AuthDiagnostic=>&["auth","status"],
             Self::AuthLogin=>&["auth","login"],
             Self::AuthLogout=>&["auth","logout"],
         }
     }
     fn review_tag(self)->u8{
         match self{Self::Open=>0,Self::ResumePicker=>1,
-            Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4,Self::AuthDiagnostic=>5}
+            Self::AuthStatus=>2,Self::AuthLogin=>3,Self::AuthLogout=>4,Self::AuthDiagnostic=>6}
     }
 }
 #[derive(Clone,PartialEq,Eq)]
@@ -925,7 +926,7 @@ mod tests{
         let base=review();
         let cases=[
             (Mode::AuthStatus,&["auth","status","--text"][..]),
-            (Mode::AuthDiagnostic,&["auth","status","--json"][..]),
+            (Mode::AuthDiagnostic,&["auth","status"][..]),
             (Mode::AuthLogin,&["auth","login"][..]),
             (Mode::AuthLogout,&["auth","logout"][..]),
         ];

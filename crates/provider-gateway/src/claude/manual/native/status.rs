@@ -1,7 +1,8 @@
 //! Diagnostic projection of official CLI auth status. This is intentionally
 //! not an authorization source and cannot produce AccountObservation or Pin.
 //! No process, token, identity string, output payload or file is retained.
-use serde::Deserialize;
+use serde::{Deserialize,Deserializer,de::{self,Visitor}};
+use std::fmt;
 use std::path::{Path,PathBuf};
 
 pub const MAX_REPORT_BYTES:usize=16*1024;
@@ -26,9 +27,33 @@ struct Raw<'a>{
     api_provider:Option<&'a str>,
     config_directory:PathBuf,
     subscription_type:Option<&'a str>,
-    email:Option<&'a str>,
-    org_id:Option<&'a str>,
-    login_expires_at:Option<&'a str>,
+    #[serde(default,deserialize_with="presence")]
+    email:bool,
+    #[serde(default,deserialize_with="presence")]
+    org_id:bool,
+    #[serde(default,deserialize_with="presence")]
+    login_expires_at:bool,
+}
+/// Observe whether a nullable string contains text, including escaped
+/// Unicode, without retaining its value in the decoded report or Raw.
+/// Do not coerce numeric/array/object fields to identity evidence.
+fn presence<'de,D:Deserializer<'de>>(deserializer:D)->Result<bool,D::Error>{
+    struct Presence;
+    impl<'de> Visitor<'de> for Presence{
+        type Value=bool;
+        fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+            f.write_str("a nullable string")
+        }
+        fn visit_none<E:de::Error>(self)->Result<bool,E>{Ok(false)}
+        fn visit_unit<E:de::Error>(self)->Result<bool,E>{Ok(false)}
+        fn visit_some<D:Deserializer<'de>>(self,d:D)->Result<bool,D::Error>{
+            d.deserialize_str(self)
+        }
+        fn visit_str<E:de::Error>(self,value:&str)->Result<bool,E>{
+            Ok(!value.trim().is_empty())
+        }
+    }
+    deserializer.deserialize_option(Presence)
 }
 /// Accept only the same Windows drive-path spelling with or without the
 /// extended-length prefix. The provider may print an ordinary DOS path
@@ -72,9 +97,8 @@ pub fn decode(bytes:&[u8],exit_code:i32,expected:&Path)->Result<Report,Error>{
         }
     }else{Plan::Unknown};
     Ok(Report{login,plan,
-        identity_present:login==Login::ReportedClaudeAi&&raw.email.is_some_and(|x|!x.trim().is_empty())&&
-            raw.org_id.is_some_and(|x|!x.trim().is_empty()),
-        expiry_present:login==Login::ReportedClaudeAi&&raw.login_expires_at.is_some_and(|x|!x.trim().is_empty())})
+        identity_present:login==Login::ReportedClaudeAi&&raw.email&&raw.org_id,
+        expiry_present:login==Login::ReportedClaudeAi&&raw.login_expires_at})
 }
 
 #[cfg(test)]
@@ -116,6 +140,24 @@ mod tests{
             assert!(!r.identity_present);
         }
         assert_eq!(decode(&payload(true,"claude.ai","other",&dir),0,&dir).unwrap().login,Login::Unknown);
+    }
+    #[test]
+    fn nullable_and_escaped_identity_fields_project_without_retaining_text(){
+        let dir=path();
+        let base=String::from_utf8(payload(true,"claude.ai","firstParty",&dir)).unwrap();
+        let escaped=base.replace("redacted@example.invalid",r"red\u0061cted@example.invalid")
+            .replace("\"example\"",r#""org\u00e1""#);
+        let report=decode(escaped.as_bytes(),0,&dir).unwrap();
+        assert!(report.identity_present);
+        assert!(report.expiry_present);
+        assert!(!format!("{report:?}").contains("redacted"));
+        let nullable=base.replace("\"redacted@example.invalid\"","null")
+            .replace("\"2027-01-01\"","null");
+        let report=decode(nullable.as_bytes(),0,&dir).unwrap();
+        assert!(!report.identity_present);
+        assert!(!report.expiry_present);
+        let invalid=base.replace("\"redacted@example.invalid\"","42");
+        assert_eq!(decode(invalid.as_bytes(),0,&dir),Err(Error::Malformed));
     }
     #[test]
     fn directory_exit_and_duplicate_fields_are_checked(){
