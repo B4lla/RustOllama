@@ -97,6 +97,8 @@ impl Flight {
 }
 struct Completed { flight:Flight, audit:Output }
 pub mod settlement;
+#[cfg(feature="linux-mcp-oauth")]
+pub mod oauth_authority;
 
 pub struct DaemonBackend<'a,A:Authority> {
     instance:&'a Instance,

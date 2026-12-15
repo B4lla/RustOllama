@@ -100,3 +100,7 @@ Separate expiring Credential approval for transferring a previously approved acc
 ## Existing HTTPS/SSE route for authorized tools/call
 
 Reused #13's private MCP read plan, SDK adapter and fenced host on the existing #30 DNS/TLS/peer-pinned HTTP client. Added an explicit Call profile with bounded response, exact wire revision/session header, separate call/POST/DNS review, no fallback or retry. Reused the same reviewed Discovery object (no duplicate catalog); route consumes the one-use F18 Stage. Existing manager preflight and snapshot schema checks replace the unreconciled manager discovery method from #13. No mount, actual network call or test execution. Only opt-in features.
+
+## Resident OAuth authority and conversation router
+
+Ported #13 conversation router, service, manager CAS/registry projection and LocalOAuthAuthority, without replacing existing manager or dispatcher. Exact selected tool map is reconstructed from F01 including Off rows; F18 record/credential and manifest bytes/typed endpoint are checked on mount. ProductCredentials exposes a synchronous scoped mount callback borrowing the original resident broker (no Arc of a second broker or database). LocalHost remains responsible for authenticated approvals, live physical observations and egress. No automatic startup, IPC, or real invocation; no builds/tests run.

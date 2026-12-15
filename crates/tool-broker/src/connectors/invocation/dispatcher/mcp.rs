@@ -5,6 +5,8 @@ use super::{Invocation, Report, Transport, TransportError};
 pub use output::{FieldKind, FieldRule};
 mod output;
 pub mod discovery;
+pub mod router;
+pub mod service;
 #[cfg(feature="mcp-authorized-http-lab")]
 pub mod remote;
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
@@ -96,6 +98,7 @@ pub trait SdkSession {
     fn call_once(&mut self, call: Call<'_>) -> Result<Reply, Error>;
     /// Best effort cancellation and quarantine/close; no guarantee of cleanup.
     fn quarantine(&mut self, request_id: [u8; 32]);
+    fn close(&mut self){self.quarantine([0;32]);}
 }
 pub struct McpTransport<S> {
     sdk: S,
@@ -182,7 +185,7 @@ impl<S: SdkSession> McpTransport<S> {
     /// Called by the host on discovery change, auth expiry or disconnect.
     /// Create a freshly negotiated instance to use a changed catalog.
     pub fn invalidate(&mut self) {
-        self.closed = true;
+        if !self.closed{self.closed=true;self.sdk.close();}
     }
     fn fail(&mut self, id: [u8; 32]) -> Result<Report, TransportError> {
         self.closed = true;

@@ -169,6 +169,7 @@ pub trait Journal {
 
 /// Borrowed only for one authorized transport call; construction is private.
 pub struct Invocation<'a> {
+    scope:&'a Scope,
     binding: &'a Binding,
     key: &'a ToolKey,
     fingerprint: [u8; 32],
@@ -179,6 +180,7 @@ pub struct Invocation<'a> {
     checkpoint: &'a mut dyn FnMut() -> bool,
 }
 impl<'a> Invocation<'a> {
+    pub fn scope(&self)->&'a Scope{self.scope}
     pub fn binding(&self) -> &'a Binding {
         self.binding
     }
@@ -619,6 +621,7 @@ impl<J: Journal> Dispatcher<J> {
                 Err(TransportError)
             } else {
                 transport.invoke(Invocation {
+                    scope:&intent.scope,
                     binding,
                     key: &intent.key,
                     fingerprint: id,

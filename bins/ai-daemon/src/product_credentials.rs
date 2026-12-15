@@ -1807,3 +1807,29 @@ impl ProductCredentials{
             environment,policy,approval,deadline,limits).await
     }
 }
+
+#[cfg(feature="linux-mcp-oauth")]
+impl ProductCredentials{
+    /// Mount for a synchronous authenticated host operation under the same
+    /// leased Instance and broker. The service cannot outlive this borrow
+    /// or be transferred to another thread. Never clone or reopen the vault.
+    pub fn with_mounted_connector_service<H,A,T>(
+        &mut self,scope:ai_tool_broker::Scope,run:ai_domain::RunId,epoch:[u8;32],
+        host:H,accounts:Vec<crate::connector_dispatch_backend::resident::oauth_authority::RemoteAccount<A>>,
+        consume:impl for<'a> FnOnce(&mut crate::connector_dispatch_backend::resident::oauth_authority::LocalService<'a,LeasedStore<LinuxStore>,H>)
+            ->Result<T,ai_tool_broker::connectors::invocation::dispatcher::JournalError>,
+    )->Result<T,ai_tool_broker::connectors::invocation::dispatcher::JournalError>
+    where H:crate::connector_dispatch_backend::resident::oauth_authority::LocalHost,
+        A:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Authority+'static{
+        use crate::connector_dispatch_backend::resident::oauth_authority::{LocalOAuthAuthority,mount};
+        use ai_tool_broker::connectors::invocation::dispatcher::JournalError;
+        if tokio::runtime::Handle::try_current().is_ok(){return Err(JournalError);}
+        let uid=ai_ipc::linux::local_uid().map_err(|_|JournalError)?;
+        let (db,broker)=self.ready_parts().map_err(|_|JournalError)?;
+        let lease=tokio::sync::Mutex::new(broker);
+        let authority=LocalOAuthAuthority::new(db.as_ref(),uid,scope,&lease,host)?;
+        let now=SystemClock.now_ms().map_err(|_|JournalError)?;
+        let mut service=mount(authority,run,epoch,accounts,now)?;
+        consume(&mut service)
+    }
+}

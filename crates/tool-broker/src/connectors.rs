@@ -379,3 +379,115 @@ impl ConnectorManager {
         )
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketplaceTool {
+    pub descriptor: ToolDescriptor,
+    pub mode: ToolExposureMode,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketplaceAccount {
+    pub key: AccountKey,
+    pub health: Health,
+    pub expires_ms: u64,
+    pub tools: Vec<MarketplaceTool>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketplaceSnapshot {
+    pub revision: u64,
+    pub installed: Vec<Manifest>,
+    pub accounts: Vec<MarketplaceAccount>,
+}
+
+impl ConnectorManager {
+    /// Trusted host view for the exact conversation. Never contains tokens,
+    /// endpoints, schema bodies or target digests. Expired tools are hidden.
+    pub fn marketplace_snapshot(&mut self, now: u64) -> Result<MarketplaceSnapshot, Error> {
+        self.observe(now)?;
+        let accounts = self.accounts.iter().map(|(key, account)| {
+            let expired = now >= account.expires_ms;
+            let health = if expired { Health::Expired }
+                else if account.tools.is_empty() { Health::Blocked }
+                else if account.tools.values().any(|(_, mode)| *mode != ToolExposureMode::Off) { Health::Enabled }
+                else { Health::Connected };
+            let tools = if expired { Vec::new() } else {
+                account.tools.values().map(|(descriptor, mode)| MarketplaceTool {
+                    descriptor: descriptor.clone(), mode: *mode,
+                }).collect()
+            };
+            MarketplaceAccount { key: key.clone(), health, expires_ms: account.expires_ms, tools }
+        }).collect();
+        Ok(MarketplaceSnapshot { revision: self.revision,
+            installed: self.installed.values().cloned().collect(), accounts })
+    }
+
+    fn require_revision(&self, expected: u64) -> Result<(), Error> {
+        if self.revision == expected { Ok(()) } else { Err(Error::Stale) }
+    }
+
+    /// CAS entrypoints for authenticated host consumers. The caller still
+    /// verifies user approval, exact binding and manifest provenance.
+    pub fn install_at_revision(&mut self, expected: u64, manifest: Manifest) -> Result<(), Error> {
+        self.require_revision(expected)?;
+        self.install_reviewed(manifest)
+    }
+    pub fn uninstall_at_revision(&mut self, expected: u64, connector: &str) -> Result<(), Error> {
+        self.require_revision(expected)?;
+        self.uninstall(connector)
+    }
+    pub fn disconnect_at_revision(&mut self, expected: u64, key: &AccountKey) -> Result<(), Error> {
+        self.require_revision(expected)?;
+        self.disconnect(key)
+    }
+    pub fn select_at_revision(&mut self, expected: u64, binding: &Binding, key: &ToolKey,
+        mode: ToolExposureMode, now: u64) -> Result<(), Error> {
+        self.require_revision(expected)?;
+        self.select(binding, key, mode, now)
+    }
+
+    /// Replace F10 from live F17 selections intersected with dispatcher policy.
+    /// Always invalidates old handles; never copies Off or denied entries.
+    /// Caller supplies the authoritative current permissions and serializes
+    /// this with turn creation. No authorization to invoke or auto-approval.
+    pub fn sync_registry(&mut self, registry: &mut crate::toolset::ToolRegistry,
+        permissions: &invocation::dispatcher::Permissions, expected: u64, now: u64)
+        -> Result<usize, Error> {
+        if registry.scope() != &self.scope { return Err(Error::Denied); }
+        registry.disconnect().map_err(|_| Error::Limit)?;
+        self.require_revision(expected)?;
+        self.observe(now)?;
+        let mut selected = Vec::new();
+        let mut expiry = u64::MAX;
+        for account in self.accounts.values() {
+            if now >= account.expires_ms { continue; }
+            for (descriptor, mode) in account.tools.values() {
+                if *mode == ToolExposureMode::Off
+                    || permissions.decide(&self.scope, &descriptor.key, descriptor.action) == crate::Decision::Deny {
+                    continue;
+                }
+                expiry = expiry.min(account.expires_ms);
+                selected.push((descriptor.clone(), *mode));
+            }
+        }
+        // A synchronized empty catalog is valid for a tool-free turn, unlike
+        // a disconnected registry. It carries no callable handles.
+        if selected.is_empty() {
+            let expiry = now.checked_add(60_000).ok_or(Error::Limit)?;
+            registry.replace(Vec::new(), now, expiry).map_err(|_| Error::Invalid)?;
+            return Ok(0);
+        }
+        let count = selected.len();
+        let result = (|| {
+            registry.replace(selected.iter().map(|(d, _)| d.clone()).collect(), now, expiry)
+                .map_err(|_| Error::Invalid)?;
+            for (descriptor, mode) in selected {
+                registry.select(&descriptor.key, mode, now).map_err(|_| Error::Invalid)?;
+            }
+            Ok(count)
+        })();
+        if result.is_err() { registry.disconnect().map_err(|_| Error::Limit)?; }
+        result
+    }
+}
+
+impl Exposure { pub fn descriptor(&self)->&ToolDescriptor { &self.descriptor } }
