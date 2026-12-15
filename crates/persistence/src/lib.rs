@@ -4,6 +4,7 @@ mod backup_manifest;
 mod backup_rotation;
 mod backup_inventory;
 mod catalog;
+pub mod connector_dispatch;
 mod events;
 mod history;
 mod local_owner;
