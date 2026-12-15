@@ -86,7 +86,8 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         }
         #[cfg(any(target_os = "linux", windows))]
         {
-            if pool.views().iter().any(|w| w.surface == crate::lifecycle::Surface::CodexAppServer
+            if process.broker_check(now, &lease.run, &segment.thread, segment.policy_revision).is_err()
+                || pool.views().iter().any(|w| w.surface == crate::lifecycle::Surface::CodexAppServer
                 && w.worker != process.worker())
                 || process.worker() != lease.worker || process.connection.as_ref() != Some(session.connection())
                 || process.closed || process.interrupted_io || session.phase() != codex::Phase::Ready
@@ -271,7 +272,10 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         decoder: &wire_v2::Decoder,
         review: impl FnOnce(&super::reuse::Retention, &Lease) -> Result<super::reuse::Review, ProcessError>,
     ) -> Result<(), Error> {
-        if !self.retained() || resume.segment != self.segment || account.key != self.account.key {
+        // A broker permit belongs to one turn, not a retained session.
+        // Close/reopen rather than reusing the previous grant for a successor.
+        if self.process.as_ref().is_some_and(|p| p.broker_permit.is_some())
+            || !self.retained() || resume.segment != self.segment || account.key != self.account.key {
             return Err(Error::State);
         }
         let transport = self.process.as_mut().ok_or(Error::State)?.resume_retained(
@@ -298,7 +302,10 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         where A: super::compact::Host
     {
         let now = clock();
-        if !self.retained() || resume.segment != self.segment || account.key != self.account.key {
+        // A broker permit belongs to one turn, not a retained session.
+        // Close/reopen rather than reusing the previous grant for a successor.
+        if self.process.as_ref().is_some_and(|p| p.broker_permit.is_some())
+            || !self.retained() || resume.segment != self.segment || account.key != self.account.key {
             return Err(Error::State);
         }
         self.pool.advance(now).map_err(ProcessError::from)?;

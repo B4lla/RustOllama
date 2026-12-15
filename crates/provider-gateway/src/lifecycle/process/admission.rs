@@ -30,6 +30,7 @@ pub struct Reservation {
     segment: Segment,
     access: AccessReview,
     negotiated: Negotiated,
+    permit: Option<crate::credential_broker::native_adapter::CodexPermit>,
 }
 impl Reservation {
     pub fn start(&self) -> &Start { &self.start }
@@ -39,6 +40,10 @@ impl Reservation {
     fn check(&self, journal: &Journal, store: &mut impl AnchorStore,
         authority: &mut impl Authority, now: u64) -> Result<(), Error> {
         if now >= self.start.deadline_ms { return Err(Error::Timeout); }
+        if let Some(permit) = &self.permit {
+            permit.check(now, &self.selection.run, self.selection.generation,
+                &self.segment.thread, self.segment.policy_revision).map_err(|_| Error::Review)?;
+        }
         self.access.check(&self.segment.thread, &self.selection.snapshot, &self.negotiated, now, true)?;
         journal.check_reserved_start(store, self.anchor, now, &self.selection, &self.segment)
             .map_err(|_| Error::Review)?;
@@ -49,7 +54,7 @@ impl Reservation {
             .map_err(|_| Error::Review)
     }
 
-    fn launch_inner(self, pool: &mut Pool, prepared: Prepared, review: LaunchReview,
+    fn launch_inner(mut self, pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         journal: &Journal, store: &mut impl AnchorStore, authority: &mut impl Authority,
         tree: Tree, clock: impl FnOnce() -> u64,
     ) -> Result<StartingProcess, Failure> {
@@ -59,12 +64,13 @@ impl Reservation {
             || !matches!(&worker.state, State::Starting(s) if s == &self.start) {
             return Err(Error::State.into());
         }
-        let process = Process::launch_tree_checked(pool, prepared, review,
+        let mut process = Process::launch_tree_checked(pool, prepared, review,
             &self.selection.snapshot, &self.negotiated, tree, || {
                 let now = clock();
                 self.check(journal, store, authority, now)?;
                 Ok(now)
             })?;
+        process.broker_permit = self.permit.take();
         Ok(StartingProcess { process, reservation: self })
     }
 
@@ -91,10 +97,34 @@ impl Reservation {
 /// claim, then replace the live Pool and Book. A failed CAS leaves no
 /// new live worker; the journal may still hold the uncertain reservation.
 /// This never authorizes reuse of an existing parked process.
+#[cfg(any(test, feature = "codex-legacy-lab"))]
 pub fn reserve_new(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
     store: &mut impl AnchorStore, authority: &mut impl Authority, now: u64,
     segment: Segment, selection: SelectionReview, access: AccessReview,
     negotiated: Negotiated, resume: Option<ResumeReview>,
+) -> Result<Reservation, Failure> {
+    reserve_inner(pool, book, journal, store, authority, now,
+        segment, selection, access, negotiated, resume, None)
+}
+
+/// Production reservation requires the capability transferred by the
+/// native broker flight. No grant-free physical start in default builds.
+pub fn reserve_brokered(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
+    store: &mut impl AnchorStore, authority: &mut impl Authority, now: u64,
+    segment: Segment, selection: SelectionReview, access: AccessReview,
+    negotiated: Negotiated, resume: Option<ResumeReview>,
+    permit: crate::credential_broker::native_adapter::CodexPermit,
+) -> Result<Reservation, Failure> {
+    permit.check(now, &selection.run, selection.generation, &segment.thread,
+        segment.policy_revision).map_err(|_| Error::Review)?;
+    reserve_inner(pool, book, journal, store, authority, now,
+        segment, selection, access, negotiated, resume, Some(permit))
+}
+fn reserve_inner(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
+    store: &mut impl AnchorStore, authority: &mut impl Authority, now: u64,
+    segment: Segment, selection: SelectionReview, access: AccessReview,
+    negotiated: Negotiated, resume: Option<ResumeReview>,
+    permit: Option<crate::credential_broker::native_adapter::CodexPermit>,
 ) -> Result<Reservation, Failure> {
     pool.advance(now).map_err(Error::from)?;
     journal.require_published(store)?;
@@ -122,7 +152,7 @@ pub fn reserve_new(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
     let anchor = journal.commit_acquire(now, store, &selection, &segment, previous)?;
     *pool = next_pool;
     *book = next_book;
-    Ok(Reservation { start, anchor, selection, segment, access, negotiated })
+    Ok(Reservation { start, anchor, selection, segment, access, negotiated, permit })
 }
 
 /// Owns the child until a checked startup completes. The raw Process

@@ -143,6 +143,7 @@ impl Process {
             return Err(Error::State);
         }
         w.review.check(&w.thread, account, negotiated, now, true)?;
+        self.broker_check(now, &self.start.run, &w.thread, w.review.policy_revision)?;
         if !matches!(self.child.try_wait(), Ok(None)) { return Err(Error::Disconnected); }
         self.check_group()?;
         Ok(())
@@ -163,12 +164,17 @@ impl Process {
     ) -> Result<(), Error> {
         let now = clock();
         self.bootstrap_live(pool, now, gate, account, negotiated, authorize)?;
-        let duration = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
+        let duration = Self::budget(self.broker_deadline(gate.review.expires_ms.min(self.start.deadline_ms)), now, timeout_ms)?;
         let input = self.input.as_mut().ok_or(Error::State)?;
-        tokio::time::timeout(duration, async {
+        let io = tokio::time::timeout(duration, async {
             input.write_all(bytes).await?;
             input.flush().await
-        }).await.map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
+        });
+        let result = match &mut self.broker_permit {
+            Some(permit) => permit.observe(io).await.map_err(|_| Error::Review)?,
+            None => io.await,
+        };
+        result.map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
         self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)
     }
 
@@ -181,14 +187,18 @@ impl Process {
         let mut frames = framing::Decoder::new(framing::MAX_FRAME_BYTES).map_err(|_| Error::Limit)?;
         // One absolute per-RPC bound across all fragmented reads, not per chunk.
         let now = clock();
-        let budget = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
+        let budget = Self::budget(self.broker_deadline(gate.review.expires_ms.min(self.start.deadline_ms)), now, timeout_ms)?;
         let wall = tokio::time::Instant::now() + budget;
         loop {
             self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)?;
             let mut chunk = [0; READ_BYTES];
             let out = self.output.as_mut().ok_or(Error::State)?;
-            let n = tokio::time::timeout_at(wall, out.read(&mut chunk)).await
-                .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
+            let io = tokio::time::timeout_at(wall, out.read(&mut chunk));
+            let result = match &mut self.broker_permit {
+                Some(permit) => permit.observe(io).await.map_err(|_| Error::Review)?,
+                None => io.await,
+            };
+            let n = result.map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
             if n == 0 { return Err(Error::Disconnected); }
             self.bootstrap_live(pool, clock(), gate, account, negotiated, authorize)?;
             let mut decoded = None;
@@ -287,9 +297,13 @@ impl Process {
                 w.review.policy_revision, now, self.start.deadline_ms)?;
             if gate.review.evidence == w.review.evidence { return Err(Error::Review); }
             self.bootstrap_live(pool, now, &gate, account, negotiated, &mut authorize)?;
-            let duration = Self::budget(gate.review.expires_ms.min(self.start.deadline_ms), now, timeout_ms)?;
-            self.tree.release_gate(&mut self.child, self.input.as_mut().ok_or(Error::State)?,
-                self.output.as_mut().ok_or(Error::State)?, tokio::time::Instant::now() + duration).await?;
+            let duration = Self::budget(self.broker_deadline(gate.review.expires_ms.min(self.start.deadline_ms)), now, timeout_ms)?;
+            let release = self.tree.release_gate(&mut self.child, self.input.as_mut().ok_or(Error::State)?,
+                self.output.as_mut().ok_or(Error::State)?, tokio::time::Instant::now() + duration);
+            match &mut self.broker_permit {
+                Some(permit) => permit.observe(release).await.map_err(|_| Error::Review)??,
+                None => release.await?,
+            }
             self.bootstrap_live(pool, clock(), &gate, account, negotiated, &mut authorize)?;
             let mut session = codex::Session::new(connection.clone(), thread, resume).map_err(|_| Error::Review)?;
             let account_params = codex::wire_v2::requests::account_read().map_err(|_| Error::Review)?;

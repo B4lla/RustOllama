@@ -248,6 +248,7 @@ pub struct Process {
     interrupted_io: bool,
     closed: bool,
     tree: auth_tree::Tree,
+    broker_permit: Option<crate::credential_broker::native_adapter::CodexPermit>,
 }
 impl Process {
     /// Called within the host's Tokio runtime. Re-hash immediately before
@@ -298,7 +299,7 @@ impl Process {
         };
         Ok(Self { start: prepared.start, child, input: Some(input), output: Some(output),
             connection: None, bootstrap_attempted: false, parked: None, interrupted_io: false, closed: false,
-            tree })
+            tree, broker_permit: None })
     }
     /// Linux opt-in path: attach the owned child to a dedicated cgroup v2
     /// before bootstrap/RPC. This is post-spawn attachment, not atomic
@@ -371,6 +372,29 @@ impl Process {
         Ok(())
     }
 
+    fn broker_check(&self, now: u64, run: &RunId, thread: &ThreadBinding,
+        policy: Digest) -> Result<(), Error> {
+        match &self.broker_permit {
+            Some(permit) => permit.check_run(now, run, thread, policy).map_err(|_| Error::Review),
+            None if cfg!(any(test, feature = "codex-legacy-lab")) => Ok(()),
+            None => Err(Error::Review),
+        }
+    }
+
+    fn broker_deadline(&self, deadline: u64) -> u64 {
+        self.broker_permit.as_ref().map_or(deadline, |p| deadline.min(p.deadline_ms()))
+    }
+
+    fn claim_broker_text(&mut self, pool: &mut Pool, transport: &mut Transport,
+        text: &str) -> Result<(), Error> {
+        if let Some(permit) = &mut self.broker_permit {
+            if permit.claim_text(text).is_err() {
+                return Err(self.io_failed(pool, transport, Error::Review));
+            }
+        }
+        Ok(())
+    }
+
     fn budget(deadline: u64, now: u64, requested: u64) -> Result<Duration, Error> {
         if requested == 0 || requested > MAX_IO_MS { return Err(Error::Limit); }
         let left = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Timeout)?;
@@ -408,6 +432,10 @@ impl Process {
         if let Err(e) = transport.check_pinned_auth(pool, now, decoder, host) {
             return Err(self.reject_dispatch(pool, transport, e.into()));
         }
+        let broker_review = pool.worker(self.start.worker).map_err(Error::from)
+            .and_then(|w| self.broker_check(now, &transport.lease().run, &w.thread,
+                w.review.policy_revision));
+        if let Err(e) = broker_review { return Err(self.io_failed(pool, transport, e)); }
         self.active(pool, now, transport)
     }
 
@@ -420,10 +448,19 @@ impl Process {
         // observes interrupted_io; there is no resend of partial bytes.
         self.interrupted_io = true;
         let result = match self.input.as_mut() {
-            Some(input) => tokio::time::timeout(duration, async {
-                input.write_all(bytes).await?;
-                input.flush().await
-            }).await,
+            Some(input) => {
+                let io = tokio::time::timeout(duration, async {
+                    input.write_all(bytes).await?;
+                    input.flush().await
+                });
+                match &mut self.broker_permit {
+                    Some(permit) => match permit.observe(io).await {
+                        Ok(result) => result,
+                        Err(_) => return Err(self.io_failed(pool, transport, Error::Review)),
+                    },
+                    None => io.await,
+                }
+            },
             None => return Err(self.io_failed(pool, transport, Error::State)),
         };
         match result {
@@ -492,7 +529,7 @@ impl Process {
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
-        let deadline = deadline.min(transport.lease().deadline_ms);
+        let deadline = self.broker_deadline(deadline.min(transport.lease().deadline_ms));
         Self::budget(deadline, now, timeout_ms)?;
         let mut bytes = Vec::new();
         let ticket = match transport.send(pool, now, operation, account, negotiated, policy, Some(params), &mut bytes) {
@@ -588,8 +625,9 @@ impl Process {
         let now = clock();
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let expires = transport.auto_compaction().ok_or(Error::Review)?.expires_ms();
-        let deadline = transport.lease().deadline_ms.min(expires);
+        let deadline = self.broker_deadline(transport.lease().deadline_ms.min(expires));
         Self::budget(deadline, now, timeout_ms)?;
+        self.claim_broker_text(pool, transport, text)?;
         let mut bytes = Vec::new();
         let ticket = match transport.send_auto_text(pool, now, text, account, negotiated, policy,
             decoder, host, &mut bytes) {
@@ -626,7 +664,8 @@ impl Process {
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
         if !transport.history_ready() { return Err(Error::Review); }
         let params = codex::wire_v2::requests::start_text(proof.wire_id(), text)?;
-        let deadline = transport.lease().deadline_ms;
+        self.claim_broker_text(pool, transport, text)?;
+        let deadline = self.broker_deadline(transport.lease().deadline_ms);
         self.send_reviewed_pinned(pool, transport, codex::Operation::StartTurn, account, negotiated, policy,
             params, deadline, decoder, host, timeout_ms, clock).await
     }
@@ -706,11 +745,20 @@ impl Process {
     ) -> Result<ReadProgress, Error> {
         let now = clock();
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
-        let duration = Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        let duration = Self::budget(self.broker_deadline(transport.lease().deadline_ms), now, timeout_ms)?;
         let mut bytes = [0; READ_BYTES];
         self.interrupted_io = true;
         let result = match self.output.as_mut() {
-            Some(output) => tokio::time::timeout(duration, output.read(&mut bytes)).await,
+            Some(output) => {
+                let io = tokio::time::timeout(duration, output.read(&mut bytes));
+                match &mut self.broker_permit {
+                    Some(permit) => match permit.observe(io).await {
+                        Ok(result) => result,
+                        Err(_) => return Err(self.io_failed(pool, transport, Error::Review)),
+                    },
+                    None => io.await,
+                }
+            },
             None => return Err(self.io_failed(pool, transport, Error::State)),
         };
         self.interrupted_io = false;
