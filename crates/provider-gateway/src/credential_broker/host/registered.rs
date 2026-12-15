@@ -16,6 +16,14 @@ pub trait RegisteredCollector {
     fn stop_signal(&self) -> Result<StopSignal, Error>;
 }
 
+/// Trusted physical recovery route for Git only. A successful return
+/// means the exact stopped execution and all its effects were reconciled.
+/// No grant replay, process launch, new credential use or result receipt.
+pub trait RegisteredGitRecovery: RegisteredCollector {
+    fn recover_stopped<'a>(&'a mut self, plan: &'a RegisteredRecoveryPlan)
+        -> impl std::future::Future<Output = Result<(), Error>> + 'a;
+}
+
 /// Linear host-only session. The caller must await all journal operations.
 /// Cancellation of collect is safe; dropping a session requests stop and
 /// leaves the exact durable hold for explicit reconciliation.
@@ -193,6 +201,40 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
                 Err(error)
             }
         }
+    }
+
+    /// Explicit recovery while the original physical supervisor is still
+    /// owned by this run. Keep it on errors/cancelled waits. No service
+    /// mutex across physical cleanup; recheck journal revisions before
+    /// consuming the independently observed evidence.
+    pub async fn recover_git(
+        &mut self, clock: &impl Clock, evidence: EvidenceId, confirmed: bool,
+    ) -> Result<(), Error>
+    where S: RegisteredGitRecovery {
+        if !confirmed || !matches!(&self.dispatch.access().operation, Operation::Git(_)) {
+            return Err(Error::Configuration);
+        }
+        // Never subsequently publish a normal receipt from this run.
+        self.collection_failed = true;
+        self.terminal = None;
+        self.request_stop(clock).await?;
+        let plan = {
+            let mut authority = self.service.lock().await;
+            let now = Self::sample(&mut authority, clock)?;
+            authority.plan_registered_recovery(now).await?
+        };
+        if plan.grant() != self.dispatch.grant() || plan.handle() != self.ticket.handle {
+            return Err(Error::Recovery);
+        }
+        // Do not impose a new execution deadline or retry the Git effect.
+        // Recovery can occur after the old grant has expired. The physical
+        // collector must bound its own cleanup and observations.
+        self.supervisor.recover_stopped(&plan).await?;
+        let mut authority = self.service.lock().await;
+        let now = Self::sample(&mut authority, clock)?;
+        authority.reconcile_registered(now, plan, evidence, confirmed, true, false).await?;
+        self.stop.disarm();
+        Ok(())
     }
 
     /// Revalidate the fresh host observation and derive native usage from

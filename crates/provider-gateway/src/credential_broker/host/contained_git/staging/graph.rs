@@ -7,7 +7,7 @@ use super::{ReadAttestation, ReadAttestor, RefWitness, read_optional, directory,
     require_local_objects, IO_BUDGET};
 use crate::credential_broker::{
     Access, Hash, host::{Error, contained_git::{Completed, clean_success}},
-    local_process::{ContainedTask, TreeReview},
+    local_process::{ContainedTask, Report, TreeReview},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -225,6 +225,7 @@ pub struct GraphAttestor<C> {
     witness: Option<RefWitness>,
     verified: bool,
     failed: bool,
+    probe_report: Option<Report>,
 }
 impl<C: CleanupAttestor> GraphAttestor<C> {
     pub fn new(review: Review, cleanup: C) -> Result<Self, Error> {
@@ -236,7 +237,7 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
             return Err(Error::Configuration);
         }
         Ok(Self { review: Some(review), cleanup, task: None, witness: None,
-            verified: false, failed: false })
+            verified: false, failed: false, probe_report: None })
     }
 }
 impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
@@ -273,6 +274,7 @@ impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
             let handle = task.handle();
             let report = task.collect(&witness.identity().grant, handle).await
                 .map_err(|_| Error::Recovery)?;
+            self.probe_report = Some(report);
             if !clean_success(&report) {
                 self.failed = true;
                 return Err(Error::Recovery);
@@ -290,6 +292,29 @@ impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
         Ok(ReadAttestation { witness: witness.clone(), commit_and_graph_verified: true,
             credential_copies_cleared: true, no_pending_external_effects: true })
     }
+}
+
+impl<C: CleanupAttestor> GraphAttestor<C> {
+    /// Recovery never runs the graph helper. If it was launched, collect
+    /// its own exact stop/cleanup, not just the original Git process.
+    pub(super) async fn stop_probe(&mut self, grant: &crate::credential_broker::Grant)
+        -> Result<(), Error>
+    {
+        if let Some(report) = &self.probe_report {
+            return if report.tree_empty() { Ok(()) } else { Err(Error::Recovery) };
+        }
+        if let Some(task) = self.task.as_mut() {
+            let handle = task.handle();
+            let report = task.stop_and_collect(grant, handle).await
+                .map_err(|_| Error::Recovery)?;
+            self.probe_report = Some(report);
+            return if report.tree_empty() { Ok(()) } else { Err(Error::Recovery) };
+        }
+        // A taken review with no returned task means a possibly ambiguous
+        // launch failure. Do not claim that no probe ran.
+        if self.review.is_some() { Ok(()) } else { Err(Error::Recovery) }
+    }
+    pub(super) fn cleanup_mut(&mut self) -> &mut C { &mut self.cleanup }
 }
 
 #[cfg(test)]

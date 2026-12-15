@@ -21,7 +21,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 mod registered;
-pub use registered::{RegisteredCollector, RegisteredRun};
+pub use registered::{RegisteredCollector, RegisteredGitRecovery, RegisteredRun};
 
 #[cfg(any(target_os = "linux", all(windows, feature = "windows-process-tree")))]
 pub mod contained_git;

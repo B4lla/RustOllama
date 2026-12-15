@@ -4,9 +4,11 @@
 //! A trusted host must provision a private tmpfs, exclusive writer/reader
 //! policy, credentials confined to this inventory, and disable swap/dumps
 //! as required. Unlink plus absence is NOT cryptographic erasure.
-use super::{RefWitness, graph::{CleanupAttestor, CleanupEvidence}, directory,
+use super::{RefWitness, ReadVerifier, graph::{CleanupAttestor, CleanupEvidence, GraphAttestor}, directory,
     still_directory, absent, same};
-use crate::credential_broker::{Access, Grant, Hash, GitAction, Operation, host::Error};
+use crate::credential_broker::{Access, Grant, Hash, GitAction, Operation,
+    host::{Error, RegisteredGitRecovery, RegisteredRecoveryPlan,
+        contained_git::{ContainedGit, Identity}}};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -235,10 +237,12 @@ impl Lease {
         self.check_inventory(Instant::now() + BUDGET)
     }
 
-    fn matches(&self,witness: &RefWitness) -> bool {
-        let identity = witness.identity();
+    fn matches_identity(&self, identity: &Identity) -> bool {
         identity.grant == self.grant && identity.access == self.access
-            && identity.staging == self.staging
+            && identity.staging == self.staging && identity.handle != [0;32]
+    }
+    fn matches(&self,witness: &RefWitness) -> bool {
+        self.matches_identity(witness.identity())
     }
     fn verify_empty(&self, deadline: Instant) -> Result<(), Error> {
         self.check_root(deadline)?;
@@ -275,6 +279,79 @@ impl Lease {
         self.state = State::Cleared;
         Ok(())
     }
+}
+
+/// Snapshot only the known inventory. Absent is accepted exclusively
+/// when the original pinned inode has zero links. An unexpected or
+/// replaced file is never adopted or deleted. The lease is still required.
+#[derive(Clone, PartialEq, Eq)]
+struct Remaining(Vec<Artifact>);
+impl Lease {
+    fn remaining(&self, deadline: Instant) -> Result<Remaining, Error> {
+        self.check_root(deadline)?;
+        let mut expected = Vec::new();
+        let mut kinds = Vec::new();
+        for (&kind,pinned) in &self.files {
+            check_time(deadline)?;
+            if absent(&self.root.join(kind.name()))? {
+                if pinned.file.metadata().map_err(|_| Error::Recovery)?.nlink() != 0 {
+                    return Err(Error::Recovery);
+                }
+            } else {
+                self.check_file(kind,pinned)?;
+                expected.push(OsString::from(kind.name()));
+                kinds.push(kind);
+            }
+        }
+        expected.sort();
+        if list(&self.root,deadline)? != expected { return Err(Error::Recovery); }
+        Ok(Remaining(kinds))
+    }
+
+    /// Explicitly resume cleanup of the same original inventory. Never
+    /// delete an unknown inode; compare the entire snapshot before any
+    /// unlink. Failed partial recovery remains uncertain.
+    fn recover_remaining(&mut self, identity: &Identity, snapshot: &Remaining)
+        -> Result<(), Error>
+    {
+        if !self.matches_identity(identity) { return Err(Error::Recovery); }
+        let deadline = Instant::now()+BUDGET;
+        if self.remaining(deadline)? != *snapshot { return Err(Error::Recovery); }
+        self.state = State::Uncertain;
+        for &kind in &snapshot.0 {
+            self.check_root(deadline)?;
+            let pinned = self.files.get(&kind).ok_or(Error::Recovery)?;
+            self.check_file(kind,pinned)?;
+            fs::remove_file(self.root.join(kind.name())).map_err(|_| Error::Recovery)?;
+            if !absent(&self.root.join(kind.name()))?
+                || pinned.file.metadata().map_err(|_| Error::Recovery)?.nlink() != 0
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        if !self.remaining(deadline)?.0.is_empty() { return Err(Error::Recovery); }
+        self.files.clear();
+        self.verify_empty(deadline)?;
+        self.state = State::Cleared;
+        Ok(())
+    }
+}
+
+/// Recovery is not a successful Git result: the boundary evidence is
+/// scoped to the stopped grant/handle, not a possibly nonexistent ref.
+pub struct RecoveryBoundaryEvidence {
+    pub identity: Identity,
+    pub all_writers_and_helpers_stopped: bool,
+    pub no_external_credential_copies: bool,
+    pub no_pending_external_effects: bool,
+}
+pub trait RecoveryBoundaryObserver {
+    fn observe_stopped<'a>(&'a mut self, identity: &'a Identity)
+        -> impl std::future::Future<Output=Result<RecoveryBoundaryEvidence,Error>> + 'a;
+}
+fn recovery_matches(proof: &RecoveryBoundaryEvidence, identity: &Identity) -> bool {
+    proof.identity == *identity && proof.all_writers_and_helpers_stopped
+        && proof.no_external_credential_copies && proof.no_pending_external_effects
 }
 
 /// Independent authenticated observation. In particular, closing a local
@@ -320,6 +397,40 @@ impl<B: BoundaryObserver> CleanupAttestor for EphemeralCleanup<B> {
         self.lease.verify_empty(Instant::now()+BUDGET)?;
         Ok(CleanupEvidence { witness: witness.clone(), credential_copies_cleared: true,
             no_pending_external_effects: true })
+    }
+}
+
+impl<B: BoundaryObserver + RecoveryBoundaryObserver> EphemeralCleanup<B> {
+    async fn recover_stopped(&mut self, identity: &Identity) -> Result<(), Error> {
+        if !self.lease.matches_identity(identity) { return Err(Error::Recovery); }
+        let before = self.lease.remaining(Instant::now()+BUDGET)?;
+        let proof = tokio::time::timeout(Duration::from_secs(2),
+            self.boundary.observe_stopped(identity)).await.map_err(|_| Error::Recovery)??;
+        if !recovery_matches(&proof,identity) { return Err(Error::Recovery); }
+        self.lease.recover_remaining(identity,&before)?;
+        let after = tokio::time::timeout(Duration::from_secs(2),
+            self.boundary.observe_stopped(identity)).await.map_err(|_| Error::Recovery)??;
+        if !recovery_matches(&after,identity) { return Err(Error::Recovery); }
+        self.lease.verify_empty(Instant::now()+BUDGET)
+    }
+}
+
+/// The real contained read supervisor can reconcile even when clone/fetch
+/// never produced a ref. Both physical task reports must prove emptiness.
+/// No original command or offline probe is launched during recovery.
+impl<B: BoundaryObserver + RecoveryBoundaryObserver> RegisteredGitRecovery
+    for ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>>
+{
+    async fn recover_stopped<'a>(&'a mut self, plan: &'a RegisteredRecoveryPlan)
+        -> Result<(), Error>
+    {
+        let identity = {
+            let (identity, _) = self.recovery_report(plan).await?;
+            identity.clone()
+        };
+        let graph = &mut self.verifier.attestor;
+        graph.stop_probe(&identity.grant).await?;
+        graph.cleanup_mut().recover_stopped(&identity).await
     }
 }
 

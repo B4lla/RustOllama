@@ -315,6 +315,37 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
     }
 }
 
+/// Internal recovery collection; even a failed gate/exit can be recovered
+/// with positive physical tree cleanup and independent effect evidence.
+/// No successful ref is required. Retain the report for a later explicitly
+/// reviewed recovery if a journal revision changed.
+#[cfg(target_os = "linux")]
+impl<V: PostconditionVerifier> ContainedGit<V> {
+    async fn recovery_report(&mut self, plan: &super::RegisteredRecoveryPlan)
+        -> Result<(&Identity, &Report), Error>
+    {
+        let identity = self.identity.as_ref().ok_or(Error::Recovery)?;
+        if identity.grant != plan.grant() || identity.handle != plan.handle() {
+            return Err(Error::Recovery);
+        }
+        self.consumed = true;
+        if self.completed.is_none() {
+            let task = self.task.as_mut().ok_or(Error::Recovery)?;
+            let report = task.stop_and_collect(&identity.grant, identity.handle).await
+                .map_err(|_| Error::Recovery)?;
+            let staging_root = self.staging_root.clone().ok_or(Error::Recovery)?;
+            let stop = task.stop_signal()?;
+            let control = self.observation_control.take().ok_or(Error::Recovery)?
+                .bind_registered(stop.sender.subscribe());
+            self.completed = Some(Completed { identity: identity.clone(), report,
+                staging_root, control, stop });
+        }
+        let completed = self.completed.as_ref().ok_or(Error::Recovery)?;
+        if !completed.report.tree_empty() { return Err(Error::Recovery); }
+        Ok((&completed.identity, &completed.report))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
