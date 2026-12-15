@@ -100,6 +100,17 @@ impl<B: OsStore> Runtime<B> {
             return Err(Error::Principal);
         }
         if !db.provider_schema_ready().await? { return Err(Error::SchemaPending); }
+        if mode == Mode::ProvisionConfirmed {
+            // Reject any previous witness before making either local
+            // profile file. Broker provisioning independently checks SQL.
+            for kind in [Kind::Authority, Kind::Vault, Kind::CodexProfiles, Kind::CodexRegistry] {
+                let key = ai_provider_gateway::credential_broker::anchor::Key::new(
+                    install.installation, install.owner.clone(), kind).map_err(|_| Error::Principal)?;
+                if install.witness.read(&key).map_err(|_| Error::RecoveryRequired)?.is_some() {
+                    return Err(Error::RecoveryRequired);
+                }
+            }
+        }
         let root = db.directory().join("codex-authority");
         let profile_path = root.join("profiles.journal");
         let registry_path = root.join("accounts.journal");
@@ -114,13 +125,6 @@ impl<B: OsStore> Runtime<B> {
         // repeated by deleting it or deriving a witness from local files.
         let (journal, mut profile_anchor, registry) = match mode {
             Mode::ProvisionConfirmed => {
-                for kind in [Kind::CodexProfiles, Kind::CodexRegistry] {
-                    let key = ai_provider_gateway::credential_broker::anchor::Key::new(
-                        install.installation, install.owner.clone(), kind).map_err(|_| Error::Principal)?;
-                    if install.witness.read(&key).map_err(|_| Error::RecoveryRequired)?.is_some() {
-                        return Err(Error::RecoveryRequired);
-                    }
-                }
                 use std::os::unix::fs::DirBuilderExt;
                 let mut builder = fs::DirBuilder::new(); builder.mode(0o700);
                 builder.create(&root).map_err(|_| Error::Path)?;
@@ -355,5 +359,23 @@ impl Installation {
         boundary_verified: bool) -> Result<Self, Error> {
         let witness = Configuration::linux_anchor_store(owner.clone(), installation, collection, boundary_verified)?;
         Ok(Self { owner, installation, witness })
+    }
+}
+
+#[cfg(feature = "linux-codex-store")]
+impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
+    /// Concrete Secret Service composition. Distinct pre-provisioned
+    /// collections are required. The local operator/host must have reviewed
+    /// persistence, access and the independent backup boundary.
+    pub async fn open_linux(db: Instance, owner: OwnerId, installation: [u8;32],
+        witness_collection: &str, credential_collection: &str,
+        boundary_confirmed: bool, mode: Mode, limits: Limits, clock: &impl Clock,
+    ) -> Result<Opened<ai_provider_gateway::credential_vault::linux_store::LinuxStore>, Error> {
+        if !boundary_confirmed || witness_collection == credential_collection
+            || !db.local_owner_matches(local_uid()?, &owner).await? { return Err(Error::Principal); }
+        if !db.provider_schema_ready().await? { return Err(Error::SchemaPending); }
+        let install = Installation::linux(owner, installation, witness_collection, true)?;
+        Self::open(db, install, mode, limits, clock, ||
+            ai_provider_gateway::credential_vault::linux_store::LinuxStore::open(credential_collection, true)).await
     }
 }

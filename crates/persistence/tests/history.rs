@@ -197,3 +197,34 @@ async fn provider_completion_and_messages_commit_together_and_reject_wrong_owner
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_prompt_and_queued_binding_are_atomic_and_immutable() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let chat = ConversationId::parse("chat")?;
+    let other = ConversationId::parse("other")?;
+    let session = SessionId::parse("native")?;
+    let run = RunId::parse("provider-run")?;
+    db.bind_local_owner(42, &owner).await?;
+    db.create_conversation(42, &chat, 100).await?;
+    db.create_conversation(42, &other, 100).await?;
+    db.create_session(42, &session, &chat, 100).await?;
+    let queued = RunEvent::new(RunEventInput { run: run.clone(), owner: owner.clone(),
+        correlation: CorrelationId::parse("corr")?, version: Version::V1, sequence: 1,
+        created_ms: 101, timestamp_ms: 101, origin: Origin::ExternalProvider, state: RunState::Queued })?;
+    assert!(db.append_provider_start(42, &session, &other, &queued, "prompt").await.is_err());
+    assert!(db.append_provider_start(43, &session, &chat, &queued, "prompt").await.is_err());
+    assert!(db.events_after(&owner, &run, 0, 10).await?.is_empty());
+    assert!(db.read_messages(42, &chat, 0, 16).await?.is_empty());
+    db.append_provider_start(42, &session, &chat, &queued, "prompt").await?;
+    assert!(db.provider_prompt_matches(42, &owner, &run, &session, &chat, "prompt").await?);
+    assert!(!db.provider_prompt_matches(42, &owner, &run, &session, &chat, "changed").await?);
+    assert!(!db.provider_prompt_matches(43, &owner, &run, &session, &chat, "prompt").await?);
+    assert!(db.append_provider_start(42, &session, &chat, &queued, "changed").await.is_err());
+    assert_eq!(db.read_messages(42, &chat, 0, 16).await?.len(), 1);
+    db.close().await;
+    Ok(())
+}
