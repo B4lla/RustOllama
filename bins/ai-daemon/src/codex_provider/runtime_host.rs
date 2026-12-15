@@ -75,6 +75,12 @@ impl Controller<'_> {
         }
     }
 }
+// Discovery can locate an explicitly prepared maintenance offer after
+// terminal publication. It cannot resurrect a consumed plan or ordinary
+// terminal cache. The existing controller still validates UID and expiry.
+fn discoverable(pinned:bool,published:bool,maintenance_offer:bool)->bool{
+    pinned&&(!published||maintenance_offer)
+}
 fn next_revision(high: u64) -> Result<u64, Error> {
     high.checked_add(1)
         .filter(|n| *n < u64::MAX)
@@ -131,6 +137,13 @@ impl<'a> HostedRuntime<'a> {
         let Some(history)=&self.history else{return Ok(false);};
         if !history.same_instance(db){return Err(Error::Scope.into());}
         Ok(history.serve(&self.expected,clock).await?)
+    }
+    #[cfg(feature="linux-product-credentials")]
+    pub(crate) fn check_product_instance(&self,db:&Instance)->Result<(),HostError>{
+        if self.closed||self.reconcile||self.history.as_ref().is_none_or(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        Ok(())
     }
     pub fn reconciliation_required(&self) -> bool {
         self.reconcile
@@ -241,18 +254,31 @@ impl<'a> HostedRuntime<'a> {
     }
     async fn enter_maintenance_inner<A:Authority,S:AnchorStore>(
         &mut self,db:&Instance,maintenance_run:RunId,run:&mut ActiveRun<'_,A,S>,
-        decoder:&Decoder,nonce:[u8;32],deferred:Option<ai_domain::CorrelationId>,clock:impl FnMut()->u64,
+        decoder:&Decoder,nonce:[u8;32],deferred:Option<ai_domain::CorrelationId>,mut clock:impl FnMut()->u64,
     )->Result<(),HostError>{
+        let consumed=matches!(&self.controller,Controller::Maintenance(e) if !e.has_plan());
         if self.closed
             || self.reconcile
             || !self.published_terminal
-            || self.mode() != Mode::Active
+            || (self.mode()!=Mode::Active&&!consumed)
             || self.controller.pending()
         {
             return Err(Error::Busy.into());
         }
-        if self.worker != Some(run.worker()) {
+        if self.worker != Some(run.worker())
+            ||run.lease().run!=self.expected.run
+            ||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
             return Err(Error::Binding.into());
+        }
+        if consumed{
+            let uid=linux::local_uid()?;
+            let route=run.review_retained_route(clock(),decoder).map_err(Error::from)?;
+            let receipt=db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run)
+                .await.map_err(Error::from)?.ok_or(Error::Binding)?;
+            if receipt.checkpoint_after!=route.mapping.checkpoint
+                ||receipt.runtime_generation!=route.retention.segment.generation{
+                return Err(Error::Binding.into());
+            }
         }
         let seed = next_revision(self.controller.high_water())?;
         let next = maintenance::Endpoint::prepare_inner(
@@ -1315,7 +1341,8 @@ impl<'a> HostedRuntime<'a> {
         };
         let controller = &mut self.controller;
         let expected=&self.expected;
-        let discoverable=self.worker.is_some()&&!self.published_terminal;
+        let discoverable=discoverable(self.worker.is_some(),self.published_terminal,
+            matches!(&*controller,Controller::Maintenance(e) if e.has_plan()));
         match tokio::time::timeout(
             Duration::from_millis(20),
             linux::provider_runtime_session(peer, |uid, mut r| {
@@ -1442,6 +1469,14 @@ pub enum ActiveTick {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_only_exposes_live_or_offered_owner(){
+        assert!(!discoverable(false,false,false));
+        assert!(!discoverable(false,true,true));
+        assert!(discoverable(true,false,false));
+        assert!(!discoverable(true,true,false));
+        assert!(discoverable(true,true,true));
+    }
     #[test]
     fn transition_revisions_are_monotonic_and_never_wrap() {
         assert_eq!(next_revision(42).ok(), Some(43));
