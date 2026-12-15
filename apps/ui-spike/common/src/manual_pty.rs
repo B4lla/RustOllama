@@ -14,7 +14,7 @@ pub(crate) struct Config{executable:PathBuf,cwd:PathBuf,expected:[u8;32],mapped:
 impl Config{pub(crate) fn mapped(&self)->bool{self.mapped}}
 struct Prepared{spec:ManualPtySpec,executable:PathBuf,cwd:PathBuf}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Review,Refresh,Launch,Send,Interrupt,Resize,Close,Acknowledge}
+pub enum Command{Review,Refresh,Launch,Send,Interrupt,Resize,Close,Acknowledge,Reset}
 enum Review{Idle,Preparing{rx:Receiver<Result<Prepared,()>>,discard:bool},Ready(Prepared),Rejected,Consumed}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum InputState{Idle,Pending,Applied,Failed,Discarded,Unconfirmed}
@@ -124,6 +124,7 @@ impl View{
             Command::Interrupt|Command::Resize=>self.active()&&self.receipt.is_none(),
             Command::Close=>self.worker.is_some()&&!self.closing&&!self.finished(),
             Command::Acknowledge=>self.attempted&&(self.lost||uncertain(self.phase))&&!self.acknowledged,
+            Command::Reset=>self.project_template.is_some()&&self.attempted&&self.finished()&&!self.lost&&!uncertain(self.phase)&&self.receipt.is_none(),
         }
     }
     fn action(&self,c:Command)->Option<Action>{self.enabled(c).then_some(Action::ManualPty{revision:self.revision,command:c})}
@@ -132,7 +133,7 @@ impl View{
         [(Command::Review,"pty-review",Text::PtyReview),(Command::Refresh,"pty-refresh",Text::PtyRefresh),
          (Command::Launch,"pty-launch",Text::PtyLaunch),(Command::Send,"pty-send",Text::PtySend),
          (Command::Interrupt,"pty-interrupt",Text::PtyInterrupt),(Command::Resize,"pty-resize",Text::PtyResize),
-         (Command::Close,"pty-close",Text::PtyClose),(Command::Acknowledge,"pty-ack",Text::PtyAcknowledge)]
+         (Command::Close,"pty-close",Text::PtyClose),(Command::Acknowledge,"pty-ack",Text::PtyAcknowledge),(Command::Reset,"pty-reset",Text::PtyReset)]
             .into_iter().map(|(c,id,label)|ControlSpec{id,label,action:self.action(c),selected:false}).collect()
     }
     pub(crate) fn draft(&self,p:Panel)->Option<&str>{(self.visible(p)&&self.active()&&self.receipt.is_none()).then_some(self.draft.as_str())}
@@ -196,7 +197,11 @@ impl View{
         if !self.visible(p)||self.action(c)!=Some(Action::ManualPty{revision,command:c})||!self.advance(){return false;}
         match c{Command::Review=>self.begin_review(),Command::Refresh=>self.refresh(),Command::Launch=>self.launch(),
             Command::Send|Command::Interrupt|Command::Resize=>self.issue(c),Command::Close=>self.close(),
-            Command::Acknowledge=>{self.close();self.acknowledged=true;}}
+            Command::Acknowledge=>{self.close();self.acknowledged=true;},
+            Command::Reset=>{
+                let mut next=Self::default();next.revision=self.revision;next.config=self.config.clone();
+                next.project_template=self.project_template.clone();next.project_scope=self.project_scope.clone();*self=next;
+            }}
         true
     }
     /// Explicit GPUI window-close veto; force termination remains outside it.
@@ -284,6 +289,17 @@ mod tests{
         let (_,c)=split_startup_args(a)?;let c=c.ok_or_else(||io::Error::other("missing mapped config"))?;
         assert!(c.mapped());assert!(c.cwd.as_os_str().is_empty());
         let mut v=View::default();v.configure(c);assert!(v.config.is_none());assert!(!v.apply(Panel::Terminal,0,Command::Launch));Ok(())
+    }
+    #[test]fn mapped_reset_only_after_confirmed_finish()->io::Result<()>{
+        let mut c=config()?;c.mapped=true;
+        let mut v=View::default();v.configure(c);
+        assert!(v.map_project(std::env::current_dir()?,"w/p".into(),true));
+        v.attempted=true;v.phase=Some(Phase::Opening);
+        assert!(!v.apply(Panel::Terminal,v.revision,Command::Reset));
+        v.phase=Some(Phase::Finished(Completion::NotOpened));
+        let old=v.revision;assert!(v.apply(Panel::Terminal,old,Command::Reset));
+        assert!(!v.attempted);assert!(v.action(Command::Review).is_some());
+        assert!(!v.apply(Panel::Terminal,old,Command::Launch));Ok(())
     }
     #[test]fn no_input_without_active_session()->io::Result<()>{let mut v=View::default();v.configure(config()?);assert!(!v.key(Panel::Terminal,Key::Insert("test")));assert!(v.draft.is_empty());assert!(v.action(Command::Send).is_none());Ok(())}
 }
