@@ -153,3 +153,50 @@ impl<'a,A:Authority> Context<'a,A>{
         book.finish_staged_erase(manager,self.binding,result.map_err(Error::Vault)?,now,true).map_err(Error::Vault)
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ai_tool_broker::Scope;
+
+    struct TestAuthority { now:Option<u64> }
+    impl Authority for TestAuthority{
+        fn current(&mut self,_:&Binding,_:u64)->Option<u64>{self.now}
+        fn approve(&mut self,_:&Request,_:&str,_:u64)->Result<Approval,Error>{Err(Error::Denied)}
+        fn retain_reference(&mut self,_:&Binding,_:Reference)->Result<(),Error>{Err(Error::Denied)}
+    }
+    #[test]
+    fn rollback_clock_is_terminal(){
+        let binding=Binding{scope:Scope::parse_operator_scope("owner","workspace",None,"chat").unwrap(),
+            connector:"example".into(),account:"account".into(),manifest:[1;32],account_epoch:1,policy_revision:1};
+        let mut authority=TestAuthority{now:Some(100)};
+        let mut clock=Clock{last:0,deadline:200,blocked:false};
+        assert_eq!(clock.sample(&mut authority,&binding,1).unwrap(),100);
+        authority.now=Some(99);
+        assert!(matches!(clock.sample(&mut authority,&binding,1),Err(Error::Expired)));
+        authority.now=Some(101);
+        assert!(matches!(clock.sample(&mut authority,&binding,1),Err(Error::Expired)));
+    }
+    #[test]
+    fn custody_intent_preserves_exact_record_and_operation(){
+        for (operation,expected) in [
+            (vault::Operation::Park,store::Operation::Park),
+            (vault::Operation::Take,store::Operation::Take),
+            (vault::Operation::Erase,store::Operation::Erase),
+        ]{
+            let original=vault::JournalIntent{slot:[1;32],locator:[2;32],record:[3;32],request:[4;32],
+                operation,issued_ms:100,deadline_ms:200,token_expires_ms:300};
+            let mapped=intent(original);
+            assert_eq!(mapped.operation,expected);
+            assert_eq!(mapped.slot,original.slot);
+            assert_eq!(mapped.locator,original.locator);
+            assert_eq!(mapped.record,original.record);
+            assert_eq!(mapped.request,original.request);
+            assert_eq!(mapped.issued_ms,original.issued_ms);
+            assert_eq!(mapped.deadline_ms,original.deadline_ms);
+            assert_eq!(mapped.token_expires_ms,original.token_expires_ms);
+        }
+    }
+}
