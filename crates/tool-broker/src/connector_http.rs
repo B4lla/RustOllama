@@ -41,12 +41,14 @@ fn digest(b: &[u8]) -> Hash {
 enum Kind {
     Token,
     Tools,
+    Call,
 }
 impl Kind {
     fn max(self) -> usize {
         match self {
             Self::Token => TOKEN_CAP,
             Self::Tools => MCP_CAP,
+            Self::Call => 256*1024,
         }
     }
 }
@@ -188,6 +190,7 @@ fn post<'a>(
     h.update([match kind {
         Kind::Token => 1,
         Kind::Tools => 2,
+        Kind::Call => 3,
     }]);
     h.update(authorization);
     h.update(intent);
@@ -294,11 +297,13 @@ async fn send<C: Future<Output = ()>>(
     body: &[u8],
     token: Option<&str>,
     expected_id: Option<u64>,
+    call_profile:Option<(&str,Option<&str>)>,
     cancel: C,
 ) -> Result<Vec<u8>, Error> {
     if digest(body) != post.body_hash
-        || (post.kind == Kind::Tools) != token.is_some()
-        || (post.kind == Kind::Tools) != expected_id.is_some()
+        || (post.kind != Kind::Token) != token.is_some()
+        || (post.kind != Kind::Token) != expected_id.is_some()
+        || (post.kind == Kind::Call) != call_profile.is_some()
         || post.authorization == [0; 32]
     {
         return Err(Error::Stale);
@@ -332,6 +337,18 @@ async fn send<C: Future<Output = ()>>(
             .header("Content-Type", "application/json")
             .header("MCP-Protocol-Version", mcp::VERSION)
             .header("Mcp-Method", "tools/list"),
+        Kind::Call => {
+            let (version,session)=call_profile.ok_or(Error::Invalid)?;
+            if !matches!(version,"2026-07-28"|"2025-06-18"|"2025-11-25")
+                ||(version==mcp::VERSION&&session.is_some()){return Err(Error::Invalid);}
+            let mut b=builder.header("Accept","application/json, text/event-stream")
+                .header("Content-Type","application/json").header("MCP-Protocol-Version",version)
+                .header("Mcp-Method","tools/call");
+            if let Some(id)=session{if id.is_empty()||id.len()>256||!id.bytes().all(|v|(33..=126).contains(&v)){return Err(Error::Invalid);}
+                let mut header=reqwest::header::HeaderValue::from_str(id).map_err(|_|Error::Invalid)?;
+                header.set_sensitive(true);b=b.header("Mcp-Session-Id",header);}
+            b
+        },
     };
     if let Some(t) = token {
         // Header only, never URL, and mark as sensitive for HTTP Debug.
@@ -361,6 +378,11 @@ async fn send<C: Future<Output = ()>>(
         {
             return Err(Error::Unsupported);
         }
+        if let Some((_,session))=call_profile{
+            if let Some(value)=response.headers().get("mcp-session-id"){
+                if value.to_str().ok()!=session{return Err(Error::Stale);}
+            }
+        }
         let content = response
             .headers()
             .get("content-type")
@@ -369,7 +391,7 @@ async fn send<C: Future<Output = ()>>(
         let media = content.split(';').next().map(str::trim);
         let mut sse = match media {
             Some("application/json") => None,
-            Some("text/event-stream") if post.kind == Kind::Tools => Some(
+            Some("text/event-stream") if post.kind != Kind::Token => Some(
                 crate::mcp_sse::Decoder::new(expected_id.ok_or(Error::Invalid)?, post.kind.max())
                     .map_err(|_| Error::Invalid)?,
             ),
@@ -428,7 +450,7 @@ pub async fn exchange<C: Future<Output = ()>>(
     let now = current().ok_or(Error::Denied)?;
     let p = token_post(remote, &token, live, now, answers, selected)?;
     authorize(p.request(), policy, approval, now)?;
-    let raw = send(remote, &p, token.body().as_bytes(), None, None, cancel).await?;
+    let raw = send(remote, &p, token.body().as_bytes(), None, None, None, cancel).await?;
     drop(p);
     let now = current().ok_or(Error::Denied)?;
     token.accept(&raw, live, now, true).map_err(Error::OAuth)
@@ -464,6 +486,7 @@ pub async fn fetch_tools<C: Future<Output = ()>>(
         page.body(),
         Some(access),
         Some(page.id()),
+        None,
         cancel,
     )
     .await
@@ -892,3 +915,48 @@ pub async fn fetch_legacy<C: Future<Output = ()>>(
 pub mod revocation;
 
 pub mod session_close;
+
+#[cfg(feature="mcp-authorized-http-lab")]
+pub(crate) mod calls {
+    use super::*;
+    use crate::{connectors::ConnectorManager, mcp_call::{self, Plan, Output}};
+    fn access<'a>(plan:&Plan,live:&mcp::Target,token:&'a oauth::Token,now:u64)->Result<&'a str,Error>{
+        if plan.target()!=live||token.authorization_id()!=live.authorization{return Err(Error::Stale);}
+        token.bearer(&token_binding(live),&live.endpoint,now).map_err(Error::OAuth)
+    }
+    pub fn plan_dns(remote:&RemotePolicy,plan:&Plan,live:&mcp::Target,token:&oauth::Token,now:u64)->Result<Dns,Error>{
+        access(plan,live,token,now)?;dns(remote,&live.scope,&live.endpoint)
+    }
+    pub fn plan_post<'a>(remote:&RemotePolicy,plan:&Plan,live:&'a mcp::Target,token:&oauth::Token,
+        now:u64,answers:&[IpAddr],selected:Ipv4Addr)->Result<Post<'a>,Error>{
+        access(plan,live,token,now)?;
+        post(remote,&live.scope,&live.endpoint,plan.body(),Kind::Call,live.authorization,
+            plan.request().fingerprint,answers,selected)
+    }
+    /// Consumes the exact plan and two independent approvals. Any failure
+    /// after dispatch is ambiguous, except a correlated final RPC error.
+    pub async fn invoke<C:Future<Output=()>>(
+        remote:&RemotePolicy,manager:&mut ConnectorManager,plan:Plan,
+        live:&mcp::Target,token:&oauth::Token,answers:&[IpAddr],selected:Ipv4Addr,
+        policy:&Policy,call_approval:Approval,post_approval:Approval,
+        mut current:impl FnMut()->Option<u64>,cancel:C,
+    )->Result<Output,mcp_call::Error>{
+        use mcp_call::Error as E;
+        let now=current().ok_or(E::Denied)?;
+        plan.check(manager,live,now)?;
+        let p=plan_post(remote,&plan,live,token,now,answers,selected).map_err(|_|E::Denied)?;
+        plan.authorize(policy,call_approval,now)?;
+        authorize(p.request(),policy,post_approval,now).map_err(|_|E::Denied)?;
+        let bearer=access(&plan,live,token,now).map_err(|_|E::Denied)?;
+        let raw=send(remote,&p,plan.body(),Some(bearer),Some(plan.id()),
+            Some((plan.version(),plan.session())),cancel).await.map_err(|_|E::Unknown)?;
+        let after=current().filter(|n|*n>=now).ok_or(E::Unknown)?;
+        plan.check(manager,live,after).map_err(|_|E::Unknown)?;
+        access(&plan,live,token,after).map_err(|_|E::Unknown)?;
+        match mcp_call::decode(&raw,plan.id(),plan.version()==mcp::VERSION){
+            Ok(output)=>Ok(output),
+            Err(E::Remote)=>Err(E::Remote),
+            Err(_)=>Err(E::Unknown),
+        }
+    }
+}

@@ -5,6 +5,8 @@ use super::{Invocation, Report, Transport, TransportError};
 pub use output::{FieldKind, FieldRule};
 mod output;
 pub mod discovery;
+#[cfg(feature="mcp-authorized-http-lab")]
+pub mod remote;
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
 use crate::{connectors::Binding, toolset::ToolKey};
 use ai_domain::EvidenceId;

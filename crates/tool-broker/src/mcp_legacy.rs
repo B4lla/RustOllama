@@ -466,6 +466,8 @@ impl Completed {
     pub fn version(&self) -> Version {
         self.version
     }
+    #[cfg(feature="mcp-authorized-http-lab")]
+    pub(crate) fn call_session(&self)->Option<&str>{self.session.as_deref()}
     pub fn stateful(&self) -> bool {
         self.session.is_some()
     }

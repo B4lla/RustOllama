@@ -96,3 +96,7 @@ Ported #13 ReviewedCatalog and Discovery identity independently of transport. Ex
 ## Product OAuth adoption
 
 Separate expiring Credential approval for transferring a previously approved access-only login into the actual F18 slot. Checks F01 next account epoch, physically verified typed installed endpoint, exact Book authorization/expiry, no existing F18 account slots, live owner/scope. Original Book epoch retired before vault creation. F18 create, select, F01 atomic publication, physical metadata readback and repeat F18 selection; only then disconnect the original in-memory epoch. Partial writes return Reconcile, no retry or automatic deletion. An orphaned F18 slot after process loss still needs reviewed cleanup; no remote OAuth refresh or login launch. No tests run.
+
+## Existing HTTPS/SSE route for authorized tools/call
+
+Reused #13's private MCP read plan, SDK adapter and fenced host on the existing #30 DNS/TLS/peer-pinned HTTP client. Added an explicit Call profile with bounded response, exact wire revision/session header, separate call/POST/DNS review, no fallback or retry. Reused the same reviewed Discovery object (no duplicate catalog); route consumes the one-use F18 Stage. Existing manager preflight and snapshot schema checks replace the unreconciled manager discovery method from #13. No mount, actual network call or test execution. Only opt-in features.

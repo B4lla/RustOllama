@@ -11,6 +11,8 @@ pub mod extension_isolation;
 pub mod installation_journal;
 pub mod marketplace_catalog;
 pub mod mcp_discovery;
+#[cfg(feature="mcp-authorized-http-lab")]
+pub mod mcp_call;
 pub mod mcp_legacy;
 #[cfg(feature = "mcp-http-lab")]
 pub mod mcp_sse;

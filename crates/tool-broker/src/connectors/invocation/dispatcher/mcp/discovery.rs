@@ -33,4 +33,9 @@ impl Discovery {
         }
         ReviewedCatalog::new(session,&target.manifest,specs)
     }
+    #[cfg(feature="mcp-authorized-http-lab")]
+    pub(super) fn profile(&self)->crate::mcp_call::Profile<'_>{
+        match self{Self::Stateless(s)=>crate::mcp_call::Profile::Stateless(s),
+            Self::Streamable2025(s)=>crate::mcp_call::Profile::Streamable2025(s)}
+    }
 }
