@@ -234,8 +234,66 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         result
     }
 
+    /// Native collection performs a bounded authority review before the
+    /// first wait and every subsequent wait. The observer is principal-local
+    /// and must obtain its inputs independently of the worker/provider text.
+    /// The physical stop timer remains authoritative even if this task stalls.
+    /// On cancellation the stop signal is sent and the durable hold remains.
+    pub async fn collect_native<F, Fut>(
+        &mut self,
+        clock: &impl Clock,
+        mut observe: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(Live, native_adapter::HostObservation), Error>>,
+    {
+        if self.collection_failed || self.terminal.is_some()
+            || self.ticket.kind() != supervised::Kind::Native
+        {
+            return Err(Error::Recovery);
+        }
+        let mut stop = StopOnDrop(self.stop.0.clone());
+        loop {
+            self.collection_failed = true;
+            let (live, host) = tokio::time::timeout(
+                Duration::from_secs(1), observe(),
+            ).await.map_err(|_| Error::Recovery)??;
+            self.collection_failed = false;
+            self.review_native_checkpoint(clock, &live, &host).await?;
+            // The collector contract requires cancellation-safe waits. The
+            // registry stays unlocked while waiting on the physical process.
+            self.collection_failed = true;
+            let result = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.supervisor.collect_terminal(self.dispatch.grant(), self.ticket.handle),
+            ).await;
+            match result {
+                Ok(Ok(terminal)) => {
+                    // Recheck the host after observing the terminal, before
+                    // storing it for finish. A late terminal cannot undo a fence.
+                    let (live, host) = tokio::time::timeout(
+                        Duration::from_secs(1), observe(),
+                    ).await.map_err(|_| Error::Recovery)??;
+                    self.collection_failed = false;
+                    self.review_native_checkpoint(clock, &live, &host).await?;
+                    self.terminal = Some(terminal);
+                    stop.0 = None;
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    // Only the wait timed out, not the native operation.
+                    // Renew the proof, never the deadline or selected account.
+                }
+            }
+        }
+    }
+
+    /// Non-native collection. Native runs must use the reviewed loop above.
     pub async fn collect(&mut self) -> Result<(), Error> {
-        if self.collection_failed || self.terminal.is_some() {
+        if self.collection_failed || self.terminal.is_some()
+            || self.ticket.kind() == supervised::Kind::Native {
             return Err(Error::Recovery);
         }
         match self.supervisor.collect_terminal(self.dispatch.grant(), self.ticket.handle).await {

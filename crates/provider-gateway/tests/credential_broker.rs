@@ -4385,7 +4385,14 @@ mod durable_vault_tests {
                 RegisteredNativeFixture { inner: NativeLaunch::default(), signal: None,
                     sender, terminal: Some(terminal) },
             ).await.unwrap();
-            run.collect().await.unwrap();
+            // Native collection must run the independent checkpoint loop.
+            assert!(run.collect().await.is_err());
+            let mut observations = 0;
+            run.collect_native(&HostClock(4), || {
+                observations += 1;
+                std::future::ready(Ok((l.clone(), host.clone())))
+            }).await.unwrap();
+            assert_eq!(observations, 2);
             let result = run.finish(&HostClock(5), &l, ev("done")).await;
             let mut h = shared.lock().await;
             if tokens == 12 {
@@ -4400,6 +4407,47 @@ mod durable_vault_tests {
                 assert!(registry.clone().request_stop(&g).is_ok());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn registered_native_collection_rechecks_host_before_publishing_terminal() {
+        use c::host::RegisteredRun;
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        let (mut a, mut l) = native(p::Billing::Subscription);
+        a.job.deadline_ms = 20_000;
+        a.limits.effect_ms = 10_000;
+        l.access = a.clone();
+        l.valid_until_ms = 20_000;
+        let mut host = native_host(&a);
+        host.valid_until_ms = 20_000;
+        let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let terminal = c::native_adapter::Terminal {
+            outcome: c::Outcome::Completed, session: host.session,
+            request_sha256: host.request_sha256, tokens: Some(12),
+            zero_additional_cost: true, effects_resolved: true,
+            permissions_resolved: true, terminal_event_verified: true,
+        };
+        let mut run = RegisteredRun::start_native(
+            shared.clone(), &HostClock(3), g, a.node, &l, b"fixture prompt", &host,
+            RegisteredNativeFixture { inner: NativeLaunch::default(), signal: None,
+                sender, terminal: Some(terminal) },
+        ).await.unwrap();
+        let mut checks = 0;
+        assert!(run.collect_native(&HostClock(4), || {
+            checks += 1;
+            let mut observation = host.clone();
+            if checks == 2 { observation.session = [98; 32]; }
+            std::future::ready(Ok((l.clone(), observation)))
+        }).await.is_err());
+        assert_eq!(checks, 2);
+        assert!(*receiver.borrow());
+        assert!(shared.lock().await.dispatch_held());
+        assert!(run.finish(&HostClock(5), &l, ev("done")).await.is_err());
     }
 
     #[tokio::test]
