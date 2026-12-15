@@ -147,7 +147,10 @@ impl ProductCredentials {
             return Err(E::Review);
         }
         crate::codex_selection::select_new(db,uid,session,key,broker,journal,store,pool,book,target,
-            review,negotiated,capability,evidence,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+            review,negotiated,capability,evidence,||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        // A selected conversation must be explicitly visible before admission.
+        book.visible(&review.scope,true)?;
+        Ok(())
     }
     /// Reserve a real first process after the exact model run is created.
     /// The returned non-clone owner retains the journal hold; physical
@@ -174,6 +177,34 @@ impl ProductCredentials {
         }
         crate::codex_admission::reserve(db,uid,broker,pool,book,journal,store,authority,request,
             ||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+    }
+    /// Create the first canonical run and reserve the native process in
+    /// one operator workflow, using the same product owner. Never rerun
+    /// after a partial effect: inspect F01 and the native journal instead.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_and_reserve_codex_first_run(
+        &mut self,pool:&mut ai_provider_gateway::lifecycle::Pool,book:&mut ai_provider_gateway::lifecycle::sessions::Book,
+        journal:&mut ai_provider_gateway::codex::profile_journal::Journal,
+        store:&mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        authority:&mut impl ai_provider_gateway::lifecycle::process::admission::Authority,
+        request:crate::codex_admission::FirstRun,correlation:&ai_domain::CorrelationId,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+    )->Result<crate::codex_admission::Reserved,crate::codex_admission::Error>{
+        use crate::codex_admission::Error as E;
+        let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+        let uid=linux::local_uid().map_err(|_|E::Review)?;
+        let now=SystemClock.now_ms().map_err(E::Broker)?;
+        let remaining=request.selection.expires_ms.min(request.access.expires_at_ms)
+            .checked_sub(now).ok_or(E::Review)?;
+        if remaining==0{return Err(E::Review);}
+        let description=format!("Create and reserve first Codex run {} in session {} using account {} epoch {} / model {}. No automatic account fallback.",
+            request.selection.run.as_str().escape_default(),request.session.as_str().escape_default(),
+            request.account.id.escape_default(),request.account.epoch,request.negotiation.model.as_str().escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_millis(remaining.min(20_000))).await.map_err(|_|E::Review)?{
+            return Err(E::Review);
+        }
+        crate::codex_admission::create_and_reserve(db,uid,broker,pool,book,journal,store,authority,request,
+            correlation,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
     }
     /// Real native onboarding entrypoint on the retained product owner.
     /// The caller must supply independently verified physical custody and

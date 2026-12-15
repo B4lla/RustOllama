@@ -1236,3 +1236,34 @@ async fn replacement_preserves_historical_usage_but_never_rebinds_old_session() 
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn first_native_codex_run_is_atomic_and_never_replayed()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let project=ai_domain::ProjectId::parse("p")?;
+    db.create_project(UID,&project,&WorkspaceId::parse("w")?).await?;
+    db.bind_conversation_project(UID,&ConversationId::parse("chat")?,&project).await?;
+    let s=SessionId::parse("other")?;
+    let scope=db.browser_session_scope(UID,&s).await?.ok_or(StoreError::InvalidScope)?;
+    let account=db.record_native_provider_account(UID,"codex-native",ProviderKind::Codex,0,[8;32],105).await?;
+    db.append_provider_capability(UID,&account,0,&capability(),106).await?;
+    let run=RunId::parse("first-native")?;
+    let corr=CorrelationId::parse("first-corr")?;
+    assert!(db.create_first_codex_model_run(UID,&scope,&run,&corr,&account,1,[9;32],150,||Ok(107)).await.is_err());
+    assert!(db.unused_provider_session(UID,&s).await?);
+    let mut samples=[107,151].into_iter();
+    assert!(db.create_first_codex_model_run(UID,&scope,&run,&corr,&account,1,H,150,||samples.next().ok_or(StoreError::InvalidEvent)).await.is_err());
+    assert!(db.unused_provider_session(UID,&s).await?);
+    db.create_first_codex_model_run(UID,&scope,&run,&corr,&account,1,H,150,||Ok(108)).await?;
+    assert!(db.first_unbound_model_run(UID,&s,&run).await?);
+    let events=db.events_after(&scope.owner,&run,0,10).await?;
+    assert_eq!(events.iter().map(|e|e.event.state()).collect::<Vec<_>>(),vec![RunState::Queued,RunState::Preparing,RunState::Model]);
+    assert!(db.create_first_codex_model_run(UID,&scope,&run,&corr,&account,1,H,150,||Ok(109)).await.is_err());
+    assert!(db.create_first_codex_model_run(UID,&scope,&RunId::parse("another")?,&corr,&account,1,H,150,||Ok(109)).await.is_err());
+    db.bind_provider_session(UID,&s,&account,1,"native-thread",110).await?;
+    assert!(!db.first_unbound_model_run(UID,&s,&run).await?);
+    db.revoke_provider_account(UID,&account,111).await?;
+    assert!(db.append_provider_capability(UID,&account,1,&capability(),112).await.is_err());
+    db.close().await;
+    Ok(())
+}

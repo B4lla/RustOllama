@@ -335,6 +335,50 @@ impl Instance {
             .await
     }
 
+    /// Admit the first canonical Codex model run in one transaction on the
+    /// existing instance lease. This records local preparation, not a
+    /// native call or proof of a provider response. A competing run, old
+    /// account epoch, expired capability or stale scope refuses the entire
+    /// write; there is no replay of a committed run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_first_codex_model_run(
+        &self,uid:u32,scope:&crate::BrowserSessionScope,run:&RunId,correlation:&CorrelationId,
+        account:&crate::ProviderAccountKey,revision:u64,capability_hash:[u8;32],expires_ms:u64,
+        mut clock:impl FnMut()->Result<u64>,
+    )->Result<()>{
+        if account.epoch!=1||revision==0||capability_hash==[0;32]{return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let row:Option<(String,String,String,String)>=sqlx::query_as(include_str!("../queries/browser_session_scope.sql"))
+            .bind(i64::from(uid)).bind(scope.session.as_str()).fetch_optional(&mut *tx).await?;
+        let Some((owner,chat,workspace,project))=row else{return Err(StoreError::InvalidScope);};
+        if owner!=scope.owner.as_str()||chat!=scope.conversation.as_str()||workspace!=scope.workspace.as_str()||project!=scope.project.as_str(){
+            return Err(StoreError::InvalidScope);
+        }
+        let unused:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_session s WHERE s.owner_id=?1 AND s.session_id=?2 AND NOT EXISTS(SELECT 1 FROM provider_session_binding p WHERE p.owner_id=s.owner_id AND p.session_id=s.session_id) AND NOT EXISTS(SELECT 1 FROM run_session b WHERE b.owner_id=s.owner_id AND b.session_id=s.session_id))")
+            .bind(&owner).bind(scope.session.as_str()).fetch_one(&mut *tx).await?;
+        if unused!=1{return Err(StoreError::ProviderTransition);}
+        let now=guarded_clock_in_tx(&mut tx,&mut clock).await?;
+        if now>=expires_ms{return Err(StoreError::ProviderTransition);}
+        let current:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_account_epoch a JOIN provider_capability_revision c USING(owner_id,account_id,epoch) WHERE a.owner_id=?1 AND a.account_id=?2 AND a.epoch=?3 AND a.provider='codex' AND a.billing_kind='subscription' AND a.credential_ref LIKE 'native-%' AND a.revoked_ms IS NULL AND a.bound_ms<=?4 AND a.epoch=(SELECT max(x.epoch) FROM provider_account_epoch x WHERE x.owner_id=a.owner_id AND x.account_id=a.account_id) AND c.revision_no=?5 AND c.capability_hash=?6 AND c.observed_ms<=?4 AND c.expires_ms>?4 AND c.revision_no=(SELECT max(y.revision_no) FROM provider_capability_revision y WHERE y.owner_id=c.owner_id AND y.account_id=c.account_id AND y.epoch=c.epoch))")
+            .bind(&owner).bind(&account.id).bind(integer(account.epoch)?).bind(integer(now)?)
+            .bind(integer(revision)?).bind(capability_hash.as_slice()).fetch_one(&mut *tx).await?;
+        if current!=1{return Err(StoreError::ProviderTransition);}
+        for (sequence,state,previous) in [
+            (1,RunState::Queued,None),
+            (2,RunState::Preparing,Some((1,RunState::Queued))),
+            (3,RunState::Model,Some((2,RunState::Preparing))),
+        ]{
+            let event=RunEvent::new(RunEventInput{owner:scope.owner.clone(),run:run.clone(),
+                correlation:correlation.clone(),version:Version::V1,sequence,created_ms:now,timestamp_ms:now,
+                origin:Origin::Local,state}).map_err(|_|StoreError::InvalidEvent)?;
+            Self::append_event_in_transaction(&mut tx,&event,
+                if sequence==1{Some((uid,&scope.session))}else{None},previous).await?;
+        }
+        let after=guarded_clock_in_tx(&mut tx,&mut clock).await?;
+        if after<now||after>=expires_ms{return Err(StoreError::ProviderTransition);}
+        tx.commit().await?;
+        Ok(())
+    }
     /// Offline trusted caller: atomically create the first queued event and bind its session.
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(

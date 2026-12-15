@@ -566,8 +566,12 @@ impl<'a> HostedRuntime<'a> {
             return Err(Error::Binding.into());
         }
         let uid = linux::local_uid()?;
+        // Preserve the exact composer listener only across a successful
+        // canonical publication; an uncertain commit drops it and seals.
+        let history=self.history.take();
         self.seal();
         let result = persist_terminal(db, uid, plan, confirmation, run, decoder, clock).await?;
+        self.history=history;
         self.published_terminal = true;
         self.reconcile = false;
         Ok(result)

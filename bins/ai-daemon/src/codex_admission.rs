@@ -2,8 +2,8 @@
 //! precedes F01 run creation; admission requires the exact linked model run.
 //! No fabricated review, arbitrary process command, account fallback or
 //! automatic retry. Every physical owner is returned or retained on failure.
-use crate::{canonical_provider, codex_provider, codex_selection};
-use ai_domain::{EvidenceId, SessionId};
+use crate::{canonical_provider, codex_provider};
+use ai_domain::{CorrelationId, SessionId};
 use ai_persistence::{BillingKind,Instance,ProviderAccountKey,ProviderKind,StoreError};
 use ai_provider_gateway as pg;
 use pg::{
@@ -24,7 +24,6 @@ pub enum Error {
     Broker(host::Error),
     Admission(admission::Failure),
     Process(process::Error),
-    Selection(codex_selection::Error),
     Gateway(codex_provider::Error),
     Review,
 }
@@ -74,19 +73,23 @@ impl FirstRun{
 /// Repeat canonical and broker checks around asynchronous preparation.
 async fn preflight<B:OsStore>(
     db:&Instance,uid:u32,broker:&mut host::Service<B>,r:&FirstRun,book:&Book,
-    clock:&mut impl FnMut()->u64,
-)->Result<(),Error>{
-    if !r.matches()||!db.first_unbound_model_run(uid,&r.session,&r.selection.run).await?{
+    existing:bool,clock:&mut impl FnMut()->u64,
+)->Result<ai_persistence::BrowserSessionScope,Error>{
+    if !r.matches()||!run_slot(db,uid,r,existing).await?{
         return Err(Error::Review);
     }
     let scope=db.browser_session_scope(uid,&r.session).await?.ok_or(Error::Review)?;
-    let link=db.run_session(uid,&r.selection.run).await?.ok_or(Error::Review)?;
     if scope.owner!=r.selection.scope.owner||scope.workspace!=r.selection.scope.workspace
         ||Some(&scope.project)!=r.selection.scope.project.as_ref()||scope.conversation!=r.selection.scope.conversation
-        ||link.session!=r.session||link.conversation!=scope.conversation
-        ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project)
         ||book.view(&r.selection.scope).is_none_or(|b|b.current!=r.segment||!b.visible||b.awaiting_context||b.awaiting_checkpoint){
         return Err(Error::Review);
+    }
+    if existing{
+        let link=db.run_session(uid,&r.selection.run).await?.ok_or(Error::Review)?;
+        if link.session!=r.session||link.conversation!=scope.conversation
+            ||link.project.as_ref().is_none_or(|p|p.workspace!=scope.workspace||p.project!=scope.project){
+            return Err(Error::Review);
+        }
     }
     let at=clock();
     let account=db.provider_account(uid,&r.account).await?.ok_or(Error::Review)?;
@@ -94,7 +97,7 @@ async fn preflight<B:OsStore>(
     let inventory=broker.account_inventory(at,&r.selection.snapshot.key,0).await?;
     if !db.is_latest_provider_epoch(uid,&r.account).await?
         ||db.provider_account(uid,&r.account).await?.as_ref()!=Some(&account)
-        ||!db.first_unbound_model_run(uid,&r.session,&r.selection.run).await?{
+        ||!run_slot(db,uid,r,existing).await?{
         return Err(Error::Review);
     }
     let now=clock();
@@ -109,7 +112,36 @@ async fn preflight<B:OsStore>(
         return Err(Error::Review);
     }
     r.segment.thread.binding().revalidate(&r.selection.snapshot,&r.negotiation,now).map_err(|_|Error::Review)?;
-    Ok(())
+    Ok(scope)
+}
+async fn run_slot(db:&Instance,uid:u32,r:&FirstRun,existing:bool)->Result<bool,Error>{
+    Ok(if existing{db.first_unbound_model_run(uid,&r.session,&r.selection.run).await?}
+    else{db.unused_provider_session(uid,&r.session).await?&&db.run_session(uid,&r.selection.run).await?.is_none()})
+}
+fn physical_slot(pool:&Pool,r:&FirstRun)->bool{
+    !pool.views().iter().any(|w|w.surface==Surface::CodexAppServer)
+        &&!pool.retired().any(|w|w.account==r.selection.snapshot.key&&w.reconciliation.is_none())
+}
+/// Create the local run and reserve its exact native worker. If the second
+/// step fails, the canonical run remains recorded for explicit recovery;
+/// a subsequent call cannot create a replacement or replay this one.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_and_reserve<B:OsStore>(
+    db:&Instance,uid:u32,broker:&mut host::Service<B>,pool:&mut Pool,book:&mut Book,
+    journal:&mut Journal,store:&mut impl AnchorStore,authority:&mut impl admission::Authority,
+    request:FirstRun,correlation:&CorrelationId,mut clock:impl FnMut()->u64,
+)->Result<Reserved,Error>{
+    let scope=preflight(db,uid,broker,&request,book,false,&mut clock).await?;
+    if !physical_slot(pool,&request){return Err(Error::Review);}
+    let now=clock();
+    journal.review_idle_selection(store,now,&request.selection).map_err(admission::Failure::from)?;
+    authority.revalidate(&request.selection,&request.segment,&request.access,now)?;
+    let deadline=request.selection.expires_ms.min(request.access.expires_at_ms)
+        .min(request.selection.snapshot.valid_until_ms).min(request.negotiation.valid_until_ms);
+    db.create_first_codex_model_run(uid,&scope,&request.selection.run,correlation,&request.account,
+        request.capability_revision,canonical_provider::negotiation_digest(&request.negotiation),deadline,
+        ||Ok(clock())).await?;
+    reserve(db,uid,broker,pool,book,journal,store,authority,request,clock).await
 }
 /// One-use durable reservation. Dropping it leaves the existing journal hold
 /// for recovery, not another admission. Preparing paths has no native effect.
@@ -124,12 +156,9 @@ pub async fn reserve<B:OsStore>(
     journal:&mut Journal,store:&mut impl AnchorStore,authority:&mut impl admission::Authority,
     request:FirstRun,mut clock:impl FnMut()->u64,
 )->Result<Reserved,Error>{
-    preflight(db,uid,broker,&request,book,&mut clock).await?;
+    preflight(db,uid,broker,&request,book,true,&mut clock).await?;
     // ActiveRun currently admits only one physical Codex owner per Pool.
-    if pool.views().iter().any(|w|w.surface==Surface::CodexAppServer)
-        ||pool.retired().any(|w|w.account==request.selection.snapshot.key&&w.reconciliation.is_none()){
-        return Err(Error::Review);
-    }
+    if !physical_slot(pool,&request){return Err(Error::Review);}
     let expected=request.expected();
     let account=request.selection.snapshot.clone();
     let negotiation=request.negotiation.clone();

@@ -572,3 +572,5 @@ PR #32: reconciliación selectiva de #24 1cf3d5e5: Claude Code externo en termin
 PR #32: confirmador local concreto Codex de propuesta activa y texto exacto, ticks/retirada durante revisión, wrappers product owner de revoke/logout oficial condicionado a custodia independiente. Pendiente crear ActiveRun físico desde ejecutable y completar host/launcher real, revisión de adjuntos, Windows. No validación ejecutada.
 
 PR #32: admisión primer run Codex product owner, selección antes del run, preflight F01/F18 y capability digest, reserva/launch cgroup/bootstrap de un solo intento con propietario retenido, handoff ActiveRun y publicación de hilo real. Pendiente autoridad física independiente, composición ejecutable y flujo de creación run/UI, reanudación, adjuntos, Claude gestionado y Windows. Sin ejecución ni validación.
+
+PR #32: creación atómica del primer run F01 y reserva con una confirmación, revisión de scope/account/capability/clock dentro de transacción; no replay. Historial conservado tras terminal publicado. Pendiente wiring de launcher/autoridad y GUI, recuperación/turnos posteriores. Regresión escrita, no ejecutada.
