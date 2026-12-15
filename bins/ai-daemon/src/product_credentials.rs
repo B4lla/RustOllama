@@ -14,6 +14,8 @@ use std::{path::Path, sync::Arc};
 
 pub mod codex_runtime;
 pub mod codex_physical;
+#[cfg(feature="codex-attachment-service")]
+pub mod codex_files;
 
 pub type Broker = host::Service<LeasedStore<LinuxStore>>;
 
