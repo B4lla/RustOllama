@@ -295,7 +295,7 @@ impl View{
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn native_terminal_profile(&self,operation:crate::claude_native_terminal::Operation)->Option<&str>{
         use crate::claude_native_terminal::Operation;
-        if matches!(operation,Operation::Create|Operation::ReviewRelease){
+        if matches!(operation,Operation::Create|Operation::ReviewRelease|Operation::Inventory){
             return self.claude_native_terminal.fallback_profile();
         }
         // Never silently switch from a selected non-Claude or revoked row
@@ -1112,6 +1112,7 @@ impl View{
                 ("claude-native-diagnose",Text::ClaudeNativeDiagnose,Command::ClaudeNativePrepare(6),false),
                 ("claude-native-forget",Text::ClaudeNativeForget,Command::ClaudeNativePrepare(7),false),
                 ("claude-native-release",Text::ClaudeNativeRelease,Command::ClaudeNativePrepare(8),false),
+                ("claude-native-inventory",Text::ClaudeNativeInventory,Command::ClaudeNativePrepare(9),false),
                 ("claude-native-launch",Text::ClaudeNativeLaunch,Command::ClaudeNativeLaunch,false),
                 ("claude-native-poll",Text::ClaudeNativePoll,Command::ClaudeNativePoll,false),
                 ("claude-native-cancel",Text::ClaudeNativeCancel,Command::ClaudeNativeCancel,false),
@@ -1586,7 +1587,12 @@ impl View{
         let mut rows=vec![if !self.has_source(p){
             tr(l,"Pending service review · drain cancelled read","Revisión de servicio pendiente · finalizar lectura cancelada")
         }else if self.credentials_panel(p){
-            tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            {if self.claude_native_terminal.configured(){
+                tr(l,"Credential inventory (read-only) and reviewed external terminal","Inventario de credenciales (solo lectura) y terminal externa revisada")
+            }else{tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")}}
+            #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+            {tr(l,"Live credential inventory · read-only","Inventario vivo de credenciales · solo lectura")}
         }else if self.provider_auth_panel(p){
             tr(l,"Codex authentication intents · independent host authorization required","Intenciones de autenticación Codex · autorización independiente del host obligatoria")
         }else if self.preferences_panel(p){
