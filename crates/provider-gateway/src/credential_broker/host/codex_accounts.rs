@@ -19,6 +19,7 @@ pub enum Error {
     Logout(logout::Error),
     Enrollment(crate::lifecycle::process::Error),
     EnrollmentCancelled,
+    Registry(crate::lifecycle::process::Error),
     /// The central revocation is durable; the local profile must be
     /// reconciled. This must not be presented as a completed logout.
     LocalAfterRevocation(profiles::Error),
@@ -361,6 +362,77 @@ impl<B: OsStore> Service<B> {
         if !self.broker.account_revoked(&account) { return Err(Error::Denied); }
         journal.require_published(store)?;
         Ok(evidence)
+    }
+
+    /// Complete the separate registry tombstone after actual native logout.
+    /// No new enrollment of that identity until this readback has succeeded.
+    pub async fn retire_logged_out_codex<P: crate::codex::anchor_store::Protection, R: AnchorStore>(
+        &mut self, registry: &mut crate::codex::account_registry::Registry<P,R>,
+        journal: &Journal, store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        account: &AccountKey, logout_evidence: &EvidenceId,
+    ) -> Result<(), Error> {
+        self.check_codex_owner(account)?;
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        if self.dispatch_held() || !self.stop_registry.empty()? || !self.broker.account_revoked(account) {
+            return Err(Error::Busy);
+        }
+        idle(pool, account, now)?;
+        registry.retire_verified(journal, store, account, logout_evidence, now, false).map_err(Error::Registry)
+    }
+
+    /// Explicit recovery of an abandoned/cancelled enrollment. Never
+    /// recreate its credentials, run another login or clear an active hold.
+    /// Independent OS/native cleanup precedes irreversible revocation.
+    pub async fn recover_codex_enrollment<P: crate::codex::anchor_store::Protection, R: AnchorStore>(
+        &mut self, registry: &mut crate::codex::account_registry::Registry<P,R>,
+        journal: &mut Journal, store: &mut impl AnchorStore, pool: &mut Pool,
+        clock: &impl Clock, account: &AccountKey, confirmed: bool, revoke_evidence: &EvidenceId,
+        authority: &mut impl crate::codex::account_registry::CleanupAuthority,
+    ) -> Result<(), Error> {
+        self.check_codex_owner(account)?;
+        if !confirmed { return Err(Error::Denied); }
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        pool.advance(now).map_err(|_| Error::Stale)?;
+        if self.dispatch_held() || !self.stop_registry.empty()? || !pool.views().is_empty()
+            || pool.retired().any(|r| r.reconciliation.is_none()) { return Err(Error::Busy); }
+        let target = registry.cleanup_target(account).map_err(Error::Registry)?;
+        let anchor = journal.require_published(store)?;
+        let view = journal.view(account)?;
+        if view.as_ref().is_some_and(|v| v.profile != target.profile
+            || matches!(v.status, Status::InUse | Status::Parked | Status::LoggingOut)) {
+            return Err(Error::Denied);
+        }
+        let proof = authority.verify_cleanup(&target, now).map_err(Error::Registry)?;
+        if proof == target.claim || &proof == revoke_evidence || revoke_evidence == &target.claim {
+            return Err(Error::Denied);
+        }
+        let after = clock.now_ms()?;
+        if after < now || after.saturating_sub(now) > 10_000 || journal.require_published(store)? != anchor {
+            return Err(Error::Stale);
+        }
+        if !self.broker.account_revoked(account) { self.revoke_account(after, account).await?; }
+        self.verify().await?;
+        if !self.broker.account_revoked(account) { return Err(Error::Denied); }
+        let current = clock.now_ms()?;
+        if current < after || current.saturating_sub(now) > 10_000 || journal.require_published(store)? != anchor {
+            return Err(Error::Stale);
+        }
+        if let Some(view) = view {
+            if !matches!(view.status, Status::LoggedOut | Status::Removed) {
+                if !matches!(view.status, Status::Revoked | Status::Uncertain) {
+                    journal.commit_revoke(store, current, account, view.generation, true, revoke_evidence)?;
+                }
+                let revoked = journal.view(account)?.ok_or(Error::Stale)?;
+                journal.commit_reconcile(store, current, &profiles::ReconcileReview {
+                    account: account.clone(), generation: revoked.generation, evidence: proof.clone(),
+                    confirmed: true, exit_verified: true, effects_resolved: true,
+                    registry_revocation_verified: true, logout_verified: true,
+                })?;
+            }
+        }
+        registry.retire_verified(journal, store, account, &proof, current, true).map_err(Error::Registry)
     }
 
     /// Only remove the logical account after official logout, permanent

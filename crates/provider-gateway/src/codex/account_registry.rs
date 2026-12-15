@@ -36,7 +36,7 @@ pub fn initial_anchor(owner: &OwnerId, id: Digest) -> Result<Anchor> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Phase { Claimed, Staged, Confirmed, Fenced }
+enum Phase { Claimed, Staged, Confirmed, Fenced, Retired }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
@@ -54,6 +54,8 @@ struct Row {
     identity_evidence: Option<String>,
     exit_evidence: Option<String>,
     local_anchor: Option<(u64, Digest)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retirement: Option<(String, u64, Digest)>,
     expires: u64,
     phase: Phase,
 }
@@ -75,7 +77,8 @@ fn apply(state: &mut State, record: Record, bytes: &[u8]) -> Result<()> {
         || row.generation != 1 || row.account.is_empty()
         || [row.profile, row.path, row.fingerprint, row.release, row.schema, row.policy].contains(&[0;32])
         || crate::AccountId::parse(&row.account).is_err() || EvidenceId::parse(&row.claim).is_err()
-        || (row.phase != Phase::Fenced && record.now >= row.expires)
+        || (!matches!(row.phase, Phase::Fenced | Phase::Retired) && record.now >= row.expires)
+        || (row.phase != Phase::Retired && row.retirement.is_some())
     { return Err(Error::Review); }
     match (state.rows.get(&row.account), row.phase) {
         (None, Phase::Claimed) => {
@@ -93,7 +96,7 @@ fn apply(state: &mut State, record: Record, bytes: &[u8]) -> Result<()> {
             let exit = row.exit_evidence.as_ref().ok_or(Error::Review)?;
             if [stage, auth, exit].iter().any(|s| EvidenceId::parse(s.as_str()).is_err() || s.as_str() == row.claim.as_str())
                 || stage == auth || stage == exit || auth == exit || row.local_anchor.is_some()
-                || state.rows.values().any(|r| r.account != row.account && r.identity == Some(identity))
+                || state.rows.values().any(|r| r.account != row.account && r.phase != Phase::Retired && r.identity == Some(identity))
             { return Err(Error::Review); }
         }
         (Some(old), Phase::Confirmed) if old.phase == Phase::Staged && same_claim(old, &row) => {
@@ -102,8 +105,19 @@ fn apply(state: &mut State, record: Record, bytes: &[u8]) -> Result<()> {
                 || old.identity_evidence != row.identity_evidence || old.exit_evidence != row.exit_evidence
             { return Err(Error::Review); }
         }
-        (Some(old), Phase::Fenced) if old.phase != Phase::Fenced && same_claim(old, &row) => {
+        (Some(old), Phase::Fenced) if !matches!(old.phase, Phase::Fenced | Phase::Retired) && same_claim(old, &row) => {
             let mut expected = old.clone(); expected.phase = Phase::Fenced;
+            if expected != row { return Err(Error::Review); }
+        }
+        (Some(old), Phase::Retired) if old.phase != Phase::Retired && same_claim(old, &row) => {
+            let (proof, _, tail) = row.retirement.as_ref().ok_or(Error::Review)?;
+            if EvidenceId::parse(proof).is_err() || proof == &row.claim || *tail == [0;32]
+                || row.staged.as_ref() == Some(proof) || row.identity_evidence.as_ref() == Some(proof) {
+                return Err(Error::Review);
+            }
+            let mut expected = old.clone();
+            expected.phase = Phase::Retired;
+            expected.retirement = row.retirement.clone();
             if expected != row { return Err(Error::Review); }
         }
         _ => return Err(Error::Review),
@@ -223,7 +237,7 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         self.append(now, Row { account, generation: 1, profile: review.profile_root, path, fingerprint,
             release: review.release, schema: review.schema, policy: review.policy_revision, identity: None,
             claim: claim.as_str().into(), staged: None, identity_evidence: None, exit_evidence: None,
-            local_anchor: None, expires: review.expires_ms, phase: Phase::Claimed })?;
+            local_anchor: None, retirement: None, expires: review.expires_ms, phase: Phase::Claimed })?;
         Ok(claim)
     }
     fn check(&mut self, prepared: &onboarding::Prepared, claim: &EvidenceId, now: u64) -> Result<()> {
@@ -279,13 +293,50 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         self.append(now.max(self.state.now), row)?;
         Ok(())
     }
+    /// Exact abandoned enrollment, not an arbitrary filesystem path.
+    pub(crate) fn cleanup_target(&mut self, account: &AccountKey) -> Result<CleanupTarget> {
+        self.verify()?;
+        let key = self.key(account)?;
+        let row = self.state.rows.get(&key).ok_or(Error::Review)?;
+        if !matches!(row.phase, Phase::Claimed | Phase::Staged | Phase::Fenced) {
+            return Err(Error::Review);
+        }
+        Ok(CleanupTarget { account: account.clone(), generation: row.generation,
+            profile: row.profile, path_digest: row.path, fingerprint: row.fingerprint,
+            claim: EvidenceId::parse(&row.claim).map_err(|_| Error::Review)?,
+            registry_anchor: self.state.anchor })
+    }
+
+    /// Called only by the central Service after verified revocation, local
+    /// logout/cleanup publication and an independent physical proof.
+    pub(crate) fn retire_verified(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        account: &AccountKey, proof: &EvidenceId, now: u64, allow_missing: bool,
+    ) -> Result<()> {
+        self.verify()?;
+        let key = self.key(account)?;
+        let mut row = self.state.rows.get(&key).cloned().ok_or(Error::Review)?;
+        let local = journal.require_published(store).map_err(|_| Error::Review)?;
+        let view = journal.view(account).map_err(|_| Error::Review)?;
+        if row.phase == Phase::Retired { return Ok(()); }
+        match view {
+            Some(view) if !view.held && matches!(view.status, Status::LoggedOut | Status::Removed)
+                && view.profile == row.profile && view.generation >= row.generation => {}
+            None if allow_missing && row.phase != Phase::Confirmed => {}
+            _ => return Err(Error::Review),
+        }
+        row.phase = Phase::Retired;
+        row.retirement = Some((proof.as_str().into(), local.sequence, local.tail));
+        self.append(now, row)?;
+        Ok(())
+    }
+
     /// Metadata-only account picker check. Pending/uncertain central
     /// enrollment blocks inference across the principal until reconciliation.
     pub fn review_ready(&mut self, journal: &Journal, store: &mut impl AnchorStore,
         account: &AccountKey) -> Result<bool> {
         self.verify()?;
         let key = self.key(account)?;
-        if self.state.rows.values().any(|r| r.phase != Phase::Confirmed) { return Ok(false); }
+        if self.state.rows.values().any(|r| !matches!(r.phase, Phase::Confirmed | Phase::Retired)) { return Ok(false); }
         let Some(row) = self.state.rows.get(&key) else { return Ok(false); };
         let local = journal.require_published(store).map_err(|_| Error::Review)?;
         let Some(view) = journal.view(account).map_err(|_| Error::Review)? else { return Ok(false); };
@@ -316,6 +367,18 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         { return Err(Error::Review); }
         Ok(())
     }
+}
+
+/// Independent proof for abandoned enrollment cleanup. The implementation
+/// must verify no owned processes/browser callbacks remain, native logout
+/// or removal of that exact profile's credentials, and resolved effects.
+pub struct CleanupTarget {
+    pub account: AccountKey, pub generation: u64, pub profile: Digest,
+    pub path_digest: Digest, pub fingerprint: Digest, pub claim: EvidenceId,
+    pub registry_anchor: Anchor,
+}
+pub trait CleanupAuthority {
+    fn verify_cleanup(&mut self, target: &CleanupTarget, now: u64) -> Result<EvidenceId>;
 }
 
 /// Actual platform checks remain distinct from the durable registry.
@@ -419,7 +482,7 @@ mod tests {
         Row { account: account.into(), generation: 1, profile, path: profile, fingerprint: [2;32],
             release: [3;32], schema: [4;32], policy: [5;32], identity: None,
             claim: "claim".into(), staged: None, identity_evidence: None, exit_evidence: None,
-            local_anchor: None, expires: 1000, phase: Phase::Claimed }
+            local_anchor: None, retirement: None, expires: 1000, phase: Phase::Claimed }
     }
     fn add(state: &mut State, row: Row, now: u64) -> Result<Vec<u8>> {
         let record = Record { seq: state.anchor.sequence + 1, previous: state.anchor.tail, now, row };
@@ -452,5 +515,10 @@ mod tests {
         let mut fenced = state.rows.get("second").unwrap().clone(); fenced.phase = Phase::Fenced;
         add(&mut state, fenced, 6).unwrap();
         assert!(add(&mut state, row("third", [10;32]), 7).is_err());
+        let mut retired = state.rows.get("second").unwrap().clone();
+        retired.phase = Phase::Retired; retired.retirement = Some(("cleanup".into(), 4, [11;32]));
+        add(&mut state, retired, 1100).unwrap();
+        let mut third = row("third", [10;32]); third.expires = 2000;
+        assert!(add(&mut state, third, 1101).is_ok());
     }
 }

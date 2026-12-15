@@ -94,13 +94,26 @@ impl<'a, B: OsStore, S: AnchorStore> Accounts<'a, B, S> {
         Ok(self.service.revoke_idle_codex_profile(self.journal, self.store, self.pool,
             clock, account, generation, confirmed, evidence).await?)
     }
-    pub async fn logout(&mut self, clock: &impl Clock, prepared: logout::Prepared,
+    pub async fn logout<P: Protection, R: AnchorStore>(&mut self, clock: &impl Clock,
+        registry: &mut Registry<P,R>, prepared: logout::Prepared,
         decoder: &wire_v2::Decoder, host: &mut impl logout::Host,
         timeout_ms: u64, group: cgroup::Group,
     ) -> Result<EvidenceId, Error> {
-        self.review_owner(Some(&prepared.review().account)).await?;
-        Ok(self.service.logout_codex_with_cgroup(self.journal, self.store, self.pool,
-            clock, prepared, decoder, host, timeout_ms, group).await?)
+        let account = prepared.review().account.clone();
+        self.review_owner(Some(&account)).await?;
+        let proof = self.service.logout_codex_with_cgroup(self.journal, self.store, self.pool,
+            clock, prepared, decoder, host, timeout_ms, group).await?;
+        self.service.retire_logged_out_codex(registry, self.journal, self.store, self.pool,
+            clock, &account, &proof).await?;
+        Ok(proof)
+    }
+    pub async fn recover_enrollment<P: Protection, R: AnchorStore>(&mut self, clock: &impl Clock,
+        registry: &mut Registry<P,R>, account: &AccountKey, confirmed: bool, revoke_evidence: &EvidenceId,
+        authority: &mut impl ai_provider_gateway::codex::account_registry::CleanupAuthority,
+    ) -> Result<(), Error> {
+        self.review_owner(Some(account)).await?;
+        Ok(self.service.recover_codex_enrollment(registry, self.journal, self.store, self.pool,
+            clock, account, confirmed, revoke_evidence, authority).await?)
     }
     pub async fn remove(&mut self, clock: &impl Clock, review: &RemovalReview) -> Result<Anchor, Error> {
         self.review_owner(Some(&review.account)).await?;
