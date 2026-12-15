@@ -16,6 +16,7 @@ use std::{
     io::Read,
     os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -67,7 +68,7 @@ fn mount_for(path: &Path, text: &str) -> Result<(u64, u64), Error> {
     {
         return Err(Error::Configuration);
     }
-    let mut best: Option<(usize, u64, u64, bool)> = None;
+    let mut best: Option<(usize, u64, u64, bool, &str, &str)> = None;
     for line in text.lines() {
         let (before, after) = line.split_once(" - ").ok_or(Error::Recovery)?;
         let mut fields = before.split_ascii_whitespace();
@@ -75,7 +76,7 @@ fn mount_for(path: &Path, text: &str) -> Result<(u64, u64), Error> {
             .map_err(|_| Error::Recovery)?;
         let _parent = fields.next().ok_or(Error::Recovery)?;
         let device = fields.next().ok_or(Error::Recovery)?;
-        let _root = fields.next().ok_or(Error::Recovery)?;
+        let mount_root = fields.next().ok_or(Error::Recovery)?;
         let point = fields.next().ok_or(Error::Recovery)?;
         let point = Path::new(point);
         if !path.starts_with(point) { continue; }
@@ -87,24 +88,94 @@ fn mount_for(path: &Path, text: &str) -> Result<(u64, u64), Error> {
             | ((minor & !0xff) << 12) | ((major & !0xfff) << 32);
         let kind = after.split_ascii_whitespace().next().ok_or(Error::Recovery)?;
         let depth = point.components().count();
-        if let Some((old, _, _, _)) = best {
+        if let Some((old, _, _, _, _, _)) = best {
             if old == depth { return Err(Error::Recovery); }
             if old > depth { continue; }
         }
-        best = Some((depth, id, dev, kind == "tmpfs"));
+        best = Some((depth, id, dev, kind == "tmpfs", device, mount_root));
     }
     match best {
-        Some((_, id, dev, true)) if id != 0 => Ok((id, dev)),
+        Some((_, id, dev, true, device, "/")) if id != 0 => {
+            // A second view of this tmpfs, including a bind mount
+            // outside the credential path, defeats local uniqueness.
+            // This is scoped to the current mount namespace, not to
+            // inaccessible namespaces or historical aliases.
+            if text.lines().filter(|line| {
+                line.split_ascii_whitespace().nth(2)==Some(device)
+            }).count()!=1 {return Err(Error::Recovery);}
+            Ok((id, dev))
+        }
         _ => Err(Error::Recovery),
     }
 }
 fn tmpfs(path: &Path) -> Result<(u64, u64), Error> {
-    let file = File::open("/proc/self/mountinfo").map_err(|_| Error::Recovery)?;
+    let file = File::open("/proc/thread-self/mountinfo").map_err(|_| Error::Recovery)?;
     let mut text = String::new();
     file.take(MAX_MOUNTINFO + 1).read_to_string(&mut text).map_err(|_| Error::Recovery)?;
     if text.len() as u64 > MAX_MOUNTINFO { return Err(Error::Recovery); }
     mount_for(path, &text)
 }
+/// Local continuity evidence, not a sandbox or proof of egress policy.
+/// Namespace descriptors pin identity across service replacement.
+/// Use thread-self so a worker in a different namespace cannot pass
+/// simply by observing the process leader's namespace.
+struct NamespaceWitness {
+    uid: u32,
+    handles: Vec<(&'static str, File)>,
+}
+impl NamespaceWitness {
+    const PATHS: [&'static str;4] = [
+        "/proc/thread-self/ns/mnt", "/proc/thread-self/ns/user",
+        "/proc/thread-self/ns/net", "/proc/thread-self/ns/pid",
+    ];
+
+    fn check_uid(uid:u32)->Result<(),Error>{
+        let mut status=String::new();
+        File::open("/proc/thread-self/status").map_err(|_|Error::Recovery)?
+            .take(65537).read_to_string(&mut status).map_err(|_|Error::Recovery)?;
+        if status.len()>65536{return Err(Error::Recovery);}
+        let mut lines=status.lines().filter_map(|line|line.strip_prefix("Uid:"));
+        let row=lines.next().ok_or(Error::Recovery)?;
+        if lines.next().is_some() || !Self::uid_matches(row,uid){return Err(Error::Recovery);}
+        Ok(())
+    }
+
+    fn uid_matches(row:&str,uid:u32)->bool{
+        let mut count=0;
+        for value in row.split_ascii_whitespace(){
+            if value.parse::<u32>().ok()!=Some(uid){return false;}
+            count+=1;
+        }
+        count==4
+    }
+
+    fn pin(uid:u32)->Result<Arc<Self>,Error>{
+        Self::check_uid(uid)?;
+        let mut handles=Vec::with_capacity(Self::PATHS.len());
+        for path in Self::PATHS{
+            // These fixed procfs magic links are intentionally followed;
+            // arbitrary or request-provided namespace paths are not.
+            let file=File::open(path).map_err(|_|Error::Recovery)?;
+            handles.push((path,file));
+        }
+        let result=Arc::new(Self{uid,handles});
+        result.check()?;
+        Ok(result)
+    }
+
+    fn check(&self)->Result<(),Error>{
+        Self::check_uid(self.uid)?;
+        for (path,file) in &self.handles{
+            let original=file.metadata().map_err(|_|Error::Recovery)?;
+            let current=fs::metadata(path).map_err(|_|Error::Recovery)?;
+            if original.dev()!=current.dev() || original.ino()!=current.ino(){
+                return Err(Error::Recovery);
+            }
+        }
+        Self::check_uid(self.uid)
+    }
+}
+
 struct Pinned {
     // The fd pins the inode even if its pathname is unlinked; never read it.
     file: File,
@@ -139,6 +210,7 @@ pub struct Lease {
     root: PathBuf,
     directory: File,
     mount: (u64, u64),
+    namespace: Arc<NamespaceWitness>,
     staging_root: PathBuf,
     uid: u32,
     access: Access,
@@ -182,6 +254,7 @@ impl Lease {
             || !review.inventory.contains(&Artifact::Credential)
             || !review.inventory.contains(&Artifact::SessionMarker)
         {return Err(Error::Configuration);}
+        let namespace=NamespaceWitness::pin(review.uid)?;
         let deadline=Instant::now()+BUDGET;
         let dir=directory(&review.root)?;
         let meta=dir.metadata().map_err(|_|Error::Recovery)?;
@@ -195,6 +268,7 @@ impl Lease {
             // Lease::open rejects missing or extra entries. No write to
             // an existing file, even if its name looks correct.
             let lease=Self::open(review)?;
+            namespace.check()?;
             for pinned in lease.files.values(){
                 if pinned.file.metadata().map_err(|_|Error::Recovery)?.len()!=0{
                     return Err(Error::Recovery);
@@ -205,6 +279,7 @@ impl Lease {
         let mut files=BTreeMap::new();
         for kind in [Artifact::Credential,Artifact::SessionMarker] {
             check_time(deadline)?;
+            namespace.check()?;
             still_directory(&review.root,&dir)?;
             if tmpfs(&review.root)?!=mount{return Err(Error::Recovery);}
             let path=review.root.join(kind.name());
@@ -219,7 +294,7 @@ impl Lease {
         }
         // Keep the original creation descriptors; never reopen them
         // and assume they are the same inodes.
-        let lease=Self{root:review.root,directory:dir,mount,
+        let lease=Self{root:review.root,directory:dir,mount,namespace,
             staging_root:review.staging_root,uid:review.uid,access:review.access,
             grant:review.grant,staging:review.staging,files,state:State::Ready};
         lease.check_inventory(deadline)?;
@@ -228,6 +303,7 @@ impl Lease {
 
     pub fn open(review: Review) -> Result<Self, Error> {
         Self::check_review(&review)?;
+        let namespace=NamespaceWitness::pin(review.uid)?;
         let deadline = Instant::now() + BUDGET;
         let dir = directory(&review.root)?;
         let meta = dir.metadata().map_err(|_| Error::Recovery)?;
@@ -252,7 +328,7 @@ impl Lease {
                 return Err(Error::Recovery);
             }
         }
-        let lease = Self { root: review.root, directory: dir, mount,
+        let lease = Self { root: review.root, directory: dir, mount, namespace,
             staging_root: review.staging_root, uid: review.uid, access: review.access,
             grant: review.grant, staging: review.staging, files, state: State::Ready };
         lease.check_inventory(deadline)?;
@@ -261,6 +337,7 @@ impl Lease {
 
     fn check_root(&self, deadline: Instant) -> Result<(), Error> {
         check_time(deadline)?;
+        self.namespace.check()?;
         still_directory(&self.root, &self.directory)?;
         let meta = self.directory.metadata().map_err(|_| Error::Recovery)?;
         if !private_dir(&meta,self.uid) || tmpfs(&self.root)? != self.mount
@@ -268,6 +345,7 @@ impl Lease {
         {
             return Err(Error::Recovery);
         }
+        self.namespace.check()?;
         check_time(deadline)
     }
 
@@ -377,7 +455,8 @@ impl Lease {
         for (&kind,pinned) in &self.files {
             check_time(deadline)?;
             if absent(&self.root.join(kind.name()))? {
-                if pinned.file.metadata().map_err(|_| Error::Recovery)?.nlink() != 0 {
+                let meta=pinned.file.metadata().map_err(|_|Error::Recovery)?;
+                if meta.nlink()!=0 || (kind==Artifact::Credential && meta.len()!=0) {
                     return Err(Error::Recovery);
                 }
             } else {
@@ -479,10 +558,13 @@ impl<B: BoundaryObserver> CleanupAttestor for EphemeralCleanup<B> {
     }
     async fn attest<'a>(&'a mut self,witness: &'a RefWitness) -> Result<CleanupEvidence,Error> {
         if !self.lease.matches(witness) { return Err(Error::Recovery); }
-        let proof = self.boundary.observe(witness).await?;
+        self.lease.check_root(Instant::now()+BUDGET)?;
+        let proof = tokio::time::timeout(Duration::from_secs(2),
+            self.boundary.observe(witness)).await.map_err(|_|Error::Recovery)??;
         if !boundary_matches(&proof,witness) { return Err(Error::Recovery); }
         self.lease.clear(witness)?;
-        let after = self.boundary.observe(witness).await?;
+        let after = tokio::time::timeout(Duration::from_secs(2),
+            self.boundary.observe(witness)).await.map_err(|_|Error::Recovery)??;
         if !boundary_matches(&after,witness) { return Err(Error::Recovery); }
         self.lease.verify_empty(Instant::now()+BUDGET)?;
         Ok(CleanupEvidence { witness: witness.clone(), credential_copies_cleared: true,
@@ -540,6 +622,21 @@ mod tests {
     fn stacked_mounts_rejected() {
         let mount = "1 0 0:41 / /run rw - tmpfs tmpfs rw\n2 0 0:42 / /run rw - tmpfs tmpfs rw\n";
         assert!(mount_for(Path::new("/run/session"),mount).is_err());
+    }
+    #[test]
+    fn rejects_mount_alias_outside_credential_directory(){
+        let base="1 0 8:1 / / rw - ext4 /dev/sda rw\n2 1 0:42 / /run rw - tmpfs tmpfs rw\n";
+        let alias=format!("{base}3 1 0:42 /session /elsewhere rw - tmpfs tmpfs rw\n");
+        assert!(mount_for(Path::new("/run/session"),&alias).is_err());
+        let subroot="1 0 8:1 / / rw - ext4 /dev/sda rw\n2 1 0:42 /subtree /run rw - tmpfs tmpfs rw\n";
+        assert!(mount_for(Path::new("/run/session"),subroot).is_err());
+    }
+    #[test]
+    fn all_four_uid_fields_must_match(){
+        assert!(NamespaceWitness::uid_matches("1000\t1000\t1000\t1000",1000));
+        assert!(!NamespaceWitness::uid_matches("1000 1000 0 1000",1000));
+        assert!(!NamespaceWitness::uid_matches("1000 1000 1000",1000));
+        assert!(!NamespaceWitness::uid_matches("1000 1000 1000 1000 1000",1000));
     }
     #[test]
     fn inventory_has_no_path_or_executable_surface() {

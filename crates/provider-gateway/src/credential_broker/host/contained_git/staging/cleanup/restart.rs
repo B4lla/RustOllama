@@ -71,6 +71,7 @@ pub struct Custody {
     grant: Grant,
     access: Access,
     directory: File,
+    namespace: std::sync::Arc<super::NamespaceWitness>,
     credential: Option<File>,
     marker: Option<File>,
     execution: EmptyGroupWitness,
@@ -88,6 +89,7 @@ impl Custody {
         Ok(Self {
             inventory, grant: lease.grant, access: lease.access.clone(),
             directory: lease.directory.try_clone().map_err(|_|Error::Recovery)?,
+            namespace: lease.namespace.clone(),
             credential: Some(clone(Artifact::Credential)?),
             marker: Some(clone(Artifact::SessionMarker)?),
             execution, probe,
@@ -113,6 +115,7 @@ impl Custody {
 
     fn check_physical(&mut self,inventory:&LinuxGitInventory)->Result<(),Error>{
         if self.inventory != *inventory { return Err(Error::Recovery); }
+        self.namespace.check()?;
         root_check(inventory,&self.directory,Instant::now()+BUDGET)?;
         self.execution.require_empty().map_err(|_|Error::Recovery)?;
         self.probe.require_empty().map_err(|_|Error::Recovery)?;
@@ -140,6 +143,7 @@ impl Custody {
                 {return Err(Error::Recovery);}
             }
         }
+        self.namespace.check()?;
         Ok(())
     }
 
