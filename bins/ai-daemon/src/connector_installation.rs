@@ -125,6 +125,38 @@ pub async fn restore(
         .map_err(Error::Catalog)
 }
 
+/// Restore operator review for an exact previously saved custom endpoint,
+/// then consume the same installation transaction as any other connector.
+/// Call with the live catalog and manager restored under the authority fence.
+/// Does not persist trust, connect an account or authorize network access.
+pub async fn install_saved_custom(
+    catalog:&mut Catalog,manager:&mut ConnectorManager,book:&mut Book,
+    scope:&Scope,expected:u64,operation:Operation,draft:&catalog::custom::Draft,
+    effective:&Effective,deadline:u64,authority:&mut impl Authority,
+)->Result<u64,Error>{
+    if !matches!(operation,Operation::Install|Operation::Update|Operation::Rollback)
+        ||manager.scope()!=scope||scope.conversation.is_none()
+        ||!effective.restrictions.filesystem_writes||!effective.restrictions.installation
+        ||!effective.restrictions.credential_operations{return Err(Error::Denied);}
+    let mut time=Clock{last:0,deadline,blocked:false};
+    let now=time.now(authority,scope,effective.revision)?;
+    if deadline.checked_sub(now).is_none_or(|n|n==0||n>60_000){return Err(Error::Expired);}
+    let mut nonce=[0;32];
+    // Use existing catalog-generated secure randomness via the broker.
+    catalog::custom::fresh_nonce(&mut nonce).map_err(Error::Catalog)?;
+    let review=catalog.preview_saved_custom(scope,expected,draft,nonce,now,true).map_err(Error::Catalog)?;
+    let key=review.entry().key.clone();
+    let review_deadline=deadline.min(review.expires_ms());
+    if effective.policy.decide(review.request())!=Decision::Ask{return Err(Error::Denied);}
+    let description=format!("Re-review exact saved manual MCP {:?}@{:?}, endpoint {:?}; no publisher verification",
+        key.id,key.version,review.entry().endpoint);
+    let approval=authority.approve(review.request(),&description,review_deadline)?;
+    let now=time.now(authority,scope,effective.revision)?;
+    let revision=catalog.apply_custom_remote(scope,review,&effective.policy,approval,now,true).map_err(Error::Catalog)?;
+    // Separate installation and journal approvals, even after re-review.
+    change_remote(catalog,manager,book,scope,revision,operation,&key,effective,deadline,authority).await
+}
+
 /// For install/update/rollback/remove: two independent exact approvals
 /// before persistence; retire live tokens and tools before dispatch.
 /// The authority owns the write-ahead transaction and reconciliation.
@@ -145,6 +177,8 @@ pub async fn change_remote(
     if deadline.checked_sub(now).is_none_or(|n| n == 0 || n > 60_000) {
         return Err(Error::Expired);
     }
+    let deadline=if operation==Operation::Remove{deadline}else{deadline.min(catalog.expires_ms())};
+    time.deadline=deadline;
     let change = catalog.prepare_fresh(scope, expected, operation, key, now)
         .map_err(Error::Catalog)?;
     if change.entry().is_some_and(|e| e.channel != catalog::Channel::RemoteHttp) {
@@ -173,6 +207,8 @@ pub async fn change_remote(
         return Err(Error::Denied);
     }
     let approval = authority.approve(change.request(), &description, deadline)?;
+    let deadline=deadline.min(approval.expires_ms());
+    time.deadline=deadline;
     let now = time.now(authority, scope, effective.revision)?;
     let authorized = catalog.authorize_remote(scope, change, manager, policy, approval, now, deadline)
         .map_err(Error::Catalog)?;
@@ -186,7 +222,8 @@ pub async fn change_remote(
         plan.step().expected_activation, plan.step().target_revision,
     );
     let approval = authority.approve(&request, &description, deadline)?;
-    if approval.expires_ms()<deadline{return Err(Error::Expired);}
+    let deadline=deadline.min(approval.expires_ms());
+    time.deadline=deadline;
     let now = time.now(authority, scope, effective.revision)?;
     // Revalidate the exact catalog/manager state again before durable dispatch.
     catalog.check_authorized_remote(scope, &authorized, manager, now).map_err(Error::Catalog)?;

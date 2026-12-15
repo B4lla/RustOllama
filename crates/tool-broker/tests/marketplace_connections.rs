@@ -558,3 +558,24 @@ fn selection_cannot_project_after_account_invalidation(){
     assert!(manager.discovery_digest(&target.binding,11).is_err());
     assert!(manager.exposure(&target.binding,&key,12).is_err());
 }
+
+#[test]
+fn saved_manual_endpoint_requires_exact_fresh_operator_review(){
+    use sha2::{Digest,Sha256};
+    let s=scope();
+    let draft=m::custom::Draft{id:"saved".into(),version:"1".into(),endpoint:"https://example.com/mcp".into()};
+    let e=m::custom::draft_entry(&draft).unwrap();
+    let raw=m::encode(vec![e.clone()]).unwrap();let digest=Sha256::digest(&raw).into();
+    let mut cat=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let r=cat.restore_offline(&s,0,&raw,digest,1,100,2).unwrap();
+    assert!(cat.prepare(&s,r,m::Operation::Install,&e.key,[2;32],3).is_err());
+    let mut changed=draft.clone();changed.endpoint="https://other.example.com/mcp".into();
+    assert!(cat.preview_saved_custom(&s,r,&changed,[3;32],4,true).is_err());
+    let review=cat.preview_saved_custom(&s,r,&draft,[4;32],5,true).unwrap();
+    let policy=ask(review.request());let approval=review.approve(&policy,5,true).unwrap();
+    let r=cat.apply_custom_remote(&s,review,&policy,approval,6,true).unwrap();
+    assert_eq!(cat.expires_ms(),100);
+    assert_eq!(cat.cache_bytes(&s,r).unwrap(),raw);
+    assert!(cat.prepare(&s,r,m::Operation::Install,&e.key,[5;32],7).is_ok());
+    assert!(cat.preview_saved_custom(&s,r,&draft,[6;32],100,true).is_err());
+}
