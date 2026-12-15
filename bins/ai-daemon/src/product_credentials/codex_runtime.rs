@@ -59,6 +59,13 @@ pub struct ProductRuntime<'a> {
     worker: pg::lifecycle::WorkerId,
 }
 
+/// Selection may be visible even when the subsequent reservation fails.
+/// The caller must inspect canonical state before any further admission.
+#[derive(Debug)]
+pub enum FirstAdmissionFailure {
+    Selection(selection::Error),
+    AdmissionAfterSelection(admission::Error),
+}
 impl ProductCredentials {
     /// Select only a freshly reviewed registration on the concrete journal.
     /// No worker is started; only the logical Book becomes visible.
@@ -91,7 +98,78 @@ impl ProductCredentials {
         }.await;
         let checked = self.check_codex_anchored(journal).await.map_err(|_| E::Review);
         let maintained = self.maintain_once().await.map_err(|_| E::Review);
+        if checked.is_err()||maintained.is_err(){let _=self.suspend().await;}
         result.and(checked).and(maintained)
+    }
+
+    /// Switch the exact historical account binding to a fresh logical
+    /// session. The source must have no live worker, the target must be
+    /// unused, and the protected journal publishes before Book changes.
+    /// No prompt, history, credential or native thread is transferred.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_codex_anchored(
+        &mut self,journal:&mut ProductCodexJournal,pool:&mut Pool,book:&mut Book,
+        source_session:&ai_domain::SessionId,source_epoch:&ProviderAccountKey,
+        source_native:&codex::NativeThreadRef,target_session:&ai_domain::SessionId,
+        target_epoch:&ProviderAccountKey,
+        review:&codex::profile_journal::ManualSwitchReview,
+        negotiated:&pg::Negotiated,capability:&selection::CapabilityReview,
+        terminal:&mut Terminal,
+    )->Result<codex::checkpoint::Anchor,selection::Error>{
+        use selection::Error as E;
+        self.check_codex_anchored(journal).await.map_err(|_|E::Review)?;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let remaining=review.handoff.expires_ms.min(review.target.expires_ms)
+            .checked_sub(clock()).filter(|v|*v>0).ok_or(E::Review)?;
+        let prompt=format!("Switch Codex account {} epoch {} / session {} to {} epoch {} / new session {}. Keep the historical conversation on the original account; no context transfer or provider request.",
+            source_epoch.id.escape_default(),source_epoch.epoch,source_session.as_str().escape_default(),
+            target_epoch.id.escape_default(),target_epoch.epoch,target_session.as_str().escape_default());
+        if !terminal.challenge(&prompt,Duration::from_millis(remaining.min(20_000))).await.map_err(|_|E::Review)?{
+            return Err(E::Review);
+        }
+        self.check_codex_anchored(journal).await.map_err(|_|E::Review)?;
+        self.maintain_once().await.map_err(|_|E::Review)?;
+        let result=async{
+            let (db,broker)=self.ready_parts().map_err(|_|E::Review)?;
+            let uid=linux::local_uid().map_err(|_|E::Review)?;
+            let registry=Registry::open(db.as_ref()).await.map_err(|_|E::Review)?;
+            registry.review_existing(&journal.journal,&mut journal.anchor,&review.target,target_epoch,clock())
+                .await.map_err(|_|E::Review)?;
+            selection::switch(db,uid,source_session,source_epoch,source_native,target_session,
+                target_epoch,broker,&mut journal.journal,&mut journal.anchor,pool,book,
+                review,negotiated,capability,clock).await
+        }.await;
+        let checked=self.check_codex_anchored(journal).await.map_err(|_|E::Review);
+        let maintained=self.maintain_once().await.map_err(|_|E::Review);
+        match(result,checked,maintained){
+            (Ok(anchor),Ok(()),Ok(()))=>Ok(anchor),
+            (Err(e),_,_)|(_,Err(e),_)|(_,_,Err(e))=>{
+                let _=self.suspend().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Compose first selection and admission using the same reviewed
+    /// request. Selection and first-run admission remain distinct operator
+    /// decisions. A failed admission must not repeat the selection or run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_and_reserve_first_codex(
+        &mut self,journal:&mut ProductCodexJournal,pool:&mut Pool,book:&mut Book,
+        authority:&mut impl process::admission::Authority,request:admission::FirstRun,
+        correlation:&ai_domain::CorrelationId,evidence:ai_domain::EvidenceId,
+        terminal:&mut Terminal,
+    )->Result<ProductReserved,FirstAdmissionFailure>{
+        let capability=selection::CapabilityReview{
+            revision:request.capability_revision,
+            digest:crate::canonical_provider::negotiation_digest(&request.negotiation),
+            negotiation:request.negotiation.revision.clone(),
+        };
+        self.select_codex_new_anchored(journal,&request.session,&request.account,pool,book,
+            request.segment.clone(),&request.selection,&request.negotiation,&capability,evidence,terminal)
+            .await.map_err(FirstAdmissionFailure::Selection)?;
+        self.reserve_first_codex_anchored(journal,pool,book,authority,request,correlation,terminal)
+            .await.map_err(FirstAdmissionFailure::AdmissionAfterSelection)
     }
 
     /// The canonical first run and durable worker reservation share the
@@ -127,6 +205,7 @@ impl ProductCredentials {
         // A failed post-check leaves a durable reservation, not a live child.
         let checked = self.check_codex_anchored(journal).await.map_err(|_| E::Review);
         let maintained = self.maintain_once().await.map_err(|_| E::Review);
+        if result.is_err()||checked.is_err()||maintained.is_err(){let _=self.suspend().await;}
         match (result, checked, maintained) {
             (Ok(owner), Ok(()), Ok(())) => Ok(owner),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
