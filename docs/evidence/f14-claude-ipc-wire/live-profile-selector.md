@@ -1,0 +1,5 @@
+# Linux live profile selector
+
+The service owns the immutable registry snapshot taken under its catalog lease. profile_statuses exposes account references and freshly checked filesystem availability only, even when offline profile commands are blocked by the live lease. No provider login or plan is inferred. begin_account_switch now rejects an unregistered/foreign/unavailable target before stopping the active service; open_after_switch still rechecks the catalog and new authority after release. pinned::begin_switch revokes the old broker when shutdown starts, including an uncertain stop result, but not on an invalid target.
+
+The owner UID and private directory policy now remain in Profiles when the catalog is consumed by the Linux daemon. Prepared::verify therefore checks permissions on every selection/preflight/resume through that registry, rather than only when opening the service. Changes by hostile same-UID code and native physical path races still require independent containment. One regression test added, not run. No dependencies, SQL, build or validation. No real UI or launch claim.

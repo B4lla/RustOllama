@@ -7,7 +7,7 @@ use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::
     dispatch::{self,control::{self,Control,wire::{self,worker::{self,Worker,
         linux::{self,Admission,Endpoint,Listener}}}}},
     host::{Platform,PreparedHost},journal::{self,Journal},
-    native::catalog::{self,Catalog},observed::ObservedHost,
+    native::catalog::{self,Catalog,ProfileStatus,SwitchInventory},observed::ObservedHost,
 }};
 use std::{future::Future,path::{Path,PathBuf},time::Duration};
 use tokio::time::{Instant,MissedTickBehavior,interval};
@@ -57,6 +57,7 @@ pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Adm
     instance:Instance,
     dir:PathBuf,
     selected:Request,
+    inventory:SwitchInventory,
     switch:Option<Request>,
     stopping:bool,
 }
@@ -75,8 +76,9 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
             account:request.account.clone()};
         let journal=Journal::open(&dir).map_err(Error::Journal)?;
-        let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
-        catalog.check_private_profile(&key).map_err(Error::Catalog)?;
+        let mut catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
+        let inventory=catalog.linux_switch_inventory().map_err(Error::Catalog)?;
+        inventory.check(&key).map_err(Error::Catalog)?;
         // Selection takes the same lease into the dispatcher. It rejects
         // pending reservations; never select a new account during recovery.
         let selection=catalog.select(&key,&request.scope,authority,||Ok(platform.now_ms()))
@@ -92,11 +94,13 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         // cannot leave an externally reachable half-configured service.
         let listener=Listener::bind(&dir).map_err(Error::Endpoint)?;
         let endpoint=Endpoint::new(listener,worker,admission);
-        Ok(Self{endpoint,instance,dir,selected:request,switch:None,stopping:false})
+        Ok(Self{endpoint,instance,dir,selected:request,inventory,switch:None,stopping:false})
     }
     pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
     pub fn stopping(&self)->bool{self.stopping}
     pub fn selected_account(&self)->&AccountId{&self.selected.account}
+    /// Trusted local selector only; reports fresh directory availability, never login.
+    pub fn profile_statuses(&self)->Vec<ProfileStatus>{self.inventory.status()}
     pub fn pending_account(&self)->Option<&AccountId>{
         self.switch.as_ref().map(|request|&request.account)
     }
@@ -105,7 +109,14 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
     /// No credentials, grant, prompt or terminal state crosses this boundary.
     pub fn begin_account_switch(&mut self,account:AccountId,epoch:EpochId)->Result<(),Error>{
         if self.stopping||self.switch.is_some(){return Err(Error::InvalidSwitch);}
-        self.switch=Some(self.selected.switch_to(account,epoch)?);
+        let request=self.selected.switch_to(account,epoch)?;
+        let key=AccountKey{owner:request.scope.owner.clone(),
+            provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
+            account:request.account.clone()};
+        // Reject unknown or unavailable targets before interrupting the
+        // active service. Reopen still independently checks the catalog.
+        self.inventory.check(&key).map_err(Error::Catalog)?;
+        self.switch=Some(request);
         self.stop_admission()
     }
     /// After drain/reconcile, consume the closed owner and issue a handoff.
@@ -301,6 +312,20 @@ pub mod pinned {
         let service=open_native_linux(dir,request.session,launcher,clock,painter,
             request.delegated_parent,request.size,authority,observer,broker,admit).await?;
         Ok((service,revoke))
+    }
+    /// Trusted UI selection: revoke the old broker as soon as the switch
+    /// starts, including when native shutdown reports an uncertain effect.
+    /// Invalid targets leave the current connection and broker alone.
+    pub fn begin_switch<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi>(
+        service:&mut PinnedService<L,V,A,U>,revoke:&Revocation<SessionClock,U>,
+        account:AccountId,epoch:EpochId)->Result<(),Error>{
+        let was_stopping=service.stopping();
+        let result=service.begin_account_switch(account,epoch);
+        if !was_stopping&&service.stopping(){
+            let revoked=revoke.revoke().map_err(Error::Broker);
+            return result.and(revoked);
+        }
+        result
     }
     /// Reopen the exact chosen account using a new process-pinned broker.
     /// The prior service has already closed; no old approval can be reused.

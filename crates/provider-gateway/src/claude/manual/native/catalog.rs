@@ -208,6 +208,24 @@ impl StagingRecovery{
 /// OS ACLs and hostile same-user replacement are external security gates.
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ProfileStatus{pub account:AccountKey,pub paths_available:bool}
+/// Immutable registry snapshot owned by the active Linux daemon. Directory
+/// checks are fresh, registration cannot change cooperatively under its
+/// journal lease. No paths, provider login or billing data are projected.
+#[cfg(target_os="linux")]
+pub struct SwitchInventory{owner:OwnerId,profiles:Profiles}
+#[cfg(target_os="linux")]
+impl SwitchInventory{
+    pub fn status(&self)->Vec<ProfileStatus>{
+        self.profiles.values.iter().map(|p|ProfileStatus{
+            account:p.account.clone(),paths_available:self.profiles.select(&p.account).is_ok(),
+        }).collect()
+    }
+    pub fn check(&self,key:&AccountKey)->Result<(),Error>{
+        if key.owner!=self.owner||key.provider.as_str()!="claude"{return Err(Error::Identity);}
+        self.profiles.select(key)?;
+        Ok(())
+    }
+}
 pub struct Catalog{
     journal:Journal,owner:OwnerId,profiles:Profiles,retired_homes:Vec<PathBuf>,committed:Option<[u8;32]>,fault:bool,
 }
@@ -284,14 +302,20 @@ impl Catalog{
         self.ready()?;self.identity(key)?;
         let profile=self.profiles.select(key)?;
         let uid=fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
-        for path in [&profile.home,&profile.config,&profile.temp]{
-            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
-            if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=uid||m.mode()&0o077!=0{
-                return Err(Error::Path);
-            }
-        }
-        profile.check()?;
+        profile.check_private(uid)?;
         self.ready()
+    }
+    /// Move the Linux privacy policy into the selected Profiles so every
+    /// Prepared::verify (including before native resume) checks it again.
+    /// The inventory is a read-only projection of the same registry.
+    #[cfg(target_os="linux")]
+    pub fn linux_switch_inventory(&mut self)->Result<SwitchInventory,Error>{
+        use std::os::unix::fs::MetadataExt;
+        self.ready()?;
+        let uid=fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
+        self.profiles.require_private(uid);
+        self.ready()?;
+        Ok(SwitchInventory{owner:self.owner.clone(),profiles:self.profiles.clone()})
     }
     /// Paths are private local metadata. Only display them to the human
     /// operator for use in the official CLI, never to a model or network.
@@ -636,6 +660,31 @@ mod tests{
             assert!(matches!(c.inspect_settings(&key("first"),&workspace,Some(&foreign)),Err(Error::Path)));
             if c.accounts().unwrap().len()==2{c.remove(&key("second")).unwrap();}
         }
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn switch_inventory_checks_current_private_paths_and_exact_account(){
+        use std::os::unix::fs::PermissionsExt;
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        for name in ["first","second"]{
+            let p=profile(&root,name);
+            for path in [&p.home,&p.config,&p.temp]{
+                fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            c.register(p).unwrap();
+        }
+        let inventory=c.linux_switch_inventory().unwrap();
+        assert_eq!(inventory.status().len(),2);
+        assert!(inventory.check(&key("second")).is_ok());
+        assert!(inventory.check(&key("missing")).is_err());
+        let mut foreign=key("first");foreign.owner=OwnerId::parse("foreign").unwrap();
+        assert_eq!(inventory.check(&foreign),Err(Error::Identity));
+        fs::set_permissions(root.join("second/config"),fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!inventory.status()[1].paths_available);
+        assert!(inventory.check(&key("second")).is_err());
+        assert!(c.profiles.select(&key("second")).is_err());
+        assert!(inventory.check(&key("first")).is_ok());
     }
     #[test]
     fn unavailable_profile_can_be_listed_and_forgotten_but_not_selected(){

@@ -166,6 +166,18 @@ impl Profile {
         Ok(Self { account, home, config, temp })
     }
     pub fn account(&self) -> &AccountKey { &self.account }
+    #[cfg(target_os="linux")]
+    fn check_private(&self,uid:u32)->Result<(),Error>{
+        use std::os::unix::fs::MetadataExt;
+        self.check()?;
+        for path in [&self.home,&self.config,&self.temp]{
+            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+            if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=uid||m.mode()&0o077!=0{
+                return Err(Error::Path);
+            }
+        }
+        self.check()
+    }
     fn check(&self) -> Result<(), Error> {
         let current = Self::new(self.account.clone(), &self.home, &self.config, &self.temp)?;
         if &current != self { return Err(Error::Changed); }
@@ -176,12 +188,21 @@ impl Profile {
 /// Exact account-to-directory registry for one daemon incarnation.
 /// Overlapping directories are denied even for distinct accounts.
 #[derive(Clone)]
-pub struct Profiles { values: Vec<Profile> }
+pub struct Profiles {
+    values: Vec<Profile>,
+    #[cfg(target_os="linux")]
+    private_uid:Option<u32>,
+}
 impl Default for Profiles {
     fn default() -> Self { Self::new() }
 }
 impl Profiles {
-    pub fn new() -> Self { Self { values: Vec::new() } }
+    pub fn new() -> Self { Self { values: Vec::new(),
+        #[cfg(target_os="linux")]
+        private_uid:None,
+    } }
+    #[cfg(target_os="linux")]
+    fn require_private(&mut self,uid:u32){self.private_uid=Some(uid);}
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         profile.check()?;
         self.restore(profile)
@@ -197,6 +218,8 @@ impl Profiles {
     pub fn select(&self, account: &AccountKey) -> Result<&Profile, Error> {
         let p = self.values.iter().find(|p| &p.account == account).ok_or(Error::Account)?;
         p.check()?;
+        #[cfg(target_os="linux")]
+        if let Some(uid)=self.private_uid{p.check_private(uid)?;}
         Ok(p)
     }
 }
