@@ -8,10 +8,11 @@ use ai_model_store::{Store,Error as CasError,installed::{Inventory,VerifiedObser
     versioned_tags::Identity,volume_quota::{Policy as Quota,Demand,Assessment}};
 use ai_persistence::{Instance,PreferenceScope,library_settings as db,default_model};
 use std::path::PathBuf;
+use ai_persistence::portable_settings::{self,execution::{self,RuntimeProfile,RunBudget,Ceilings}};
 use ai_model_store::{download::{self,JobInventory,JobSummary,Progress},download_dispatch::{self,Readiness}};
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError),Catalog(ai_model_store::marketplace::Error),Download(download::Error),Clock,ReconciliationRequired}
+pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError),Catalog(ai_model_store::marketplace::Error),Download(download::Error),Clock,ReconciliationRequired,Execution(execution::ResolveError),ModelContextUnavailable,ModelContextExceeded}
 impl From<db::Error> for Error{fn from(e:db::Error)->Self{Self::Storage(e)}}
 impl From<default_model::Error> for Error{fn from(e:default_model::Error)->Self{Self::Selection(e)}}
 impl From<CasError> for Error{fn from(e:CasError)->Self{Self::Cas(e)}}
@@ -250,6 +251,51 @@ impl Library{
         let rev=catalog.refresh_local(self.identity.owner,catalog.revision(),&self.store,now,&mut cancelled).map_err(Error::Catalog)?;
         self.recheck(instance,host).await?;Ok(rev)
     }
+    /// Verify a particular immutable model in this registered library,
+    /// independently of current default settings. The lock remains held.
+    async fn verify_selection(&self,instance:&Instance,host:&mut impl Host,selection:default_model::Selection,
+        mut progress:impl FnMut(u64)->bool)->Result<VerifiedObservation>{
+        self.recheck(instance,host).await?;
+        if selection.library!=self.snapshot.binding.library||selection.manifest==[0;32]{return Err(Error::Denied);}
+        let manifest:String=selection.manifest.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let inventory=self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,||!progress(0))?;
+        let verified=self.store.verify_installed(self.identity,&inventory,&manifest,true,&mut progress)?;
+        self.recheck(instance,host).await?;
+        Ok(verified)
+    }
+    /// Preview saving a real installed default, using the existing preference
+    /// CAS transaction rather than introducing a second preference store.
+    pub async fn preview_verified_default(&self,instance:&Instance,host:&mut impl Host,scope:&PreferenceScope,
+        expected:u64,manifest:Hash,mut progress:impl FnMut(u64)->bool)->Result<VerifiedDefault>{
+        let selection=default_model::Selection{library:self.snapshot.binding.library,manifest};
+        let review=instance.preview_default_model(self.uid,scope,expected,Some(selection)).await?;
+        let projected=review.projected().ok_or(Error::Stale)?;
+        if projected.selection!=selection||!projected.library_enabled
+            ||projected.library_revision!=Some(self.snapshot.revision){return Err(Error::Stale);}
+        let observed=self.verify_selection(instance,host,selection,&mut progress).await?;
+        let current=instance.preview_default_model(self.uid,scope,expected,Some(selection)).await?;
+        if current.fingerprint()!=review.fingerprint(){return Err(Error::Stale);}
+        self.recheck(instance,host).await?;
+        Ok(VerifiedDefault{review:current,observed,uid:self.uid,owner:self.owner.clone(),
+            library:self.snapshot,scope:scope.clone()})
+    }
+    /// Apply only an exact reviewed default for an installed model. This
+    /// writes the preference, not a model alias, runtime lease or activation.
+    pub async fn apply_verified_default(&self,instance:&mut Instance,host:&mut impl Host,pending:VerifiedDefault,
+        confirmed:Hash,authorized:bool,mut progress:impl FnMut(u64)->bool)->Result<default_model::Snapshot>{
+        if !authorized||pending.uid!=self.uid||pending.owner!=self.owner||pending.library!=self.snapshot
+            ||pending.review.fingerprint()!=confirmed{return Err(Error::Denied);}
+        let selection=pending.review.requested().ok_or(Error::Denied)?;
+        let observed=self.verify_selection(instance,host,selection,&mut progress).await?;
+        if observed!=pending.observed{return Err(Error::Stale);}
+        self.recheck(instance,host).await?;
+        if !progress(observed.bytes){return Err(Error::Denied);}
+        let result=instance.apply_default_model(self.uid,pending.review,confirmed,true).await?;
+        let current=instance.default_model(self.uid,&pending.scope).await.map_err(|_|Error::ReconciliationRequired)?;
+        if current!=result||result.direct!=Some(selection){return Err(Error::ReconciliationRequired);}
+        self.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+        Ok(result)
+    }
     /// Resolve exact preferred manifest. No tag fallback, auto-load or
     /// admission claim. Rehash under the same CAS lock and recheck both
     /// preference and binding after the observation.
@@ -259,11 +305,71 @@ impl Library{
         let selected=instance.default_model(self.uid,scope).await?.effective.ok_or(Error::Missing)?;
         if !selected.library_enabled||selected.selection.library!=self.snapshot.binding.library
             ||selected.library_revision!=Some(self.snapshot.revision){return Err(Error::Stale);}
-        let manifest:String=selected.selection.manifest.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        let inventory=self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,||!progress(0))?;
-        let observed=self.store.verify_installed(self.identity,&inventory,&manifest,true,&mut progress)?;
+        let observed=self.verify_selection(instance,host,selected.selection,&mut progress).await?;
         if instance.default_model(self.uid,scope).await?.effective.as_ref()!=Some(&selected){return Err(Error::Stale);}
         self.recheck(instance,host).await?;Ok(observed)
+    }
+    /// Resolve installed preferred model and inherited execution settings
+    /// together. Bound the request by the model's declared context and
+    /// caller-supplied host ceilings. No resource reservation or dispatch.
+    pub async fn prepare_preferred_execution(&self,instance:&Instance,host:&mut impl Host,scope:&PreferenceScope,
+        base:RuntimeProfile,margin:u32,budget:RunBudget,mut ceilings:Ceilings,
+        mut progress:impl FnMut(u64)->bool)->Result<PreferredExecution>{
+        self.recheck(instance,host).await?;
+        let selected=instance.default_model(self.uid,scope).await?.effective.ok_or(Error::Missing)?;
+        let before=instance.effective_settings(self.uid,scope).await
+            .map_err(|e|Error::Execution(execution::ResolveError::Settings(e)))?;
+        let observed=self.verify_preferred(instance,host,scope,&mut progress).await?;
+        let metadata=self.store.inspect(&observed.manifest)?;
+        if metadata.blob_sha256!=observed.blob||metadata.bytes!=observed.bytes{return Err(Error::Stale);}
+        let declared=metadata.metadata.context_length.ok_or(Error::ModelContextUnavailable)?;
+        ceilings.context=context_ceiling(ceilings.context,declared)?;
+        let resolved=instance.prepare_scoped_execution(self.uid,scope,base,margin,budget,ceilings).await
+            .map_err(Error::Execution)?;
+        if !same_settings(&before,&resolved.effective){return Err(Error::Stale);}
+        if u64::from(resolved.prepared.runtime().context)>declared{return Err(Error::ModelContextExceeded);}
+        let current=instance.default_model(self.uid,scope).await?.effective.ok_or(Error::Stale)?;
+        let settings=instance.effective_settings(self.uid,scope).await
+            .map_err(|e|Error::Execution(execution::ResolveError::Settings(e)))?;
+        if current!=selected||!same_settings(&settings,&resolved.effective)||!progress(observed.bytes){
+            return Err(Error::Stale);
+        }
+        self.recheck(instance,host).await?;
+        Ok(PreferredExecution{selected,observed,declared_context:declared,execution:resolved})
+    }
+}
+/// A review holds the verified immutable selection and original preference
+/// snapshot, but grants no access to the runtime or external storage paths.
+pub struct VerifiedDefault{
+    review:default_model::Review,observed:VerifiedObservation,uid:u32,owner:String,
+    library:db::Snapshot,scope:PreferenceScope,
+}
+impl VerifiedDefault{
+    pub fn fingerprint(&self)->Hash{self.review.fingerprint()}
+    pub fn previous(&self)->&default_model::Snapshot{self.review.previous()}
+    pub fn projected(&self)->Option<&default_model::Resolved>{self.review.projected()}
+    pub fn observed(&self)->&VerifiedObservation{&self.observed}
+}
+pub struct PreferredExecution{
+    pub selected:default_model::Resolved,pub observed:VerifiedObservation,pub declared_context:u64,
+    pub execution:execution::ScopedExecution,
+}
+fn same_settings(a:&portable_settings::EffectiveSettings,b:&portable_settings::EffectiveSettings)->bool{
+    a.advanced_schema==b.advanced_schema&&a.profile==b.profile&&a.sources==b.sources
+}
+fn context_ceiling(host:u32,declared:u64)->Result<u32>{
+    if declared<128{return Err(Error::ModelContextUnavailable);}
+    Ok(u64::from(host).min(declared) as u32)
+}
+#[cfg(test)]
+mod execution_connection_tests{
+    use super::*;
+    #[test]
+    fn model_context_can_only_narrow_host_ceiling(){
+        assert_eq!(context_ceiling(8192,4096).ok(),Some(4096));
+        assert_eq!(context_ceiling(4096,8192).ok(),Some(4096));
+        assert_eq!(context_ceiling(8192,u64::MAX).ok(),Some(8192));
+        assert!(context_ceiling(8192,0).is_err());
     }
 }
 /// Host must authenticate UID and owner and retain its fence until all

@@ -480,12 +480,15 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
     let Some(command)=cmd.to_str() else{return Ok(false);};
     if !matches!(command,"lab-probe-library-binding"|"lab-inspect-model-library"|"lab-assess-model-library"|"lab-verify-preferred-library"|
         "lab-list-library-downloads"|"lab-preview-library-pause"|"lab-apply-library-pause"|
-        "lab-preview-library-recovery"|"lab-apply-library-recovery"){return Ok(false);}
+        "lab-preview-library-recovery"|"lab-apply-library-recovery"|"lab-preview-verified-default-library"|
+        "lab-apply-verified-default-library"|"lab-preview-preferred-execution"){return Ok(false);}
     let owner=owner.to_str().ok_or_else(rejected)?;
     let library=fingerprint(library)?;
     let uuid=uuid.to_str().ok_or_else(rejected)?;
     enum Action{
         Probe,Inventory,Quota(u64,u64),Preferred(PreferenceScope),
+        VerifiedDefault(PreferenceScope,u64,[u8;32],Option<[u8;32]>),
+        Execution(OperationalAction),
         Downloads(usize),PreviewPause(usize,String,[u8;32]),
         ApplyPause(usize,String,[u8;32],u64,u64,[u8;32]),
         PreviewRecovery(usize,String,[u8;32]),
@@ -496,6 +499,11 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
         ("lab-inspect-model-library",[])=>Action::Inventory,
         ("lab-assess-model-library",[reserve,staging])=>Action::Quota(number(reserve)?,number(staging)?),
         ("lab-verify-preferred-library",[kind,id])=>Action::Preferred(scope(kind,id).map_err(|_|rejected())?),
+        ("lab-preview-verified-default-library",[kind,id,rev,manifest])|
+        ("lab-apply-verified-default-library",[kind,id,rev,manifest,_])=>
+            Action::VerifiedDefault(scope(kind,id).map_err(|_|rejected())?,revision(rev)?,fingerprint(manifest)?,
+                rest.get(4).map(fingerprint).transpose()?),
+        ("lab-preview-preferred-execution",a)=>Action::Execution(execution_arguments(a)?),
         ("lab-list-library-downloads",[max])=>Action::Downloads(number(max)?),
         ("lab-preview-library-pause",[max,job,nonce])=>{
             fingerprint(job)?;
@@ -519,7 +527,7 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
     };
     let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
     let uid=ai_ipc::linux::local_uid()?;
-    let db=Instance::open(&dir).await?;
+    let mut db=Instance::open(&dir).await?;
     let result=async{
         // Resolve OS UID against the stored owner before observing a path.
         let prior=db.model_library_for_owner(uid,owner,library).await.map_err(|_|rejected())?;
@@ -547,6 +555,34 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
                 let o=lib.verify_preferred(&db,&mut host,&scope,|_|true).await.map_err(|_|rejected())?;
                 println!("manifest={} blob={} bytes={} inventory={} hash_verified=true",o.manifest,o.blob,o.bytes,hex(o.inventory));
             },
+            Action::VerifiedDefault(scope,expected,manifest,confirmation)=>{
+                let review=lib.preview_verified_default(&db,&mut host,&scope,expected,manifest,|_|true)
+                    .await.map_err(|_|rejected())?;
+                if let Some(confirmed)=confirmation{
+                    let result=lib.apply_verified_default(&mut db,&mut host,review,confirmed,true,|_|true)
+                        .await.map_err(|e|match e{
+                            m::Error::ReconciliationRequired=>io::Error::other("default preference outcome uncertain; inspect before retrying"),
+                            _=>rejected(),
+                        })?;
+                    println!("saved=true installed_verified=true snapshot={result:?}");
+                }else{
+                    println!("saved=false installed_verified=true fingerprint={} previous={:?} projected={:?} manifest={} blob={} bytes={}",
+                        hex(review.fingerprint()),review.previous(),review.projected(),review.observed().manifest,
+                        review.observed().blob,review.observed().bytes);
+                }
+            },
+            Action::Execution(OperationalAction::Execution{scope,base,margin,budget,ceilings})=>{
+                let result=lib.prepare_preferred_execution(&db,&mut host,&scope,base,margin,budget,ceilings,|_|true)
+                    .await.map_err(|e|io::Error::other(format!("preferred execution rejected: {e:?}")))?;
+                let p=result.execution.prepared;
+                println!("manifest={} blob={} bytes={} declared_model_context={} selection_source={:?} selection_revision={} installed_verified=true",
+                    result.observed.manifest,result.observed.blob,result.observed.bytes,result.declared_context,
+                    result.selected.source,result.selected.revision);
+                println!("runtime={:?} budget={:?} context_margin={} input_limit={} compaction={:?}",p.runtime(),p.budget(),p.context_margin(),p.input_limit(),p.compaction());
+                for(field,source)in result.execution.effective.sources{println!("field={field:?} source={source:?} impact={:?}",field.impact());}
+                println!("host_admission_verified=false scheduler_changed=false");
+            },
+            Action::Execution(_)=>return Err(rejected()),
             Action::Downloads(max)=>{
                 let view=lib.downloads(&db,&mut host,max,||false).await.map_err(|_|rejected())?;
                 println!("library_revision={} observed_ms={} inventory={} reserved_bytes={} on_disk_bytes={}",
