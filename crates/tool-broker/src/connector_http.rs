@@ -1,5 +1,5 @@
 //! Opt-in restricted HTTPS POST transport for OAuth code exchange and MCP
-//! tools/list (JSON or one bounded SSE response). No tool invocation, redirect, automatic
+//! tools/list and reviewed read-only tools/call (JSON or bounded SSE). No redirect, automatic
 //! retry, arbitrary POST, token export, proxy or refresh. Host owns clock,
 //! authorization, vault and synchronization with authoritative revocation.
 use crate::{Scope,Request,Action,Authorized,Approval,Policy,Decision,
@@ -14,9 +14,9 @@ pub enum Error{Denied,Stale,Expired,Invalid,Capacity,Transport,Cancelled,Unsuppo
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
 fn digest(b:&[u8])->Hash{Sha256::digest(b).into()}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Kind{Token,Tools}
+enum Kind{Token,Tools,Call}
 impl Kind{
-    fn max(self)->usize{match self{Self::Token=>TOKEN_CAP,Self::Tools=>MCP_CAP}}
+    fn max(self)->usize{match self{Self::Token=>TOKEN_CAP,Self::Tools|Self::Call=>MCP_CAP}}
 }
 /// DNS authorization is separate from network POST and from credential
 /// review. No arbitrary host accepted by these public constructors.
@@ -67,7 +67,7 @@ fn post<'a>(policy:&RemotePolicy,scope:&Scope,url:&'a str,body:&[u8],kind:Kind,a
     if authorization==[0;32]||body.is_empty()||body.len()>64*1024{return Err(Error::Invalid);}
     let hop=policy.plan_hop(scope,url,0,answers,selected).map_err(|_|Error::Denied)?;
     let body_hash=digest(body);
-    let mut h=Sha256::new();h.update(b"f17-reviewed-https-post-v1");h.update(hop.request().fingerprint);h.update([match kind{Kind::Token=>1,Kind::Tools=>2}]);
+    let mut h=Sha256::new();h.update(b"f17-reviewed-https-post-v1");h.update(hop.request().fingerprint);h.update([match kind{Kind::Token=>1,Kind::Tools=>2,Kind::Call=>3}]);
     h.update(authorization);h.update(intent);h.update(body_hash);h.update((kind.max() as u64).to_le_bytes());
     field(&mut h,url.as_bytes());h.update((body.len() as u64).to_le_bytes());
     let request=Request{scope:scope.clone(),action:Action::Network,fingerprint:h.finalize().into()};
@@ -91,8 +91,8 @@ fn authorize(request:&Request,policy:&Policy,approval:Approval,now:u64)->Result<
     let a=policy.authorize(request,Some(approval),now).map_err(|_|Error::Denied)?;
     if !a.matches(request,now){return Err(Error::Denied);}Ok(())
 }
-async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8],token:Option<&str>,expected_id:Option<u64>,cancel:C)->Result<Vec<u8>,Error>{
-    if digest(body)!=post.body_hash||(post.kind==Kind::Tools)!=token.is_some()||(post.kind==Kind::Tools)!=expected_id.is_some()||post.authorization==[0;32]{return Err(Error::Stale);}
+async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8],token:Option<&str>,expected_id:Option<u64>,call_profile:Option<(&str,Option<&str>)>,cancel:C)->Result<Vec<u8>,Error>{
+    if digest(body)!=post.body_hash||(post.kind!=Kind::Token)!=token.is_some()||(post.kind!=Kind::Token)!=expected_id.is_some()||(post.kind==Kind::Call)!=call_profile.is_some()||post.authorization==[0;32]{return Err(Error::Stale);}
     let client=reqwest::Client::builder().use_rustls_tls().https_only(true).no_proxy()
         .redirect(reqwest::redirect::Policy::none()).referer(false).http1_only()
         .no_gzip().no_brotli().no_deflate().no_zstd()
@@ -103,6 +103,17 @@ async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8
         Kind::Token=>builder.header("Accept","application/json").header("Content-Type","application/x-www-form-urlencoded"),
         Kind::Tools=>builder.header("Accept","application/json, text/event-stream").header("Content-Type","application/json")
             .header("MCP-Protocol-Version",mcp::VERSION).header("Mcp-Method","tools/list"),
+        Kind::Call=>{
+            let (version, session)=call_profile.ok_or(Error::Invalid)?;
+            let mut b=builder.header("Accept","application/json, text/event-stream")
+                .header("Content-Type","application/json").header("MCP-Protocol-Version",version);
+            if version==mcp::VERSION{b=b.header("Mcp-Method","tools/call");}
+            if let Some(session)=session{
+                let mut value=reqwest::header::HeaderValue::from_str(session).map_err(|_|Error::Invalid)?;
+                value.set_sensitive(true);b=b.header("Mcp-Session-Id",value);
+            }
+            b
+        },
     };
     if let Some(t)=token{
         // Header only, never URL, and mark as sensitive for HTTP Debug.
@@ -117,13 +128,23 @@ async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8
         if response.url().as_str()!=post.endpoint(){return Err(Error::Denied);}
         if matches!(response.status().as_u16(),401|403){return Err(Error::Reauthorize);}
         if response.status()!=reqwest::StatusCode::OK{return Err(Error::Transport);}
+        if let Some((_,session))=call_profile{
+            let mut ids=response.headers().get_all("mcp-session-id").iter();
+            if let Some(id)=ids.next(){
+                if id.to_str().ok()!=session||session.is_none()||ids.next().is_some(){return Err(Error::Stale);}
+            }
+        }
         if response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){return Err(Error::Unsupported);}
         let content=response.headers().get("content-type").and_then(|v|v.to_str().ok()).ok_or(Error::Invalid)?;
         let media=content.split(';').next().map(str::trim);
         let mut sse=match media{
             Some("application/json")=>None,
-            Some("text/event-stream") if post.kind==Kind::Tools=>{
-                Some(crate::mcp_sse::Decoder::new(expected_id.ok_or(Error::Invalid)?,post.kind.max()).map_err(|_|Error::Invalid)?)
+            Some("text/event-stream") if post.kind!=Kind::Token=>{
+                let id=expected_id.ok_or(Error::Invalid)?;
+                let decoder=if call_profile.is_some_and(|(version,_)|version!=mcp::VERSION){
+                    crate::mcp_sse::Decoder::legacy(id,post.kind.max())
+                }else{crate::mcp_sse::Decoder::new(id,post.kind.max())};
+                Some(decoder.map_err(|_|Error::Invalid)?)
             },
             _=>return Err(Error::Unsupported),
         };
@@ -155,7 +176,7 @@ pub async fn exchange<C:Future<Output=()>>(remote:&RemotePolicy,token:oauth::Tok
     let now=current().ok_or(Error::Denied)?;
     let p=token_post(remote,&token,live,now,answers,selected)?;
     authorize(p.request(),policy,approval,now)?;
-    let raw=send(remote,&p,token.body().as_bytes(),None,None,cancel).await?;
+    let raw=send(remote,&p,token.body().as_bytes(),None,None,None,cancel).await?;
     drop(p);
     let now=current().ok_or(Error::Denied)?;
     token.accept(&raw,live,now,true).map_err(Error::OAuth)
@@ -172,7 +193,7 @@ pub async fn fetch_tools<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut 
     authorize(page.request(),policy,page_approval,now)?;
     authorize(p.request(),policy,post_approval,now)?;
     let access=bearer(&page,live,token,now)?;
-    let raw=match send(remote,&p,page.body(),Some(access),Some(page.id()),cancel).await{
+    let raw=match send(remote,&p,page.body(),Some(access),Some(page.id()),None,cancel).await{
         Ok(raw)=>raw,Err(e)=>{session.abort_transport();return Err(e);}
     };
     drop(p);
@@ -321,3 +342,48 @@ pub async fn fetch_legacy<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut
 pub mod revocation;
 
 pub mod session_close;
+
+
+pub(crate) mod calls {
+    use super::*;
+    use crate::{connectors::ConnectorManager, mcp_call::{self, Plan, Output}};
+    fn access<'a>(plan:&Plan,live:&mcp::Target,token:&'a oauth::Token,now:u64)->Result<&'a str,Error>{
+        if plan.target()!=live||token.authorization_id()!=live.authorization{return Err(Error::Stale);}
+        token.bearer(&token_binding(live),&live.endpoint,now).map_err(Error::OAuth)
+    }
+    pub fn plan_dns(remote:&RemotePolicy,plan:&Plan,live:&mcp::Target,token:&oauth::Token,now:u64)->Result<Dns,Error>{
+        access(plan,live,token,now)?;dns(remote,&live.scope,&live.endpoint)
+    }
+    pub fn plan_post<'a>(remote:&RemotePolicy,plan:&Plan,live:&'a mcp::Target,token:&oauth::Token,
+        now:u64,answers:&[IpAddr],selected:Ipv4Addr)->Result<Post<'a>,Error>{
+        access(plan,live,token,now)?;
+        post(remote,&live.scope,&live.endpoint,plan.body(),Kind::Call,live.authorization,
+            plan.request().fingerprint,answers,selected)
+    }
+    /// Consumes the exact plan and two independent approvals. Any failure
+    /// after dispatch is ambiguous, except a correlated final RPC error.
+    pub async fn invoke<C:Future<Output=()>>(
+        remote:&RemotePolicy,manager:&mut ConnectorManager,plan:Plan,
+        live:&mcp::Target,token:&oauth::Token,answers:&[IpAddr],selected:Ipv4Addr,
+        policy:&Policy,call_approval:Approval,post_approval:Approval,
+        mut current:impl FnMut()->Option<u64>,cancel:C,
+    )->Result<Output,mcp_call::Error>{
+        use mcp_call::Error as E;
+        let now=current().ok_or(E::Denied)?;
+        plan.check(manager,live,now)?;
+        let p=plan_post(remote,&plan,live,token,now,answers,selected).map_err(|_|E::Denied)?;
+        plan.authorize(policy,call_approval,now)?;
+        authorize(p.request(),policy,post_approval,now).map_err(|_|E::Denied)?;
+        let bearer=access(&plan,live,token,now).map_err(|_|E::Denied)?;
+        let raw=send(remote,&p,plan.body(),Some(bearer),Some(plan.id()),
+            Some((plan.version(),plan.session())),cancel).await.map_err(|_|E::Unknown)?;
+        let after=current().filter(|n|*n>=now).ok_or(E::Unknown)?;
+        plan.check(manager,live,after).map_err(|_|E::Unknown)?;
+        access(&plan,live,token,after).map_err(|_|E::Unknown)?;
+        match mcp_call::decode(&raw,plan.id(),plan.version()==mcp::VERSION){
+            Ok(output)=>Ok(output),
+            Err(E::Remote)=>Err(E::Remote),
+            Err(_)=>Err(E::Unknown),
+        }
+    }
+}
