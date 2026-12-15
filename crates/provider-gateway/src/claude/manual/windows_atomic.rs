@@ -1,12 +1,13 @@
 //! Windows process custody using PROC_THREAD_ATTRIBUTE_JOB_LIST at creation.
-//! The API is fixture-only: no real Claude launch, credentials, or terminal.
-//! JOB_LIST removes the explicit create-then-assign sequence; catastrophic
-//! process-creation/crash semantics and OS containment still require native
-//! validation. A retained anonymous Job is not an account sandbox.
+//! The managed supervisor bridge remains fixture-only. A separately gated
+//! human foreground route uses the same atomic custody and a nested Job for
+//! actual membership queries. Neither is an account sandbox.
 use super::{ProcessRef, Review};
 use super::journal::{self, Journal};
 use super::os_identity::{self, ProcessState};
 use windows_spawn::{Child, Job, SuspendedChild};
+use std::os::windows::io::{AsHandle,AsRawHandle};
+use win32job::{Job as ObservationJob,ExtendedLimitInfo};
 #[cfg(test)]
 use windows_spawn::{Command, CreationFlags, SpawnOptions, Stdio};
 #[cfg(test)]
@@ -15,7 +16,7 @@ use super::SpawnProof;
 use ai_domain::EvidenceId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Create, Identity, Correlation, Resume, Stop, Query, State, Journal(journal::Error) }
+pub enum Error { Create, Identity, Correlation, Resume, Stop, Query, State, Membership, Journal(journal::Error) }
 impl From<journal::Error> for Error {
     fn from(e: journal::Error) -> Self { Self::Journal(e) }
 }
@@ -24,12 +25,70 @@ pub enum Phase { Suspended, Running, StopRequested, StopAcknowledged, Uncertain 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direct { Alive, Exited, Unknown }
 
-/// Job remains owned after TerminateJobObject, so cancellation is separate
-/// from dropping the containment handle. No public raw handle or PID attach.
-/// The present dependency does not expose a membership/accounting query;
-/// neither direct child exit nor termination ACK proves whole-tree release.
+/// The outer Job is passed at CreateProcess time. The private nested Job
+/// is assigned to the still-suspended child by its original process handle,
+/// before any resume. Both kill on close; neither permits breakaway.
+/// The inner Job supplies bounded OS membership samples unavailable in the
+/// windows-spawn 0.1.0 Job API. No handle or arbitrary PID is exported.
+pub(super) struct TrackedJob{
+    outer:Job,inner:ObservationJob,root:Option<u32>,
+}
+impl TrackedJob{
+    pub(super) fn create()->Result<Self,Error>{
+        let outer=Job::create().map_err(|_|Error::Create)?;
+        outer.set_kill_on_close(true).map_err(|_|Error::Create)?;
+        let mut info=ExtendedLimitInfo::new();info.limit_kill_on_job_close();
+        let inner=ObservationJob::create_with_limit_info(&info).map_err(|_|Error::Create)?;
+        let this=Self{outer,inner,root:None};
+        if !this.members()?.is_empty(){return Err(Error::Membership);}
+        Ok(this)
+    }
+    pub(super) fn outer(&self)->&Job{&self.outer}
+    pub(super) fn attach(&mut self,child:&SuspendedChild)->Result<(),Error>{
+        if self.root.is_some()||child.id()==0||!self.members()?.is_empty(){return Err(Error::State);}
+        // This is the original creation handle, not a process reopened by PID.
+        // On any failure the caller drops the still-suspended child and
+        // both jobs, never falling back to an uncontained resume.
+        self.inner.assign_process(child.as_handle().as_raw_handle() as isize)
+            .map_err(|_|Error::Membership)?;
+        self.root=Some(child.id());
+        self.require_single_root(child.id())
+    }
+    fn members(&self)->Result<Vec<usize>,Error>{
+        let mut members=self.inner.query_process_id_list().map_err(|_|Error::Query)?;
+        if members.len()>1024||members.iter().any(|id|*id==0){return Err(Error::Membership);}
+        members.sort_unstable();
+        if members.windows(2).any(|p|p[0]==p[1]){return Err(Error::Membership);}
+        Ok(members)
+    }
+    pub(super) fn require_single_root(&self,pid:u32)->Result<(),Error>{
+        if self.root!=Some(pid)||self.members()?.as_slice()!=[pid as usize]||
+            self.members()?.as_slice()!=[pid as usize]{return Err(Error::Membership);}
+        Ok(())
+    }
+    pub(super) fn terminate(&self)->Result<(),Error>{
+        self.outer.terminate(1).map_err(|_|Error::Stop)
+    }
+    pub(super) fn member_count(&self)->Result<usize,Error>{Ok(self.members()?.len())}
+    /// Two independent empty samples while both handles remain owned.
+    /// This is live Job membership only, not a terminal or crash-release proof.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub(super) fn wait_empty(&self,limit:std::time::Duration)->Result<(),Error>{
+        let start=std::time::Instant::now();
+        let mut empty=false;
+        while start.elapsed()<limit{
+            let now_empty=self.member_count()?==0;
+            if empty&&now_empty{return Ok(());}
+            empty=now_empty;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(Error::Membership)
+    }
+}
+/// Retain both Jobs after termination. Direct exit and stop ACK do not
+/// themselves establish whole-tree or terminal release.
 pub struct AtomicCustody {
-    job: Job,
+    job: TrackedJob,
     suspended: Option<SuspendedChild>,
     running: Option<Child>,
     review: Review,
@@ -60,19 +119,19 @@ impl AtomicCustody {
         let exe = std::fs::canonicalize(std::env::current_exe().map_err(|_| Error::Create)?)
             .map_err(|_| Error::Create)?;
         if exe != review.verified.target.executable() { return Err(Error::Correlation); }
-        let job = Job::create().map_err(|_| Error::Create)?;
-        job.set_kill_on_close(true).map_err(|_| Error::Create)?;
+        let mut job = TrackedJob::create()?;
         let mut command = Command::new(&exe);
         command.args(["--exact", "claude::manual::windows_atomic::tests::fixture_child", "--ignored"])
             .env_clear().env("RUST_AI_FIXTURE", "1")
             .current_dir(review.verified.target.workspace())
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let child = command.spawn_suspended_with(
-            SpawnOptions::new().job(&job).creation_flags(CreationFlags::NO_WINDOW))
+            SpawnOptions::new().job(job.outer()).creation_flags(CreationFlags::NO_WINDOW))
             .map_err(|_| Error::Create)?;
         let sample = os_identity::sample_executable(child.id(), &exe).map_err(|_| Error::Identity)?;
         if sample.state == ProcessState::ZombieOrDead { return Err(Error::Identity); }
         let process = sample.process;
+        job.attach(&child)?;
         Ok(Self { job, suspended: Some(child), running: None, review: review.clone(),
             process, phase: Phase::Suspended, stop_attempted: false })
     }
@@ -83,6 +142,7 @@ impl AtomicCustody {
     }
     pub fn phase(&self) -> Phase { self.phase }
     pub fn process(&self) -> &ProcessRef { &self.process }
+    pub fn member_count(&self)->Result<usize,Error>{self.job.member_count()}
     fn matches(&self, journal: &Journal) -> Result<(), Error> {
         if !journal.matches_review(&self.review)? ||
             journal.lifecycle(&self.review)?.process.as_ref() != Some(&self.process) {
@@ -121,6 +181,7 @@ impl AtomicCustody {
         if sample.process != self.process || sample.state == ProcessState::ZombieOrDead {
             return Err(Error::Identity);
         }
+        self.job.require_single_root(self.process.pid)?;
         let child = self.suspended.take().ok_or(Error::State)?;
         self.running = Some(child.resume().map_err(|_| Error::Resume)?);
         self.phase = Phase::Running;
@@ -168,7 +229,7 @@ impl AtomicCustody {
         }
         self.stop_attempted = true;
         self.phase = Phase::StopRequested;
-        if self.job.terminate(1).is_err() {
+        if self.job.terminate().is_err() {
             self.phase = Phase::Uncertain;
             return Err(Error::Stop);
         }
@@ -227,6 +288,7 @@ mod tests {
         let (mut j, r) = fixture(d.path());
         let mut c = AtomicCustody::create_fixture(&r, &mut j, ev("spawn")).unwrap();
         assert_eq!(c.phase(), Phase::Suspended);
+        assert_eq!(c.member_count().unwrap(),1);
         assert_eq!(j.lifecycle(&r).unwrap().process.as_ref(), Some(c.process()));
         assert!(!j.lifecycle(&r).unwrap().resume_requested);
         c.resume_fixture(&mut j).unwrap();
@@ -234,7 +296,12 @@ mod tests {
         assert!(history.resume_requested && history.resume_acknowledged);
         assert_eq!(c.resume_fixture(&mut j), Err(Error::State));
         wait(&mut c);
-        assert!(j.pending().unwrap()); // exit is not release
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while c.member_count().unwrap()!=0 && Instant::now()<deadline{
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(c.member_count().unwrap(),0);
+        assert!(j.pending().unwrap()); // empty observed Job is not release
         c.stop(&mut j).unwrap();
         assert_eq!(c.phase(), Phase::StopAcknowledged);
         assert!(j.pending().unwrap()); // termination ACK is not release either

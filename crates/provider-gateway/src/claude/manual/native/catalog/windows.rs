@@ -303,7 +303,7 @@ impl<A:Access> WindowsCatalog<A>{
     /// by model/scheduler/remote routes. No shell, capture, or auto-login.
     /// The catalog lease stays held during the direct child's wait. The
     /// persistent marker stays after exit, spawn error or wrapper death.
-    pub fn run_external(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+    fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(Error::Identity);
         }
@@ -318,6 +318,11 @@ impl<A:Access> WindowsCatalog<A>{
         self.access.flush_store(root)?;
         store(&mut self.access,root,&self.catalog.owner)?;
         let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
+        self.check_external_fence(review,&fence)?;
+        Ok(fence)
+    }
+    fn check_external_fence(&mut self,review:&Review,fence:&ExternalReview)->Result<(),Error>{
+        let root=self.catalog.journal.root();
         // Recheck the selected profile and runtime after publication,
         // without using the now deliberately fenced Catalog::ready().
         let profile=self.catalog.profiles.select(&review.account)?.clone();
@@ -333,12 +338,52 @@ impl<A:Access> WindowsCatalog<A>{
         if canonical(&review.workspace,false)?!=review.workspace||
             binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
         store(&mut self.access,root,&self.catalog.owner)?;
-        if external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
+        if &external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
         #[cfg(feature="claude-windows-principal-lab")]
         self.principal.recheck()?;
-        // A shared Windows credential store is not isolated by environment
-        // variables. The user must verify identity and billing in Claude.
+        Ok(())
+    }
+    /// Legacy explicit unmanaged route. Never used as fallback from tracked
+    /// launch. A shared credential store is not isolated by env variables.
+    pub fn run_external(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        self.begin_external(review,confirmed)?;
         review.command().status().map_err(|_|Error::Io)
+    }
+    /// Actual official CLI in the existing human-owned Windows console.
+    /// The external fence is published before creation and remains even if
+    /// the Job becomes empty. No model input, output capture or ConPTY claim.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub fn run_external_tracked(&mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        use crate::claude::manual::{windows_atomic::TrackedJob,os_identity::{self,ProcessState}};
+        use windows_spawn::{Command,SpawnOptions,Stdio};
+        let fence=self.begin_external(review,confirmed)?;
+        let mut job=TrackedJob::create().map_err(|_|Error::Io)?;
+        let mut command=Command::new(&review.exe);
+        command.current_dir(&review.workspace).env_clear()
+            .stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        for (key,value) in &review.env{command.env(key,value);}
+        if review.mode==Mode::ResumePicker{command.arg("--resume");}
+        let child=command.spawn_suspended_with(SpawnOptions::new().job(job.outer()))
+            .map_err(|_|Error::Uncertain)?;
+        let observed=os_identity::sample_executable(child.id(),&review.exe).map_err(|_|Error::Uncertain)?;
+        if observed.state==ProcessState::ZombieOrDead{return Err(Error::Uncertain);}
+        job.attach(&child).map_err(|_|Error::Uncertain)?;
+        // No instructions from the model or inherited credentials. Recheck
+        // the exact account/workspace/binary/fence while child is suspended.
+        self.check_external_fence(review,&fence)?;
+        self.principal.verify_process(&observed.process).map_err(|_|Error::Uncertain)?;
+        job.require_single_root(child.id()).map_err(|_|Error::Uncertain)?;
+        let fresh=os_identity::sample_executable(child.id(),&review.exe).map_err(|_|Error::Uncertain)?;
+        if fresh!=observed{return Err(Error::Uncertain);}
+        let mut child=child.resume().map_err(|_|Error::Uncertain)?;
+        // This is the explicitly confirmed foreground operation, not a
+        // daemon tick: the user interacts directly with the official CLI.
+        let result=child.wait();
+        // Always terminate remaining Job members, even when waiting failed.
+        job.terminate().map_err(|_|Error::Uncertain)?;
+        job.wait_empty(std::time::Duration::from_secs(5)).map_err(|_|Error::Uncertain)?;
+        self.check_external_fence(review,&fence)?;
+        result.map_err(|_|Error::Uncertain)
     }
 }
 

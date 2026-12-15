@@ -47,7 +47,8 @@ claude-windows-acl-lab = ["claude-windows-principal-lab", "dep:windows-permissio
 claude-windows-observation = ["dep:winsafe"]
 claude-windows-principal-lab = ["claude-windows-observation", "winsafe/advapi"]
 claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]
-claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn"]
+claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn", "dep:win32job"]
+claude-windows-tracked-external-lab = ["claude-windows-atomic-lab", "claude-windows-acl-lab"]
 
 [dev-dependencies]
 tempfile.workspace = true
