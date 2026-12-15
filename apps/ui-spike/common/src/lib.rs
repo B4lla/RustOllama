@@ -647,7 +647,7 @@ impl Model {
         if self.display.panel != Panel::Changes{return Vec::new();}
         let mut controls=self.git_capture.controls();
         if !self.workspace_view.can_change_worktree(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"){c.action=None;}}}
-        if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
+        if self.mapped_terminal_blocks_git(){for c in &mut controls{if matches!(c.id,"git-branch-prepare"|"git-branch-confirm"|"git-stage"|"git-unstage"|"git-index-confirm"|"git-branch-create"|"git-commit-begin"|"git-commit-review"|"git-commit-confirm"){c.action=None;}}}
         controls
     }
     pub fn git_capture_summary(&self) -> Vec<String> {
@@ -660,7 +660,7 @@ impl Model {
     pub fn git_commit_token(&self)->Option<u64>{if self.git_capture_active(){self.git_capture.commit_token()}else{None}}
     pub fn git_commit_input(&self)->String{if self.git_commit_token().is_some(){self.git_capture.commit_input()}else{String::new()}}
     pub fn git_commit_key(&mut self,revision:u64,key:Key<'_>)->bool{
-        if self.git_commit_token()!=Some(revision){return false;}
+        if self.git_commit_token()!=Some(revision)||(key==Key::Enter&&self.mapped_terminal_blocks_git()){return false;}
         let locale=self.locale();self.git_capture.commit_key(revision,key,locale)
     }
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
@@ -807,7 +807,7 @@ impl Model {
                 if self.display.panel != Panel::Changes { return false; }
                 let locale = self.locale();
                 if matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch)&&!self.workspace_view.can_change_worktree(){return false;}
-                if self.mapped_terminal_blocks_git()&&matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch|GitCaptureCommand::PrepareStage|GitCaptureCommand::PrepareUnstage|GitCaptureCommand::ConfirmIndex|GitCaptureCommand::BeginCommit|GitCaptureCommand::ReviewCommit|GitCaptureCommand::ConfirmCommit){return false;}
+                if self.mapped_terminal_blocks_git()&&matches!(command,GitCaptureCommand::PrepareSwitch|GitCaptureCommand::ConfirmSwitch|GitCaptureCommand::PrepareStage|GitCaptureCommand::PrepareUnstage|GitCaptureCommand::ConfirmIndex|GitCaptureCommand::BeginBranch|GitCaptureCommand::BeginCommit|GitCaptureCommand::ReviewCommit|GitCaptureCommand::ConfirmCommit){return false;}
                 if !self.git_capture.apply(revision, command, locale) { return false; }
                 if command==GitCaptureCommand::ConfirmSwitch{self.workspace_view.leave();}
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
