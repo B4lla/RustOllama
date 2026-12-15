@@ -20,6 +20,8 @@ pub enum State {
     Suspended = 1,
     Recovery = 2,
     Unavailable = 3,
+    /// Broker available with no held dispatch; not provider login proof.
+    Ready = 4,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Request {
@@ -118,6 +120,14 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ready_inventory_remains_metadata_only() {
+        let q = Request { version: VERSION, sequence: 1, operation: Operation::Status as i32, ..Default::default() };
+        let mut r = Reply { version: VERSION, sequence: 1, state: State::Ready as i32, ..Default::default() };
+        assert!(validate_reply(&q, &r).is_ok());
+        r.more = true;
+        assert!(validate_reply(&q, &r).is_err());
+    }
     #[test]
     fn exact_lookup_cannot_return_another_account_or_epoch() {
         let q = Request {
