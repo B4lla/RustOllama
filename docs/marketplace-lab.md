@@ -161,3 +161,8 @@ Se incorporan los blobs exactos de persistence (migraciones 0013–0044, queries
 ### Entrada de montaje desde el Runtime canónico
 
 Runtime::mount_oauth_mcp conserva el Instance y Service F18 del arranque existente, exige UID de host autenticado, scope sin holds y broker disponible, genera encarnación aleatoria y usa reloj local común. DaemonBackend exige schema 44/WAL, no sólo 0032. LocalOAuthAuthority compara en montaje y antes de reservar el CredentialRef con la selección F18 real (generación exacta y una única credencial vigente de propósito Connector); no admite alternativa ni habilita broker suspendido. La función es in-process opt-in y no un endpoint IPC, requiere aún LocalHost/autoridad de red físicos y flujo de login. Sin compilación ni validaciones.
+
+
+### Cierre de la proyección de permisos y registro MCP
+
+Se elimina LocalHost::permissions como productor pendiente de una segunda proyección de permisos. El montaje guarda las identidades F01 exactas para el run/session y deriva reglas Ask sólo para lecturas revisadas (máximo 256 herramientas totales). Antes de turnos/confirmaciones se contrasta cada identidad con F01; cambios de manifiesto, esquema, exposición, cuenta, catálogo, política o workspace impiden reutilizar el montaje. Durante la llamada, el fence de reserva existente comprueba la identidad exacta; no se vuelven a consultar herramientas ajenas en cada checkpoint. Se elimina el constructor alternativo RegisteredStop::from_dispatch: sólo se admite McpRegistration del supervisor F18 real. No se crea una segunda política, ni se implementan aprobaciones automáticas. LocalHost sigue aportando identidad autenticada, confirmación, observaciones y evidencia/egress; no se activa la ruta productiva. Sin compilación ni validaciones.

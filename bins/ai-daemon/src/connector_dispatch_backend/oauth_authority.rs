@@ -4,16 +4,16 @@
 //! never from model-supplied tool arguments. LocalHost supplies the real
 //! peer/job/approval/egress and physical evidence; no synthesized flags.
 use super::{Authority,RegisteredStop,Result,action,environment,settlement};
-use ai_persistence::{Instance,CatalogKey,connector_dispatch::Classification};
+use ai_persistence::{Instance,CatalogKey,DispatchIdentity,connector_dispatch::Classification};
 use ai_provider_gateway::{credential_broker::{Access,CredentialRef,Grant,Live,
     host::{Clock,Error as HostError,Service,McpSettlement},
     mcp_adapter::{McpOperation,TerminalEvidence,oauth::{self,Registered,Observations},
         route::{Slot,Route}}},
     credential_vault::{OsStore,Purpose}};
-use ai_tool_broker::{Scope,connectors::{Binding,invocation::{Output,dispatcher::{
-    Intent,JournalError,Permissions,f01::{Projection,Reservation},
+use ai_tool_broker::{Action,Decision,Scope,connectors::{Binding,invocation::{Output,dispatcher::{
+    Intent,JournalError,Permissions,ScopedRule,f01::{Projection,Reservation},
     mcp::{Session,SdkSession}}}},toolset::ToolKey,connector_oauth::broker_record::Stage};
-use ai_domain::{EvidenceId,RunId};
+use ai_domain::{EvidenceId,RunId,SessionId};
 use std::{cell::RefCell,collections::BTreeMap,sync::Arc,future::Future};
 use tokio::{runtime::{Runtime,Handle},sync::Mutex};
 
@@ -63,7 +63,6 @@ pub struct ApprovedAccess {
     pub nonce:[u8;32],
 }
 pub trait LocalHost:Clock+Observations{
-    fn permissions(&self,scope:&Scope)->Result<Permissions>;
     fn actor(&self,scope:&Scope,run:&RunId,now:u64)->Result<String>;
     fn approve(&mut self,operation:&McpOperation,now:u64)->Result<ApprovedAccess>;
     fn physical_terminal(&mut self,operation:&McpOperation,grant:&Grant,output:&Output,now:u64)
@@ -79,6 +78,9 @@ pub struct LocalOAuthAuthority<'a,B,H>{
     host:RefCell<H>,
     runtime:Runtime,
     accounts:BTreeMap<(String,String),ReviewedAccount>,
+    // Immutable reviewed F01 projection for this run, not a second policy store.
+    mounted:Option<(RunId,SessionId)>,
+    identities:BTreeMap<ToolKey,DispatchIdentity>,
     held:Option<Held>,
     completed:Option<([u8;32],Grant,Output)>,
 }
@@ -121,11 +123,11 @@ impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
         }
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|JournalError)?;
         Ok(Self{db,uid,scope,service,host:RefCell::new(host),runtime,accounts:BTreeMap::new(),
-            held:None,completed:None})
+            mounted:None,identities:BTreeMap::new(),held:None,completed:None})
     }
     /// Install before attaching the F01 journal/router. A changed identity
     /// requires reconnect, never overwrite a live account's stage or route.
-    pub fn install(&mut self,account:ReviewedAccount,now:u64)->Result<()>{
+    fn install(&mut self,account:ReviewedAccount,now:u64)->Result<()>{
         account.check(&self.scope,now)?;
         self.current_credential(&account,now)?;
         let b=&account.session.binding;
@@ -145,19 +147,51 @@ impl<B,H:Clock> Clock for LocalOAuthAuthority<'_,B,H>{
 impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
     fn permissions(&self,scope:&Scope)->Result<Permissions>{
         if scope!=&self.scope{return Err(JournalError);}
-        self.host.try_borrow().map_err(|_|JournalError)?.permissions(scope)
+        let (run,session)=self.mounted.as_ref().ok_or(JournalError)?;
+        let now=self.now_ms().map_err(|_|JournalError)?;
+        if self.held.is_none(){
+            // Before a new turn/confirmation, re-read each mounted tool's
+            // exact F01 identity. Revocation or any policy/catalog change
+            // invalidates this mount; remount rather than silently widening.
+            let rs=self.wait(self.db.run_session(self.uid,run))?.ok_or(JournalError)?;
+            let project=rs.project.ok_or(JournalError)?;
+            if &rs.session!=session||Some(&rs.conversation)!=scope.conversation.as_ref()
+                ||project.workspace!=scope.workspace||Some(&project.project)!=scope.project.as_ref(){
+                return Err(JournalError);
+            }
+            for (key,expected) in &self.identities{
+                let account=self.accounts.get(&(key.connector.clone(),key.account.clone())).ok_or(JournalError)?;
+                account.check(scope,now)?;
+                let tool=account.tools.get(key).ok_or(JournalError)?;
+                let actual=self.wait(self.db.connector_dispatch_identity(self.uid,session,&account.catalog,
+                    tool,account.session.binding.target_sha256,now))?;
+                if &actual!=expected{return Err(JournalError);}
+            }
+        }
+        // While a grant is registered, F01 active()/terminal() already
+        // re-read the exact current reservation. Do not query all unrelated
+        // accounts during each physical I/O checkpoint. Every mounted read
+        // remains Ask, regardless of an F01 Allow (A3 cannot be bypassed).
+        let mut permissions=Permissions::new(scope.clone());
+        let rules=self.identities.keys().map(|key|ScopedRule{
+            scope:scope.clone(),key:key.clone(),action:Action::Read,decision:Decision::Ask,
+        }).collect();
+        permissions.replace(0,rules).map_err(|_|JournalError)?;
+        Ok(permissions)
     }
     fn project(&mut self,i:&Intent,b:&Binding,now:u64)->Result<Projection>{
-        if i.scope!=self.scope{return Err(JournalError);}
+        let (mounted_run,mounted_session)=self.mounted.as_ref().ok_or(JournalError)?;
+        if i.scope!=self.scope||&i.run!=mounted_run||i.review.request.action!=Action::Read{return Err(JournalError);}
         let a=self.account(b,now)?;
         let tool=a.tools.get(&i.key).ok_or(JournalError)?;
         let run=self.wait(self.db.run_session(self.uid,&i.run))?.ok_or(JournalError)?;
         let project=run.project.ok_or(JournalError)?;
-        if project.workspace!=self.scope.workspace||Some(&project.project)!=self.scope.project.as_ref()
+        if &run.session!=mounted_session||project.workspace!=self.scope.workspace||Some(&project.project)!=self.scope.project.as_ref()
             ||Some(&run.conversation)!=self.scope.conversation.as_ref(){return Err(JournalError);}
         let identity=self.wait(self.db.connector_dispatch_identity(self.uid,&run.session,
             &a.catalog,tool,i.target_sha256,now))?;
-        if identity.manifest_hash!=b.manifest_sha256||identity.manifest_version!=i.key.version
+        if self.identities.get(&i.key)!=Some(&identity)
+            ||identity.manifest_hash!=b.manifest_sha256||identity.manifest_version!=i.key.version
             ||identity.schema_hash!=i.review.schema_sha256||identity.action!=action(i.review.request.action)
             ||identity.spec.environment!=environment(b.environment)
             ||identity.credential_ref!=credential_ref(&a.credential)||now>=identity.expires_ms{return Err(JournalError);}
@@ -297,6 +331,7 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
     let project=run_ref.project.ok_or(JournalError)?;
     if project.workspace!=scope.workspace||Some(&project.project)!=scope.project.as_ref()
         ||Some(&run_ref.conversation)!=scope.conversation.as_ref(){return Err(JournalError);}
+    authority.mounted=Some((run.clone(),run_ref.session.clone()));
     let mut manifests=BTreeMap::<String,Manifest>::new();
     let mut prepared:Vec<(ReviewedCatalog,Box<dyn SdkSession>,u64,Vec<(ToolKey,ToolExposureMode)>)>=Vec::new();
     for input in inputs{
@@ -320,7 +355,7 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
                 &account.catalog,tool,account.session.binding.target_sha256,fresh))?;
             if identity.manifest_hash!=account.session.binding.manifest_sha256
                 ||identity.manifest_version!=key.version||identity.schema_hash!=descriptor.schema_sha256
-                ||identity.action!=action(descriptor.action)
+                ||descriptor.action!=Action::Read||identity.action!=action(descriptor.action)
                 ||identity.spec.environment!=environment(account.session.binding.environment)
                 ||identity.credential_ref!=credential_ref(&account.credential){
                 return Err(JournalError);
@@ -331,6 +366,10 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
                 ai_persistence::ExposureMode::AlwaysExposed=>ToolExposureMode::AlwaysExposed,
                 ai_persistence::ExposureMode::Off=>return Err(JournalError),
             };
+            // Bound the complete conversation registry, not merely each account.
+            if authority.identities.len()>=256||authority.identities.insert(key.clone(),identity).is_some(){
+                return Err(JournalError);
+            }
             selections.push((key.clone(),mode));
         }
         let sdk=RemoteSession::new_brokered(&catalog,target,account.stage.record().binding().clone(),

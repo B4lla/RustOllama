@@ -5,8 +5,8 @@
 use ai_domain::RunId;
 use ai_persistence::{Instance, CatalogKey, ConnectorAccountKey, ConnectorEnvironment,
     ConnectorCallSpec, PolicyDecision, ToolAction, connector_dispatch::Classification};
-use ai_provider_gateway::credential_broker::{CredentialRef,Dispatch,Grant,host::Clock,
-    mcp_adapter::McpOperation,supervised::{Control,StopObservation}};
+use ai_provider_gateway::credential_broker::{CredentialRef,Grant,host::Clock,
+    mcp_adapter::McpOperation,supervised::StopObservation};
 use ai_tool_broker::{Action, Scope, connectors::{Binding, Environment,
     invocation::{Outcome, Output, dispatcher::{Intent, JournalError, Permissions,
         f01::{Backend, F01Journal, Projection, Reservation},mcp::Session},MAX_OUTPUT_BYTES}}};
@@ -32,17 +32,7 @@ impl RegisteredStop {
             ||expires_ms>grant.expires_ms||expires_ms>op.deadline_ms(){return Err(JournalError);}
         Ok(Self{fingerprint:op.fingerprint(),operation:op.digest(),grant,expires_ms,observer})
     }
-    /// Only the registered MCP supervisor may supply the Control belonging
-    /// to this exact redeemed dispatch. No caller-created watch channel.
-    /// The producer must prove the association in F18's stop registry.
-    pub fn from_dispatch(op:&McpOperation,dispatch:&Dispatch,control:&Control,now:u64)->Result<Self>{
-        if !op.matches_dispatch(dispatch,now)||control.stop_requested()
-            ||control.deadline_ms()>dispatch.deadline_ms()||control.deadline_ms()<=now{
-            return Err(JournalError);
-        }
-        Ok(Self{fingerprint:op.fingerprint(),operation:op.digest(),grant:dispatch.grant(),
-            expires_ms:control.deadline_ms(),observer:control.stop_observation()})
-    }
+
 }
 struct StopFence {
     registration: RegisteredStop,
