@@ -2196,6 +2196,28 @@ mod tests{
         assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_none());
         Ok(())
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]fn native_profile_selection_does_not_require_registered_account()->io::Result<()>{
+        use ai_ipc::product_credentials::{self as wire,Reply,State,Operation,Request,ClaudeProfile,ClaudeProfilePage};
+        let dir=tempfile::tempdir()?;
+        let mut v=View::default();v.configure_credentials(dir.path().to_owned());
+        let request=Request{version:wire::VERSION,sequence:1,operation:Operation::ClaudeProfiles as i32,..Default::default()};
+        let reply=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,
+            claude_profiles:vec![ClaudeProfile{profile_id:"native-only".into(),
+                paths_available:true,private_paths_ready:true}],..Default::default()};
+        let page=ClaudeProfilePage::from_reply(&request,reply).map_err(|_|io::Error::other("profile fixture rejected"))?;
+        v.result=Some((Panel::Providers,Ok(Review::ClaudeProfiles(page))));
+        assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_none());
+        assert!(v.apply(Panel::Providers,v.revision,Command::ProviderNext).0);
+        assert_eq!(v.selected_claude_profile(),Some("native-only"));
+        assert!(v.action(Panel::Providers,Command::ClaudeDiagnosticRead).is_some());
+        assert!(v.action(Panel::Providers,Command::CredentialsOpenCodex).is_none());
+        assert!(v.selected_credential().is_none());
+        assert!(v.lines(Panel::Providers,Locale::Es).iter().any(|r|r.contains("native-only")));
+        v.navigate(Panel::Providers,Panel::Library);
+        assert!(v.selected_claude_profile().is_none());
+        Ok(())
+    }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
         let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];
