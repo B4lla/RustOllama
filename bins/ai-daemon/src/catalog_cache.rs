@@ -120,7 +120,27 @@ pub mod connectors{
         if !cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
         let mut c=Catalog::new(scope.clone(),a.hash).map_err(err)?;
         c.restore_offline(scope,0,a.bytes,a.hash,a.fetched,a.expires,a.now).map_err(err)?;
-        Ok(cache.put(Kind::Connectors,expected,a.bytes,a.hash,a.fetched,a.expires).await?)
+        let prior=cache.load(Kind::Connectors).await?;
+        if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        if let Some(p)=prior{
+            let rev=c.revision();
+            // The import must preserve prior negative observations even
+            // when replacing the catalog with unrelated content.
+            let mut old=Catalog::new(scope.clone(),p.hash).map_err(err)?;
+            old.restore_offline(scope,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,a.now).map_err(err)?;
+            let mut blocks=old.registry_blocks(scope).map_err(err)?;
+            blocks.extend(c.registry_blocks(scope).map_err(err)?);
+            let mut cursor=None;let mut cards=Vec::new();
+            loop{
+                let page=c.page(scope,rev,&ai_tool_broker::marketplace_catalog::Filter::default(),cursor.as_ref(),100,a.now).map_err(err)?;
+                cards.extend(page.cards.into_iter().map(|card|card.entry));
+                cursor=page.next;if cursor.is_none(){break;}
+            }
+            let bytes=ai_tool_broker::marketplace_catalog::encode_with_registry_blocks(cards,blocks).map_err(err)?;
+            let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
+            return put_checked(cache,Kind::Connectors,expected,&bytes,hash,a.fetched,a.expires).await;
+        }
+        put_checked(cache,Kind::Connectors,expected,a.bytes,a.hash,a.fetched,a.expires).await
     }
     /// Reconcile inert metadata only. Preserve unobserved and curated
     /// records, not global withdrawal from absence in a bounded search.
@@ -161,11 +181,21 @@ pub mod connectors{
         if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
         check_replacement(prior.as_ref(),now,replace_expired)?;
         let mut merged=std::collections::BTreeMap::new();
+        let mut blocks=std::collections::BTreeSet::new();
+        // Keep negative observations even for versions not currently in
+        // the cached catalog. Selection-only writes preserve other cards.
+        let reviewed_keys:std::collections::BTreeSet<_>=entries.iter().map(|e|e.key.clone()).collect();
+        for record in snapshot.records(scope).map_err(|_|Error::Invalid)?{
+            let key=Key{id:record.connector_id(),version:record.key.version.clone()};
+            if record.status!=ai_tool_broker::registry_sync::Status::Active
+                ||(!selected_only&&!reviewed_keys.contains(&key)){blocks.insert(key);}
+        }
         let mut expires=snapshot.expires();
         if let Some(p)=prior{
             if !replace_expired{expires=expires.min(p.expires_ms);}
             let mut c=Catalog::new(scope.clone(),p.hash).map_err(err)?;
             let rev=c.restore_offline(scope,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
+            blocks.extend(c.registry_blocks(scope).map_err(err)?);
             let mut cursor=None;
             loop{
                 let page=c.page(scope,rev,&Filter::default(),cursor.as_ref(),100,now).map_err(err)?;
@@ -180,7 +210,9 @@ pub mod connectors{
             if merged.contains_key(&e.key){return Err(Error::Stale);}
             merged.insert(e.key.clone(),e);
         }
-        let bytes=m::encode(merged.into_values().collect()).map_err(err)?;
+        // A saved reviewed card is still inert; only live exact review
+        // may clear a negative observation in the authoritative consumer.
+        let bytes=m::encode_with_registry_blocks(merged.into_values().collect(),blocks).map_err(err)?;
         let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
         put_checked(cache,Kind::Connectors,expected,&bytes,hash,now,expires).await
     }

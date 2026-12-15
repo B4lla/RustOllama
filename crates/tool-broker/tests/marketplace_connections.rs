@@ -621,3 +621,32 @@ fn restored_history_rolls_back_without_registry_cache_only_after_durable_receipt
     assert!(page.cards.iter().all(|c|c.trust==m::Trust::Unverified));
     assert_eq!(manager.health(&c::AccountKey{connector:old.key.id,account:"account".into()},19).unwrap(),c::Health::Installed);
 }
+
+#[test]
+fn negative_registry_cache_survives_expiry_and_cannot_grant_historical_rollback(){
+    use sha2::{Digest,Sha256};
+    let s=scope();let mut draft=entry();draft.manifest_sha256=[0;32];draft.source=m::Origin::Registry;
+    let old=m::remote_manifest::seal(draft.clone()).unwrap();
+    draft.key.version="2".into();let active=m::remote_manifest::seal(draft).unwrap();
+    let installed=|e:&m::Entry|m::Installed{key:e.key.clone(),digest:m::entry_digest(e).unwrap(),manifest:e.manifest_sha256};
+    let records=||vec![m::RemoteInstallation{head:j::Head{installation:active.key.id.clone(),revision:2,activation:2,
+        active:Some(j::Version{revision:2,installed:installed(&active)}),retired:false},
+        entry:active.clone(),history:vec![(installed(&old),old.clone())]}];
+    let blocked=std::collections::BTreeSet::from([old.key.clone()]);
+    let raw=m::encode_with_registry_blocks(vec![old.clone()],blocked.clone()).unwrap();
+    let mut cat=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let rev=cat.restore_offline(&s,0,&raw,Sha256::digest(&raw).into(),1,10,20).unwrap();
+    assert_eq!(cat.registry_blocks(&s).unwrap(),blocked);
+    let mut mgr=c::ConnectorManager::new(s.clone(),[2;32]).unwrap();
+    let rev=cat.restore_remote_installations(&s,rev,&mut mgr,records(),21,true).unwrap();
+    assert!(cat.prepare_journal_rollback_fresh(&s,rev,&old.key,22).is_err());
+    let saved=cat.cache_bytes(&s,rev).unwrap();
+    let mut reopened=m::Catalog::new(s.clone(),[3;32]).unwrap();
+    reopened.restore_offline(&s,0,&saved,Sha256::digest(&saved).into(),1,10,23).unwrap();
+    assert_eq!(reopened.registry_blocks(&s).unwrap(),blocked);
+    // Deleting/rebuilding the cache must not become an authorization.
+    let mut empty=m::Catalog::new(s.clone(),[4;32]).unwrap();
+    let mut mgr=c::ConnectorManager::new(s.clone(),[5;32]).unwrap();
+    let rev=empty.restore_remote_installations(&s,0,&mut mgr,records(),24,true).unwrap();
+    assert!(empty.prepare_journal_rollback_fresh(&s,rev,&old.key,25).is_err());
+}

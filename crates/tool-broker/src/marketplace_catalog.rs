@@ -12,6 +12,7 @@ pub mod remote_manifest;
 pub type Hash=[u8;32];
 const MAX_JSON:usize=2*1024*1024;
 const MAX_ENTRIES:usize=1024;
+const MAX_REGISTRY_BLOCKS:usize=4096;
 const MAX_INSTALLS:usize=256;
 const MAX_PAGE:usize=100;
 const MAX_TTL:u64=30*24*60*60*1000;
@@ -40,7 +41,13 @@ pub struct Entry{
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Wire{version:u16,entries:Vec<Entry>}
+struct Wire{
+    version:u16,entries:Vec<Entry>,
+    // Optional additive field for legacy sidecars. Denials only, not
+    // authoritative revocations, proof of freshness or permission grants.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    registry_blocks:Vec<Key>,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Trust{Unverified,PublisherReviewed,SignatureVerified,OperatorReviewed}
 /// Exact entry evidence. SignatureVerified is a host attestation, not a
@@ -132,11 +139,15 @@ pub fn entry_digest(e:&Entry)->Result<Hash,Error>{
     Ok(digest(&serde_json::to_vec(e).map_err(|_|Error::Parse)?))
 }
 pub fn encode(entries:Vec<Entry>)->Result<Vec<u8>,Error>{
-    if entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+    encode_with_registry_blocks(entries,BTreeSet::new())
+}
+pub fn encode_with_registry_blocks(entries:Vec<Entry>,registry_blocks:BTreeSet<Key>)->Result<Vec<u8>,Error>{
+    if entries.len()>MAX_ENTRIES||registry_blocks.len()>MAX_REGISTRY_BLOCKS{return Err(Error::Capacity);}
+    if registry_blocks.iter().any(|k|!part(&k.id)||!part(&k.version)){return Err(Error::Invalid);}
     let mut keys=BTreeSet::new();
     for e in &entries{if !valid(e){return Err(Error::Invalid);}if !keys.insert(&e.key){return Err(Error::Duplicate);}}
     let mut entries=entries;entries.sort_by(|a,b|a.key.cmp(&b.key));
-    let bytes=serde_json::to_vec(&Wire{version:1,entries}).map_err(|_|Error::Parse)?;
+    let bytes=serde_json::to_vec(&Wire{version:1,entries,registry_blocks:registry_blocks.into_iter().collect()}).map_err(|_|Error::Parse)?;
     if bytes.len()>MAX_JSON{return Err(Error::Capacity);}Ok(bytes)
 }
 impl Catalog{
@@ -174,7 +185,14 @@ impl Catalog{
         if expires.checked_sub(fetched).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
         let wire:Wire=serde_json::from_slice(bytes).map_err(|_|Error::Parse)?;
         if wire.version!=1{return Err(Error::Invalid);}
-        if wire.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        if wire.entries.len()>MAX_ENTRIES||wire.registry_blocks.len()>MAX_REGISTRY_BLOCKS{return Err(Error::Capacity);}
+        let mut blocks=self.journal_blocked.clone();
+        let mut seen_blocks=BTreeSet::new();
+        for key in wire.registry_blocks{
+            if !part(&key.id)||!part(&key.version)||!seen_blocks.insert(key.clone()){return Err(Error::Invalid);}
+            blocks.insert(key);
+        }
+        if blocks.len()>MAX_REGISTRY_BLOCKS{return Err(Error::Capacity);}
         let mut proofs=BTreeMap::new();
         for p in evidence{
             if matches!(p.trust,Trust::Unverified|Trust::OperatorReviewed)||p.evidence==[0;32]||proofs.insert(p.key.clone(),p).is_some(){return Err(Error::Invalid);}
@@ -190,13 +208,18 @@ impl Catalog{
             if entries.insert(e.key.clone(),(e,d,trust)).is_some(){return Err(Error::Duplicate);}
         }
         if !proofs.is_empty(){return Err(Error::Invalid);}
-        let next=self.next()?;self.entries=entries;self.expires=expires;self.observed=now;self.revision=next;Ok(next)
+        let next=self.next()?;self.entries=entries;self.journal_blocked=blocks;self.expires=expires;self.observed=now;self.revision=next;Ok(next)
     }
     /// Export inert metadata only, without trust evidence or installed state.
     /// Host must store cache with owner ACL and authoritative digest/TTL.
     pub fn cache_bytes(&self,scope:&Scope,expected:u64)->Result<Vec<u8>,Error>{
         self.check(scope,expected,self.observed)?;
-        encode(self.entries.values().map(|(e,_,_)|e.clone()).collect())
+        encode_with_registry_blocks(self.entries.values().map(|(e,_,_)|e.clone()).collect(),self.journal_blocked.clone())
+    }
+    /// Inert restrictive metadata, including observations after TTL expiry.
+    pub fn registry_blocks(&self,scope:&Scope)->Result<BTreeSet<Key>,Error>{
+        if scope!=&self.scope{return Err(Error::Denied);}
+        Ok(self.journal_blocked.clone())
     }
     fn filter_hash(f:&Filter)->Result<Hash,Error>{
         if f.query.as_ref().is_some_and(|q|q.len()>128||q.chars().any(char::is_control)){return Err(Error::Invalid);}
@@ -241,9 +264,9 @@ impl Catalog{
         for record in snapshot.records(scope).map_err(|_|Error::Denied)?{
             let key=Key{id:record.connector_id(),version:record.key.version.clone()};
             // A live observed record requires a new exact review even if
-            // the journal still has the old bytes. Bound the blocklist to
-            // currently retained journal entries.
-            if self.journal_entries.contains_key(&key){journal_blocked.insert(key.clone());}
+            // the journal still has the old bytes. Keep observations even
+            // before the journal has been restored or after cache expiry.
+            journal_blocked.insert(key.clone());
             if next_entries.get(&key).is_some_and(|(e,_,_)|e.source==Origin::Registry){
                 next_entries.remove(&key);
                 if self.installed.get(&key.id).is_some_and(|i|i.key==key){affected.insert(key.id.clone());}
@@ -260,7 +283,7 @@ impl Catalog{
             }
             next_entries.insert(key,(review.entry,review.digest,Trust::PublisherReviewed));
         }
-        if next_entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        if next_entries.len()>MAX_ENTRIES||journal_blocked.len()>MAX_REGISTRY_BLOCKS{return Err(Error::Capacity);}
         let next=self.next()?;
         // Never extend a pre-existing catalog TTL based on a partial search.
         let expires=if self.entries.is_empty(){snapshot.expires()}else{self.expires.min(snapshot.expires())};
@@ -322,10 +345,9 @@ impl Catalog{
         if scope!=&self.scope{return Err(Error::Denied);}
         if !self.installed.contains_key(id){return Err(Error::Missing);}
         Ok(self.history.get(id).into_iter().flatten().filter(|old|
-            !self.journal_blocked.contains(&old.key)&&self.journal_entries.get(&old.key).is_some_and(|e|e.manifest_sha256==old.manifest
-                &&entry_digest(e).ok()==Some(old.digest))).cloned().collect())
+            self.journal_target(&old.key,self.observed).is_ok()).cloned().collect())
     }
-    fn journal_target(&self,key:&Key)->Result<(Entry,Installed),Error>{
+    fn journal_target(&self,key:&Key,now:u64)->Result<(Entry,Installed),Error>{
         if self.journal_blocked.contains(key){return Err(Error::Denied);}
         let old=self.history.get(&key.id).and_then(|h|h.iter().find(|old|old.key==*key)).ok_or(Error::Missing)?;
         let e=self.journal_entries.get(key).ok_or(Error::Missing)?;
@@ -333,6 +355,13 @@ impl Catalog{
             return Err(Error::Stale);
         }
         remote_manifest::bytes(e)?;
+        // A rebuildable cache cannot prove that a Registry version was
+        // never withdrawn. Require a live exact review, even if negative
+        // observations were lost by deletion/replacement of the sidecar.
+        if e.source==Origin::Registry&&(now>=self.expires||!self.entries.get(key)
+            .is_some_and(|(entry,d,trust)|entry==e&&*d==old.digest&&*trust==Trust::PublisherReviewed)){
+            return Err(Error::Denied);
+        }
         // A conflicting live observation requires explicit reconciliation;
         // it must not be silently replaced by historical metadata.
         if self.entries.get(key).is_some_and(|(_,d,_)|*d!=old.digest){return Err(Error::Stale);}
@@ -359,7 +388,7 @@ impl Catalog{
         let previous=self.installed.get(&key.id).cloned();
         let(entry,next)=if journal_rollback{
             if op!=Operation::Rollback{return Err(Error::Denied);}
-            let(e,n)=self.journal_target(key)?;
+            let(e,n)=self.journal_target(key,now)?;
             if previous.as_ref().is_none_or(|p|p.key==n.key){return Err(Error::Invalid);}
             (Some(e),Some(n))
         }else if op==Operation::Remove{
@@ -448,7 +477,7 @@ impl Catalog{
         match (&change.next,&change.entry){
             (Some(n),Some(entry))=>{
                 if change.journal_rollback{
-                    let(e,old)=self.journal_target(&n.key)?;
+                    let(e,old)=self.journal_target(&n.key,now)?;
                     if change.op!=Operation::Rollback||e!=*entry||old!=*n{return Err(Error::Stale);}
                 }else{
                     let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
@@ -505,7 +534,7 @@ impl Catalog{
         self.journal_entries.retain(|key,e|key.id!=id||
             active.into_iter().chain(history.into_iter().flatten()).any(|i|i.key==*key
                 &&i.manifest==e.manifest_sha256&&entry_digest(e).ok()==Some(i.digest)));
-        self.journal_blocked.retain(|key|self.journal_entries.contains_key(key));
+        // Do not discard restrictive observations when history is pruned.
     }
 
     fn apply_projection(&mut self,scope:&Scope,change:Change,manager:&mut ConnectorManager,now:u64,
