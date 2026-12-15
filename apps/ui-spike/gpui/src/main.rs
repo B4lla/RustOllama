@@ -35,7 +35,7 @@ impl PaneList {
     fn clear(&mut self) { self.diff_focus = None; let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
-struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
+struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken>, scope_timer_armed:bool }
 
 impl Shell {
     fn dispatch_control(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -72,7 +72,22 @@ impl Shell {
         }
         let changed = self.model.dispatch(action);
         if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
+        self.arm_scope_timer(cx);
         changed
+    }
+    fn arm_scope_timer(&mut self,cx:&mut Context<Self>){
+        if self.scope_timer_armed{return;}
+        let Some(delay)=self.model.active_scope_delay()else{return;};
+        self.scope_timer_armed=true;
+        let timer=cx.background_executor().timer(delay);
+        cx.spawn(async move |entity,cx|{
+            timer.await;
+            let _=entity.update(cx,|this,cx|{
+                this.scope_timer_armed=false;
+                if this.model.active_scope_tick(){cx.notify();}
+                this.arm_scope_timer(cx);
+            });
+        }).detach();
     }
     fn pump_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.model.take_workspace() else { return; };
@@ -1123,7 +1138,7 @@ fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> She
     let editor_focus = cx.focus_handle().tab_index(0).tab_stop(true);
     cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
     let composer_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-    let mut shell = Shell { model, editor_focus, composer_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
+    let mut shell = Shell { model, editor_focus, composer_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None, scope_timer_armed:false };
     shell.pump_read(cx);
     shell
 }
