@@ -158,6 +158,12 @@ pub struct Review {
     expires: u64,
 }
 /// Linear catalog authorization consumed before durable effects.
+/// Verified durable metadata, not a publisher review or credential grant.
+pub struct RemoteInstallation {
+    pub head: crate::installation_journal::Head,
+    pub entry: Entry,
+    pub history: Vec<(Installed, Entry)>,
+}
 pub struct RemoteCommitPermit {
     change: Change,
     expires:u64,
@@ -655,6 +661,49 @@ impl Catalog {
         self.revision = next;
         self.observed = now;
         Ok(next)
+    }
+    /// Rebuild into a fresh manager and catalog. Previously reviewed
+    /// history is visible, but not silently promoted to live cache trust.
+    pub fn restore_remote_installations(&mut self,scope:&Scope,expected:u64,manager:&mut ConnectorManager,
+        records:Vec<RemoteInstallation>,now:u64,host_authorized:bool)->Result<u64,Error>{
+        self.check(scope,expected,now)?;
+        if !host_authorized||manager.scope()!=scope||!self.installed.is_empty()||!self.history.is_empty()
+            ||manager.installed().next().is_some()||records.len()>MAX_INSTALLS{return Err(Error::Denied);}
+        let mut installed=BTreeMap::new();
+        let mut history=BTreeMap::new();
+        let mut entries=self.entries.clone();
+        let mut manifests=Vec::new();
+        for r in records{
+            let h=&r.head;
+            let v=h.active.as_ref().ok_or(Error::Invalid)?;
+            if h.retired||h.revision==0||h.activation==0||v.revision==0||v.revision>h.revision
+                ||h.installation!=r.entry.key.id||v.installed.key!=r.entry.key
+                ||v.installed.manifest!=r.entry.manifest_sha256||v.installed.digest!=entry_digest(&r.entry)?
+                ||r.entry.channel!=Channel::RemoteHttp||r.history.len()>16{return Err(Error::Invalid);}
+            if installed.insert(h.installation.clone(),v.installed.clone()).is_some(){return Err(Error::Duplicate);}
+            let mut seen=BTreeSet::new();
+            let mut inactive=Vec::new();
+            for (old,entry) in r.history{
+                if old.key.id!=h.installation||old.key==v.installed.key||old.key!=entry.key
+                    ||entry.channel!=Channel::RemoteHttp||entry_digest(&entry)?!=old.digest
+                    ||entry.manifest_sha256!=old.manifest||!seen.insert(old.key.clone()){return Err(Error::Invalid);}
+                remote_manifest::bytes(&entry)?;
+                entries.entry(old.key.clone()).or_insert((entry,old.digest,Trust::Unverified));
+                inactive.push(old);
+            }
+            remote_manifest::bytes(&r.entry)?;
+            history.insert(h.installation.clone(),inactive);
+            manifests.push(Manifest{connector:h.installation.clone(),version:r.entry.key.version.clone(),
+                manifest_sha256:r.entry.manifest_sha256,transport:Transport::RemoteHttp});
+            // Only fill missing cards; never replace a newer registry
+            // observation or infer review/trust from installed bytes.
+            entries.entry(r.entry.key.clone()).or_insert((r.entry,v.installed.digest,Trust::Unverified));
+        }
+        if entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        let next=self.next()?;
+        manager.restore_remote_manifests(manifests).map_err(|_|Error::Manager)?;
+        self.installed=installed;self.history=history;self.entries=entries;
+        self.revision=next;self.observed=now;Ok(next)
     }
     pub fn installed(&self, scope: &Scope) -> Result<Vec<Installed>, Error> {
         if scope != &self.scope {

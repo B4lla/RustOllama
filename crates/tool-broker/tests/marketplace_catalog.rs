@@ -279,3 +279,23 @@ fn canonical_remote_commit_permit_requires_receipt_and_live_deadline() {
     assert_eq!(c.project_remote_commit(&s,permit,&mut manager,receipt,100),Err(m::Error::Expired));
     assert!(manager.installed().next().is_none());
 }
+
+#[test]
+fn restored_canonical_installations_do_not_recover_publisher_trust() {
+    use ai_tool_broker::installation_journal::{Head,Version};
+    let s=scope("chat");
+    let mut c=m::Catalog::new(s.clone(),[1;32]).unwrap();
+    let mut manager=ConnectorManager::new(s.clone(),[2;32]).unwrap();
+    let e=m::initial::canonical_draft("stripe").unwrap();
+    let installed=m::Installed{key:e.key.clone(),digest:m::entry_digest(&e).unwrap(),manifest:e.manifest_sha256};
+    let record=||m::RemoteInstallation{head:Head{installation:"stripe".into(),revision:1,activation:1,
+        active:Some(Version{revision:1,installed:installed.clone()}),retired:false},entry:e.clone(),history:vec![]};
+    let mut bad=record();bad.entry.manifest_sha256=[9;32];
+    assert!(c.restore_remote_installations(&s,0,&mut manager,vec![record(),bad],2,true).is_err());
+    assert!(manager.installed().next().is_none());
+    assert_eq!(c.revision(),0);
+    let r=c.restore_remote_installations(&s,0,&mut manager,vec![record()],2,true).unwrap();
+    assert_eq!(c.installed(&s).unwrap(),vec![installed]);
+    assert_eq!(c.page(&s,r,&m::Filter::default(),None,4,2).unwrap().cards[0].trust,m::Trust::Unverified);
+    assert!(c.restore_remote_installations(&s,r,&mut manager,vec![record()],3,true).is_err());
+}

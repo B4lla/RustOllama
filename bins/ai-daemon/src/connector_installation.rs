@@ -22,16 +22,56 @@ fn scope_for(scope:&Scope)->PreferenceScope{
 async fn live(db:&Instance,uid:u32,scope:&Scope)->Result<(),Error>{
     db.verify_live_tool_scope(uid,scope).await.map_err(|_|Error::Denied)
 }
-async fn verified_version(db:&Instance,uid:u32,scope:&PreferenceScope,id:&str,
-    record:&store::ReviewedRevision)->Result<Version,Error>{
+async fn verified_entry(db:&Instance,uid:u32,scope:&PreferenceScope,id:&str,
+    record:&store::ReviewedRevision)->Result<(Version,catalog::Entry),Error>{
     let raw=db.read_cas_bytes(uid,scope,&ai_persistence::CasObject{
         namespace:ai_persistence::CasNamespace::Artifact,id:record.manifest_ref.clone()
     },record.revision.manifest_hash,remote_manifest::MAX_BYTES as u64).await.map_err(|_|Error::Reconcile)?;
     let entry=remote_manifest::decode(&raw,record.revision.manifest_hash)?;
     if entry.key.id!=id||entry.key.version!=record.revision.version{return Err(Error::Reconcile);}
     let digest=catalog::entry_digest(&entry)?;
-    Ok(Version{revision:record.revision.number,installed:Installed{
-        key:entry.key,digest,manifest:record.revision.manifest_hash}})
+    Ok((Version{revision:record.revision.number,installed:Installed{
+        key:entry.key.clone(),digest,manifest:record.revision.manifest_hash}},entry))
+}
+async fn verified_version(db:&Instance,uid:u32,scope:&PreferenceScope,id:&str,
+    record:&store::ReviewedRevision)->Result<Version,Error>{
+    Ok(verified_entry(db,uid,scope,id,record).await?.0)
+}
+
+/// Recover only durable metadata in a fresh process-local catalog/manager.
+/// All records and previously activated manifests must verify before
+/// publishing any projection. No cache-derived trust or OAuth restoration.
+pub async fn restore_f01(db:&Instance,uid:u32,scope:&Scope,catalog:&mut Catalog,
+    manager:&mut ConnectorManager,expected:u64,deadline:u64)->Result<u64,Error>{
+    let first=clock()?;
+    let budget=deadline.checked_sub(first).filter(|v|*v>0&&*v<=60_000).ok_or(Error::Expired)?;
+    let until=tokio::time::Instant::now()+std::time::Duration::from_millis(budget);
+    live(db,uid,scope).await?;
+    let preference=scope_for(scope);
+    let records=tokio::time::timeout_at(until,async{
+        let snapshot=db.remote_installation_inventory(uid,scope.owner.as_str(),&preference,first).await?;
+        let mut result=Vec::with_capacity(snapshot.len());
+        for r in &snapshot{
+            let (active,entry)=verified_entry(db,uid,&preference,&r.installation,&r.active).await?;
+            let mut history=Vec::with_capacity(r.history.len());
+            for old in &r.history{
+                let (version,entry)=verified_entry(db,uid,&preference,&r.installation,old).await?;
+                history.push((version.installed,entry));
+            }
+            result.push(catalog::RemoteInstallation{head:Head{installation:r.installation.clone(),
+                revision:r.head.revision,activation:r.head.activation,active:Some(active),retired:false},
+                entry,history});
+        }
+        live(db,uid,scope).await?;
+        let at=clock()?;
+        if at<first||at>=deadline||db.remote_installation_inventory(uid,scope.owner.as_str(),&preference,at).await?!=snapshot{
+            return Err(Error::Reconcile);
+        }
+        Ok::<_,Error>(result)
+    }).await.map_err(|_|Error::Expired)??;
+    let at=clock()?;
+    if at<first||at>=deadline||tokio::time::Instant::now()>=until{return Err(Error::Expired);}
+    Ok(catalog.restore_remote_installations(scope,expected,manager,records,at,true)?)
 }
 fn to_store(h:&Head)->store::Head{
     store::Head{revision:h.revision,activation:h.activation,retired:h.retired,
@@ -229,4 +269,115 @@ pub(crate) async fn commit_f01<B:ai_provider_gateway::credential_vault::OsStore>
         Ok(revision)=>Ok(revision),
         Err(_)=>{let _=manager.uninstall(&id);Err(Error::Reconcile)}
     }
+}
+
+#[cfg(feature="linux-product-credentials")]
+pub struct RetirementReview {
+    request:ai_tool_broker::Request,
+    head:Option<store::Head>,
+    generations:Vec<(String,u64)>,
+    inventory:ai_provider_gateway::credential_broker::host::ConnectorRetirementInventory,
+    provider:String,
+    expires:u64,
+}
+#[cfg(feature="linux-product-credentials")]
+impl RetirementReview {
+    pub fn request(&self)->&ai_tool_broker::Request{&self.request}
+    pub fn accounts(&self)->&[String]{&self.inventory.accounts}
+    pub fn pending(&self)->&[String]{&self.inventory.pending}
+    pub fn expires_ms(&self)->u64{self.expires}
+}
+#[cfg(feature="linux-product-credentials")]
+pub(crate) async fn preview_retirement<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,uid:u32,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    scope:&Scope,provider:&str,deadline:u64,
+)->Result<RetirementReview,Error>{
+    use sha2::{Digest,Sha256};
+    let now=clock()?;
+    if deadline.checked_sub(now).is_none_or(|v|v==0||v>60_000)
+        ||!matches!(provider,"vercel"|"neon"|"stripe"){return Err(Error::Denied);}
+    live(db,uid,scope).await?;
+    let preference=scope_for(scope);
+    let record=db.remote_installation_record(uid,scope.owner.as_str(),&preference,provider,now).await?;
+    if let Some(record)=&record{
+        let (_,entry)=verified_entry(db,uid,&preference,provider,&record.active).await?;
+        if entry.endpoint.as_deref()!=catalog::initial::profile(provider).map(|p|p.endpoint){
+            return Err(Error::Denied);
+        }
+    }
+    let head=record.map(|r|r.head);
+    let generations=db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,provider).await?;
+    let typed=ai_provider_gateway::ProviderId::parse(provider).map_err(|_|Error::Denied)?;
+    let inventory=broker.connector_retirement_inventory(now,&scope.owner,&typed,&store::account_ids(&generations))
+        .await.map_err(|_|Error::Denied)?;
+    live(db,uid,scope).await?;
+    if db.remote_installation_head(uid,scope.owner.as_str(),&preference,provider).await?!=head
+        ||db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,provider).await?!=generations
+        ||clock()? >= deadline{return Err(Error::Reconcile);}
+    let mut h=Sha256::new();
+    h.update(b"rustollama.connector.principal-retirement.v1");
+    fn field(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_le_bytes());h.update(s.as_bytes());}
+    for id in [scope.owner.as_str(),scope.workspace.as_str(),scope.project.as_ref().map_or("",|p|p.as_str()),
+        scope.conversation.as_ref().map_or("",|c|c.as_str()),provider]{field(&mut h,id);}
+    h.update(deadline.to_le_bytes());h.update(inventory.revisions.0.to_le_bytes());h.update(inventory.revisions.1.to_le_bytes());
+    if let Some(head)=&head{
+        h.update([1]);h.update(head.revision.to_le_bytes());h.update(head.activation.to_le_bytes());
+        if let Some(active)=&head.active{h.update(active.manifest_hash);}
+    }else{h.update([0]);}
+    h.update((generations.len() as u64).to_le_bytes());
+    for (id,epoch) in &generations{field(&mut h,id);h.update(epoch.to_le_bytes());}
+    for list in [&inventory.accounts,&inventory.pending]{
+        h.update((list.len() as u64).to_le_bytes());for id in list{field(&mut h,id);}
+    }
+    Ok(RetirementReview{request:ai_tool_broker::Request{scope:scope.clone(),action:ai_tool_broker::Action::Credential,
+        fingerprint:h.finalize().into()},head,generations,inventory,provider:provider.into(),expires:deadline})
+}
+#[cfg(feature="linux-product-credentials")]
+pub(crate) async fn retire_reviewed<B:ai_provider_gateway::credential_vault::OsStore>(
+    db:&Instance,uid:u32,broker:&mut ai_provider_gateway::credential_broker::host::Service<B>,
+    scope:&Scope,manager:&mut ConnectorManager,book:&mut ai_tool_broker::connector_oauth::custody::Book,
+    review:RetirementReview,policy:&Policy,approval:Approval,
+)->Result<usize,Error>{
+    if &review.request.scope!=scope||manager.scope()!=scope||!book.connector_quiescent(scope,&review.provider){
+        return Err(Error::Denied);
+    }
+    let start=clock()?;
+    let deadline=review.expires.min(approval.expires_ms());
+    let budget=deadline.checked_sub(start).filter(|v|*v>0&&*v<=60_000).ok_or(Error::Expired)?;
+    let until=tokio::time::Instant::now()+std::time::Duration::from_millis(budget);
+    let now=||->Result<u64,Error>{let at=clock()?;if at<start||at>=deadline||tokio::time::Instant::now()>=until{
+        return Err(Error::Expired);}Ok(at)};
+    let current=preview_retirement(db,uid,broker,scope,&review.provider,review.expires).await?;
+    if current.request!=review.request||current.head!=review.head||current.generations!=review.generations
+        ||current.inventory!=review.inventory{return Err(Error::Reconcile);}
+    ai_tool_broker::installation_journal::require_review(&review.request,policy,approval,now()?)?;
+    let typed=ai_provider_gateway::ProviderId::parse(&review.provider).map_err(|_|Error::Denied)?;
+    let preference=scope_for(scope);
+    book.invalidate_connector(manager,&review.provider,now()?,true).map_err(|_|Error::Reconcile)?;
+    let result=async{
+        for id in &review.inventory.pending{
+            live(db,uid,scope).await?;
+            if db.remote_installation_head(uid,scope.owner.as_str(),&preference,&review.provider).await?!=review.head
+                ||db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,&review.provider).await?!=review.generations{
+                return Err(Error::Reconcile);
+            }
+            let account=ai_provider_gateway::AccountKey{owner:scope.owner.clone(),provider:typed.clone(),
+                account:ai_provider_gateway::AccountId::parse(id).map_err(|_|Error::Denied)?};
+            // No cancellation or retry of anchored revocation writes.
+            let stops=broker.revoke_account(now()?,&account).await.map_err(|_|Error::Reconcile)?;
+            broker.deliver_registered_stops().map_err(|_|Error::Reconcile)?;
+            if !stops.is_empty(){return Err(Error::Reconcile);}
+        }
+        let final_state=broker.connector_retirement_inventory(now()?,&scope.owner,&typed,&store::account_ids(&review.generations))
+            .await.map_err(|_|Error::Reconcile)?;
+        if final_state.accounts!=review.inventory.accounts||!final_state.pending.is_empty(){return Err(Error::Reconcile);}
+        live(db,uid,scope).await?;
+        if db.remote_installation_head(uid,scope.owner.as_str(),&preference,&review.provider).await?!=review.head
+            ||db.remote_installation_live_accounts(uid,scope.owner.as_str(),&preference,&review.provider).await?!=review.generations{
+            return Err(Error::Reconcile);
+        }
+        now()?;
+        Ok(review.inventory.pending.len())
+    }.await;
+    result.map_err(|_|Error::Reconcile)
 }

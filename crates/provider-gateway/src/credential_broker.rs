@@ -879,6 +879,11 @@ impl Broker {
     }
     /// Conservative completeness check includes historical locator bindings
     /// and all in-memory grants. Revocation alone is not terminal evidence.
+    fn connector_account_indices(&self,provider:&str)->BTreeSet<AccountIndex>{
+        self.locator_accounts.values().map(|(a,_,_)|a.clone())
+            .chain(self.entries.values().map(|e|account_index(&e.review.access.credential.account)))
+            .filter(|a|a.1==provider).collect()
+    }
     fn connector_accounts_retired(&self,provider:&str)->bool{
         let retired=|a:&AccountIndex|a.1!=provider||self.revoked_accounts.contains(a);
         self.locator_accounts.values().all(|(a,_,_)|retired(a))

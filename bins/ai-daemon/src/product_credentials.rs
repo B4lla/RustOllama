@@ -1674,3 +1674,29 @@ impl ProductCredentials {
             book,change,plan,policy,review,journal_review,deadline).await
     }
 }
+
+impl ProductCredentials {
+    pub async fn restore_connector_installations(&mut self,scope:&ai_tool_broker::Scope,
+        catalog:&mut ai_tool_broker::marketplace_catalog::Catalog,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,expected:u64,deadline:u64)
+        ->Result<u64,crate::connector_installation::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|crate::connector_installation::Error::Denied)?;
+        let (instance,broker)=self.management_parts().map_err(|_|crate::connector_installation::Error::Denied)?;
+        if broker.available()||broker.dispatch_held(){return Err(crate::connector_installation::Error::Denied);}
+        crate::connector_installation::restore_f01(instance.as_ref(),uid,scope,catalog,manager,expected,deadline).await
+    }
+    pub async fn preview_connector_retirement(&mut self,scope:&ai_tool_broker::Scope,provider:&str,deadline:u64)
+        ->Result<crate::connector_installation::RetirementReview,crate::connector_installation::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|crate::connector_installation::Error::Denied)?;
+        let (instance,broker)=self.management_parts().map_err(|_|crate::connector_installation::Error::Denied)?;
+        crate::connector_installation::preview_retirement(instance.as_ref(),uid,broker,scope,provider,deadline).await
+    }
+    pub async fn retire_connector_accounts(&mut self,scope:&ai_tool_broker::Scope,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        review:crate::connector_installation::RetirementReview,policy:&ai_tool_broker::Policy,
+        approval:ai_tool_broker::Approval)->Result<usize,crate::connector_installation::Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|crate::connector_installation::Error::Denied)?;
+        let (instance,broker)=self.management_parts().map_err(|_|crate::connector_installation::Error::Denied)?;
+        crate::connector_installation::retire_reviewed(instance.as_ref(),uid,broker,scope,manager,book,review,policy,approval).await
+    }
+}

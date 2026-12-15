@@ -65,6 +65,14 @@ impl AccountCleanup {
     }
 }
 
+/// Redacted, anchored inventory for a separate principal-wide account review.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectorRetirementInventory {
+    pub accounts: Vec<String>,
+    pub pending: Vec<String>,
+    pub revisions: (u64,u64),
+}
+
 /// A linear, borrowed F18 barrier for the exact F01 connector lifecycle.
 /// No token material or implicit revocation. Holds the existing service lock.
 pub struct ConnectorRetirementFence<'a, B> {
@@ -184,6 +192,37 @@ impl<B: OsStore> Service<B> {
         })
     }
 
+    /// Merge all known F18 account identities with exact F01 account rows.
+    /// No vault aliases, secrets, mutation or implicit review are returned.
+    pub async fn connector_retirement_inventory(&mut self,now:u64,owner:&ai_domain::OwnerId,
+        provider:&crate::ProviderId,f01:&[String])->Result<ConnectorRetirementInventory,Error>{
+        self.verify().await?;
+        if self.broker.owner()!=owner||self.available()||self.dispatch_held()
+            ||self.vault.pending().is_some()||!self.emergency.is_empty()||!self.broker.stop_required().is_empty()
+            ||!matches!(provider.as_str(),"vercel"|"neon"|"stripe")||f01.len()>4096{
+            return Err(Error::Recovery);
+        }
+        let mut ids=std::collections::BTreeSet::new();
+        for (principal,_,id) in self.broker.connector_account_indices(provider.as_str()){
+            if principal!=owner.as_str(){return Err(Error::Recovery);}
+            ids.insert(id);
+        }
+        for status in self.inspect(now,0)?{
+            if status.slot.account.provider==*provider{
+                if status.slot.account.owner!=*owner||status.health==Health::Uncertain{return Err(Error::Recovery);}
+                ids.insert(status.slot.account.account.as_str().to_owned());
+            }
+        }
+        ids.extend(f01.iter().cloned());
+        if ids.len()>4096{return Err(Error::Configuration);}
+        let mut pending=Vec::new();
+        for id in &ids{
+            let key=AccountKey{owner:owner.clone(),provider:provider.clone(),
+                account:crate::AccountId::parse(id).map_err(|_|Error::Configuration)?};
+            if !self.broker.account_revoked(&key){pending.push(id.clone());}
+        }
+        Ok(ConnectorRetirementInventory{accounts:ids.into_iter().collect(),pending,revisions:self.revisions()})
+    }
     async fn verify_connector_retirement(&mut self, now:u64, owner:&ai_domain::OwnerId,
         provider:&crate::ProviderId, accounts:&[String])->Result<(),Error>{
         self.verify().await?;

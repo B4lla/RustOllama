@@ -616,6 +616,9 @@ impl DurableBroker {
     }
     /// Verify every known provider account, including historical locator
     /// bindings that may not be represented in the current vault inventory.
+    pub(crate) fn connector_account_indices(&self,provider:&str)->BTreeSet<AccountIndex>{
+        self.broker.connector_account_indices(provider)
+    }
     pub(crate) fn connector_accounts_retired(&self, provider: &str) -> bool {
         self.broker.connector_accounts_retired(provider)
     }
