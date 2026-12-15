@@ -155,6 +155,7 @@ impl Instance {
     /// abandoned pending or unknown declaration blocks further execution.
     /// No implicit recovery on restart.
     pub async fn connector_dispatch_clear(&self,uid:u32,scope:&Scope)->Result<bool>{
+        self.verify_live_tool_scope(uid,scope).await?;
         let chat=scope.conversation.as_ref().ok_or(StoreError::InvalidScope)?;
         let mut tx=self.pool.begin().await?;
         let owner:i64=sqlx::query_scalar(

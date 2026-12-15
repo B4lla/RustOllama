@@ -1700,3 +1700,22 @@ impl ProductCredentials {
         crate::connector_installation::retire_reviewed(instance.as_ref(),uid,broker,scope,manager,book,review,policy,approval).await
     }
 }
+
+impl ProductCredentials {
+    /// Resolve F13's projection through the actual F01 lease and F18 vault
+    /// inventory. Only trusted foreground host code may call this; it does
+    /// not reserve an intent or issue a grant, and returns no credential ref.
+    pub async fn project_connector_dispatch(
+        &mut self,intent:&ai_tool_broker::connectors::invocation::dispatcher::Intent,
+        session:&ai_tool_broker::connectors::invocation::dispatcher::mcp::Session,
+        catalog:&ai_persistence::CatalogKey,tool_id:&str,reviewed:&ai_persistence::DispatchIdentity,
+        actor_ref:&str,
+    )->Result<ai_tool_broker::connectors::invocation::dispatcher::f01::Projection,
+        ai_tool_broker::connectors::invocation::dispatcher::JournalError>{
+        use ai_tool_broker::connectors::invocation::dispatcher::JournalError;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|JournalError)?;
+        let (instance,broker)=self.ready_parts().map_err(|_|JournalError)?;
+        crate::connector_dispatch_backend::project(instance.as_ref(),uid,broker,intent,session,catalog,
+            tool_id,reviewed,actor_ref).await
+    }
+}

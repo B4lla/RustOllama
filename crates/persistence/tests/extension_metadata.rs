@@ -888,6 +888,44 @@ async fn connector_bound_review_is_single_use_and_recovers_unknown() -> TestResu
     let spec = db
         .current_connector_call_spec(UID, &session, &key, "find", 113)
         .await?;
+    // The F13 host projection uses the same canonical catalog identity.
+    let identity=db.connector_dispatch_identity(UID,&session,&key,"find",H,113).await?;
+    assert_eq!(identity.spec,spec);
+    assert_eq!(identity.schema_hash,schema_hash);
+    assert_eq!(identity.manifest_hash,H);
+    assert_eq!(identity.credential_ref,"vault-ref");
+    assert_eq!(identity.policy_hash,p.hash);
+    assert_eq!(identity.expires_ms,300);
+    // This fixture intentionally has no bound project/workspace.
+    // Atomic authenticated reservation must not infer the scope from a
+    // model-supplied projection, even though offline declaration is valid.
+    {
+        use ai_tool_broker::{Action,Request,Scope,connectors::{Binding,Environment,AccountKey,
+            invocation::{Review,dispatcher::{Intent,f01::{Projection,Reservation}}}},toolset::ToolKey};
+        let claimed=Scope::parse_operator_scope("alice","w",Some("project"),"chat")
+            .map_err(|_|StoreError::AuthorityTransition)?;
+        let binding=Binding{key:AccountKey{connector:"inst".into(),account:"acc".into()},manifest_sha256:H,
+            target_sha256:H,environment:Environment::Test,policy_revision:1};
+        let fingerprint=[8;32];
+        let hex="08".repeat(32);
+        let reservation=Reservation{
+            intent:Intent{scope:claimed.clone(),run:d.run.clone(),key:ToolKey{connector:"inst".into(),account:"acc".into(),
+                version:"v1".into(),name:"find".into()},review:Review{id:1,turn:1,
+                request:Request{scope:claimed.clone(),action:Action::Read,fingerprint},
+                deadline_ms:d.deadline_ms,schema_sha256:d.schema_hash,arguments_sha256:d.args_hash},
+                target_sha256:H,permission_revision:1,approval_issued_ms:113,approval_expires_ms:150},
+            live:Projection{scope:claimed.clone(),run:d.run.clone(),session:session.clone(),binding,
+                installation_id:"inst".into(),account_id:"acc".into(),account_epoch:account.epoch,
+                catalog_no:key.revision,activation_version:spec.activation_version,exposure_version:spec.exposure_version,
+                tool_id:"find".into(),policy_hash:p.hash,workspace_revision:p.workspace_revision,
+                permission_revision:1,actor_ref:"actor".into()},
+            call_id:format!("call_{hex}"),idempotency_key:format!("mcp_{hex}"),approval_id:format!("approval_{hex}"),
+            created_ms:113,dispatch_ms:114,
+        };
+        assert!(db.connector_dispatch_clear(UID,&claimed).await.is_err());
+        assert!(db.reserve_authenticated_connector_dispatch(UID,&reservation,args).await.is_err());
+        assert!(db.list_tool_intents(UID,&session,None,16).await?.records.is_empty());
+    }
     let mut wrong = spec.clone();
     wrong.environment = ConnectorEnvironment::Production;
     assert!(
