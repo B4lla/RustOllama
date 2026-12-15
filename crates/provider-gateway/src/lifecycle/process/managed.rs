@@ -472,17 +472,13 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn review_first_opening(
         &mut self,now:u64,decoder:&wire_v2::Decoder,
     )->Result<OpeningIdentity,Error>{
-        if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
-            return Err(Error::State);
-        }
+        self.host.verify_fresh_opening(&self.segment)?;
         self.opening_identity(now,decoder,codex::Phase::Ready,false)
     }
     pub fn review_unbound_first_thread(
         &mut self,now:u64,decoder:&wire_v2::Decoder,
     )->Result<UnboundThread,Error>{
-        if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
-            return Err(Error::State);
-        }
+        self.host.verify_fresh_opening(&self.segment)?;
         let opening=self.opening_identity(now,decoder,codex::Phase::ThreadReady,false)?;
         let transport=self.transport.as_ref().ok_or(Error::State)?;
         let proof=transport.verified_native(self.pool,now,&self.account,&self.negotiated,
