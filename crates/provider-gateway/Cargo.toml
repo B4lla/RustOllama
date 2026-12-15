@@ -8,12 +8,14 @@ license.workspace = true
 
 [features]
 default = []
+connector-mcp = ["dep:ai-tool-broker"]
 connector-https = ["dep:reqwest"]
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
 linux-credential-store = ["dep:dbus-secret-service"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
+ai-tool-broker = { path = "../tool-broker", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

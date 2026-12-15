@@ -5,6 +5,8 @@
 //! and user, verify live receipts, persist intent and serialize effect/revoke.
 pub mod anchor;
 pub mod connector_adapter;
+#[cfg(feature = "connector-mcp")]
+pub mod mcp_adapter;
 #[cfg(feature = "connector-https")]
 pub mod connector_https;
 pub mod git_adapter;
@@ -217,7 +219,7 @@ fn check(access: &Access, live: &Live, now: u64) -> Result<(), Error> {
             }
         }
         (Operation::Connector(c), Service::Connector, None) => {
-            if !c.valid_for(&access.credential.account) {
+            if !c.valid_for(&access.credential.account) || !c.valid_access(access, now) {
                 return Err(Error::Scope);
             }
         }
@@ -494,11 +496,15 @@ impl Broker {
         if !(1..=MAX_TTL).contains(&ttl_ms) {
             return Err(Error::Limit);
         }
-        let expires_ms = now
+        let mut expires_ms = now
             .checked_add(ttl_ms)
             .ok_or(Error::Limit)?
             .min(live.valid_until_ms)
             .min(access.job.deadline_ms);
+        if let Operation::Connector(c) = &access.operation {
+            if let Some(deadline) = c.deadline_ms() { expires_ms = expires_ms.min(deadline); }
+        }
+        if expires_ms <= now { return Err(Error::Stale); }
         Ok(Review {
             access,
             broker_epoch: self.epoch,
@@ -654,6 +660,9 @@ impl Broker {
         if let Operation::Native(n) = &access.operation {
             deadline = deadline.min(n.thread.binding().valid_until_ms);
         }
+        if let Operation::Connector(c) = &access.operation {
+            if let Some(limit) = c.deadline_ms() { deadline = deadline.min(limit).min(g.expires_ms); }
+        }
         if deadline <= now {
             return Err(Error::Stale);
         }
@@ -735,6 +744,14 @@ impl Broker {
         if r.grant != d.grant {
             self.transition(d.grant.id, Phase::Unknown, None, None)?;
             return Err(Error::Stale);
+        }
+        // MCP requires its own independently correlated supervisor terminal.
+        // Until that path is connected, generic connector completion cannot
+        // release an MCP hold or publish a receipt, even with plausible flags.
+        #[cfg(feature = "connector-mcp")]
+        if matches!(&d.access.operation, Operation::Connector(c) if c.mcp().is_some()) {
+            self.transition(d.grant.id, Phase::Unknown, None, None)?;
+            return Err(Error::Evidence);
         }
         let usage_ok = match &d.access.operation {
             Operation::Native(n) => {

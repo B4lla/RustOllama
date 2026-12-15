@@ -5293,3 +5293,85 @@ mod git_adapter_tests {
         assert_eq!(adapter.calls, 0);
     }
 }
+
+
+#[cfg(feature = "connector-mcp")]
+mod mcp_grant_tests {
+    use super::*;
+    use ai_domain::{ProjectId,SessionId};
+    use ai_tool_broker::{self as t, connectors::{self as co, invocation::{Review,
+        dispatcher::{Intent,f01::{Projection,Reservation},mcp::Session}}}};
+    use sha2::Sha256;
+
+    fn fixture()->(Reservation,Session,c::CredentialRef,c::Job,c::Node){
+        let project=ProjectId::parse("project").unwrap();
+        let mut job=access().job;job.scope.project=Some(project.clone());job.revision=[3;32];
+        let scope=t::Scope{owner:job.scope.owner.clone(),workspace:job.scope.workspace.clone(),
+            project:Some(project),conversation:Some(job.scope.conversation.clone())};
+        let binding=co::Binding{key:co::AccountKey{connector:"stripe".into(),account:"acct".into()},
+            manifest_sha256:[5;32],target_sha256:[6;32],environment:co::Environment::Test,policy_revision:1};
+        let session=Session{binding:binding.clone(),incarnation:[7;32],protocol_revision:"2025-11-25".into()};
+        let review=Review{id:1,turn:1,request:t::Request{scope:scope.clone(),action:t::Action::Read,fingerprint:[8;32]},
+            deadline_ms:100,schema_sha256:[9;32],arguments_sha256:Sha256::digest(b"{}").into()};
+        let intent=Intent{scope:scope.clone(),run:job.run.clone(),
+            key:t::toolset::ToolKey{connector:"stripe".into(),account:"acct".into(),name:"list".into(),version:"v1".into()},
+            review,target_sha256:[6;32],permission_revision:1,approval_issued_ms:1,approval_expires_ms:80};
+        let live=Projection{scope,run:job.run.clone(),session:SessionId::parse("session").unwrap(),binding,
+            installation_id:"install".into(),account_id:"account".into(),account_epoch:1,catalog_no:1,
+            activation_version:1,exposure_version:1,tool_id:"list".into(),policy_hash:[10;32],
+            workspace_revision:Some([3;32]),permission_revision:1,actor_ref:"local".into()};
+        let hex="08".repeat(32);
+        let r=Reservation{intent,live,call_id:format!("call_{hex}"),idempotency_key:format!("mcp_{hex}"),
+            approval_id:format!("approval_{hex}"),created_ms:1,dispatch_ms:2};
+        let credential=c::CredentialRef{id:[11;32],generation:1,service:c::Service::Connector,
+            account:p::AccountKey{owner:job.scope.owner.clone(),provider:p::ProviderId::parse("stripe").unwrap(),
+                account:p::AccountId::parse("acct").unwrap()}};
+        (r,session,credential,job,access().node)
+    }
+    #[test]
+    fn exact_mcp_grant_uses_existing_broker_and_blocks_generic_completion(){
+        let (r,s,credential,job,node)=fixture();
+        let op=c::mcp_adapter::McpOperation::new(&r,&s,&credential,2,1024).unwrap();
+        let a=op.access(node,job,c::Limits{max_result_bytes:1024,effect_ms:100},2).unwrap();
+        let mut l=live(&a);l.observed_ms=2;l.valid_until_ms=200;
+        let mut b=broker();
+        let review=b.review(2,a.clone(),&l,ev("mcp_review"),100).unwrap();
+        let g=b.issue(3,review,&l,[22;32],true,false).unwrap();
+        assert_eq!(g.expires_ms,80);
+        let d=b.redeem(4,g,node,&l).unwrap();
+        assert_eq!(d.deadline_ms(),80);
+        assert!(b.redeem(4,g,node,&l).is_err());
+        assert_eq!(b.finish(5,d,result(g),&l),Err(c::Error::Evidence));
+        assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    }
+    #[test]
+    fn rejects_scope_generation_mutation_and_session_drift(){
+        let (r,s,credential,job,node)=fixture();
+        let op=c::mcp_adapter::McpOperation::new(&r,&s,&credential,2,1024).unwrap();
+        let limits=c::Limits{max_result_bytes:1024,effect_ms:100};
+        let mut other=job.clone();other.scope.conversation=ConversationId::parse("other").unwrap();
+        assert!(op.access(node,other,limits,2).is_err());
+        assert!(op.access(node,job.clone(),limits,80).is_err());
+        let mut changed=r.clone();changed.intent.review.request.action=t::Action::Write;
+        assert!(c::mcp_adapter::McpOperation::new(&changed,&s,&credential,2,1024).is_err());
+        let mut changed=s.clone();changed.binding.key.account="other".into();
+        assert!(c::mcp_adapter::McpOperation::new(&r,&changed,&credential,2,1024).is_err());
+        let mut a=op.access(node,job,limits,2).unwrap();
+        a.credential.generation+=1;
+        assert!(broker().review(2,a.clone(),&live(&a),ev("bad"),10).is_err());
+    }
+    #[test]
+    fn fixed_connector_operation_and_mcp_are_distinct(){
+        let (r,s,credential,_,_)=fixture();
+        let op=c::mcp_adapter::McpOperation::new(&r,&s,&credential,2,1024).unwrap();
+        let c::Operation::Connector(mcp)=op.operation() else {panic!("expected MCP")};
+        let fixed=c::connector_adapter::Request::new(c::connector_adapter::ReadAction::StripeProduct,[1;32],[2;32]).unwrap().operation();
+        assert_ne!(fixed,mcp);
+        assert_ne!(fixed.digest(),mcp.digest());
+        assert!(fixed.mcp().is_none());
+        assert!(mcp.mcp().is_some_and(|o|o.matches_reservation(&r)));
+        let mut changed=r.clone();changed.intent.review.arguments_sha256=[99;32];
+        let changed=c::mcp_adapter::McpOperation::new(&changed,&s,&credential,2,1024).unwrap();
+        assert_ne!(op.digest(),changed.digest());
+    }
+}
