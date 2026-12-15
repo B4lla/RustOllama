@@ -2137,6 +2137,26 @@ mod tests {
     fn saved()->Saved{Saved{stamp:stamp(),profile_generation:1,profile:[1;32],identity:[6;32],release:[2;32],native:[10;32],checkpoint:[11;32],
         run:"run".into(),mapping_evidence:"mapping".into(),terminal_evidence:"terminal".into(),checkpoint_evidence:"checkpoint".into(),wire_thread:None}}
     #[test]
+    fn projected_wire_reference_is_anchored_and_rejects_replacement(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
+        let mut j=Journal::create(&path,[9;32]).unwrap();registered(&mut j,&k);
+        let claim=Claim{stamp:stamp(),previous:None};
+        j.append(3,&ev("acquire"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"run".into(),claim}).unwrap();
+        let mut value=saved();
+        value.wire_thread=Some("native-thread".into());
+        let scope=crate::codex::checkpoint::projected_thread_scope("owner","codex","a",value.profile,value.identity);
+        value.native=crate::codex::checkpoint::projected_thread_digest(scope,"native-thread").unwrap();
+        let mut wrong=value.clone();wrong.wire_thread=Some("different".into());
+        assert!(j.append(4,&ev("wrong"),Change::ReleaseCheckpoint{key:Key::from(&k),generation:1,run:"run".into(),saved:wrong}).is_err());
+        j.append(4,&ev("release"),Change::ReleaseCheckpoint{key:Key::from(&k),generation:1,run:"run".into(),saved:value.clone()}).unwrap();
+        let head=j.anchor().unwrap();drop(j);
+        let j=Journal::open(&path,[9;32]).unwrap();
+        assert_eq!(j.anchor().unwrap(),head);
+        assert!(j.state.checkpoints.get(&(Key::from(&k),"thread".into())).is_some_and(|v|v==&value));
+        let v=j.checkpoint_view(head,&k,&ThreadId::parse("thread").unwrap()).unwrap().unwrap();
+        assert_eq!(v.native,value.native);
+    }
+    #[test]
     fn scoped_run_checkpoint_is_atomic_and_reopens_without_lease(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
         let mut j=Journal::create(&path,[9;32]).unwrap();registered(&mut j,&k);

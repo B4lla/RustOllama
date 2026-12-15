@@ -224,10 +224,16 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     decoder: &mut wire_v2::Decoder, clock: &impl Clock, connection: &codex::ConnectionId,
     resumed: bool, text: &str, timeout: u64, physical: &mut session_monitor::Driver,
     profile: &mut PhysicalProfile, workspace:&std::path::Path,
+    saved_wire:Option<&str>,
 ) -> Result<Report, Error> {
     physical.check(clock.now_ms()?)?;
     profile.check_live(clock.now_ms()?)?;
     let plan = host.thread_plan(active.lease(), active.segment(), connection, clock.now_ms()?)?;
+    // The host may not substitute a different raw thread in a resume RPC.
+    // The persisted raw reference was read before acquiring the run hold.
+    if saved_wire.is_some_and(|raw|plan.review.resume.as_ref().is_none_or(|(_,wire)|wire!=raw)){
+        return Err(Error::Review);
+    }
     profile.check_thread_plan(&plan.review)?;
     // Match the exact working directory used for the gated child. A
     // provider-reported cwd or caller-selected unrelated path cannot
@@ -346,6 +352,17 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     let negotiated = request.negotiated.clone();
     let resume_native = request.existing_link.as_ref().map(|l| l.protocol.clone());
     let resumed = resume_native.is_some();
+    let saved_wire=if let Some(link)=&request.existing_link{
+        let head=journal.require_published(store).map_err(|_|Error::Recovery)?;
+        match journal.projected_resume(head,&request.segment).map_err(|_|Error::Recovery)?{
+            Some((saved,wire))=>{
+                if saved.protocol!=link.protocol||saved.mapping!=link.mapping{return Err(Error::Review);}
+                Some(wire)
+            }
+            None if link.protocol.as_str().starts_with("ct-")=>return Err(Error::Recovery),
+            None=>None,
+        }
+    }else{None};
     let reservation = admission::reserve_brokered(pool, book, journal, store, authority,
         clock.now_ms()?, request.segment, request.selection, request.access, request.negotiated,
         request.resume, permit)?;
@@ -402,7 +419,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         .map_err(|rejected| Error::Managed(rejected.error))?;
     if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
-        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile,&workspace).await {
+        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile,&workspace,saved_wire.as_deref()).await {
         Ok(report) => report,
         Err(error) => {
             let _ = active.stop(|| stamp(clock), |s, d, n| host.review_exit(s, d, n)).await;

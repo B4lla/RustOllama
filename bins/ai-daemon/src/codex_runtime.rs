@@ -451,9 +451,70 @@ impl<B: OsStore> Runtime<B> {
         let now = clock.now_ms()?;
         self.registry.review_selection(&self.journal, &mut self.profile_anchor, selection, now)
             .map_err(Error::Registry)?;
-        self.journal.restore_checkpoint(now, review, segment, &selection.snapshot, negotiated,
+        // The F01 conversation must contain the actual prior terminal
+        // publication, not just a provider checkpoint. Incomplete local
+        // publication cannot silently restore a different history.
+        if self.journal.require_published(&mut self.profile_anchor)?!=review.anchor{
+            return Err(Error::RecoveryRequired);
+        }
+        let linked=self.db.provider_run_session(self.local.storage(),&self.owner,&review.last_run).await?
+            .ok_or(Error::RecoveryRequired)?;
+        if linked.conversation!=selection.scope.conversation
+            || !self.db.provider_chat_admissible(self.local.storage(),&self.owner,&linked.session,
+                &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
+                &selection.run).await?{
+            return Err(Error::RecoveryRequired);
+        }
+        self.check_terminal_history(&review.last_run).await?;
+        if self.journal.require_published(&mut self.profile_anchor)?!=review.anchor{
+            return Err(Error::RecoveryRequired);
+        }
+        self.journal.restore_checkpoint(clock.now_ms()?, review, segment, &selection.snapshot, negotiated,
             &mut self.pool, &mut self.book)?;
         Ok(())
+    }
+
+    async fn check_terminal_history(&self,run:&ai_domain::RunId)->Result<(),Error>{
+        let records=self.db.events_after(&self.owner,run,0,4).await?;
+        if records.len()!=3
+            || records[0].event.state()!=RunState::Queued
+            || records[1].event.state()!=RunState::Preparing
+            || !matches!(records[2].event.state(),RunState::Completed|RunState::Failed|RunState::Cancelled)
+            || records.iter().any(|r|r.event.origin()!=Origin::ExternalProvider){
+            return Err(Error::RecoveryRequired);
+        }
+        Ok(())
+    }
+
+    /// Resolve the exact private raw reference from the existing checkpoint
+    /// after restoring logical metadata. This is a trusted host-only API,
+    /// not an IPC response or authority to launch. The host still must
+    /// independently review ownership/history and obtain a fresh grant.
+    pub async fn resume_metadata(&mut self,session:&SessionId,selection:&SelectionReview,
+        segment:&Segment,clock:&impl Clock)
+        ->Result<(ai_provider_gateway::lifecycle::dispatch::NativeLink,String),Error>{
+        self.principal().await?;
+        if selection.scope.owner!=self.owner||segment.thread.binding().selection().scope!=selection.scope
+            ||segment.thread.binding().selection().account!=selection.snapshot.key
+            ||self.book.view(&selection.scope).is_none_or(|v|v.current!=*segment||v.awaiting_context||v.awaiting_checkpoint)
+            ||!self.db.provider_chat_admissible(self.local.storage(),&self.owner,session,
+                &selection.scope.conversation,&selection.scope.workspace,selection.scope.project.as_ref(),
+                &selection.run).await?{
+            return Err(Error::RecoveryRequired);
+        }
+        self.registry.review_selection(&self.journal,&mut self.profile_anchor,selection,clock.now_ms()?)
+            .map_err(Error::Registry)?;
+        let anchor=self.journal.require_published(&mut self.profile_anchor)?;
+        let checkpoint=self.journal.checkpoint_view(anchor,&selection.snapshot.key,segment.thread.id())?
+            .ok_or(Error::RecoveryRequired)?;
+        let linked=self.db.provider_run_session(self.local.storage(),&self.owner,&checkpoint.last_run).await?
+            .ok_or(Error::RecoveryRequired)?;
+        if linked.conversation!=selection.scope.conversation{return Err(Error::RecoveryRequired);}
+        self.check_terminal_history(&checkpoint.last_run).await?;
+        self.service.lock().await.select_codex_profile(&self.journal,&mut self.profile_anchor,
+            clock,selection).await.map_err(Error::Accounts)?;
+        if self.journal.require_published(&mut self.profile_anchor)?!=anchor{return Err(Error::RecoveryRequired);}
+        self.journal.projected_resume(anchor,segment)?.ok_or(Error::RecoveryRequired)
     }
 
     /// Resolve a current selection from the actual published local and
@@ -617,7 +678,9 @@ impl<B: OsStore> Runtime<B> {
     {
         let request=&input.request;
         if let Some(link)=&request.existing_link{
-            if wire_v2::projection::mapping_digest(&link.protocol).map_err(|_|Error::RecoveryRequired)?!=link.mapping.native{
+            let (saved,_)=self.resume_metadata(session,&request.selection,&request.segment,clock).await?;
+            if saved.protocol!=link.protocol||saved.mapping!=link.mapping
+                ||wire_v2::projection::mapping_digest(&link.protocol).map_err(|_|Error::RecoveryRequired)?!=link.mapping.native{
                 return Err(Error::RecoveryRequired);
             }
         }
