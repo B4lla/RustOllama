@@ -119,6 +119,7 @@ pub struct ReviewFeed{
     session:SessionId,
     proof:[u8;32],
     slot:std::sync::Arc<std::sync::Mutex<FeedSlot>>,
+    disconnected_seen:bool,
 }
 /// Only a registered daemon owner may issue a feed bound to its own pin.
 pub(crate) fn review_feed(session:&SessionId,pin:&Pin,attempt:Option<AttemptId>)->Result<(ReviewPublisher,ReviewFeed),Error>{
@@ -127,7 +128,7 @@ pub(crate) fn review_feed(session:&SessionId,pin:&Pin,attempt:Option<AttemptId>)
         item:FeedItem::Empty,high_water:None,last_evidence:None,attempt,
     }));
     Ok((ReviewPublisher{session:session.clone(),pin:pin.clone(),slot:slot.clone()},
-        ReviewFeed{session:session.clone(),proof,slot}))
+        ReviewFeed{session:session.clone(),proof,slot,disconnected_seen:false}))
 }
 /// Read-only address for the trusted reviewer; not a native identity
 /// proof or permission to inspect any other session or process.
@@ -176,6 +177,7 @@ impl ReviewPublisher{
 }
 impl Observer for ReviewFeed{
     fn invalidated(&self)->bool{
+        if self.disconnected_seen{return false;}
         if std::sync::Arc::strong_count(&self.slot)==1{return true;}
         match self.slot.try_lock(){
             Ok(slot)=>matches!(&slot.item,FeedItem::Withdrawn),
@@ -188,12 +190,19 @@ impl Observer for ReviewFeed{
             ||request.pin.native_account_proof().map_err(|_|Error::Identity)?!=self.proof{
             return Err(Error::Identity);
         }
-        // Publisher dropped: its old sample is no longer authoritative.
-        if std::sync::Arc::strong_count(&self.slot)==1{return Err(Error::Withdrawn);}
-        let mut slot=self.slot.try_lock().map_err(|e|match e{
-            std::sync::TryLockError::WouldBlock=>Error::Unavailable,
-            std::sync::TryLockError::Poisoned(_)=>Error::Withdrawn,
-        })?;
+        // Invalidate once, then return ordinary absence. Loss of an
+        // optional observer must not prevent a later explicit native stop.
+        if self.disconnected_seen{return Err(Error::Unavailable);}
+        if std::sync::Arc::strong_count(&self.slot)==1{
+            self.disconnected_seen=true;return Err(Error::Withdrawn);
+        }
+        let mut slot=match self.slot.try_lock(){
+            Ok(slot)=>slot,
+            Err(std::sync::TryLockError::WouldBlock)=>return Err(Error::Unavailable),
+            Err(std::sync::TryLockError::Poisoned(_))=>{
+                self.disconnected_seen=true;return Err(Error::Withdrawn);
+            }
+        };
         let changed=slot.attempt.as_ref()!=request.attempt;
         slot.attempt=request.attempt.cloned();
         match std::mem::replace(&mut slot.item,FeedItem::Empty){
@@ -647,6 +656,8 @@ mod tests {
         drop(publisher);
         assert!(feed.invalidated());
         assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
+        assert!(!feed.invalidated());
+        assert!(matches!(feed.current(&req),Err(Error::Unavailable)));
     }
     #[test]
     fn observations_are_bounded_and_expire() {
