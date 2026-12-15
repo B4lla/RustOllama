@@ -224,7 +224,7 @@ impl Shell {
             if handled {cx.stop_propagation();cx.notify();}
             return;
         }
-        if let Some(token) = self.model.chat_token() {
+        if let Some(token) = self.model.transcript_token() {
             let handled = match key {
                 Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
                     .is_some_and(|text| self.model.chat_key(token,Key::Paste(&text))),
@@ -759,10 +759,10 @@ impl Render for Shell {
             }
             for spec in self.model.review_copy_controls(){chat_toolbar=chat_toolbar.child(review_copy_control(spec,locale,palette,cx));}
             chat_toolbar = chat_toolbar.child(self.model.chat_status()).child(self.model.chat_review_status()).child(self.model.chat_selection_status());
-            if self.model.chat_token().is_some() {
+            if self.model.transcript_token().is_some() {
                 chat_toolbar = chat_toolbar.child(div().id("chat-search").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
-                    .child(locale.text(Text::ChatSearchHint)).child(format!("{}│",self.model.chat_draft()))
+                    .child(self.model.chat_search_hint()).child(format!("{}│",self.model.chat_draft()))
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_| window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }

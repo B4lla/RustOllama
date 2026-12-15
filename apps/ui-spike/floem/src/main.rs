@@ -745,7 +745,7 @@ fn editor_event_inner(event:&Event,ui:ReadUi,composer:bool,history_title:bool)->
         }
         return if handled {EventPropagation::Stop}else{EventPropagation::Continue};
     }
-    if let Some(token) = model.with(|m| m.chat_token()) {
+    if let Some(token) = model.with(|m| m.transcript_token()) {
         let mut handled = false;
         match key {
             EditorKey::PasteRequest => {
@@ -929,12 +929,12 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         label(move ||model.with(Model::diff_status)),
     )).style(move |s|if model.with(|m|m.display().panel==Panel::Changes && !m.git_capture_active()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let chat_search = v_stack((
-        label(move || model.with(|m| m.text(Text::ChatSearchHint))),
+        label(move || model.with(Model::chat_search_hint)),
         label(move || model.with(|m| format!("{}│",m.chat_draft()))),
     )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui,false))
         .style(move |s| {
             let p = model.with(|m| m.palette());
-            if model.with(|m| m.chat_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
+            if model.with(|m| m.transcript_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
             else { s.hide() }
         });
     let chat_toolbar=v_stack((

@@ -172,25 +172,32 @@ impl Model {
     }
     pub fn chat_scope(&self) -> ChatScope { self.chat_scope }
     pub fn chat_draft(&self) -> &str { &self.chat_draft }
+    pub fn chat_search_hint(&self)->&'static str{
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            return if self.locale()==Locale::Es{"Buscar en la página real actual · Intro"}else{"Search current live page · Enter"};
+        }
+        self.text(Text::ChatSearchHint)
+    }
     pub fn chat_review_status(&self) -> String {
         if matches!(self.history_pending, Some(HistoryKey::Chat(..))) { return self.text(Text::HistorySearching).into(); }
         if self.chat_review_failed { return self.text(Text::ChatSearchFailed).into(); }
         self.chat_review.as_ref().map_or_else(String::new,|r| r.status(self.locale()))
     }
     pub fn chat_match_marker(&self, index: usize) -> &'static str {
-        if self.chat_token().is_none() { return ""; }
+        if self.transcript_token().is_none() { return ""; }
         self.chat_review.as_ref().map_or("",|r| {
             if r.current()==Some(index) { "▸ " }
             else if r.ids.binary_search(&index).is_ok() { "• " } else { "" }
         })
     }
     pub fn chat_focus_row(&self) -> Option<usize> {
-        self.chat_token()?;
+        self.transcript_token()?;
         let id = self.chat_review.as_ref()?.current()?;
-        self.display.rows.iter().position(|row| row.index==id)
+        self.presentation_display().rows.iter().position(|row| row.index==id)
     }
     pub fn chat_review_action(&self, command: ChatCommand) -> Option<Action> {
-        let token = self.chat_token()?;
+        let token = self.transcript_token()?;
         let enabled = match command {
             ChatCommand::Scope(scope) => scope != self.chat_scope,
             ChatCommand::Clear => self.chat_review.is_some() || self.chat_review_failed ||
@@ -214,15 +221,17 @@ impl Model {
             ChatCommand::Clear => self.clear_chat_review(),
             ChatCommand::Step { forward,.. } => {
                 if let Some(id) = self.chat_review.as_mut().and_then(|r| r.step(forward)) {
-                    let start = id/PAGE_SIZE*PAGE_SIZE;
-                    if start != self.display.start { self.update_display(Panel::Chat,start,false); }
+                    if self.chat_token().is_some(){
+                        let start = id/PAGE_SIZE*PAGE_SIZE;
+                        if start != self.display.start { self.update_display(Panel::Chat,start,false); }
+                    }
                 }
             }
         }
         true
     }
     pub fn chat_key(&mut self, token: ChatToken, key: Key<'_>) -> bool {
-        if self.chat_token() != Some(token) { return false; }
+        if self.transcript_token() != Some(token) { return false; }
         match key {
             Key::Insert(value) | Key::Paste(value) => {
                 if value.chars().any(char::is_control) || self.chat_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
@@ -243,6 +252,14 @@ impl Model {
                     self.chat_review_failed = true; return true;
                 };
                 self.chat_review_generation = generation;
+                #[cfg(all(target_os="linux",feature="history-ipc"))]
+                if self.service_review.history_selected_chat().is_some(){
+                    // A live page is already bounded to four verified messages.
+                    // Search exact original bytes, not source-only previews.
+                    let result=self.service_review.history_search(token,&self.chat_draft,self.chat_scope,generation);
+                    match result{Ok(review)=>self.chat_review=Some(review),Err(_)=>self.chat_review_failed=true}
+                    return true;
+                }
                 let Some(index) = self.chat.as_ref().cloned() else { return false; };
                 if self.background_reads {
                     let key = HistoryKey::Chat(token, generation);

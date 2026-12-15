@@ -802,6 +802,11 @@ impl View{
         self.current_history_snapshot()?.selected_jsonl(selection)
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_search(&self,token:crate::ChatToken,query:&str,scope:crate::ChatScope,generation:u64)->io::Result<crate::chat_review::ChatReview>{
+        if self.history_transcript_token()!=Some(token){return Err(io::Error::other("stale transcript"));}
+        self.current_history_snapshot().ok_or_else(||io::Error::other("no accepted transcript"))?.search(query,scope,generation)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn restore_history_saved_revision(&mut self,generation:u64,revision:Option<u64>){

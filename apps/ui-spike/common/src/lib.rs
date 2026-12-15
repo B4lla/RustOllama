@@ -839,7 +839,7 @@ impl Model {
         let changed=self.dispatch_inner(action);
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if live_before.is_some()&&live_before!=self.transcript_token(){
-            self.chat_selection.reset();self.chat_reuse_review=None;
+            self.chat_selection.reset();self.chat_reuse_review=None;self.clear_chat_review();
         }
         if changed{self.observe_failed_pages(before);}
         changed

@@ -261,6 +261,10 @@ impl Snapshot{
         if row.index!=index||row.chat.as_ref()?.source!=expected{return None;}
         Some(self.reply.entries.get(index)?.body.clone())
     }
+    pub(crate) fn search(&self,query:&str,scope:crate::ChatScope,generation:u64)->io::Result<crate::chat_review::ChatReview>{
+        let rows=self.reply.entries.iter().enumerate().map(|(i,m)|(i,if m.role=="user"{crate::ChatRole::User}else{crate::ChatRole::Assistant},m.body.as_str()));
+        crate::chat_review::ChatReview::scan_visible(rows,query,scope,generation)
+    }
     pub(crate) fn selected_jsonl(&self,selection:&crate::chat_review::ChatSelection)->Option<String>{
         if selection.count()==0||selection.count()>self.reply.entries.len(){return None;}
         let mut out=String::new();let mut count=0;
@@ -429,6 +433,11 @@ mod tests{
         assert_eq!(records.len(),3);
         assert_eq!(records[1]["conversation_id"],"a");assert_eq!(records[1]["sequence"],100);
         assert_eq!(records[1]["id"],"second");assert_eq!(records[1]["text"],"é".repeat(4096));
+        // Match beyond the bounded preview, but only within this accepted page.
+        assert_eq!(page.search(&"é".repeat(32),crate::ChatScope::User,1).expect("search").ids,vec![1]);
+        assert_eq!(page.search("Hello",crate::ChatScope::Assistant,2).expect("search").ids,vec![0]);
+        assert!(page.search("Hello",crate::ChatScope::User,3).expect("search").ids.is_empty());
+        assert!(page.search("",crate::ChatScope::All,4).is_err());
         let safe=page.display().rows[2].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
         assert!(!safe.contains('\u{1b}'));assert_eq!(page.copy_original(2,safe).as_deref(),Some("a\u{1b}b"));
     }

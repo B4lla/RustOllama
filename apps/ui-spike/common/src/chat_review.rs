@@ -90,6 +90,14 @@ pub(crate) struct ChatReview {
     total: usize,
 }
 impl ChatReview {
+    pub(crate) fn scan_visible<'a>(rows:impl IntoIterator<Item=(usize,ChatRole,&'a str)>,query:&str,scope:ChatScope,generation:u64)->io::Result<Self>{
+        if query.len()>MAX_QUERY_BYTES||query.chars().any(char::is_control)||(query.is_empty()&&scope==ChatScope::All){return Err(crate::invalid("invalid chat search"));}
+        let mut result=Self{generation,selected:0,ids:Vec::new(),total:0};
+        for (index,role,body) in rows{
+            if scope.accepts(role)&&body.contains(query){result.total+=1;if result.ids.len()<MAX_MATCHES{result.ids.push(index);}}
+        }
+        Ok(result)
+    }
     pub fn scan(index: &ChatIndex, query: &str, scope: ChatScope, generation: u64) -> io::Result<Self> {
         Self::scan_cancel(index, query, scope, generation, None)
     }
