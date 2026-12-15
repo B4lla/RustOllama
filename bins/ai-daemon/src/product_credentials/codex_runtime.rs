@@ -723,6 +723,93 @@ impl<'a> ProductRuntime<'a> {
         active.expected.runtime_generation = active.run.segment().generation;
         Ok(())
     }
+    /// Offer compaction on the exact retained worker. No F01 run is
+    /// created until an independently reviewed maintenance intent is consumed.
+    pub async fn offer_maintenance<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &wire_v2::Decoder, maintenance: ai_domain::RunId, correlation: ai_domain::CorrelationId,
+    ) -> Result<(), HostError> {
+        if !Arc::ptr_eq(&self.instance,&active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let mut nonce=[0u8;32];
+        getrandom::fill(&mut nonce).map_err(|_|provider::Error::Binding)?;
+        self.hosted.enter_deferred_maintenance(&self.instance,maintenance,correlation,
+            &mut active.run,decoder,nonce,clock).await?;
+        if let Err(e)=active.gate(owner).await {
+            self.hosted.seal();
+            let _=owner.suspend().await;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    /// Withdraw or expire only an unadmitted proposal. The previous run
+    /// and retained native checkpoint stay unchanged.
+    pub async fn discard_maintenance<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &wire_v2::Decoder,
+    ) -> Result<(), HostError> {
+        if !Arc::ptr_eq(&self.instance,&active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        self.hosted.discard_deferred_maintenance(&self.instance,&mut active.run,decoder,clock).await?;
+        if let Err(e)=active.gate(owner).await {
+            self.hosted.seal();
+            let _=owner.suspend().await;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    /// Consume the reviewed proposal, commit a separate canonical
+    /// maintenance receipt and synchronize the retained successor binding.
+    /// No implicit prompt, fabricated occupancy or automatic new turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_maintenance<A>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &wire_v2::Decoder, compact_gate: &mut pg::compaction::Gate,
+        access: pg::lifecycle::AccessReview, resume: pg::lifecycle::sessions::ResumeReview,
+        timeout_ms: u64, terminal: &mut Terminal,
+        review: impl FnOnce(&process::reuse::Retention,&pg::lifecycle::Lease)
+            -> Result<(process::reuse::Review,pg::compaction::Live,pg::compaction::Review),process::Error>,
+    ) -> Result<Option<provider::CompactResult>, HostError>
+    where A: wire_v2::journal_host::Authority + process::compact::Host {
+        if !Arc::ptr_eq(&self.instance,&active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let key=active.run.segment().thread.binding().selection().account.clone();
+        let physical=&active.physical;
+        let instance=&self.instance;
+        let inventory=&self.inventory;
+        // Deferred admission derives the actual sequence transactionally.
+        // Zero cannot authorize the legacy preadmitted-run path.
+        let result=self.hosted.drive_maintenance_terminal_guarded(instance,&mut active.run,
+            decoder,compact_gate,access,resume,0,timeout_ms,terminal,clock,
+            async || {
+                physical.check().map_err(|_|provider::Error::Binding)?;
+                owner.native_gate(instance,&key).await?;
+                let _=inventory.serve_once(owner).await;
+                Ok(())
+            },review).await;
+        let maintained=owner.maintain_once().await.map_err(|_|HostError::from(provider::Error::Binding))
+            .and_then(|_|active.physical.check().map_err(|_|HostError::from(provider::Error::Binding)));
+        match (result,maintained) {
+            (Ok(result),Ok(())) => {
+                if result.is_some() {
+                    active.expected.run=active.run.lease().run.clone();
+                    active.expected.runtime_generation=active.run.segment().generation;
+                }
+                Ok(result)
+            }
+            (Err(e),_)|(_,Err(e)) => {
+                self.hosted.seal();
+                let _=owner.suspend().await;
+                Err(e)
+            }
+        }
+    }
     /// Continue on the same retained process and same native thread.
     /// F01 creates exactly one successor, not a replay of the old run.
     #[allow(clippy::too_many_arguments)]
