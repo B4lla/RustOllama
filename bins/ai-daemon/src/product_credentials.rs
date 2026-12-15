@@ -375,6 +375,57 @@ impl ProductCredentials {
         }
     }
 
+    /// Review one explicitly selected Codex account using its anchored
+    /// registration and a fresh independent native observation. The return
+    /// value is not a reusable grant; every later effect must revalidate.
+    pub async fn review_codex_selection<V: crate::native_registration::SelectionSource>(
+        &mut self,
+        journal: &ai_provider_gateway::codex::profile_journal::Journal,
+        store: &mut impl ai_provider_gateway::codex::profile_journal::AnchorStore,
+        key: &ai_provider_gateway::AccountKey,
+        scope: &ai_provider_gateway::Scope,
+        epoch: &ProviderAccountKey,
+        source: &mut V,
+        confirmed: bool,
+    ) -> Result<ai_provider_gateway::codex::profile_journal::SelectionReview, crate::provider_auth_launcher::Error> {
+        use crate::{canonical_auth, native_registration::Registry, provider_auth_launcher::Error as LaunchError};
+        if !confirmed || key.account.as_str() != epoch.id.as_str() {
+            return Err(LaunchError::Denied);
+        }
+        let (instance, broker) = self.ready_parts().map_err(|_| LaunchError::Denied)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker)?;
+        let result = async {
+            let registry = Registry::open(instance.as_ref()).await.map_err(LaunchError::Registry)?;
+            canonical_auth::scope(instance.as_ref(), key, scope).await.map_err(LaunchError::Authority)?;
+            let before = SystemClock.now_ms().map_err(LaunchError::Broker)?;
+            canonical_auth::check_native_broker(broker, key, before).await.map_err(LaunchError::Authority)?;
+            let observed = SystemClock.now_ms().map_err(LaunchError::Broker)?;
+            if observed < before { return Err(LaunchError::Denied); }
+            let review = source.review(key, scope, observed).map_err(LaunchError::Registry)?;
+            let now = SystemClock.now_ms().map_err(LaunchError::Broker)?;
+            if now < observed || review.observed_ms < observed || review.observed_ms > now
+                || &review.snapshot.key != key || &review.scope != scope || now >= review.expires_ms
+            {
+                return Err(LaunchError::Denied);
+            }
+            canonical_auth::check_native_broker(broker, key, now).await.map_err(LaunchError::Authority)?;
+            let after = SystemClock.now_ms().map_err(LaunchError::Broker)?;
+            if after < now || after >= review.expires_ms { return Err(LaunchError::Denied); }
+            registry.review_existing(journal, store, &review, epoch, after)
+                .await.map_err(LaunchError::Registry)?;
+            let end = SystemClock.now_ms().map_err(LaunchError::Broker)?;
+            if end < after || end >= review.expires_ms || end >= review.snapshot.valid_until_ms {
+                return Err(LaunchError::Denied);
+            }
+            Ok(review)
+        }.await;
+        let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(LaunchError::Broker);
+        match (result, maintained) {
+            (Ok(review), Ok(())) => Ok(review),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
     /// Restore a saved native checkpoint only for the exact live account
     /// and retained broker. No new native process or session is started.
     pub async fn reconnect_codex(
@@ -398,10 +449,25 @@ impl ProductCredentials {
         if now < before || now >= selection.expires_ms {
             return Err(AuthError::Mismatch);
         }
-        let result = canonical_auth::reconnect_codex(
-            instance.as_ref(), journal, store, selection, review, revision,
-            checkpoint, segment, pool, book, now,
-        ).await;
+        let result = async {
+            let registry = crate::native_registration::Registry::open(instance.as_ref())
+                .await.map_err(|_| AuthError::Mismatch)?;
+            registry.review_existing(journal, store, selection, review.account, now)
+                .await.map_err(|_| AuthError::Mismatch)?;
+            let fresh = SystemClock.now_ms().map_err(AuthError::Broker)?;
+            if fresh < now || fresh >= selection.expires_ms {
+                return Err(AuthError::Mismatch);
+            }
+            canonical_auth::check_native_broker(broker, &selection.snapshot.key, fresh).await?;
+            let at = SystemClock.now_ms().map_err(AuthError::Broker)?;
+            if at < fresh || at >= selection.expires_ms {
+                return Err(AuthError::Mismatch);
+            }
+            canonical_auth::reconnect_codex(
+                instance.as_ref(), journal, store, selection, review, revision,
+                checkpoint, segment, pool, book, at,
+            ).await
+        }.await;
         let maintained = broker.maintain_once(&SystemClock, 0).await.map_err(AuthError::Broker);
         result.and(maintained)
     }
