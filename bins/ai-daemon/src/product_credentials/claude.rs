@@ -89,7 +89,7 @@ pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>
             let result=owner.diagnose_external_claude(account,executable,workspace,hash,terminal)
                 .await.map_err(|_|denied())?;
             if result.broker_fault.is_some()||result.suspension_fault.is_some(){return Err(denied());}
-            let report=result.report.map_err(|_|denied())?;
+            let report=result.current(account,workspace,hash).ok_or_else(denied)?;
             println!("account={} reported_login={:?} reported_plan={:?} identity_present={} expiry_present={} authorization=unverified external_fence=true process_tree_release=unverified",
                 account.escape_default(),report.login,report.plan,report.identity_present,report.expiry_present);
         }
@@ -183,9 +183,10 @@ pub struct ExternalClaudeEnd{
 }
 #[derive(Debug)]
 pub struct ExternalClaudeDiagnostic{
-    pub account:String,
-    pub executable_sha256:String,
-    pub report:Result<ai_provider_gateway::claude::manual::native::status::Report,external::RunError>,
+    account:String,
+    executable_sha256:String,
+    workspace:std::path::PathBuf,
+    report:Result<ai_provider_gateway::claude::manual::native::status::Report,external::RunError>,
     pub broker_fault:Option<Error>,
     pub suspension_fault:Option<Error>,
     sampled:std::time::Instant,
@@ -193,14 +194,15 @@ pub struct ExternalClaudeDiagnostic{
 impl ExternalClaudeDiagnostic{
     /// Redacted diagnostics are valid only for the exact selection and a
     /// short local lifetime. Never convert this into native authorization.
-    pub fn current(&self,account:&str,hash:&str)
+    pub fn current(&self,account:&str,workspace:&std::path::Path,hash:&str)
         ->Option<ai_provider_gateway::claude::manual::native::status::Report>{
-        if self.account!=account||self.executable_sha256!=hash||self.broker_fault.is_some()
+        if self.account!=account||self.workspace!=workspace||self.executable_sha256!=hash||self.broker_fault.is_some()
             ||self.suspension_fault.is_some()||self.sampled.elapsed()>=std::time::Duration::from_secs(30){
             return None;
         }
         self.report.as_ref().ok().copied()
     }
+    pub fn fault(&self)->Option<&external::RunError>{self.report.as_ref().err()}
 }
 #[derive(Debug)]
 pub enum ExternalClaudeError{
@@ -323,7 +325,7 @@ impl SharedProductCredentials{
         let broker_fault=self.maintain_once().await.err();
         let suspension_fault=if broker_fault.is_some(){self.suspend().await.err()}else{None};
         Ok(ExternalClaudeDiagnostic{account:account.into(),executable_sha256:confirmed_hash.into(),
-            report,broker_fault,suspension_fault,sampled})
+            workspace:workspace.to_owned(),report,broker_fault,suspension_fault,sampled})
     }
     /// Inspect the exact existing external fence after the child returns
     /// or the product restarts. A token is not physical release evidence.
@@ -638,6 +640,22 @@ mod tests{
         let diagnose:Vec<OsString>=["diagnose","account","/bin/claude","/workspace",hash.as_str()]
             .into_iter().map(OsString::from).collect();
         assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{..})));
+    }
+    #[test]
+    fn native_diagnostic_is_redacted_and_selection_bound(){
+        use ai_provider_gateway::claude::manual::native::status::{Login,Plan,Report};
+        use std::{path::Path,time::{Duration,Instant}};
+        let workspace=Path::new("/workspace");
+        let report=Report{login:Login::ReportedClaudeAi,plan:Plan::Max,identity_present:true,expiry_present:false};
+        let mut sample=ExternalClaudeDiagnostic{account:"one".into(),executable_sha256:"hash".into(),
+            workspace:workspace.into(),report:Ok(report),broker_fault:None,suspension_fault:None,
+            sampled:Instant::now()};
+        assert_eq!(sample.current("one",workspace,"hash"),Some(report));
+        assert!(sample.current("two",workspace,"hash").is_none());
+        assert!(sample.current("one",Path::new("/other"),"hash").is_none());
+        assert!(sample.current("one",workspace,"different").is_none());
+        sample.sampled=Instant::now()-Duration::from_secs(31);
+        assert!(sample.current("one",workspace,"hash").is_none());
     }
     #[test]
     fn switching_requires_clean_explicit_release(){
