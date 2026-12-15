@@ -65,6 +65,8 @@ pub struct Prepared {
     deadline_ms: u64,
     max_tokens: u64,
     max_result_bytes: u64,
+    host_observed_ms: u64,
+    host_valid_until_ms: u64,
 }
 impl Prepared {
     pub fn surface(&self) -> Surface {
@@ -90,6 +92,34 @@ impl Prepared {
     }
     pub fn max_result_bytes(&self) -> u64 {
         self.max_result_bytes
+    }
+
+    /// The official supervisor must still attest the exact launched session.
+    /// No new request, account, profile generation or expiry can be installed
+    /// into a running operation. A shorter proof that cannot cover the
+    /// already armed physical deadline requires stop/reconciliation.
+    pub(super) fn revalidate_host(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        host: &HostObservation,
+        flight_deadline: u64,
+    ) -> Result<(), Error> {
+        check_host(now, d, live, host, self.surface, self.request_sha256)?;
+        if host.session != self.session
+            || host.observed_ms < self.host_observed_ms
+            || (host.observed_ms == self.host_observed_ms
+                && host.valid_until_ms > self.host_valid_until_ms)
+            || host.valid_until_ms < flight_deadline
+            || flight_deadline > self.deadline_ms
+            || now >= flight_deadline
+        {
+            return Err(Error::UntrustedHost);
+        }
+        self.host_observed_ms = host.observed_ms;
+        self.host_valid_until_ms = host.valid_until_ms;
+        Ok(())
     }
 }
 
@@ -127,12 +157,39 @@ pub(super) fn prepare(
     let Operation::Native(op) = &d.access().operation else {
         return Err(Error::Unsupported);
     };
-    let provider = live.provider.as_ref().ok_or(Error::Budget)?;
     let credential = &d.access().credential;
     if request.is_empty() || request.len() > MAX_REQUEST_BYTES {
         return Err(Error::InvalidPayload);
     }
     let digest: Hash = Sha256::digest(request).into();
+    check_host(now, d, live, host, adapter_surface, digest)?;
+    Ok(Prepared {
+        surface: host.surface,
+        account: credential.account.clone(),
+        thread: op.thread.clone(),
+        session: host.session,
+        request_sha256: digest,
+        deadline_ms: d.deadline_ms().min(host.valid_until_ms),
+        max_tokens: op.max_tokens,
+        max_result_bytes: d.access().limits.max_result_bytes,
+        host_observed_ms: host.observed_ms,
+        host_valid_until_ms: host.valid_until_ms,
+    })
+}
+
+fn check_host(
+    now: u64,
+    d: &Dispatch,
+    live: &Live,
+    host: &HostObservation,
+    adapter_surface: Surface,
+    digest: Hash,
+) -> Result<(), Error> {
+    let Operation::Native(op) = &d.access().operation else {
+        return Err(Error::Unsupported);
+    };
+    let provider = live.provider.as_ref().ok_or(Error::Budget)?;
+    let credential = &d.access().credential;
     if digest != op.request_sha256 || host.request_sha256 != digest {
         return Err(Error::InvalidPayload);
     }
@@ -169,16 +226,7 @@ pub(super) fn prepare(
     {
         return Err(Error::UntrustedHost);
     }
-    Ok(Prepared {
-        surface: host.surface,
-        account: credential.account.clone(),
-        thread: op.thread.clone(),
-        session: host.session,
-        request_sha256: digest,
-        deadline_ms: d.deadline_ms().min(host.valid_until_ms),
-        max_tokens: op.max_tokens,
-        max_result_bytes: d.access().limits.max_result_bytes,
-    })
+    Ok(())
 }
 
 impl Terminal {

@@ -4403,6 +4403,62 @@ mod durable_vault_tests {
     }
 
     #[tokio::test]
+    async fn registered_native_checkpoint_fences_changed_session_or_account() {
+        use c::host::RegisteredRun;
+        for change in 0..6 {
+            let p = pool().await;
+            let anchor = AnchorFixture::default();
+            let mut h = anchored_service(&p, &anchor, Store::default()).await;
+            let (mut a, mut l) = native(p::Billing::Subscription);
+            a.job.deadline_ms = 20_000;
+            a.limits.effect_ms = 10_000;
+            l.access = a.clone();
+            l.valid_until_ms = 20_000;
+            let mut host = native_host(&a);
+            host.valid_until_ms = 20_000;
+            let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+            let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+            let shared = h.shared();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let mut run = RegisteredRun::start_native(
+                shared.clone(), &HostClock(3), g, a.node, &l, b"fixture prompt", &host,
+                RegisteredNativeFixture { inner: NativeLaunch::default(), signal: None,
+                    sender, terminal: None },
+            ).await.unwrap();
+            let deadline = run.deadline_ms();
+            run.review_native_checkpoint(&HostClock(4), &l, &host).await.unwrap();
+            assert!(!*receiver.borrow());
+            assert_eq!(deadline, run.deadline_ms());
+            if change == 5 {
+                // Force the checkpoint to await the service lock; dropping
+                // its future must signal the exact physical supervisor.
+                let locked = shared.lock().await;
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(1),
+                    run.review_native_checkpoint(&HostClock(5), &l, &host))
+                    .await.is_err());
+                assert!(*receiver.borrow());
+                assert!(locked.dispatch_held());
+                drop(locked);
+                assert!(run.collect().await.is_err());
+                continue;
+            }
+            let mut changed = host.clone();
+            match change {
+                0 => changed.session = [99; 32],
+                1 => changed.credential_generation += 1,
+                2 => changed.surface = c::native_adapter::Surface::ClaudeSubscription,
+                3 => changed.valid_until_ms = 5,
+                _ => changed.no_api_fallback = false,
+            }
+            assert!(run.review_native_checkpoint(&HostClock(5), &l, &changed).await.is_err());
+            assert!(*receiver.borrow());
+            assert!(shared.lock().await.dispatch_held());
+            assert!(run.review_native_checkpoint(&HostClock(6), &l, &host).await.is_err());
+            assert!(run.collect().await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn split_native_interrupt_signals_immediately_and_rejects_late_result() {
         let p = pool().await;
         let anchor = AnchorFixture::default();

@@ -180,6 +180,60 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 
     pub fn deadline_ms(&self) -> u64 { self.ticket.deadline_ms() }
 
+    /// Used by the principal-owned native driver before further provider
+    /// I/O and periodically while waiting for an official terminal event.
+    /// The observations must come from the trusted registry and actual
+    /// supervisor, never from chat IPC. Failure is sticky: even a later
+    /// terminal cannot be published through this run.
+    pub async fn review_native_checkpoint(
+        &mut self,
+        clock: &impl Clock,
+        live: &Live,
+        host: &native_adapter::HostObservation,
+    ) -> Result<(), Error> {
+        if self.collection_failed || self.terminal.is_some()
+            || self.ticket.kind() != supervised::Kind::Native
+        {
+            return Err(Error::Recovery);
+        }
+        // A cancelled review must not permit later writes or leave the
+        // physical supervisor running just because this future was dropped.
+        self.collection_failed = true;
+        let mut checkpoint_stop = StopOnDrop(self.stop.0.clone());
+        let result = {
+            let mut authority = self.service.lock().await;
+            async {
+                let before = Self::sample(&mut authority, clock)?;
+                authority.verify().await?;
+                let now = Self::sample(&mut authority, clock)?;
+                if now < before {
+                    authority.fail_closed();
+                    return Err(Error::Clock);
+                }
+                authority.admit(now, self.dispatch.access())?;
+                authority.broker.review_native_flight(
+                    now, &self.dispatch, live, &self.ticket, host)?;
+                Ok::<(), Error>(())
+            }.await
+        };
+        if result.is_err() {
+            drop(checkpoint_stop);
+            let mut authority = self.service.lock().await;
+            match Self::sample(&mut authority, clock) {
+                Ok(now) => {
+                    if authority.interrupt(now, &self.dispatch.grant()).await.is_err() {
+                        authority.fail_closed();
+                    }
+                }
+                Err(_) => authority.fail_closed(),
+            }
+        } else {
+            checkpoint_stop.0 = None;
+            self.collection_failed = false;
+        }
+        result
+    }
+
     pub async fn collect(&mut self) -> Result<(), Error> {
         if self.collection_failed || self.terminal.is_some() {
             return Err(Error::Recovery);

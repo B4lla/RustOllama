@@ -1092,6 +1092,47 @@ impl DurableBroker {
         )
     }
 
+    /// Review the exact native flight while it owns the durable hold. Do
+    /// not renew its physical deadline, change credentials or accept a
+    /// different session. Rejection fences the existing grant and signals
+    /// the supervisor; the hold is never released by this operation.
+    pub(crate) fn review_native_flight(
+        &mut self,
+        now: u64,
+        d: &Dispatch,
+        live: &Live,
+        ticket: &super::supervised::Ticket,
+        host: &super::native_adapter::HostObservation,
+    ) -> Result<(), JournalError> {
+        use super::supervised::{Expected, Kind};
+        self.same_live(&d.grant())?;
+        let checked = (|| {
+            self.revalidate(now, d, live)?;
+            let flight = self.flight.as_mut().ok_or(JournalError::Recovery)?;
+            if ticket.kind() != Kind::Native
+                || ticket.grant != d.grant()
+                || flight.grant != ticket.grant
+                || flight.handle != ticket.handle
+                || flight.deadline_ms != ticket.deadline_ms()
+                || now >= flight.deadline_ms
+                || flight.stop.expired()
+            {
+                return Err(JournalError::Broker(Error::Evidence));
+            }
+            let Expected::Native(prepared) = &mut flight.expected else {
+                return Err(JournalError::Broker(Error::Evidence));
+            };
+            prepared.revalidate_host(now, d, live, host, flight.deadline_ms)
+                .map_err(|_| JournalError::Broker(Error::Denied))
+        })();
+        if checked.is_err() {
+            let interrupted = self.broker.interrupt(now, &d.grant());
+            self.signal_stops();
+            interrupted?;
+        }
+        checked
+    }
+
     /// The supervisor reports a typed terminal event. Correlation failure,
     /// revocation, expired deadline, missing cleanup, or unknown usage never
     /// releases the hold and never creates a completion receipt.
