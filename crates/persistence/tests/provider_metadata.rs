@@ -1123,6 +1123,17 @@ async fn latest_provider_catalog_filters_after_resolving_epoch_and_pages() -> Te
     assert_eq!(next.records[0].key, retired);
     assert_eq!(next.records[0].revoked_ms, Some(109));
     assert!(next.next.is_none());
+    let all = db.list_current_provider_accounts(UID, None, None, 10).await?;
+    assert_eq!(all.records.len(), 3);
+    assert_eq!(all.records[0].key, newest);
+    assert_eq!(all.records[1].key, retired);
+    assert_eq!(all.records[2].key.id, "c");
+    assert_eq!(all.records[2].key.epoch, 2);
+    assert_ne!(all.records[2].provider, ProviderKind::Claude);
+    assert!(all.next.is_none());
+    let tail = db.list_current_provider_accounts(UID, None, Some("a"), 1).await?;
+    assert_eq!(tail.records[0].key, retired);
+    assert!(tail.next.is_some());
     assert!(
         db.list_latest_provider_accounts(UID, ProviderKind::Claude, None, 0)
             .await

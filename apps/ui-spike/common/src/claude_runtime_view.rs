@@ -37,7 +37,7 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant)>,uncertain_stop:bool}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant)>,uncertain_stop:bool,inflight_stop:bool}
 pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant)>}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>,intent:bool}
 /// A one-shot UI wake, fenced by the same generation as its observation.
@@ -137,6 +137,7 @@ impl View{
     pub fn configured(&self)->bool{self.selection.is_some()}
     /// Retire in-flight results and timer callbacks without changing selection.
     pub fn suspend(&mut self){
+        self.uncertain_stop|=self.inflight_stop;self.inflight_stop=false;
         self.snapshot=None;self.catalog=None;self.cursors.clear();self.catalog_focus=0;self.busy=false;self.failed=false;self.wake=None;self.stop=None;
         self.generation=self.generation.saturating_add(1);
     }
@@ -168,7 +169,7 @@ impl View{
     }
     fn activate(&mut self,index:usize,selection:Selection)->bool{
         if index==self.active||self.selection_revision==u64::MAX||self.generation==u64::MAX{return false;}
-        self.suspend();self.active=index;self.selection=Some(selection);self.uncertain_stop=false;
+        self.suspend();self.active=index;self.selection=Some(selection);
         self.selection_revision+=1;true
     }
     fn current_catalog(&self)->Option<&wire::CatalogReply>{
@@ -255,11 +256,12 @@ impl View{
         let selection=self.selection.clone()?;
         self.generation=self.generation.checked_add(1)?;
         self.busy=true;self.failed=false;self.wake=None;self.snapshot=None;self.catalog=None;
-        Some(Request{generation:self.generation,selection,after:self.cursors.last().cloned(),stop:self.stop.take()})
+        let stop=self.stop.take();self.inflight_stop=stop.is_some();
+        Some(Request{generation:self.generation,selection,after:self.cursors.last().cloned(),stop})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
-        self.busy=false;
+        self.busy=false;self.inflight_stop=false;
         self.catalog=None;
         match c.result{
             Ok((v,deadline)) if Instant::now()<deadline
@@ -274,7 +276,7 @@ impl View{
         }
         true
     }
-    pub fn start_failed(&mut self,generation:u64){if self.busy&&generation==self.generation{self.snapshot=None;self.busy=false;self.failed=true;}}
+    pub fn start_failed(&mut self,generation:u64){if self.busy&&generation==self.generation{self.snapshot=None;self.busy=false;self.failed=true;self.inflight_stop=false;}}
     pub fn ready(&self)->bool{self.configured()&&!self.busy&&self.generation<u64::MAX}
     pub fn arm(&mut self)->Option<Wake>{
         if !self.ready()||self.wake.is_some(){return None;}
@@ -377,7 +379,7 @@ mod tests{
         let page=wire::CatalogReply{session:"s".into(),account:"a".into(),
             accounts:vec![wire::CatalogAccount{account:"b".into(),epoch:1,subscription:true,revoked:false}],
             next:Some("b".into()),..Default::default()};
-        assert!(v.complete(Completion{generation,result:Ok((status.clone(),deadline)),catalog:Some((page.clone(),deadline))}));
+        assert!(v.complete(Completion{generation,result:Ok((status.clone(),deadline)),catalog:Some((page.clone(),deadline)),intent:false}));
         assert!(!v.catalog_page(generation+1,true));
         assert!(v.catalog_page(generation,true));
         let Some(next)=v.begin()else{panic!("next");};

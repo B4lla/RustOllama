@@ -10,6 +10,7 @@ pub enum Operation {
     Unknown = 0,
     Status = 1,
     Accounts = 2,
+    CurrentAccounts = 3,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -72,6 +73,7 @@ pub fn validate_request(r: &Request) -> Result<Operation, ControlError> {
     match op {
         Operation::Status if empty => Ok(op),
         Operation::Accounts if empty || (valid_id(&r.after_id) && r.after_epoch > 0) => Ok(op),
+        Operation::CurrentAccounts if empty || (valid_id(&r.after_id) && r.after_epoch == 0) => Ok(op),
         _ => Err(ControlError::Invalid),
     }
 }
@@ -93,7 +95,7 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
     for a in &r.accounts {
         if !valid_id(&a.id)
             || a.epoch == 0
-            || (a.id.as_str(), a.epoch) <= previous
+            || if op == Operation::CurrentAccounts { a.id.as_str() <= previous.0 } else { (a.id.as_str(), a.epoch) <= previous }
             || !matches!(a.provider.as_str(), "codex" | "claude" | "local" | "other")
             || !matches!(a.billing.as_str(), "subscription" | "local" | "api")
             || a.revoked_ms.is_some_and(|at| at < a.bound_ms)
@@ -107,6 +109,15 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_catalogue_rejects_repeated_ids_even_with_new_epoch() {
+        let q = Request {version:VERSION,sequence:1,operation:Operation::CurrentAccounts as i32,..Default::default()};
+        let row=Account{id:"a".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:10,revoked_ms:None};
+        let mut r=Reply{version:VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![row.clone()],more:false};
+        assert!(validate_reply(&q,&r).is_ok());
+        r.accounts.push(Account{epoch:3,..row});
+        assert!(validate_reply(&q,&r).is_err());
+    }
     #[test]
     fn refuses_uncorrelated_or_nonmonotonic_pages() {
         let q = Request {

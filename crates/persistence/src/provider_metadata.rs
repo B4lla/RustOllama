@@ -394,21 +394,32 @@ impl Instance {
         after: Option<&str>,
         limit: u32,
     ) -> Result<ProviderAccountPage> {
+        self.list_current_provider_accounts(uid, Some(provider), after, limit).await
+    }
+    /// Current principal-wide catalogue, with an optional provider filter.
+    /// Historic epochs remain readable via list_provider_accounts only.
+    pub async fn list_current_provider_accounts(
+        &self,
+        uid: u32,
+        provider: Option<ProviderKind>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<ProviderAccountPage> {
         if !(1..=64).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
             return Err(StoreError::ProviderTransition);
         }
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid, &PreferenceScope::Global).await?;
         let rows:Vec<(String,i64,String,String,i64,Option<i64>)>=sqlx::query_as(
-            "SELECT a.account_id,a.epoch,a.provider,a.billing_kind,a.bound_ms,a.revoked_ms FROM provider_account_epoch a WHERE a.owner_id=?1 AND a.account_id>?2 AND a.provider=?3 AND a.epoch=(SELECT max(b.epoch) FROM provider_account_epoch b WHERE b.owner_id=a.owner_id AND b.account_id=a.account_id) ORDER BY a.account_id LIMIT ?4")
-            .bind(&owner).bind(after.unwrap_or("")).bind(provider.as_str()).bind(i64::from(limit)+1)
+            "SELECT a.account_id,a.epoch,a.provider,a.billing_kind,a.bound_ms,a.revoked_ms FROM provider_account_epoch a WHERE a.owner_id=?1 AND a.account_id>?2 AND (?3 IS NULL OR a.provider=?3) AND a.epoch=(SELECT max(b.epoch) FROM provider_account_epoch b WHERE b.owner_id=a.owner_id AND b.account_id=a.account_id) ORDER BY a.account_id LIMIT ?4")
+            .bind(&owner).bind(after.unwrap_or("")).bind(provider.map(|p| p.as_str())).bind(i64::from(limit)+1)
             .fetch_all(&mut *tx).await?;
         let mut records = Vec::new();
         for (id, epoch, p, b, bound, revoked) in rows {
             if !valid_id(&id)
                 || epoch <= 0
                 || revoked.is_some_and(|r| r < bound)
-                || ProviderKind::parse(&p)? != provider
+                || provider.is_some_and(|kind| kind.as_str() != p)
             {
                 return Err(StoreError::Integrity);
             }

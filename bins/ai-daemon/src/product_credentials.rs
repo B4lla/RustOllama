@@ -135,6 +135,10 @@ impl ProductCredentials {
             .await
             .map_err(Error::Store)
     }
+    pub async fn current_accounts(&self, after: Option<&str>, limit: u32) -> Result<ProviderAccountPage, Error> {
+        let uid = ai_ipc::linux::local_uid().map_err(|_| Error::Denied)?;
+        self.instance.list_current_provider_accounts(uid, None, after, limit).await.map_err(Error::Store)
+    }
     pub fn summary(&self) -> Summary {
         match &self.state {
             Started::Recovery(_) => Summary {
@@ -252,7 +256,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -321,7 +325,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args
         .get(1)
-        .is_some_and(|a| a == "status" || a == "accounts")
+        .is_some_and(|a| a == "status" || a == "accounts" || a == "current-accounts")
     {
         return inventory_cli(args).await;
     }
@@ -451,12 +455,15 @@ async fn inventory_reply(
     };
     match wire::validate_request(&request) {
         Ok(wire::Operation::Status) => {}
-        Ok(wire::Operation::Accounts) => {
+        Ok(op @ (wire::Operation::Accounts | wire::Operation::CurrentAccounts)) => {
             let cursor = (!request.after_id.is_empty()).then_some(ProviderAccountKey {
-                id: request.after_id,
+                id: request.after_id.clone(),
                 epoch: request.after_epoch,
             });
-            let Ok(page) = owner.accounts(cursor.as_ref(), wire::PAGE_LIMIT).await else {
+            let page = if op == wire::Operation::CurrentAccounts {
+                owner.current_accounts((!request.after_id.is_empty()).then_some(request.after_id.as_str()), wire::PAGE_LIMIT).await
+            } else {owner.accounts(cursor.as_ref(), wire::PAGE_LIMIT).await};
+            let Ok(page) = page else {
                 return reply;
             };
             reply.more = page.next.is_some();
@@ -546,6 +553,8 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     let (dir, operation, after_id, after_epoch) = match args {
         [_, cmd, dir] if cmd == "status" => (dir, wire::Operation::Status, String::new(), 0),
         [_, cmd, dir] if cmd == "accounts" => (dir, wire::Operation::Accounts, String::new(), 0),
+        [_, cmd, dir] if cmd == "current-accounts" => (dir, wire::Operation::CurrentAccounts, String::new(), 0),
+        [_, cmd, dir, id] if cmd == "current-accounts" => (dir, wire::Operation::CurrentAccounts, id.to_str().ok_or_else(cli_error)?.to_owned(), 0),
         [_, cmd, dir, id, epoch] if cmd == "accounts" => (
             dir,
             wire::Operation::Accounts,
@@ -588,7 +597,8 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     }
     if reply.more {
         let last = reply.accounts.last().ok_or_else(cli_error)?;
-        println!("next_account={} next_epoch={}", last.id, last.epoch);
+        if operation==wire::Operation::CurrentAccounts {println!("next_account={}",last.id);}
+        else {println!("next_account={} next_epoch={}", last.id, last.epoch);}
     }
     Ok(true)
 }

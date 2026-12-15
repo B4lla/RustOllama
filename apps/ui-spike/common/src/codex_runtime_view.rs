@@ -155,7 +155,7 @@ impl Request {
 pub struct View {
     targets: Vec<Target>, active: usize, generation: u64, index: u32,
     busy: bool, pending: Option<Work>, live: Option<Live>, failed: bool,
-    uncertain_intent: bool, wake: Option<u64>,
+    uncertain_intent: bool, inflight_intent: bool, wake: Option<u64>,
 }
 impl View {
     pub fn configured(&self) -> bool { !self.targets.is_empty() }
@@ -169,6 +169,7 @@ impl View {
         self.targets=targets; self.active=0; self.index=0; Ok(())
     }
     pub fn suspend(&mut self) {
+        self.uncertain_intent|=self.inflight_intent;self.inflight_intent=false;
         self.generation=self.generation.saturating_add(1); self.live=None; self.pending=None;
         self.busy=false; self.failed=false; self.wake=None;
     }
@@ -200,7 +201,7 @@ impl View {
         match command {
             Command::PreviousTarget|Command::NextTarget=>{
                 let Some(i)=self.adjacent(command==Command::NextTarget)else{return false;};
-                self.suspend(); self.active=i; self.index=0; self.uncertain_intent=false;
+                self.suspend(); self.active=i; self.index=0;
             }
             Command::PreviousResponse|Command::NextResponse=>{
                 let Some(live)=self.current()else{return false;};
@@ -221,11 +222,13 @@ impl View {
         let target=self.targets.get(self.active)?.clone();
         self.generation=self.generation.checked_add(1)?;
         self.busy=true; self.failed=false; self.live=None; self.wake=None;
-        Some(Request{generation:self.generation,target,index:self.index,work:self.pending.take().unwrap_or(Work::Read)})
+        let work=self.pending.take().unwrap_or(Work::Read);
+        self.inflight_intent=matches!(work,Work::Intent{..});
+        Some(Request{generation:self.generation,target,index:self.index,work})
     }
     pub fn complete(&mut self,c:Completion)->bool{
         if !self.busy||c.generation!=self.generation{return false;}
-        self.busy=false;
+        self.busy=false;self.inflight_intent=false;
         match c.result {
             Ok(v) if Instant::now()<v.deadline && self.targets.get(self.active).is_some_and(|t|t.matches(&v.status))=>{
                 self.index=v.response_index; self.live=Some(v); self.failed=false;
@@ -237,7 +240,7 @@ impl View {
         true
     }
     pub fn start_failed(&mut self,generation:u64){
-        if self.busy&&generation==self.generation{self.busy=false;self.failed=true;self.live=None;}
+        if self.busy&&generation==self.generation{self.busy=false;self.failed=true;self.live=None;self.inflight_intent=false;}
     }
     pub fn arm(&mut self)->Option<Wake>{
         if !self.ready()||self.wake.is_some(){return None;}
@@ -289,7 +292,11 @@ impl View {
         };
         rows.push(format!("{}: {:?} · r{}",tr("State","Estado"),wire::Phase::try_from(v.status.phase).unwrap_or(wire::Phase::Unknown),v.status.revision));
         if v.status.pending!=0{rows.push(tr("Intent pending independent confirmation","Intención pendiente de confirmación independiente"));}
-        let count=|v:&wire::Count| v.value.map_or_else(||tr("Unknown / not applicable","Desconocido / no aplicable"),|n|n.to_string());
+        let count=|v:&wire::Count|match wire::CountState::try_from(v.state){
+            Ok(wire::CountState::Reported)=>v.value.map_or_else(||tr("Unknown","Desconocido"),|n|n.to_string()),
+            Ok(wire::CountState::NotApplicable)=>tr("Not applicable","No aplicable"),
+            _=>tr("Unknown","Desconocido"),
+        };
         if let Some(first)=v.usage.first(){
             rows.push(format!("{}: {}",tr("Model","Modelo"),first.model));
             if let Some(tokens)=&first.tokens{
@@ -302,7 +309,8 @@ impl View {
             for page in &v.usage{
                 if let Some(w)=&page.window{
                     if let [used,duration,reset]=w.counts.as_slice(){
-                        rows.push(format!("{}: {}% · {} min · {}: {}",w.bucket,count(used),count(duration),tr("Reset Unix ms","Reinicio Unix ms"),count(reset)));
+                        let used=if used.state==wire::CountState::Reported as i32{format!("{}%",count(used))}else{count(used)};
+                        rows.push(format!("{}: {used} · {}: {} · {}: {}",w.bucket,tr("Window minutes","Ventana minutos"),count(duration),tr("Reset Unix ms","Reinicio Unix ms"),count(reset)));
                     }
                 }
             }
