@@ -182,6 +182,51 @@ fn direct_member(group: &File, pid: u32) -> Result<bool, Error> {
     }
     Ok(seen)
 }
+/// Pin the actual delegated parent descriptor before confirmation. This is
+/// a negative filesystem/identity gate, NOT proof of exclusive delegation,
+/// permissions or an atomic launcher. No group or process is created here.
+pub(super) struct ParentPin {
+    path: std::path::PathBuf,
+    file: File,
+    id: Identity,
+    boot: String,
+}
+impl ParentPin {
+    pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        let file = parent_dir(path)?;
+        let id = identity(&file)?;
+        let boot = boot_id()?;
+        let pin = Self {
+            path: path.to_owned(),
+            file,
+            id,
+            boot,
+        };
+        pin.revalidate()?;
+        Ok(pin)
+    }
+    pub(super) fn revalidate(&self) -> Result<(), Error> {
+        if boot_id()? != self.boot
+            || identity(&self.file)? != self.id
+            || identity(&parent_dir(&self.path)?)? != self.id
+        {
+            return Err(Error::Identity);
+        }
+        // Threaded or invalid parents cannot host the required domain child.
+        if read_control(&self.file, "cgroup.type", MAX_EVENTS)?.trim() != "domain" {
+            return Err(Error::Path);
+        }
+        Ok(())
+    }
+    fn retained(&self) -> Result<File, Error> {
+        self.revalidate()?;
+        let file = self.file.try_clone().map_err(|_| Error::Io)?;
+        if identity(&file)? != self.id {
+            return Err(Error::Identity);
+        }
+        Ok(file)
+    }
+}
 /// Custody of exactly one freshly allocated directory. The private parent
 /// and retained group handle must stay with this owner until cleanup. Dropping
 /// is intentionally not an automatic kill or evidence of release.
@@ -207,10 +252,18 @@ impl Custody {
         review: &Review,
         journal: &mut CustodyJournal<'_>,
     ) -> Result<Self, Error> {
+        let pin = ParentPin::open(delegated_parent)?;
+        Self::create_pinned(&pin, review, journal)
+    }
+    pub(super) fn create_pinned(
+        pin: &ParentPin,
+        review: &Review,
+        journal: &mut CustodyJournal<'_>,
+    ) -> Result<Self, Error> {
         if journal.review() != review {
             return Err(Error::Correlation);
         }
-        let parent = parent_dir(delegated_parent)?;
+        let parent = pin.retained()?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| Error::Io)?;
         let suffix = nonce
@@ -220,13 +273,14 @@ impl Custody {
             .join("");
         let name = format!("rust-ai-claude-{suffix}");
         let plan = GroupPlan {
-            boot_id: boot_id()?,
-            parent: identity(&parent)?,
+            boot_id: pin.boot.clone(),
+            parent: pin.id,
             name: name.clone(),
         };
         // The journal verifies exact review and in-process reservation ownership.
         // No physical group creation until durable intent succeeds.
         journal.plan(&plan)?;
+        pin.revalidate()?;
         fs::mkdirat(&parent, name.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR)
             .map_err(|_| Error::Io)?;
         // A failure after mkdir leaves the new group for trusted offline
@@ -241,6 +295,7 @@ impl Custody {
             return Err(Error::Path);
         }
         let _kill = open_control(&group, "cgroup.kill", OFlags::WRONLY)?;
+        pin.revalidate()?;
         journal.created(id)?;
         Ok(Self {
             parent,
@@ -464,4 +519,18 @@ pub fn observe_historical(
         return Err(Error::Identity);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod parent_pin_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn read_only_parent_pin_rejects_root_and_non_cgroup_directories() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(ParentPin::open(d.path()).is_err());
+        assert!(ParentPin::open(Path::new("/sys/fs/cgroup")).is_err());
+        assert!(ParentPin::open(Path::new("/sys/fs/cgroup/../cgroup")).is_err());
+        assert!(!d.path().join("cgroup.events").exists());
+    }
 }
