@@ -1,7 +1,7 @@
 //! Foreground product composition for one explicitly selected native Claude
 //! session. The actual launcher, native UI and authority remain independent.
 //! No unofficial authentication, automated terminal injection or API fallback.
-use super::{SharedProductCredentials,CredentialInventory,Error,LeasedStore,LinuxStore};
+use super::{ProductCredentials,SharedProductCredentials,CredentialInventory,Error,LeasedStore,LinuxStore,Started};
 use crate::{claude_observations,claude_runtime,claude_service::pinned,provider_auth_launcher::Terminal};
 use ai_domain::SessionId;
 use ai_persistence::ProviderAccountKey;
@@ -14,6 +14,80 @@ use ai_provider_gateway::claude::manual::{
     dispatch::control::wire::worker::linux::broker::{NativeUi,Revocation},
 };
 use std::future::Future;
+
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+
+pub(super) enum NativeCli<'a>{
+    List,
+    Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
+        mode:external::Mode,hash:&'a str},
+    Review,
+    Release(&'a str),
+}
+impl<'a> NativeCli<'a>{
+    pub(super) fn parse(args:&'a [std::ffi::OsString])->Option<Self>{
+        let digest=|raw:&'a std::ffi::OsStr|raw.to_str().filter(|s|s.len()==64&&
+            s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
+        match args{
+            [op] if op=="list"=>Some(Self::List),
+            [op] if op=="review"=>Some(Self::Review),
+            [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
+            [op,account,executable,workspace,mode,hash] if op=="run"=>{
+                let account=account.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                let executable=std::path::Path::new(executable);
+                let workspace=std::path::Path::new(workspace);
+                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                Some(Self::Run{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?,hash:digest(hash)?})
+            }
+            _=>None,
+        }
+    }
+}
+/// Transfer only a clean suspended startup owner for native maintenance.
+/// This does not enable provider dispatch or bypass recovery.
+impl ProductCredentials{
+    fn into_shared_native_maintenance(self)->Result<SharedProductCredentials,Self>{
+        let summary=self.summary();
+        if summary.recovery_required||summary.available||summary.dispatch_held!=Some(false){return Err(self);}
+        let Self{state,instance}=self;
+        match state{
+            Started::Suspended(broker)=>Ok(SharedProductCredentials{instance,credentials:std::sync::Arc::new(tokio::sync::Mutex::new(broker))}),
+            state@Started::Recovery(_)=>Err(Self{state,instance}),
+        }
+    }
+}
+pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>,terminal:&mut Terminal)
+    ->Result<(),std::io::Error>{
+    let denied=||std::io::Error::other("Claude native product operation refused; inspect any retained external fence before retrying");
+    let mut owner=owner.into_shared_native_maintenance().map_err(|_|denied())?;
+    match action{
+        NativeCli::List=>{
+            for row in owner.native_claude_profiles().await.map_err(|_|denied())?{
+                println!("account={} paths_available={} authorization=unverified",
+                    row.account.account.as_str().escape_default(),row.paths_available);
+            }
+        }
+        NativeCli::Run{account,executable,workspace,mode,hash}=>{
+            let end=owner.run_external_claude(account,executable,workspace,mode,hash,terminal,None)
+                .await.map_err(|_|denied())?;
+            let exit=end.direct.map_err(|_|denied())?;
+            println!("native_mode={:?} direct_exit_code={:?} external_fence=true process_tree_release=unverified authorization=unverified",
+                exit.mode,exit.code);
+            if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some(){return Err(denied());}
+        }
+        NativeCli::Review=>{
+            let review=owner.review_external_claude().await.map_err(|_|denied())?;
+            println!("external_fence=true process_tree_release=unverified review_token={}",review.token);
+        }
+        NativeCli::Release(token)=>{
+            owner.release_external_claude(&ExternalReview{token:token.into()},terminal).await.map_err(|_|denied())?;
+            println!("external_fence_released=true operator_confirmed=true process_tree_release=unverified");
+        }
+    }
+    // No implicit enable or managed activation on return.
+    Ok(())
+}
 
 type Store=LeasedStore<LinuxStore>;
 type Hosted<L,V,A,U>=pinned::HostedPinnedService<L,V,A,U,Store>;
@@ -485,6 +559,20 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn native_product_cli_requires_exact_mode_and_hash(){
+        use std::ffi::OsString;
+        let hash="a".repeat(64);
+        let mut args:Vec<OsString>=["run","account","/bin/claude","/workspace","auth-login",hash.as_str()]
+            .into_iter().map(OsString::from).collect();
+        assert!(matches!(NativeCli::parse(&args),Some(NativeCli::Run{mode:external::Mode::AuthLogin,..})));
+        args[4]="auth-login --console".into();
+        assert!(NativeCli::parse(&args).is_none());
+        args[4]="auth-status".into();args[5]="short".into();
+        assert!(NativeCli::parse(&args).is_none());
+        assert!(NativeCli::parse(&["release".into()]).is_none());
+        assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
+    }
     #[test]
     fn switching_requires_clean_explicit_release(){
         assert!(switch_release_allowed(true,true,true,false));
