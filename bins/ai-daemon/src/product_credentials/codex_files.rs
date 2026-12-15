@@ -109,12 +109,37 @@ impl ImportedText{
         if path!=self.root_path||uid!=self.uid||a.dev()!=b.dev()||a.ino()!=b.ino(){
             return Err(denied());
         }
+        self.recheck_source(route,&mut classify)?;
+        boundary.check()?;
+        Ok(())
+    }
+    fn recheck_source(&self,route:&TextRoute,mut classify:impl FnMut(&Scope,&Path,&Metadata)->Admission)->io::Result<()>{
+        if route!=&self.route||scope_for(route)!=self.scope
+            ||std::fs::canonicalize(&self.root_path)?!=self.root_path{return Err(denied());}
+        let pinned=self.root.metadata()?;
+        let named=std::fs::symlink_metadata(&self.root_path)?;
+        if !named.is_dir()||pinned.dev()!=named.dev()||pinned.ino()!=named.ino(){return Err(denied());}
         let path=self.root_path.join(self.original.label.as_str());
         if classify(&self.scope,&path,&self.metadata)!=Admission::ApprovedLocalText{return Err(denied());}
         let bytes=snapshot(&self.root,&self.original.label,self.uid,&self.metadata)?;
         if content_hash(&bytes)!=self.original.hash{return Err(denied());}
-        boundary.check()?;
         if classify(&self.scope,&path,&self.metadata)!=Admission::ApprovedLocalText{return Err(denied());}
+        Ok(())
+    }
+    /// For use inside the guarded runtime's read/export callback. Require
+    /// the exact whole decoded fragment, not merely a matching label/hash.
+    pub fn check_fragment(&self,route:&TextRoute,fragment:&Prepared<'_>,
+        classify:impl FnMut(&Scope,&Path,&Metadata)->Admission)->io::Result<()>{
+        self.recheck_source(route,classify)?;
+        let grant=Grant{scope:&self.scope,revision:self.revision,original:&self.original,
+            admission:Admission::ApprovedLocalText};
+        let text=self.text.verified_text(&grant,MAX_BYTES).map_err(|_|denied())?;
+        let expected=attachment_context::decoded_text(&self.text,&grant,0..text.len(),MAX_BYTES,self.evidence.clone())
+            .map_err(|_|denied())?;
+        if fragment.scope()!=expected.scope()||fragment.revision()!=expected.revision()
+            ||fragment.original()!=expected.original()||fragment.derivative()!=expected.derivative()
+            ||fragment.provenance()!=expected.provenance()||fragment.origin()!=expected.origin()
+            ||fragment.text()!=expected.text(){return Err(denied());}
         Ok(())
     }
     /// Rehydrate the local lifecycle only after a fresh physical check.
