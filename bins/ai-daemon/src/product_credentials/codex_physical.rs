@@ -156,6 +156,13 @@ impl PhysicalBoundary {
         result.check()?;
         Ok(result)
     }
+    /// Duplicate the reviewed workspace directory handle for local file
+    /// import only. Never return the profile, vault or cgroup handles.
+    #[cfg(feature="codex-attachment-service")]
+    pub(super) fn attachment_root(&self)->io::Result<(File,PathBuf,u32)>{
+        self.check()?;
+        Ok((self.workspace.file.try_clone()?,self.workspace.path.clone(),self.uid))
+    }
     /// Recheck all retained paths and handles without rereading credentials.
     pub fn check(&self)->io::Result<()> {
         self.executable.check()?;self.gate.check()?;self.config.check()?;
