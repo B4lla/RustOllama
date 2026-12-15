@@ -987,6 +987,12 @@ mod tests{
         assert!(NativeCli::parse(&args).is_none());
         assert!(NativeCli::parse(&["release".into()]).is_none());
         assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
+        for (mode,allowed) in [("auth-login",true),("auth-logout",true),("auth-status",true),("open",false),("resume",false)]{
+            let args=["run","account","/bin/claude","-",mode,hash.as_str()].map(OsString::from);
+            assert_eq!(NativeCli::parse(&args).is_some(),allowed);
+        }
+        let args=["diagnose","account","/bin/claude","-",hash.as_str()].map(OsString::from);
+        assert!(NativeCli::parse(&args).is_some());
         assert!(matches!(NativeCli::parse(&["review-release".into()]),Some(NativeCli::ReviewRelease)));
         assert!(NativeCli::parse(&["review-release".into(),"auto".into()]).is_none());
         assert!(matches!(NativeCli::parse(&["create".into(),"new-profile".into()]),Some(NativeCli::Create("new-profile"))));
