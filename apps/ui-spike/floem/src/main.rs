@@ -668,6 +668,14 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         }
         return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
     }
+    if let Some(token)=model.with(Model::mapping_input_token){
+        let mut handled=false;
+        match key{
+            EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.mapping_key(token,EditorKey::Paste(&text)));},
+            _=>model.update(|m|handled=m.mapping_key(token,key)),
+        }
+        return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
+    }
     if let Some(token)=model.with(Model::library_token) {
         if key==EditorKey::Escape{
             if let Some(action)=model.with(|m|m.library_escape_action(token)){
@@ -1199,6 +1207,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::git_capture_summary), |line| line.clone(),
         |line| label(move || line.clone()),
     ).style(|s| s.row_gap(SPACE_SMALL as f64));
+    let mapping_input=v_stack((
+        label(move ||model.with(|m|m.text(Text::OfflineMappingInput))),
+        label(move ||model.with(Model::mapping_input)),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
+        .style(move |s|if model.with(Model::mapping_input_token).is_some(){
+            let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
+        }else{s.hide()});
     let git_commit_input=v_stack((
         label(move ||model.with(|m|m.text(Text::GitCommitInput))),
         label(move ||model.with(|m|format!("{}│",m.git_commit_input()))),
@@ -1237,6 +1252,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         diagnostic.into_any(),
         offline_markdown.into_any(),
         diagnostic_controls.into_any(),
+        mapping_input.into_any(),
         git_controls.into_any(),
         git_summary.into_any(),
         git_commit_input.into_any(),
