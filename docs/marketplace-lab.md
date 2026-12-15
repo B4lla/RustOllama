@@ -121,3 +121,8 @@ Se incorporan ocho fuentes de #18 dcbec551b4e08ce29f2c10c00eea47cf8d806734 para 
 ### Puente de ejecución MCP F18/F10
 
 Call::with_fence estrecha el plazo y encadena el checkpoint original con una condición adicional sticky; no puede sustituir la autorización F10. McpArm::invoke ejecuta el SdkSession real una vez, con StopObservation del grant, correlación de respuesta y cuarentena ante error. Route/Slot permite al productor F01 instalar la misma operación/dispatch/arm después de staging y recuperarla para terminal, sin duplicar permisos ni exponer credenciales; no mantiene el préstamo del slot durante checkpoints. Se añade la encarnación del Gate al fence de entrega y se intenta invalidar incluso si falla el registro. Pendiente el productor concreto del slot y el consumidor físico OAuth/stdio; ninguna feature se activa ni se ejecutan pruebas.
+
+
+### Cierre F01/F18 y verificación de entrega
+
+El consumidor del daemon diferencia la fase F18 terminal de la fase Dispatched; tras persistir F01 exige settle, que usa la comprobación transaccional del terminal normal exacto (éxito/fallo/cancelación; no Ambiguous ni recuperación) antes de cerrar F18. settlement::close conecta la consulta real de Instance con McpSettlement lineal. La entrega posterior requiere autorización fresca y no reutiliza la señal de un supervisor ya cerrado. Las consultas F01 desde el runtime del SDK usan un hilo unido, evitando block_on anidado; el coste de crear un hilo por consulta es una limitación hasta sustituirlo por worker dedicado. Corrige el nombre de fase Dispatched y añade regresión del fence compuesto. El productor autenticado Authority sigue pendiente, igual que la activación del schema y la custodia física OAuth/stdio. Sin compilación ni validaciones.

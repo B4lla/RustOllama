@@ -86,7 +86,7 @@ impl<J: Journal> Service<J> {
     fn invalidate(&mut self, now: u64) -> Result<(), Error> {
         self.dispatcher.gate.snapshot = None;
         let disconnected = self.registry.disconnect().map_err(|_| Error::Registry);
-        if matches!(self.dispatcher.gate.phase(), Phase::Active | Phase::Unknown) {
+        if matches!(self.dispatcher.gate.phase(), Phase::Dispatched | Phase::Unknown) {
             self.dispatcher.uncertain();
         }
         self.dispatcher.gate.interrupt(now).map_err(super::super::Error::from)?;

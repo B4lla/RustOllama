@@ -85,6 +85,10 @@ pub trait Authority: Clock {
     /// Verify independent physical evidence and F18 durable terminal
     /// acceptance for this exact fingerprint. No synthetic evidence IDs.
     fn terminal(&mut self,reservation:&Reservation,operation:&McpOperation,grant:&Grant,output:&Output,now:u64)->Result<()>;
+    /// Close the F18 hold only after F01 commits and the actual terminal
+    /// is re-read. Implement with settlement::close, not a local success bit.
+    fn settle(&mut self,instance:&Instance,uid:u32,reservation:&Reservation,
+        operation:&McpOperation,grant:&Grant,output:&Output,now:u64)->Result<()>;
     /// Explicit recovery of the original effect only, with independent
     /// classification. Cannot infer a success from an Ambiguous outcome.
     fn reconcile(&mut self,reservation:&Reservation,output:&Output,now:u64)->Result<Classification>;
@@ -96,6 +100,7 @@ impl Flight {
     fn grant(&self)->Result<Grant>{Ok(self.stop_fence()?.registration.grant)}
 }
 struct Completed { flight:Flight, audit:Output }
+mod settlement;
 
 pub struct DaemonBackend<'a,A:Authority> {
     instance:&'a Instance,
@@ -139,9 +144,20 @@ impl<'a,A:Authority> DaemonBackend<'a,A>{
         if status.schema_version<32||!this.clear(&scope)?{return Err(JournalError);}
         F01Journal::new(scope,this)
     }
-    fn db<T>(&self,future:impl Future<Output=ai_persistence::Result<T>>)->Result<T>{
-        if Handle::try_current().is_ok(){return Err(JournalError);}
-        self.runtime.block_on(future).map_err(|_|JournalError)
+    fn db<T:Send>(&self,future:impl Future<Output=ai_persistence::Result<T>>+Send)->Result<T>{
+        // Remote SDK checkpoints can run within a different current-thread
+        // runtime. Do not nest block_on there. This bounded, joined worker
+        // performs only the database observation; no external I/O or replay.
+        // A persistent serialized DB worker can replace it before activation.
+        if Handle::try_current().is_ok(){
+            std::thread::scope(|scope|{
+                let runtime=&self.runtime;
+                std::thread::Builder::new().name("mcp-f01-check".into())
+                    .spawn_scoped(scope,move||runtime.block_on(future))
+                    .map_err(|_|JournalError)?.join().map_err(|_|JournalError)?
+                    .map_err(|_|JournalError)
+            })
+        }else{self.runtime.block_on(future).map_err(|_|JournalError)}
     }
     fn check_scope(&self,scope:&Scope)->Result<()>{
         if scope!=&self.scope{return Err(JournalError);}Ok(())
@@ -264,13 +280,21 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
         let at=self.check_flight(self.flight(r)?,now)?;
         let (operation,grant)={let f=self.flight(r)?;(f.operation.clone(),f.grant()?)};
         self.authority.terminal(r,&operation,&grant,o,at)?;
-        let checked=self.check_flight(self.flight(r)?,at)?;
+        // F18 is now terminal, not Dispatched. Keep the original stop
+        // source alive through the F01 transaction; do not ask for a
+        // second live-dispatch grant. Settlement verifies both journals.
+        let checked=self.clock(at)?;
+        self.flight(r)?.stop_fence()?.check(checked)?;
         self.db(self.instance.authoritative_connector_dispatch_terminal(self.uid,r,o,checked))?;
-        // DB terminal is irrevocable. Late stop suppresses egress rather
-        // than rewriting a successful durable record as Unknown.
-        let publish=o.outcome==Outcome::Completed&&self.check_flight(self.flight(r)?,checked).is_ok();
+        let fresh=self.clock(checked)?;
+        self.flight(r)?.stop_fence()?.check(fresh)?;
+        self.authority.settle(self.instance,self.uid,r,&operation,&grant,o,fresh)?;
+        // Both journals closed. The original stop sender may now be gone;
+        // it must not be used as authority for the separate egress check.
         let flight=self.active.take().ok_or(JournalError)?;
-        self.completed=if publish{Some(Completed{flight,audit:o.clone()})}else{None};
+        self.completed=if o.outcome==Outcome::Completed{
+            Some(Completed{flight,audit:o.clone()})
+        }else{None};
         Ok(())
     }
     fn reconcile(&mut self,r:&Reservation,o:&Output,now:u64)->Result<()>{
@@ -290,11 +314,17 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
         let done=self.completed.as_ref().filter(|d|&d.flight.reservation.intent.run==run
             &&d.audit.fingerprint==fingerprint&&&d.flight.reservation.intent.scope==scope).ok_or(JournalError)?;
         if self.active.is_some(){return Err(JournalError);}
-        let at=self.check_flight(&done.flight,now)?;
+        let at=self.clock(now)?;
+        let deadline=Self::deadline(&done.flight.reservation).min(done.flight.stop_fence()?.registration.expires_ms);
+        if at>=deadline{return Err(JournalError);}
         self.db(self.instance.authoritative_connector_dispatch_delivery(self.uid,&done.flight.reservation,&done.audit,at))?;
-        let after=self.check_flight(&done.flight,at)?;
+        let after=self.clock(at)?;
+        if after>=deadline{return Err(JournalError);}
+        // Fresh authenticated F18 terminal and egress policy; never treat
+        // successful dispatch as an implicit permission to disclose.
         self.authority.delivery(&done.flight.reservation,&done.flight.operation,&done.flight.grant()?,&done.audit,after)?;
-        self.check_flight(&done.flight,after)?;Ok(())
+        if self.clock(after)? >= deadline{return Err(JournalError);}
+        Ok(())
     }
 }
 impl<A:Authority> Drop for DaemonBackend<'_,A>{

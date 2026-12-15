@@ -276,3 +276,30 @@ impl Instance {
         tx.commit().await?;Ok(())
     }
 }
+
+
+impl Instance {
+    /// Acknowledge the exact normal F01 terminal for F18 settlement.
+    /// Supports clean failures/cancellations but NOT ambiguous or recovered
+    /// terminal events. Keep policy, scope and catalog current until close.
+    pub async fn authoritative_connector_dispatch_terminal_check(&self,uid:u32,
+        r:&Reservation,o:&Output,now:u64)->Result<()>{
+        let class=Classification::from_outcome(o.outcome)?;
+        let expected=match class {
+            Classification::Succeeded=>State::Succeeded,
+            Classification::Failed=>State::Failed,
+            Classification::Cancelled=>State::Cancelled,
+        };
+        let hash=dispatch::evidence(r,o,class)?;
+        let mut tx=self.pool.begin().await?;
+        if dispatch::exact(&mut tx,uid,r).await?!=expected{
+            return Err(StoreError::AuthorityTransition);
+        }
+        authoritative_live(&mut tx,uid,r,now).await?;
+        let yes:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_call_event WHERE owner_id=? AND call_id=? AND seq=2 AND state=? AND recorded_ms<=? AND evidence_hash=?)")
+            .bind(r.intent.scope.owner.as_str()).bind(&r.call_id).bind(class.code())
+            .bind(int(now)?).bind(hash.as_slice()).fetch_one(&mut *tx).await?;
+        if yes!=1{return Err(StoreError::AuthorityTransition);}
+        tx.commit().await?;Ok(())
+    }
+}

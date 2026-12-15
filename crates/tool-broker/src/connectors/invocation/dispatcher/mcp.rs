@@ -265,3 +265,30 @@ impl ReviewedCatalog {
         McpTransport::new(sdk, self.session.clone(), self.tools.clone())
     }
 }
+
+
+#[cfg(test)]
+mod fence_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::connectors::{AccountKey,Environment};
+    use std::cell::Cell;
+    #[test]
+    fn fence_cannot_extend_deadline_or_reset_denial() {
+        let session=Session{binding:Binding{key:AccountKey{connector:"stripe".into(),account:"a".into()},
+            manifest_sha256:[1;32],target_sha256:[2;32],environment:Environment::Test,policy_revision:1},
+            incarnation:[3;32],protocol_revision:"2025-11-25".into()};
+        let allowed=Cell::new(true);let original=Cell::new(0);
+        let mut checkpoint=||{original.set(original.get()+1);true};
+        let mut call=Call{session:&session,request_id:[4;32],name:"list",arguments:"{}",
+            deadline_ms:100,max_output_bytes:1024,checkpoint:&mut checkpoint};
+        assert_eq!(call.with_fence(101,||true,|_|Ok(())),Err(Error::Stale));
+        assert_eq!(original.get(),0);
+        let r=call.with_fence(90,||allowed.get(),|mut inner|{
+            assert_eq!(inner.deadline_ms,90);assert!(inner.checkpoint());
+            allowed.set(false);assert!(!inner.checkpoint());
+            allowed.set(true);assert!(!inner.checkpoint());Ok(())
+        });
+        assert_eq!(r,Err(Error::Stale));assert_eq!(original.get(),2);
+    }
+}
