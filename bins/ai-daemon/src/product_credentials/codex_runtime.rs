@@ -260,7 +260,7 @@ impl ProductReserved {
         startup_decoder: &mut wire_v2::startup::Decoder,
         active_authority: &'a mut A, decoder: &mut wire_v2::Decoder,
         terminal: &mut Terminal, plan: StartupPlan<'_>,
-    ) -> Result<(ProductActive<'a, A>, ProductRuntime<'a>), StartupFailure<'a, A>> {
+    ) -> Result<(ProductActive<'a, A>, ProductRuntime<'static>), StartupFailure<'a, A>> {
         if self.restored != matches!(&plan.thread, StartupThread::Restored { .. }) {
             return Err(StartupFailure::WrongMode(self));
         }
@@ -445,7 +445,7 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
     /// No repeat of the native opening on a failed listener bind.
     pub async fn bind_published_runtime(&mut self, owner: &mut ProductCredentials,
         decoder: &wire_v2::Decoder,
-    ) -> Result<ProductRuntime<'a>, HostError> {
+    ) -> Result<ProductRuntime<'static>, HostError> {
         self.gate(owner).await?;
         let stage = if self.restored {
             self.restored_opening.as_ref().map(|o| o.stage())
@@ -535,6 +535,17 @@ pub struct TurnFailure {
     pub inventory_fault: bool,
 }
 impl<'a> ProductRuntime<'a> {
+    /// The runtime starts with no borrowed attachments and can adopt a
+    /// short-lived local batch while retaining the same native owner.
+    /// After explicit discard or successful send it can be rebound again.
+    pub fn rebind_attachment_storage<'b>(self)->Result<ProductRuntime<'b>,Self>{
+        let Self{hosted,inventory,instance,worker}=self;
+        match hosted.rebind_attachment_storage(){
+            Ok(hosted)=>Ok(ProductRuntime{hosted,inventory,instance,worker}),
+            Err(hosted)=>Err(Self{hosted,inventory,instance,worker}),
+        }
+    }
+
     /// The full reviewed turn on the retained product owner. Shutdown is
     /// sampled between complete native effects, including during human
     /// review. No worker or authority is dropped on a rejected publication.
