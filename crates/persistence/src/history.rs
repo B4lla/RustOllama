@@ -1,6 +1,6 @@
 //! Offline fixture history. UID must come from the trusted local caller, not a model
 //! or wire request. No provider, IPC, or secret storage is authorized here.
-use crate::{Instance, Result, StoreError};
+use crate::{Instance, ProjectRef, ProviderPrincipal, Result, StoreError};
 use ai_domain::{ConversationId, MessageId, OwnerId, SessionId};
 
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
@@ -119,5 +119,66 @@ impl Instance {
             .bind(i64::from(uid)).bind(id.as_str()).bind(integer(now)?).execute(&self.pool).await?.rows_affected();
         if rows != 1 { return Err(StoreError::HistoryUnavailable); }
         Ok(())
+    }
+}
+
+impl Instance {
+    /// Atomic creation of a new provider chat and session for a verified
+    /// principal. Optional project must already be live in the same workspace.
+    /// No implicit project creation or resurrection.
+    pub async fn create_provider_chat(&mut self, principal:ProviderPrincipal<'_>, owner:&OwnerId,
+        chat:&ConversationId, session:&SessionId, project:Option<&ProjectRef>, now:u64)->Result<()>{
+        let now=integer(now)?;
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await? {return Err(StoreError::OwnerBinding);}
+        let inserted=sqlx::query("INSERT INTO conversation(owner_id,conversation_id,created_ms)
+            VALUES(?1,?2,?3) ON CONFLICT(owner_id,conversation_id) DO NOTHING")
+            .bind(owner.as_str()).bind(chat.as_str()).bind(now).execute(&mut *tx).await?.rows_affected();
+        if inserted!=1{return Err(StoreError::HistoryUnavailable);}
+        if let Some(p)=project{
+            let linked=sqlx::query("INSERT INTO conversation_project(owner_id,conversation_id,project_id)
+                SELECT p.owner_id,?2,p.project_id FROM owner_project p
+                JOIN owner_workspace w USING(owner_id,workspace_id)
+                WHERE p.owner_id=?1 AND p.project_id=?3 AND p.workspace_id=?4 AND p.retired=0 AND w.retired=0")
+                .bind(owner.as_str()).bind(chat.as_str()).bind(p.project.as_str()).bind(p.workspace.as_str())
+                .execute(&mut *tx).await?.rows_affected();
+            if linked!=1{return Err(StoreError::CatalogUnavailable);}
+        }
+        let created=sqlx::query("INSERT INTO conversation_session(owner_id,session_id,conversation_id,created_ms)
+            VALUES(?1,?2,?3,?4) ON CONFLICT(owner_id,session_id) DO NOTHING")
+            .bind(owner.as_str()).bind(session.as_str()).bind(chat.as_str()).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        if created!=1{return Err(StoreError::SessionUnavailable);}
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn read_provider_messages(&self, principal:ProviderPrincipal<'_>,owner:&OwnerId,
+        chat:&ConversationId,after:u64,limit:u32)->Result<Vec<HistoryMessage>>{
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await?{return Err(StoreError::OwnerBinding);}
+        let rows:Vec<(i64,String,String,String,i64)>=sqlx::query_as(
+            "SELECT m.seq,m.message_id,m.role,m.body,m.created_ms FROM conversation_message m
+             JOIN conversation c USING(owner_id,conversation_id)
+             WHERE m.owner_id=?1 AND m.conversation_id=?2 AND m.seq>?3 AND c.deleted_ms IS NULL
+             ORDER BY m.seq LIMIT ?4")
+            .bind(owner.as_str()).bind(chat.as_str()).bind(integer(after)?).bind(page(limit)?)
+            .fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.into_iter().map(|(seq,id,role,body,created)|Ok(HistoryMessage{
+            sequence:unsigned(seq)?,id:MessageId::parse(&id).map_err(|_|StoreError::Integrity)?,
+            role:MessageRole::parse(&role)?,body,created_ms:unsigned(created)?,
+        })).collect()
+    }
+    pub async fn list_provider_chats(&self,principal:ProviderPrincipal<'_>,owner:&OwnerId,
+        after:Option<&ConversationId>,limit:u32)->Result<Vec<ConversationSummary>>{
+        let mut tx=self.pool.begin().await?;
+        if !principal.matches(&mut *tx,owner).await?{return Err(StoreError::OwnerBinding);}
+        let rows:Vec<(String,i64)>=sqlx::query_as("SELECT conversation_id,created_ms FROM conversation
+            WHERE owner_id=?1 AND conversation_id>?2 AND deleted_ms IS NULL ORDER BY conversation_id LIMIT ?3")
+            .bind(owner.as_str()).bind(after.map_or("",ConversationId::as_str)).bind(page(limit)?)
+            .fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.into_iter().map(|(id,created)|Ok(ConversationSummary{id:ConversationId::parse(&id)
+            .map_err(|_|StoreError::Integrity)?,created_ms:unsigned(created)?})).collect()
     }
 }

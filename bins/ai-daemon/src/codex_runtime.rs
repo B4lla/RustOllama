@@ -419,6 +419,25 @@ impl<B: OsStore> Runtime<B> {
             &mut self.pool,clock,review).await.map_err(Error::Accounts)
     }
 
+    /// New local chat/session and history are available on both platforms.
+    /// No provider process is started by these storage operations.
+    pub async fn create_chat(&mut self,chat:&ai_domain::ConversationId,session:&SessionId,
+        project:Option<&ai_persistence::ProjectRef>,clock:&impl Clock)->Result<(),Error>{
+        self.principal().await?;
+        self.db.create_provider_chat(self.local.storage(),&self.owner,chat,session,project,clock.now_ms()?).await?;
+        Ok(())
+    }
+    pub async fn read_messages(&self,chat:&ai_domain::ConversationId,after:u64,limit:u32)
+        ->Result<Vec<ai_persistence::HistoryMessage>,Error>{
+        self.principal().await?;
+        Ok(self.db.read_provider_messages(self.local.storage(),&self.owner,chat,after,limit).await?)
+    }
+    pub async fn list_chats(&self,after:Option<&ai_domain::ConversationId>,limit:u32)
+        ->Result<Vec<ai_persistence::ConversationSummary>,Error>{
+        self.principal().await?;
+        Ok(self.db.list_provider_chats(self.local.storage(),&self.owner,after,limit).await?)
+    }
+
     /// Restore metadata for an already reviewed saved conversation.
     /// No worker, request or permission is restored from disk.
     pub async fn restore(&mut self, clock: &impl Clock, review: &RestoreReview,

@@ -3,7 +3,9 @@
 //! It never enables inference, opens OAuth, reads credentials or creates
 //! missing stores on reopen. A recovery-required result is not auto-repaired.
 use ai_daemon::codex_runtime::{Mode, Opened, Runtime};
+#[cfg(target_os="linux")]
 use ai_domain::OwnerId;
+#[cfg(target_os="linux")]
 use ai_persistence::Instance;
 use ai_provider_gateway::{credential_broker::host::SystemClock, lifecycle::Limits};
 use std::{ffi::OsString, io, path::Path};
@@ -24,6 +26,7 @@ fn install_id(raw: &str) -> Result<[u8;32], io::Error> {
     if result == [0;32] { return Err(invalid()); }
     Ok(result)
 }
+#[cfg(all(target_os="linux",feature="linux-codex-store"))]
 pub async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [cmd, dir, owner, installation, witness, credentials, confirm] = args else { return Ok(false); };
     let mode = if cmd == "lab-codex-store-init" { Mode::ProvisionConfirmed }
@@ -37,8 +40,33 @@ pub async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> 
     let db = Instance::open(Path::new(dir)).await?;
     let clock = SystemClock;
     let limits = Limits { workers: 1, startup_ms: 30_000, run_ms: 600_000, idle_ms: 30_000, stop_ms: 10_000 };
-    match Runtime::open_linux(db, owner, installation, witness, credentials, true, mode, limits, &clock)
-        .await.map_err(failure)? {
+    let opened=Runtime::open_linux(db, owner, installation, witness, credentials, true, mode, limits, &clock)
+        .await.map_err(failure)?;
+    inventory(opened,&clock).await
+}
+#[cfg(all(windows,feature="windows-codex-store"))]
+pub async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    use ai_provider_gateway::lifecycle::process::windows_identity::Principal;
+    let [cmd,dir,sid,installation,system_root,powershell,confirm]=args else{return Ok(false);};
+    let mode=if cmd=="lab-codex-windows-init"{Mode::ProvisionConfirmed}
+        else if cmd=="lab-codex-windows-inventory"{Mode::Reopen}
+        else{return Ok(false);};
+    if confirm!="--confirm-independent-store"{return Err(invalid().into());}
+    let installation=install_id(installation.to_str().ok_or_else(invalid)?)?;
+    let digest=install_id(powershell.to_str().ok_or_else(invalid)?)?;
+    // The operator independently pins the installed PowerShell artifact
+    // and expected SID; readback from Windows must match the pin.
+    let system_root=std::fs::canonicalize(Path::new(system_root))?;
+    let root=std::fs::canonicalize(Path::new(dir))?;
+    let principal=Principal::open(&system_root,digest,sid.to_str().ok_or_else(invalid)?).map_err(failure)?;
+    let clock=SystemClock;
+    let limits=Limits{workers:1,startup_ms:30_000,run_ms:600_000,idle_ms:30_000,stop_ms:10_000};
+    let opened=Runtime::open_windows(&root,principal,installation,true,mode,limits,&clock).await.map_err(failure)?;
+    inventory(opened,&clock).await
+}
+async fn inventory<B:ai_provider_gateway::credential_vault::OsStore>(opened:Opened<B>,clock:&SystemClock)
+    ->Result<bool,Box<dyn std::error::Error>>{
+    match opened {
         Opened::BrokerRecovery { session, db } => {
             drop(session); db.close().await;
             return Err(io::Error::other("Credential Broker recovery required; no dispatch").into());
@@ -61,7 +89,7 @@ pub async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> 
                 }
                 Err(io::Error::other("account inventory bound exceeded"))
             }.await;
-            let closed = runtime.shutdown(&clock).await.map_err(failure);
+            let closed = runtime.shutdown(clock).await.map_err(failure);
             result?; closed?;
             println!("Codex store suspended; no provider dispatch");
         }
