@@ -268,6 +268,55 @@ impl<'a> ProductRuntime<'a> {
         }
         match (result, maintained) { (Ok(t), Ok(())) => Ok(t), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
+    /// Persist the exact completed provider turn and optional response
+    /// text with a fresh terminal approval. A lost commit reply seals the
+    /// runtime; the canonical event must be inspected, never replayed.
+    pub async fn publish_terminal<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &wire_v2::Decoder, expected_sequence: u64, store_text: bool,
+        terminal: &mut Terminal,
+    ) -> Result<provider::ImportedHistory, HostError> {
+        if !Arc::ptr_eq(&self.instance, &active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let plan = self.hosted.review_terminal(&self.instance, &mut active.run, decoder,
+            expected_sequence, store_text, clock).await?;
+        let now = SystemClock.now_ms().map_err(|_| provider::Error::Binding)?;
+        let remaining = plan.expires_ms().checked_sub(now).filter(|v| *v > 0)
+            .ok_or(provider::Error::Binding)?;
+        let digest = plan.digest();
+        let fingerprint = digest.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let prompt = format!("Publish reviewed Codex terminal event. Account {:?}, session {:?}, run {:?}, sequence {}, outcome {:?}, store response text {}, digest {}.",
+            active.expected.account.id, active.expected.session.as_str(), active.expected.run.as_str(),
+            expected_sequence, plan.state(), plan.stores_text(), fingerprint);
+        if !terminal.challenge(&prompt, Duration::from_millis(remaining.min(20_000)))
+            .await.map_err(|_| provider::Error::Binding)? {
+            return Err(provider::Error::Binding.into());
+        }
+        active.gate(owner).await?;
+        let reviewed_ms = SystemClock.now_ms().map_err(|_| provider::Error::Binding)?;
+        if reviewed_ms < now || reviewed_ms >= plan.expires_ms() {
+            return Err(provider::Error::Binding.into());
+        }
+        let confirmation = provider::PromptConfirmation { digest, confirmed: true, reviewed_ms };
+        let result = self.hosted.publish_terminal(&self.instance, plan, confirmation, &mut active.run,
+            decoder, clock).await;
+        let maintained = owner.maintain_once().await.map_err(|_| HostError::from(provider::Error::Binding));
+        if result.is_err() || maintained.is_err() {
+            self.hosted.seal();
+            let _ = owner.suspend().await;
+        }
+        match (result, maintained) { (Ok(v), Ok(())) => Ok(v), (Err(e), _) | (_, Err(e)) => Err(e) }
+    }
+    /// Completed history remains readable without reissuing a provider RPC.
+    pub async fn serve_published_history(&self, owner: &mut ProductCredentials) -> Result<bool, HostError> {
+        if !Arc::ptr_eq(&self.instance, &owner.instance) || !self.hosted.terminal_published() {
+            return Err(provider::Error::Binding.into());
+        }
+        owner.maintain_once().await.map_err(|_| provider::Error::Binding)?;
+        self.hosted.serve_history_once(&self.instance, clock).await
+    }
     /// Preserve the underlying runtime for explicitly reviewed terminal
     /// publication, maintenance or physical cleanup by the trusted owner.
     pub fn into_hosted(self) -> HostedRuntime<'a> { self.hosted }
