@@ -15,13 +15,15 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
+    Create(&'a str),
+    ForgetUnregistered(&'a str),
     Preview{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,mode:external::Mode},
     Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
-        mode:external::Mode,hash:&'a str},
+        mode:external::Mode,hash:&'a str,serve:bool},
     Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str,publish:bool},
     Review,
     Release(&'a str),
@@ -32,6 +34,14 @@ impl<'a> NativeCli<'a>{
             s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
         match args{
             [op] if op=="list"=>Some(Self::List),
+            [op,id] if op=="create"||op=="forget-unregistered"=>{
+                let id=id.to_str()?;
+                ai_provider_gateway::AccountId::parse(id).ok()?;
+                // Canonical account IDs must also be accepted by F01.
+                ai_domain::JobId::parse(id).ok()?;
+                if !valid_profile_component(id){return None;}
+                if op=="create"{Some(Self::Create(id))}else{Some(Self::ForgetUnregistered(id))}
+            }
             [op] if op=="review"=>Some(Self::Review),
             [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
             [op,account,executable,workspace,hash] if op=="diagnose"||op=="diagnose-serve"=>{
@@ -50,17 +60,21 @@ impl<'a> NativeCli<'a>{
                 if !executable.is_absolute()||!workspace.is_absolute(){return None;}
                 Some(Self::Preview{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?})
             }
-            [op,account,executable,workspace,mode,hash] if op=="run"=>{
+            [op,account,executable,workspace,mode,hash] if op=="run"||op=="run-serve"=>{
                 let account=account.to_str()?;
                 ai_provider_gateway::AccountId::parse(account).ok()?;
                 let executable=std::path::Path::new(executable);
                 let workspace=std::path::Path::new(workspace);
                 if !executable.is_absolute()||!workspace.is_absolute(){return None;}
-                Some(Self::Run{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?,hash:digest(hash)?})
+                Some(Self::Run{account,executable,workspace,mode:external::Mode::parse(mode.to_str()?)?,hash:digest(hash)?,serve:op=="run-serve"})
             }
             _=>None,
         }
     }
+}
+fn valid_profile_component(id:&str)->bool{
+    let mut parts=std::path::Path::new(id).components();
+    matches!(parts.next(),Some(std::path::Component::Normal(_)))&&parts.next().is_none()
 }
 /// Transfer only a clean suspended startup owner for native maintenance.
 /// This does not enable provider dispatch or bypass recovery.
@@ -88,17 +102,27 @@ pub(super) async fn run_native_cli(mut owner:ProductCredentials,action:NativeCli
                     row.account.account.as_str().escape_default(),row.paths_available);
             }
         }
+        NativeCli::Create(account)=>{
+            owner.create_native_claude_profile(account,terminal).await.map_err(|_|denied())?;
+            println!("profile_created=true authorization=unverified canonical_registration=false");
+        }
+        NativeCli::ForgetUnregistered(account)=>{
+            owner.forget_unregistered_claude_profile(account,terminal).await.map_err(|_|denied())?;
+            println!("profile_removed=true native_files_deleted=false provider_logout=false");
+        }
         NativeCli::Preview{account,executable,workspace,mode}=>{
             let hash=owner.preview_external_claude(account,executable,workspace,mode).await.map_err(|_|denied())?;
             println!("external_only=true executed=false authorization=unverified sha256={hash}");
         }
-        NativeCli::Run{account,executable,workspace,mode,hash}=>{
-            let end=owner.run_external_claude(account,executable,workspace,mode,hash,terminal,None)
+        NativeCli::Run{account,executable,workspace,mode,hash,serve}=>{
+            let inventory=if serve{Some(owner.bind_inventory().map_err(|_|denied())?)}else{None};
+            if inventory.is_some(){println!("credential_inventory_ready=true provider_login_verified=false");}
+            let end=owner.run_external_claude(account,executable,workspace,mode,hash,terminal,inventory.as_ref())
                 .await.map_err(|_|denied())?;
             let exit=end.direct.map_err(|_|denied())?;
             println!("native_mode={:?} direct_exit_code={:?} external_fence=true process_tree_release=unverified authorization=unverified",
                 exit.mode,exit.code);
-            if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some(){return Err(denied());}
+            if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some()||end.inventory_fault{return Err(denied());}
         }
         NativeCli::Diagnose{account,executable,workspace,hash,publish}=>{
             let result=owner.diagnose_external_claude(account,executable,workspace,hash,terminal)
@@ -233,6 +257,7 @@ pub enum ExternalClaudeError{
     Product(Error),
     Catalog(catalog::Error),
     Run(external::RunError),
+    Profile(std::io::Error),
 }
 fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
     confirmed&&ended&&quiescent&&!blocked
@@ -272,6 +297,61 @@ impl SharedProductCredentials{
         let (_,owner,journal)=self.native_catalog_identity().await?;
         Catalog::open(journal,owner).and_then(|catalog|catalog.status())
             .map_err(ExternalClaudeError::Catalog)
+    }
+    /// Only a new/unregistered slot can be created or forgotten via
+    /// native maintenance. Existing F01 epochs, including revoked ones,
+    /// require the registered-account lifecycle, never profile deletion.
+    async fn require_unregistered_slot(&self,uid:u32,account:&str)->Result<(),ExternalClaudeError>{
+        if !valid_profile_component(account)||ai_domain::JobId::parse(account).is_err(){
+            return Err(ExternalClaudeError::Denied);
+        }
+        let key=ProviderAccountKey{id:account.into(),epoch:1};
+        if self.instance.provider_account(uid,&key).await
+            .map_err(|e|ExternalClaudeError::Product(Error::Store(e)))?.is_some(){
+            return Err(ExternalClaudeError::Denied);
+        }
+        Ok(())
+    }
+    /// Provision an isolated empty profile using the same metadata helper
+    /// as offline maintenance. Hold the original F01 and catalog leases
+    /// across review; no second SQLite open, authentication or dispatch.
+    pub async fn create_native_claude_profile(&mut self,account:&str,terminal:&mut Terminal)
+        ->Result<(),ExternalClaudeError>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        let (uid,owner,journal)=self.native_catalog_identity().await?;
+        self.require_unregistered_slot(uid,account).await?;
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
+            .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
+            .map_err(|_|ExternalClaudeError::Denied)?};
+        let mut catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        if catalog.accounts().map_err(ExternalClaudeError::Catalog)?.contains(&key){return Err(ExternalClaudeError::Denied);}
+        let description=format!("Create a new empty isolated Claude profile {:?} under {:?}. No authentication or registration with F01. Existing directories are never adopted or overwritten.",
+            account,self.instance.instance_directory());
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{return Err(ExternalClaudeError::Denied);}
+        self.external_idle().await?;
+        self.require_unregistered_slot(uid,account).await?;
+        crate::claude_profile_provision::provision(self.instance.instance_directory(),&mut catalog,key)
+            .map_err(ExternalClaudeError::Profile)
+    }
+    /// Forget only a never-registered native slot. Retire its path through
+    /// the existing catalog; never delete files or claim provider logout.
+    pub async fn forget_unregistered_claude_profile(&mut self,account:&str,terminal:&mut Terminal)
+        ->Result<(),ExternalClaudeError>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        let (uid,owner,journal)=self.native_catalog_identity().await?;
+        self.require_unregistered_slot(uid,account).await?;
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
+            .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
+            .map_err(|_|ExternalClaudeError::Denied)?};
+        let mut catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        if !catalog.accounts().map_err(ExternalClaudeError::Catalog)?.contains(&key){return Err(ExternalClaudeError::Denied);}
+        let description=format!("Forget unregistered Claude profile {:?}. Native files are preserved; this does not log out or revoke an account.",account);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{return Err(ExternalClaudeError::Denied);}
+        self.external_idle().await?;
+        self.require_unregistered_slot(uid,account).await?;
+        catalog.remove(&key).map_err(ExternalClaudeError::Catalog)
     }
     /// Review the exact executable without spawning or creating a fence.
     pub async fn preview_external_claude(&mut self,account:&str,executable:&std::path::Path,
@@ -760,12 +840,27 @@ impl<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi> ProductCl
 mod tests{
     use super::*;
     #[test]
+    fn native_profile_commands_require_exact_id_and_arity(){
+        use std::ffi::OsString;
+        for op in ["create","forget-unregistered"]{
+            let args:Vec<OsString>=[op,"profile-one"].into_iter().map(OsString::from).collect();
+            assert!(NativeCli::parse(&args).is_some());
+            for bad in ["..","/tmp/profile","a/b",""]{
+                let args:Vec<OsString>=[op,bad].into_iter().map(OsString::from).collect();
+                assert!(NativeCli::parse(&args).is_none());
+            }
+            assert!(NativeCli::parse(&[op.into(),"profile-one".into(),"extra".into()]).is_none());
+        }
+    }
+    #[test]
     fn native_product_cli_requires_exact_mode_and_hash(){
         use std::ffi::OsString;
         let hash="a".repeat(64);
         let mut args:Vec<OsString>=["run","account","/bin/claude","/workspace","auth-login",hash.as_str()]
             .into_iter().map(OsString::from).collect();
         assert!(matches!(NativeCli::parse(&args),Some(NativeCli::Run{mode:external::Mode::AuthLogin,..})));
+        args[0]="run-serve".into();
+        assert!(matches!(NativeCli::parse(&args),Some(NativeCli::Run{serve:true,..})));
         args[4]="auth-login --console".into();
         assert!(NativeCli::parse(&args).is_none());
         args[4]="auth-status".into();args[5]="short".into();

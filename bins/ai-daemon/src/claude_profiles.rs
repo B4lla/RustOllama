@@ -15,7 +15,10 @@ use ai_provider_gateway::{
         },
     },
 };
-use std::{ffi::OsString, fs, io, os::unix::fs::DirBuilderExt, path::Path};
+use std::{ffi::OsString, io, path::Path};
+#[cfg(test)]
+use std::fs;
+use ai_daemon::claude_profile_provision::provision;
 
 pub(super) const HELP: &str = "\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
@@ -49,43 +52,10 @@ fn valid(command: &str, rest: &[OsString]) -> bool {
         _ => false,
     }
 }
+#[cfg(test)]
 fn create_private(path: &Path) -> Result<(), io::Error> {
+    use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(path)
-}
-/// Create empty isolated directories; never adopt or delete existing paths.
-/// If a subsequent write fails, preserve the directories for manual review.
-fn provision(dir: &Path, catalog: &mut Catalog, account: AccountKey) -> Result<(), io::Error> {
-    if catalog.accounts().map_err(error)?.contains(&account) {
-        return Err(error("profile already registered"));
-    }
-    // Reject non-normal account path components before any mkdir. The
-    // account ID is a logical identifier, never a path traversal capability.
-    let mut components = Path::new(account.account.as_str()).components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(error("invalid account directory component"));
-    }
-    let parent = dir.join("claude-profile-homes");
-    match create_private(&parent) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let parent = ai_ipc::linux::checked_directory(&parent).map_err(error)?;
-    let home = parent.join(account.account.as_str());
-    create_private(&home)?;
-    let config = home.join("config");
-    let temp = home.join("temp");
-    create_private(&config)?;
-    create_private(&temp)?;
-    for path in [&home, &config, &temp] {
-        if ai_ipc::linux::checked_directory(path).map_err(error)? != *path {
-            return Err(error("noncanonical profile path"));
-        }
-    }
-    let profile = Profile::new(account, &home, &config, &temp).map_err(error)?;
-    catalog.register(profile).map_err(error)
 }
 /// No arbitrary JSON values, hashes, filesystem paths or model identifiers
 /// are printed. These are declarations, not entitlement or effective state.

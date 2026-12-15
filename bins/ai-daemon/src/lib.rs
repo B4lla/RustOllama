@@ -8,6 +8,8 @@ pub mod inference_worker;
 
 #[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
 pub mod claude_accounts;
+#[cfg(all(target_os = "linux", feature = "claude-profile-lab"))]
+pub mod claude_profile_provision;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
 pub mod claude_observations;
 #[cfg(all(target_os = "linux", feature = "claude-session-lab"))]
