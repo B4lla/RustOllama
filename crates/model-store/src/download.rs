@@ -571,6 +571,7 @@ impl RecoveryReview{
     pub fn fingerprint(&self)->Hash{self.fingerprint}
     pub fn job(&self)->&JobSummary{&self.job}
     pub fn discarded_tail_bytes(&self)->u64{self.job.on_disk_bytes-self.job.progress.received}
+    pub fn expires_ms(&self)->u64{self.expires}
     pub fn apply(self,store:&mut Store,confirmed:Hash,now:u64,authorized:bool,
         mut cancelled:impl FnMut()->bool)->Result<Progress>{
         if !authorized||confirmed!=self.fingerprint||now<self.issued||now>=self.expires{return Err(Error::Denied);}

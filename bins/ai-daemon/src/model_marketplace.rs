@@ -67,7 +67,87 @@ impl PauseView{
     pub fn fingerprint(&self)->Hash{self.review.fingerprint()}
     pub fn expires_ms(&self)->u64{self.review.expires_ms()}
 }
+/// A recovery preview is inert and identifies exactly the uncommitted tail.
+/// It is not approval to restart, discard the job, or fetch network data.
+pub struct RecoveryView{
+    pub revision:u64,
+    pub issued_ms:u64,
+    review:download::RecoveryReview,
+}
+impl RecoveryView{
+    pub fn job(&self)->&JobSummary{self.review.job()}
+    pub fn fingerprint(&self)->Hash{self.review.fingerprint()}
+    pub fn expires_ms(&self)->u64{self.review.expires_ms()}
+    pub fn discarded_tail_bytes(&self)->u64{self.review.discarded_tail_bytes()}
+}
+/// Convert a reviewed wall-clock interval into an additional monotonic
+/// deadline. The callback also rejects a backwards wall clock.
+fn review_deadline(issued:u64,expires:u64)->Result<(u64,std::time::Instant)>{
+    let now=download_now()?;
+    if now<issued||now>=expires{return Err(Error::Clock);}
+    let deadline=std::time::Instant::now().checked_add(std::time::Duration::from_millis(expires-now))
+        .ok_or(Error::Clock)?;
+    Ok((now,deadline))
+}
+fn review_alive(last:&mut u64,expires:u64,deadline:std::time::Instant)->bool{
+    if std::time::Instant::now()>=deadline{return false;}
+    match download_now(){
+        Ok(now) if now>=*last&&now<expires=>{*last=now;true},
+        _=>false,
+    }
+}
 impl Library{
+    /// Recover only inactive partials in the same registered private library.
+    /// The caller holds the instance/policy fence and exclusive Store lock.
+    pub async fn preview_download_recovery(&self,instance:&Instance,host:&mut impl Host,
+        job:&str,max:usize,nonce:Hash,mut cancelled:impl FnMut()->bool)->Result<RecoveryView>{
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let issued_ms=download_now()?;
+        let nonce=download::offline::library_recovery_nonce(nonce,self.snapshot.binding.library,self.snapshot.revision)?;
+        let review=self.store.preview_partial_recovery(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
+        self.recheck(instance,host).await?;
+        review_deadline(issued_ms,review.expires_ms())?;
+        if cancelled(){return Err(Error::Download(download::Error::Cancelled));}
+        Ok(RecoveryView{revision:self.snapshot.revision,issued_ms,review})
+    }
+
+    /// The underlying recovery rehashes the committed prefix before writing
+    /// a new generation fence and truncating only the uncommitted tail (or
+    /// recreating a missing empty partial). It preserves the retry budget.
+    pub async fn apply_download_recovery(&mut self,instance:&Instance,host:&mut impl Host,
+        job:&str,max:usize,nonce:Hash,issued_ms:u64,expected_revision:u64,confirmed:Hash,
+        mut cancelled:impl FnMut()->bool)->Result<Progress>{
+        if self.snapshot.revision!=expected_revision{return Err(Error::Stale);}
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let nonce=download::offline::library_recovery_nonce(nonce,self.snapshot.binding.library,self.snapshot.revision)?;
+        let review=self.store.preview_partial_recovery(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
+        if review.fingerprint()!=confirmed{return Err(Error::Denied);}
+        let before=review.job().clone();
+        let generation=before.generation.checked_add(1).ok_or(Error::Stale)?;
+        self.recheck(instance,host).await?;
+        let expires=review.expires_ms();
+        let (now,deadline)=review_deadline(issued_ms,expires)?;
+        let mut last=now;
+        let result=review.apply(&mut self.store,confirmed,now,true,
+            ||cancelled()||!review_alive(&mut last,expires,deadline));
+        let progress=match result{
+            Ok(p)=>p,
+            Err(download::Error::Io(_)|download::Error::Store(_))=>return Err(Error::ReconciliationRequired),
+            Err(e)=>return Err(e.into()),
+        };
+        self.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+        let observed=self.store.pending_downloads(self.identity.owner,max,true,||false)
+            .map_err(|_|Error::ReconciliationRequired)?;
+        if !observed.jobs.iter().any(|j|j.id==job&&j.generation==generation&&j.progress==progress
+            &&j.progress==before.progress&&j.on_disk_bytes==progress.received&&j.paused==before.paused
+            &&j.retry_state==before.retry_state
+            &&!matches!(j.state,download::PartialState::CrashTail|download::PartialState::MissingEmptyPart)){
+            return Err(Error::ReconciliationRequired);
+        }
+        Ok(progress)
+    }
     /// Real pending jobs in the registered, already opened library. No
     /// filesystem paths, remote URLs, ETags, account secrets or claims of
     /// live worker activity. The exclusive Store lock prevents a concurrent
@@ -112,10 +192,14 @@ impl Library{
         let nonce=download::offline::library_pause_nonce(nonce,self.snapshot.binding.library,self.snapshot.revision)?;
         let review=self.store.preview_offline_pause(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
         if review.fingerprint()!=confirmed{return Err(Error::Denied);}
+        let before=review.job().clone();
+        let generation=before.generation.checked_add(1).ok_or(Error::Stale)?;
         self.recheck(instance,host).await?;
-        let now=download_now()?;
-        if now<issued_ms||now>=review.expires_ms(){return Err(Error::Clock);}
-        let result=review.apply(&mut self.store,confirmed,now,true,&mut cancelled);
+        let expires=review.expires_ms();
+        let (now,deadline)=review_deadline(issued_ms,expires)?;
+        let mut last=now;
+        let result=review.apply(&mut self.store,confirmed,now,true,
+            ||cancelled()||!review_alive(&mut last,expires,deadline));
         // Once the checkpoint write is attempted, no implicit retry or
         // rollback if the authority or durable outcome becomes uncertain.
         let progress=match result{
@@ -126,7 +210,9 @@ impl Library{
         self.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
         let observed=self.store.pending_downloads(self.identity.owner,max,true,||false)
             .map_err(|_|Error::ReconciliationRequired)?;
-        if !observed.jobs.iter().any(|j|j.id==job&&j.paused&&j.progress==progress){
+        if !observed.jobs.iter().any(|j|j.id==job&&j.paused&&j.generation==generation
+            &&j.progress==progress&&j.progress==before.progress&&j.on_disk_bytes==before.on_disk_bytes
+            &&j.retry_state==before.retry_state){
             return Err(Error::ReconciliationRequired);
         }
         Ok(progress)

@@ -74,6 +74,18 @@ pub fn library_pause_nonce(nonce:Hash,library:Hash,revision:u64)->Result<Hash>{
     Ok(h.finalize().into())
 }
 
+/// Separate domain from pause. Recovery can discard an uncommitted tail,
+/// so a restrictive pause review must not authorize it.
+pub fn library_recovery_nonce(nonce:Hash,library:Hash,revision:u64)->Result<Hash>{
+    if nonce==[0;32]||library==[0;32]||revision==0{return Err(Error::Denied);}
+    let mut h=Sha256::new();
+    h.update(b"f17-registered-library-recovery-v1");
+    h.update(nonce);
+    h.update(library);
+    h.update(revision.to_le_bytes());
+    Ok(h.finalize().into())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -83,6 +95,11 @@ mod tests{
         assert_ne!(first,library_pause_nonce([1;32],[2;32],2)?);
         assert_ne!(first,library_pause_nonce([1;32],[3;32],1)?);
         assert!(library_pause_nonce([0;32],[2;32],1).is_err());
+        let recovery=library_recovery_nonce([1;32],[2;32],1)?;
+        assert_ne!(first,recovery);
+        assert_ne!(recovery,library_recovery_nonce([1;32],[2;32],2)?);
+        assert_ne!(recovery,library_recovery_nonce([1;32],[3;32],1)?);
+        assert!(library_recovery_nonce([0;32],[2;32],1).is_err());
         Ok(())
     }
 }

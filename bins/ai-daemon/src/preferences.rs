@@ -477,7 +477,8 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
     let [cmd,dir,owner,library,root,uuid,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
     if !matches!(command,"lab-probe-library-binding"|"lab-inspect-model-library"|"lab-assess-model-library"|"lab-verify-preferred-library"|
-        "lab-list-library-downloads"|"lab-preview-library-pause"|"lab-apply-library-pause"){return Ok(false);}
+        "lab-list-library-downloads"|"lab-preview-library-pause"|"lab-apply-library-pause"|
+        "lab-preview-library-recovery"|"lab-apply-library-recovery"){return Ok(false);}
     let owner=owner.to_str().ok_or_else(rejected)?;
     let library=fingerprint(library)?;
     let uuid=uuid.to_str().ok_or_else(rejected)?;
@@ -485,6 +486,8 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
         Probe,Inventory,Quota(u64,u64),Preferred(PreferenceScope),
         Downloads(usize),PreviewPause(usize,String,[u8;32]),
         ApplyPause(usize,String,[u8;32],u64,u64,[u8;32]),
+        PreviewRecovery(usize,String,[u8;32]),
+        ApplyRecovery(usize,String,[u8;32],u64,u64,[u8;32]),
     }
     let action=match(command,rest){
         ("lab-probe-library-binding",[])=>Action::Probe,
@@ -499,6 +502,15 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
         ("lab-apply-library-pause",[max,job,nonce,issued,revision,review])=>{
             fingerprint(job)?;
             Action::ApplyPause(number(max)?,job.to_str().ok_or_else(rejected)?.to_owned(),fingerprint(nonce)?,
+                number(issued)?,number(revision)?,fingerprint(review)?)
+        },
+        ("lab-preview-library-recovery",[max,job,nonce])=>{
+            fingerprint(job)?;
+            Action::PreviewRecovery(number(max)?,job.to_str().ok_or_else(rejected)?.to_owned(),fingerprint(nonce)?)
+        },
+        ("lab-apply-library-recovery",[max,job,nonce,issued,revision,review])=>{
+            fingerprint(job)?;
+            Action::ApplyRecovery(number(max)?,job.to_str().ok_or_else(rejected)?.to_owned(),fingerprint(nonce)?,
                 number(issued)?,number(revision)?,fingerprint(review)?)
         },
         _=>return Err(rejected().into()),
@@ -555,6 +567,21 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
                         _=>rejected(),
                     })?;
                 println!("applied=true paused=true job={} received={} total={} checkpoint={} bytes_removed=0",
+                    job,progress.received,progress.total,hex(progress.checkpoint));
+            },
+            Action::PreviewRecovery(max,job,nonce)=>{
+                let view=lib.preview_download_recovery(&db,&mut host,&job,max,nonce,||false).await.map_err(|_|rejected())?;
+                println!("applied=false job={} library_revision={} issued_ms={} expires_ms={} review_fingerprint={} generation={} committed_bytes={} uncommitted_tail_bytes={} state={:?}",
+                    view.job().id,view.revision,view.issued_ms,view.expires_ms(),hex(view.fingerprint()),
+                    view.job().generation,view.job().progress.received,view.discarded_tail_bytes(),view.job().state);
+            },
+            Action::ApplyRecovery(max,job,nonce,issued,revision,review)=>{
+                let progress=lib.apply_download_recovery(&db,&mut host,&job,max,nonce,issued,revision,review,||false)
+                    .await.map_err(|e|match e{
+                        m::Error::ReconciliationRequired=>io::Error::other("recovery outcome uncertain; inspect download inventory before retrying"),
+                        _=>rejected(),
+                    })?;
+                println!("applied=true recovered=true job={} received={} total={} checkpoint={} network_used=false",
                     job,progress.received,progress.total,hex(progress.checkpoint));
             },
             Action::Probe=>return Err(rejected()),
