@@ -335,6 +335,11 @@ impl<B: OsStore> Service<B> {
         live: &Live,
     ) -> Result<Dispatch, Error> {
         self.verify().await?;
+        // A reconciled journal does not by itself clear the physical stop
+        // registration. Every redemption path must respect that barrier.
+        if !self.stop_registry.empty()? {
+            return Err(Error::Recovery);
+        }
         self.admit(now, &live.access)?;
         let dispatch = self.broker.redeem(now, grant, peer, live).await?;
         self.git_outcome = None;
@@ -753,6 +758,26 @@ impl StopSignal {
     }
 }
 
+/// Request the exact physical stop on abandonment, even when the registry
+/// retains a sender. Never release the registration or durable hold here.
+struct StopOnDrop(Option<StopSignal>);
+impl StopOnDrop {
+    fn request(&self) {
+        if let Some(signal) = &self.0 {
+            signal.sender.send_replace(true);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.request();
+    }
+}
+
 /// One independent cancellation signal per principal-wide dispatch.
 /// The scheduler may clone this registry without borrowing the running
 /// supervisor. Uncertain effects retain their registration until recovery.
@@ -841,6 +866,7 @@ pub trait ConnectorCollector: supervised::ConnectorSupervisor {
 /// on drop (or when Control closes) and the host must reconcile uncertain
 /// effects. Do not abort an in-progress durable journal write.
 pub struct ConnectorRun<B, S> {
+    stop: StopOnDrop,
     service: Arc<Mutex<Service<B>>>,
     dispatch: Dispatch,
     ticket: supervised::Ticket,
@@ -908,7 +934,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         mut supervisor: S,
         registry: Option<StopRegistry>,
     ) -> Result<Self, Error> {
-        let (dispatch, ticket) = {
+        let (dispatch, ticket, stop) = {
             let mut authority = service.lock().await;
             if let Some(registry) = &registry {
                 if !registry.same_instance(&authority.stop_registry) {
@@ -949,20 +975,29 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                     return Err(error);
                 }
             };
-            if let Some(registry) = &registry {
-                let registered = supervisor
-                    .stop_signal()
-                    .ok_or(Error::StopFailed)
-                    .and_then(|signal| registry.register(&grant, ticket.handle, signal));
-                if let Err(error) = registered {
+            let stop = if let Some(registry) = &registry {
+                let signal = match supervisor.stop_signal() {
+                    Some(signal) if signal.matches(&grant, ticket.handle) => signal,
+                    _ => {
+                        let _ = authority.interrupt(now, &grant).await;
+                        authority.fail_closed();
+                        return Err(Error::StopFailed);
+                    }
+                };
+                let stop = StopOnDrop(Some(signal.clone()));
+                if let Err(error) = registry.register(&grant, ticket.handle, signal) {
                     let _ = authority.interrupt(now, &grant).await;
                     authority.fail_closed();
                     return Err(error);
                 }
-            }
-            (dispatch, ticket)
+                stop
+            } else {
+                StopOnDrop(None)
+            };
+            (dispatch, ticket, stop)
         };
         Ok(Self {
+            stop,
             service,
             dispatch,
             ticket,
@@ -995,6 +1030,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
             }
             Err(error) => {
                 self.collection_failed = true;
+                self.stop.request();
                 Err(error)
             }
         }
@@ -1011,6 +1047,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
         let Self {
+            mut stop,
             service,
             dispatch,
             ticket,
@@ -1071,6 +1108,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                 return Err(error);
             }
         }
+        stop.disarm();
         Ok(receipt)
     }
 }

@@ -16,17 +16,6 @@ pub trait RegisteredCollector {
     fn stop_signal(&self) -> Result<StopSignal, Error>;
 }
 
-/// Signal the exact launched supervisor on drop, even if the registry
-/// retains its sender. This never removes the registration or the hold.
-struct StopOnDrop(Option<StopSignal>);
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        if let Some(signal) = &self.0 {
-            signal.sender.send_replace(true);
-        }
-    }
-}
-
 /// Linear host-only session. The caller must await all journal operations.
 /// Cancellation of collect is safe; dropping a session requests stop and
 /// leaves the exact durable hold for explicit reconciliation.
@@ -191,6 +180,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             }
             Err(error) => {
                 self.collection_failed = true;
+                self.stop.request();
                 Err(error)
             }
         }
@@ -233,7 +223,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             authority.fail_closed();
             return Err(error);
         }
-        stop.0 = None;
+        stop.disarm();
         Ok(receipt)
     }
 }
