@@ -640,8 +640,8 @@ impl McpLogin{
         let b=self.record.binding();let s=&session.binding;
         if catalog.account!=self.key||now>=expires_ms||expires_ms>self.record.expires_ms()
             ||s.key.connector!=b.connector||s.key.account!=b.account||s.manifest_sha256!=b.manifest
-            ||s.policy_revision!=b.policy_revision||tools.is_empty()||tools.len()>256
-            ||tools.keys().any(|k|k.connector!=b.connector||k.account!=b.account){
+            ||s.policy_revision!=b.policy_revision||tools.len()>256
+            ||tools.iter().any(|(k,id)|k.connector!=b.connector||k.account!=b.account||id!=&k.name){
             return Err(McpLoginError::Denied);
         }
         let stage=Stage::new(self.record,now).map_err(McpLoginError::OAuth)?;
@@ -756,7 +756,7 @@ impl<B:OsStore> Runtime<B>{
             &login.record,environment,&credential_ref(&login.credential),now).await.map_err(E::Storage)?;
         let saved=self.instance.read_connector_catalog(uid,&login.installation_scope,&login.key,now)
             .await.map_err(E::Storage)?.ok_or(E::Denied)?;
-        if &saved.key!=key||saved.hash!=discovery.snapshot().digest()
+        if &saved.key!=key||saved.hash!=discovery.reviewed_digest(catalog)
             ||saved.expires_ms>discovery.snapshot().expires_ms()
             ||!saved.tools.iter().any(|t|t.id==tool.name&&t.schema_hash==descriptor.schema_sha256
                 &&t.action==ToolAction::Read){
@@ -781,5 +781,33 @@ impl<B:OsStore> Runtime<B>{
         let version=self.instance.set_tool_exposure(uid,&scope,key,&tool.name,expected,mode,at)
             .await.map_err(E::Storage)?;
         Ok(version)
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl McpLogin{
+    /// Compose the existing reviewed account and remote route directly.
+    /// The mount derives all exposure choices from F01; callers no longer
+    /// construct an independent map of tool IDs or pass a second Stage.
+    pub fn into_remote_account<A>(self,key:ai_persistence::CatalogKey,
+        catalog:ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+        discovered:McpDiscovered,network_policy:ai_tool_broker::Policy,
+        remote_policy:ai_tool_broker::web_policy::RemotePolicy,network_authority:A,now:u64)
+        ->std::result::Result<crate::connector_dispatch_backend::RemoteAccount<A>,McpLoginError>{
+        let expiry=self.record.expires_ms().min(discovered.discovery.snapshot().expires_ms());
+        let b=self.record.binding();
+        if discovered.target.binding!=catalog.session().binding
+            ||discovered.target.scope!=b.scope||discovered.target.account_epoch!=b.account_epoch
+            ||discovered.target.endpoint!=self.record.resource()
+            ||discovered.target.authorization!=self.record.authorization()
+            ||catalog.session().protocol_revision!=discovered.discovery.version(){
+            return Err(McpLoginError::Denied);
+        }
+        let account=self.into_reviewed_account(key,catalog.session().clone(),
+            std::collections::BTreeMap::new(),expiry,now)?;
+        Ok(crate::connector_dispatch_backend::RemoteAccount{account,catalog,
+            target:discovered.target,discovery:discovered.discovery,
+            network_policy,remote_policy,network_authority})
     }
 }

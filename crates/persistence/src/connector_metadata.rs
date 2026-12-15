@@ -420,7 +420,7 @@ impl Instance {
             WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
             .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).fetch_one(&mut *tx).await?;
         let next=version_after(current,expected)?;
-        let digest=discovery.snapshot().digest();
+        let digest=discovery.reviewed_digest(catalog);
         sqlx::query("INSERT INTO connector_catalog_revision VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(&principal).bind(&key.installation).bind(&key.account).bind(epoch).bind(next)
             .bind(revision).bind(digest.as_slice()).bind(at).bind(int(expiry)?).execute(&mut *tx).await?;

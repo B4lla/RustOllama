@@ -15,6 +15,9 @@ impl Discovery {
     pub fn snapshot(&self) -> &Snapshot {
         match self { Self::Stateless(s) => s, Self::Streamable2025(s) => s.snapshot() }
     }
+    pub fn reviewed_digest(&self,catalog:&ReviewedCatalog)->[u8;32]{
+        catalog.review_digest(self.snapshot().digest())
+    }
     pub fn version(&self) -> &str {
         match self { Self::Stateless(_) => mcp_discovery::VERSION,
             Self::Streamable2025(s) => s.version().as_str() }

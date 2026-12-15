@@ -50,7 +50,7 @@ impl ReviewedAccount {
             ||self.credential.account.provider.as_str()!=b.connector
             ||self.credential.account.account.as_str()!=b.account
             ||self.credential.id!=r.locator()||self.credential.generation!=r.generation()
-            ||self.tools.is_empty()||self.tools.len()>256
+            ||self.tools.len()>256
             ||self.tools.keys().any(|k|k.connector!=b.connector||k.account!=b.account){
             return Err(JournalError);
         }
@@ -83,6 +83,7 @@ pub struct LocalOAuthAuthority<'a,B,H>{
     // Immutable reviewed F01 projection for this run, not a second policy store.
     mounted:Option<(RunId,SessionId)>,
     identities:BTreeMap<ToolKey,DispatchIdentity>,
+    exposures:BTreeMap<ToolKey,(CatalogKey,ai_persistence::ExposureSelection)>,
     held:Option<Held>,
     completed:Option<([u8;32],Grant,Output)>,
 }
@@ -130,7 +131,7 @@ impl<'a,B:OsStore+Send,H:LocalHost> LocalOAuthAuthority<'a,B,H>{
         }
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|JournalError)?;
         Ok(Self{db,uid,scope,service,host:RefCell::new(host),runtime,accounts:BTreeMap::new(),
-            mounted:None,identities:BTreeMap::new(),held:None,completed:None})
+            mounted:None,identities:BTreeMap::new(),exposures:BTreeMap::new(),held:None,completed:None})
     }
     /// Install before attaching the F01 journal/router. A changed identity
     /// requires reconnect, never overwrite a live account's stage or route.
@@ -171,6 +172,13 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
             for account in self.accounts.values(){
                 account.check(scope,now)?;
                 self.current_credential(account,now)?;
+            }
+            // Include Off rows: an activation outside this mount changes
+            // the complete reviewed projection and requires a remount.
+            for (key,(catalog,expected)) in &self.exposures{
+                let mode=self.wait(self.db.current_tool_exposure(self.uid,
+                    &ai_persistence::PreferenceScope::Session(session.clone()),catalog,&key.name,now))?;
+                if mode.as_ref()!=Some(expected){return Err(JournalError);}
             }
             for (key,expected) in &self.identities{
                 let account=self.accounts.get(&(key.connector.clone(),key.account.clone())).ok_or(JournalError)?;
@@ -359,7 +367,7 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
         // contain a tool with the same name and input schema.
         let saved=authority.wait(db.read_connector_catalog(uid,&account.installation_scope,
             &account.catalog.account,fresh))?.ok_or(JournalError)?;
-        if saved.key!=account.catalog||saved.hash!=discovery.snapshot().digest()
+        if saved.key!=account.catalog||saved.hash!=discovery.reviewed_digest(&catalog)
             ||saved.expires_ms>discovery.snapshot().expires_ms()
             ||saved.expires_ms>account.stage.record().expires_ms(){return Err(JournalError);}
         account.expires_ms=account.expires_ms.min(saved.expires_ms);
@@ -367,14 +375,35 @@ pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocat
         if let Some(existing)=manifests.get(&manifest.connector){
             if existing!=&manifest{return Err(JournalError);}
         }else{manifests.insert(manifest.connector.clone(),manifest);}
+        // Derive the entire selected map from F01, including Off rows,
+        // rather than allowing a supplied map to alias a different tool.
+        if saved.tools.len()!=catalog.descriptors().len(){return Err(JournalError);}
+        let mut selected=BTreeMap::new();
+        for descriptor in catalog.descriptors(){
+            let key=&descriptor.key;
+            if !saved.tools.iter().any(|t|t.id==key.name&&t.schema_hash==descriptor.schema_sha256
+                &&t.action==action(descriptor.action)) {return Err(JournalError);}
+            let mode=authority.wait(db.current_tool_exposure(uid,
+                &ai_persistence::PreferenceScope::Session(run_ref.session.clone()),
+                &account.catalog,&key.name,fresh))?.ok_or(JournalError)?;
+            if mode.mode!=ai_persistence::ExposureMode::Off{
+                selected.insert(key.clone(),key.name.clone());
+            }
+            if authority.exposures.len()>=256||authority.exposures.insert(key.clone(),
+                (account.catalog.clone(),mode)).is_some(){return Err(JournalError);}
+        }
+        // A nonempty caller map is an expected projection, never authority.
+        // Empty means derive from F01, including the all-Off case.
+        if !account.tools.is_empty()&&account.tools!=selected{return Err(JournalError);}
+        account.tools=selected;
         let mut selections=Vec::new();
-        // Only the explicit reviewed map can be exposed. A catalog
-        // descriptor not in this map stays Off even if discovered.
         for (key,tool) in &account.tools{
             let descriptor=catalog.descriptors().iter().find(|d|&d.key==key).ok_or(JournalError)?;
             let identity=authority.wait(db.connector_dispatch_identity(uid,&run_ref.session,
                 &account.catalog,tool,account.session.binding.target_sha256,fresh))?;
-            if identity.manifest_hash!=account.session.binding.manifest_sha256
+            let expected=authority.exposures.get(key).ok_or(JournalError)?;
+            if identity.spec.exposure_version!=expected.1.version||identity.exposure_mode!=expected.1.mode
+                ||identity.manifest_hash!=account.session.binding.manifest_sha256
                 ||identity.manifest_version!=key.version||identity.schema_hash!=descriptor.schema_sha256
                 ||descriptor.action!=Action::Read||identity.action!=action(descriptor.action)
                 ||identity.spec.environment!=environment(account.session.binding.environment)

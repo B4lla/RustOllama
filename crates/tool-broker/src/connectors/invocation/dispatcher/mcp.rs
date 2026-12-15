@@ -262,6 +262,45 @@ impl ReviewedCatalog {
         }
         Ok(Self { session, transport_kind: manifest.transport, descriptors, inputs, tools })
     }
+    /// Binds the exact locally reviewed output policy to the persisted
+    /// discovery, without persisting result data or the SDK session ID.
+    /// Deterministic across descriptor ordering and remounts.
+    pub fn review_digest(&self,discovery:[u8;32])->[u8;32]{
+        fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
+        let mut h=Sha256::new();
+        h.update(b"rustollama-mcp-reviewed-catalog-v1");h.update(discovery);
+        field(&mut h,self.session.protocol_revision.as_bytes());
+        let mut tools:Vec<_>=self.tools.iter().collect();
+        tools.sort_by(|a,b|a.key.cmp(&b.key));
+        h.update((tools.len() as u64).to_be_bytes());
+        for t in tools{
+            for s in [&t.key.connector,&t.key.account,&t.key.name,&t.key.version]{
+                field(&mut h,s.as_bytes());
+            }
+            h.update(t.schema_sha256);
+            // The descriptor and Tool are constructed in one private
+            // constructor; the descriptor's reviewed action is included.
+            if let Some(d)=self.descriptors.iter().find(|d|d.key==t.key){
+                field(&mut h,d.description.as_bytes());
+                field(&mut h,format!("{:?}",d.action).as_bytes());
+            }
+            match &t.output_schema{
+                Some(s)=>{h.update([1]);field(&mut h,s.as_bytes());}
+                None=>h.update([0]),
+            }
+            let mut fields:Vec<_>=t.consumer_fields.iter().collect();
+            fields.sort_by(|a,b|a.name.cmp(&b.name));
+            h.update((fields.len() as u64).to_be_bytes());
+            for rule in fields{
+                field(&mut h,rule.name.as_bytes());
+                match rule.kind{
+                    FieldKind::Bool=>h.update([1]),
+                    FieldKind::Integer{min,max}=>{h.update([2]);h.update(min.to_be_bytes());h.update(max.to_be_bytes());}
+                }
+            }
+        }
+        h.finalize().into()
+    }
     pub fn session(&self) -> &Session { &self.session }
     pub fn transport_kind(&self) -> crate::connectors::Transport { self.transport_kind }
     pub fn descriptors(&self) -> &[crate::toolset::ToolDescriptor] { &self.descriptors }
