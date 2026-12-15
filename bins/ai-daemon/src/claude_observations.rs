@@ -11,6 +11,9 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Unavailable,
+    /// An independent local reviewer withdrew the prior observation.
+    /// Unlike temporary absence this explicitly retires cached telemetry.
+    Withdrawn,
     Identity,
     Expired,
     Invalid,
@@ -89,6 +92,81 @@ impl Observer for ReviewedObserver {
             return Err(Error::Identity);
         }
         Ok(batch)
+    }
+}
+
+/// One-slot, in-process handoff for an independently reviewed native
+/// surface. It is not IPC, a terminal parser, a login source or an RPC.
+/// Producer and receiver are deliberately not Clone. No queue of stale
+/// samples can accumulate while a native owner is busy.
+enum FeedItem{Empty,Reviewed(Batch,Option<AttemptId>),Withdrawn}
+struct FeedSlot{
+    item:FeedItem,
+    high_water:Option<u64>,
+    last_evidence:Option<EvidenceId>,
+}
+pub struct ReviewPublisher{
+    session:SessionId,
+    pin:Pin,
+    slot:std::sync::Arc<std::sync::Mutex<FeedSlot>>,
+}
+pub struct ReviewFeed{
+    session:SessionId,
+    proof:[u8;32],
+    slot:std::sync::Arc<std::sync::Mutex<FeedSlot>>,
+}
+/// Only a registered daemon owner may issue a feed bound to its own pin.
+pub(crate) fn review_feed(session:&SessionId,pin:&Pin)->Result<(ReviewPublisher,ReviewFeed),Error>{
+    let proof=pin.native_account_proof().map_err(|_|Error::Identity)?;
+    let slot=std::sync::Arc::new(std::sync::Mutex::new(FeedSlot{
+        item:FeedItem::Empty,high_water:None,last_evidence:None,
+    }));
+    Ok((ReviewPublisher{session:session.clone(),pin:pin.clone(),slot:slot.clone()},
+        ReviewFeed{session:session.clone(),proof,slot}))
+}
+impl ReviewPublisher{
+    /// Submit only after fresh human/native review. The owning service
+    /// independently verifies the attempt, current pin and clock again.
+    /// A failed replacement retires the prior observation, not the owner.
+    pub fn replace(&mut self,batch:Batch,attempt:Option<AttemptId>,now:u64)->Result<(),Error>{
+        let mut slot=self.slot.try_lock().map_err(|_|Error::Unavailable)?;
+        slot.item=FeedItem::Withdrawn;
+        if slot.high_water.is_some_and(|t|batch.observed_ms<=t)
+            ||slot.last_evidence.as_ref()==Some(&batch.evidence){
+            return Err(Error::Invalid);
+        }
+        let request=Request{session:&self.session,pin:&self.pin,attempt:attempt.as_ref()};
+        project(&request,batch.clone(),now)?;
+        slot.high_water=Some(batch.observed_ms);
+        slot.last_evidence=Some(batch.evidence.clone());
+        slot.item=FeedItem::Reviewed(batch,attempt);
+        Ok(())
+    }
+    /// Explicit invalidation is delivered once even without a replacement.
+    pub fn withdraw(&mut self)->Result<(),Error>{
+        self.slot.try_lock().map_err(|_|Error::Unavailable)?.item=FeedItem::Withdrawn;
+        Ok(())
+    }
+}
+impl Observer for ReviewFeed{
+    fn current(&mut self,request:&Request<'_>)->Result<Batch,Error>{
+        if request.session!=&self.session
+            ||request.pin.native_account_proof().map_err(|_|Error::Identity)?!=self.proof{
+            return Err(Error::Identity);
+        }
+        // Publisher dropped: its old sample is no longer authoritative.
+        if std::sync::Arc::strong_count(&self.slot)==1{return Err(Error::Withdrawn);}
+        let mut slot=self.slot.try_lock().map_err(|_|Error::Unavailable)?;
+        match std::mem::replace(&mut slot.item,FeedItem::Empty){
+            FeedItem::Empty=>Err(Error::Unavailable),
+            FeedItem::Withdrawn=>Err(Error::Withdrawn),
+            FeedItem::Reviewed(batch,attempt)=>{
+                if batch.session!=self.session||attempt.as_ref()!=request.attempt{
+                    return Err(Error::Withdrawn);
+                }
+                Ok(batch)
+            }
+        }
     }
 }
 
@@ -494,6 +572,34 @@ mod tests {
         let mut b = batch(login, &session, &attempt);
         b.expires_ms = 81;
         assert!(matches!(project(&req, b, 5), Err(Error::Expired)));
+    }
+    #[test]
+    fn managed_feed_is_bounded_single_use_and_retires_stale_samples(){
+        let login=login();
+        let pin=Pin::new(login.clone(),2).unwrap();
+        let session=SessionId::parse("s").unwrap();
+        let attempt=AttemptId::parse("a").unwrap();
+        let req=Request{session:&session,pin:&pin,attempt:Some(&attempt)};
+        let (mut publisher,mut feed)=review_feed(&session,&pin).unwrap();
+        publisher.replace(batch(login.clone(),&session,&attempt),Some(attempt.clone()),5).unwrap();
+        assert!(feed.current(&req).is_ok());
+        assert!(matches!(feed.current(&req),Err(Error::Unavailable)));
+        assert!(publisher.replace(batch(login.clone(),&session,&attempt),Some(attempt.clone()),5).is_err());
+        assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
+        let mut next=batch(login.clone(),&session,&attempt);
+        next.observed_ms=6;next.evidence=ev("next");
+        publisher.replace(next,Some(attempt.clone()),6).unwrap();
+        let other=AttemptId::parse("b").unwrap();
+        let wrong=Request{session:&session,pin:&pin,attempt:Some(&other)};
+        assert!(matches!(feed.current(&wrong),Err(Error::Withdrawn)));
+        assert!(matches!(feed.current(&req),Err(Error::Unavailable)));
+        let mut next=batch(login,&session,&attempt);
+        next.observed_ms=7;next.evidence=ev("third");
+        publisher.replace(next,Some(attempt.clone()),7).unwrap();
+        publisher.withdraw().unwrap();
+        assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
+        drop(publisher);
+        assert!(matches!(feed.current(&req),Err(Error::Withdrawn)));
     }
     #[test]
     fn observations_are_bounded_and_expire() {
