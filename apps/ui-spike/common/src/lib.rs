@@ -834,7 +834,13 @@ impl Model {
             return self.notifications.apply(revision,command);
         }
         let before=self.failed_pages();
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        let live_before=if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){self.transcript_token()}else{None};
         let changed=self.dispatch_inner(action);
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if live_before.is_some()&&live_before!=self.transcript_token(){
+            self.chat_selection.reset();self.chat_reuse_review=None;
+        }
         if changed{self.observe_failed_pages(before);}
         changed
     }
@@ -1106,7 +1112,8 @@ impl Model {
             Action::ChatReview { token,command } => return self.apply_chat_review(token,command),
             Action::ChatSelect { command,.. } => {
                 if self.chat_selection_action(command)!=Some(action){return false;}
-                if !self.chat_selection.apply(command,&self.display.rows){return false;}
+                let rows=std::sync::Arc::clone(&self.presentation_display().rows);
+                if !self.chat_selection.apply(command,&rows){return false;}
                 self.chat_reuse_review=None;
                 return true;
             }

@@ -261,6 +261,18 @@ impl Snapshot{
         if row.index!=index||row.chat.as_ref()?.source!=expected{return None;}
         Some(self.reply.entries.get(index)?.body.clone())
     }
+    pub(crate) fn selected_jsonl(&self,selection:&crate::chat_review::ChatSelection)->Option<String>{
+        if selection.count()==0||selection.count()>self.reply.entries.len(){return None;}
+        let mut out=String::new();let mut count=0;
+        for (index,m) in self.reply.entries.iter().enumerate(){
+            if !selection.contains(index){continue;}
+            let record=serde_json::json!({"conversation_id":self.reply.chat,"sequence":m.sequence,"id":m.id,"role":m.role,"text":m.body,"created_ms":m.created_ms});
+            let line=serde_json::to_string(&record).ok()?;
+            if out.len().checked_add(line.len())?.checked_add(1)? as u64>crate::MAX_FILE_BYTES{return None;}
+            out.push_str(&line);out.push('\n');count+=1;
+        }
+        (count==selection.count()).then_some(out)
+    }
     pub(crate) fn page(&self,config:&Config,movement:PageMove)->Option<PageQuery>{
         if !self.matches(config){return None;}
         let mut previous=self.previous.clone();
@@ -410,6 +422,13 @@ mod tests{
         let preview=page.display().rows[1].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
         assert!(preview.len()<body.len());assert_eq!(page.copy_original(1,preview),Some(body));
         assert!(page.copy_original(1,"stale").is_none());
+        let mut selection=crate::chat_review::ChatSelection::default();
+        assert!(selection.apply(crate::ChatSelectionCommand::SelectPage,&page.display().rows));
+        let exported=page.selected_jsonl(&selection).expect("exact export");
+        let records:Vec<serde_json::Value>=exported.lines().map(|line|serde_json::from_str(line).expect("JSONL")).collect();
+        assert_eq!(records.len(),3);
+        assert_eq!(records[1]["conversation_id"],"a");assert_eq!(records[1]["sequence"],100);
+        assert_eq!(records[1]["id"],"second");assert_eq!(records[1]["text"],"é".repeat(4096));
         let safe=page.display().rows[2].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
         assert!(!safe.contains('\u{1b}'));assert_eq!(page.copy_original(2,safe).as_deref(),Some("a\u{1b}b"));
     }

@@ -797,6 +797,11 @@ impl View{
         self.current_history_snapshot()?.copy_original(index,expected)
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_export_selection(&self,token:crate::ChatToken,selection:&crate::chat_review::ChatSelection)->Option<String>{
+        if self.history_transcript_token()!=Some(token){return None;}
+        self.current_history_snapshot()?.selected_jsonl(selection)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn restore_history_saved_revision(&mut self,generation:u64,revision:Option<u64>){

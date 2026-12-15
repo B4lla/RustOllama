@@ -20,22 +20,27 @@ impl Model {
         self.chat_selection_copy_token()?;
         if self.composer.confirming(){return None;}
         let count=self.chat_selection.count();
-        let mut selected=self.display.rows.iter().filter(|r|self.chat_selection.contains(r.index));
+        let page=self.transcript_token()?;
+        let mut selected=self.presentation_display().rows.iter().filter(|r|self.chat_selection.contains(r.index));
         if mode==ChatReuseMode::EditUser{
             if count!=1{return None;}
-            let msg=selected.next()?.chat.as_ref()?;
-            if msg.role!=ChatRole::User||msg.source.trim().is_empty()||msg.source.len()>MAX_DRAFT_BYTES{return None;}
-            return Some(msg.source.clone());
+            let row=selected.next()?;let msg=row.chat.as_ref()?;
+            if msg.role!=ChatRole::User{return None;}
+            let original=self.chat_copy_at(page,row.index,&msg.source)?;
+            if original.trim().is_empty()||original.len()>MAX_DRAFT_BYTES{return None;}
+            return Some(original);
         }
         let mut out=if self.composer.body_text().is_empty(){String::new()}else{"\n\n".into()};
         let mut seen=0;
         for row in selected{
             let msg=row.chat.as_ref()?;
-            if msg.source.len()>MAX_DRAFT_BYTES{return None;}
+            let original=self.chat_copy_at(page,row.index,&msg.source)?;
+            if original.len()>MAX_DRAFT_BYTES{return None;}
             if seen>0{out.push('\n');}
             let role=match msg.role{ChatRole::User=>"user",ChatRole::Assistant=>"assistant"};
-            out.push_str(&format!("> [{role} #{}]\n",row.index));
-            let body=msg.source.replace("\r\n","\n");
+            let label=self.transcript_sequence(row.index,Some(page)).map_or_else(||row.index.to_string(),|seq|seq.to_string());
+            out.push_str(&format!("> [{role} #{label}]\n"));
+            let body=original.replace("\r\n","\n");
             for line in body.split('\n'){
                 if out.len().checked_add(line.len())?.checked_add(3)?>MAX_DRAFT_BYTES{return None;}
                 out.push_str("> ");out.push_str(line);out.push('\n');
@@ -270,8 +275,8 @@ impl Model {
     /// Clipboard payload only for a currently visible, unchanged fixture row.
     /// No clipboard access or effects in the shared model.
     pub fn chat_selection_action(&self,command:ChatSelectionCommand)->Option<Action>{
-        let token=self.chat_selection.token(self.chat_token()?)?;
-        self.chat_selection.allows(command,&self.display.rows)
+        let token=self.chat_selection.token(self.transcript_token()?)?;
+        self.chat_selection.allows(command,&self.presentation_display().rows)
             .then_some(Action::ChatSelect{token,command})
     }
     pub fn chat_pick(&self,index:usize)->Option<ControlSpec>{
@@ -281,15 +286,17 @@ impl Model {
             action:Some(action),selected})
     }
     pub fn chat_selection_status(&self)->String{
-        if self.chat_token().is_none(){return String::new();}
+        if self.transcript_token().is_none(){return String::new();}
         format!("{}: {}",self.text(Text::ChatSelected),self.chat_selection.count())
     }
     pub fn chat_selection_copy_token(&self)->Option<ChatSelectionToken>{
         if self.chat_selection.count()==0{return None;}
-        self.chat_selection.token(self.chat_token()?)
+        self.chat_selection.token(self.transcript_token()?)
     }
     pub fn chat_copy_selected(&self,token:ChatSelectionToken)->Option<String>{
         if self.chat_selection_copy_token()!=Some(token){return None;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.service_review.history_selected_chat().is_some(){return self.service_review.history_export_selection(token.page,&self.chat_selection);}
         self.chat_selection.jsonl(&self.display.rows)
     }
     pub fn chat_code_token(&self,index:usize,block:usize)->Option<ChatCodeToken>{
