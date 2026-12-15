@@ -108,6 +108,9 @@ impl Target {
         })
     }
 
+    /// Exact registry account, without exposing identifiers or credentials.
+    pub fn account(&self) -> &AccountKey { &self.account }
+
     pub fn request(&self) -> &Request {
         &self.request
     }
