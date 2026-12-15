@@ -322,8 +322,11 @@ impl ProductStarting {
     ) -> Result<(), admission::Error> {
         owner.check_process_owner(&self.instance, journal, &self.account).await?;
         if self.physical.check().is_err() { let _ = owner.suspend().await; return Err(admission::Error::Review); }
-        let result = self.inner.bootstrap(pool, &journal.journal, &mut journal.anchor,
-            authority, review, connection, decoder, host, observation, timeout_ms, clock).await;
+        let result = {
+            let mut checked_host = super::codex_physical::CheckedStartup { boundary: &self.physical, inner: host };
+            self.inner.bootstrap(pool, &journal.journal, &mut journal.anchor,
+                authority, review, connection, decoder, &mut checked_host, observation, timeout_ms, clock).await
+        };
         let checked = owner.check_process_owner(&self.instance, journal, &self.account).await
             .and_then(|_| self.physical.check().map_err(|_| admission::Error::Review));
         if result.is_err() || checked.is_err() { let _ = owner.suspend().await; }
