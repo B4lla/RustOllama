@@ -126,6 +126,15 @@ async fn usage_unknown_is_not_zero_and_exact_session() -> TestResult {
     let first=db.list_provider_usage(UID,&s,&r,0,1).await?;
     assert_eq!(first.records[0].observation,TokenObservation::Unknown);
     assert_eq!(db.list_provider_usage(UID,&s,&r,first.next.ok_or(StoreError::Integrity)?,1).await?.records[0].observation,TokenObservation::Measured(0));
+    db.revoke_provider_account(UID,&k,111).await?;
+    db.close_session(UID,&s,112).await?;
+    let historical=db.list_provider_usage(UID,&s,&r,0,10).await?;
+    assert_eq!(historical.records.len(),2);
+    assert_eq!(historical.records[0].observation,TokenObservation::Unknown);
+    assert_eq!(historical.records[1].observation,TokenObservation::Measured(0));
+    assert!(db.list_provider_usage(UID+1,&s,&r,0,10).await.is_err());
+    assert!(db.list_provider_usage(UID,&SessionId::parse("other")?,&r,0,10).await.is_err());
+    assert!(db.append_provider_usage(UID,&s,&r,2,&d,113).await.is_err());
     db.close().await;Ok(())
 }
 

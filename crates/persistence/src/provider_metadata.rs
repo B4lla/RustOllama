@@ -34,7 +34,7 @@ pub struct ProviderBinding {pub account:ProviderAccountKey,pub capability_revisi
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum UsageMetric {Input,Output,Cached,Context,Billed}
 impl UsageMetric {
-    fn as_str(self)->&'static str {match self {Self::Input=>"input_tokens",Self::Output=>"output_tokens",Self::Cached=>"cached_tokens",Self::Context=>"context_tokens",Self::Billed=>"billed_tokens"}}
+    pub fn as_str(self)->&'static str {match self {Self::Input=>"input_tokens",Self::Output=>"output_tokens",Self::Cached=>"cached_tokens",Self::Context=>"context_tokens",Self::Billed=>"billed_tokens"}}
     fn parse(s:&str)->Result<Self>{match s {"input_tokens"=>Ok(Self::Input),"output_tokens"=>Ok(Self::Output),"cached_tokens"=>Ok(Self::Cached),"context_tokens"=>Ok(Self::Context),"billed_tokens"=>Ok(Self::Billed),_=>Err(StoreError::Integrity)}}
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -158,12 +158,24 @@ impl Instance {
         sqlx::query("INSERT INTO provider_usage_receipt VALUES(?,?,?,?,?,?,?,?)").bind(&owner).bind(run.as_str()).bind(seq).bind(d.metric.as_str()).bind(value).bind(kind).bind(&d.evidence_ref).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;uint(seq)
     }
+    /// Historical observations remain readable after session closure or account revocation.
+    /// A deleted conversation, mismatched session or owner is not readable.
     pub async fn list_provider_usage(&self,uid:u32,session:&SessionId,run:&RunId,after:u64,limit:u32)->Result<UsagePage> {
         if !(1..=64).contains(&limit) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
-        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
-        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding WHERE owner_id=? AND session_id=? AND run_id=?)").bind(&owner).bind(session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
-        if exists!=1 {return Err(StoreError::ProviderTransition);}
+        // Reading historical usage is distinct from granting live session access.
+        // Require the exact owner, run and session; deleted conversations remain hidden.
+        let owner: String = sqlx::query_scalar(
+            "SELECT l.owner_id FROM local_owner l
+             JOIN provider_turn_binding t USING(owner_id)
+             JOIN run_session r ON r.owner_id=t.owner_id AND r.run_id=t.run_id AND r.session_id=t.session_id
+             JOIN conversation_session s ON s.owner_id=t.owner_id AND s.session_id=t.session_id
+             JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
+             WHERE l.singleton=1 AND l.linux_uid=?1 AND t.session_id=?2 AND t.run_id=?3
+               AND c.deleted_ms IS NULL",
+        )
+            .bind(i64::from(uid)).bind(session.as_str()).bind(run.as_str())
+            .fetch_optional(&mut *tx).await?.ok_or(StoreError::ProviderTransition)?;
         let rows:Vec<(i64,String,Option<i64>,String,i64)>=sqlx::query_as("SELECT seq,metric,value,observation,recorded_ms FROM provider_usage_receipt WHERE owner_id=? AND run_id=? AND seq>? ORDER BY seq LIMIT ?")
             .bind(&owner).bind(run.as_str()).bind(int(after)?).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
         let mut records=Vec::new();let mut prior=after;

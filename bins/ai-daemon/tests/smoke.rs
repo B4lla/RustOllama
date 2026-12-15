@@ -448,3 +448,66 @@ async fn backup_content_preflight_cli_does_not_export_or_hide_missing_blobs() ->
     assert!(!dir.path().join("cas-v1").exists());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_provider_usage_preserves_unknown_and_hides_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_domain::{ConversationId, CorrelationId, Origin, OwnerId, RunEvent, RunEventInput,
+        RunId, RunState, SessionId, Version};
+    use ai_persistence::{BillingKind, CapabilityDraft, Instance, ProviderAccountDraft,
+        ProviderKind, TokenObservation, UsageDraft, UsageMetric};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let uid = ai_ipc::linux::local_uid()?;
+    let owner = OwnerId::parse("local")?;
+    let chat = ConversationId::parse("chat")?;
+    let session = SessionId::parse("saved")?;
+    let run = RunId::parse("run")?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(uid, &owner).await?;
+    db.create_conversation(uid, &chat, 100).await?;
+    db.create_session(uid, &session, &chat, 101).await?;
+    db.create_session(uid, &SessionId::parse("other")?, &chat, 101).await?;
+    let event = RunEvent::new(RunEventInput {
+        owner, run: run.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 1, created_ms: 102, timestamp_ms: 102,
+        origin: Origin::Local, state: RunState::Queued,
+    })?;
+    db.append_session_start(uid, &session, &event).await?;
+    let account = db.record_provider_account(uid, &ProviderAccountDraft {
+        id: "sensitive-account".into(), provider: ProviderKind::Claude,
+        billing: BillingKind::Subscription, vault_ref: Some("sensitive-vault".into()),
+    }, 0, 103).await?;
+    db.append_provider_capability(uid, &account, 0, &CapabilityDraft {
+        hash: [1;32], adapter_version: "sample".into(), expires_ms: None,
+    }, 104).await?;
+    db.bind_provider_session(uid, &session, &account, 1, "sensitive-thread", 105).await?;
+    db.bind_provider_turn(uid, &session, &run, &account, 1, "sensitive-turn", 106).await?;
+    let mut draft = UsageDraft {
+        metric: UsageMetric::Input, observation: TokenObservation::Unknown,
+        evidence_ref: "sensitive-evidence".into(),
+    };
+    db.append_provider_usage(uid, &session, &run, 0, &draft, 107).await?;
+    draft.observation = TokenObservation::Measured(0);
+    db.append_provider_usage(uid, &session, &run, 1, &draft, 108).await?;
+    db.revoke_provider_account(uid, &account, 109).await?;
+    db.close_session(uid, &session, 110).await?;
+    db.close().await;
+    let call = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("lab-provider-usage").arg(dir.path()).args(args).output();
+    let out = call(&["saved", "run"])?;
+    assert!(out.status.success());
+    let shown = String::from_utf8(out.stdout)?;
+    assert!(shown.contains("sequence=1 metric=input_tokens observation=unknown value=none"));
+    assert!(shown.contains("sequence=2 metric=input_tokens observation=measured value=0"));
+    assert!(!shown.contains("sensitive-"));
+    let page = call(&["saved", "run", "1"])?;
+    assert!(page.status.success());
+    let shown = String::from_utf8(page.stdout)?;
+    assert!(!shown.contains("sequence=1 "));
+    assert!(shown.contains("sequence=2 "));
+    assert!(!call(&["other", "run"])?.status.success());
+    assert!(!call(&["saved", "run", "invalid"])?.status.success());
+    Ok(())
+}
