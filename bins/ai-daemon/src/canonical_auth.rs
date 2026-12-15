@@ -669,6 +669,59 @@ pub async fn register_claude_at(
         )
         .await?)
 }
+/// Product registration of an already authenticated isolated Claude profile.
+/// Separate native monotonic and durable clocks; the broker deny-list is
+/// checked before and after independent login/entitlement observation.
+pub async fn register_claude_with_broker<B: ai_provider_gateway::credential_vault::OsStore>(
+    db: &Instance,
+    broker: &mut ai_provider_gateway::credential_broker::host::Service<B>,
+    key: &AccountKey,
+    requested_scope: &Scope,
+    authority: &mut impl Authority,
+    expected_epoch: u64,
+    mut native_clock: impl FnMut() -> u64,
+    mut storage_clock: impl FnMut() -> Result<u64>,
+    confirmed: bool,
+) -> Result<ProviderAccountKey> {
+    if !confirmed || key.provider.as_str() != "claude" {
+        return Err(Error::Mismatch);
+    }
+    let uid = scope(db, key, requested_scope).await?;
+    let before = storage_clock()?;
+    check_native_broker(broker, key, before).await?;
+    let native_before = native_clock();
+    let observation = authority.current(key, requested_scope)?;
+    let native_after = native_clock();
+    if native_after < native_before
+        || observation.observed_at_ms < native_before
+        || &observation.verified.account.key != key
+        || &observation.verified.account.scope != requested_scope
+    {
+        return Err(Error::Mismatch);
+    }
+    let pin = Pin::new(observation.clone(), native_after)?;
+    let observed = storage_clock()?;
+    if observed < before || observed.saturating_sub(before) >= 30_000 {
+        return Err(Error::Mismatch);
+    }
+    check_native_broker(broker, key, observed).await?;
+    if scope(db, key, requested_scope).await? != uid {
+        return Err(Error::Mismatch);
+    }
+    let final_native = native_clock();
+    let final_storage = storage_clock()?;
+    if final_native < native_after || final_storage < observed
+        || final_storage.saturating_sub(before) >= 30_000
+    {
+        return Err(Error::Mismatch);
+    }
+    pin.matches(&observation, final_native)?;
+    Ok(db.record_native_provider_account(
+        uid, key.account.as_str(), ProviderKind::Claude, expected_epoch,
+        claude_proof(&observation)?, final_storage,
+    ).await?)
+}
+
 /// Fresh native Claude observation and canonical account epoch are both
 /// required before admission/reconnect. This does not start the native UI.
 pub async fn review_claude(
