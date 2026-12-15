@@ -26,6 +26,8 @@ mod service_review;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 mod product_credentials_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+mod claude_native_terminal;
+#[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 pub mod claude_runtime_view;
 #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
 pub mod codex_runtime_view;
@@ -1697,11 +1699,18 @@ pub fn model_from_args() -> io::Result<Model> {
 }
 fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    let (args,claude_native_terminal)=claude_native_terminal::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,codex_runtime)=codex_runtime_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args,claude_runtime)=claude_runtime_view::split_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     let (args, product_credentials_dir) = product_credentials_view::split_args(args)?;
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if claude_native_terminal.is_some()&&(product_credentials_dir.is_none()||!codex_runtime.is_empty()||!claude_runtime.is_empty()){
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "native Claude terminal requires exclusive offline product configuration and an inventory directory"));
+    }
     let (args, replay_scope) = diagnostic_view::split_replay_args(args)?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
@@ -1772,6 +1781,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     if let Some(dir)=product_credentials_dir{model.service_review.configure_credentials(dir);}
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    if let Some(config)=claude_native_terminal{model.service_review.configure_claude_native_terminal(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     if let Some(config)=browser_review{model.service_review.configure_browser(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
