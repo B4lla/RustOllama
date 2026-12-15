@@ -83,11 +83,11 @@ fn read_binding_file(path:&Path,bindings:&mut Vec<FileBinding>,cancel:&AtomicBoo
     Ok(())
 }
 pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<FileBinding>)>{
-    let Some(i)=args.iter().position(|a|a=="--project-files"||a=="--project-files-write-lab"||a=="--project-files-config")else{return Ok((args,Vec::new()));};
+    let Some(i)=args.iter().position(|a|a=="--project-files"||a=="--project-files-write-lab"||a=="--project-files-config"||a=="--project-files-config-write-lab")else{return Ok((args,Vec::new()));};
     if i==0{return Err(invalid_binding());}
     let tail=args.split_off(i);
     let mut bindings=Vec::new();
-    if tail.first().is_some_and(|a|a=="--project-files-config"){
+    if tail.first().is_some_and(|a|a=="--project-files-config"||a=="--project-files-config-write-lab"){
         let [_,path]=tail.as_slice()else{return Err(invalid_binding());};
         read_binding_file(&PathBuf::from(path),&mut bindings,&AtomicBool::new(false))?;
     }else{
@@ -99,6 +99,39 @@ pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsStr
 #[derive(Clone)]
 pub(crate) struct MappingSource{pub path:PathBuf,pub instance:PathBuf,pub fixtures:PathBuf,pub session:Option<PathBuf>}
 impl MappingSource{
+    pub(crate) fn save_restrictions(&self,before:&[FileBinding],after:&[FileBinding])->Result<Vec<FileBinding>,Failure>{
+        use std::{fs::{self,OpenOptions,File},io::Write,os::unix::fs::{MetadataExt,OpenOptionsExt}};
+        let flag=AtomicBool::new(false);
+        // Only remove an existing association or reduce its authority.
+        if before==after||after.iter().any(|b|!before.iter().any(|old|old.workspace==b.workspace&&old.project==b.project&&old.root==b.root&&old.control==b.control&&(!b.write_lab||old.write_lab))){return Err(Failure::Invalid);}
+        let parent=self.path.parent().ok_or(Failure::UnsafeFile)?;
+        if self.path.starts_with(&self.instance)||self.path.starts_with(&self.fixtures)||self.session.as_ref().is_some_and(|p|self.path.starts_with(p)){return Err(Failure::UnsafeFile);}
+        let safe=||->Result<(),Failure>{
+            if fs::canonicalize(parent).map_err(|_|Failure::UnsafeFile)?!=parent||fs::canonicalize(&self.path).map_err(|_|Failure::UnsafeFile)?!=self.path{return Err(Failure::UnsafeFile);}
+            let p=fs::symlink_metadata(parent).map_err(|_|Failure::Io)?;let m=fs::symlink_metadata(&self.path).map_err(|_|Failure::Io)?;
+            if !p.is_dir()||p.mode()&0o077!=0||!m.is_file()||m.nlink()!=1||m.mode()&0o077!=0||m.uid()!=p.uid(){return Err(Failure::UnsafeFile);}
+            Ok(())
+        };
+        safe()?;if self.read(&flag)?!=before{return Err(Failure::Changed);}
+        let mut content=String::from("rust-ai-project-files-v1\n");
+        for b in after{
+            let fields=[if b.write_lab{"write-lab"}else{"read"},b.workspace.as_str(),b.project.as_ref().map_or("-",|p|p.as_str()),b.root.to_str().ok_or(Failure::Invalid)?,b.control.to_str().ok_or(Failure::Invalid)?];
+            if fields.iter().any(|s|s.is_empty()||s.chars().any(char::is_control)){return Err(Failure::Invalid);}
+            content.push_str(&fields.join("\t"));content.push('\n');
+        }
+        if content.len()>MAX_BINDINGS_BYTES{return Err(Failure::Limit);}
+        let tmp=parent.join(generated_id(".rust-ai-mappings")?);
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|_|Failure::Io)?;
+        let result=(||{
+            file.write_all(content.as_bytes()).map_err(|_|Failure::Io)?;file.sync_all().map_err(|_|Failure::Io)?;drop(file);
+            safe()?;if self.read(&flag)?!=before{return Err(Failure::Changed);}
+            // Atomic replacement in a private directory; not an atomic compare-and-swap against other writers.
+            fs::rename(&tmp,&self.path).map_err(|_|Failure::Io)?;
+            File::open(parent).and_then(|d|d.sync_all()).map_err(|_|Failure::Io)?;
+            let observed=self.read(&flag)?;if observed!=after{return Err(Failure::Changed);}Ok(observed)
+        })();
+        if result.is_err(){let _=fs::remove_file(&tmp);}result
+    }
     pub(crate) fn read(&self,cancel:&AtomicBool)->Result<Vec<FileBinding>,Failure>{
         catalog_capture::check(cancel)?;
         let mut bindings=Vec::new();
@@ -367,6 +400,20 @@ mod tests{
         assert!(split_file_bindings(args).is_err());
         let (_,b)=split_file_bindings(vec!["fixtures".into(),"--project-files-write-lab".into(),"w".into(),"p".into(),writable.into_os_string(),write_ctl.into_os_string()])?;
         assert!(b[0].write_lab);Ok(())
+    }
+    #[test]fn mapping_save_restricts_authority_and_checks_observed_manifest()->io::Result<()>{
+        use std::os::unix::fs::PermissionsExt;
+        let dir=tempfile::tempdir()?;let base=std::fs::canonicalize(dir.path())?;
+        std::fs::set_permissions(&base,std::fs::Permissions::from_mode(0o700))?;
+        let instance=base.join("db");let fixtures=base.join("fixtures");let root=base.join("root");let control=base.join("control");
+        for p in [&instance,&fixtures,&root,&control]{std::fs::create_dir(p)?;}
+        let path=base.join("mappings.tsv");std::fs::write(&path,format!("rust-ai-project-files-v1\nwrite-lab\tw\t-\t{}\t{}\n",root.display(),control.display()))?;
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600))?;
+        let source=MappingSource{path,instance,fixtures,session:None};let flag=AtomicBool::new(false);
+        let old=source.read(&flag).map_err(|_|io::Error::other("read"))?;let mut reduced=old.clone();reduced[0].write_lab=false;
+        assert!(source.save_restrictions(&old,&reduced).is_ok_and(|v|v==reduced));
+        assert!(source.save_restrictions(&reduced,&old).is_err());assert!(source.save_restrictions(&old,&[]).is_err());
+        assert!(source.save_restrictions(&reduced,&[]).is_ok_and(|v|v.is_empty()));Ok(())
     }
     #[test]fn reload_mapping_source_can_remove_all_but_refuses_protected_paths()->io::Result<()>{
         use std::os::unix::fs::PermissionsExt;
