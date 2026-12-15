@@ -284,7 +284,7 @@ fn codex_journal_id(installation: Hash, owner: &ai_domain::OwnerId) -> Hash {
 impl ProductCodexJournal {
     fn check(&mut self, instance: &Arc<Instance>) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.instance, instance) { return Err(Error::Denied); }
-        self.journal.check_private_path(&self.path, self.uid).map_err(Error::CodexJournal)?;
+        self.journal.bind_private_path(&self.path, self.uid).map_err(Error::CodexJournal)?;
         self.journal.require_published(&mut self.anchor).map_err(Error::CodexJournal)?;
         Ok(())
     }
@@ -370,6 +370,140 @@ impl ProductCredentials {
             decoder, authority, group, terminal, clock).await
     }
 }
+/// Concrete product lifecycle operations. The supplied journal must belong
+/// to the retained owner and its OS witness must match before and after each
+/// operation. Generic laboratory helpers remain separate.
+impl ProductCredentials {
+    async fn check_codex_anchored(&mut self, journal: &mut ProductCodexJournal)
+        -> Result<(), crate::canonical_auth::Error> {
+        if journal.check(&self.instance).is_err() {
+            let _ = self.suspend().await;
+            return Err(crate::canonical_auth::Error::Mismatch);
+        }
+        Ok(())
+    }
+
+    pub async fn recover_codex_registration_anchored<V>(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        key: &ai_provider_gateway::AccountKey,
+        scope: &ai_provider_gateway::Scope,
+        source: &mut V,
+        confirmed: bool,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ProviderAccountKey, crate::provider_auth_launcher::Error>
+    where V: crate::native_registration::PendingRecoverySource + crate::native_registration::SelectionSource {
+        use crate::provider_auth_launcher::Error as LaunchError;
+        if !confirmed { return Err(LaunchError::Denied); }
+        self.check_codex_anchored(journal).await.map_err(LaunchError::Authority)?;
+        let result = self.recover_codex_registration(&mut journal.journal, &mut journal.anchor,
+            key, scope, source, true, clock).await;
+        let checked = self.check_codex_anchored(journal).await.map_err(LaunchError::Authority);
+        match (result, checked) {
+            (Ok(epoch), Ok(())) => Ok(epoch),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub async fn review_codex_selection_anchored<V: crate::native_registration::SelectionSource>(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        key: &ai_provider_gateway::AccountKey,
+        scope: &ai_provider_gateway::Scope,
+        epoch: &ProviderAccountKey,
+        source: &mut V,
+        confirmed: bool,
+    ) -> Result<ai_provider_gateway::codex::profile_journal::SelectionReview, crate::provider_auth_launcher::Error> {
+        use crate::provider_auth_launcher::Error as LaunchError;
+        if !confirmed { return Err(LaunchError::Denied); }
+        self.check_codex_anchored(journal).await.map_err(LaunchError::Authority)?;
+        let result = self.review_codex_selection(&journal.journal, &mut journal.anchor,
+            key, scope, epoch, source, true).await;
+        let checked = self.check_codex_anchored(journal).await.map_err(LaunchError::Authority);
+        match (result, checked) {
+            (Ok(review), Ok(())) => Ok(review),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub async fn reconnect_codex_anchored(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        selection: &ai_provider_gateway::codex::profile_journal::SelectionReview,
+        review: &crate::canonical_provider::Review<'_>,
+        revision: u64,
+        checkpoint: &ai_provider_gateway::codex::checkpoint::RestoreReview,
+        segment: ai_provider_gateway::lifecycle::sessions::Segment,
+        pool: &mut ai_provider_gateway::lifecycle::Pool,
+        book: &mut ai_provider_gateway::lifecycle::sessions::Book,
+    ) -> Result<(), crate::canonical_auth::Error> {
+        self.check_codex_anchored(journal).await?;
+        let result = self.reconnect_codex(&journal.journal, &mut journal.anchor,
+            selection, review, revision, checkpoint, segment, pool, book).await;
+        let checked = self.check_codex_anchored(journal).await;
+        result.and(checked)
+    }
+
+    pub async fn revoke_codex_anchored(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        key: &ai_provider_gateway::AccountKey,
+        epoch: &ProviderAccountKey,
+        generation: u64,
+        confirmed: bool,
+        evidence: &ai_domain::EvidenceId,
+    ) -> Result<Vec<ai_provider_gateway::credential_broker::Grant>, crate::canonical_auth::Error> {
+        if !confirmed { return Err(crate::canonical_auth::Error::Mismatch); }
+        self.check_codex_anchored(journal).await?;
+        let result = self.revoke_codex(&mut journal.journal, &mut journal.anchor,
+            key, epoch, generation, true, evidence).await;
+        let checked = self.check_codex_anchored(journal).await;
+        match (result, checked) {
+            (Ok(stops), Ok(())) => Ok(stops),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub async fn logout_codex_anchored(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        epoch: &ProviderAccountKey,
+        original_generation: u64,
+        prepared: ai_provider_gateway::lifecycle::process::logout::Prepared,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        host: &mut impl ai_provider_gateway::lifecycle::process::logout::Host,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        timeout_ms: u64,
+        clock: impl FnMut() -> u64,
+    ) -> Result<ai_domain::EvidenceId, crate::canonical_auth::Error> {
+        self.check_codex_anchored(journal).await?;
+        let result = self.logout_codex(&mut journal.journal, &mut journal.anchor,
+            epoch, original_generation, prepared, decoder, host, group, timeout_ms, clock).await;
+        let checked = self.check_codex_anchored(journal).await;
+        match (result, checked) {
+            (Ok(evidence), Ok(())) => Ok(evidence),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub async fn reconcile_codex_uncertain_anchored(
+        &mut self,
+        journal: &mut ProductCodexJournal,
+        key: &ai_provider_gateway::AccountKey,
+        epoch: Option<&ProviderAccountKey>,
+        source: &mut impl crate::canonical_auth::UncertainRecoverySource,
+        confirmed: bool,
+        clock: impl FnMut() -> u64,
+    ) -> Result<(), crate::canonical_auth::Error> {
+        if !confirmed { return Err(crate::canonical_auth::Error::Mismatch); }
+        self.check_codex_anchored(journal).await?;
+        let result = self.reconcile_codex_uncertain(&mut journal.journal, &mut journal.anchor,
+            key, epoch, source, true, clock).await;
+        let checked = self.check_codex_anchored(journal).await;
+        result.and(checked)
+    }
+}
+
 /// Foreground native login retains both the hosted endpoint and the exact
 /// broker from the originating credential owner. A failed or paused drive
 /// does not consume either; the caller can explicitly suspend or reconcile.
