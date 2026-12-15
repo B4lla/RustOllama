@@ -384,6 +384,21 @@ impl ExternalRecovery{
         if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
         Ok(())
     }
+    /// Metadata-only inspection while the exact external fence is held.
+    /// No Catalog::open, profile mutation, admission or release is permitted.
+    pub fn profile_status(&self)->Result<Vec<(ProfileStatus,bool)>,Error>{
+        self.revalidate()?;
+        let root=self.journal.root();
+        let raw=read_catalog(root)?;
+        let decoded=decode_catalog(root,&self.owner,raw.as_deref())?;
+        let rows=decoded.profiles.values.iter().map(|p|{
+            let paths_available=p.check().is_ok();
+            let private_paths_ready=paths_available&&private_profile_paths(root,p).is_ok();
+            (ProfileStatus{account:p.account.clone(),paths_available},private_paths_ready)
+        }).collect();
+        self.revalidate()?;
+        Ok(rows)
+    }
     /// Trusted operator has independently checked all external processes
     /// and background sessions. A token alone is NOT evidence of absence.
     /// No signals, process adoption, or automatic release on child exit.
@@ -407,6 +422,18 @@ impl ExternalRecovery{
 pub struct ProfileStatus {
     pub account: AccountKey,
     pub paths_available: bool,
+}
+/// Common private-path observation for both idle and fenced metadata.
+#[cfg(target_os="linux")]
+fn private_profile_paths(root:&Path,p:&Profile)->Result<(),Error>{
+    use std::os::unix::fs::MetadataExt;
+    let uid=fs::metadata(root).map_err(|_|Error::Io)?.uid();
+    for path in [&p.home,&p.config,&p.temp]{
+        let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+        if !m.is_dir()||m.uid()!=uid||m.mode()&0o077!=0{return Err(Error::Path);}
+    }
+    p.check()?;
+    Ok(())
 }
 pub struct Catalog {
     journal: Journal,
@@ -531,17 +558,9 @@ impl Catalog {
     }
     #[cfg(target_os = "linux")]
     fn check_private_paths(&self,key:&AccountKey)->Result<(),Error>{
-        use std::os::unix::fs::MetadataExt;
         self.identity(key)?;
-        let p = self.profiles.select(key)?;
-        let uid = fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
-        for path in [&p.home,&p.config,&p.temp] {
-            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
-            if !m.is_dir() || m.uid()!=uid || m.mode()&0o077!=0 {
-                return Err(Error::Path);
-            }
-        }
-        p.check()?;
+        let p=self.profiles.select(key)?;
+        private_profile_paths(self.journal.root(),p)?;
         self.journal.check_root().map_err(|_|Error::Uncertain)
     }
     /// Paths are private local metadata. Only display them to the human
