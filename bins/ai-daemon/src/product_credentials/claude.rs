@@ -68,12 +68,14 @@ pub struct ClaudeEnd{
     pub quiescent:bool,
 }
 #[derive(Debug)]
-pub struct IdleRevokeFailure{
+pub struct IdleAccountFailure{
     pub error:crate::claude_accounts::Error,
     pub product_fault:Option<Error>,
     pub suspension_fault:Option<Error>,
 }
-impl IdleRevokeFailure{
+/// Compatibility name for existing idle revocation callers.
+pub type IdleRevokeFailure=IdleAccountFailure;
+impl IdleAccountFailure{
     fn new(error:crate::claude_accounts::Error)->Self{Self{error,product_fault:None,suspension_fault:None}}
     fn review()->Self{Self::new(crate::claude_accounts::Error::Review)}
 }
@@ -97,30 +99,75 @@ impl SharedProductCredentials{
             authority,observer,ui,revision).await?;
         Ok(ProductClaude{host,revocation,ended:false,feed_issued:false,ui_revoked:false,switch_blocked:false,account_revocation_attempted:false})
     }
+    /// Register an independently reviewed native login with the already
+    /// running product's sole F01/F18 owner. The catalog selection is
+    /// reconstructed from this instance, never from another profile root.
+    /// No official login flow is implemented here; CLI exit is not proof.
+    pub async fn register_idle_claude<A:authorization::Authority>(
+        &self,account:&str,session:&SessionId,scope:&ai_provider_gateway::Scope,
+        authority:A,terminal:&mut Terminal,mut native_clock:impl FnMut()->u64,
+    )->Result<ProviderAccountKey,IdleAccountFailure>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
+        use crate::claude_accounts as accounts;
+        let denied=IdleAccountFailure::review;
+        let uid=ai_ipc::linux::local_uid().map_err(|_|denied())?;
+        let owner=self.instance.local_owner_id(uid).await.map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(denied)?;
+        if owner!=scope.owner{return Err(denied());}
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|denied())?,
+            account:AccountId::parse(account).map_err(|_|denied())?};
+        let journal=Journal::open(self.instance.instance_directory()).map_err(|_|denied())?;
+        let catalog=Catalog::open(journal,owner).map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
+        let mut selection=catalog.select(&key,scope,authority,||Ok(native_clock())).map_err(|e|
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
+        let description=format!("Register independently reviewed Claude account {} for local conversation {} / session {}.",
+            account.escape_default(),scope.conversation.as_str().escape_default(),session.as_str().escape_default());
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|denied())?{
+            return Err(denied());
+        }
+        // No shared broker lock is held during the human confirmation.
+        self.maintain_once().await.map_err(|e|IdleAccountFailure{
+            error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
+        let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
+            .await.map_err(|_|denied())?;
+        let result=accounts::register(&self.instance,uid,session,&mut *broker,&mut selection,true,native_clock).await;
+        drop(broker);
+        match result{
+            Ok(key)=>Ok(key),
+            Err(error)=>{
+                let suspension_fault=if matches!(&error,accounts::Error::ReconciliationRequired){
+                    self.suspend().await.err()
+                }else{None};
+                Err(IdleAccountFailure{error,product_fault:None,suspension_fault})
+            }
+        }
+    }
     /// Revoke a registered idle Claude account using the existing native
     /// catalog lease and canonical revocation. No second SQLite instance,
     /// token inspection, logout or arbitrary account selection.
     pub async fn revoke_idle_claude(&self,account:&ProviderAccountKey,terminal:&mut Terminal)
-        ->Result<(),IdleRevokeFailure>{
+        ->Result<(),IdleAccountFailure>{
         use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
         use crate::claude_accounts::{self as accounts,RevokeReview};
-        let before=||IdleRevokeFailure::review();
+        let before=||IdleAccountFailure::review();
         if account.epoch!=1{return Err(before());}
         let uid=ai_ipc::linux::local_uid().map_err(|_|before())?;
         let owner=self.instance.local_owner_id(uid).await.map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
         let journal=Journal::open(self.instance.instance_directory()).map_err(|_|before())?;
         let catalog=Catalog::open(journal,owner).map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Catalog(e)))?;
+            IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
         let saved=self.instance.provider_account(uid,account).await.map_err(|e|
-            IdleRevokeFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
+            IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(before)?;
         if saved.provider!=ai_persistence::ProviderKind::Claude
             ||saved.billing!=ai_persistence::BillingKind::Subscription||saved.revoked_ms.is_some()
-            ||!catalog.accounts().map_err(|e|IdleRevokeFailure::new(accounts::Error::Catalog(e)))?
+            ||!catalog.accounts().map_err(|e|IdleAccountFailure::new(accounts::Error::Catalog(e)))?
                 .iter().any(|a|a.account.as_str()==account.id&&a.provider.as_str()=="claude"){
             return Err(before());
         }
-        let observed_ms=accounts::storage_now().map_err(IdleRevokeFailure::new)?;
+        let observed_ms=accounts::storage_now().map_err(IdleAccountFailure::new)?;
         let expires_ms=observed_ms.checked_add(30_000).ok_or_else(before)?;
         let description=format!("Revoke local authorization for idle Claude account {} epoch {}. This is not provider logout.",
             account.id.escape_default(),account.epoch);
@@ -131,7 +178,7 @@ impl SharedProductCredentials{
         let evidence=ai_domain::EvidenceId::parse(&format!("claude-revoke-{:032x}",u128::from_le_bytes(bytes)))
             .map_err(|_|before())?;
         let review=RevokeReview{account:account.clone(),observed_ms,expires_ms,evidence,confirmed:true};
-        self.maintain_once().await.map_err(|e|IdleRevokeFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
+        self.maintain_once().await.map_err(|e|IdleAccountFailure{error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
         let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
             .await.map_err(|_|before())?;
         let result=accounts::revoke_idle(&self.instance,uid,&catalog,&mut *broker,&review,
@@ -143,7 +190,7 @@ impl SharedProductCredentials{
                 let suspension_fault=if matches!(&error,accounts::Error::ReconciliationRequired){
                     self.suspend().await.err()
                 }else{None};
-                Err(IdleRevokeFailure{error,product_fault:None,suspension_fault})
+                Err(IdleAccountFailure{error,product_fault:None,suspension_fault})
             }
         }
     }
