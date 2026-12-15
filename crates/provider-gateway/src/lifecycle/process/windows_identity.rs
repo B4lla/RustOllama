@@ -26,7 +26,7 @@ $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 $allowed=@($sid,'S-1-5-18','S-1-5-32-544')
 if($owner -ne $sid){throw 'owner'}
 if($kind -eq 'root' -and -not $acl.AreAccessRulesProtected){throw 'inheritance'}
-$raw=New-Object System.Security.AccessControl.RawSecurityDescriptor($acl.Sddl)
+$raw=[System.Security.AccessControl.RawSecurityDescriptor]::new($acl.Sddl)
 if($null -eq $raw.DiscretionaryAcl){throw 'null dacl'}
 $full=$false
 foreach($rule in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){
@@ -112,6 +112,17 @@ impl Principal {
         String::from_utf8(bytes).map_err(|_|Error::Review)
     }
     pub fn sid(&self)->&str{&self.sid}
+    /// Stable local application principal derived from the verified SID.
+    /// The F01 Windows binding must persist this exact owner, not a Linux UID
+    /// or an arbitrary value sent by the UI.
+    pub fn owner(&self)->Result<ai_domain::OwnerId,Error>{
+        let mut h=Sha256::new();
+        h.update(b"rust-ai/windows-owner/v1");
+        h.update(self.sid.as_bytes());
+        let hash=h.finalize();
+        let hex:String=hash.iter().map(|b|format!("{b:02x}")).collect();
+        ai_domain::OwnerId::parse(&format!("win-{hex}")).map_err(|_|Error::Review)
+    }
     pub fn system_root(&self)->&Path{&self.system_root}
     pub fn revalidate(&self)->Result<(),Error>{
         if self.probe(None,"identity")?.trim()!=self.sid{return Err(Error::Review);}

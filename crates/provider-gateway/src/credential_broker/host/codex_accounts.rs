@@ -364,6 +364,65 @@ impl<B: OsStore> Service<B> {
         Ok(evidence)
     }
 
+    /// Windows owner is derived from the authenticated local SID. The
+    /// caller cannot select a different F01 owner or install a custom
+    /// verification host for this concrete route.
+    #[cfg(windows)]
+    pub async fn enroll_codex_windows<P: crate::codex::anchor_store::Protection, R: AnchorStore, S: AnchorStore>(
+        &mut self, registry: &mut crate::codex::account_registry::Registry<P,R>,
+        journal: &mut Journal, store: &mut S, pool: &mut Pool, clock: &impl Clock,
+        request: enrollment::Request, decoder: &wire_v2::Decoder,
+        principal: crate::lifecycle::process::windows_identity::Principal,
+        policy: crate::lifecycle::process::windows_enrollment::Policy,
+        cancel: &tokio::sync::watch::Receiver<bool>, progress: &tokio::sync::watch::Sender<enrollment::Progress>,
+    ) -> Result<AccountEntry, Error> {
+        principal.revalidate().map_err(Error::Registry)?;
+        let owner = principal.owner().map_err(Error::Registry)?;
+        let account = request.prepared.review().account.clone();
+        if owner != account.owner || &owner != registry.owner() || &owner != self.broker.owner()
+            || policy.account != account { return Err(Error::Denied); }
+        self.check_codex_enrollment(journal, store, pool, clock, request.prepared.review()).await?;
+        let witness = request.containment.witness().map_err(Error::Registry)?;
+        let mut platform = crate::lifecycle::process::windows_enrollment::WindowsEnrollment::new(
+            &request.prepared, principal, policy, witness).map_err(Error::Registry)?;
+        let entry = {
+            let mut authority = crate::codex::account_registry::EnrollmentHost::new(registry, &mut platform);
+            self.enroll_codex(journal, store, pool, clock, request, decoder,
+                &mut authority, cancel, progress).await?
+        };
+        if !registry.review_ready(journal, store, &account).map_err(Error::Registry)? {
+            progress.send_replace(enrollment::Progress::RecoveryRequired);
+            return Err(Error::Denied);
+        }
+        Ok(entry)
+    }
+
+    /// Real official Windows logout, verified job drain and registry
+    /// retirement. The caller must revoke the current generation first.
+    #[cfg(windows)]
+    pub async fn logout_codex_windows<P: crate::codex::anchor_store::Protection, R: AnchorStore>(
+        &mut self, registry: &mut crate::codex::account_registry::Registry<P,R>,
+        journal: &mut Journal, store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        prepared: logout::Prepared, decoder: &wire_v2::Decoder,
+        principal: crate::lifecycle::process::windows_identity::Principal,
+        policy: crate::lifecycle::process::windows_enrollment::Policy,
+        timeout_ms: u64, job: crate::lifecycle::process::job::Group,
+    ) -> Result<EvidenceId, Error> {
+        principal.revalidate().map_err(Error::Registry)?;
+        let owner = principal.owner().map_err(Error::Registry)?;
+        let account = prepared.review().account.clone();
+        if owner != account.owner || &owner != registry.owner() || &owner != self.broker.owner()
+            || policy.account != account { return Err(Error::Denied); }
+        self.check_logout(journal, store, pool, clock, &prepared).await?;
+        let witness = job.witness().map_err(Error::Registry)?;
+        let mut platform = crate::lifecycle::process::windows_enrollment::WindowsLogout::new(
+            &prepared, principal, policy, witness).map_err(Error::Registry)?;
+        let evidence = self.logout_codex_with_job(journal, store, pool, clock,
+            prepared, decoder, &mut platform, timeout_ms, job).await?;
+        self.retire_logged_out_codex(registry, journal, store, pool, clock, &account, &evidence).await?;
+        Ok(evidence)
+    }
+
     /// Complete the separate registry tombstone after actual native logout.
     /// No new enrollment of that identity until this readback has succeeded.
     pub async fn retire_logged_out_codex<P: crate::codex::anchor_store::Protection, R: AnchorStore>(

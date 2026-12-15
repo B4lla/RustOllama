@@ -272,10 +272,16 @@ mod tests {
             .env("RUST_AI_JOB_TEST_CHILD", "1")
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        let witness = group.witness().unwrap();
+        assert!(!witness.attached());
+        assert!(!witness.closed_empty());
         group.attach(&mut child).unwrap();
         group.check_member(&mut child).unwrap();
+        assert!(witness.attached());
         assert_eq!(group.observe_empty(), Ok(false));
         group.request_close();
+        assert!(!witness.attached());
+        assert!(!witness.closed_empty());
         assert!(!group.empty_observed());
         assert!(group.observe_empty().is_err());
         assert!(group.require_closed().is_ok());
@@ -285,6 +291,7 @@ mod tests {
     #[tokio::test]
     async fn job_empty_observation_requires_live_handle_and_completed_child() {
         let mut group = Group::new(review()).unwrap();
+        let witness = group.witness().unwrap();
         let executable = std::env::current_exe().unwrap();
         let mut child = Command::new(executable)
             .arg("--exact").arg("lifecycle::process::job::tests::owned_child_fixture")

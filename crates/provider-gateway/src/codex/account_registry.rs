@@ -224,6 +224,7 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         if result.is_err() { self.poisoned = true; }
         result
     }
+    pub fn owner(&self) -> &OwnerId { &self.owner }
     fn key(&self, account: &AccountKey) -> Result<String> {
         if account.owner != self.owner || account.provider.as_str() != "codex" { return Err(Error::Review); }
         Ok(account.account.as_str().to_owned())
