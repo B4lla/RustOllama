@@ -97,6 +97,10 @@ pub struct Reply {
     pub observation_available: bool,
     #[prost(message, optional, tag = "18")]
     pub observation: Option<Observation>,
+    /// Canonical local conversation verified by the registered daemon.
+    /// Empty only for legacy v1 producers; never a chat authorization.
+    #[prost(string, tag = "19")]
+    pub conversation: String,
 }
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Capability {
@@ -310,6 +314,9 @@ pub fn validate_exchange(q: &Request, r: &Reply) -> Result<(), ControlError> {
         return Err(ControlError::Invalid);
     }
     let stage = Stage::try_from(r.stage).map_err(|_| ControlError::Invalid)?;
+    if !r.conversation.is_empty(){
+        ai_domain::ConversationId::parse(&r.conversation).map_err(|_|ControlError::Invalid)?;
+    }
     if r.code != Code::Ok as i32
         || r.session != q.session
         || r.account != q.account
@@ -383,6 +390,7 @@ pub fn validate_exchange(q: &Request, r: &Reply) -> Result<(), ControlError> {
 pub struct Presentation {
     pub session: String,
     pub account: String,
+    pub conversation: String,
     pub revision: u64,
     pub stage: Stage,
     pub expires_ms: u64,
@@ -396,6 +404,7 @@ pub struct Presentation {
 pub struct ClientSnapshot {
     session: String,
     account: String,
+    expected_conversation:Option<String>,
     next_sequence: u64,
     last_now: u64,
     status: Option<Reply>,
@@ -409,12 +418,21 @@ impl ClientSnapshot {
         Ok(Self {
             session,
             account,
+            expected_conversation:None,
             next_sequence: 1,
             last_now: 0,
             status: None,
             observation: None,
             pending: None,
         })
+    }
+    /// Strict chat client: old hosts with no conversation claim fail
+    /// closed. The selected scope survives expiry and failed exchanges.
+    pub fn new_for_conversation(session:String,account:String,conversation:String)->Result<Self,ControlError>{
+        ai_domain::ConversationId::parse(&conversation).map_err(|_|ControlError::Invalid)?;
+        let mut client=Self::new(session,account)?;
+        client.expected_conversation=Some(conversation);
+        Ok(client)
     }
     pub fn clear(&mut self) {
         self.status = None;
@@ -441,6 +459,7 @@ impl ClientSnapshot {
         Some(Presentation {
             session: self.session.clone(),
             account: self.account.clone(),
+            conversation:r.conversation.clone(),
             revision: r.revision,
             stage: Stage::try_from(r.stage).ok()?,
             expires_ms: r.expires_ms,
@@ -510,12 +529,14 @@ impl ClientSnapshot {
             || q.sequence.checked_add(1) != Some(self.next_sequence)
             || validate_exchange(q, &r).is_err()
             || r.code != Code::Ok as i32
+            || self.expected_conversation.as_ref().is_some_and(|chat|chat!=&r.conversation)
             || r.observed_ms > now
             || now >= r.expires_ms
             || self
                 .status
                 .as_ref()
-                .is_some_and(|old| r.revision < old.revision || r.observed_ms < old.observed_ms)
+                .is_some_and(|old| r.revision < old.revision || r.observed_ms < old.observed_ms
+                    ||r.conversation!=old.conversation)
         {
             self.clear();
             return Err(ControlError::Invalid);
@@ -537,6 +558,24 @@ impl ClientSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strict_chat_requires_exact_canonical_conversation()->Result<(),ControlError>{
+        let mut client=ClientSnapshot::new_for_conversation("s".into(),"a".into(),"chat".into())?;
+        let q=client.request(Operation::Status,1)?;
+        let mut r=Reply{version:VERSION,sequence:q.sequence,code:Code::Ok as i32,
+            session:"s".into(),account:"a".into(),epoch:1,revision:1,observed_ms:1,
+            expires_ms:10,stage:Stage::Idle as i32,..Default::default()};
+        assert!(client.accept(&q,r.clone(),2).is_err());
+        let q=client.request(Operation::Status,2)?;r.sequence=q.sequence;r.conversation="other".into();
+        assert!(client.accept(&q,r.clone(),2).is_err());
+        let q=client.request(Operation::Status,2)?;r.sequence=q.sequence;r.conversation="chat".into();
+        assert!(client.accept(&q,r.clone(),2).is_ok());
+        assert_eq!(client.presentation(2).map(|p|p.conversation),Some("chat".into()));
+        let q=client.request(Operation::Status,3)?;r.sequence=q.sequence;r.conversation="other".into();
+        assert!(client.accept(&q,r,3).is_err());
+        assert!(client.presentation(3).is_none());
+        Ok(())
+    }
     #[test]
     fn client_clears_on_expiry_and_wrong_account() -> Result<(), ControlError> {
         let mut client = ClientSnapshot::new("s".into(), "a".into())?;
