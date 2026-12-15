@@ -519,6 +519,10 @@ impl Model {
         if self.display.panel==Panel::Chat&&!self.service_review.message_confirmation_matches(self.composer.revision(),self.composer.body_text(),self.composer.confirming()){
             lines.push(self.text(Text::OfflineDraftChanged).into());
         }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if self.service_review.file_binding(self.display.panel).is_some_and(|b|!self.workspace_view.can_switch_files(b)){
+            lines.push(self.text(Text::OfflineFilesBlocked).into());
+        }
         lines
     }
     pub fn offline_markdown_blocks(&self)->Vec<Block>{self.service_review.markdown_blocks(self.display.panel)}
@@ -527,6 +531,11 @@ impl Model {
         controls.extend(self.service_review.controls(self.display.panel));
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
+            if let Some(binding)=self.service_review.file_binding(self.display.panel){
+                if !self.workspace_view.can_switch_files(binding){
+                    for control in &mut controls{if control.id=="offline-activate-files"{control.action=None;}}
+                }
+            }
             if self.service_review.reuse_active(self.display.panel){
                 let rev=self.composer.revision();
                 let available=self.composer_token().is_some()&&!self.composer.confirming();
@@ -667,6 +676,14 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if command==ServiceReviewCommand::ActivateFiles{
+                    let Some(binding)=self.service_review.file_binding(panel)else{return false;};
+                    if !self.workspace_view.can_switch_files(binding){return false;}
+                    let Some(binding)=self.service_review.activate_files(panel,revision)else{return false;};
+                    if !self.workspace_view.activate_files(binding,self.preferences.locale){return false;}
+                    self.update_display(Panel::Explorer,0,true);return true;
+                }
                 if command==ServiceReviewCommand::ApplyAppearance{
                     let Some((theme,locale))=self.service_review.take_appearance(panel,revision)else{return false;};
                     if let Some(theme)=theme{let _=self.dispatch_inner(Action::SetTheme(theme));}
@@ -1350,7 +1367,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-files <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ...] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1378,6 +1395,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    let (args, file_bindings) = db_review::split_file_bindings(args)?;
     let (args, planning_review) = service_review::split_planning_args(args)?;
     let (args, service_review) = service_review::split_startup_args(args)?;
     #[cfg(feature="manual-pty")]
@@ -1389,6 +1408,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, catalog) = catalog_capture::split_startup_args(args)?;
     let (args, git_capture_file) = git_capture::split_startup_args(args)?;
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    if !file_bindings.is_empty()&&(offline_db.is_none()||workspace_config.is_some()){return Err(invalid("project files require offline-db and cannot be combined with standalone workspace-view"));}
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
     if let Some(dir)=dir{
@@ -1403,7 +1424,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if let Some(config)=offline_db{model.service_review.configure_db(config);}
+    if let Some(config)=offline_db{model.service_review.configure_db(config);model.service_review.configure_files(file_bindings);}
     #[cfg(feature="manual-pty")]
     if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {
