@@ -209,10 +209,12 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
     Auth(ai_ipc::provider_auth::Reply),
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     Credentials(ai_ipc::product_credentials::Reply),
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    CredentialAccount{reply:ai_ipc::product_credentials::Reply,id:String,epoch:u64},
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext,AuthPropose(u8),AuthWithdraw(u8),CredentialsNextPage}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,ProviderPrevious,ProviderNext,AuthPropose(u8),AuthWithdraw(u8),CredentialsNextPage,CredentialsInspect}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -250,6 +252,18 @@ impl View{
     fn credentials_next(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {self.credentials_panel(p)&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(r)))) if crate::product_credentials_view::next(r).is_some())}
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=p;false}
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn exact_request(&self,p:Panel)->Option<ai_ipc::product_credentials::Request>{
+        if !self.credentials_panel(p)||self.pending.is_some(){return None;}
+        let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return None;};
+        crate::product_credentials_view::exact(page,self.provider_selected?)
+    }
+    fn credentials_inspect(&self,p:Panel)->bool{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {self.exact_request(p).is_some()}
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {let _=p;false}
     }
@@ -310,6 +324,7 @@ impl View{
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
             Command::CredentialsNextPage=>self.credentials_next(p),
+            Command::CredentialsInspect=>self.credentials_inspect(p),
             Command::AuthPropose(step)=>self.auth_command(p,step,false),
             Command::AuthWithdraw(step)=>self.auth_command(p,step,true),
             Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
@@ -336,7 +351,10 @@ impl View{
                 if self.auth_command(p,step,true){controls.push(("auth-withdraw",Text::AuthWithdraw,Command::AuthWithdraw(step),false));}
             }
         }
-        if self.credentials_panel(p){controls.push(("credential-next-page",Text::Next,Command::CredentialsNextPage,false));}
+        if self.credentials_panel(p){
+            controls.push(("credential-next-page",Text::Next,Command::CredentialsNextPage,false));
+            controls.push(("credential-exact-account",Text::CredentialsInspect,Command::CredentialsInspect,false));
+        }
         if p==Panel::Providers&&self.provider_count()>0{
             controls.extend([
                 ("provider-account-previous",Text::Previous,Command::ProviderPrevious,false),
@@ -407,7 +425,13 @@ impl View{
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-credential-inventory".into()).spawn(move||{
-            let _=tx.send(crate::product_credentials_view::run(&dir,request,&flag).map(Review::Credentials));
+            let exact=(request.operation==ai_ipc::product_credentials::Operation::Account as i32)
+                .then(||(request.after_id.clone(),request.after_epoch));
+            let result=crate::product_credentials_view::run(&dir,request,&flag).map(|reply|match exact{
+                Some((id,epoch))=>Review::CredentialAccount{reply,id,epoch},
+                None=>Review::Credentials(reply),
+            });
+            let _=tx.send(result);
         });
         if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
         self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
@@ -421,6 +445,15 @@ impl View{
         }
         #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
         {Some(Notice::Failed)}
+    }
+    fn credentials_exact(&mut self,p:Panel)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        {
+            let Some(request)=self.exact_request(p)else{return Some(Notice::Failed);};
+            self.credentials_send(request)
+        }
+        #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+        {let _=p;Some(Notice::Failed)}
     }
     fn auth_action(&mut self,step:u8,withdraw:bool)->Option<Notice>{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -467,6 +500,7 @@ impl View{
         let notice=match c{
             Command::Read=>self.read(p),Command::Poll=>self.poll(p),
             Command::CredentialsNextPage=>self.credentials_page(),
+            Command::CredentialsInspect=>self.credentials_exact(p),
             Command::AuthPropose(step)=>self.auth_action(step,false),Command::AuthWithdraw(step)=>self.auth_action(step,true),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;None},
             Command::ProviderPrevious=>{self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
@@ -530,6 +564,8 @@ impl View{
             Ok(Review::Auth(r))=>rows.extend(crate::provider_auth_view::lines(r,l)),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Ok(Review::Credentials(r))=>rows.extend(crate::product_credentials_view::lines(r,self.provider_selected,l)),
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            Ok(Review::CredentialAccount{reply,id,epoch})=>rows.extend(crate::product_credentials_view::exact_lines(reply,id,*epoch,l)),
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
@@ -655,6 +691,10 @@ mod tests{
             accounts:ProviderAccountPage{records,next:None},sessions:vec![],more_sessions:false,observed_ms:3}))));
         assert!(v.apply(Panel::Providers,0,Command::ProviderNext).0);
         assert!(!v.apply(Panel::Providers,0,Command::ProviderNext).0);
+        assert!(v.action(Panel::Providers,Command::CredentialsInspect).is_some());
+        let exact=v.exact_request(Panel::Providers).expect("selected account");
+        assert_eq!(exact.after_epoch,1);
+        assert!(!v.apply(Panel::Providers,0,Command::CredentialsInspect).0);
         assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account: codex-a")));
         assert!(v.apply(Panel::Providers,v.revision,Command::ProviderNext).0);
         assert!(v.lines(Panel::Providers,Locale::En).iter().any(|r|r.contains("Selected account: claude-b")));
@@ -698,6 +738,7 @@ mod tests{
         v.result=Some((Panel::Providers,Ok(Review::Credentials(Reply{version:wire::VERSION,sequence:1,
             state:State::Suspended as i32,accounts,more:true}))));
         assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_some());
+        assert!(v.action(Panel::Providers,Command::CredentialsInspect).is_none());
         assert!(v.action(Panel::Providers,Command::Apply).is_none());
         assert!(v.apply(Panel::Providers,0,Command::ProviderNext).0);
         assert!(!v.apply(Panel::Providers,0,Command::ProviderNext).0);
@@ -705,6 +746,7 @@ mod tests{
         v.navigate(Panel::Providers,Panel::Library);
         assert!(v.provider_selected.is_none());
         assert!(v.action(Panel::Providers,Command::CredentialsNextPage).is_none());
+        assert!(v.action(Panel::Providers,Command::CredentialsInspect).is_none());
         Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
