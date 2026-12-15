@@ -311,6 +311,42 @@ pub mod mcp_sessions {
             Ok(Self { remote, host })
         }
 
+        async fn persisted_account(&mut self,db:&Instance,uid:u32,scope:&saved::SessionScope,
+            target:&Target,deadline:u64)->Result<saved::AccountObservation,Error>{
+            self.check_target(target)?;
+            let b=self.host.binding;
+            if b.scope.conversation.as_ref()!=Some(&scope.conversation)||b.scope.workspace!=scope.workspace
+                ||b.scope.project!=scope.project{return Err(Error::Denied);}
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            let settings=db.operational_settings_for_owner(uid,b.scope.owner.as_str()).await.map_err(|_|Error::Denied)?;
+            if settings.revision!=self.host.effective.revision{return Err(Error::Denied);}
+            let observed=db.verify_remote_account(uid,b.scope.owner.as_str(),scope,&b.connector,&b.account,
+                b.account_epoch,b.manifest,now).await.map_err(|_|Error::Stale)?;
+            let environment=match target.binding.environment{
+                ai_tool_broker::connectors::Environment::Development=>"development",
+                ai_tool_broker::connectors::Environment::Test=>"test",
+                ai_tool_broker::connectors::Environment::Production=>"production",
+            };
+            if observed.environment!=environment{return Err(Error::Denied);}
+            self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            Ok(observed)
+        }
+
+        /// Product-facing discovery before a sealed catalog exists. Never
+        /// release a discovery snapshot after account/activation drift.
+        pub async fn discover_persisted<C,F>(&mut self,db:&Instance,uid:u32,scope:&saved::SessionScope,
+            manager:&mut ConnectorManager,book:&mut Book,target:&Target,protocol:Protocol,
+            deadline:u64,cancel:F)->Result<Discovery,Error>
+        where C:Future<Output=()>,F:FnMut()->C{
+            self.check_target(target)?;
+            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let before=self.persisted_account(db,uid,scope,target,deadline).await?;
+            let result=self.discover(fence.manager,book,target,protocol,deadline,cancel).await?;
+            if self.persisted_account(db,uid,scope,target,deadline).await?!=before{return Err(Error::Stale);}
+            fence.armed=false;
+            Ok(result)
+        }
+
         /// One profile per attempt, no fallback after any error.
         pub async fn discover<C, F>(
             &mut self, manager: &mut ConnectorManager, book: &mut Book,
@@ -382,6 +418,7 @@ pub mod mcp_sessions {
                 ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
                 return Err(Error::Denied);
             }
+            let account_before=self.persisted_account(db,uid,scope,target,u64::MAX).await?;
             self.publish(manager,book,target,discovery,reviewed,expected)?;
             let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
             let (_,account)=self.selections(fence.manager,book,target)?;
@@ -412,6 +449,7 @@ pub mod mcp_sessions {
             if now>=saved.expires_ms||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=expected{
                 return Err(Error::Stale);
             }
+            if self.persisted_account(db,uid,scope,target,saved.expires_ms).await?!=account_before{return Err(Error::Stale);}
             fence.armed=false;
             Ok(saved.catalog_no)
         }
@@ -643,6 +681,7 @@ pub mod mcp_sessions {
             let catalog=saved::Catalog{installation:binding.connector.clone(),account:binding.account.clone(),
                 epoch:binding.account_epoch,digest,manifest:binding.manifest};
             let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let account_before=self.persisted_account(db,uid,scope,target,deadline).await?;
             let prior=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
                 .await.map_err(|_|Error::Stale)?;
             let deadline=deadline.min(prior.expires_ms);
@@ -658,6 +697,7 @@ pub mod mcp_sessions {
                 .await.map_err(|_|Error::Stale)?;
             let (_,live)=self.selections(fence.manager,book,target)?;
             let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            if self.persisted_account(db,uid,scope,target,deadline).await?!=account_before{return Err(Error::Stale);}
             if after!=prior||!exact_saved_modes(&after,&live.tools)
                 ||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
                 return Err(Error::Stale);

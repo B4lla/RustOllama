@@ -2,7 +2,7 @@
 //! No new store, automatic login, token export or IPC endpoint. The caller
 //! must hold the OS principal and account fence throughout the operation.
 use crate::operational_policy::Effective;
-use ai_persistence::{Instance,PreferenceScope,connector_vault_journal as store};
+use ai_persistence::{Instance,PreferenceScope,connector_vault_journal as store,remote_tool_preferences::SessionScope};
 use ai_tool_broker::{
     Action, Approval, Decision, Request,
     connector_oauth::{Binding, Metadata, custody::{Book,View}, vault::{self,Plan,Reference,Vault}},
@@ -61,6 +61,7 @@ pub async fn fence_installation_slots(db:&mut Instance,uid:u32,scope:&ai_tool_br
 pub struct Context<'a,A>{
     db:&'a mut Instance,
     uid:u32,
+    session:Option<&'a SessionScope>,
     binding:&'a Binding,
     effective:&'a Effective,
     authority:&'a mut A,
@@ -72,8 +73,19 @@ impl<'a,A:Authority> Context<'a,A>{
         if binding.scope.conversation.is_none()||!effective.restrictions.credential_operations{
             return Err(Error::Denied);
         }
-        let mut ctx=Self{db,uid,binding,effective,authority,clock:Clock{last:0,deadline,blocked:false}};
+        let mut ctx=Self{db,uid,session:None,binding,effective,authority,clock:Clock{last:0,deadline,blocked:false}};
         ctx.current().await?;
+        Ok(ctx)
+    }
+    /// Park/resume require the authenticated logical session. The legacy
+    /// constructor remains available only for explicit orphan erasure.
+    pub async fn new_authenticated(db:&'a mut Instance,uid:u32,session:&'a SessionScope,binding:&'a Binding,
+        effective:&'a Effective,authority:&'a mut A,deadline:u64)->Result<Self,Error>{
+        if binding.scope.conversation.as_ref()!=Some(&session.conversation)||binding.scope.workspace!=session.workspace
+            ||binding.scope.project!=session.project{return Err(Error::Denied);}
+        let mut ctx=Self::new(db,uid,binding,effective,authority,deadline).await?;
+        ctx.session=Some(session);
+        ctx.require_active_manifest().await?;
         Ok(ctx)
     }
     async fn current(&mut self)->Result<u64,Error>{
@@ -86,7 +98,12 @@ impl<'a,A:Authority> Context<'a,A>{
         self.clock.sample(self.authority,self.binding,self.effective.revision)
     }
     async fn require_active_manifest(&mut self)->Result<(),Error>{
-        self.current().await?;
+        let now=self.current().await?;
+        let session=self.session.ok_or(Error::Denied)?;
+        let b=self.binding;
+        let live=self.db.verify_remote_account(self.uid,b.scope.owner.as_str(),session,&b.connector,&b.account,
+            b.account_epoch,b.manifest,now).await;
+        if live.is_err(){self.clock.blocked=true;return Err(Error::Denied);}
         let scope=&self.binding.scope;
         let preference=match &scope.project{
             Some(id)=>PreferenceScope::Project(id.clone()),

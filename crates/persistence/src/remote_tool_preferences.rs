@@ -49,8 +49,39 @@ async fn require_session(tx:&mut Transaction<'_,Sqlite>,uid:u32,owner:&str,s:&Se
         .bind(s.project.as_ref().map(ProjectId::as_str)).bind(s.conversation.as_str()).fetch_one(&mut **tx).await?;
     if n!=1{return Err(Error::Denied);}Ok(())
 }
+/// Non-secret identity of an account attached to the latest activation.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct AccountObservation{
+    pub installation_revision:u64,pub activation:u64,pub epoch:u64,
+    pub bound_ms:u64,pub environment:String,
+}
+async fn live_account(tx:&mut Transaction<'_,Sqlite>,owner:&str,s:&SessionScope,
+    installation:&str,account:&str,epoch:u64,manifest:Hash,now:u64)->Result<AccountObservation>{
+    if !valid_id(installation)||!valid_id(account)||epoch==0||manifest==[0;32]||now==0{return Err(Error::Invalid);}
+    let row:Option<(i64,i64,i64,i64,String)>=sqlx::query_as(
+        "SELECT r.revision_no,x.version_no,a.epoch,a.bound_ms,a.environment
+         FROM extension_installation i
+         JOIN extension_activation x USING(owner_id,installation_id)
+         JOIN extension_revision r ON r.owner_id=x.owner_id AND r.installation_id=x.installation_id AND r.revision_no=x.revision_no
+         JOIN connector_account a USING(owner_id,installation_id)
+         JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id
+         WHERE i.owner_id=?1 AND i.installation_id=?2 AND a.account_id=?3 AND a.epoch=?4
+         AND r.manifest_hash=?5 AND i.retired_ms IS NULL AND i.kind IN ('connector','mcp')
+         AND a.revoked_ms IS NULL AND a.bound_ms<=?6 AND x.recorded_ms<=a.bound_ms AND r.reviewed_ms<=x.recorded_ms
+         AND x.version_no=(SELECT max(z.version_no) FROM extension_activation z WHERE z.owner_id=i.owner_id AND z.installation_id=i.installation_id)
+         AND a.epoch=(SELECT max(z.epoch) FROM connector_account z WHERE z.owner_id=a.owner_id AND z.installation_id=a.installation_id AND z.account_id=a.account_id)
+         AND source.live=1 AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=?7) OR (i.scope_kind=2 AND i.scope_id=?8))")
+        .bind(owner).bind(installation).bind(account).bind(int(epoch)?).bind(manifest.as_slice()).bind(int(now)?)
+        .bind(s.workspace.as_str()).bind(s.project.as_ref().map(ProjectId::as_str)).fetch_optional(&mut **tx).await?;
+    let (revision,activation,actual,bound,environment)=row.ok_or(Error::Stale)?;
+    if revision<=0||activation<=0||uint(actual)?!=epoch||!matches!(environment.as_str(),"development"|"test"|"production"){
+        return Err(Error::Stale);
+    }
+    Ok(AccountObservation{installation_revision:uint(revision)?,activation:uint(activation)?,epoch,bound_ms:uint(bound)?,environment})
+}
 async fn load(tx:&mut Transaction<'_,Sqlite>,owner:&str,s:&SessionScope,c:&Catalog,now:u64)->Result<Snapshot>{
     if !valid_id(&c.installation)||!valid_id(&c.account)||c.epoch==0||c.digest==[0;32]||c.manifest==[0;32]||now==0{return Err(Error::Invalid);}
+    live_account(tx,owner,s,&c.installation,&c.account,c.epoch,c.manifest,now).await?;
     let at=int(now)?;let epoch=int(c.epoch)?;
     let row:Option<(i64,i64)>=sqlx::query_as("SELECT c.catalog_no,c.expires_ms FROM connector_catalog_revision c JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_account a USING(owner_id,installation_id,account_id,epoch) JOIN extension_current_revision x USING(owner_id,installation_id) JOIN extension_installation i USING(owner_id,installation_id) JOIN extension_revision r ON r.owner_id=x.owner_id AND r.installation_id=x.installation_id AND r.revision_no=x.revision_no JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id WHERE c.owner_id=?1 AND c.installation_id=?2 AND c.account_id=?3 AND c.epoch=?4 AND c.catalog_hash=?5 AND r.manifest_hash=?6 AND a.revoked_ms IS NULL AND a.bound_ms<=?7 AND z.sealed_ms<=?7 AND c.expires_ms>?7 AND c.installation_revision=x.revision_no AND source.live=1 AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=?8) OR (i.scope_kind=2 AND i.scope_id=?9)) AND c.catalog_no=(SELECT max(p.catalog_no) FROM connector_catalog_revision p WHERE p.owner_id=c.owner_id AND p.installation_id=c.installation_id AND p.account_id=c.account_id AND p.epoch=c.epoch)")
         .bind(owner).bind(&c.installation).bind(&c.account).bind(epoch).bind(c.digest.as_slice()).bind(c.manifest.as_slice()).bind(at)
@@ -85,12 +116,14 @@ impl Instance{
             ||tools.windows(2).any(|p|p[0].id>=p[1].id){return Err(Error::Invalid);}
         let mut tx=self.pool.begin().await?;
         require(&mut tx,uid,owner,scope).await?;
+        let live=live_account(&mut tx,owner,scope,&catalog.installation,&catalog.account,catalog.epoch,catalog.manifest,now).await?;
         let epoch=int(catalog.epoch)?;let at=int(now)?;
         let inst:Option<i64>=sqlx::query_scalar("SELECT x.revision_no FROM extension_current_revision x JOIN extension_installation i USING(owner_id,installation_id) JOIN extension_revision r ON r.owner_id=x.owner_id AND r.installation_id=x.installation_id AND r.revision_no=x.revision_no JOIN connector_account a USING(owner_id,installation_id) JOIN owner_preference_scope source ON source.owner_id=i.owner_id AND source.kind=i.scope_kind AND source.id=i.scope_id WHERE x.owner_id=?1 AND x.installation_id=?2 AND a.account_id=?3 AND a.epoch=?4 AND a.revoked_ms IS NULL AND a.bound_ms<=?5 AND r.manifest_hash=?6 AND r.reviewed_ms<=?5 AND source.live=1 AND (i.scope_kind=0 OR (i.scope_kind=1 AND i.scope_id=?7) OR (i.scope_kind=2 AND i.scope_id=?8))")
             .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).bind(at)
             .bind(catalog.manifest.as_slice()).bind(scope.workspace.as_str()).bind(scope.project.as_ref().map(ProjectId::as_str))
             .fetch_optional(&mut *tx).await?;
         let inst=inst.ok_or(Error::Stale)?;
+        if uint(inst)?!=live.installation_revision{return Err(Error::Stale);}
         let head:i64=sqlx::query_scalar("SELECT coalesce(max(catalog_no),0) FROM connector_catalog_revision WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
             .bind(owner).bind(&catalog.installation).bind(&catalog.account).bind(epoch).fetch_one(&mut *tx).await?;
         if uint(head)?!=expected{return Err(Error::Stale);}
@@ -144,6 +177,18 @@ impl Instance{
 
 
 impl Instance{
+    /// Check account authority independently of a sealed tool catalog.
+    /// No credential_ref, token or execution grant is returned.
+    pub async fn verify_remote_account(&self,uid:u32,owner:&str,scope:&SessionScope,
+        installation:&str,account:&str,epoch:u64,manifest:Hash,now:u64)->Result<AccountObservation>{
+        let mut tx=self.pool.begin().await?;
+        require_session(&mut tx,uid,owner,scope).await?;
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('extension_installation','extension_revision','extension_activation','connector_account')")
+            .fetch_one(&mut *tx).await?;
+        if count!=4{return Err(Error::Unsupported);}
+        let live=live_account(&mut tx,owner,scope,installation,account,epoch,manifest,now).await?;
+        tx.commit().await?;Ok(live)
+    }
     /// Exact live owner/session/conversation/workspace/project binding.
     /// The caller must obtain UID from its authenticated transport and
     /// retain the instance lease, not infer authority from a typed ID.
