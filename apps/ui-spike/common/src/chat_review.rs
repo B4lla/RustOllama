@@ -81,7 +81,7 @@ impl ChatSelection {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatCommand {
-    Scope(ChatScope), Clear, Step { generation: u64, selected: usize, forward: bool },
+    Scope(ChatScope), Clear, SearchConversation, Step { generation: u64, selected: usize, forward: bool },
 }
 pub(crate) struct ChatReview {
     pub generation: u64,

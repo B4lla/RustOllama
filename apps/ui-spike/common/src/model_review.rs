@@ -141,6 +141,7 @@ impl Model {
             ("chat-prev-match",Text::PreviousMatch,self.chat_review_step(false),false),
             ("chat-next-match",Text::NextMatch,self.chat_review_step(true),false),
             ("chat-clear",Text::ClearFind,self.chat_review_action(ChatCommand::Clear),false),
+            ("chat-search-conversation",Text::HistoryIpcSearchConversation,self.chat_review_action(ChatCommand::SearchConversation),false),
             ("chat-select-page",Text::ChatSelectPage,self.chat_selection_action(ChatSelectionCommand::SelectPage),false),
             ("chat-clear-selection",Text::ChatClearSelection,self.chat_selection_action(ChatSelectionCommand::Clear),false),
             ("chat-reuse-edit",Text::ChatReuseEdit,self.chat_reuse_action(ChatReuseMode::EditUser),false),

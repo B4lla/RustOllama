@@ -130,8 +130,20 @@ impl Config{
         Ok(Snapshot::new(reply))
     }
     pub(crate) fn run_page(&self,query:PageQuery,cancel:&AtomicBool)->Result<Snapshot,Failure>{
-        let mut snapshot=self.run(query.after,cancel)?;
-        snapshot.previous=query.previous;
+        let mut snapshot=if let Some((text,role))=&query.search{
+            catalog_capture::check(cancel)?;
+            let request=Request{version:history::VERSION,operation:Operation::SearchPage as i32,chat:self.chat.as_str().into(),
+                after:query.after,body:text.clone(),message_id:role.clone(),..Default::default()};
+            let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+            let reply=rt.block_on(linux::history_request(&self.directory,request)).map_err(|_|Failure::Io)?;
+            catalog_capture::check(cancel)?;
+            if reply.code!=Code::Ok as i32{return Err(Failure::Invalid);}
+            Snapshot::new(reply)
+        }else{self.run(query.after,cancel)?};
+        if let Some(expected)=query.open_match{
+            if snapshot.reply.entries.first()!=Some(&expected){return Err(Failure::Invalid);}
+        }
+        snapshot.previous=query.previous;snapshot.search=query.search;
         Ok(snapshot)
     }
     pub(crate) fn run_receipt(&self,receipt:ReceiptRead,cancel:&AtomicBool)->Result<Snapshot,Failure>{
@@ -221,14 +233,18 @@ impl ReceiptRead{
 }
 const MAX_PAGE_CURSORS:usize=64;
 const BODY_PAGE_CHARS:usize=128;
-pub(crate) struct PageQuery{after:u64,previous:Vec<u64>}
+pub(crate) struct PageQuery{after:u64,previous:Vec<u64>,search:Option<(String,String)>,open_match:Option<history::Entry>}
 #[derive(Clone,Copy)]
-pub(crate) enum PageMove{First,Previous,Next,Refresh,AfterLast}
+pub(crate) enum PageMove{First,Previous,Next,Refresh,AfterLast,OpenMatch}
 #[derive(Clone,Copy)]
 pub(crate) enum DetailMove{PreviousMessage,NextMessage,PreviousBody,NextBody,Close}
-pub(crate) struct Snapshot{reply:Reply,display:crate::Display,verified_sequence:Option<u64>,previous:Vec<u64>,selected:Option<usize>,body_offset:usize}
+pub(crate) struct Snapshot{reply:Reply,display:crate::Display,verified_sequence:Option<u64>,previous:Vec<u64>,search:Option<(String,String)>,selected:Option<usize>,body_offset:usize}
 impl PageQuery{
-    pub(crate) fn first()->Self{Self{after:0,previous:Vec::new()}}
+    pub(crate) fn first()->Self{Self{after:0,previous:Vec::new(),search:None,open_match:None}}
+    pub(crate) fn search(query:&str,scope:crate::ChatScope)->Option<Self>{
+        let role=match scope{crate::ChatScope::All=>"",crate::ChatScope::User=>"user",crate::ChatScope::Assistant=>"assistant"};
+        history::valid_search(query,role).then(||Self{search:Some((query.to_owned(),role.to_owned())),..Self::first()})
+    }
 }
 impl Snapshot{
     fn new(reply:Reply)->Self{
@@ -252,7 +268,7 @@ impl Snapshot{
             rows.push(Row{index,text:format!("#{} · {} · {}",m.sequence,m.role,m.id),action:None,diff:None,diff_pair:None,terminal:None,chat:Some(chat),code:None,fold_action:None});
         }
         display.rows=std::sync::Arc::new(rows);display.has_more=reply.next.is_some();
-        Self{reply,display,verified_sequence:None,previous:Vec::new(),selected:None,body_offset:0}
+        Self{reply,display,verified_sequence:None,previous:Vec::new(),search:None,selected:None,body_offset:0}
     }
     pub(crate) fn display(&self)->&crate::Display{&self.display}
     pub(crate) fn sequence(&self,index:usize)->Option<u64>{Some(self.reply.entries.get(index)?.sequence)}
@@ -279,15 +295,21 @@ impl Snapshot{
     }
     pub(crate) fn page(&self,config:&Config,movement:PageMove)->Option<PageQuery>{
         if !self.matches(config){return None;}
+        if matches!(movement,PageMove::OpenMatch){
+            self.search.as_ref()?;
+            let expected=self.reply.entries.get(self.selected?)?.clone();
+            return Some(PageQuery{after:expected.sequence.checked_sub(1)?,previous:Vec::new(),search:None,open_match:Some(expected)});
+        }
         let mut previous=self.previous.clone();
         let after=match movement{
             PageMove::First=>return Some(PageQuery::first()),
+            PageMove::OpenMatch=>return None,
             PageMove::Previous=>previous.pop()?,
             PageMove::Refresh=>self.reply.after,
             PageMove::Next|PageMove::AfterLast=>{
                 let cursor=match movement{
                     PageMove::Next=>self.reply.next?,
-                    PageMove::AfterLast if self.reply.next.is_none()=>self.reply.entries.last()?.sequence,
+                    PageMove::AfterLast if self.search.is_none()&&self.reply.next.is_none()=>self.reply.entries.last()?.sequence,
                     _=>return None,
                 };
                 if cursor<=self.reply.after{return None;}
@@ -295,7 +317,7 @@ impl Snapshot{
                 previous.push(self.reply.after);cursor
             }
         };
-        Some(PageQuery{after,previous})
+        Some(PageQuery{after,previous,search:self.search.clone(),open_match:None})
     }
     fn detail_target(&self,movement:DetailMove)->Option<(Option<usize>,usize)>{
         match movement{
@@ -330,6 +352,11 @@ impl Snapshot{
         if let Some(seq)=self.verified_sequence{
             rows.push(format!("{}: #{seq}",tr("Exact saved message verified by daemon readback","Mensaje guardado exacto verificado mediante lectura del daemon")));
         }
+        if let Some((query,role))=&self.search{
+            rows.push(tr("Conversation search · bounded window (not a total)","Búsqueda en conversación · bloque acotado (no es el total)").into());
+            rows.push(format!("{}: {} · {}: {}",tr("Query","Consulta"),query.escape_default(),tr("Role","Rol"),if role.is_empty(){tr("All","Todos")}else{role}));
+            rows.push(tr("Next scans further; select a message detail and open match to see surrounding history. First page exits search.","Siguiente explora más; selecciona detalle y abre coincidencia para ver el historial próximo. Primera página sale de búsqueda.").into());
+        }
         for m in &self.reply.entries{
             rows.push(format!("#{} · {} · {} · {} ms",m.sequence,m.id,m.role,m.created_ms));
             let mut text=String::new();let mut truncated=false;
@@ -337,7 +364,7 @@ impl Snapshot{
             if truncated{text.push_str(" …");}
             rows.push(text);
         }
-        if self.reply.entries.is_empty(){rows.push(tr("No messages after cursor","Sin mensajes después del cursor").into());}
+        if self.reply.entries.is_empty(){rows.push(if self.search.is_some(){tr("No matches in this window","Sin coincidencias en este bloque")}else{tr("No messages after cursor","Sin mensajes después del cursor")}.into());}
         if let Some(index)=self.selected{
             if let Some(m)=self.reply.entries.get(index){
                 let total=m.body.chars().count();
@@ -351,7 +378,7 @@ impl Snapshot{
                 if !row.is_empty(){rows.push(row);}
             }
         }
-        if self.reply.next.is_none(){rows.push(tr("End of this observation; refresh or check after last message explicitly.","Fin de esta observación; actualiza o consulta después del último mensaje explícitamente.").into());}
+        if self.reply.next.is_none(){rows.push(if self.search.is_some(){tr("End of current search observation.","Fin de la observación de búsqueda actual.")}else{tr("End of this observation; refresh or check after last message explicitly.","Fin de esta observación; actualiza o consulta después del último mensaje explícitamente.")}.into());}
         rows.push(tr("Saved history from the explicit local-owner daemon; no provider send or generation.","Historial guardado del daemon de propietario local explícito; sin envío a proveedor ni generación.").into());
         rows
     }
@@ -411,7 +438,13 @@ mod tests{
         assert!(page.detail(DetailMove::PreviousMessage));assert!(page.detail(DetailMove::Close));
         page.reply.next=None;assert_eq!(page.page(&c,PageMove::AfterLast).map(|q|q.after),Some(9));
         let other=c.for_chat(&c.chats()[1]).ok_or_else(||io::Error::other("chat"))?;
-        assert!(page.page(&other,PageMove::Refresh).is_none());Ok(())
+        assert!(page.page(&other,PageMove::Refresh).is_none());
+        page.search=Some(("é".into(),"assistant".into()));page.selected=Some(0);page.reply.next=Some(9);
+        let next=page.page(&c,PageMove::Next).ok_or_else(||io::Error::other("search next"))?;
+        assert_eq!(next.search.as_ref().map(|(q,r)|(q.as_str(),r.as_str())),Some(("é","assistant")));
+        let open=page.page(&c,PageMove::OpenMatch).ok_or_else(||io::Error::other("open"))?;
+        assert!(open.search.is_none());assert_eq!(open.after,4);assert_eq!(open.open_match.as_ref().map(|m|m.id.as_str()),Some("first"));
+        assert!(page.page(&other,PageMove::OpenMatch).is_none());Ok(())
     }
     #[test]fn native_transcript_projection_keeps_exact_original_and_bounded_display(){
         let body="é".repeat(4096);

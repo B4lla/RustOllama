@@ -200,6 +200,12 @@ impl Model {
         let token = self.transcript_token()?;
         let enabled = match command {
             ChatCommand::Scope(scope) => scope != self.chat_scope,
+            ChatCommand::SearchConversation=>{
+                #[cfg(all(target_os="linux",feature="history-ipc"))]
+                {self.service_review.can_search_conversation(token,&self.chat_draft,self.chat_scope)}
+                #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                {false}
+            },
             ChatCommand::Clear => self.chat_review.is_some() || self.chat_review_failed ||
                 matches!(self.history_pending, Some(HistoryKey::Chat(..))) || !self.chat_draft.is_empty() || self.chat_scope != ChatScope::All,
             ChatCommand::Step { generation,selected,.. } => self.chat_review.as_ref().is_some_and(|r|
@@ -219,6 +225,12 @@ impl Model {
                 self.invalidate_chat_search();
             }
             ChatCommand::Clear => self.clear_chat_review(),
+            ChatCommand::SearchConversation=>{
+                #[cfg(all(target_os="linux",feature="history-ipc"))]
+                {return self.service_review.start_conversation_search(token,&self.chat_draft,self.chat_scope);}
+                #[cfg(not(all(target_os="linux",feature="history-ipc")))]
+                {return false;}
+            },
             ChatCommand::Step { forward,.. } => {
                 if let Some(id) = self.chat_review.as_mut().and_then(|r| r.step(forward)) {
                     if self.chat_token().is_some(){

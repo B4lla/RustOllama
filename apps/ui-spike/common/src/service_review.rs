@@ -226,7 +226,7 @@ enum Review{
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcOpenMatch,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -653,7 +653,7 @@ impl View{
         let Some((Panel::Chat,Ok(Review::HistoryIpc(s))))=&self.result else{return None;};
         s.page(config,match c{
             Command::HistoryIpcNext=>PageMove::Next,Command::HistoryIpcPrevious=>PageMove::Previous,
-            Command::HistoryIpcRefresh=>PageMove::Refresh,Command::HistoryIpcAfterLast=>PageMove::AfterLast,_=>return None,
+            Command::HistoryIpcRefresh=>PageMove::Refresh,Command::HistoryIpcAfterLast=>PageMove::AfterLast,Command::HistoryIpcOpenMatch=>PageMove::OpenMatch,_=>return None,
         })
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -805,6 +805,25 @@ impl View{
     pub(crate) fn history_search(&self,token:crate::ChatToken,query:&str,scope:crate::ChatScope,generation:u64)->io::Result<crate::chat_review::ChatReview>{
         if self.history_transcript_token()!=Some(token){return Err(io::Error::other("stale transcript"));}
         self.current_history_snapshot().ok_or_else(||io::Error::other("no accepted transcript"))?.search(query,scope,generation)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn can_search_conversation(&self,token:crate::ChatToken,query:&str,scope:crate::ChatScope)->bool{
+        self.history_transcript_token()==Some(token)&&crate::history_ipc::PageQuery::search(query,scope).is_some()
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn start_conversation_search(&mut self,token:crate::ChatToken,query:&str,scope:crate::ChatScope)->bool{
+        if !self.can_search_conversation(token,query,scope){return false;}
+        let Some(config)=self.history_ipc.clone()else{return false;};
+        let Some(query)=crate::history_ipc::PageQuery::search(query,scope)else{return false;};
+        if !self.advance(){return false;}
+        self.result=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
+        let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-history-search".into()).spawn(move||{
+            let _=tx.send(config.run_page(query,&flag).map(Review::HistoryIpc));
+        });
+        if worker.is_err(){self.result=Some((Panel::Chat,Err(Failure::Io)));return true;}
+        self.pending=Some(Pending{panel:Panel::Chat,cancel,rx});true
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
@@ -1024,7 +1043,7 @@ impl View{
             Command::HistoryChatPrevious|Command::HistoryChatNext|Command::HistoryChatSelect(_)=>self.history_ipc_panel(p)&&self.history_switch_available(c),
             Command::HistoryDraftCheckpoint(..)=>self.history_ipc_panel(p)&&self.history_checkpoint_available(),
             Command::AuthStatus|Command::AuthBind|Command::AuthRelease|Command::AuthPropose(_)|Command::AuthWithdraw|Command::AuthConfirmIntent|Command::AuthCancelReview|Command::AuthPoll=>self.provider_auth_panel(p)&&self.provider_auth_available(c),
-            Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast|Command::HistoryIpcReadReceipt|Command::HistoryIpcGrants=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
+            Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast|Command::HistoryIpcOpenMatch|Command::HistoryIpcReadReceipt|Command::HistoryIpcGrants=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_ipc_available(c),
             Command::HistoryIpcMessagePrevious|Command::HistoryIpcMessageNext|Command::HistoryIpcBodyPrevious|Command::HistoryIpcBodyNext|Command::HistoryIpcMessageClose=>self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_detail_available(c),
             Command::HistoryAdminDescribe|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>
                 self.history_ipc_panel(p)&&self.pending.is_none()&&self.history_admin_available(c),
@@ -1114,6 +1133,7 @@ impl View{
                 ("service-history-ipc-previous",Text::HistoryIpcPrevious,Command::HistoryIpcPrevious,false),
                 ("service-history-ipc-refresh",Text::HistoryIpcRefresh,Command::HistoryIpcRefresh,false),
                 ("service-history-ipc-after-last",Text::HistoryIpcAfterLast,Command::HistoryIpcAfterLast,false),
+                ("service-history-ipc-open-match",Text::HistoryIpcOpenMatch,Command::HistoryIpcOpenMatch,false),
                 ("service-history-message-prev",Text::HistoryIpcMessagePrevious,Command::HistoryIpcMessagePrevious,false),
                 ("service-history-message-next",Text::HistoryIpcMessageNext,Command::HistoryIpcMessageNext,false),
                 ("service-history-body-prev",Text::HistoryIpcBodyPrevious,Command::HistoryIpcBodyPrevious,false),
@@ -1300,7 +1320,7 @@ impl View{
         let path=self.path(p).cloned();
         if !self.has_source(p){return None;}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
-        let history_ipc=if self.history_ipc_panel(p)&&matches!(command,Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast){Some((self.history_ipc.clone()?,self.history_ipc_cursor(command)?))}else{None};
+        let history_ipc=if self.history_ipc_panel(p)&&matches!(command,Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast|Command::HistoryIpcOpenMatch){Some((self.history_ipc.clone()?,self.history_ipc_cursor(command)?))}else{None};
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         let receipt=if self.history_ipc_panel(p)&&command==Command::HistoryIpcReadReceipt{Some((self.history_ipc.clone()?,self.history_outbox.receipt_read()?))}else{None};
         #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -1444,7 +1464,7 @@ impl View{
             Command::HistoryIpcConfirmSave|Command::HistoryIpcRetrySave|Command::HistoryIpcPollSave|Command::HistoryIpcCancelReview|Command::HistoryIpcAckSave=>return (self.history_save_command(c),None),
             Command::HistoryIpcStage(_)|Command::HistoryAdminCreate(_)|Command::HistoryAdminRename(_)|Command::HistoryChatPrevious|Command::HistoryChatNext|Command::HistoryChatSelect(_)|Command::HistoryDraftCheckpoint(..)=>return (false,None),
             Command::HistoryAdminDescribe|Command::HistoryAdminDelete|Command::HistoryAdminConfirm|Command::HistoryAdminCancel|Command::HistoryAdminPoll=>return (self.history_admin_command(c),None),
-            Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast|Command::HistoryIpcReadReceipt|Command::HistoryIpcGrants|Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbExtensionsGlobal|Command::DbExtensionsWorkspace|Command::DbExtensionsSelected|Command::DbProjectTests|Command::DbProjectMemory|Command::DbProjectRoots|Command::DbSnapshots|Command::DbPatches|Command::DbSavedAttachments|Command::DbInstalledModels|Command::DbContextOpen|Command::DbContextLatest|Command::DbContextParent|Command::DbNodes|Command::DbDelegation|Command::DbDistributedDetail|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::DbProjectChats|Command::DbProjectChatsParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
+            Command::HistoryIpcRead|Command::HistoryIpcNext|Command::HistoryIpcPrevious|Command::HistoryIpcRefresh|Command::HistoryIpcAfterLast|Command::HistoryIpcOpenMatch|Command::HistoryIpcReadReceipt|Command::HistoryIpcGrants|Command::Read|Command::ScheduleNext|Command::ScheduleOccurrences|Command::ScheduleHistory|Command::DbCatalog|Command::DbNext|Command::DbOpenChat|Command::DbWorkspaces|Command::DbOpenWorkspace|Command::DbSelectedPreferences|Command::DbGlobalPreferences|Command::DbExtensionsGlobal|Command::DbExtensionsWorkspace|Command::DbExtensionsSelected|Command::DbProjectTests|Command::DbProjectMemory|Command::DbProjectRoots|Command::DbSnapshots|Command::DbPatches|Command::DbSavedAttachments|Command::DbInstalledModels|Command::DbContextOpen|Command::DbContextLatest|Command::DbContextParent|Command::DbNodes|Command::DbDelegation|Command::DbDistributedDetail|Command::DbSessions|Command::DbQuestions|Command::DbPendingQuestions|Command::DbToolCalls|Command::DbPendingToolCalls|Command::DbAuthorityDetail|Command::DbProviderAccounts|Command::DbProviderUnrevoked|Command::DbProviderDetail|Command::DbProviderParent|Command::DbProjectChats|Command::DbProjectChatsParent|Command::BrowserPrevious|Command::BrowserNext|Command::ModelTagged|Command::ModelPinned|Command::ModelNext|Command::ModelVerify|Command::AgentRead|Command::AgentNext|Command::AgentDetail|Command::CheckpointRead|Command::DownloadRead|Command::DownloadNext|Command::MarketRead=>self.read(p,c),
             Command::MarketAll|Command::MarketFilterA|Command::MarketFilterB=>{self.market_filter=match c{Command::MarketFilterA=>1,Command::MarketFilterB=>2,_=>0};self.market_offset=0;None},
             Command::MarketPrevious|Command::MarketNext=>{
                 #[cfg(all(target_os="linux",feature="marketplace-cache"))]
