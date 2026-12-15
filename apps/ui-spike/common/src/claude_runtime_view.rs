@@ -88,10 +88,10 @@ impl Request{
             let request=wire::Request{sequence:2,operation:op as i32,revision,..q};
             let reply=tokio::time::timeout(ttl,ai_ipc::linux::claude_runtime_request(&self.selection.dir,request.clone())).await.map_err(|_|ControlError::Timeout)??;
             wire::validate_exchange(&request,&reply)?;
-            if reply.code!=Code::Ok as i32{return Err(ControlError::Unavailable);}
+            if reply.code!=Code::Ok as i32||reply.conversation!=r.conversation{return Err(ControlError::Unavailable);}
             deadline=deadline.min(relative_deadline(anchor,&reply)?);
             if Instant::now()>=deadline{return Err(ControlError::Timeout);}
-            return Ok((Presentation{session:reply.session,account:reply.account,revision:reply.revision,
+            return Ok((Presentation{session:reply.session,account:reply.account,conversation:reply.conversation,revision:reply.revision,
                 stage:Stage::try_from(reply.stage).map_err(|_|ControlError::Invalid)?,expires_ms:reply.expires_ms,
                 stopping:reply.stopping,recovery_required:reply.recovery_required,can_reselect:reply.can_reselect,
                 can_stop:reply.can_stop,stop_pending:reply.stop_pending,observation:None},deadline));
@@ -105,12 +105,12 @@ impl Request{
             if reply.code!=Code::Ok as i32||reply.stage!=r.stage||reply.stopping!=r.stopping
                 ||reply.recovery_required!=r.recovery_required||reply.can_reselect!=r.can_reselect
                 ||reply.can_stop!=r.can_stop||reply.stop_pending!=r.stop_pending
-                ||reply.observed_ms<r.observed_ms{return Err(ControlError::Invalid);}
+                ||reply.observed_ms<r.observed_ms||reply.conversation!=r.conversation{return Err(ControlError::Invalid);}
             deadline=deadline.min(relative_deadline(anchor,&reply)?);
             observation=reply.observation;
         }
         if Instant::now()>=deadline{return Err(ControlError::Invalid);}
-        Ok((Presentation{session:r.session,account:r.account,revision:r.revision,
+        Ok((Presentation{session:r.session,account:r.account,conversation:r.conversation,revision:r.revision,
             stage:Stage::try_from(r.stage).map_err(|_|ControlError::Invalid)?,expires_ms:r.expires_ms,
             stopping:r.stopping,recovery_required:r.recovery_required,can_reselect:r.can_reselect,
             can_stop:r.can_stop,stop_pending:r.stop_pending,observation},deadline))
@@ -298,6 +298,14 @@ impl View{
     pub fn presentation(&self)->Option<&Presentation>{
         self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end).map(|(v,_)|v)
     }
+    /// Used by the contextual Chat integration: local configuration is
+    /// insufficient. Require current authenticated daemon confirmation.
+    pub fn presentation_for_chat(&self,dir:&Path,conversation:&str)->Option<&Presentation>{
+        let selection=self.selection.as_ref()?;
+        if selection.dir!=dir||conversation.is_empty(){return None;}
+        self.presentation().filter(|v|v.conversation==conversation
+            &&v.session==selection.session&&v.account==selection.account)
+    }
     pub fn lines(&self,locale:Locale)->Vec<String>{
         let Some(s)=self.selection.as_ref()else{return Vec::new();};
         let tr=|en:&str,es:&str|if locale==Locale::Es{es.to_owned()}else{en.to_owned()};
@@ -373,13 +381,16 @@ mod tests{
         let Some(r)=v.begin()else{panic!("request");};
         let generation=r.generation;
         let deadline=Instant::now()+Duration::from_secs(10);
-        let status=Presentation{session:"s".into(),account:"a".into(),revision:1,stage:Stage::Idle,
+        let status=Presentation{session:"s".into(),account:"a".into(),conversation:"chat".into(),revision:1,stage:Stage::Idle,
             expires_ms:10,stopping:false,recovery_required:false,can_reselect:false,
             can_stop:true,stop_pending:false,observation:None};
         let page=wire::CatalogReply{session:"s".into(),account:"a".into(),
             accounts:vec![wire::CatalogAccount{account:"b".into(),epoch:1,subscription:true,revoked:false}],
             next:Some("b".into()),..Default::default()};
         assert!(v.complete(Completion{generation,result:Ok((status.clone(),deadline)),catalog:Some((page.clone(),deadline)),intent:false}));
+        assert!(v.presentation_for_chat(Path::new("/one"),"chat").is_some());
+        assert!(v.presentation_for_chat(Path::new("/two"),"chat").is_none());
+        assert!(v.presentation_for_chat(Path::new("/one"),"other").is_none());
         assert!(!v.catalog_page(generation+1,true));
         assert!(v.catalog_page(generation,true));
         let Some(next)=v.begin()else{panic!("next");};
