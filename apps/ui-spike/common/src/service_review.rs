@@ -227,11 +227,13 @@ struct ActiveFiles{
     binding:crate::db_review::FileBinding,chat:Option<ConversationId>,
     observed:std::time::Instant,pending:Option<Receiver<Result<std::time::Instant,Failure>>>,
     failed:Option<Failure>,revoked:bool,last_attempt:std::time::Instant,
+    effect_blocked:Arc<AtomicBool>,effect_revoked:Arc<AtomicBool>,
 }
 #[cfg(all(target_os="linux",feature="offline-db"))]
 impl ActiveFiles{
-    fn current(&self)->bool{!self.revoked&&self.failed.is_none()&&self.pending.is_none()&&self.observed.elapsed()<ACTIVE_SCOPE_TTL}
-    fn due(&self)->bool{!self.revoked&&self.pending.is_none()&&if self.failed.is_some(){self.last_attempt.elapsed()>=ACTIVE_SCOPE_RETRY}else{self.observed.elapsed()>=ACTIVE_SCOPE_RENEW}}
+    fn revoked(&self)->bool{self.revoked||self.effect_revoked.load(Ordering::Acquire)}
+    fn current(&self)->bool{!self.revoked()&&!self.effect_blocked.load(Ordering::Acquire)&&self.failed.is_none()&&self.pending.is_none()&&self.observed.elapsed()<ACTIVE_SCOPE_TTL}
+    fn due(&self)->bool{!self.revoked()&&self.pending.is_none()&&if self.failed.is_some()||self.effect_blocked.load(Ordering::Acquire){self.last_attempt.elapsed()>=ACTIVE_SCOPE_RETRY}else{self.observed.elapsed()>=ACTIVE_SCOPE_RENEW}}
 }
 #[derive(Default)]
 pub(crate) struct View{
@@ -451,7 +453,7 @@ impl View{
         if !self.advance(){return None;}
         let db=self.db.as_mut()?;
         let chat=(p==Panel::Chat).then(||db.chat().clone());
-        self.active_files=Some(ActiveFiles{binding:binding.clone(),chat,observed,pending:None,failed:None,revoked:false,last_attempt:observed});
+        self.active_files=Some(ActiveFiles{binding:binding.clone(),chat,observed,pending:None,failed:None,revoked:false,last_attempt:observed,effect_blocked:Arc::new(AtomicBool::new(false)),effect_revoked:Arc::new(AtomicBool::new(false))});
         db.select_workspace(binding.workspace.clone());
         if let Some(project)=&binding.project{db.select_project(project.clone());}
         self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.result=None;
@@ -465,11 +467,20 @@ impl View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn mapped_current(&self)->bool{self.active_files.as_ref().is_some_and(ActiveFiles::current)}
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn operation_scope(&self)->Option<crate::db_review::OperationScope>{
+        let a=self.active_files.as_ref()?;if !a.current(){return None;}
+        Some(crate::db_review::OperationScope{directory:self.db.as_ref()?.path().clone(),binding:a.binding.clone(),chat:a.chat.clone(),source:self.mapping_source.clone(),observed:a.observed,blocked:Arc::clone(&a.effect_blocked),revoked:Arc::clone(&a.effect_revoked)})
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_scope_requires_stop(&self)->bool{
+        self.active_files.as_ref().is_some_and(|a|a.revoked()||a.effect_blocked.load(Ordering::Acquire)||a.failed.is_some()||a.observed.elapsed()>=ACTIVE_SCOPE_TTL)
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn active_check_delay(&self)->Option<std::time::Duration>{
         let a=self.active_files.as_ref()?;
-        if a.revoked{return Some(std::time::Duration::from_secs(2));}
+        if a.revoked(){return Some(std::time::Duration::from_secs(2));}
         if a.pending.is_some(){return Some(std::time::Duration::from_millis(250));}
-        let due=if a.failed.is_some(){ACTIVE_SCOPE_RETRY.saturating_sub(a.last_attempt.elapsed())}else{ACTIVE_SCOPE_RENEW.saturating_sub(a.observed.elapsed())};
+        let due=if a.failed.is_some()||a.effect_blocked.load(Ordering::Acquire){ACTIVE_SCOPE_RETRY.saturating_sub(a.last_attempt.elapsed())}else{ACTIVE_SCOPE_RENEW.saturating_sub(a.observed.elapsed())};
         Some(due.max(std::time::Duration::from_millis(250)).min(std::time::Duration::from_secs(5)))
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -480,7 +491,7 @@ impl View{
         self.apply_active_check(p,self.revision,c)
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn mapped_revoked(&self)->bool{self.active_files.as_ref().is_some_and(|a|a.revoked)}
+    pub(crate) fn mapped_revoked(&self)->bool{self.active_files.as_ref().is_some_and(ActiveFiles::revoked)}
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn active_check_pending(&self)->bool{self.active_files.as_ref().is_some_and(|a|a.pending.is_some())}
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -489,7 +500,7 @@ impl View{
     fn active_check_action(&self,p:Panel,c:Command)->Option<Action>{
         let a=self.active_files.as_ref()?;
         if self.revision==u64::MAX||!match c{
-            Command::RecheckActiveFiles=>!a.revoked&&a.pending.is_none()&&self.pending.is_none()&&self.write_pending.is_none()&&self.write_plan.is_none(),
+            Command::RecheckActiveFiles=>!a.revoked()&&a.pending.is_none()&&self.pending.is_none()&&self.write_pending.is_none()&&self.write_plan.is_none(),
             Command::PollActiveFiles=>a.pending.is_some(),
             _=>false,
         }{return None;}
@@ -504,16 +515,27 @@ impl View{
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn active_check_lines(&self,l:Locale)->Vec<String>{
         let Some(a)=&self.active_files else{return Vec::new();};
-        let state=if a.revoked{tr(l,"Scope revoked; resolve retained drafts/receipts and disconnect. No new disk or Git operations.","Ámbito revocado; resuelve borradores/recibos retenidos y desconecta. Sin nuevas operaciones de disco o Git.")}
+        let state=if a.revoked(){tr(l,"Scope revoked; resolve retained drafts/receipts and disconnect. No new disk or Git operations.","Ámbito revocado; resuelve borradores/recibos retenidos y desconecta. Sin nuevas operaciones de disco o Git.")}
             else if a.pending.is_some(){tr(l,"Rechecking scope; new operations suspended.","Revalidando ámbito; nuevas operaciones suspendidas.")}
-            else if a.failed.is_some(){tr(l,"Scope check unavailable; recheck before further operations.","Comprobación de ámbito no disponible; revalida antes de continuar.")}
+            else if a.failed.is_some()||a.effect_blocked.load(Ordering::Acquire){tr(l,"Scope check unavailable; recheck before further operations.","Comprobación de ámbito no disponible; revalida antes de continuar.")}
             else if a.current(){tr(l,"Recent local scope check; automatic renewal before expiry.","Comprobación local reciente; renovación automática antes de caducar.")}
             else{tr(l,"Scope check expired; recheck before further operations.","Comprobación de ámbito caducada; revalida antes de continuar.")};
         vec![format!("{} · {state}",a.binding.label())]
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn apply_active_check(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
-        if self.active_check_action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        if self.active_check_action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c}){return (false,None);}
+        // Empty polls do not churn unrelated revision-bound controls.
+        if c==Command::PollActiveFiles{
+            let Some(a)=self.active_files.as_mut()else{return (false,None);};let Some(rx)=&a.pending else{return (false,None);};
+            let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return (false,None),Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+            a.pending=None;
+            let notice=match result{
+                Ok(start)=>{a.observed=start;a.failed=None;a.effect_blocked.store(false,Ordering::Release);None},
+                Err(f)=>{a.last_attempt=std::time::Instant::now();a.failed=Some(f);a.revoked|=matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile);Some(Notice::Failed)},
+            };let _=self.advance();return (true,notice);
+        }
+        if !self.advance(){return (false,None);}
         let Some(a)=self.active_files.as_mut()else{return (false,None);};
         match c{
             Command::RecheckActiveFiles=>{
@@ -526,15 +548,6 @@ impl View{
                 });
                 if worker.is_err(){a.failed=Some(Failure::Io);return (true,Some(Notice::Failed));}
                 a.pending=Some(rx);(true,None)
-            }
-            Command::PollActiveFiles=>{
-                let Some(rx)=&a.pending else{return (false,None);};
-                let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return (true,None),Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
-                a.pending=None;
-                match result{
-                    Ok(start)=>{a.observed=start;a.failed=None;(true,None)}
-                    Err(f)=>{a.last_attempt=std::time::Instant::now();a.failed=Some(f);a.revoked=matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile);(true,Some(Notice::Failed))}
-                }
             }
             _=>(false,None),
         }
@@ -1871,10 +1884,13 @@ mod tests{
     #[test]fn active_mapping_expiry_and_sticky_revocation()->io::Result<()>{
         use std::time::{Instant,Duration};
         let binding=crate::db_review::FileBinding{workspace:WorkspaceId::parse("w").map_err(|_|io::Error::other("scope"))?,project:None,root:"/root".into(),control:"/control".into(),write_lab:true};
-        let mut v=View::default();v.active_files=Some(ActiveFiles{binding,chat:None,observed:Instant::now(),pending:None,failed:None,revoked:false,last_attempt:Instant::now()});
+        let mut v=View::default();v.active_files=Some(ActiveFiles{binding,chat:None,observed:Instant::now(),pending:None,failed:None,revoked:false,last_attempt:Instant::now(),effect_blocked:Arc::new(AtomicBool::new(false)),effect_revoked:Arc::new(AtomicBool::new(false))});
         assert!(v.mapped_current());assert!(!v.active_files.as_ref().is_some_and(ActiveFiles::due));
+        let (empty_tx,empty_rx)=mpsc::sync_channel(1);v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?.pending=Some(empty_rx);
+        let before=v.revision;assert!(!v.apply_active_check(Panel::Explorer,before,Command::PollActiveFiles).0);assert_eq!(before,v.revision);
+        assert!(!v.active_scope_requires_stop());drop(empty_tx);v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?.pending=None;
         let a=v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?;a.observed=Instant::now().checked_sub(Duration::from_secs(121)).ok_or_else(||io::Error::other("clock"))?;
-        assert!(!v.mapped_current());assert!(v.active_files.as_ref().is_some_and(ActiveFiles::due));assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_some());
+        assert!(!v.mapped_current());assert!(v.active_scope_requires_stop());assert!(v.active_files.as_ref().is_some_and(ActiveFiles::due));assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_some());
         let(tx,rx)=mpsc::sync_channel(1);tx.send(Err(Failure::Changed)).map_err(|_|io::Error::other("channel"))?;
         v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?.pending=Some(rx);
         let rev=v.revision;assert!(v.apply_active_check(Panel::Changes,rev,Command::PollActiveFiles).0);
