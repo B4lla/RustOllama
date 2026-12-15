@@ -68,14 +68,52 @@ fn preview(body:&str)->(String,bool){
     }
     (out,false)
 }
+// Bounded reversible ASCII projection. Never split a scalar or escape token.
+pub(crate) fn body_page(body:&str,start:usize)->Option<(Vec<String>,usize)>{
+    if start>=body.len()||!body.is_char_boundary(start){return None;}
+    let mut lines=Vec::new();let mut line=String::new();let mut end=start;
+    for ch in body[start..].chars(){
+        let token=ch.escape_default().to_string();
+        if line.len()+token.len()>96{
+            lines.push(std::mem::take(&mut line));
+            if lines.len()==6{break;}
+        }
+        line.push_str(&token);end+=ch.len_utf8();
+    }
+    if !line.is_empty(){lines.push(line);}
+    Some((lines,end))
+}
+pub(crate) fn body_previous(body:&str,start:usize)->Option<usize>{
+    if start==0||start>=body.len()||!body.is_char_boundary(start){return None;}
+    let mut at=0;
+    while let Some((_,end))=body_page(body,at){
+        if end==start{return Some(at);}
+        if end<=at||end>start{return None;}
+        at=end;
+    }
+    None
+}
+pub(crate) fn body_lines(message:&ai_persistence::HistoryMessage,start:usize,l:Locale)->Vec<String>{
+    let Some((parts,end))=body_page(&message.body,start)else{return Vec::new();};
+    let mut rows=vec![format!("#{} · {} · {}",message.sequence,message.id.as_str(),message.role.as_str()),
+        format!("{}: {}–{} / {}",tr(l,"UTF-8 bytes","Bytes UTF-8"),start,end,message.body.len())];
+    rows.extend(parts);
+    rows.push(tr(l,"Full escaped text, paged; concatenate body lines without separators. No execution or reuse.",
+        "Texto escapado íntegro, paginado; concatena las líneas del cuerpo sin separadores. Sin ejecución ni reutilización.").into());
+    rows
+}
 pub(crate) fn lines(snapshot:&OfflineSnapshot,l:Locale)->Vec<String>{
     let mut rows=Vec::new();
     match snapshot{
-        OfflineSnapshot::Chat{chat,after,conversations,messages}=>{
+        OfflineSnapshot::Chat{chat,after,conversations,messages,project}=>{
             rows.push(format!("{}: {}",tr(l,"Conversation list, first page","Lista de conversaciones, primera página"),conversations.len()));
             for c in conversations{rows.push(format!("{} · {} ms",c.id.as_str(),c.created_ms));}
             rows.push(format!("{}: {} · {}: {}",tr(l,"Selected conversation","Conversación seleccionada"),chat.as_str(),
                 tr(l,"After sequence","Después de secuencia"),after));
+            rows.push(match project{
+                Some(p)=>format!("{}: {}/{}",tr(l,"Recorded project binding","Vínculo de proyecto registrado"),p.workspace.as_str(),p.project.as_str()),
+                None=>tr(l,"No recorded project binding","Sin vínculo de proyecto registrado").into(),
+            });
             for m in messages{
                 let (body,short)=preview(&m.body);
                 rows.push(format!("#{} · {} · {} · {} ms",m.sequence,m.id.as_str(),m.role.as_str(),m.created_ms));
@@ -147,6 +185,20 @@ mod tests{
         c.select_workspace(w.clone());
         assert!(matches!(c.request(Panel::Settings),Some(OfflineRequest::Preferences{scope:PreferenceScope::Workspace(id)}) if id==w));
         assert!(c.project().is_none());Ok(())
+    }
+    #[test]fn complete_body_pages_preserve_every_scalar_and_reverse(){
+        let body="á\\\n\u{202e}😀x".repeat(300);
+        let mut start=0;let mut previous=None;let mut actual=String::new();
+        while start<body.len(){
+            let (rows,end)=body_page(&body,start).expect("valid page");
+            assert!(rows.len()<=6);assert!(rows.iter().all(|r|r.len()<=96&&r.is_ascii()));
+            assert_eq!(body_previous(&body,start),previous);
+            actual.push_str(&rows.concat());assert!(end>start&&body.is_char_boundary(end));
+            previous=Some(start);start=end;
+        }
+        assert_eq!(actual,body.chars().flat_map(char::escape_default).collect::<String>());
+        assert!(body_page(&body,1).is_none());
+        assert!(body_page(&body,body.len()).is_none());
     }
     #[test]fn preview_is_bounded_and_escaped(){
         let (p,short)=preview("a\n\u{202e}\u{1b}");
