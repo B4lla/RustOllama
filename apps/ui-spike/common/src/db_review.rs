@@ -27,7 +27,7 @@ impl Config{
 #[derive(Clone,PartialEq,Eq)]
 pub(crate) struct FileBinding{
     pub workspace:WorkspaceId,pub project:Option<ProjectId>,
-    pub root:PathBuf,pub control:PathBuf,
+    pub root:PathBuf,pub control:PathBuf,pub write_lab:bool,
 }
 impl FileBinding{
     pub(crate) fn label(&self)->String{
@@ -37,33 +37,78 @@ impl FileBinding{
         }
     }
 }
+const MAX_FILE_BINDINGS:usize=16;
+const MAX_BINDINGS_BYTES:usize=64*1024;
+fn invalid_binding()->io::Error{io::Error::new(io::ErrorKind::InvalidInput,
+    "project mappings require explicit scope, existing canonical non-overlapping root/control and read or write-lab mode")}
+fn binding_path(arg:&OsString)->io::Result<PathBuf>{
+    let p=PathBuf::from(arg);
+    if !p.is_absolute()||p.components().any(|c|matches!(c,std::path::Component::ParentDir))||
+        std::fs::canonicalize(&p)?!=p||!std::fs::symlink_metadata(&p)?.is_dir(){return Err(invalid_binding());}
+    Ok(p)
+}
+fn overlap(a:&Path,b:&Path)->bool{a.starts_with(b)||b.starts_with(a)}
+fn push_binding(bindings:&mut Vec<FileBinding>,group:&[OsString])->io::Result<()>{
+    let [mode,w,p,source,ctl]=group else{return Err(invalid_binding());};
+    let write_lab=match mode.to_str(){Some("--project-files")=>false,Some("--project-files-write-lab")=>true,_=>return Err(invalid_binding())};
+    let workspace=WorkspaceId::parse(w.to_str().ok_or_else(invalid_binding)?).map_err(|_|invalid_binding())?;
+    let project=if p=="-"{None}else{Some(ProjectId::parse(p.to_str().ok_or_else(invalid_binding)?).map_err(|_|invalid_binding())?)};
+    let root=binding_path(source)?;let control=binding_path(ctl)?;
+    if bindings.len()>=MAX_FILE_BINDINGS||overlap(&root,&control)||bindings.iter().any(|b|
+        (b.workspace==workspace&&b.project==project)||
+        [&b.root,&b.control].iter().any(|old|overlap(old,&root)||overlap(old,&control))){return Err(invalid_binding());}
+    bindings.push(FileBinding{workspace,project,root,control,write_lab});Ok(())
+}
+// A configuration file is explicit operator input, not a catalog record,
+// captured output, model instruction, database path or automatically loaded file.
+fn read_binding_file(path:&Path,bindings:&mut Vec<FileBinding>)->io::Result<()>{
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute()||std::fs::canonicalize(path)?!=path{return Err(invalid_binding());}
+    let meta=std::fs::symlink_metadata(path)?;
+    if !meta.is_file()||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid_binding());}
+    let raw=catalog_capture::read_bytes(path,MAX_BINDINGS_BYTES,&AtomicBool::new(false)).map_err(|_|invalid_binding())?;
+    if raw.is_empty()||!raw.ends_with(b"\n"){return Err(invalid_binding());}
+    let text=std::str::from_utf8(&raw).map_err(|_|invalid_binding())?;
+    let mut lines=text.split_terminator('\n');
+    if lines.next()!=Some("rust-ai-project-files-v1"){return Err(invalid_binding());}
+    for line in lines{
+        let fields:Vec<_>=line.split('\t').collect();
+        let [mode,w,p,root,control]=fields.as_slice()else{return Err(invalid_binding());};
+        let mode=match *mode{"read"=>"--project-files","write-lab"=>"--project-files-write-lab",_=>return Err(invalid_binding())};
+        if fields.iter().any(|v|v.is_empty()||v.chars().any(char::is_control)){return Err(invalid_binding());}
+        let group=[mode,*w,*p,*root,*control].map(OsString::from);
+        push_binding(bindings,&group)?;
+    }
+    if bindings.is_empty()||bindings.iter().any(|b|path.starts_with(&b.root)||path.starts_with(&b.control)){return Err(invalid_binding());}
+    Ok(())
+}
 pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<FileBinding>)>{
-    let Some(i)=args.iter().position(|a|a=="--project-files")else{return Ok((args,Vec::new()));};
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--project-files requires workspace ID, project ID or -, absolute root and absolute control directory");
-    if i==0{return Err(invalid());}
+    let Some(i)=args.iter().position(|a|a=="--project-files"||a=="--project-files-write-lab"||a=="--project-files-config")else{return Ok((args,Vec::new()));};
+    if i==0{return Err(invalid_binding());}
     let tail=args.split_off(i);
-    if tail.len()%5!=0||tail.len()/5>16{return Err(invalid());}
-    let path=|arg:&OsString|->io::Result<PathBuf>{
-        let p=PathBuf::from(arg);
-        if !p.is_absolute()||p.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(invalid());}
-        // Retain original path spelling; the workspace service checks the
-        // directory again before every operation. Refuse aliases at startup.
-        if std::fs::canonicalize(&p)?!=p||!std::fs::symlink_metadata(&p)?.is_dir(){return Err(invalid());}
-        Ok(p)
-    };
-    let overlap=|a:&Path,b:&Path|a.starts_with(b)||b.starts_with(a);
-    let mut bindings:Vec<FileBinding>=Vec::new();
-    for group in tail.chunks_exact(5){
-        if group[0]!="--project-files"{return Err(invalid());}
-        let workspace=WorkspaceId::parse(group[1].to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
-        let project=if group[2]=="-"{None}else{Some(ProjectId::parse(group[2].to_str().ok_or_else(invalid)?).map_err(|_|invalid())?)};
-        let root=path(&group[3])?;let control=path(&group[4])?;
-        if overlap(&root,&control)||bindings.iter().any(|b|
-            (b.workspace==workspace&&b.project==project)||
-            [&b.root,&b.control].iter().any(|old|overlap(old,&root)||overlap(old,&control))){return Err(invalid());}
-        bindings.push(FileBinding{workspace,project,root,control});
+    let mut bindings=Vec::new();
+    if tail.first().is_some_and(|a|a=="--project-files-config"){
+        let [_,path]=tail.as_slice()else{return Err(invalid_binding());};
+        read_binding_file(&PathBuf::from(path),&mut bindings)?;
+    }else{
+        if tail.len()%5!=0||tail.len()/5>MAX_FILE_BINDINGS{return Err(invalid_binding());}
+        for group in tail.chunks_exact(5){push_binding(&mut bindings,group)?;}
     }
     Ok((args,bindings))
+}
+pub(crate) fn validate_binding_isolation(bindings:&[FileBinding],instance:&Path,fixtures:&Path,session:Option<&Path>)->io::Result<()>{
+    if bindings.is_empty(){return Ok(());}
+    let instance=std::fs::canonicalize(instance)?;
+    let fixtures=std::fs::canonicalize(fixtures)?;
+    let session=session.map(std::fs::canonicalize).transpose()?;
+    for b in bindings{
+        for path in [&b.root,&b.control]{
+            if overlap(path,&instance)||overlap(path,&fixtures)||session.as_ref().is_some_and(|s|overlap(path,s)){
+                return Err(invalid_binding());
+            }
+        }
+    }
+    Ok(())
 }
 pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
@@ -286,6 +331,31 @@ mod tests{
         args.extend_from_within(1..);assert!(split_file_bindings(args).is_err());
         let nested=root.join("nested");std::fs::create_dir(&nested)?;
         assert!(split_file_bindings(vec!["fixtures".into(),"--project-files".into(),"w".into(),"-".into(),root.into_os_string(),nested.into_os_string()]).is_err());Ok(())
+    }
+    #[test]fn mapping_modes_and_private_configuration_do_not_leak_write_authority()->io::Result<()>{
+        use std::os::unix::fs::PermissionsExt;
+        let dir=tempfile::tempdir()?;let base=std::fs::canonicalize(dir.path())?;
+        let root=base.join("read");let control=base.join("read-ctl");
+        let writable=base.join("write");let write_ctl=base.join("write-ctl");
+        for p in [&root,&control,&writable,&write_ctl]{std::fs::create_dir(p)?;}
+        let manifest=base.join("mappings.tsv");
+        let text=format!("rust-ai-project-files-v1\nread\tw\t-\t{}\t{}\nwrite-lab\tw\tp\t{}\t{}\n",root.display(),control.display(),writable.display(),write_ctl.display());
+        std::fs::write(&manifest,&text)?;std::fs::set_permissions(&manifest,std::fs::Permissions::from_mode(0o600))?;
+        let args=vec!["fixtures".into(),"--project-files-config".into(),manifest.as_os_str().to_owned()];
+        let (_,b)=split_file_bindings(args.clone())?;
+        assert_eq!(b.len(),2);assert!(!b[0].write_lab);assert!(b[1].write_lab);
+        let fixture=base.join("fixture");let instance=base.join("db");
+        std::fs::create_dir(&fixture)?;std::fs::create_dir(&instance)?;
+        assert!(validate_binding_isolation(&b,&instance,&fixture,None).is_ok());
+        assert!(validate_binding_isolation(&b,&root,&fixture,None).is_err());
+        assert!(validate_binding_isolation(&b,&instance,&fixture,Some(&write_ctl)).is_err());
+        std::fs::set_permissions(&manifest,std::fs::Permissions::from_mode(0o644))?;
+        assert!(split_file_bindings(args.clone()).is_err());
+        std::fs::set_permissions(&manifest,std::fs::Permissions::from_mode(0o600))?;
+        std::fs::write(&manifest,text.replace("write-lab","write"))?;
+        assert!(split_file_bindings(args).is_err());
+        let (_,b)=split_file_bindings(vec!["fixtures".into(),"--project-files-write-lab".into(),"w".into(),"p".into(),writable.into_os_string(),write_ctl.into_os_string()])?;
+        assert!(b[0].write_lab);Ok(())
     }
     #[test]fn selected_scope_and_chat_cursor_are_independent()->io::Result<()>{
         let dir=tempfile::tempdir()?;
