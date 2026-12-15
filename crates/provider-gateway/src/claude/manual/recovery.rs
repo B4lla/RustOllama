@@ -4,11 +4,12 @@
 //! A missing/dead PID, missing socket or an expired account is not proof
 //! that the original tree and terminal have been released.
 use super::host::Platform;
-use super::journal::{self, Journal, Lifecycle};
+use super::journal::{self, Journal, Lifecycle, LocalSession};
 use super::observed::ObservedHost;
 use super::supervisor::{self, BackendError, Host, Isolation, Launch, Observation, Supervisor};
 use super::terminal_access;
 use super::{EpochId, Handoff, ProcessRef, Review, Verified};
+use crate::{AccountKey, Scope};
 use ai_domain::OwnerId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +70,19 @@ pub struct Status {
     pub stop_acknowledged: bool,
     pub direct_child_exited: bool,
 }
+/// Historical local correlation; never authorizes an adopted native session.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Correlation {
+    pub local: LocalSession,
+    pub account: AccountKey,
+    pub scope: Scope,
+    pub epoch: EpochId,
+    pub attempt: super::AttemptId,
+}
 pub struct Recovery<P: Platform> {
     supervisor: Supervisor<ObservedHost<RecoveryHost<P>>>,
     historical: Lifecycle,
+    correlation: Option<Correlation>,
 }
 impl<P: Platform> Recovery<P> {
     pub fn open(
@@ -94,6 +105,16 @@ impl<P: Platform> Recovery<P> {
             return Err(Error::Owner);
         }
         let historical = journal.lifecycle(&review).map_err(Error::Journal)?;
+        let correlation = journal
+            .saved_local_session()
+            .map_err(Error::Journal)?
+            .map(|local| Correlation {
+                local,
+                account: review.verified.account.key.clone(),
+                scope: review.verified.account.scope.clone(),
+                epoch: review.epoch.clone(),
+                attempt: review.attempt.clone(),
+            });
         let now = platform.now_ms();
         let host = ObservedHost::new(RecoveryHost { platform });
         let supervisor =
@@ -101,7 +122,11 @@ impl<P: Platform> Recovery<P> {
         Ok(Self {
             supervisor,
             historical,
+            correlation,
         })
+    }
+    pub fn correlation(&self) -> Option<&Correlation> {
+        self.correlation.as_ref()
     }
     pub fn status(&self) -> Status {
         Status {
