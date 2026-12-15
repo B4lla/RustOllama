@@ -291,7 +291,13 @@ impl ConnectorManager {
                 selected.push((descriptor.clone(), *mode));
             }
         }
-        if selected.is_empty() { return Ok(0); }
+        // A synchronized empty catalog is valid for a tool-free turn, unlike
+        // a disconnected registry. It carries no callable handles.
+        if selected.is_empty() {
+            let expiry = now.checked_add(60_000).ok_or(Error::Limit)?;
+            registry.replace(Vec::new(), now, expiry).map_err(|_| Error::Invalid)?;
+            return Ok(0);
+        }
         let count = selected.len();
         let result = (|| {
             registry.replace(selected.iter().map(|(d, _)| d.clone()).collect(), now, expiry)

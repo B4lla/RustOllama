@@ -50,3 +50,10 @@ Tres pruebas de regresión escritas, no ejecutadas. Sin dependencias nuevas, OAu
 `preferences::Store` guarda exclusivamente manifiestos revisados por owner/workspace con CAS y SQL candidato separado. Nunca restaura cuentas, sesiones, grants, selecciones ni credenciales. `reviewed_preview` exige coincidencia con manifiestos revisados independientemente; no instala ni autoriza. Migración F01, identidad, lease, política de restauración y UI pendientes.
 
 Tres pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. No se resuelve D135 ni se habilita transporte de red.
+
+
+## Composición del servicio de herramientas (host local)
+
+`mcp::service::Service` posee manager, registro, router y dispatcher; evita dejar las cuatro piezas desincronizadas al instalar, reemplazar, desconectar, expirar o revocar una sesión. Los cambios invalidan snapshot y confirmaciones y cierran el adaptador; una política nueva invalida las observaciones de cuentas. La conexión publica sólo el catálogo revisado intersectado con permisos, Off inicialmente. Un turno sin herramientas conserva un snapshot vacío válido. La preparación limita TTL a la sesión exacta; el journal sigue siendo anterior al efecto.
+
+`CompletedCall` ofrece auditoría inmutable y una proyección privada consumible. `release` exige destino explícito, aprobación separada de egress sin valores, revisión actual del journal, scope/run/turn, revisiones de manager/registro/política, incarnación, cancelación y deadline antes/después de la decisión. No envía datos ni autoriza a un host remoto. El daemon autenticado debe poseer lease, coordinar su autoridad de egress hasta la entrega efectiva y aportar SDK/transportes. La PR #23 mantiene los flujos OAuth, discovery y cierre HTTP/SSE; no se duplican ni se importan ramas en esta fase. Cuatro regresiones escritas, no ejecutadas; sin nuevas dependencias, sin invocación física ni migraciones.

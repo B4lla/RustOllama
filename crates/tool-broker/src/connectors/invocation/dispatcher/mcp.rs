@@ -5,6 +5,7 @@ use super::{Invocation, Report, Transport, TransportError};
 pub use output::{FieldKind, FieldRule};
 mod output;
 pub mod router;
+pub mod service;
 use crate::{connectors::Binding, toolset::ToolKey};
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
 use ai_domain::EvidenceId;
@@ -93,7 +94,8 @@ fn valid_part(s: &str) -> bool {
 impl<S: SdkSession> McpTransport<S> {
     /// Catalog must be verified by the host from the negotiated SDK discovery.
     /// No implicit grant and no auto-exposure by discovery.
-    pub fn new(sdk: S, expected: Session, tools: Vec<Tool>) -> Result<Self, Error> {
+    pub fn new(mut sdk: S, expected: Session, tools: Vec<Tool>) -> Result<Self, Error> {
+        let validated = (|| {
         if expected.incarnation == [0;32] || !valid_part(&expected.protocol_revision)
             || sdk.live()? != expected { return Err(Error::Stale); }
         if tools.len() > MAX_TOOLS { return Err(Error::Limit); }
@@ -111,7 +113,12 @@ impl<S: SdkSession> McpTransport<S> {
             if verified.insert(tool.key,VerifiedTool { input:tool.schema_sha256, output:output_schema,
                 fields:tool.consumer_fields }).is_some() { return Err(Error::Invalid); }
         }
-        Ok(Self { sdk, session: expected, tools: verified, used: BTreeSet::new(), closed: false })
+        Ok(verified)
+        })();
+        match validated {
+            Ok(verified) => Ok(Self { sdk, session: expected, tools: verified, used: BTreeSet::new(), closed: false }),
+            Err(error) => { sdk.close(); Err(error) }
+        }
     }
     pub fn is_closed(&self) -> bool { self.closed }
     /// Called by the host on discovery change, auth expiry or disconnect.

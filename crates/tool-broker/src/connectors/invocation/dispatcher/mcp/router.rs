@@ -86,6 +86,11 @@ impl Router {
             && r.transport.sdk.live().ok().as_ref() == Some(r.catalog.session())
             && self.observed < r.expires)
     }
+    pub(super) fn session_fence(&self, binding: &Binding) -> Option<([u8;32], u64)> {
+        if !self.is_live(binding) { return None; }
+        let route = self.routes.get(&binding.key)?;
+        Some((route.catalog.session().incarnation, route.expires))
+    }
     fn materialize(&self, manager: &mut ConnectorManager, candidate: Candidate, now: u64)
         -> Result<(crate::toolset::Handle, String), Error> {
         let key = &candidate.descriptor.key;
