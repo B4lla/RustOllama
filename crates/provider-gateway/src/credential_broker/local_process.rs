@@ -19,6 +19,10 @@ use std::{
 use tokio::process::{Child, Command};
 use tokio::{sync::watch, task::JoinHandle};
 
+/// Opt-in, reviewed Linux cgroup v2 process-tree ownership.
+#[cfg(target_os = "linux")]
+pub mod linux_tree;
+
 const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 8192;
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
