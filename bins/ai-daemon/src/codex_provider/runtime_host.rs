@@ -324,7 +324,9 @@ impl<'a> HostedRuntime<'a> {
         let terminal = live.receipt().is_some_and(|r| r.terminal().is_some());
         // poll_pinned has its own internal bounded read. Do not externally
         // cancel it with a select/timeout; interrupted I/O is uncertain.
-        let poll = if terminal {
+        // A terminal receipt can precede the outstanding interrupt acknowledgement.
+        // Drain that exact pending native reply before attempting publication.
+        let poll = if terminal && !run.native_reply_pending() {
             None
         } else {
             match poll_recorded(db, uid, &self.expected, run, decoder, 20, &mut clock).await {
