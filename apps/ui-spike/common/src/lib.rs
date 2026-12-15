@@ -803,6 +803,8 @@ impl Model {
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
     pub fn presentation_display(&self) -> &Display {
         match self.display.panel {
+            #[cfg(all(target_os="linux",feature="history-ipc"))]
+            Panel::Chat if self.service_review.history_selected_chat().is_some()=>self.service_review.history_display().unwrap_or(&self.display),
             Panel::Explorer if self.workspace_active() => self.workspace_view.display(),
             Panel::Changes if self.git_capture_active() => self.git_capture.display(),
             Panel::Changes => self.diff_view.as_ref().unwrap_or(&self.display),

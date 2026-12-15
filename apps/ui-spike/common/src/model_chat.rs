@@ -136,6 +136,13 @@ impl Model {
         if self.compose_action(command)!=Some(Action::Compose { token,command }) { return false; }
         self.composer.apply(command)
     }
+    /// Rendering/copy authority, distinct from the fixture search index.
+    pub fn transcript_token(&self)->Option<ChatToken>{
+        if self.display.panel!=Panel::Chat{return None;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.service_review.history_selected_chat().is_some(){return self.service_review.history_transcript_token();}
+        self.chat_token()
+    }
     pub fn chat_token(&self) -> Option<ChatToken> {
         if self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() { return None; }
         self.chat.as_ref()?;
@@ -280,8 +287,8 @@ impl Model {
     }
     pub fn chat_code_token(&self,index:usize,block:usize)->Option<ChatCodeToken>{
         if self.chat_mode!=ChatMode::Rendered{return None;}
-        let page=self.chat_token()?;
-        let message=self.display.rows.iter().find(|r|r.index==index)?.chat.as_ref()?;
+        let page=self.transcript_token()?;
+        let message=self.presentation_display().rows.iter().find(|r|r.index==index)?.chat.as_ref()?;
         let Markdown::Rendered(blocks)=&message.markdown else{return None;};
         blocks.get(block)?.code_text()?;
         Some(ChatCodeToken{page,index,block})
@@ -290,12 +297,14 @@ impl Model {
     /// CRLF to LF; the original message copy remains exact and independent.
     pub fn chat_copy_code(&self,token:ChatCodeToken)->Option<String>{
         if self.chat_code_token(token.index,token.block)!=Some(token){return None;}
-        let message=self.display.rows.iter().find(|r|r.index==token.index)?.chat.as_ref()?;
+        let message=self.presentation_display().rows.iter().find(|r|r.index==token.index)?.chat.as_ref()?;
         let Markdown::Rendered(blocks)=&message.markdown else{return None;};
         blocks.get(token.block)?.code_text().map(str::to_owned)
     }
     pub fn chat_copy_at(&self,token:ChatToken,index:usize,expected:&str)->Option<String>{
-        if self.chat_token()!=Some(token){return None;}
+        if self.transcript_token()!=Some(token){return None;}
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.service_review.history_selected_chat().is_some(){return self.service_review.history_copy_original(token,index,expected);}
         self.chat_copy(index,expected)
     }
     pub fn chat_copy(&self, index: usize, expected: &str) -> Option<String> {

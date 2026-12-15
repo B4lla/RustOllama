@@ -964,8 +964,8 @@ impl Render for Shell {
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
             palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.primary_focus_row(),
-            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.chat_token(),
-            page.rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect()));
+            self.model.presentation_display().rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.transcript_token(),
+            self.model.presentation_display().rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {

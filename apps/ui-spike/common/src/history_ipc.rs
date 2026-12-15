@@ -226,12 +226,40 @@ pub(crate) struct PageQuery{after:u64,previous:Vec<u64>}
 pub(crate) enum PageMove{First,Previous,Next,Refresh,AfterLast}
 #[derive(Clone,Copy)]
 pub(crate) enum DetailMove{PreviousMessage,NextMessage,PreviousBody,NextBody,Close}
-pub(crate) struct Snapshot{reply:Reply,verified_sequence:Option<u64>,previous:Vec<u64>,selected:Option<usize>,body_offset:usize}
+pub(crate) struct Snapshot{reply:Reply,display:crate::Display,verified_sequence:Option<u64>,previous:Vec<u64>,selected:Option<usize>,body_offset:usize}
 impl PageQuery{
     pub(crate) fn first()->Self{Self{after:0,previous:Vec::new()}}
 }
 impl Snapshot{
-    fn new(reply:Reply)->Self{Self{reply,verified_sequence:None,previous:Vec::new(),selected:None,body_offset:0}}
+    fn new(reply:Reply)->Self{
+        use crate::{ChatMessage,ChatRole,Display,Markdown,Panel,Row};
+        let mut display=Display::empty(Panel::Chat,0);
+        let mut rows=Vec::with_capacity(reply.entries.len());
+        // Row identities are page-local, not potentially sparse daemon sequences.
+        for (index,m) in reply.entries.iter().enumerate(){
+            let role=if m.role=="user"{ChatRole::User}else{ChatRole::Assistant};
+            let chat=ChatMessage::new(role,&m.body).unwrap_or_else(|_|{
+                // Bound native layout. Exact original remains in the verified reply.
+                let mut source=String::new();let mut shortened=false;
+                for c in m.body.chars(){
+                    let part=if c.is_control()&&!matches!(c,'\n'|'\t'){c.escape_default().to_string()}else{c.to_string()};
+                    if source.len()+part.len()>crate::MAX_LINE_BYTES{shortened=true;break;}
+                    source.push_str(&part);
+                }
+                if shortened{source.push_str(" …");}
+                ChatMessage{role,source,markdown:Markdown::SourceOnly}
+            });
+            rows.push(Row{index,text:format!("#{} · {} · {}",m.sequence,m.role,m.id),action:None,diff:None,diff_pair:None,terminal:None,chat:Some(chat),code:None,fold_action:None});
+        }
+        display.rows=std::sync::Arc::new(rows);display.has_more=reply.next.is_some();
+        Self{reply,display,verified_sequence:None,previous:Vec::new(),selected:None,body_offset:0}
+    }
+    pub(crate) fn display(&self)->&crate::Display{&self.display}
+    pub(crate) fn copy_original(&self,index:usize,expected:&str)->Option<String>{
+        let row=self.display.rows.get(index)?;
+        if row.index!=index||row.chat.as_ref()?.source!=expected{return None;}
+        Some(self.reply.entries.get(index)?.body.clone())
+    }
     pub(crate) fn page(&self,config:&Config,movement:PageMove)->Option<PageQuery>{
         if !self.matches(config){return None;}
         let mut previous=self.previous.clone();
@@ -367,6 +395,21 @@ mod tests{
         page.reply.next=None;assert_eq!(page.page(&c,PageMove::AfterLast).map(|q|q.after),Some(9));
         let other=c.for_chat(&c.chats()[1]).ok_or_else(||io::Error::other("chat"))?;
         assert!(page.page(&other,PageMove::Refresh).is_none());Ok(())
+    }
+    #[test]fn native_transcript_projection_keeps_exact_original_and_bounded_display(){
+        let body="é".repeat(4096);
+        let reply=Reply{chat:"a".into(),entries:vec![
+            history::Entry{sequence:42,id:"first".into(),role:"assistant".into(),body:"**Hello**".into(),created_ms:1},
+            history::Entry{sequence:100,id:"second".into(),role:"user".into(),body:body.clone(),created_ms:2},
+            history::Entry{sequence:101,id:"third".into(),role:"assistant".into(),body:"a\u{1b}b".into(),created_ms:3}],..Default::default()};
+        let page=Snapshot::new(reply);
+        assert_eq!(page.display().rows.len(),3);
+        assert!(matches!(page.display().rows[0].chat.as_ref().map(|m|&m.markdown),Some(crate::Markdown::Rendered(_))));
+        let preview=page.display().rows[1].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
+        assert!(preview.len()<body.len());assert_eq!(page.copy_original(1,preview),Some(body));
+        assert!(page.copy_original(1,"stale").is_none());
+        let safe=page.display().rows[2].chat.as_ref().map(|m|m.source.as_str()).unwrap_or_default();
+        assert!(!safe.contains('\u{1b}'));assert_eq!(page.copy_original(2,safe).as_deref(),Some("a\u{1b}b"));
     }
     #[test]fn history_client_escapes_payload_and_fences_cursor()->io::Result<()>{
         let dir=tempfile::tempdir()?;

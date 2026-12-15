@@ -234,7 +234,7 @@ fn sized_rows(model: &Model, secondary: bool) -> SizedRows {
     let mode = model.chat_mode();
     let rows = page.filter(|p| virtual_page_width(p, mode).is_some())
         .map_or_else(|| Arc::new(Vec::new()), |p| Arc::clone(&p.rows));
-    let chat_token=if secondary{None}else{model.chat_token()};
+    let chat_token=if secondary{None}else{model.transcript_token()};
     let chat_picks=if chat_token.is_some(){rows.iter().map(|r|model.chat_pick(r.index)).collect()}else{Vec::new()};
     SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode,chat_token,chat_picks }
 }
@@ -1038,7 +1038,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)
     }else{s.hide()});
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();{let pick=if row.chat.is_some(){m.chat_pick(row.index)}else{None};(row,m.chat_mode(),visual,m.chat_token(),pick)}}).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();{let pick=if row.chat.is_some(){m.chat_pick(row.index)}else{None};(row,m.chat_mode(),visual,m.transcript_token(),pick)}}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
         move |(row, mode,visual,chat_token,chat_pick)| {
             if let Some(v)=visual {

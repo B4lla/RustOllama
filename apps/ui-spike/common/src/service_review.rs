@@ -774,6 +774,24 @@ impl View{
         self.history_ipc.as_ref().map(|c|c.chat().as_str())
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    fn current_history_snapshot(&self)->Option<&crate::history_ipc::Snapshot>{
+        let config=self.history_ipc.as_ref()?;
+        let Some((Panel::Chat,Ok(Review::HistoryIpc(page))))=&self.result else{return None;};
+        (self.pending.is_none()&&page.matches(config)).then_some(page)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_display(&self)->Option<&crate::Display>{Some(self.current_history_snapshot()?.display())}
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_transcript_token(&self)->Option<crate::ChatToken>{
+        self.current_history_snapshot()?;
+        (self.revision!=u64::MAX).then_some(crate::ChatToken{generation:self.revision,start:0})
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_copy_original(&self,token:crate::ChatToken,index:usize,expected:&str)->Option<String>{
+        if self.history_transcript_token()!=Some(token){return None;}
+        self.current_history_snapshot()?.copy_original(index,expected)
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_saved_revision(&self)->Option<u64>{self.history_outbox.saved_revision()}
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn restore_history_saved_revision(&mut self,generation:u64,revision:Option<u64>){
