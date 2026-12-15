@@ -129,7 +129,7 @@ pub mod mcp_sessions {
         Approval, Decision, Request, Action,
         connector_oauth::{Binding, custody::Book},
         connector_session::{self as session, Error, Host},
-        connectors::{Binding as ToolBinding, ConnectorManager, Exposure, selection::{AccountSettings, Change}},
+        connectors::{Binding as ToolBinding, ConnectorManager, Exposure, selection::{AccountSettings, Change, AuthorizedSelection, ToolSetting}},
         mcp_call::{self, Profile},
         toolset::{ToolDescriptor, ToolExposureMode},
         mcp_discovery::{self as mcp, ReviewedTool, Target},
@@ -174,6 +174,39 @@ pub mod mcp_sessions {
             &mut self, binding: &Binding, settings_revision: u64,
             descriptor: &ToolDescriptor, mode: ToolExposureMode,
         ) -> bool;
+    }
+
+    use ai_persistence::{Instance,remote_tool_preferences as saved};
+
+    fn mode(m:ToolExposureMode)->saved::Mode{
+        match m{ToolExposureMode::Off=>saved::Mode::Off,ToolExposureMode::OnDemand=>saved::Mode::OnDemand,
+            ToolExposureMode::AlwaysExposed=>saved::Mode::AlwaysExposed}
+    }
+    fn action(a:Action)->&'static str{
+        match a{Action::Read=>"read",Action::Write=>"write",Action::Execute=>"execute",
+            Action::Network=>"network",Action::Credential=>"credential",Action::Delete=>"delete",
+            Action::GitMutation=>"git_mutation",Action::Install=>"install"}
+    }
+    fn exact_saved_modes(rows:&saved::Snapshot,settings:&[ToolSetting])->bool{
+        rows.tools.len()==settings.len()&&rows.tools.iter().all(|row|{
+            settings.iter().any(|t|t.descriptor.key.name==row.id
+                &&t.descriptor.schema_sha256==row.schema&&action(t.descriptor.action)==row.action
+                &&mode(t.mode)==row.mode)
+        })
+    }
+
+    /// The mutable manager fence also protects cancellation: if the SQL
+    /// commit or post-commit recheck is interrupted, old exposure cannot
+    /// survive as a stale live grant. The caller must rediscover/reconcile.
+    struct SelectionFence<'a>{
+        manager:&'a mut ConnectorManager,
+        key:ai_tool_broker::connectors::AccountKey,
+        armed:bool,
+    }
+    impl Drop for SelectionFence<'_>{
+        fn drop(&mut self){
+            if self.armed{let _=self.manager.disconnect(&self.key);}
+        }
     }
 
     struct FencedHost<'a, A> {
@@ -378,11 +411,11 @@ pub mod mcp_sessions {
 
         /// Atomic mode change after a private review of the exact old and
         /// new modes. No direct mutation API or unreviewed activation.
-        pub fn select(
+        fn authorize_modes(
             &mut self, manager: &mut ConnectorManager, book: &mut Book,
             target: &Target, expected: u64, changes: &[Change],
             disable_all: bool,
-        ) -> Result<u64, Error>
+        ) -> Result<AuthorizedSelection, Error>
         where A: SelectionAuthority,
         {
             self.check_target(target)?;
@@ -428,10 +461,72 @@ pub mod mcp_sessions {
             let now = self.host.current().filter(|t| *t < deadline).ok_or(Error::Expired)?;
             book.token(manager, binding, &target.endpoint, target.authorization, now)
                 .map_err(Error::OAuth)?;
-            manager.apply_selection(
+            manager.authorize_selection(
                 review, &target.binding, &self.host.effective.policy, approval, now, true,
                 |_, _| true,
             ).map_err(|_| Error::Stale)
+        }
+
+        pub fn select(
+            &mut self, manager:&mut ConnectorManager, book:&mut Book,
+            target:&Target, expected:u64, changes:&[Change], disable_all:bool,
+        )->Result<u64,Error> where A:SelectionAuthority {
+            let authorized=self.authorize_modes(manager,book,target,expected,changes,disable_all)?;
+            let now=self.host.current().ok_or(Error::Expired)?;
+            manager.project_selection(authorized,&target.binding,now,true,|_,_|true)
+                .map_err(|_|Error::Stale)
+        }
+
+        /// Persist all modes as a single transaction on the F01 sealed
+        /// catalog. The caller supplies an authenticated logical session
+        /// (not a guessed conversion of the conversation ID). No modes
+        /// become live until durable readback and renewed upper checks.
+        pub async fn select_persisted(
+            &mut self,db:&mut Instance,uid:u32,scope:&saved::SessionScope,
+            manager:&mut ConnectorManager,book:&mut Book,target:&Target,
+            expected:u64,changes:&[Change],disable_all:bool,
+        )->Result<u64,Error> where A:SelectionAuthority {
+            self.check_target(target)?;
+            let binding=self.host.binding;
+            if binding.scope.conversation.as_ref()!=Some(&scope.conversation)
+                ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
+                return Err(Error::Denied);
+            }
+            let now=self.host.current().ok_or(Error::Expired)?;
+            let digest=manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?;
+            let catalog=saved::Catalog{installation:binding.connector.clone(),account:binding.account.clone(),
+                epoch:binding.account_epoch,digest,manifest:binding.manifest};
+            let before=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
+                .await.map_err(|_|Error::Stale)?;
+            let authorized=self.authorize_modes(manager,book,target,expected,changes,disable_all)?;
+            if !exact_saved_modes(&before,authorized.previous()){return Err(Error::Stale);}
+            let requested:Vec<saved::Mode>=before.tools.iter().map(|row|{
+                authorized.requested().iter().find(|t|t.descriptor.key.name==row.id)
+                    .map(|t|mode(t.mode)).ok_or(Error::Stale)
+            }).collect::<Result<_,_>>()?;
+            let deadline=authorized.expires_ms().min(before.expires_ms);
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            book.token(manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
+            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let saved=db.commit_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,&before,&requested,now)
+                .await.map_err(|_|Error::Stale)?;
+            if !exact_saved_modes(&saved,authorized.requested()){return Err(Error::Stale);}
+            let revision=self.host.effective.revision;
+            for setting in authorized.requested(){
+                if setting.mode!=ToolExposureMode::Off&&!self.host.authority.allows_exposure(binding,revision,&setting.descriptor,setting.mode){
+                    return Err(Error::Denied);
+                }
+                self.host.current().filter(|t|*t<deadline).ok_or(Error::Expired)?;
+            }
+            let now=self.host.current().filter(|t|*t<deadline).ok_or(Error::Expired)?;
+            book.token(fence.manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
+            if fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
+                return Err(Error::Stale);
+            }
+            let revision=fence.manager.project_selection(authorized,&target.binding,now,true,|_,_|true)
+                .map_err(|_|Error::Stale)?;
+            fence.armed=false;
+            Ok(revision)
         }
 
         /// Read-only execution with live schema/handle authorization,
