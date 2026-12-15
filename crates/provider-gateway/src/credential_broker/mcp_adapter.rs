@@ -179,3 +179,9 @@ pub trait Custody {
     fn stage(&mut self,op:&McpOperation,secret:&[u8],
         stop:super::supervised::StopObservation)->Result<(),()>;
 }
+
+/// Host-local handoff between the durable journal producer and the SDK route.
+/// Single thread by design: the dispatcher runs on a dedicated blocking
+/// host thread. The F01 checkpoint must NOT borrow this slot recursively;
+/// it uses independently held grant/stop metadata. No secret in this slot.
+pub mod route;

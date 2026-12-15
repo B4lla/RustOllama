@@ -51,6 +51,23 @@ pub struct Call<'a> {
 }
 impl Call<'_> {
     pub fn checkpoint(&mut self) -> bool { (self.checkpoint)() }
+    /// A transport wrapper may only tighten the deadline and add a sticky
+    /// stop predicate. The original dispatcher checkpoint is never replaced.
+    pub fn with_fence<T>(&mut self, deadline: u64, mut additional: impl FnMut()->bool,
+        execute: impl FnOnce(Call<'_>)->Result<T,Error>)->Result<T,Error>{
+        if deadline==0||deadline>self.deadline_ms{return Err(Error::Stale);}
+        let mut denied=false;
+        let original=&mut *self.checkpoint;
+        let mut check=||{
+            if denied||!additional()||!original()||!additional(){denied=true;false}else{true}
+        };
+        if !check(){return Err(Error::Stale);}
+        let result=execute(Call{session:self.session,request_id:self.request_id,name:self.name,
+            arguments:self.arguments,deadline_ms:deadline,max_output_bytes:self.max_output_bytes,
+            checkpoint:&mut check});
+        if !check(){return Err(Error::Stale);}
+        result
+    }
 }
 pub enum ReplyKind {
     /// isError is application-level failure, not proof of no side effect.

@@ -32,6 +32,7 @@ impl CompletedCall {
     pub fn audit(&self) -> &Output { &self.audit }
 }
 struct Delivery {
+    gate_instance: u64,
     scope: Scope,
     run: RunId,
     turn: u64,
@@ -84,9 +85,12 @@ impl<J: Journal> Service<J> {
 
     fn invalidate(&mut self, now: u64) -> Result<(), Error> {
         self.dispatcher.gate.snapshot = None;
-        self.registry.disconnect().map_err(|_| Error::Registry)?;
+        let disconnected = self.registry.disconnect().map_err(|_| Error::Registry);
+        if matches!(self.dispatcher.gate.phase(), Phase::Active | Phase::Unknown) {
+            self.dispatcher.uncertain();
+        }
         self.dispatcher.gate.interrupt(now).map_err(super::super::Error::from)?;
-        Ok(())
+        disconnected
     }
     fn close_all(&mut self, now: u64) -> Result<(), Error> {
         self.router.revoke_all();
@@ -236,7 +240,7 @@ impl<J: Journal> Service<J> {
         let delivery = if maintained && observed < deadline && !cancellation.is_cancelled()
             && self.router.session_fence(&binding) == Some((incarnation, expires))
             && execution.audit.outcome == Outcome::Completed {
-            execution.result.map(|result| Delivery { scope: self.manager.scope.clone(),
+            execution.result.map(|result| Delivery { gate_instance: self.dispatcher.gate.instance, scope: self.manager.scope.clone(),
                 run: self.dispatcher.gate.run.clone(), turn: review.turn, key, binding,
                 incarnation, manager_revision: self.manager.revision, registry_revision: self.registry.revision(),
                 permission_revision: self.dispatcher.permission_revision(), deadline, observed,
@@ -246,6 +250,7 @@ impl<J: Journal> Service<J> {
     }
     fn can_deliver(&mut self, d: &Delivery, fingerprint: [u8;32], now: u64) -> bool {
         self.maintain(now).is_ok() && self.dispatcher.ready().is_ok()
+            && d.gate_instance == self.dispatcher.gate.instance
             && d.scope == self.manager.scope && d.run == self.dispatcher.gate.run
             && d.turn == self.dispatcher.gate.current_turn()
             && self.phase() == Phase::Idle && d.manager_revision == self.manager.revision

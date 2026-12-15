@@ -1504,7 +1504,7 @@ impl McpArm {
     }
     /// Linear local admission immediately before the exact physical call.
     /// The transport still owns I/O deadlines, egress and cancellation.
-    pub fn begin_call(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+    fn begin_call(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
         call:&mut ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>)->Result<(),Error>{
         if self.started||!self.staged||!self.matches(d,op,now)
             ||!op.matches_call(call,now)||call.deadline_ms>self.deadline_ms()
@@ -1512,6 +1512,28 @@ impl McpArm {
             self.stop.request();return Err(Error::Recovery);
         }
         self.started=true;Ok(())
+    }
+    /// Run exactly one real SDK call under the original F10 and F18 fences.
+    /// The caller still owes independent terminal evidence and both durable
+    /// completions. No retry or release on a transport error.
+    pub fn invoke(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+        mut call:ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>,
+        sdk:&mut impl ai_tool_broker::connectors::invocation::dispatcher::mcp::SdkSession)
+        ->Result<ai_tool_broker::connectors::invocation::dispatcher::mcp::Reply,Error>{
+        use ai_tool_broker::connectors::invocation::dispatcher::mcp::Error as McpError;
+        let id=call.request_id;let incarnation=call.session.incarnation;
+        let deadline=call.deadline_ms.min(self.deadline_ms());
+        let observer=self.control.stop_observation();
+        let result=call.with_fence(deadline,||!observer.stopped(),|mut exact|{
+            self.begin_call(now,d,op,&mut exact).map_err(|_|McpError::Stale)?;
+            if sdk.live().ok().as_ref()!=Some(exact.session){return Err(McpError::Stale);}
+            sdk.call_once(exact)
+        });
+        match result{
+            Ok(reply) if !observer.stopped()&&reply.request_id==id&&reply.incarnation==incarnation
+                &&reply.effects_resolved=>Ok(reply),
+            _=>{self.stop.request();sdk.quarantine(id);Err(Error::Recovery)}
+        }
     }
 }
 #[cfg(feature = "connector-mcp")]
