@@ -311,6 +311,116 @@ where
     }
 }
 
+/// The product Claude controller borrows the same credential owner for its
+/// entire lifetime. Closing a native session cannot close the broker lease.
+#[cfg(feature = "claude-session-lab")]
+pub mod claude {
+    use super::*;
+    use crate::claude_service::{Request, canonical::{CanonicalError, CanonicalService}};
+    use ai_provider_gateway::claude::manual::{
+        authorization, config_review,
+        dispatch::control::{self, wire::{self, worker::{self, linux::Admission}}},
+        host::Platform,
+        live_surface::local_panel::{LocalAction, LocalResult},
+    };
+
+    pub struct ProductClaude<'a, P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission> {
+        service: CanonicalService<P, A, B, C>,
+        broker: &'a mut Broker,
+    }
+
+    impl ProductCredentials {
+        /// Select an existing canonical epoch using independently supplied
+        /// native identity, entitlement, platform and admission authorities.
+        /// This never provisions or logs in a Claude profile implicitly.
+        pub async fn open_claude<'a, P, A, B, C>(
+            &'a mut self,
+            request: Request,
+            epoch: ProviderAccountKey,
+            platform: P,
+            authority: A,
+            observer: Box<dyn config_review::Observer>,
+            wire_authority: B,
+            admission: C,
+        ) -> Result<ProductClaude<'a, P, A, B, C>, CanonicalError>
+        where
+            P: Platform,
+            A: authorization::Authority,
+            B: wire::Authority,
+            C: Admission,
+        {
+            let (instance, broker) = self.ready_parts()
+                .map_err(|_| CanonicalError::Auth(crate::canonical_auth::Error::Mismatch))?;
+            let result = CanonicalService::open_shared(
+                Arc::clone(instance), request, epoch, platform, authority,
+                observer, wire_authority, admission, broker,
+            ).await;
+            match result {
+                Ok(service) => Ok(ProductClaude { service, broker }),
+                Err(error) => {
+                    let _ = broker.suspend_registered(&SystemClock).await;
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    impl<P, A, B, C> ProductClaude<'_, P, A, B, C>
+    where
+        P: Platform,
+        A: authorization::Authority,
+        B: wire::Authority,
+        C: Admission,
+    {
+        pub async fn tick(&mut self) -> Result<worker::Progress, CanonicalError> {
+            self.service.tick_with_broker(self.broker).await
+        }
+
+        pub async fn local_terminal(
+            &mut self, key: &control::SessionKey, sequence: u64, action: LocalAction,
+        ) -> Result<LocalResult, CanonicalError> {
+            self.service.local_terminal_with_broker(self.broker, key, sequence, action).await
+        }
+
+        pub fn stopping(&self) -> bool { self.service.stopping() }
+        pub fn quiescent(&self) -> bool { self.service.quiescent() }
+
+        /// Stop local admission before suspension; always attempt both
+        /// fences. Drain separately so a failure retains the controller.
+        pub async fn suspend(&mut self) -> Result<(), CanonicalError> {
+            let stopped = self.service.stop_admission();
+            let fenced = self.broker.suspend_registered(&SystemClock).await
+                .map_err(CanonicalError::Credential);
+            stopped.and(fenced)
+        }
+
+        pub async fn revoke(&mut self, confirmed: bool) -> Result<(), CanonicalError> {
+            self.service.revoke_and_stop_with_broker(self.broker, confirmed).await
+        }
+
+        pub fn recover(&mut self) -> Result<(), CanonicalError> {
+            self.service.recover()
+        }
+
+        pub async fn drain(&mut self) -> Result<(), CanonicalError> {
+            let result = self.service.drain().await;
+            let maintained = self.broker.maintain_once(&SystemClock, 0).await
+                .map_err(CanonicalError::Credential);
+            result.and(maintained)
+        }
+
+        /// Release the selected native service only after proven quiescence.
+        /// On refusal return the whole wrapper, retaining the original broker.
+        pub async fn close(self) -> Result<(), Self> {
+            let Self { service, broker } = self;
+            match service.close().await {
+                Ok(()) => Ok(()),
+                Err(service) => Err(Self { service, broker }),
+            }
+        }
+    }
+}
+
 fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed: bool) -> bool {
     confirmed
         && installation != [0; 32]
