@@ -8,12 +8,14 @@ use ai_model_store::{Store,Error as CasError,installed::{Inventory,VerifiedObser
     versioned_tags::Identity,volume_quota::{Policy as Quota,Demand,Assessment}};
 use ai_persistence::{Instance,PreferenceScope,library_settings as db,default_model};
 use std::path::PathBuf;
+use ai_model_store::{download::{self,JobInventory,JobSummary,Progress},download_dispatch::{self,Readiness}};
 type Hash=[u8;32];
 #[derive(Debug)]
-pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError),Catalog(ai_model_store::marketplace::Error)}
+pub enum Error{Denied,Missing,Disabled,Stale,Storage(db::Error),Selection(default_model::Error),Cas(CasError),Catalog(ai_model_store::marketplace::Error),Download(download::Error),Clock,ReconciliationRequired}
 impl From<db::Error> for Error{fn from(e:db::Error)->Self{Self::Storage(e)}}
 impl From<default_model::Error> for Error{fn from(e:default_model::Error)->Self{Self::Selection(e)}}
 impl From<CasError> for Error{fn from(e:CasError)->Self{Self::Cas(e)}}
+impl From<download::Error> for Error{fn from(e:download::Error)->Self{Self::Download(e)}}
 type Result<T>=std::result::Result<T,Error>;
 /// Host-only resolver contract. Implementations must verify the live
 /// canonical private directory, owner, stable volume/locator identity
@@ -36,7 +38,97 @@ fn quota(p:db::Policy)->Quota{
 pub struct Library{
     uid:u32,owner:String,snapshot:db::Snapshot,identity:Identity,store:Store,
 }
+/// Bounded local clock. No caller-supplied timestamp can extend a review.
+fn download_now()->Result<u64>{
+    let ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_|Error::Clock)?.as_millis();
+    u64::try_from(ms).ok().filter(|n|*n>0).ok_or(Error::Clock)
+}
+#[derive(Debug)]
+pub struct DownloadView{
+    pub revision:u64,
+    pub observed_ms:u64,
+    pub inventory:JobInventory,
+}
+impl DownloadView{
+    pub fn readiness(&self,job:&JobSummary)->Readiness{
+        download_dispatch::readiness(job,self.observed_ms)
+    }
+}
+/// Exact restrictive offline review. The underlying Store review already
+/// binds owner, full inventory, job, issue time and nonce.
+pub struct PauseView{
+    pub revision:u64,
+    pub issued_ms:u64,
+    review:download::offline::PauseReview,
+}
+impl PauseView{
+    pub fn job(&self)->&JobSummary{self.review.job()}
+    pub fn fingerprint(&self)->Hash{self.review.fingerprint()}
+    pub fn expires_ms(&self)->u64{self.review.expires_ms()}
+}
 impl Library{
+    /// Real pending jobs in the registered, already opened library. No
+    /// filesystem paths, remote URLs, ETags, account secrets or claims of
+    /// live worker activity. The exclusive Store lock prevents a concurrent
+    /// cooperating writer; Busy must never be treated as an empty inventory.
+    pub async fn downloads(&self,instance:&Instance,host:&mut impl Host,max:usize,
+        mut cancelled:impl FnMut()->bool)->Result<DownloadView>{
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let inventory=self.store.pending_downloads(self.identity.owner,max,true,&mut cancelled)?;
+        self.recheck(instance,host).await?;
+        if cancelled(){return Err(Error::Download(download::Error::Cancelled));}
+        Ok(DownloadView{revision:self.snapshot.revision,observed_ms:download_now()?,inventory})
+    }
+
+    /// Preview an offline pause. No network, checkpoint write or runtime
+    /// action. This can only address a job belonging to the registered CAS.
+    pub async fn preview_download_pause(&self,instance:&Instance,host:&mut impl Host,
+        job:&str,max:usize,nonce:Hash,mut cancelled:impl FnMut()->bool)->Result<PauseView>{
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let issued_ms=download_now()?;
+        let review=self.store.preview_offline_pause(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
+        self.recheck(instance,host).await?;
+        let now=download_now()?;
+        if now<issued_ms||now>=review.expires_ms(){return Err(Error::Clock);}
+        if cancelled(){return Err(Error::Download(download::Error::Cancelled));}
+        Ok(PauseView{revision:self.snapshot.revision,issued_ms,review})
+    }
+
+    /// Reconstruct and apply an exact reviewed pause under the cooperating
+    /// writer lock. Unlike recovery/relocation, pause only marks an inactive
+    /// checkpoint and cannot change partial bytes, runtime leases, aliases,
+    /// reservations or permissions. No quiescence claim is made. The host
+    /// still must hold its authenticated library/policy fence.
+    pub async fn apply_download_pause(&mut self,instance:&Instance,host:&mut impl Host,
+        job:&str,max:usize,nonce:Hash,issued_ms:u64,expected_revision:u64,confirmed:Hash,
+        mut cancelled:impl FnMut()->bool)->Result<Progress>{
+        if self.snapshot.revision!=expected_revision{return Err(Error::Stale);}
+        self.recheck(instance,host).await?;
+        self.store.installed_models(self.identity,quota(self.snapshot.policy).inventory_limit,true,&mut cancelled)?;
+        let review=self.store.preview_offline_pause(self.identity.owner,job,max,issued_ms,nonce,true,&mut cancelled)?;
+        if review.fingerprint()!=confirmed{return Err(Error::Denied);}
+        self.recheck(instance,host).await?;
+        let now=download_now()?;
+        if now<issued_ms||now>=review.expires_ms(){return Err(Error::Clock);}
+        let result=review.apply(&mut self.store,confirmed,now,true,&mut cancelled);
+        // Once the checkpoint write is attempted, no implicit retry or
+        // rollback if the authority or durable outcome becomes uncertain.
+        let progress=match result{
+            Ok(p)=>p,
+            Err(download::Error::Io(_)|download::Error::Store(_))=>return Err(Error::ReconciliationRequired),
+            Err(e)=>return Err(e.into()),
+        };
+        self.recheck(instance,host).await.map_err(|_|Error::ReconciliationRequired)?;
+        let observed=self.store.pending_downloads(self.identity.owner,max,true,||false)
+            .map_err(|_|Error::ReconciliationRequired)?;
+        if !observed.jobs.iter().any(|j|j.id==job&&j.paused&&j.progress==progress){
+            return Err(Error::ReconciliationRequired);
+        }
+        Ok(progress)
+    }
     pub fn snapshot(&self)->db::Snapshot{self.snapshot}
     async fn recheck(&self,instance:&Instance,host:&mut impl Host)->Result<()>{
         let live=instance.model_library_for_owner(self.uid,&self.owner,self.snapshot.binding.library).await?

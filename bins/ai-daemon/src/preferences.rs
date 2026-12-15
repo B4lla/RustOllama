@@ -476,16 +476,31 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
     use ai_daemon::model_marketplace::{self as m,linux::Observer};
     let [cmd,dir,owner,library,root,uuid,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
-    if !matches!(command,"lab-probe-library-binding"|"lab-inspect-model-library"|"lab-assess-model-library"|"lab-verify-preferred-library"){return Ok(false);}
+    if !matches!(command,"lab-probe-library-binding"|"lab-inspect-model-library"|"lab-assess-model-library"|"lab-verify-preferred-library"|
+        "lab-list-library-downloads"|"lab-preview-library-pause"|"lab-apply-library-pause"){return Ok(false);}
     let owner=owner.to_str().ok_or_else(rejected)?;
     let library=fingerprint(library)?;
     let uuid=uuid.to_str().ok_or_else(rejected)?;
-    enum Action{Probe,Inventory,Quota(u64,u64),Preferred(PreferenceScope)}
+    enum Action{
+        Probe,Inventory,Quota(u64,u64),Preferred(PreferenceScope),
+        Downloads(usize),PreviewPause(usize,String,[u8;32]),
+        ApplyPause(usize,String,[u8;32],u64,u64,[u8;32]),
+    }
     let action=match(command,rest){
         ("lab-probe-library-binding",[])=>Action::Probe,
         ("lab-inspect-model-library",[])=>Action::Inventory,
         ("lab-assess-model-library",[reserve,staging])=>Action::Quota(number(reserve)?,number(staging)?),
         ("lab-verify-preferred-library",[kind,id])=>Action::Preferred(scope(kind,id).map_err(|_|rejected())?),
+        ("lab-list-library-downloads",[max])=>Action::Downloads(number(max)?),
+        ("lab-preview-library-pause",[max,job,nonce])=>{
+            fingerprint(job)?;
+            Action::PreviewPause(number(max)?,job.to_str().ok_or_else(rejected)?.to_owned(),fingerprint(nonce)?)
+        },
+        ("lab-apply-library-pause",[max,job,nonce,issued,revision,review])=>{
+            fingerprint(job)?;
+            Action::ApplyPause(number(max)?,job.to_str().ok_or_else(rejected)?.to_owned(),fingerprint(nonce)?,
+                number(issued)?,number(revision)?,fingerprint(review)?)
+        },
         _=>return Err(rejected().into()),
     };
     let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
@@ -503,7 +518,7 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
             println!("registration_performed=false runtime_quiescence_verified=false");
             return Ok::<(),io::Error>(());
         }
-        let lib=m::open(&db,&mut host,uid,owner,library,true).await.map_err(|_|rejected())?;
+        let mut lib=m::open(&db,&mut host,uid,owner,library,true).await.map_err(|_|rejected())?;
         match action{
             Action::Inventory=>{
                 let i=lib.inventory(&db,&mut host,||false).await.map_err(|_|rejected())?;
@@ -517,6 +532,30 @@ async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std:
             Action::Preferred(scope)=>{
                 let o=lib.verify_preferred(&db,&mut host,&scope,|_|true).await.map_err(|_|rejected())?;
                 println!("manifest={} blob={} bytes={} inventory={} hash_verified=true",o.manifest,o.blob,o.bytes,hex(o.inventory));
+            },
+            Action::Downloads(max)=>{
+                let view=lib.downloads(&db,&mut host,max,||false).await.map_err(|_|rejected())?;
+                println!("library_revision={} observed_ms={} inventory={} reserved_bytes={} on_disk_bytes={}",
+                    view.revision,view.observed_ms,hex(view.inventory.fingerprint),view.inventory.reserved_bytes,view.inventory.on_disk_bytes);
+                for job in &view.inventory.jobs{
+                    println!("job={} generation={} received={} total={} on_disk_bytes={} checkpoint={} paused={} readiness={:?} installed=unknown worker_active=unknown",
+                        job.id,job.generation,job.progress.received,job.progress.total,job.on_disk_bytes,hex(job.progress.checkpoint),job.paused,view.readiness(job));
+                }
+            },
+            Action::PreviewPause(max,job,nonce)=>{
+                let view=lib.preview_download_pause(&db,&mut host,&job,max,nonce,||false).await.map_err(|_|rejected())?;
+                println!("applied=false job={} library_revision={} issued_ms={} expires_ms={} review_fingerprint={} generation={} received={} total={} bytes_removed=0",
+                    view.job().id,view.revision,view.issued_ms,view.expires_ms(),hex(view.fingerprint()),
+                    view.job().generation,view.job().progress.received,view.job().progress.total);
+            },
+            Action::ApplyPause(max,job,nonce,issued,revision,review)=>{
+                let progress=lib.apply_download_pause(&db,&mut host,&job,max,nonce,issued,revision,review,||false)
+                    .await.map_err(|e|match e{
+                        m::Error::ReconciliationRequired=>io::Error::other("pause outcome uncertain; inspect download inventory before retrying"),
+                        _=>rejected(),
+                    })?;
+                println!("applied=true paused=true job={} received={} total={} checkpoint={} bytes_removed=0",
+                    job,progress.received,progress.total,hex(progress.checkpoint));
             },
             Action::Probe=>return Err(rejected()),
         }
