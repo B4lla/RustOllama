@@ -322,6 +322,15 @@ impl Book {
     }
 }
 
+/// A taken credential stays in this non-serializable staging value until
+/// the caller has committed the durable retirement of its OS locator.
+/// Dropping it cannot publish a credential or restore an exposure.
+#[cfg(feature="connector-vault-lab")]
+pub struct PendingResume {
+    binding: Binding,
+    token: Token,
+}
+
 #[cfg(feature="connector-vault-lab")]
 impl Book {
     pub fn preview_park(&mut self,manager:&ConnectorManager,b:&Binding,now:u64,host_authorized:bool)
@@ -347,6 +356,47 @@ impl Book {
         let SlotState::Ready(t)=std::mem::replace(&mut slot.state,SlotState::Uncertain)else{return Err(V::Stale);};
         let r=vault.put(permit,t,b,now)?;slot.state=SlotState::Parked(r);Ok(r)
     }
+    /// Stage a destructive take under an already-authorized journal fence.
+    /// The book remains Uncertain even if the OS read/delete succeeds.
+    pub fn stage_resume_parked(&mut self,manager:&mut ConnectorManager,b:&Binding,m:&super::Metadata,
+        vault:&mut super::vault::Vault,permit:super::vault::Permit,now:u64)
+        ->std::result::Result<PendingResume,super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.installed(manager,b).map_err(|_|V::Denied)?;
+        permit.check(b,Operation::Take,now)?;
+        let k=key(b);
+        match self.slots.get(&k){
+            Some(s) if &s.binding==b&&matches!(&s.state,SlotState::Parked(r) if *r==permit.reference())=>{},
+            None if self.slots.len()<MAX_ACCOUNTS=>{},
+            _=>return Err(V::Stale),
+        }
+        manager.disconnect(&k).map_err(|_|V::Denied)?;
+        self.slots.insert(k,Slot{binding:b.clone(),state:SlotState::Uncertain});
+        let token=vault.take(permit,b,m,now)?;
+        Ok(PendingResume{binding:b.clone(),token})
+    }
+
+    /// The exclusive trusted host calls this only after exact durable
+    /// settlement to Retired and a fresh authority check. No implicit
+    /// startup resume, no new tools and no reuse of a stale account epoch.
+    pub fn finish_staged_resume(&mut self,manager:&mut ConnectorManager,b:&Binding,
+        pending:PendingResume,now:u64,journal_retired:bool)
+        ->std::result::Result<View,super::vault::Error>{
+        use super::vault::Error as V;
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.installed(manager,b).map_err(|_|V::Denied)?;
+        if !journal_retired||&pending.binding!=b
+            ||!matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Uncertain){
+            return Err(V::Denied);
+        }
+        pending.token.bearer(b,&pending.token.metadata.resource,now).map_err(|_|V::Expired)?;
+        let k=key(b);
+        manager.disconnect(&k).map_err(|_|V::Denied)?;
+        self.slots.get_mut(&k).ok_or(V::Stale)?.state=SlotState::Ready(pending.token);
+        self.view(b,now).map_err(|_|V::Stale)
+    }
+
     /// Restore only after authenticated journal has fenced the locator.
     /// No implicit restore on startup, no tool exposure before discovery.
     pub fn resume_parked(&mut self,manager:&mut ConnectorManager,b:&Binding,m:&super::Metadata,
