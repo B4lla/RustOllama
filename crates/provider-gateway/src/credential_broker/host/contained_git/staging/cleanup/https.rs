@@ -87,8 +87,8 @@ impl Review {
     }
 }
 impl<B: BoundaryObserver> EphemeralCleanup<B> {
-    /// The caller precreates two empty 0600 files in the reviewed tmpfs.
-    /// No vault bytes are written by this configuration step.
+    /// The lease contains two pinned empty 0600 files in the reviewed
+    /// tmpfs. No vault bytes are written by this configuration step.
     pub fn with_https(mut self, review: Review) -> Result<Self,Error> {
         review.check(&self.lease)?;
         for pinned in self.lease.files.values() {
@@ -296,7 +296,9 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
         let access=lease.access.clone();
         let root=lease.staging_root.clone();
         let staged=ReadStaging::open(root.clone(),&https.repository,request)?;
-        let cleanup=EphemeralCleanup::new(Lease::open(lease)?,boundary).with_https(https)?;
+        // Check the installed helper before creating any inventory.
+        helper_verified(&https.helper,https.helper_digest)?;
+        let cleanup=EphemeralCleanup::new(Lease::prepare_https(lease)?,boundary).with_https(https)?;
         let verifier=ReadVerifier::new(staged,GraphAttestor::new(probe,cleanup)?);
         verifier.preflight(&access,staging,&root)?;
         let target=Target::new(access,staging,execution)?;
