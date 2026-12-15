@@ -246,7 +246,78 @@ impl<'a, A: wire_v2::journal_host::Authority> ProductActive<'a, A> {
     /// Cleanup still requires independent physical release evidence.
     pub fn into_run(self) -> ActiveRun<'a, A, LinuxCodexAnchor> { self.run }
 }
+/// Foreground driver returns to its owner at a complete operation boundary.
+/// A completed turn has not yet been committed to F01.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveExit { TerminalReady, Stopped }
 impl<'a> ProductRuntime<'a> {
+    /// Serve the already admitted native run. Never select on a physical
+    /// read/write future: finish each bounded cycle before checking stop.
+    /// On stop/error retain both owners for explicit physical cleanup.
+    pub async fn serve_until<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        decoder: &mut wire_v2::Decoder, terminal: &mut Terminal,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<DriveExit, HostError> {
+        if self.hosted.terminal_published() || self.hosted.closed() || self.hosted.reconciliation_required() {
+            return Err(provider::Error::Binding.into());
+        }
+        tokio::pin!(stop);
+        let mut ticks = tokio::time::interval(Duration::from_millis(20));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let outcome = loop {
+            let stopping = tokio::select! {
+                biased;
+                _ = &mut stop => true,
+                _ = ticks.tick() => false,
+            };
+            if stopping { break Ok(DriveExit::Stopped); }
+            if let Err(e) = self.drive(owner, active, decoder, terminal).await { break Err(e); }
+            let now = match SystemClock.now_ms() {
+                Ok(now) => now,
+                Err(_) => break Err(provider::Error::Binding.into()),
+            };
+            match active.run.review_live_usage(now, decoder) {
+                Ok(live) if live.receipt().is_some_and(|r| r.terminal().is_some()) => {
+                    break Ok(DriveExit::TerminalReady);
+                }
+                Ok(_) => {}
+                Err(e) => break Err(provider::Error::from(e).into()),
+            }
+        };
+        if !matches!(&outcome, Ok(DriveExit::TerminalReady)) {
+            self.hosted.seal();
+            let suspended = owner.suspend().await.map_err(|_| HostError::from(provider::Error::Binding));
+            return match (outcome, suspended) {
+                (Ok(value), Ok(())) => Ok(value),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+        }
+        outcome
+    }
+    /// Stop the pinned worker even after broker suspension. A direct exit
+    /// leaves the durable hold unresolved; the owner must reconcile it.
+    pub async fn stop_owned<A: wire_v2::journal_host::Authority>(
+        &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
+        confirmed: bool,
+        review: impl FnOnce(&process::ExitScope, process::DirectExit, u64)
+            -> Result<process::ExitReview, process::Error>,
+    ) -> Result<process::DirectExit, HostError> {
+        if !confirmed || !Arc::ptr_eq(&self.instance, &owner.instance)
+            || !Arc::ptr_eq(&self.instance, &active.instance) || self.worker != active.run.worker() {
+            return Err(provider::Error::Binding.into());
+        }
+        self.hosted.seal();
+        // Cleanup is intentionally attempted even if the broker fence
+        // reports an error. Neither result is evidence of released custody.
+        let suspended = owner.suspend().await.map_err(|_| HostError::from(provider::Error::Binding));
+        let stopped = self.hosted.stop_owned(&mut active.run, true, clock, review).await;
+        match (stopped, suspended) {
+            (Ok(exit), Ok(())) => Ok(exit),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
+
     pub async fn drive<A: wire_v2::journal_host::Authority>(
         &mut self, owner: &mut ProductCredentials, active: &mut ProductActive<'_, A>,
         decoder: &mut wire_v2::Decoder, terminal: &mut Terminal,
