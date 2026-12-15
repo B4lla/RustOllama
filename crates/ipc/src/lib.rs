@@ -1,6 +1,9 @@
 //! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
 pub mod frame;
+#[cfg(feature = "credential-result-tls")]
+pub mod credential_result;
 pub mod control;
+pub mod node_wire;
 #[cfg(target_os = "linux")]
 pub mod linux;
 

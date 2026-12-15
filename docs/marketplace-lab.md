@@ -151,3 +151,8 @@ Se añade resolución transaccional del manifiesto, herramienta, schema, cuenta,
 ### Montaje de sesión OAuth y exposición persistente
 
 mount construye la sesión F10 sobre el mismo Instance/F18, agrupa manifests y monta cuentas revisadas con RemoteSession::new_brokered y Route que comparten exactamente Stage/Slot. La selección de herramientas procede de F01 (exposure_mode vigente, TTL, manifiesto, esquema, acción y locator); no se deriva de la respuesta del servidor ni de una elección del modelo. Manifiestos se instalan una vez antes de conectar cuentas; cualquier divergencia aborta el montaje y las rutas se descartan. Si falla el cierre F01, se solicita stop al McpSettlement retenido. Se requiere aún registrar módulos tras reconciliar #1, implementar LocalHost sobre autenticación/IPC y login/metadata. No activación ni validaciones.
+
+
+### Reconciliación de dependencias F01 y registro opt-in
+
+Se incorporan los blobs exactos de persistence (migraciones 0013–0044, queries, fuentes y fixtures), daemon, IPC, node-agent y performance necesarios del head #1 6cd2c1bf2c92eff3e93433369243e14f3e7baa36. Se conservan connector_call y connector_dispatch específicos de #13; se registran ambos y se exporta DispatchIdentity. Se registra connector_dispatch_backend en la biblioteca daemon con feature credential-mcp-oauth, sólo Linux como el runtime F01 existente. Se conservan versión raíz y MSRV; se añaden las dependencias TLS ya declaradas por #1. No se crean otra base, migraciones alternativas, listeners ni activación automática. Es una reconciliación de fuentes, no un merge de #1 ni una garantía de compilación. Lockfile, integración restante con el host y verificación siguen pendientes; no se ejecutan migraciones ni validadores.

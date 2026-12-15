@@ -65,7 +65,7 @@ pub struct LinkMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Objective { Control, Model, Activations }
+pub enum Objective { Control, Model, Activations, Workspace }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutePolicy { Manual(RouteId), Auto }
@@ -88,6 +88,8 @@ struct Peer {
     data: Option<DataLease>,
     // Expiration/revocation is not proof of transfer termination.
     uncertain: Option<DataLease>,
+    // One workspace channel claim retained across route loss/reconnect.
+    workspace_channel: Option<(DataLease,PeerId)>,
 }
 
 pub struct Coordinator {
@@ -164,7 +166,7 @@ impl Coordinator {
         }
         if self.peers.len() >= self.limits.peers { return Err(Error::Limit); }
         self.peers.insert(verified_peer, Peer { revoked: false, disconnected: false, epoch: None, opened_at: 0, last: None,
-            routes: BTreeMap::new(), data: None, uncertain: None });
+            routes: BTreeMap::new(), data: None, uncertain: None, workspace_channel: None });
         Ok(())
     }
 
@@ -175,6 +177,39 @@ impl Coordinator {
         let epoch = self.next()?;
         let p = self.peers.get_mut(&peer).ok_or(Error::Unknown)?;
         if let Some(lease) = p.data.take() { p.uncertain = Some(lease); }
+        p.disconnected = false;
+        p.epoch = Some(epoch);
+        p.opened_at = self.now;
+        p.last = None;
+        p.routes.clear();
+        Ok(Session { peer, epoch })
+    }
+
+    /// Restore a peer only from the host's authenticated durable registry.
+    /// No heartbeat, route, or active session is restored.
+    pub(crate) fn restore_credential_peer(&mut self, peer: PeerId) -> Result<(), Error> {
+        if peer == [0; 32] { return Err(Error::Denied); }
+        if let Some(p) = self.peers.get(&peer) {
+            return if p.revoked { Err(Error::Denied) } else { Ok(()) };
+        }
+        if self.peers.len() >= self.limits.peers { return Err(Error::Limit); }
+        self.peers.insert(peer, Peer {
+            revoked: false, disconnected: false, epoch: None, opened_at: 0,
+            last: None, routes: BTreeMap::new(), data: None, uncertain: None, workspace_channel: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn credential_epoch_floor(&self) -> u64 { self.generation }
+
+    /// The durable registry reserves the exact epoch before invoking this
+    /// transition. Do not lose outstanding data uncertainty on reconnect.
+    pub(crate) fn open_credential_epoch(&mut self, peer: PeerId, epoch: u64) -> Result<Session, Error> {
+        if epoch <= self.generation { return Err(Error::Stale); }
+        let p = self.peers.get_mut(&peer).ok_or(Error::Unknown)?;
+        if p.revoked { return Err(Error::Denied); }
+        if p.data.is_some() || p.uncertain.is_some() || p.workspace_channel.is_some() { return Err(Error::Busy); }
+        self.generation = epoch;
         p.disconnected = false;
         p.epoch = Some(epoch);
         p.opened_at = self.now;
@@ -227,6 +262,22 @@ impl Coordinator {
     }
 
     /// Missing metrics are N/D; do not retain stale readings as current.
+    /// Exact current epoch, including a disconnected or expired peer.
+    /// Used for explicit host revocation, never to authorize publication.
+    pub fn credential_session_matches(&self, session: Session) -> Result<(), Error> {
+        let peer = self.peers.get(&session.peer).ok_or(Error::Unknown)?;
+        if peer.revoked { return Err(Error::Denied); }
+        if peer.epoch != Some(session.epoch) { return Err(Error::Stale); }
+        Ok(())
+    }
+
+    /// Requires an active exact epoch and a fresh authenticated heartbeat.
+    pub fn credential_session_deadline(&self, session: Session) -> Result<u64, Error> {
+        let peer = self.online(session)?;
+        let (at, _) = peer.last.ok_or(Error::Offline)?;
+        at.checked_add(self.limits.heartbeat_ttl).ok_or(Error::Limit)
+    }
+
     pub fn metrics(&self, session: Session) -> Result<Option<Metrics>, Error> {
         Ok(self.online(session)?.last.and_then(|(_, h)| h.metrics))
     }
@@ -290,7 +341,7 @@ impl Coordinator {
             let slow = m.outbound_bps.min(m.inbound_bps);
             let rank = match objective {
                 Objective::Control => (m.rtt_micros, u64::MAX - slow, id),
-                Objective::Model | Objective::Activations => (u64::MAX - slow, m.rtt_micros, id),
+                Objective::Model | Objective::Activations | Objective::Workspace => (u64::MAX - slow, m.rtt_micros, id),
             };
             Some((rank, RouteChoice { id, endpoint: r.endpoint, measured_at: at }))
         });
@@ -312,10 +363,32 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Claim one exact workspace data lease for a host channel nonce.
+    /// A nonce is not authentication; the external adapter must verify it.
+    pub(crate) fn claim_workspace_channel(&mut self, lease: DataLease, channel: PeerId) -> Result<(), Error> {
+        if lease.objective != Objective::Workspace || channel == [0;32] { return Err(Error::Invalid); }
+        self.validate_data(lease)?;
+        let p = self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        if p.workspace_channel.is_some() { return Err(Error::Busy); }
+        p.workspace_channel=Some((lease,channel));Ok(())
+    }
+    pub(crate) fn validate_workspace_channel(&self,lease:DataLease,channel:PeerId)->Result<(),Error>{
+        self.validate_data(lease)?;
+        let p=self.peers.get(&lease.session.peer).ok_or(Error::Unknown)?;
+        if p.workspace_channel!=Some((lease,channel)){return Err(Error::Denied);}Ok(())
+    }
+    pub(crate) fn confirmed_workspace_channel_stopped(&mut self,lease:DataLease,channel:PeerId)->Result<(),Error>{
+        let p=self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        if p.workspace_channel!=Some((lease,channel)){return Err(Error::Denied);}
+        if p.data==Some(lease){p.data=None;}else if p.uncertain==Some(lease){p.uncertain=None;}else{return Err(Error::Stale);}
+        p.workspace_channel=None;Ok(())
+    }
+
     /// Host must confirm physical transfer stopped; timeout is not confirmation.
     /// Exact epoch/lease fencing is required in the eventual transport adapter.
     pub fn confirmed_stopped(&mut self, lease: DataLease) -> Result<(), Error> {
         let p = self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        if p.workspace_channel.is_some_and(|(claimed,_)|claimed==lease){return Err(Error::Busy);}
         if p.data == Some(lease) { p.data = None; }
         else if p.uncertain == Some(lease) { p.uncertain = None; }
         else { return Err(Error::Stale); }
