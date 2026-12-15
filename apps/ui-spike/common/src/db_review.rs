@@ -15,10 +15,11 @@ impl Config{
     pub(crate) fn select_workspace(&mut self,workspace:WorkspaceId){self.workspace=workspace;self.project=None;}
     pub(crate) fn select_project(&mut self,project:ProjectId){self.project=Some(project);}
     pub(crate) fn clear_project(&mut self){self.project=None;}
+    pub(crate) fn preference_scope(&self)->PreferenceScope{self.project.clone().map(PreferenceScope::Project).unwrap_or_else(||PreferenceScope::Workspace(self.workspace.clone()))}
     pub(crate) fn request(&self,p:Panel)->Option<OfflineRequest>{match p{
         Panel::Chat=>Some(OfflineRequest::Chat{chat:self.chat.clone(),after:self.after}),
         Panel::Library=>Some(OfflineRequest::Library{workspace:self.workspace.clone()}),
-        Panel::Settings=>Some(OfflineRequest::Preferences{scope:self.project.clone().map(PreferenceScope::Project).unwrap_or_else(||PreferenceScope::Workspace(self.workspace.clone()))}),
+        Panel::Settings=>Some(OfflineRequest::Preferences{scope:self.preference_scope()}),
         _=>None
     }}
 }
@@ -67,6 +68,11 @@ pub(crate) fn mutation_label(op:&ai_persistence::OfflineMutation,l:Locale)->Stri
         M::CreateWorkspace{workspace}=>format!("{}: {}",tr(l,"Create workspace","Crear espacio"),workspace.as_str()),
         M::CreateProject{workspace,project}=>format!("{}: {}/{}",tr(l,"Create project","Crear proyecto"),workspace.as_str(),project.as_str()),
         M::BindProject{chat,workspace,project}=>format!("{}: {} → {}/{}",tr(l,"Bind conversation to project","Vincular conversación al proyecto"),chat.as_str(),workspace.as_str(),project.as_str()),
+        M::DeleteChat{chat}=>format!("{}: {}",tr(l,"Logically delete conversation and its messages (not physical erasure)","Eliminar lógicamente conversación y mensajes (no borrado físico)"),chat.as_str()),
+        M::RetireWorkspace{workspace}=>format!("{}: {}",tr(l,"Retire workspace","Retirar espacio"),workspace.as_str()),
+        M::RetireProject{workspace,project}=>format!("{}: {}/{}",tr(l,"Retire project","Retirar proyecto"),workspace.as_str(),project.as_str()),
+        M::SetPreference{scope:s,setting}=>format!("{}: {} · {}",tr(l,"Set override","Guardar preferencia específica"),scope(s),setting_label(*setting)),
+        M::ClearPreference{scope:s,key}=>format!("{}: {} · {}",tr(l,"Clear override; inherit","Quitar preferencia específica; heredar"),scope(s),match key{ai_persistence::SettingKey::Theme=>"theme",ai_persistence::SettingKey::Language=>"language"}),
     }
 }
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
@@ -74,6 +80,9 @@ fn scope(s:&PreferenceScope)->String{match s{
     PreferenceScope::Global=>"global".into(),PreferenceScope::Workspace(i)=>format!("workspace/{}",i.as_str()),
     PreferenceScope::Project(i)=>format!("project/{}",i.as_str()),PreferenceScope::Session(i)=>format!("session/{}",i.as_str())
 }}
+fn setting_label(setting:Setting)->&'static str{
+    match setting{Setting::Theme(Theme::System)=>"theme=system",Setting::Theme(Theme::Light)=>"theme=light",Setting::Theme(Theme::Dark)=>"theme=dark",Setting::Language(Language::English)=>"language=en",Setting::Language(Language::Spanish)=>"language=es"}
+}
 fn preference(v:&Option<ResolvedPreference>,l:Locale)->String{
     let Some(v)=v else{return tr(l,"Unset","Sin establecer").into();};
     let value=match &v.value{Setting::Theme(Theme::System)=>"system",Setting::Theme(Theme::Light)=>"light",
