@@ -387,6 +387,32 @@ pub struct McpLogin {
     pub credential:ai_provider_gateway::credential_broker::CredentialRef,
     pub record:ai_tool_broker::connector_oauth::broker_record::Record,
 }
+/// In-process recovery review issued only by the original login handoff.
+/// No bearer, serialized grant, or ability to create another vault slot.
+/// Keep it local; after a crash without this receipt, use orphan cleanup.
+#[cfg(feature="credential-mcp-oauth")]
+pub struct McpPendingLogin {
+    installation:[u8;32],
+    uid:u32,
+    scope:ai_persistence::PreferenceScope,
+    session:ai_domain::SessionId,
+    key:ai_persistence::ConnectorAccountKey,
+    environment:ai_persistence::ConnectorEnvironment,
+    credential:ai_provider_gateway::credential_broker::CredentialRef,
+    record:ai_tool_broker::connector_oauth::broker_record::Record,
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl std::fmt::Debug for McpPendingLogin {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("McpPendingLogin").field("key",&self.key)
+            .field("expires_ms",&self.record.expires_ms()).finish_non_exhaustive()
+    }
+}
+#[cfg(feature="credential-mcp-oauth")]
+impl McpPendingLogin {
+    pub fn credential(&self)->&ai_provider_gateway::credential_broker::CredentialRef{&self.credential}
+    pub fn key(&self)->&ai_persistence::ConnectorAccountKey{&self.key}
+}
 #[cfg(feature="credential-mcp-oauth")]
 #[derive(Debug)]
 pub enum McpLoginError {
@@ -399,13 +425,13 @@ pub enum McpLoginError {
     /// Preserve the exact locator for a new operator recovery review;
     /// never replay login or mint a substitute account.
     PublicationPending {
-        credential:ai_provider_gateway::credential_broker::CredentialRef,
+        pending:Box<McpPendingLogin>,
         cause:Option<StoreError>,
     },
     /// A failed vault write may have created the slot. The exact locator
     /// is retained for existing F18 inventory/recovery, never auto-retry.
     CreationUncertain {
-        credential:ai_provider_gateway::credential_broker::CredentialRef,
+        pending:Box<McpPendingLogin>,
         cause:host::Error,
     },
 }
@@ -462,17 +488,25 @@ impl<B:OsStore> Runtime<B>{
         self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
             installation,&binding.account,binding.account_epoch,binding.manifest,at)
             .await.map_err(E::Storage)?;
-        service.create(at,slot,secret,true).await
-            .map_err(|cause|E::CreationUncertain{credential:credential.clone(),cause})?;
+        let pending=Box::new(McpPendingLogin{installation:self.installation,uid,scope:installation_scope.clone(),
+            session:session.clone(),key:ai_persistence::ConnectorAccountKey{
+                installation:installation.into(),account:binding.account.clone(),epoch:binding.account_epoch},
+            environment,credential,record});
+        if let Err(cause)=service.create(at,slot,secret,true).await{
+            return Err(E::CreationUncertain{pending,cause});
+        }
         let recorded=match clock.now_ms(){
             Ok(n) if n>=at&&n<expires_ms=>n,
-            _=>return Err(E::PublicationPending{credential,cause:None}),
+            _=>return Err(E::PublicationPending{pending,cause:None}),
         };
-        let key=self.instance.record_brokered_connector_account(uid,installation_scope,session,&binding.scope,
+        let key=match self.instance.record_brokered_connector_account(uid,installation_scope,session,&binding.scope,
             installation,&binding.account,binding.account_epoch,binding.manifest,environment,
-            &credential_ref(&credential),recorded,&record,limits).await
-            .map_err(|cause|E::PublicationPending{credential:credential.clone(),cause:Some(cause)})?;
-        Ok(McpLogin{installation_scope:installation_scope.clone(),key,credential,record})
+            &credential_ref(&pending.credential),recorded,&pending.record,limits).await{
+            Ok(key)=>key,
+            Err(cause)=>return Err(E::PublicationPending{pending,cause:Some(cause)}),
+        };
+        Ok(McpLogin{installation_scope:pending.scope.clone(),key,
+            credential:pending.credential.clone(),record:pending.record.clone()})
     }
 }
 
@@ -835,5 +869,59 @@ impl McpLogin{
         Ok(crate::connector_dispatch_backend::RemoteAccount{account,catalog,
             target:discovered.target,discovery:discovered.discovery,
             network_policy,remote_policy,network_authority})
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Explicit recovery of the original login publication only. Reuses
+    /// the authenticated F01 context and original F18 slot; does not open
+    /// a browser, retrieve a secret, issue a grant or redo an OS write.
+    /// If creation was uncertain, the existing anchored F18 recovery must
+    /// first establish a current, unambiguous slot.
+    pub async fn recover_oauth_mcp_publication(&self,uid:u32,pending:&McpPendingLogin,
+        clock:&impl host::Clock,confirmed:bool,limits:ai_persistence::CasPhysicalLimits)
+        ->std::result::Result<McpLogin,McpLoginError>{
+        use ai_provider_gateway::credential_vault::{Purpose,lifecycle::Health};
+        use crate::connector_dispatch_backend::credential_ref;
+        use McpLoginError as E;
+        if !confirmed||uid!=pending.uid||pending.installation!=self.installation{return Err(E::Denied);}
+        let b=pending.record.binding();
+        let credential=&pending.credential;
+        if b.scope.owner!=credential.account.owner||b.connector!=credential.account.provider.as_str()
+            ||b.account!=credential.account.account.as_str()||b.account!=pending.key.account
+            ||b.account_epoch!=pending.key.epoch||pending.record.locator()!=credential.id
+            ||pending.record.generation()!=credential.generation{return Err(E::Denied);}
+        let before=clock.now_ms().map_err(E::Authority)?;
+        let service=&mut *self.service.lock().await;
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if now<before||now>=pending.record.expires_ms()||!service.available()
+            ||service.reconciliation_required(){return Err(E::Denied);}
+        let inventory=service.account_inventory(now,&credential.account,0).await.map_err(E::Authority)?;
+        if inventory.revoked||inventory.slots.len()!=1||!inventory.slots.iter().any(|status|
+            status.slot.locator==credential.id&&status.slot.generation==credential.generation
+            &&status.slot.account==credential.account&&status.slot.purpose==Purpose::Connector
+            &&status.slot.expires_ms==pending.record.expires_ms()
+            &&matches!(status.health,Health::Active|Health::Expiring)){
+            return Err(E::Denied);
+        }
+        let at=clock.now_ms().map_err(E::Authority)?;
+        if at<now||at>=pending.record.expires_ms()
+            ||service.select_credential(at,&credential.account,Purpose::Connector).await.map_err(E::Authority)?!=*credential{
+            return Err(E::Denied);
+        }
+        let reference=credential_ref(credential);
+        // Distinguish an already committed publication from an absent
+        // one. Any incompatible existing row or alias is a hard denial.
+        let key=self.instance.recover_brokered_connector_publication(uid,&pending.scope,&pending.session,
+            &pending.key,&pending.record,pending.environment,&reference,at,limits)
+            .await.map_err(E::Storage)?;
+        let fresh=clock.now_ms().map_err(E::Authority)?;
+        if fresh<at||fresh>=pending.record.expires_ms(){return Err(E::Denied);}
+        self.instance.verify_brokered_connector_record(uid,&pending.scope,&pending.session,&key,
+            &pending.record,pending.environment,&reference,fresh).await.map_err(E::Storage)?;
+        Ok(McpLogin{installation_scope:pending.scope.clone(),key,credential:credential.clone(),
+            record:pending.record.clone()})
     }
 }

@@ -108,6 +108,9 @@ impl Instance {
         let object=broker_object(vault_ref)?;
         let mut tx=self.pool.begin().await?;
         let principal=broker_login_on(&mut tx,uid,scope,session,conversation,inst,account,epoch,manifest,now).await?;
+        let alias:i64=sqlx::query_scalar("SELECT count(*) FROM connector_account WHERE owner_id=? AND credential_ref=?")
+            .bind(&principal).bind(vault_ref).fetch_one(&mut *tx).await?;
+        if alias!=0{return Err(StoreError::AuthorityTransition);}
         // Metadata and account binding commit together. The CAS may retain
         // an orphan on failure, handled by the existing physical CAS audit.
         crate::physical_cas::put_physical_ref_on(&self.directory,&mut tx,&principal,scope,&object,blob,
@@ -517,5 +520,48 @@ impl Instance {
                 .bind(epoch).bind(next).bind(&name).bind(1_i64).bind("off").bind(at).execute(&mut *tx).await?;
         }
         tx.commit().await?;Ok(CatalogKey{account:key.clone(),revision:uint(next)?})
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl Instance {
+    /// Recover a non-secret login publication without replaying login or
+    /// the F18 create operation. The host first verifies the exact current
+    /// vault slot. An existing row is acceptable only if its full record
+    /// still verifies; otherwise only the original next epoch can be
+    /// inserted by the existing transactional publication path.
+    pub async fn recover_brokered_connector_publication(&self,uid:u32,scope:&PreferenceScope,
+        session:&SessionId,key:&ConnectorAccountKey,
+        record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ConnectorEnvironment,vault_ref:&str,now:u64,
+        limits:crate::CasPhysicalLimits)->Result<ConnectorAccountKey>{
+        let b=record.binding();
+        if key.account!=b.account||key.epoch!=b.account_epoch||vault_ref!=broker_locator(record.locator()){
+            return Err(StoreError::AuthorityTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let principal=broker_context_on(&mut tx,uid,scope,session,&b.scope,&key.installation,
+            &key.account,key.epoch,b.manifest,now).await?;
+        let row:Option<(String,String,Option<i64>)>=sqlx::query_as(
+            "SELECT credential_ref,environment,revoked_ms FROM connector_account
+             WHERE owner_id=? AND installation_id=? AND account_id=? AND epoch=?")
+            .bind(&principal).bind(&key.installation).bind(&key.account).bind(int(key.epoch)?)
+            .fetch_optional(&mut *tx).await?;
+        let aliases:i64=sqlx::query_scalar("SELECT count(*) FROM connector_account WHERE owner_id=?
+            AND credential_ref=? AND NOT (installation_id=? AND account_id=? AND epoch=?)")
+            .bind(&principal).bind(vault_ref).bind(&key.installation).bind(&key.account)
+            .bind(int(key.epoch)?).fetch_one(&mut *tx).await?;
+        if aliases!=0{return Err(StoreError::AuthorityTransition);}
+        tx.commit().await?;
+        if let Some((reference,env,revoked))=row{
+            if reference!=vault_ref||env!=environment.as_str()||revoked.is_some(){
+                return Err(StoreError::AuthorityTransition);
+            }
+            self.verify_brokered_connector_record(uid,scope,session,key,record,environment,vault_ref,now).await?;
+            return Ok(key.clone());
+        }
+        self.record_brokered_connector_account(uid,scope,session,&b.scope,&key.installation,
+            &key.account,key.epoch,b.manifest,environment,vault_ref,now,record,limits).await
     }
 }
