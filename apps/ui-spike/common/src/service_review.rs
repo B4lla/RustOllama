@@ -209,7 +209,7 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -225,6 +225,10 @@ pub(crate) struct View{
     catalog:Option<ai_persistence::OfflineRequest>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     catalog_index:usize,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    catalog_back:Vec<ai_persistence::OfflineRequest>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    message:Option<(usize,usize)>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -235,7 +239,7 @@ impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);self.history_pages.clear();self.catalog=None;self.catalog_index=0;}
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);self.history_pages.clear();self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
     fn database_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
@@ -256,7 +260,7 @@ impl View{
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
         self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;}
+        {if from==Panel::Chat{self.history_pages.clear();}self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.message=None;}
         let _=self.advance();
     }
     // A next cursor must originate in the current successful, bounded database page.
@@ -356,6 +360,7 @@ impl View{
             match c{
                 Command::ConversationCatalog=>p==Panel::Chat,
                 Command::WorkspaceCatalog|Command::ProjectCatalog=>p==Panel::Library,
+                Command::CatalogPrevious=>!self.catalog_back.is_empty()&&self.catalog.is_some()&&matches!(p,Panel::Chat|Panel::Library),
                 Command::CatalogFirst=>self.catalog_first().is_some(),
                 Command::CatalogNext=>self.catalog_next(p).is_some(),
                 Command::CatalogPickPrevious=>self.catalog_index>0&&self.catalog_index<self.catalog_len(p),
@@ -376,12 +381,18 @@ impl View{
             match c{
                 Command::CatalogPickPrevious=>{self.catalog_index-=1;return None;}
                 Command::CatalogPickNext=>{self.catalog_index+=1;return None;}
-                Command::ConversationCatalog=>self.catalog=Some(R::ConversationCatalog{after:None}),
-                Command::WorkspaceCatalog=>self.catalog=Some(R::WorkspaceCatalog{after:None}),
-                Command::ProjectCatalog=>self.catalog=Some(R::ProjectCatalog{workspace:self.db.as_ref()?.workspace().clone(),after:None}),
-                Command::CatalogFirst=>self.catalog=Some(self.catalog_first()?),
-                Command::CatalogNext=>self.catalog=Some(self.catalog_next(p)?),
-                Command::CatalogExit=>self.catalog=None,
+                Command::ConversationCatalog=>{self.catalog_back.clear();self.catalog=Some(R::ConversationCatalog{after:None});}
+                Command::WorkspaceCatalog=>{self.catalog_back.clear();self.catalog=Some(R::WorkspaceCatalog{after:None});}
+                Command::ProjectCatalog=>{self.catalog_back.clear();self.catalog=Some(R::ProjectCatalog{workspace:self.db.as_ref()?.workspace().clone(),after:None});}
+                Command::CatalogFirst=>{self.catalog=Some(self.catalog_first()?);self.catalog_back.clear();}
+                Command::CatalogPrevious=>self.catalog=Some(self.catalog_back.pop()?),
+                Command::CatalogNext=>{
+                    let next=self.catalog_next(p)?;
+                    let current=self.catalog.as_ref()?.clone();
+                    if self.catalog_back.len()>=128{self.catalog_back.remove(0);}
+                    self.catalog_back.push(current);self.catalog=Some(next);
+                }
+                Command::CatalogExit=>{self.catalog=None;self.catalog_back.clear();}
                 Command::ClearProject=>self.db.as_mut()?.clear_project(),
                 Command::CatalogOpen=>{
                     let choice=self.catalog_candidate(p)?;
@@ -391,7 +402,7 @@ impl View{
                         CatalogChoice::Workspace(id)=>db.select_workspace(id),
                         CatalogChoice::Project(id)=>db.select_project(id),
                     }
-                    self.catalog=None;
+                    self.catalog=None;self.catalog_back.clear();
                 }
                 _=>return None,
             }
@@ -400,6 +411,55 @@ impl View{
         }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=(p,c);None}
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn history_messages(&self,p:Panel)->Option<&[ai_persistence::HistoryMessage]>{
+        if p!=Panel::Chat||self.pending.is_some()||self.catalog.is_some(){return None;}
+        match &self.result{
+            Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{messages,..}))))=>Some(messages),
+            _=>None,
+        }
+    }
+    fn message_enabled(&self,p:Panel,c:Command)->bool{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            let Some(messages)=self.history_messages(p)else{return false;};
+            if c==Command::MessageOpen{return self.message.is_none()&&!messages.is_empty();}
+            let Some((i,start))=self.message else{return false;};
+            let Some(m)=messages.get(i)else{return false;};
+            match c{
+                Command::MessageClose=>true,
+                Command::MessagePrevious=>i>0,
+                Command::MessageNext=>i+1<messages.len(),
+                Command::BodyPrevious=>crate::db_review::body_previous(&m.body,start).is_some(),
+                Command::BodyNext=>crate::db_review::body_page(&m.body,start).is_some_and(|(_,end)|end<m.body.len()),
+                _=>false,
+            }
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,c);false}
+    }
+    fn message_apply(&mut self,p:Panel,c:Command)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            self.message=match c{
+                Command::MessageOpen=>Some((0,0)),
+                Command::MessageClose=>None,
+                Command::MessagePrevious=>{let (i,_)=self.message?;Some((i.checked_sub(1)?,0))},
+                Command::MessageNext=>{let (i,_)=self.message?;Some((i.checked_add(1)?,0))},
+                Command::BodyPrevious|Command::BodyNext=>{
+                    let (i,start)=self.message?;
+                    let m=self.history_messages(p)?.get(i)?;
+                    let target=if c==Command::BodyPrevious{crate::db_review::body_previous(&m.body,start)?}
+                        else{crate::db_review::body_page(&m.body,start)?.1};
+                    Some((i,target))
+                }
+                _=>return None,
+            };
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,c);}
+        None
     }
     // Only compatible concrete preferences are applied. System/absent preferences
     // are intentionally not mapped to an arbitrary theme or language.
@@ -444,7 +504,8 @@ impl View{
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
         match c{
-            Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
+            Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_enabled(p,c),
+            Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_enabled(p,c),
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
             Command::ApplyAppearance=>self.appearance(p).is_some(),
@@ -474,6 +535,17 @@ impl View{
             controls.extend([
                 ("offline-history-previous",Text::Previous,Command::HistoryPrevious,false),
                 ("offline-history-next",Text::Next,Command::HistoryNext,false),
+                ("offline-message-open",Text::OfflineMessageOpen,Command::MessageOpen,false),
+            ]);
+        }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if p==Panel::Chat&&self.message.is_some(){
+            controls.extend([
+                ("offline-message-close",Text::OfflineMessageClose,Command::MessageClose,false),
+                ("offline-message-prev",Text::OfflineMessagePrevious,Command::MessagePrevious,false),
+                ("offline-message-next",Text::OfflineMessageNext,Command::MessageNext,false),
+                ("offline-body-prev",Text::OfflineBodyPrevious,Command::BodyPrevious,false),
+                ("offline-body-next",Text::OfflineBodyNext,Command::BodyNext,false),
             ]);
         }
         if self.database_panel(p)&&matches!(p,Panel::Chat|Panel::Library){
@@ -490,6 +562,7 @@ impl View{
             if self.catalog.is_some(){
                 controls.extend([
                     ("offline-catalog-first",Text::OfflineCatalogFirst,Command::CatalogFirst,false),
+                    ("offline-catalog-prev",Text::OfflineCatalogPrevious,Command::CatalogPrevious,false),
                     ("offline-catalog-next",Text::OfflineCatalogNext,Command::CatalogNext,false),
                     ("offline-catalog-pick-prev",Text::OfflinePickPrevious,Command::CatalogPickPrevious,false),
                     ("offline-catalog-pick-next",Text::OfflinePickNext,Command::CatalogPickNext,false),
@@ -514,6 +587,8 @@ impl View{
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
         let path=self.path(p)?.clone();self.result=None;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.message=None;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if self.catalog.is_some(){self.catalog_index=0;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -580,12 +655,16 @@ impl View{
         // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
         if c==Command::ApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
+            Command::ConversationCatalog|Command::WorkspaceCatalog|Command::ProjectCatalog|Command::CatalogFirst|Command::CatalogPrevious|Command::CatalogNext|Command::CatalogPickPrevious|Command::CatalogPickNext|Command::CatalogOpen|Command::CatalogExit|Command::ClearProject=>self.catalog_apply(p,c),
+            Command::MessageOpen|Command::MessageClose|Command::MessagePrevious|Command::MessageNext|Command::BodyPrevious|Command::BodyNext=>self.message_apply(p,c),
             Command::ApplyAppearance=>None,
             Command::Read=>self.read(p),
             Command::HistoryPrevious=>self.move_history(p,false),
             Command::HistoryNext=>self.move_history(p,true),Command::Poll=>self.poll(p),
-            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;None},
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                {self.message=None;}
+                None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
                 let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
@@ -651,7 +730,11 @@ impl View{
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
             Ok(Review::Database(r))=>{
-                rows.extend(crate::db_review::lines(r,l));
+                if let Some((i,start))=self.message.filter(|_|p==Panel::Chat){
+                    if let Some(message)=self.history_messages(p).and_then(|m|m.get(i)){
+                        rows.extend(crate::db_review::body_lines(message,start,l));
+                    }
+                }else{rows.extend(crate::db_review::lines(r,l));}
                 if p==Panel::Settings{
                     rows.push(if self.appearance_consumed{tr(l,"Appearance review consumed or invalidated; read again before applying.","Revisión de apariencia consumida o invalidada; vuelve a consultar antes de aplicar.")}
                         else{tr(l,"Compatible concrete preferences may be applied to this window only. System and unset values are left unchanged.","Las preferencias concretas compatibles pueden aplicarse solo a esta ventana. Los valores del sistema o sin establecer no se modifican.")}.into());
@@ -755,7 +838,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{6}else if p==Panel::Settings{4}else{6});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{7}else if p==Panel::Settings{4}else{6});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));
@@ -778,7 +861,7 @@ mod tests{
         let chat=ConversationId::parse("c").map_err(|_|invalid())?;
         let id=MessageId::parse("m").map_err(|_|invalid())?;
         let messages=(8..=11).map(|sequence|HistoryMessage{sequence,id:id.clone(),role:MessageRole::User,body:"test".into(),created_ms:0}).collect();
-        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat:chat.clone(),after:7,conversations:vec![],messages}))));
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat:chat.clone(),after:7,conversations:vec![],messages,project:None}))));
         assert_eq!(v.history_target(Panel::Chat,true),Some(11));
         assert_eq!(v.history_target(Panel::Library,true),None);
         assert!(v.action(Panel::Chat,Command::HistoryPrevious).is_none());
@@ -788,7 +871,7 @@ mod tests{
         v.history_pages=vec![7,11];
         assert_eq!(v.history_target(Panel::Chat,false),Some(7));
         assert_eq!(v.history_target(Panel::Chat,true),None); // old result cannot authorize a new page
-        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat,after:11,conversations:vec![],messages:vec![]}))));
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat,after:11,conversations:vec![],messages:vec![],project:None}))));
         assert!(v.action(Panel::Chat,Command::HistoryNext).is_none());
         assert!(v.action(Panel::Chat,Command::HistoryPrevious).is_some());
         v.navigate(Panel::Chat,Panel::Library);
@@ -844,6 +927,30 @@ mod tests{
         ]}))));
         assert!(v.catalog_candidate(Panel::Library).is_none());
         v.navigate(Panel::Library,Panel::Settings);assert!(v.catalog.is_none());assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn full_message_controls_are_revision_bound_and_clear_on_navigation()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot as S,HistoryMessage,MessageRole};
+        use ai_domain::MessageId;
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let invalid=||io::Error::new(io::ErrorKind::InvalidData,"test id");
+        let chat=ConversationId::parse("c").map_err(|_|invalid())?;
+        let id=MessageId::parse("m").map_err(|_|invalid())?;
+        let messages=(1..=2).map(|sequence|HistoryMessage{sequence,id:id.clone(),role:MessageRole::User,body:"é".repeat(300),created_ms:0}).collect();
+        v.result=Some((Panel::Chat,Ok(Review::Database(S::Chat{chat,after:0,conversations:vec![],messages,project:None}))));
+        let rev=v.revision;assert!(v.apply(Panel::Chat,rev,Command::MessageOpen).0);
+        assert!(!v.apply(Panel::Chat,rev,Command::BodyNext).0);
+        assert!(v.apply(Panel::Chat,v.revision,Command::BodyNext).0);
+        assert!(v.message.is_some_and(|(_,offset)|offset>0));
+        assert!(v.apply(Panel::Chat,v.revision,Command::BodyPrevious).0);
+        assert_eq!(v.message,Some((0,0)));
+        assert!(v.apply(Panel::Chat,v.revision,Command::MessageNext).0);
+        assert_eq!(v.message,Some((1,0)));
+        v.navigate(Panel::Chat,Panel::Library);
+        assert!(v.message.is_none());assert!(v.result.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
