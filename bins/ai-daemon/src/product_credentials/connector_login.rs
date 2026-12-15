@@ -461,6 +461,10 @@ impl ProductCredentials{
         let first=now(1,l.deadline)?;
         if l.deadline-first>60_000||manager.scope()!=&l.binding.scope||l.scopes.len()>64
             ||l.scopes.iter().any(|s|s=="offline_access"){return Err(Error::Denied);}
+        // Keep one elapsed-time fence from preflight through peer accept,
+        // remote metadata and publication; wall-clock regression or time
+        // spent opening consent cannot renew the operation.
+        let until=tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-first);
         let head={
             let (db,broker)=self.ready_parts().map_err(Error::Product)?;
             recovery_head(db.as_ref(),uid,broker,&l,key,first).await?
@@ -472,12 +476,8 @@ impl ProductCredentials{
         let mut consent=self.open_connector_consent(l.binding.scope.clone(),l.deadline).await.map_err(Error::Product)?;
         let mut base=super::connector_consent::ConsentHost{channel:consent.channel(),policy,current,
             browser:|_:&str|->std::result::Result<(),connector_session::Error>{Err(connector_session::Error::Denied)}};
-        let mut host=Fenced{host:&mut base,last:first,deadline:l.deadline,
-            until:tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-first),blocked:false};
-        // The Fenced host's deadline is wall-and-monotonic; start with the
-        // real remaining interval after accepting the peer, never reset it.
-        let observed=host.current().ok_or(Error::Expired)?;
-        host.until=tokio::time::Instant::now()+std::time::Duration::from_millis(l.deadline-observed);
+        let mut host=Fenced{host:&mut base,last:first,deadline:l.deadline,until,blocked:false};
+        host.current().ok_or(Error::Expired)?;
         let approval=host.approve(&request,&description,l.deadline).map_err(Error::Protocol)?;
         let at=host.current().ok_or(Error::Expired)?;
         if approval.expires_ms()!=l.deadline{return Err(Error::Denied);}
