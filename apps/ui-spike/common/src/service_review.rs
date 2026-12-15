@@ -213,9 +213,21 @@ struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Fail
 #[cfg(all(target_os="linux",feature="offline-db"))]
 enum CatalogChoice{Chat(ConversationId),Workspace(WorkspaceId),Project(ProjectId)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles,VerifyFiles,DeactivateFiles,ReadMappings,ApplyMappings,DiscardMappings,MappingPrevious,MappingNext,RemoveMapping,RestrictMapping,SaveMappings,EditMappings,ReviewMappingDraft}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance,ConversationCatalog,WorkspaceCatalog,ProjectCatalog,CatalogFirst,CatalogNext,CatalogPickPrevious,CatalogPickNext,CatalogOpen,CatalogExit,ClearProject,CatalogPrevious,MessageOpen,MessageClose,MessagePrevious,MessageNext,BodyPrevious,BodyNext,PrepareChat,PrepareWorkspace,PrepareProject,PrepareBinding,ConfirmWrite,DiscardWrite,PollWrite,PrepareDeleteChat,PrepareRetire,PrepareThemeLight,PrepareThemeDark,PrepareThemeSystem,PrepareEnglish,PrepareSpanish,PrepareClearTheme,PrepareClearLanguage,PrepareMessage(u64),MessageMarkdown,MessageSource,PrepareReuse{draft:u64,quote:bool},ConfirmReuse(u64),DiscardReuse,ActivateFiles,VerifyFiles,DeactivateFiles,RecheckActiveFiles,PollActiveFiles,ReadMappings,ApplyMappings,DiscardMappings,MappingPrevious,MappingNext,RemoveMapping,RestrictMapping,SaveMappings,EditMappings,ReviewMappingDraft}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+const ACTIVE_SCOPE_TTL:std::time::Duration=std::time::Duration::from_secs(120);
+#[cfg(all(target_os="linux",feature="offline-db"))]
+struct ActiveFiles{
+    binding:crate::db_review::FileBinding,chat:Option<ConversationId>,
+    observed:std::time::Instant,pending:Option<Receiver<Result<std::time::Instant,Failure>>>,
+    failed:Option<Failure>,revoked:bool,
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+impl ActiveFiles{
+    fn current(&self)->bool{!self.revoked&&self.failed.is_none()&&self.pending.is_none()&&self.observed.elapsed()<ACTIVE_SCOPE_TTL}
+}
 #[derive(Default)]
 pub(crate) struct View{
     config:Option<Config>,planning:Option<PlanningConfig>,
@@ -223,6 +235,8 @@ pub(crate) struct View{
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     file_bindings:Vec<crate::db_review::FileBinding>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    active_files:Option<ActiveFiles>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     mapping_source:Option<crate::db_review::MappingSource>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -427,9 +441,12 @@ impl View{
         let command=Command::ActivateFiles;
         if self.action(p,command)!=Some(Action::ServiceReview{panel:p,revision,command}){return None;}
         let binding=self.file_binding(p)?.clone();
-        if !matches!(&self.result,Some((origin,Ok(Review::FileActivation{..}))) if *origin==p){return None;}
+        let Some((origin,Ok(Review::FileActivation{observed,..})))=&self.result else{return None;};
+        if *origin!=p||self.active_files.is_some(){return None;}let observed=*observed;
         if !self.advance(){return None;}
         let db=self.db.as_mut()?;
+        let chat=(p==Panel::Chat).then(||db.chat().clone());
+        self.active_files=Some(ActiveFiles{binding:binding.clone(),chat,observed,pending:None,failed:None,revoked:false});
         db.select_workspace(binding.workspace.clone());
         if let Some(project)=&binding.project{db.select_project(project.clone());}
         self.catalog=None;self.catalog_index=0;self.catalog_back.clear();self.result=None;
@@ -437,12 +454,75 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     pub(crate) fn deactivate_files(&mut self,p:Panel,revision:u64)->bool{
-        self.action(p,Command::DeactivateFiles)==Some(Action::ServiceReview{panel:p,revision,command:Command::DeactivateFiles})&&self.advance()
+        if self.action(p,Command::DeactivateFiles)!=Some(Action::ServiceReview{panel:p,revision,command:Command::DeactivateFiles})||!self.advance(){return false;}
+        self.active_files=None;true
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn mapped_current(&self)->bool{self.active_files.as_ref().is_some_and(ActiveFiles::current)}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn mapped_revoked(&self)->bool{self.active_files.as_ref().is_some_and(|a|a.revoked)}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_check_pending(&self)->bool{self.active_files.as_ref().is_some_and(|a|a.pending.is_some())}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn forget_active_files(&mut self){self.active_files=None;let _=self.advance();}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    fn active_check_action(&self,p:Panel,c:Command)->Option<Action>{
+        let a=self.active_files.as_ref()?;
+        if self.revision==u64::MAX||!match c{
+            Command::RecheckActiveFiles=>!a.revoked&&a.pending.is_none()&&self.pending.is_none()&&self.write_pending.is_none()&&self.write_plan.is_none(),
+            Command::PollActiveFiles=>a.pending.is_some(),
+            _=>false,
+        }{return None;}
+        Some(Action::ServiceReview{panel:p,revision:self.revision,command:c})
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_check_controls(&self,p:Panel)->Vec<ControlSpec>{
+        if self.active_files.is_none(){return Vec::new();}
+        [("active-files-recheck",Text::OfflineRecheckActiveFiles,Command::RecheckActiveFiles),
+         ("active-files-poll",Text::OfflinePollActiveFiles,Command::PollActiveFiles)].into_iter().map(|(id,label,c)|ControlSpec{id,label,action:self.active_check_action(p,c),selected:false}).collect()
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn active_check_lines(&self,l:Locale)->Vec<String>{
+        let Some(a)=&self.active_files else{return Vec::new();};
+        let state=if a.revoked{tr(l,"Scope revoked; resolve retained drafts/receipts and disconnect. No new disk or Git operations.","Ámbito revocado; resuelve borradores/recibos retenidos y desconecta. Sin nuevas operaciones de disco o Git.")}
+            else if a.pending.is_some(){tr(l,"Rechecking scope; new operations suspended.","Revalidando ámbito; nuevas operaciones suspendidas.")}
+            else if a.failed.is_some(){tr(l,"Scope check unavailable; recheck before further operations.","Comprobación de ámbito no disponible; revalida antes de continuar.")}
+            else if a.current(){tr(l,"Recent local scope check; renew after two minutes.","Comprobación local reciente; renueva después de dos minutos.")}
+            else{tr(l,"Scope check expired; recheck before further operations.","Comprobación de ámbito caducada; revalida antes de continuar.")};
+        vec![format!("{} · {state}",a.binding.label())]
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn apply_active_check(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
+        if self.active_check_action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        let Some(a)=self.active_files.as_mut()else{return (false,None);};
+        match c{
+            Command::RecheckActiveFiles=>{
+                let Some(db)=self.db.as_ref()else{return (false,None);};
+                let dir=db.path().clone();let binding=a.binding.clone();let chat=a.chat.clone();let source=self.mapping_source.clone();
+                let(tx,rx)=mpsc::sync_channel(1);
+                let worker=std::thread::Builder::new().name("rust-ai-active-scope".into()).spawn(move||{
+                    let start=std::time::Instant::now();
+                    let _=tx.send(crate::db_review::verify_activation(&dir,binding,chat,source,&AtomicBool::new(false)).map(|_|start));
+                });
+                if worker.is_err(){a.failed=Some(Failure::Io);return (true,Some(Notice::Failed));}
+                a.pending=Some(rx);(true,None)
+            }
+            Command::PollActiveFiles=>{
+                let Some(rx)=&a.pending else{return (false,None);};
+                let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return (true,None),Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+                a.pending=None;
+                match result{
+                    Ok(start)=>{a.observed=start;a.failed=None;(true,None)}
+                    Err(f)=>{a.failed=Some(f);a.revoked=matches!(f,Failure::Invalid|Failure::Changed|Failure::UnsafeFile);(true,Some(Notice::Failed))}
+                }
+            }
+            _=>(false,None),
+        }
     }
     fn can_deactivate_files(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {self.database_panel(p)&&matches!(p,Panel::Chat|Panel::Library)&&self.pending.is_none()&&
-            self.write_pending.is_none()&&self.write_plan.is_none()&&self.reuse_plan.is_none()}
+            self.write_pending.is_none()&&self.write_plan.is_none()&&self.reuse_plan.is_none()&&!self.active_check_pending()}
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=p;false}
     }
@@ -474,7 +554,7 @@ impl View{
     }
     fn verify_files_enabled(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.candidate_file_binding(p).is_some()}
+        {self.active_files.is_none()&&self.candidate_file_binding(p).is_some()}
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=p;false}
     }
@@ -1027,6 +1107,7 @@ impl View{
             Command::PrepareReuse{..}|Command::ConfirmReuse(_)|Command::DiscardReuse=>self.reuse_enabled(p,c),
             Command::ActivateFiles=>self.files_enabled(p),
             Command::VerifyFiles=>self.verify_files_enabled(p),
+            Command::RecheckActiveFiles|Command::PollActiveFiles=>false,
             Command::DeactivateFiles=>self.can_deactivate_files(p),
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
@@ -1260,6 +1341,7 @@ impl View{
                 None
             }
             Command::VerifyFiles=>self.verify_files(p),
+            Command::RecheckActiveFiles|Command::PollActiveFiles=>None,
             Command::ApplyAppearance|Command::ActivateFiles|Command::DeactivateFiles=>None,
             Command::Read=>self.read(p),
             Command::HistoryPrevious=>self.move_history(p,false),
@@ -1764,6 +1846,20 @@ mod tests{
         assert!(v.activate_files(Panel::Chat,rev)==Some(b));
         assert!(v.deactivate_files(Panel::Chat,v.revision));assert!(!v.deactivate_files(Panel::Chat,rev));
         Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn active_mapping_expiry_and_sticky_revocation()->io::Result<()>{
+        use std::time::{Instant,Duration};
+        let binding=crate::db_review::FileBinding{workspace:WorkspaceId::parse("w").map_err(|_|io::Error::other("scope"))?,project:None,root:"/root".into(),control:"/control".into(),write_lab:true};
+        let mut v=View::default();v.active_files=Some(ActiveFiles{binding,chat:None,observed:Instant::now(),pending:None,failed:None,revoked:false});
+        assert!(v.mapped_current());
+        let a=v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?;a.observed=Instant::now().checked_sub(Duration::from_secs(121)).ok_or_else(||io::Error::other("clock"))?;
+        assert!(!v.mapped_current());assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_some());
+        let(tx,rx)=mpsc::sync_channel(1);tx.send(Err(Failure::Changed)).map_err(|_|io::Error::other("channel"))?;
+        v.active_files.as_mut().ok_or_else(||io::Error::other("active"))?.pending=Some(rx);
+        let rev=v.revision;assert!(v.apply_active_check(Panel::Changes,rev,Command::PollActiveFiles).0);
+        assert!(v.mapped_revoked());assert!(!v.mapped_current());assert!(v.active_check_action(Panel::Explorer,Command::RecheckActiveFiles).is_none());
+        assert!(!v.apply_active_check(Panel::Changes,rev,Command::PollActiveFiles).0);v.forget_active_files();assert!(!v.mapped_revoked());Ok(())
     }
     #[cfg(all(target_os="linux",feature="offline-db"))]
     #[test]fn reviewed_mapping_replacement_is_single_use_and_can_revoke_all()->io::Result<()>{
