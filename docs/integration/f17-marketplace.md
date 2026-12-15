@@ -40,3 +40,13 @@ Ported the read-only account page from #13 `f2bc582e7afc2163fb359d0f9c9eb884dd8f
 `ai-daemon lab-canonical-metadata <data> <global|workspace|project> <id> connector-accounts <installation> <after|-> <limit>`
 
 Written regressions extend the canonical persistence test. Not compiled or run. Next: reconcile #23 canonical remote manifest and installation authority, #13 dispatch backend and F18 admission, then IPC/UI. No physical effects enabled.
+
+## Canonical remote manifests and physical readback (PR #23)
+
+Source `469c2f26a540721ea169352018e5936c03e193cc`: import exact remote manifest codec and plan-derived stage. New curated draft config-v2 and explicit canonical custom draft are separate from legacy drafts; no automatic resealing or rewriting existing installations. The current legacy catalog preparation remains unchanged until the durable installation host is reconciled.
+
+F01 now resolves an exact active connector revision and activation under the owner lease, checks the artifact CAS binding, reads bounded physically verified bytes and rechecks the binding. The daemon decodes the canonical manifest, checks installation/version, and returns redacted metadata only. No raw bytes, endpoint, credentials, install, activation, or network effects through CLI.
+
+`ai-daemon lab-canonical-metadata <data> <global|workspace|project> <id> connector-manifest <installation> <revision> <activation>`
+
+Written tests cover codec and legacy rejection, scope, clock, disable/reactivate. Not built or executed. Next: reconcile durable installation orchestration, approval, physical CAS stage and F18 barrier; no mutation host imported yet.

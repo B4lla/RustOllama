@@ -152,7 +152,7 @@ pub use delegation_workflow::{
 pub use effective_tool_policy::{EffectivePolicy, PolicyLayer, ReviewReadiness};
 pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use extension_metadata::{
-    ExtensionDraft, ExtensionKind, ExtensionPage, ExtensionRevisionDraft, ExtensionSummary,
+    ActiveConnectorManifest, ExtensionDraft, ExtensionKind, ExtensionPage, ExtensionRevisionDraft, ExtensionSummary,
     SkillMode, SkillSelection,
 };
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};

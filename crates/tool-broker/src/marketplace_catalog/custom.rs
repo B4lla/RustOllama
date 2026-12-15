@@ -91,6 +91,15 @@ pub fn draft_entry(d: &Draft) -> Result<Entry, Error> {
     entry_digest(&entry)?;
     Ok(entry)
 }
+/// A new reviewed version only; callers must not reuse a legacy version.
+pub fn canonical_draft_entry(d: &Draft) -> Result<Entry, Error> {
+    if d.id.contains('.') {
+        return Err(Error::Invalid);
+    }
+    let mut entry = draft_entry(d)?;
+    entry.manifest_sha256 = [0; 32];
+    super::remote_manifest::seal(entry)
+}
 impl Catalog {
     /// Separate Ask review for configuring the exact endpoint. This is
     /// distinct from install, DNS, HTTP, OAuth and invocation approvals.

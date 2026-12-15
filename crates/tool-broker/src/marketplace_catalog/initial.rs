@@ -109,6 +109,20 @@ pub fn draft(id: &str) -> Result<Entry, Error> {
     entry_digest(&entry)?;
     Ok(entry)
 }
+/// New content-addressed draft for the canonical installation path.
+/// Legacy config-v1 remains readable for display; never rewrite it in place.
+pub fn canonical_draft(id: &str) -> Result<Entry, Error> {
+    let mut entry = draft(id)?;
+    entry.key.version = "config-v2".into();
+    entry.manifest_sha256 = [0; 32];
+    super::remote_manifest::seal(entry)
+}
+pub fn matches_canonical(entry: &Entry) -> Result<Hash, Error> {
+    if canonical_draft(&entry.key.id)? != *entry {
+        return Err(Error::Stale);
+    }
+    entry_digest(entry)
+}
 /// Check that a reviewed installed entry has the exact seed resource and
 /// configuration digest, before handing it to provider-specific setup.
 pub fn matches(entry: &Entry) -> Result<Hash, Error> {

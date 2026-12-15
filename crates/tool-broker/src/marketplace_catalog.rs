@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod custom;
 pub mod initial;
+pub mod remote_manifest;
 pub type Hash = [u8; 32];
 const MAX_JSON: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1024;

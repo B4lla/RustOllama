@@ -58,6 +58,17 @@ pub struct ExtensionPage {
     pub records: Vec<ExtensionSummary>,
     pub next: Option<String>,
 }
+/// Verified reference for an exact currently activated connector revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveConnectorManifest {
+    pub installation: String,
+    pub revision: u64,
+    pub activation: u64,
+    pub version_label: String,
+    pub manifest_ref: String,
+    pub hash: [u8; 32],
+    pub bytes: u64,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillMode {
     Off,
@@ -267,6 +278,65 @@ impl Instance {
         tx.commit().await?;
         Ok(ExtensionPage { records, next })
     }
+    /// Read the exact current revision, not an arbitrary CAS hash or cached card.
+    async fn active_connector_manifest_binding(
+        &self, uid: u32, scope: &PreferenceScope, installation_id: &str,
+        revision: u64, activation: u64, now: u64,
+    ) -> Result<ActiveConnectorManifest> {
+        if matches!(scope, PreferenceScope::Session(_)) || !valid_id(installation_id)
+            || revision == 0 || activation == 0 || now == 0 {
+            return Err(StoreError::ExtensionTransition);
+        }
+        let mut tx = self.pool.begin().await?;
+        let principal = owner(&mut tx, uid, scope).await?;
+        let (kind, id) = scope.parts();
+        let row: Option<(String, String, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT r.version_label,r.manifest_ref,r.manifest_hash,b.bytes
+             FROM extension_installation i
+             JOIN extension_activation a USING(owner_id,installation_id)
+             JOIN extension_revision r ON r.owner_id=i.owner_id AND r.installation_id=i.installation_id AND r.revision_no=a.revision_no
+             JOIN cas_ref c ON c.owner_id=r.owner_id AND c.scope_kind=r.scope_kind AND c.scope_id=r.scope_id
+                 AND c.namespace='artifact' AND c.object_id=r.manifest_ref AND c.blob_hash=r.manifest_hash
+             JOIN cas_blob b ON b.hash=c.blob_hash
+             WHERE i.owner_id=?1 AND i.scope_kind=?2 AND i.scope_id=?3 AND i.installation_id=?4
+               AND i.kind IN ('connector','mcp') AND i.retired_ms IS NULL AND i.created_ms<=?7
+               AND a.revision_no=?5 AND a.version_no=?6 AND a.recorded_ms<=?7 AND r.reviewed_ms<=?7
+               AND c.created_ms<=?7 AND b.committed_ms<=?7 AND c.deleted_ms IS NULL
+               AND a.version_no=(SELECT max(x.version_no) FROM extension_activation x
+                 WHERE x.owner_id=i.owner_id AND x.installation_id=i.installation_id)")
+            .bind(&principal).bind(kind).bind(id).bind(installation_id)
+            .bind(int(revision)?).bind(int(activation)?).bind(int(now)?)
+            .fetch_optional(&mut *tx).await?;
+        let (version_label, manifest_ref, hash, bytes) = row.ok_or(StoreError::ExtensionTransition)?;
+        if !valid_id(&manifest_ref) || version_label.is_empty() || version_label.len()>128 {
+            return Err(StoreError::Integrity);
+        }
+        let hash = crate::cas_metadata::decode_hash(hash)?;
+        let bytes = uint(bytes)?;
+        tx.commit().await?;
+        Ok(ActiveConnectorManifest { installation: installation_id.into(), revision, activation,
+            version_label, manifest_ref, hash, bytes })
+    }
+
+    /// The caller still decodes the canonical marketplace format. No OAuth,
+    /// permission, account restoration, or execution authority is returned.
+    pub async fn read_active_connector_manifest(
+        &self, uid: u32, scope: &PreferenceScope, installation_id: &str,
+        revision: u64, activation: u64, now: u64,
+    ) -> Result<(ActiveConnectorManifest, Vec<u8>)> {
+        const MAX_BYTES: u64 = 16 * 1024;
+        let before = self.active_connector_manifest_binding(uid, scope, installation_id, revision, activation, now).await?;
+        if before.bytes == 0 || before.bytes > MAX_BYTES { return Err(StoreError::CasLimit); }
+        let raw = self.read_cas_bytes(uid, scope, &crate::CasObject {
+            namespace: crate::CasNamespace::Artifact, id: before.manifest_ref.clone()
+        }, before.hash, MAX_BYTES).await?;
+        let after = self.active_connector_manifest_binding(uid, scope, installation_id, revision, activation, now).await?;
+        if before != after || raw.len() as u64 != before.bytes {
+            return Err(StoreError::ExtensionTransition);
+        }
+        Ok((before, raw))
+    }
+
     /// Exact-scope skill choice. The trigger checks ancestry and active revision.
     pub async fn set_skill_selection(
         &mut self,

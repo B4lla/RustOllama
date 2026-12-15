@@ -985,3 +985,33 @@ async fn connector_bound_review_is_single_use_and_recovers_unknown() -> TestResu
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn connector_manifest_exact_physical_scope_and_activation() -> TestResult {
+    let (_dir, mut db) = fixture().await?;
+    let scope = PreferenceScope::Workspace(WorkspaceId::parse("w")?);
+    let other = PreferenceScope::Workspace(WorkspaceId::parse("other")?);
+    let raw = b"bounded manifest fixture";
+    let hash = digest(raw);
+    let object = CasObject { namespace: CasNamespace::Artifact, id: "mcp-fixture".into() };
+    db.import_cas_bytes(UID, &scope, &object, VerifiedBlob { hash, bytes: raw.len() as u64 },
+        104, false, physical_limits(), &raw[..], |_| true).await?;
+    db.record_extension(UID, &scope, &ExtensionDraft { id: "mcp".into(), kind: ExtensionKind::Mcp,
+        origin_ref: "origin".into() }, 105).await?;
+    db.append_extension_revision(UID, &scope, "mcp", 0, &ExtensionRevisionDraft {
+        version_label: "v1".into(), manifest: ScheduleArtifact { id: object.id, hash },
+        permissions_hash: H, review_ref: "review".into()
+    }, 106).await?;
+    db.set_extension_activation(UID, &scope, "mcp", 0, Some(1), 107).await?;
+    let (binding, bytes) = db.read_active_connector_manifest(UID, &scope, "mcp", 1, 1, 108).await?;
+    assert_eq!(binding.hash, hash);
+    assert_eq!(bytes.as_slice(), raw);
+    assert!(db.read_active_connector_manifest(UID, &other, "mcp", 1, 1, 108).await.is_err());
+    assert!(db.read_active_connector_manifest(UID, &scope, "mcp", 1, 1, 106).await.is_err());
+    db.set_extension_activation(UID, &scope, "mcp", 1, None, 109).await?;
+    assert!(db.read_active_connector_manifest(UID, &scope, "mcp", 1, 1, 110).await.is_err());
+    db.set_extension_activation(UID, &scope, "mcp", 2, Some(1), 111).await?;
+    assert!(db.read_active_connector_manifest(UID, &scope, "mcp", 1, 1, 112).await.is_err());
+    assert!(db.read_active_connector_manifest(UID, &scope, "mcp", 1, 3, 112).await.is_ok());
+    Ok(())
+}
