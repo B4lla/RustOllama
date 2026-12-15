@@ -546,7 +546,7 @@ impl Model {
                 if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
                 if let Some(Action::ServiceReview{panel,command,..})=control.action{
                     if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||
-                        (mapped&&self.service_review.changes_mapped_scope(panel,command)){control.action=None;}
+                        (mapped&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings))){control.action=None;}
                 }
             }
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
@@ -730,7 +730,7 @@ impl Model {
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
-                if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&self.service_review.changes_mapped_scope(panel,command)){return false;}
+                if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings))){return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 let before_chat=self.service_review.selected_chat_id();
                 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1476,6 +1476,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
+    let mapping_file=args.windows(2).find(|a|a[0]=="--project-files-config").map(|a|PathBuf::from(&a[1]));
+    #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, file_bindings) = db_review::split_file_bindings(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, project_git) = git_capture::split_project_git(args)?;
@@ -1491,16 +1493,21 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     let (args, git_capture_file) = git_capture::split_startup_args(args)?;
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if !file_bindings.is_empty()&&(offline_db.is_none()||workspace_config.is_some()){return Err(invalid("project files require offline-db and cannot be combined with standalone workspace-view"));}
+    if (!file_bindings.is_empty()||mapping_file.is_some())&&(offline_db.is_none()||workspace_config.is_some()){return Err(invalid("project files require offline-db and cannot be combined with standalone workspace-view"));}
     #[cfg(all(target_os="linux",feature="offline-db",feature="manual-pty"))]
-    if pty_config.as_ref().is_some_and(|c|c.mapped())&&file_bindings.is_empty(){return Err(invalid("project PTY requires explicit project file mappings"));}
+    if pty_config.as_ref().is_some_and(|c|c.mapped())&&file_bindings.is_empty()&&mapping_file.is_none(){return Err(invalid("project PTY requires explicit project file mappings"));}
     #[cfg(all(feature="manual-pty",not(all(target_os="linux",feature="offline-db"))))]
     if pty_config.as_ref().is_some_and(|c|c.mapped()){return Err(invalid("project PTY requires Linux offline-db"));}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if project_git.is_some()&&(file_bindings.is_empty()||git_capture_file.is_some()){return Err(invalid("project Git requires explicit project files and cannot be combined with Git capture"));}
+    if project_git.is_some()&&((file_bindings.is_empty()&&mapping_file.is_none())||git_capture_file.is_some()){return Err(invalid("project Git requires explicit project files and cannot be combined with Git capture"));}
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
     if let Some(config)=offline_db.as_ref(){db_review::validate_binding_isolation(&file_bindings,config.path(),&root,dir.as_deref())?;}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    let mapping_source=match (mapping_file,offline_db.as_ref()){
+        (Some(path),Some(config))=>Some(db_review::MappingSource{path,instance:std::fs::canonicalize(config.path())?,fixtures:std::fs::canonicalize(&root)?,session:dir.as_deref().map(std::fs::canonicalize).transpose()?}),
+        _=>None,
+    };
     let mut model=Model::new(root)?;
     if let Some(dir)=dir{
         model.enable_background_reads();
@@ -1514,7 +1521,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if let Some(config)=offline_db{model.service_review.configure_db(config);model.service_review.configure_files(file_bindings);}
+    if let Some(config)=offline_db{model.service_review.configure_db(config);model.service_review.configure_files(file_bindings);if let Some(source)=mapping_source{model.service_review.configure_mapping_source(source);}}
     #[cfg(feature="manual-pty")]
     if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {
