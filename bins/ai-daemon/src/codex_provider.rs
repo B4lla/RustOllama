@@ -19,8 +19,6 @@ use pg::lifecycle::process::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-#[cfg(feature = "codex-attachment-service")]
-pub mod attachments;
 pub mod controls;
 mod history;
 pub mod maintenance;
