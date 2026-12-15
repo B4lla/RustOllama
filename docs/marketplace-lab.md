@@ -141,3 +141,8 @@ Feature `connector-mcp-oauth` conecta el Record/Stage F10 al Secret y Service ex
 ### Regresiones y plazo monotónico de staging
 
 Staging OAuth guarda también un deadline monotónico local, sin permitir plazo vencido o ampliado en take. El consumidor Registered solicita stop también si falla reloj u observación antes de current_mcp, y limpia el secreto temporal. Tres regresiones escritas: identidad y generación del record, consumo único y descarte al cruzar fingerprint, límites de tiempo. No se ejecutan pruebas, compilaciones ni validadores.
+
+
+### Productor OAuth local del daemon y resolución F01 de identidad
+
+Se añade resolución transaccional del manifiesto, herramienta, schema, cuenta, referencia de credencial, catálogo y política efectivos mediante candidate_on de F01. LocalOAuthAuthority implementa Authority para el mismo Instance y Service F18, resuelve identidad y catálogo desde cuentas revisadas (no argumentos del modelo), exige referencia explícita cred_<hex locator>, confirma una autorización separada, registra el slot físico, revalida durante checkpoints, consume terminal y liquida ambos diarios mediante settlement::close. No reconstruye grants ni infiere evidencia de efectos. LocalHost debe aportar observaciones/actor/confirmación/evidencia/egress auténticos; recuperación física sigue denegada hasta conectarla. Fuentes preparadas, no registradas hasta reconciliar migraciones y exports #1; no se activa ningún listener. Sin compilación ni validaciones.

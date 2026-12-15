@@ -26,6 +26,12 @@ pub struct RegisteredStop {
     observer: StopObservation,
 }
 impl RegisteredStop {
+    pub fn from_registration(op:&McpOperation,registration:&ai_provider_gateway::credential_broker::host::McpRegistration,now:u64)->Result<Self>{
+        let observer=registration.observer();let grant=registration.grant();let expires_ms=observer.deadline_ms();
+        if registration.operation()!=op.digest()||observer.stopped()||now>=expires_ms
+            ||expires_ms>grant.expires_ms||expires_ms>op.deadline_ms(){return Err(JournalError);}
+        Ok(Self{fingerprint:op.fingerprint(),operation:op.digest(),grant,expires_ms,observer})
+    }
     /// Only the registered MCP supervisor may supply the Control belonging
     /// to this exact redeemed dispatch. No caller-created watch channel.
     /// The producer must prove the association in F18's stop registry.
@@ -101,6 +107,8 @@ impl Flight {
 }
 struct Completed { flight:Flight, audit:Output }
 mod settlement;
+mod oauth_authority;
+pub use oauth_authority::{LocalOAuthAuthority, ReviewedAccount, LocalHost, ApprovedAccess};
 
 pub struct DaemonBackend<'a,A:Authority> {
     instance:&'a Instance,

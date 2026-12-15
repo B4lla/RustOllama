@@ -59,6 +59,7 @@ pub struct Registered {
 }
 impl Registered {
     pub fn grant(&self)->Grant{self.registration.grant()}
+    pub fn access(&self)->&Access{&self.access}
     pub fn registration(&self)->&McpRegistration{&self.registration}
     pub fn operation(&self)->&McpOperation{&self.operation}
     pub fn stop(&self){self.registration.request_stop();self.stage.clear();self.route.close();}

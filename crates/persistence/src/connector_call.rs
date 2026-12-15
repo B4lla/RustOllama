@@ -303,3 +303,48 @@ impl Instance {
         tx.commit().await?;Ok(())
     }
 }
+
+
+/// Current F01 identity for the authenticated daemon. All fields are
+/// metadata; no secret, implicit account mapping or executable permission.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DispatchIdentity {
+    pub spec:ConnectorCallSpec,
+    pub manifest_hash:[u8;32],
+    pub manifest_version:String,
+    pub credential_ref:String,
+    pub schema_hash:[u8;32],
+    pub action:ToolAction,
+    pub policy_hash:[u8;32],
+    pub workspace_revision:Option<[u8;32]>,
+}
+impl Instance {
+    /// Resolve the exact selected tool, catalog, credential reference and
+    /// effective policy in ONE transaction. The caller cannot select a
+    /// different credential by supplying an alternate locator.
+    pub async fn connector_dispatch_identity(&self,uid:u32,session:&SessionId,
+        key:&CatalogKey,tool:&str,target:[u8;32],now:u64)->Result<DispatchIdentity>{
+        let mut tx=self.pool.begin().await?;
+        let owner_id=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let c=candidate_on(&mut tx,&owner_id,session,key,tool,now).await?;
+        let a=&key.account;
+        let row:Option<(Vec<u8>,String,String)>=sqlx::query_as(
+            "SELECT m.manifest_hash,m.version_label,a.credential_ref
+             FROM connector_catalog_revision c
+             JOIN connector_account a USING(owner_id,installation_id,account_id,epoch)
+             JOIN extension_revision m ON m.owner_id=c.owner_id AND m.installation_id=c.installation_id
+                 AND m.revision_no=c.installation_revision
+             WHERE c.owner_id=? AND c.installation_id=? AND c.account_id=? AND c.epoch=? AND c.catalog_no=?
+             AND a.revoked_ms IS NULL")
+            .bind(&owner_id).bind(&a.installation).bind(&a.account).bind(int(a.epoch)?)
+            .bind(int(key.revision)?).fetch_optional(&mut *tx).await?;
+        let (manifest,version,credential_ref)=row.ok_or(StoreError::AuthorityTransition)?;
+        if !valid_id(&credential_ref){return Err(StoreError::Integrity);}
+        let policy=evaluate_on(&mut tx,uid,session,c.action,target,now).await?;
+        if policy.decision==PolicyDecision::Deny{return Err(StoreError::AuthorityTransition);}
+        let identity=DispatchIdentity{spec:c.spec,manifest_hash:decode_hash(manifest)?,
+            manifest_version:version,credential_ref,schema_hash:c.hash,action:c.action,
+            policy_hash:policy.hash,workspace_revision:policy.workspace_revision};
+        tx.commit().await?;Ok(identity)
+    }
+}
