@@ -1188,6 +1188,8 @@ pub struct ManualCompactPlan {
     expected: ExpectedBinding,
     route: RetainedRoute,
     maintenance: RunId,
+    // A proposed local run, not an admitted run or provider effect.
+    deferred: Option<ai_domain::CorrelationId>,
     digest: [u8; 32],
     created_ms: u64,
     expires_ms: u64,
@@ -1226,6 +1228,12 @@ async fn retained_binding(
     maintenance: &RunId,
     now: u64,
 ) -> Result<(), Error> {
+    retained_binding_inner(db,uid,expected,route,maintenance,now,true).await
+}
+async fn retained_binding_inner(
+    db:&Instance,uid:u32,expected:&ExpectedBinding,route:&RetainedRoute,
+    maintenance:&RunId,now:u64,admitted:bool,
+)->Result<(),Error>{
     let scope = db
         .browser_session_scope(uid, &expected.session)
         .await?
@@ -1256,7 +1264,10 @@ async fn retained_binding(
     {
         return Err(Error::Binding);
     }
-    for id in [&expected.run, maintenance] {
+    if !admitted && db.run_session(uid,maintenance).await?.is_some(){
+        return Err(Error::Binding);
+    }
+    for id in std::iter::once(&expected.run).chain(admitted.then_some(maintenance)) {
         let link = db.run_session(uid, id).await?.ok_or(Error::Scope)?;
         if link.session != expected.session
             || link.conversation != scope.conversation
@@ -1318,14 +1329,22 @@ pub async fn prepare_manual_compact<A: Authority, S: AnchorStore>(
     run: &mut ActiveRun<'_, A, S>,
     decoder: &Decoder,
     nonce: [u8; 32],
-    mut clock: impl FnMut() -> u64,
+    clock: impl FnMut() -> u64,
 ) -> Result<(ManualCompactPlan, CompactPreview), Error> {
+    prepare_manual_compact_inner(db,uid,expected,maintenance,run,decoder,nonce,None,clock).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn prepare_manual_compact_inner<A:Authority,S:AnchorStore>(
+    db:&Instance,uid:u32,expected:&ExpectedBinding,maintenance:RunId,
+    run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],
+    deferred:Option<ai_domain::CorrelationId>,mut clock:impl FnMut()->u64,
+)->Result<(ManualCompactPlan,CompactPreview),Error>{
     if nonce == [0; 32] {
         return Err(Error::Binding);
     }
     let before = clock();
     let route = run.review_retained_route(before, decoder)?;
-    retained_binding(db, uid, expected, &route, &maintenance, before).await?;
+    retained_binding_inner(db,uid,expected,&route,&maintenance,before,deferred.is_none()).await?;
     let now = clock();
     if now < before || run.review_retained_route(now, decoder)? != route {
         return Err(Error::Binding);
@@ -1341,6 +1360,11 @@ pub async fn prepare_manual_compact<A: Authority, S: AnchorStore>(
     let mut h = Sha256::new();
     h.update(b"rustollama/f01/manual-compact/v1");
     h.update(nonce);
+    if let Some(correlation)=&deferred{
+        h.update(b"deferred-admission");
+        h.update((correlation.as_str().len() as u64).to_le_bytes());
+        h.update(correlation.as_str().as_bytes());
+    }
     for id in [
         expected.session.as_str(),
         expected.run.as_str(),
@@ -1392,6 +1416,7 @@ pub async fn prepare_manual_compact<A: Authority, S: AnchorStore>(
             expected: expected.clone(),
             route,
             maintenance,
+            deferred,
             digest,
             created_ms: now,
             expires_ms: expires,
