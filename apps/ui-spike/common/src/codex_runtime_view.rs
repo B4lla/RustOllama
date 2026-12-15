@@ -223,6 +223,15 @@ pub struct View {
 }
 impl View {
     pub fn configured(&self) -> bool { !self.targets.is_empty() }
+    pub(crate) fn matches_chat(&self,dir:&std::path::Path,chat:&str)->bool{
+        self.targets.get(self.active).is_some_and(|t|t.dir==dir&&t.conversation.as_deref()==Some(chat))
+    }
+    pub(crate) fn chat_command(command:Command)->bool{
+        !matches!(command,Command::PreviousTarget|Command::NextTarget)
+    }
+    pub(crate) fn chat_controls(&self,receipt:Option<&SavedReceipt>)->Vec<ControlSpec>{
+        self.controls(receipt).into_iter().filter(|c|!matches!(c.id,"codex-prev"|"codex-next")).collect()
+    }
     pub(crate) fn configure(&mut self, targets: Vec<Target>) -> Result<(), ControlError> {
         self.suspend();
         self.targets.clear();self.active=0;self.index=0;

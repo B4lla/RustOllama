@@ -54,7 +54,7 @@ impl ReadUi {
         let mut handled=false;
         self.model.update(|m| { handled=m.dispatch(action); });
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::CodexRuntime{..}){self.pump_codex_runtime();}
+        if handled&&matches!(action,Action::Select(Panel::Providers|Panel::Chat)|Action::Refresh|Action::CodexRuntime{..}|Action::ServiceReview{command:ai_ui_spike_common::ServiceReviewCommand::HistoryChatPrevious|ai_ui_spike_common::ServiceReviewCommand::HistoryChatNext|ai_ui_spike_common::ServiceReviewCommand::HistoryChatSelect(_),..}){self.pump_codex_runtime();}
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if handled&&matches!(action,Action::Select(Panel::Providers)|Action::Refresh|Action::ClaudeTarget{..}|Action::ClaudeCatalogPage{..}|Action::ClaudeCatalogOpen{..}|Action::ClaudeStop{..}){self.pump_claude_runtime();}
         self.pump();

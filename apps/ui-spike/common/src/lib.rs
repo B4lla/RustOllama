@@ -604,9 +604,20 @@ impl Model {
     fn live_provider_panel(&self)->bool{
         self.runtime_provider_configured()||self.service_review.live_provider_panel(Panel::Providers)
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn codex_chat_visible(&self)->bool{
+        #[cfg(feature="history-ipc")]
+        {self.display.panel==Panel::Chat&&self.service_review.history_scope().is_some_and(|(dir,chat)|self.codex_runtime.matches_chat(dir,chat))}
+        #[cfg(not(feature="history-ipc"))]
+        {false}
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn codex_runtime_visible(&self)->bool{self.display.panel==Panel::Providers||self.codex_chat_visible()}
     pub fn diagnostic_visible(&self)->bool {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.codex_runtime.configured()||self.claude_runtime.configured()){return true;}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.codex_chat_visible(){return true;}
         self.diagnostic.visible(self.display.panel)||self.service_review.visible(self.display.panel)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
@@ -633,21 +644,21 @@ impl Model {
     pub fn codex_runtime_view(&mut self)->&mut codex_runtime_view::View{&mut self.codex_runtime}
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn take_codex_runtime(&mut self)->Option<codex_runtime_view::Request>{
-        if self.display.panel!=Panel::Providers{return None;}
+        if !self.codex_runtime_visible(){return None;}
         self.codex_runtime.begin()
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn complete_codex_runtime(&mut self,c:codex_runtime_view::Completion)->bool{
-        self.display.panel==Panel::Providers&&self.codex_runtime.complete(c)
+        self.codex_runtime_visible()&&self.codex_runtime.complete(c)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn arm_codex_runtime(&mut self)->Option<codex_runtime_view::Wake>{
-        if self.display.panel!=Panel::Providers{return None;}
+        if !self.codex_runtime_visible(){return None;}
         self.codex_runtime.arm()
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     pub fn wake_codex_runtime(&mut self,w:codex_runtime_view::Wake)->bool{
-        self.display.panel==Panel::Providers&&self.codex_runtime.wake(w)
+        self.codex_runtime_visible()&&self.codex_runtime.wake(w)
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn codex_saved_receipt(&self)->Option<codex_runtime_view::SavedReceipt>{
@@ -663,6 +674,11 @@ impl Model {
         }
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.codex_chat_visible(){
+            lines.push(if self.locale()==Locale::Es{"Codex · respuesta observada del runtime (no historial guardado)".into()}else{"Codex · observed runtime response (not saved history)".into()});
+            lines.extend(self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref()));
+        }
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
             let count=self.parked_history_drafts.values().filter(|(draft,_,title)|draft.has_draft()||title.has_draft()).count();
@@ -788,6 +804,8 @@ impl Model {
         }
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.codex_chat_visible(){controls.extend(self.codex_runtime.chat_controls(self.codex_saved_receipt().as_ref()));}
         #[cfg(all(target_os="linux",feature="history-ipc"))]
         if self.history_catalog_adoptable(){
             if let Some(action)=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcAdoptGrants){
@@ -980,7 +998,8 @@ impl Model {
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Action::CodexRuntime{generation,command}=>{
                 let receipt=self.codex_saved_receipt();
-                return self.display.panel==Panel::Providers&&self.codex_runtime.apply(generation,command,receipt.as_ref());
+                let allowed=self.display.panel==Panel::Providers||(self.codex_chat_visible()&&codex_runtime_view::View::chat_command(command));
+                return allowed&&self.codex_runtime.apply(generation,command,receipt.as_ref());
             },
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
@@ -999,6 +1018,8 @@ impl Model {
                         let old_title=std::mem::replace(&mut self.history_title,title);
                         self.parked_history_drafts.insert(previous,(old,saved,old_title));
                         self.chat_generation=generation;
+                        #[cfg(feature="diagnostic-ipc")]
+                        self.codex_runtime.suspend();
                         self.service_review.restore_history_saved_revision(generation,saved_next);
                         self.close_review=None;
                         self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
@@ -1495,7 +1516,9 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.codex_runtime.suspend();self.claude_runtime.suspend();}
+        if self.display.panel!=panel&&(matches!(self.display.panel,Panel::Providers|Panel::Chat)||matches!(panel,Panel::Providers|Panel::Chat)){self.codex_runtime.suspend();}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if self.display.panel==Panel::Providers&&panel!=Panel::Providers{self.claude_runtime.suspend();}
         self.diagnostic.navigate(self.display.panel,panel);
         self.service_review.navigate(self.display.panel,panel);
         #[cfg(feature="manual-pty")]
@@ -2122,6 +2145,29 @@ mod integrated_startup_tests {
         assert!(model.dispatch(Action::Select(Panel::Providers)));
         assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
         assert!(!claude.exists()&&!codex.exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
+    #[test]
+    fn mapped_codex_chat_fences_navigation_and_unmapped_conversations()->io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path();std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let host=root.join("host");
+        let args=vec![root.as_os_str().to_owned(),"--history-ipc".into(),host.clone().into_os_string(),"a,b".into(),
+            "--codex-chat-runtimes".into(),host.clone().into_os_string(),"s".into(),"r".into(),"account".into(),"1".into(),"a".into()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Chat)));
+        assert!(model.codex_chat_visible());
+        assert!(model.diagnostic_lines().iter().any(|line|line.contains("Codex")));
+        assert!(!model.diagnostic_controls().iter().any(|c|matches!(c.id,"codex-prev"|"codex-next")));
+        let request=model.take_codex_runtime().expect("mapped runtime");
+        let switch=model.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).expect("next chat");
+        assert!(model.dispatch(switch));
+        assert!(!model.codex_chat_visible());assert!(model.take_codex_runtime().is_none());
+        assert!(!model.diagnostic_lines().iter().any(|line|line.contains("Codex")));
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        let replacement=model.take_codex_runtime().expect("provider runtime");
+        assert_ne!(request.generation(),replacement.generation());
+        assert!(!host.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="offline-db"))]
     #[test]

@@ -30,6 +30,7 @@ impl DraftEntry{
 pub(crate) struct Config{directory:PathBuf,chat:ConversationId,chats:Vec<ConversationId>,journal:Option<Arc<journal::Journal>>}
 impl Config{
     pub(crate) fn chat(&self)->&ConversationId{&self.chat}
+    pub(crate) fn directory(&self)->&std::path::Path{&self.directory}
     fn index(&self)->Option<usize>{self.chats.iter().position(|c|c==&self.chat)}
     pub(crate) fn can_switch(&self,forward:bool)->bool{
         self.index().is_some_and(|i|if forward{i+1<self.chats.len()}else{i>0})

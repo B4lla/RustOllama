@@ -772,6 +772,11 @@ impl View{
         {let _=c;false}
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
+    pub(crate) fn history_scope(&self)->Option<(&std::path::Path,&str)>{
+        let config=self.history_ipc.as_ref()?;
+        Some((config.directory(),config.chat().as_str()))
+    }
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
     pub(crate) fn history_selected_chat(&self)->Option<&str>{
         self.history_ipc.as_ref().map(|c|c.chat().as_str())
     }
