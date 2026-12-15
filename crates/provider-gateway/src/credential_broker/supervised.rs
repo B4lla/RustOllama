@@ -352,3 +352,23 @@ mod tests {
         assert_eq!(control.stop_reason(), Some(StopReason::Requested));
     }
 }
+
+#[cfg(all(test,feature="connector-mcp"))]
+mod mcp_stop_observation_tests{
+    use super::*;
+    #[test]
+    fn original_stop_signal_is_sticky_across_observers(){
+        let (source,control)=StopSource::pair(10,60_010);
+        let first=control.stop_observation();let second=first.clone();
+        assert_eq!(first.deadline_ms(),60_010);
+        assert!(!first.stopped());
+        source.request();
+        assert!(first.stopped()&&second.stopped());
+    }
+    #[test]
+    fn abandoned_mcp_source_stops_observer(){
+        let (source,control)=StopSource::pair(10,60_010);
+        let observation=control.stop_observation();drop(source);
+        assert!(observation.stopped());
+    }
+}

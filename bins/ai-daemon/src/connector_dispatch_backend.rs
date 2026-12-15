@@ -89,3 +89,8 @@ pub(crate) async fn project<B:OsStore>(
         exposure_version:identity.spec.exposure_version,tool_id:tool_id.into(),policy_hash:identity.policy_hash,
         workspace_revision:identity.workspace_revision,permission_revision:intent.permission_revision,actor_ref:actor_ref.into()})
 }
+
+/// F13 canonical dispatcher, gated until a concrete authenticated OAuth/SDK
+/// producer is mounted. No default fake authority or separate persistence.
+#[cfg(feature="linux-mcp-supervisor")]
+pub mod resident;

@@ -1822,10 +1822,16 @@ impl DurableBroker{
         self.check_pair(vault)?;
         self.terminal(grant)?;
         let f=self.accepted_mcp.as_ref().filter(|f|&f.grant==grant).ok_or(JournalError::Recovery)?;
+        if !matches!(self.broker.phase(grant),Some(Phase::Completed|Phase::Failed|Phase::Cancelled)){
+            return Err(JournalError::Recovery);
+        }
         if now>=f.deadline_ms||f.stop.requested()||f.stop.expired()||!self.hold.as_ref().is_some_and(|h|h.vault_use){
             return Err(JournalError::Recovery);
         }
         vault.finish_use(&self.broker,grant).await.map_err(|_|JournalError::Vault)?;
+        if self.accepted_stop().is_none_or(|stop|stop.requested()||stop.expired()){
+            self.poisoned=true;return Err(JournalError::Recovery);
+        }
         // Keep the accepted stop source across the final durable CAS.
         self.clear().await?;
         let mut f=self.accepted_mcp.take().ok_or(JournalError::Recovery)?;

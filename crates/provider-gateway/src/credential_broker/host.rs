@@ -1493,7 +1493,7 @@ impl<B:OsStore> Service<B>{
         self.verify().await?;
         let grant=d.grant();
         self.check_registered_stop(now,&grant)?;
-        if !arm.started||!arm.matches(&d,op,now)||!self.vault.current_for_completion(&d.access().credential,&grant,now){
+        if !arm.started||!arm.staged||!arm.matches(&d,op,now)||!self.vault.current_for_completion(&d.access().credential,&grant,now){
             let _=self.broker.interrupt(now,&grant);
             return Err(Error::Recovery);
         }
@@ -1566,6 +1566,9 @@ impl<B:OsStore> Service<B>{
             ||!self.vault.current_for_completion(&live.access.credential,&grant,now){
             registration.request_stop();return Err(Error::Recovery);
         }
+        let active=self.stop_registry.active.lock().map_err(|_|Error::StopFailed)?
+            .as_ref().is_some_and(|s|s.matches(&grant,registration.signal.handle));
+        if !active{registration.request_stop();self.fail_closed();return Err(Error::Recovery);}
         let result=self.broker.current_mcp(now,&grant,registration.signal.handle,op,live);
         if result.is_err(){registration.request_stop();}
         self.broker.signal_stops();Ok(result?)
