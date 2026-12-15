@@ -86,6 +86,26 @@ pub struct Reply {
     #[prost(message, optional, tag="6")]
     pub claude_diagnostic:Option<ClaudeDiagnostic>,
 }
+/// Client-side lifetime starts before the exchange, never after receipt.
+pub struct ClaudeDiagnosticSnapshot{
+    diagnostic:ClaudeDiagnostic,
+    requested_at:std::time::Instant,
+}
+impl ClaudeDiagnosticSnapshot{
+    pub fn from_reply(request:&Request,reply:Reply,requested_at:std::time::Instant)->Result<Self,ControlError>{
+        if validate_request(request)?!=Operation::ClaudeDiagnostic{return Err(ControlError::Invalid);}
+        validate_reply(request,&reply)?;
+        let diagnostic=reply.claude_diagnostic.ok_or(ControlError::Unavailable)?;
+        let sample=Self{diagnostic,requested_at};
+        if sample.current(&request.after_id).is_none(){return Err(ControlError::Unavailable);}
+        Ok(sample)
+    }
+    pub fn current(&self,profile_id:&str)->Option<&ClaudeDiagnostic>{
+        (profile_id==self.diagnostic.profile_id&&
+            self.requested_at.elapsed()<std::time::Duration::from_millis(u64::from(self.diagnostic.remaining_ms)))
+            .then_some(&self.diagnostic)
+    }
+}
 fn valid_id(id: &str) -> bool {
     JobId::parse(id).is_ok()
 }
