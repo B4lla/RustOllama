@@ -590,14 +590,16 @@ impl Catalog {
         mode:super::external::Mode)->Result<super::external::Preview,Error>{
         let paths=self.external_paths(key)?;
         let executable=canonical(executable,true)?;
-        let workspace=canonical(workspace,false)?;
-        if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
-            within(&executable,&workspace)||
-            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace)||within(&executable,&p.home))||
-            self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
+        if !mode.accepts_workspace(workspace){return Err(Error::Path);}
+        let workspace=if workspace==Path::new("-"){None}else{Some(canonical(workspace,false)?)};
+        let conflicts_workspace=|path:&Path|workspace.as_ref().is_some_and(|w|overlap(path,w));
+        if conflicts_workspace(self.journal.root())||within(&executable,self.journal.root())||
+            workspace.as_ref().is_some_and(|w|within(&executable,w))||
+            self.profiles.values.iter().any(|p|conflicts_workspace(&p.home)||within(&executable,&p.home))||
+            self.retired_homes.iter().any(|home|conflicts_workspace(home)||within(&executable,home)){
             return Err(Error::Path);
         }
-        let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
+        let preview=super::external::Preview::new(paths,&executable,workspace.as_deref().unwrap_or(Path::new("-")),mode)?;
         self.check_private_profile(key)?;
         Ok(preview)
     }
