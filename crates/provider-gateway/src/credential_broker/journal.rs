@@ -1496,7 +1496,20 @@ impl DurableBroker {
         effects_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), JournalError> {
+        self.reconcile_live_checked(now,grant,evidence,confirmed,effects_resolved,
+            zero_additional_cost,false).await
+    }
+
+    /// Only the registered host recovery path can establish that the
+    /// original physical supervisor has finished its cleanup.
+    pub(super) async fn reconcile_live_checked(
+        &mut self,now:u64,grant:&Grant,evidence:EvidenceId,confirmed:bool,
+        effects_resolved:bool,zero_additional_cost:bool,physical_git_recovered:bool,
+    )->Result<(),JournalError>{
         self.same_live(grant)?;
+        if self.hold.as_ref().is_some_and(|h|h.git_inventory.is_some())
+            && !physical_git_recovered
+        {return Err(JournalError::Recovery);}
         self.broker.reconcile(
             now,
             grant,

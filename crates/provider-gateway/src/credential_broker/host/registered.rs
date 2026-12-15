@@ -183,6 +183,26 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         Ok(Self::assembled(service, dispatch, supervisor, registered))
     }
 
+    /// Internal route for the exact, authority-owned custody slot.
+    #[cfg(target_os = "linux")]
+    pub(in crate::credential_broker::host) async fn start_custodied_vault_git(
+        service:Arc<Mutex<Service<B>>>,clock:&impl Clock,grant:Grant,peer:Node,
+        live:&Live,repository:&git_adapter::Repository,request:&git_adapter::Request,
+        host:&git_adapter::HostObservation,mut supervisor:S,
+        slot:&super::contained_git::staging::cleanup::restart::CustodySlot,
+    )->Result<Self,Error>
+    where S:supervised::VaultGitSupervisor {
+        let mut authority=service.lock().await;
+        let now=Self::sample(&mut authority,clock)?;
+        let dispatch=authority.redeem_custodied_git(now,grant,peer,live,slot).await?;
+        let now=Self::sample(&mut authority,clock)?;
+        let launch=authority.launch_vault_git(now,&dispatch,live,repository,request,
+            host,&mut supervisor).await;
+        let registered=Self::register(&mut authority,now,grant,launch,&supervisor).await?;
+        drop(authority);
+        Ok(Self::assembled(service,dispatch,supervisor,registered))
+    }
+
     /// Explicit vault-backed push, never a fallback for read operations.
     pub async fn start_vault_push(
         service: Arc<Mutex<Service<B>>>,
@@ -284,7 +304,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         self.supervisor.recover_stopped(&plan).await?;
         let mut authority = self.service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
-        authority.reconcile_registered(now, plan, evidence, confirmed, true, false).await?;
+        authority.reconcile_registered_checked(now, plan, evidence, confirmed, true, false, true).await?;
         self.stop.disarm();
         if let Err(error)=self.supervisor.release_after_close(&self.dispatch.grant(),self.ticket.handle){
             authority.fail_closed();

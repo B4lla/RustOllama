@@ -288,11 +288,19 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
             &target.access,target.staging,&target.review.cwd)?;
         self.verifier.attestor.cleanup_ref().https_preflight(&grant, &target.access,
             target.staging, &target.review.cwd)?;
-        // Retain original descriptors BEFORE redeem, outside the
-        // consuming launch future. A launch error cannot drop this slot.
-        custody.retain(self.retain_restart_custody(&grant)?)?;
+        // The authority, not the caller, owns the single slot. Reserve
+        // under the same mutex used by review/redeem/shutdown so that
+        // another job cannot slip between custody and grant redemption.
+        {
+            let authority=service.lock().await;
+            if !authority.available() || authority.reconciliation_required()
+                || !authority.git_custody().same_slot(custody)
+            {return Err(Error::Recovery);}
+            custody.retain(self.retain_restart_custody(&grant)?)?;
+        }
         self.restart_slot=Some(custody.clone());
-        RegisteredRun::start_vault_git(service,clock,grant,peer,live,repo,request,host,self).await
+        RegisteredRun::start_custodied_vault_git(service,clock,grant,peer,live,
+            repo,request,host,self,custody).await
     }
 }
 

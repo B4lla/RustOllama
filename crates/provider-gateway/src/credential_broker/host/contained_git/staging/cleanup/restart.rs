@@ -174,6 +174,26 @@ impl CustodySlot {
         self.inner.try_lock().map(|slot|slot.is_some()).unwrap_or(true)
     }
 
+    pub(crate) fn same_slot(&self,other:&Self)->bool {
+        std::sync::Arc::ptr_eq(&self.inner,&other.inner)
+    }
+
+    pub(crate) fn require_unclaimed(&self,grant:&Grant,access:&Access)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if pending.claimed || pending.custody.grant!=*grant || pending.custody.access!=*access{
+            return Err(Error::Recovery);
+        }
+        let inventory=pending.custody.inventory.clone();
+        pending.custody.check_physical(&inventory)?;
+        for fd in [&pending.custody.credential,&pending.custody.marker] {
+            if fd.as_ref().ok_or(Error::Recovery)?.metadata()
+                .map_err(|_|Error::Recovery)?.len()!=0
+            {return Err(Error::Recovery);}
+        }
+        Ok(())
+    }
+
     pub(super) fn retain(&self,custody:Custody)->Result<(),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         if slot.is_some(){return Err(Error::Recovery);}
@@ -259,8 +279,10 @@ impl CustodySlot {
         let pending=slot.as_mut().ok_or(RecoveryError::Mismatch)?;
         if !pending.claimed{return Err(RecoveryError::Mismatch);}
         let mut observer=pending.custody.observer(boundary);
-        let service=session.reconcile_git_inventory(now,approval,&mut observer).await?;
+        let mut service=session.reconcile_git_inventory(now,approval,&mut observer).await?;
         *slot=None;
+        drop(slot);
+        service.restore_git_custody(self).map_err(|_|RecoveryError::Host)?;
         Ok(service)
     }
 }
@@ -400,6 +422,8 @@ mod slot_tests {
         let slot=CustodySlot::new();
         let alias=slot.clone();
         assert!(!slot.occupied());
+        assert!(slot.same_slot(&alias));
+        assert!(!slot.same_slot(&CustodySlot::new()));
         let guard=slot.inner.try_lock();
         assert!(guard.is_ok());
         assert!(alias.occupied());

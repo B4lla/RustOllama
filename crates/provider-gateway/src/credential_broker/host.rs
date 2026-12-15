@@ -97,6 +97,8 @@ pub struct Service<B> {
     requested: Vec<Grant>,
     git_outcome: Option<(Grant, Outcome)>,
     stop_registry: StopRegistry,
+    #[cfg(target_os = "linux")]
+    git_custody: contained_git::staging::cleanup::restart::CustodySlot,
 }
 
 impl<B: OsStore> Service<B> {
@@ -115,6 +117,8 @@ impl<B: OsStore> Service<B> {
             requested: Vec::new(),
             git_outcome: None,
             stop_registry: StopRegistry::default(),
+            #[cfg(target_os = "linux")]
+            git_custody: contained_git::staging::cleanup::restart::CustodySlot::new(),
         })
     }
 
@@ -125,6 +129,34 @@ impl<B: OsStore> Service<B> {
     /// the exact signal slot; never construct a second registry for it.
     pub fn stop_registry(&self) -> StopRegistry {
         self.stop_registry.clone()
+    }
+
+    /// The one custody slot owned by the authority. The outer daemon
+    /// keeps a clone across service restarts; it cannot substitute a
+    /// different slot on launch.
+    #[cfg(target_os = "linux")]
+    pub fn git_custody(&self) -> contained_git::staging::cleanup::restart::CustodySlot {
+        self.git_custody.clone()
+    }
+
+    /// Reattach the exact slot after successful anchored startup recovery.
+    /// No replacement while a physical execution or journal is pending.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_git_custody(
+        &mut self, slot: &contained_git::staging::cleanup::restart::CustodySlot,
+    ) -> Result<(), Error> {
+        if self.available() || self.reconciliation_required() || slot.occupied() {
+            return Err(Error::Recovery);
+        }
+        self.git_custody = slot.clone();
+        Ok(())
+    }
+
+    fn custody_occupied(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.git_custody.occupied() }
+        #[cfg(not(target_os = "linux"))]
+        { false }
     }
 
     pub fn available(&self) -> bool {
@@ -141,6 +173,7 @@ impl<B: OsStore> Service<B> {
         self.dispatch_held()
             || self.vault.pending().is_some()
             || !self.stop_registry.empty().unwrap_or(false)
+            || self.custody_occupied()
     }
 
     /// Verify the suspended authority and both journals before releasing
@@ -314,7 +347,7 @@ impl<B: OsStore> Service<B> {
     }
 
     fn require_idle_registry(&self) -> Result<(), Error> {
-        if self.stop_registry.empty()? {
+        if self.stop_registry.empty()? && !self.custody_occupied() {
             Ok(())
         } else {
             Err(Error::Recovery)
@@ -417,6 +450,27 @@ impl<B: OsStore> Service<B> {
         // A reconciled journal does not by itself clear the physical stop
         // registration. Every redemption path must respect that barrier.
         self.require_idle_registry()?;
+        self.redeem_checked(now, grant, peer, live).await
+    }
+
+    // Only the registered physical HTTPS route may redeem with a retained
+    // but as-yet unclaimed inventory, and only for its exact grant/Access.
+    #[cfg(target_os = "linux")]
+    async fn redeem_custodied_git(
+        &mut self, now: u64, grant: Grant, peer: Node, live: &Live,
+        slot: &contained_git::staging::cleanup::restart::CustodySlot,
+    ) -> Result<Dispatch, Error> {
+        self.verify().await?;
+        if !self.stop_registry.empty()? || !self.git_custody.same_slot(slot) {
+            return Err(Error::Recovery);
+        }
+        slot.require_unclaimed(&grant, &live.access)?;
+        self.redeem_checked(now, grant, peer, live).await
+    }
+
+    async fn redeem_checked(
+        &mut self, now:u64, grant:Grant, peer:Node, live:&Live,
+    ) -> Result<Dispatch,Error> {
         self.admit(now, &live.access)?;
         let dispatch = self.broker.redeem(now, grant, peer, live).await?;
         self.git_outcome = None;
@@ -781,15 +835,28 @@ impl<B: OsStore> Service<B> {
         effects_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), Error> {
+        self.reconcile_checked(now,grant,evidence,confirmed,effects_resolved,
+            zero_additional_cost,false).await
+    }
+
+    async fn reconcile_checked(
+        &mut self, now:u64, grant:&Grant, evidence:EvidenceId,
+        confirmed:bool, effects_resolved:bool, zero_additional_cost:bool,
+        physical_git_recovered:bool,
+    )->Result<(),Error>{
         self.verify().await?;
+        if self.custody_occupied() && !physical_git_recovered {
+            return Err(Error::Recovery);
+        }
         let result = self.broker
-            .reconcile_live(
+            .reconcile_live_checked(
                 now,
                 grant,
                 evidence,
                 confirmed,
                 effects_resolved,
                 zero_additional_cost,
+                physical_git_recovered,
             )
             .await;
         self.signal_registered_stops();
@@ -899,17 +966,27 @@ impl<B: OsStore> Service<B> {
         effects_resolved: bool,
         zero_additional_cost: bool,
     ) -> Result<(), Error> {
+        self.reconcile_registered_checked(now,plan,evidence,confirmed,effects_resolved,
+            zero_additional_cost,false).await
+    }
+
+    async fn reconcile_registered_checked(
+        &mut self,now:u64,plan:RegisteredRecoveryPlan,evidence:EvidenceId,
+        confirmed:bool,effects_resolved:bool,zero_additional_cost:bool,
+        physical_git_recovered:bool,
+    )->Result<(),Error>{
         let current = self.plan_registered_recovery(now).await?;
         if current != plan {
             return Err(JournalError::Stale.into());
         }
-        self.reconcile(
+        self.reconcile_checked(
             now,
             &plan.grant,
             evidence,
             confirmed,
             effects_resolved,
             zero_additional_cost,
+            physical_git_recovered,
         ).await?;
         let registry = self.stop_registry();
         if let Err(error) = registry.clear_reconciled(self, &plan.grant, plan.handle).await {
