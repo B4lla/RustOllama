@@ -95,7 +95,7 @@ async fn current_on(
         return Err(StoreError::DelegationTransition);
     }
     let at = int(now)?;
-    let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_attempt a USING(owner_id,run_id,task_id) JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch JOIN node_inventory_revision i ON i.owner_id=l.owner_id AND i.node_id=l.node_id AND i.epoch=l.epoch AND i.revision_no=l.inventory_no WHERE b.owner_id=?1 AND b.run_id=?2 AND t.task_id=?3 AND b.session_id=?4 AND b.workspace_id=?5 AND b.revision_id=?6 AND b.policy_hash=?7 AND t.spec_hash=?8 AND t.model_selector_hash=?9 AND t.grants_hash=?10 AND t.access='read_only' AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND t.deadline_ms>?11 AND b.deadline_ms>?11 AND (?12=0 OR (l.released_ms IS NULL AND l.expires_ms>?11 AND n.revoked_ms IS NULL AND i.observed_ms<=?11 AND ?11-i.observed_ms<=p.max_age_ms AND i.revision_no=(SELECT max(q.revision_no) FROM node_inventory_revision q WHERE q.owner_id=i.owner_id AND q.node_id=i.node_id AND q.epoch=i.epoch))))")
+    let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_attempt a USING(owner_id,run_id,task_id) JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch JOIN node_inventory_revision i ON i.owner_id=l.owner_id AND i.node_id=l.node_id AND i.epoch=l.epoch AND i.revision_no=l.inventory_no WHERE b.owner_id=?1 AND b.run_id=?2 AND t.task_id=?3 AND b.session_id=?4 AND b.workspace_id=?5 AND b.revision_id=?6 AND b.policy_hash=?7 AND t.spec_hash=?8 AND t.model_selector_hash=?9 AND t.grants_hash=?10 AND t.access='read_only' AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND t.deadline_ms>?11 AND b.deadline_ms>?11 AND (?12=0 OR (l.released_ms IS NULL AND l.expires_ms>?11 AND n.revoked_ms IS NULL AND n.paired_ms<=?11 AND n.expires_ms>?11 AND i.observed_ms<=?11 AND ?11-i.observed_ms<=p.max_age_ms AND i.revision_no=(SELECT max(q.revision_no) FROM node_inventory_revision q WHERE q.owner_id=i.owner_id AND q.node_id=i.node_id AND q.epoch=i.epoch))))")
         .bind(owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&f.workspace.workspace_id).bind(&f.workspace.head.id).bind(f.policy_hash.as_slice()).bind(f.spec_hash.as_slice()).bind(f.model_selector_hash.as_slice()).bind(f.grants_hash.as_slice()).bind(at).bind(if require_held{1_i64}else{0_i64}).fetch_one(&mut **tx).await?;
     if n != 1 {
         return Err(StoreError::DelegationTransition);
@@ -441,5 +441,43 @@ impl Instance {
             tokens: uint(tokens)?,
             text,
         })
+    }
+}
+
+/// Read-only durable observation of an existing local agent attempt.
+/// This is not a launch, peer authentication, credential grant or proof
+/// of physical effects. The principal must still observe those separately.
+impl Instance {
+    pub async fn running_agent_lease(&self,uid:u32,session:&SessionId,run:&RunId,
+        k:&DelegationAttemptKey,f:&DelegationFence,authenticated_spki:[u8;32],now:u64)
+        ->Result<(u64,u64)>{
+        if k.placement.remote||!valid_hash(&authenticated_spki)||k.lease.acquired_ms>now{
+            return Err(StoreError::DelegationTransition);
+        }
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if state!="running"||seq==0{return Err(StoreError::DelegationTransition);}
+        current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
+        // Confirm the same registered certificate and the narrowest live
+        // lease deadline; never treat inventory as an online heartbeat.
+        let deadline:Option<i64>=sqlx::query_scalar("SELECT min(l.expires_ms,n.expires_ms,t.deadline_ms,b.deadline_ms)
+            FROM delegated_attempt a JOIN delegated_task t USING(owner_id,run_id,task_id)
+            JOIN delegation_budget b USING(owner_id,run_id)
+            JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id
+            JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch
+            JOIN run_session rs ON rs.owner_id=a.owner_id AND rs.run_id=a.run_id
+            JOIN conversation_session cs ON cs.owner_id=rs.owner_id AND cs.session_id=rs.session_id
+            JOIN conversation c ON c.owner_id=cs.owner_id AND c.conversation_id=cs.conversation_id
+            WHERE a.owner_id=?1 AND a.run_id=?2 AND a.task_id=?3 AND a.attempt_id=?4 AND a.lease_id=?5
+            AND b.session_id=?6 AND rs.session_id=b.session_id AND cs.closed_ms IS NULL AND c.deleted_ms IS NULL
+            AND n.spki_hash=?7 AND n.revoked_ms IS NULL AND n.paired_ms<=?8 AND n.expires_ms>?8
+            AND l.released_ms IS NULL AND l.acquired_ms<=?8 AND l.expires_ms>?8")
+            .bind(&owner).bind(run.as_str()).bind(&k.task).bind(&k.attempt).bind(&k.lease.id)
+            .bind(session.as_str()).bind(authenticated_spki.as_slice()).bind(int(now)?)
+            .fetch_optional(&mut *tx).await?;
+        let deadline=uint(deadline.ok_or(StoreError::DelegationTransition)?)?;
+        if now>=deadline{return Err(StoreError::DelegationTransition);}
+        tx.commit().await?;Ok((seq,deadline))
     }
 }

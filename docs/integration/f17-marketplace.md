@@ -141,3 +141,7 @@ Added a concrete LocalHost adapter using the same scoped consent channel for F18
 ## Recover account metadata and reviewed catalog CAS
 
 The existing F01 restore now yields the exact latest sealed catalog revision alongside physically verified non-secret OAuth metadata. ProductCredentials restores the account from the actual current F18 slot, canonical manifest, independently reviewed issuer metadata and live read/network policy; unresolved calls block restoration. A new reviewed discovery can use the same seal/publish path with that exact revision and fresh incarnation, with all new tool exposures Off. No automatic replay, login or raw bearer read; the physical authorized rediscovery producer still needs connection. No builds/tests executed.
+
+## Existing F01 delegated execution fence
+
+F16 controlled dispatch explicitly permits model-only effects; it is not expanded into MCP authority. For an existing local read-only delegated agent, reuse F01's attempt_on/current_on, live workspace, gate, node epoch, actual registered certificate and held resource lease. Return the durable running event sequence and minimum task/budget/node/lease deadline; check again at F18 admission, live observation, terminal and egress. ProductCredentials wraps the actual ExecutionSource, requiring its job ID/fence to match the existing attempt ID/running sequence, not fabricating an online peer, physical proof or cost. Remote agents and scheduled model-only jobs are deliberately excluded. No new DB or scheduling subsystem. No tests/builds executed.

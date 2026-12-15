@@ -178,3 +178,6 @@ impl ProductCredentials{
         self.with_mounted_connector_service(scope,run,epoch,host,accounts,consume)
     }
 }
+
+mod delegation;
+pub use delegation::DelegatedExecutionSource;
