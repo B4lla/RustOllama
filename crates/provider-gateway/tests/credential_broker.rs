@@ -3560,6 +3560,81 @@ mod durable_vault_tests {
     }
 
     #[tokio::test]
+    async fn explicit_registered_stop_retains_shutdown_barrier_until_exact_recovery() {
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let (mut a, req) = connector_access();
+        a.job.deadline_ms = 20_000;
+        a.limits.effect_ms = 10_000;
+        let mut l = live(&a);
+        l.valid_until_ms = 20_000;
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        s.expires_ms = 20_000;
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        h.create(1, s, secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20_000).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let registry = shared.lock().await.stop_registry();
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let mut collector = managed(0, None);
+        collector.stop_sender = Some(sender);
+        let mut host = connector_host(&a, &req);
+        host.valid_until_ms = 20_000;
+        let run = c::host::ConnectorRun::start_registered(
+            shared.clone(), &HostClock(3), g, a.node, &l, &req, &host,
+            collector, registry.clone(),
+        ).await.unwrap();
+        {
+            let mut h = shared.lock().await;
+            assert!(h.reconciliation_required());
+            assert!(!h.shutdown_ready().await.unwrap());
+            assert!(h.request_registered_stop(4, &g, [74; 32]).await.is_err());
+            assert!(!*receiver.borrow());
+        }
+        run.request_stop(&HostClock(5)).await.unwrap();
+        assert!(*receiver.borrow());
+        drop(run);
+        let mut h = shared.lock().await;
+        h.set_available(7, false, false).await.unwrap();
+        let plan = h.plan_registered_recovery(8).await.unwrap();
+        h.reconcile(9, &g, ev("stopped"), true, true, true).await.unwrap();
+        assert!(!h.dispatch_held());
+        assert!(h.reconciliation_required());
+        assert!(!h.shutdown_ready().await.unwrap());
+        registry.clear_reconciled(&mut h, &g, plan.handle()).await.unwrap();
+        assert!(!h.reconciliation_required());
+        assert!(h.shutdown_ready().await.unwrap());
+    }
+
+    #[cfg(feature = "connector-https")]
+    #[tokio::test]
+    async fn concrete_https_target_mismatch_does_not_consume_grant() {
+        use c::{connector_https::{Target, HttpsSupervisor}, connector_adapter::ReadAction};
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let (a, req) = connector_access();
+        let l = live(&a);
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        h.create(1, s, secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let registry = shared.lock().await.stop_registry();
+        let target = Target::new(a.credential.account.clone(), ReadAction::VercelProject,
+            "team_fixture", "prj_fixture").unwrap();
+        assert!(!target.matches_live(&l));
+        assert!(HttpsSupervisor::start_registered(shared.clone(), &HostClock(3), g, a.node,
+            &l, &connector_host(&a, &req), target, registry).await.is_err());
+        let h = shared.lock().await;
+        assert!(!h.dispatch_held());
+        assert!(!h.reconciliation_required());
+    }
+
+    #[tokio::test]
     async fn managed_connector_collects_without_lock_and_finishes_exact_receipt() {
         let p = pool().await;
         let anchor = AnchorFixture::default();

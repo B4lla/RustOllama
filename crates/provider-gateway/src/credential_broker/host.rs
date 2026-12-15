@@ -130,6 +130,23 @@ impl<B: OsStore> Service<B> {
     pub fn dispatch_held(&self) -> bool {
         self.broker.dispatch_held()
     }
+
+    /// Shutdown/lease release must account for both journals and the
+    /// physical registry, including a registration retained after a
+    /// durable close. A poisoned registry is never considered idle.
+    pub fn reconciliation_required(&self) -> bool {
+        self.dispatch_held()
+            || self.vault.pending().is_some()
+            || !self.stop_registry.empty().unwrap_or(false)
+    }
+
+    /// Verify the suspended authority and both journals before releasing
+    /// the host lease. External cleanup must already be reconciled.
+    pub async fn shutdown_ready(&mut self) -> Result<bool, Error> {
+        self.verify().await?;
+        Ok(!self.available() && !self.reconciliation_required())
+    }
+
     pub fn revisions(&self) -> (u64, u64) {
         (self.broker.revision(), self.vault.revision())
     }
@@ -785,6 +802,25 @@ impl<B: OsStore> Service<B> {
         Ok(())
     }
 
+    /// Explicit cancellation for the exact registered execution.
+    /// The physical stop is latched before persisting Unknown. Caller
+    /// must keep the runtime/lease until independent cleanup evidence.
+    pub async fn request_registered_stop(
+        &mut self,
+        now: u64,
+        grant: &Grant,
+        handle: Hash,
+    ) -> Result<(), Error> {
+        self.verify().await?;
+        if !self.dispatch_held()
+            || !matches!(self.broker.phase(grant), Some(Phase::Dispatched | Phase::Unknown))
+        {
+            return Err(Error::Recovery);
+        }
+        self.stop_registry.request_exact_stop(grant, handle)?;
+        self.observe_registered_stop(now).await
+    }
+
     /// Obtain the exact stopped execution and both current journal
     /// revisions. The caller still owes trusted cleanup/cost evidence.
     pub async fn plan_registered_recovery(
@@ -991,6 +1027,14 @@ impl StopRegistry {
             Some(signal) if signal.grant == *grant => Ok(*signal.sender.borrow()),
             Some(_) => Err(Error::StopFailed),
         }
+    }
+
+    fn request_exact_stop(&self, grant: &Grant, handle: Hash) -> Result<(), Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        let signal = active.as_ref().filter(|s| s.matches(grant, handle))
+            .ok_or(Error::StopFailed)?;
+        signal.sender.send_replace(true);
+        Ok(())
     }
 
     fn stopped_identity(&self) -> Result<Option<(Grant, Hash)>, Error> {
@@ -1233,6 +1277,25 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
 
     pub fn deadline_ms(&self) -> u64 {
         self.ticket.deadline_ms()
+    }
+
+    /// Stop the registered physical effect and persist its interruption.
+    /// Does not collect, publish or clear the registration. The legacy
+    /// unregistered lab path cannot use this host cancellation API.
+    pub async fn request_stop(&self, clock: &impl Clock) -> Result<(), Error> {
+        if self.registry.is_none() {
+            return Err(Error::StopFailed);
+        }
+        self.stop.request();
+        let mut authority = self.service.lock().await;
+        let now = match clock.now_ms() {
+            Ok(now) => now,
+            Err(_) => {
+                authority.fail_closed();
+                return Err(Error::Clock);
+            }
+        };
+        authority.request_registered_stop(now, &self.dispatch.grant(), self.ticket.handle).await
     }
 
     /// Wait outside the authority lock. Cancellation of this wait leaves

@@ -112,6 +112,12 @@ impl Target {
         &self.request
     }
 
+    /// Reject mismatched targets before consuming a grant.
+    pub fn matches_live(&self, live: &super::Live) -> bool {
+        self.account == live.access.credential.account
+            && live.access.operation == super::Operation::Connector(self.request.operation())
+    }
+
     fn url(&self) -> Result<Url, Error> {
         let value = match self.request.action() {
             ReadAction::VercelProject => {
@@ -321,6 +327,9 @@ impl HttpsSupervisor {
         observation: &super::connector_adapter::HostObservation,
         target: Target,
     ) -> Result<host::ConnectorRun<B, Self>, host::Error> {
+        if !target.matches_live(live) {
+            return Err(host::Error::Authority(super::journal::JournalError::Broker(super::Error::Scope)));
+        }
         let request = target.request().clone();
         host::ConnectorRun::start(
             service,
@@ -346,6 +355,9 @@ impl HttpsSupervisor {
         target: Target,
         registry: host::StopRegistry,
     ) -> Result<host::ConnectorRun<B, Self>, host::Error> {
+        if !target.matches_live(live) {
+            return Err(host::Error::Authority(super::journal::JournalError::Broker(super::Error::Scope)));
+        }
         let request = target.request().clone();
         host::ConnectorRun::start_registered(
             service,

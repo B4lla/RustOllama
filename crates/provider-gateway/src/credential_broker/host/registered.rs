@@ -169,6 +169,15 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 
     pub fn deadline_ms(&self) -> u64 { self.ticket.deadline_ms() }
 
+    /// Explicit cancellation of this exact registered execution; leave
+    /// physical cleanup and collection outside the service mutex.
+    pub async fn request_stop(&self, clock: &impl Clock) -> Result<(), Error> {
+        self.stop.request();
+        let mut authority = self.service.lock().await;
+        let now = Self::sample(&mut authority, clock)?;
+        authority.request_registered_stop(now, &self.dispatch.grant(), self.ticket.handle).await
+    }
+
     pub async fn collect(&mut self) -> Result<(), Error> {
         if self.collection_failed || self.terminal.is_some() {
             return Err(Error::Recovery);
