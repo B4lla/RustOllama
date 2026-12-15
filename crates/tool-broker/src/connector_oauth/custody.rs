@@ -134,6 +134,21 @@ impl Book {
         t.bearer(live, resource, now)?;
         Ok(t)
     }
+    /// Fail closed for an exact account after a lost lifecycle receipt.
+    /// Never change a newer epoch or another account. The host retains
+    /// the pending journal for reconciliation; no automatic retry.
+    pub fn quarantine_account(&mut self,manager:&mut ConnectorManager,b:&Binding,
+        now:u64,host_authorized:bool)->Result<(),Error>{
+        self.manager(manager,b)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if self.slots.get(&key(b)).is_some_and(|s|&s.binding!=b){return Err(Error::Stale);}
+        if !self.slots.contains_key(&key(b))&&self.slots.len()>=MAX_ACCOUNTS{return Err(Error::Capacity);}
+        self.observe(now)?;
+        manager.disconnect(&key(b)).map_err(|_|Error::Denied)?;
+        self.slots.insert(key(b),Slot{binding:b.clone(),state:SlotState::Uncertain});
+        Ok(())
+    }
+
     /// Disable previous tools before any refresh. Old token is consumed;
     /// even an unsuccessful preparation cannot restore it.
     pub fn begin_refresh(&mut self, manager: &mut ConnectorManager, live: &Binding,
