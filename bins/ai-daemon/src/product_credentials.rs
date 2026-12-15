@@ -1076,7 +1076,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials current-accounts <dir> [<after-id>]\n  ai-daemon product-credentials claude-diagnostic <dir> <profile-id> (read-only, explicitly published sample)\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -1147,7 +1147,7 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args
         .get(1)
-        .is_some_and(|a| a == "status" || a == "accounts" || a == "current-accounts")
+        .is_some_and(|a| a == "status" || a == "accounts" || a == "current-accounts" || a=="claude-diagnostic")
     {
         return inventory_cli(args).await;
     }
@@ -1439,6 +1439,17 @@ async fn serve_inventory(
     result.and(stopped)
 }
 async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error> {
+    if let [_,cmd,dir,id]=args{
+        if cmd=="claude-diagnostic"{
+            let id=id.to_str().ok_or_else(cli_error)?;
+            let snapshot=linux::product_claude_diagnostic_request(Path::new(dir),id,1)
+                .await.map_err(|_|cli_error())?;
+            let report=snapshot.current(id).ok_or_else(cli_error)?;
+            println!("profile={} reported_login={} reported_plan={} identity_present={} expiry_present={} authorization=unverified",
+                report.profile_id.escape_default(),report.login,report.plan,report.identity_present,report.expiry_present);
+            return Ok(true);
+        }
+    }
     let (dir, operation, after_id, after_epoch) = match args {
         [_, cmd, dir] if cmd == "status" => (dir, wire::Operation::Status, String::new(), 0),
         [_, cmd, dir] if cmd == "accounts" => (dir, wire::Operation::Accounts, String::new(), 0),
