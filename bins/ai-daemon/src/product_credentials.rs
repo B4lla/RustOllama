@@ -1719,3 +1719,73 @@ impl ProductCredentials {
             tool_id,reviewed,actor_ref).await
     }
 }
+
+#[cfg(feature="linux-mcp-oauth")]
+impl ProductCredentials {
+    /// Seal an already independently reviewed discovery; never run discovery
+    /// on behalf of a model or automatically expose a tool. Same owner lease.
+    pub async fn seal_connector_discovery(&mut self,scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,key:&ai_persistence::ConnectorAccountKey,
+        record:&ai_tool_broker::connector_oauth::broker_record::Record,
+        environment:ai_persistence::ConnectorEnvironment,expected:u64,
+        target:&ai_tool_broker::mcp_discovery::Target,
+        discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::discovery::Discovery,
+        catalog:&ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+        policy:&ai_tool_broker::Policy,approval:ai_tool_broker::Approval,deadline:u64,
+        limits:ai_persistence::CasPhysicalLimits)->Result<ai_persistence::CatalogKey,Error>{
+        let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
+        let (db,broker)=self.ready_parts()?;
+        let now=SystemClock.now_ms().map_err(Error::Host)?;
+        if now>=deadline||deadline-now>60_000||deadline>approval.expires_ms()
+            ||deadline>record.expires_ms()||deadline>discovery.snapshot().expires_ms(){
+            return Err(Error::Denied);
+        }
+        let request=connector_discovery_review(scope,session,key,record,environment,expected,discovery,catalog,deadline);
+        ai_tool_broker::installation_journal::require_review(&request,policy,approval,now).map_err(|_|Error::Denied)?;
+        db.verify_live_tool_scope(uid,&record.binding().scope).await.map_err(Error::Store)?;
+        let b=record.binding();
+        let account=ai_provider_gateway::AccountKey{owner:b.scope.owner.clone(),
+            provider:ai_provider_gateway::ProviderId::parse(&b.connector).map_err(|_|Error::Denied)?,
+            account:ai_provider_gateway::AccountId::parse(&b.account).map_err(|_|Error::Denied)?};
+        let credential=broker.select_credential(now,&account,ai_provider_gateway::credential_vault::Purpose::Connector)
+            .await.map_err(Error::Host)?;
+        if credential.id!=record.locator()||credential.generation!=record.generation(){return Err(Error::Denied);}
+        let fresh=SystemClock.now_ms().map_err(Error::Host)?;
+        if fresh<now||fresh>=deadline{return Err(Error::Denied);}
+        let result=db.seal_brokered_mcp_catalog(uid,scope,session,key,record,environment,expected,target,discovery,catalog,
+            fresh,limits).await.map_err(Error::Store)?;
+        // Do not automatically replay an uncertain publication.
+        let after=SystemClock.now_ms().map_err(Error::Host)?;
+        if after<fresh||after>=deadline{return Err(Error::Denied);}
+        db.verify_live_tool_scope(uid,&b.scope).await.map_err(Error::Store)?;
+        Ok(result)
+    }
+}
+/// Non-secret review identity for the exact discovery publication. The
+/// provider response itself cannot mint this approval.
+#[cfg(feature="linux-mcp-oauth")]
+pub fn connector_discovery_review(scope:&ai_persistence::PreferenceScope,
+    session:&ai_domain::SessionId,key:&ai_persistence::ConnectorAccountKey,
+    record:&ai_tool_broker::connector_oauth::broker_record::Record,
+    environment:ai_persistence::ConnectorEnvironment,expected:u64,
+    discovery:&ai_tool_broker::connectors::invocation::dispatcher::mcp::discovery::Discovery,
+    catalog:&ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+    deadline:u64)->ai_tool_broker::Request{
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();h.update(b"rustollama.product.mcp.discovery-review.v1");
+    fn field(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_be_bytes());h.update(s.as_bytes());}
+    match scope{
+        ai_persistence::PreferenceScope::Global=>h.update([0]),
+        ai_persistence::PreferenceScope::Workspace(id)=>{h.update([1]);field(&mut h,id.as_str());},
+        ai_persistence::PreferenceScope::Project(id)=>{h.update([2]);field(&mut h,id.as_str());},
+        ai_persistence::PreferenceScope::Session(id)=>{h.update([3]);field(&mut h,id.as_str());},
+    }
+    for s in [session.as_str(),key.installation.as_str(),key.account.as_str()]{field(&mut h,s);}
+    h.update(key.epoch.to_be_bytes());h.update(expected.to_be_bytes());h.update(deadline.to_be_bytes());
+    h.update(record.fingerprint());h.update(discovery.reviewed_digest(catalog));
+    h.update(catalog.session().incarnation);
+    h.update([match environment{ai_persistence::ConnectorEnvironment::Development=>1,
+        ai_persistence::ConnectorEnvironment::Test=>2,ai_persistence::ConnectorEnvironment::Production=>3}]);
+    ai_tool_broker::Request{scope:record.binding().scope.clone(),action:ai_tool_broker::Action::Install,
+        fingerprint:h.finalize().into()}
+}

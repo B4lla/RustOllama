@@ -88,3 +88,7 @@ Opt-in daemon feature `linux-mcp-supervisor` registers the existing #13 concrete
 ## F18 OAuth record and canonical account binding
 
 Opt-in `linux-mcp-oauth`: ported #13 access-only sealed OAuth record, bounded zeroizing one-use staging, Book handoff/retirement and F18 registered OAuth custody. F01 publishes the non-secret metadata and exact account epoch atomically in existing CAS; restore requires fresh reviewed issuer metadata, exact scope/installation/account and physical bytes, followed by live binding reread. The OS vault remains F18; refresh tokens deliberately rejected. No default activation, remote login, SDK mount or test execution.
+
+## Reviewed discovery publication
+
+Ported #13 ReviewedCatalog and Discovery identity independently of transport. Existing stateless and legacy discovery snapshots retain their profile distinction. The physical input schema bytes and reviewed output disclosure policy are bound to one digest; F01 checks the exact account/manifest/credential metadata and publishes catalog, schemas, seal and initial Off exposures in one transaction. ProductCredentials uses the original lease, F18 current credential selection, independent expiring review and live scope. No automatic tool exposure, browser login, network call, or runtime mount. Next: connect the real OAuth account adoption and HTTPS/SSE producer, not a second SDK stack. No builds/tests run.

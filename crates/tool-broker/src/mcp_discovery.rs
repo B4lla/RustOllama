@@ -411,6 +411,7 @@ impl Session {
             observed: now,
             tools: self.tools,
             digest: h.finalize().into(),
+            stateless:true,
         })
     }
 }
@@ -420,6 +421,7 @@ pub struct Snapshot {
     observed: u64,
     tools: BTreeMap<String, Tool>,
     digest: Hash,
+    stateless:bool,
 }
 /// Explicit host-reviewed action, not server annotation. Only intersected
 /// upper grants are allowed. No automatic exposure, modes start Off.
@@ -430,6 +432,7 @@ pub struct ReviewedTool {
     pub action: Action,
 }
 impl Snapshot {
+    pub fn is_stateless(&self)->bool{self.stateless}
     pub fn digest(&self) -> Hash {
         self.digest
     }
@@ -616,5 +619,6 @@ pub(super) fn legacy_snapshot(
         observed,
         tools,
         digest: h.finalize().into(),
+        stateless:false,
     }
 }

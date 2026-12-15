@@ -4,6 +4,7 @@
 use super::{Invocation, Report, Transport, TransportError};
 pub use output::{FieldKind, FieldRule};
 mod output;
+pub mod discovery;
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
 use crate::{connectors::Binding, toolset::ToolKey};
 use ai_domain::EvidenceId;
@@ -266,5 +267,120 @@ impl<S: SdkSession> Transport for McpTransport<S> {
         if !self.closed {
             let _ = self.fail(fingerprint);
         }
+    }
+}
+
+pub struct ReviewedToolSpec {
+    pub name: String,
+    pub description: String,
+    pub action: crate::Action,
+    pub input_schema: String,
+    pub output_schema: Option<String>,
+    pub consumer_fields: Vec<FieldRule>,
+}
+
+/// One reviewed discovery snapshot tied to the exact negotiated session and
+/// manifest. Input schema bytes are shared with F10 without normalization.
+pub struct ReviewedCatalog {
+    session: Session,
+    transport_kind: crate::connectors::Transport,
+    descriptors: Vec<crate::toolset::ToolDescriptor>,
+    inputs: BTreeMap<ToolKey, String>,
+    tools: Vec<Tool>,
+}
+impl ReviewedCatalog {
+    pub fn new(session: Session, manifest: &crate::connectors::Manifest,
+        specs: Vec<ReviewedToolSpec>) -> Result<Self, Error> {
+        if session.incarnation == [0;32] || !valid_part(&session.protocol_revision)
+            || !valid_part(&manifest.connector) || !valid_part(&manifest.version)
+            || !valid_part(&session.binding.key.account)
+            || manifest.connector != session.binding.key.connector
+            || manifest.manifest_sha256 == [0;32]
+            || manifest.manifest_sha256 != session.binding.manifest_sha256
+            || session.binding.target_sha256 == [0;32] || session.binding.policy_revision == 0 {
+            return Err(Error::Invalid);
+        }
+        if specs.len() > MAX_TOOLS { return Err(Error::Limit); }
+        let mut descriptors = Vec::new();
+        let mut inputs = BTreeMap::new();
+        let mut tools = Vec::new();
+        let mut bytes = 0usize;
+        for spec in specs {
+            if !valid_part(&spec.name) || spec.description.trim().is_empty()
+                || spec.description.len() > 512 || spec.description.chars().any(char::is_control) {
+                return Err(Error::Invalid);
+            }
+            bytes = bytes.checked_add(spec.input_schema.len()).and_then(|n|
+                n.checked_add(spec.output_schema.as_ref().map_or(0, String::len)))
+                .ok_or(Error::Limit)?;
+            if bytes > 2 * 1024 * 1024 { return Err(Error::Limit); }
+            let input = crate::schema::Schema::parse(&spec.input_schema).map_err(|_| Error::Invalid)?;
+            let output = spec.output_schema.as_deref().map(crate::schema::Schema::parse)
+                .transpose().map_err(|_| Error::Invalid)?;
+            output::validate_fields(&spec.consumer_fields, output.is_some()).map_err(|_| Error::Invalid)?;
+            let key = ToolKey { connector: manifest.connector.clone(),
+                account: session.binding.key.account.clone(), name: spec.name,
+                version: manifest.version.clone() };
+            if inputs.insert(key.clone(), spec.input_schema).is_some() { return Err(Error::Invalid); }
+            let digest = input.sha256();
+            descriptors.push(crate::toolset::ToolDescriptor { key: key.clone(),
+                description: spec.description, schema_sha256: digest, action: spec.action });
+            tools.push(Tool { key, schema_sha256: digest, output_schema: spec.output_schema,
+                consumer_fields: spec.consumer_fields });
+        }
+        Ok(Self { session, transport_kind: manifest.transport, descriptors, inputs, tools })
+    }
+    /// Binds the exact locally reviewed output policy to the persisted
+    /// discovery, without persisting result data or the SDK session ID.
+    /// Deterministic across descriptor ordering and remounts.
+    pub fn review_digest(&self,discovery:[u8;32])->[u8;32]{
+        fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
+        let mut h=Sha256::new();
+        h.update(b"rustollama-mcp-reviewed-catalog-v1");h.update(discovery);
+        field(&mut h,self.session.protocol_revision.as_bytes());
+        let mut tools:Vec<_>=self.tools.iter().collect();
+        tools.sort_by(|a,b|a.key.cmp(&b.key));
+        h.update((tools.len() as u64).to_be_bytes());
+        for t in tools{
+            for s in [&t.key.connector,&t.key.account,&t.key.name,&t.key.version]{
+                field(&mut h,s.as_bytes());
+            }
+            h.update(t.schema_sha256);
+            // The descriptor and Tool are constructed in one private
+            // constructor; the descriptor's reviewed action is included.
+            if let Some(d)=self.descriptors.iter().find(|d|d.key==t.key){
+                field(&mut h,d.description.as_bytes());
+                h.update([match d.action{
+                    crate::Action::Read=>1,crate::Action::Write=>2,crate::Action::Execute=>3,
+                    crate::Action::Network=>4,crate::Action::Credential=>5,crate::Action::Delete=>6,
+                    crate::Action::GitMutation=>7,crate::Action::Install=>8,
+                }]);
+            }
+            match &t.output_schema{
+                Some(s)=>{h.update([1]);field(&mut h,s.as_bytes());}
+                None=>h.update([0]),
+            }
+            let mut fields:Vec<_>=t.consumer_fields.iter().collect();
+            fields.sort_by(|a,b|a.name.cmp(&b.name));
+            h.update((fields.len() as u64).to_be_bytes());
+            for rule in fields{
+                field(&mut h,rule.name.as_bytes());
+                match rule.kind{
+                    FieldKind::Bool=>h.update([1]),
+                    FieldKind::Integer{min,max}=>{h.update([2]);h.update(min.to_be_bytes());h.update(max.to_be_bytes());}
+                }
+            }
+        }
+        h.finalize().into()
+    }
+    pub fn session(&self) -> &Session { &self.session }
+    pub fn transport_kind(&self) -> crate::connectors::Transport { self.transport_kind }
+    pub fn descriptors(&self) -> &[crate::toolset::ToolDescriptor] { &self.descriptors }
+    /// Host must still filter grants and use a registry handle to expose bytes.
+    pub fn input_schema(&self, key: &ToolKey) -> Option<&str> {
+        self.inputs.get(key).map(String::as_str)
+    }
+    pub fn transport<S: SdkSession>(&self, sdk: S) -> Result<McpTransport<S>, Error> {
+        McpTransport::new(sdk, self.session.clone(), self.tools.clone())
     }
 }
