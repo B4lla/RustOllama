@@ -1010,7 +1010,7 @@ impl View{
         if p==Panel::Library&&!self.file_bindings.is_empty(){
             rows.push(format!("{}: {}",tr(l,"Explicit file mappings","Asociaciones explícitas de archivos"),self.file_bindings.len()));
             if let Some(binding)=self.file_binding(p){
-                rows.push(format!("{}: {} · {}",tr(l,"Open mapped files (read-only)","Abrir archivos asociados (solo lectura)"),binding.label(),crate::git_capture::escaped(binding.root.to_string_lossy().as_bytes(),256)));
+                rows.push(format!("{}: {} · {}",if binding.write_lab{tr(l,"Open mapped files (explicit write laboratory)","Abrir archivos asociados (laboratorio de escritura explícita)")}else{tr(l,"Open mapped files (read-only)","Abrir archivos asociados (solo lectura)")},binding.label(),crate::git_capture::escaped(binding.root.to_string_lossy().as_bytes(),256)));
             }
         }
         if p==Panel::Studio{
@@ -1407,7 +1407,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let w=WorkspaceId::parse("w").map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"test id"))?;
         let mut v=View::default();v.configure_db(config);
-        v.configure_files(vec![crate::db_review::FileBinding{workspace:w.clone(),project:None,root:dir.path().join("source"),control:dir.path().join("control")}]);
+        v.configure_files(vec![crate::db_review::FileBinding{workspace:w.clone(),project:None,root:dir.path().join("source"),control:dir.path().join("control"),write_lab:false}]);
         assert!(v.action(Panel::Library,Command::ActivateFiles).is_none());
         v.catalog=Some(R::WorkspaceCatalog{after:None});
         v.result=Some((Panel::Library,Ok(Review::Database(S::WorkspaceCatalog{after:None,records:vec![WorkspaceRecord{id:w.clone(),retired:true}]}))));
