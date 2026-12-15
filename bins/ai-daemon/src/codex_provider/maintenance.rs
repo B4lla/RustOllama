@@ -328,3 +328,29 @@ impl Endpoint {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn intent(revision:u64)->Intent {
+        Intent{session:SessionId::parse("session").unwrap(),run:RunId::parse("previous").unwrap(),
+            maintenance:RunId::parse("maintenance").unwrap(),revision,expires_ms:100}
+    }
+    #[test]
+    fn declining_old_review_preserves_replacement_intent(){
+        let old=intent(3);
+        let current=intent(5);
+        let mut endpoint=Endpoint{uid:1,plan:None,preview:CompactPreview{
+            account:"account".into(),session:"session".into(),model:"model".into(),
+            maintenance_run:"maintenance".into(),expires_ms:100,occupied_context_tokens:None,
+        },revision:5,last_now:10,pending:Some(current.clone())};
+        endpoint.reject(&old).unwrap();
+        assert!(endpoint.pending()==Some(&current));
+        assert_eq!(endpoint.high_water(),5);
+        endpoint.reject(&current).unwrap();
+        assert!(endpoint.pending().is_none());
+        assert_eq!(endpoint.high_water(),6);
+        endpoint.reject(&current).unwrap();
+        assert_eq!(endpoint.high_water(),6);
+    }
+}
