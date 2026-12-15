@@ -58,7 +58,7 @@ fn git_directory(root:&Path)->Result<PathBuf,Failure>{
     Ok(git)
 }
 #[cfg(all(target_os="linux",feature="offline-db"))]
-fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>{
+fn run_git(root:&Path,binary:&Path,args:&[&str],flag:&AtomicBool)->Result<Vec<u8>,Failure>{
     use std::{process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
     check_cancel(flag)?;
     if !valid_executable(binary){return Err(Failure::UnsafeFile);}
@@ -71,7 +71,8 @@ fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>
         .env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("LC_ALL","C")
         .args(["--no-pager","--no-optional-locks","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
             "-c","core.untrackedCache=false","-c","core.preloadIndex=false","-c","status.submoduleSummary=false",
-            "status","--porcelain=v2","--branch","-z","--untracked-files=all","--ignore-submodules=all"])
+            "-c","color.ui=false","-c","core.quotePath=true"])
+        .args(args)
         .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_|Failure::Worker)?;
     let result=(||{
         let stdout=child.stdout.take().ok_or(Failure::Worker)?;
@@ -99,14 +100,66 @@ fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>
                 if status.as_ref().is_some_and(|s|!s.success()){return Err(Failure::Repository);}
             }
             if status.is_some()&&bytes.is_some(){
-                let snapshot=parse(&bytes.take().ok_or(Failure::Io)?)?;
-                check_cancel(flag)?;return Ok(snapshot);
+                let raw=bytes.take().ok_or(Failure::Io)?;
+                check_cancel(flag)?;return Ok(raw);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     })();
     if result.is_err(){let _=child.kill();let _=child.wait();}
     result
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>{
+    parse(&run_git(root,binary,&["status","--porcelain=v2","--branch","-z","--untracked-files=all","--ignore-submodules=all"],flag)?)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub enum ProjectDiffKind{Staged,Unstaged}
+enum DiffReview{
+    Empty,
+    Parsed(crate::diff::Diff),
+    Escaped(Vec<String>),
+}
+impl DiffReview{
+    fn from_bytes(raw:Vec<u8>)->Result<Self,Failure>{
+        if raw.is_empty(){return Ok(Self::Empty);}
+        if raw.len()>MAX_BYTES{return Err(Failure::Limit);}
+        // Never render terminal, bidi or other control characters from a patch.
+        if let Ok(text)=std::str::from_utf8(&raw){
+            if !text.chars().any(|c| (c.is_control()&&!matches!(c,'\n'|'\t'))||
+                matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){
+                if let Ok(diff)=crate::diff::Diff::parse(text.to_owned()){return Ok(Self::Parsed(diff));}
+            }
+        }
+        // Bounded reversible ASCII chunks; no truncation and no extra
+        // interpretation of unsupported syntax, filenames or invalid UTF-8.
+        let rows=raw.chunks(96).map(|part|escaped(part,96)).collect();
+        Ok(Self::Escaped(rows))
+    }
+    fn page(&self,start:usize)->(Vec<Row>,bool){
+        match self{
+            Self::Empty=>(Vec::new(),false),
+            Self::Parsed(diff)=>diff.page(start).unwrap_or_default(),
+            Self::Escaped(rows)=>{
+                let end=start.saturating_add(crate::PAGE_SIZE).min(rows.len());
+                let page=rows.get(start..end).unwrap_or_default().iter().enumerate().map(|(i,text)|Row{
+                    index:start+i,text:format!("{:08x}  {}",(start+i)*96,text),
+                    action:None,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None,
+                }).collect();(page,end<rows.len())
+            }
+        }
+    }
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn read_project_diff(root:&Path,binary:&Path,kind:ProjectDiffKind,flag:&AtomicBool)->Result<DiffReview,Failure>{
+    // Entire repository, fixed options: no model- or status-derived pathspec,
+    // revision expression, external diff, textconv or submodule traversal.
+    let mut args=vec!["diff","--no-ext-diff","--no-textconv","--no-color","--no-renames",
+        "--ignore-submodules=all","--src-prefix=a/","--dst-prefix=b/","--unified=3"];
+    if kind==ProjectDiffKind::Staged{args.push("--cached");}
+    args.push("--");
+    let raw=run_git(root,binary,&args,flag)?;
+    check_cancel(flag)?;DiffReview::from_bytes(raw)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GitCaptureFilter { #[default] All, Staged, Unstaged, Conflict, Untracked, Ignored }
@@ -139,7 +192,7 @@ impl GitCaptureFilter {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize) }
+pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize), DiffStaged, DiffUnstaged, DiffBack, DiffPrevious, DiffNext }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled, Repository, Timeout }
 
@@ -252,16 +305,21 @@ fn read_capture(path: &Path, flag: &AtomicBool) -> Result<Snapshot, Failure> {
 pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicBool>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     live_binary:Option<PathBuf>,
+    diff_kind:Option<ProjectDiffKind>,
 }
-pub struct GitCaptureCompletion { revision: u64, result: Result<Snapshot, Failure> }
+enum GitResult{Status(Snapshot),Diff(ProjectDiffKind,DiffReview)}
+pub struct GitCaptureCompletion { revision: u64, result: Result<GitResult, Failure> }
 impl GitCaptureRequest {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn run(self) -> GitCaptureCompletion {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         if let Some(binary)=&self.live_binary{
-            return GitCaptureCompletion{revision:self.revision,result:read_live(&self.path,binary,&self.cancel)};
+            let result=if let Some(kind)=self.diff_kind{
+                read_project_diff(&self.path,binary,kind,&self.cancel).map(|d|GitResult::Diff(kind,d))
+            }else{read_live(&self.path,binary,&self.cancel).map(GitResult::Status)};
+            return GitCaptureCompletion{revision:self.revision,result};
         }
-        GitCaptureCompletion { revision: self.revision, result: read_capture(&self.path, &self.cancel) }
+        GitCaptureCompletion { revision: self.revision, result: read_capture(&self.path, &self.cancel).map(GitResult::Status) }
     }
 }
 
@@ -276,6 +334,9 @@ pub(crate) struct GitCapture {
     running: Option<(u64, Arc<AtomicBool>)>,
     failure: Option<Failure>,
     snapshot: Option<Snapshot>,
+    diff:Option<(ProjectDiffKind,DiffReview)>,
+    diff_loading:Option<ProjectDiffKind>,
+    diff_start:usize,
     counts: [usize; 6],
     indices: Vec<usize>,
     filter: GitCaptureFilter,
@@ -286,7 +347,7 @@ pub(crate) struct GitCapture {
 impl Default for GitCapture {
     fn default() -> Self {
         Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, active:false, revision:0, pending:None, running:None, failure:None,
-            snapshot:None, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
+            snapshot:None, diff:None,diff_loading:None,diff_start:0, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
             selected:None, view:Display::empty(Panel::Changes,0) }
     }
 }
@@ -321,7 +382,19 @@ impl GitCapture {
     fn can(&self, command: GitCaptureCommand) -> bool {
         use GitCaptureCommand::*;
         if self.path.is_none() || self.revision == u64::MAX { return false; }
+        if self.diff.is_some()||self.diff_loading.is_some(){
+            return match command{
+                Close=>self.active,
+                Cancel=>self.active&&self.busy()&&!self.cancelling(),
+                DiffBack=>self.active&&!self.busy(),
+                DiffPrevious=>self.active&&!self.busy()&&self.diff_start>0,
+                DiffNext=>self.active&&!self.busy()&&self.diff.as_ref().is_some_and(|(_,d)|d.page(self.diff_start).1),
+                _=>false,
+            };
+        }
         match command {
+            DiffStaged|DiffUnstaged=>self.active&&!self.busy()&&self.project_scope.is_some()&&self.snapshot.is_some(),
+            DiffBack|DiffPrevious|DiffNext=>false,
             Open => !self.active,
             Close => self.active,
             Load => self.active && !self.busy(),
@@ -349,7 +422,18 @@ impl GitCapture {
             spec("git-capture-load", if self.project_scope.is_some(){Text::GitProjectLoad}else{Text::GitCaptureLoad}, Load, false),
             spec("git-capture-cancel", Text::GitCaptureCancel, Cancel, false),
         ];
+        if self.diff.is_some()||self.diff_loading.is_some(){
+            controls.retain(|c|c.id!="git-capture-load");
+            controls.push(spec("git-diff-back",Text::GitProjectDiffBack,DiffBack,false));
+            controls.push(spec("git-diff-prev",Text::Previous,DiffPrevious,false));
+            controls.push(spec("git-diff-next",Text::Next,DiffNext,false));
+            return controls;
+        }
         if self.snapshot.is_some() {
+            if self.project_scope.is_some(){
+                controls.push(spec("git-diff-staged",Text::GitProjectDiffStaged,DiffStaged,false));
+                controls.push(spec("git-diff-unstaged",Text::GitProjectDiffUnstaged,DiffUnstaged,false));
+            }
             controls.extend(GitCaptureFilter::ALL.into_iter().map(|filter|
                 spec(filter.id(), filter.label(), Filter(filter), self.filter == filter)));
             controls.push(spec("git-capture-prev", Text::Previous, Previous, false));
@@ -358,6 +442,7 @@ impl GitCapture {
         controls
     }
     fn clear_snapshot(&mut self) {
+        self.diff=None;self.diff_loading=None;self.diff_start=0;
         self.snapshot = None; self.indices.clear(); self.counts = [0;6]; self.start = 0;
         self.filter = GitCaptureFilter::All; self.selected = None;
     }
@@ -393,8 +478,22 @@ impl GitCapture {
                 self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
                     #[cfg(all(target_os="linux",feature="offline-db"))]
                     live_binary:self.live_binary.clone(),
+                    diff_kind:None,
                 });
             }
+            DiffStaged|DiffUnstaged=>{
+                let Some(path)=self.path.clone()else{return false;};
+                let kind=if command==DiffStaged{ProjectDiffKind::Staged}else{ProjectDiffKind::Unstaged};
+                self.diff=None;self.diff_start=0;self.diff_loading=Some(kind);self.failure=None;
+                self.pending=Some(GitCaptureRequest{revision:self.revision,path,cancel:Arc::new(AtomicBool::new(false)),
+                    #[cfg(all(target_os="linux",feature="offline-db"))]
+                    live_binary:self.live_binary.clone(),
+                    diff_kind:Some(kind),
+                });
+            }
+            DiffBack=>{self.diff=None;self.diff_loading=None;self.diff_start=0;self.failure=None;},
+            DiffPrevious=>self.diff_start=self.diff_start.saturating_sub(crate::PAGE_SIZE),
+            DiffNext=>self.diff_start=self.diff_start.saturating_add(crate::PAGE_SIZE),
             Cancel => self.cancel(),
             Filter(filter) => { self.filter = filter; self.reindex(); }
             Previous => { self.start = self.start.saturating_sub(PAGE); self.selected = None; }
@@ -416,13 +515,24 @@ impl GitCapture {
         if *running != completion.revision { return false; }
         let cancelled = flag.load(Ordering::Acquire) || !self.active;
         self.running = None;
-        self.clear_snapshot();
+        let requested_diff=self.diff_loading.take();
         self.failure = None;
+        if let Some(kind)=requested_diff{
+            self.diff=None;self.diff_start=0;
+            if cancelled{self.clear_snapshot();if self.active{self.failure=Some(Failure::Cancelled);}}
+            else{match completion.result{
+                Ok(GitResult::Diff(observed,d)) if observed==kind=>self.diff=Some((kind,d)),
+                Ok(_)=>self.failure=Some(Failure::Invalid),
+                Err(f)=>self.failure=Some(f),
+            }}
+            let _=self.advance();self.rebuild(locale);return true;
+        }
+        self.clear_snapshot();
         if cancelled {
             if self.active { self.failure = Some(Failure::Cancelled); }
         } else {
             match completion.result {
-                Ok(snapshot) => {
+                Ok(GitResult::Status(snapshot)) => {
                     for entry in &snapshot.entries {
                         for filter in GitCaptureFilter::ALL {
                             if filter.matches(entry) { self.counts[filter.index()] += 1; }
@@ -431,6 +541,7 @@ impl GitCapture {
                     self.snapshot = Some(snapshot);
                     self.reindex();
                 }
+                Ok(GitResult::Diff(..))=>self.failure=Some(Failure::Invalid),
                 Err(failure) => self.failure = Some(failure),
             }
         }
@@ -449,6 +560,13 @@ impl GitCapture {
             if !view.loading {
                 view.error = self.failure.map(|e| failure_text(locale,e).into());
             }
+            if let Some((_,diff))=&self.diff{
+                let (rows,more)=diff.page(self.diff_start);
+                view=Display::empty(Panel::Changes,self.diff_start);
+                view.rows=Arc::new(rows);view.has_more=more;
+                self.view=view;return;
+            }
+            if self.diff_loading.is_some(){self.view=view;return;}
             if let Some(snapshot) = &self.snapshot {
                 let end = self.start.saturating_add(PAGE).min(self.indices.len());
                 let rows = self.indices.get(self.start..end).unwrap_or_default().iter().filter_map(|&index| {
@@ -480,6 +598,18 @@ impl GitCapture {
         }
         if let Some(failure) = self.failure {
             lines.push(failure_text(locale,failure).into());
+            return lines;
+        }
+        if let Some((kind,review))=&self.diff{
+            lines.push(match kind{ProjectDiffKind::Staged=>tr(locale,"Staged repository diff","Diff preparado del repositorio"),
+                ProjectDiffKind::Unstaged=>tr(locale,"Unstaged repository diff","Diff sin preparar del repositorio")}.into());
+            lines.push(match review{
+                DiffReview::Empty=>tr(locale,"No differences returned","No se encontraron diferencias").into(),
+                DiffReview::Parsed(d)=>format!("+{} / -{} · {} {}",d.summary.added,d.summary.removed,d.summary.hunks,tr(locale,"hunks","bloques")),
+                DiffReview::Escaped(_)=>tr(locale,"Unsupported patch syntax or bytes; complete escaped source","Sintaxis o bytes no admitidos; origen escapado completo").into(),
+            });
+            lines.push(tr(locale,"Read-only observation; untracked files and submodules omitted. Refresh status after changes.",
+                "Observación de solo lectura; omite archivos sin seguimiento y submódulos. Actualiza el estado después de cambios.").into());
             return lines;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -545,7 +675,7 @@ mod tests {
         assert!(apply(c,GitCaptureCommand::Open));
         assert!(apply(c,GitCaptureCommand::Load));
         let Some(request)=c.take() else { panic!("missing capture work"); };
-        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(snapshot)},Locale::En));
+        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(GitResult::Status(snapshot))},Locale::En));
     }
     #[test]
     fn escaped_bytes_never_render_controls_or_ambiguous_backslash() {
@@ -591,7 +721,7 @@ mod tests {
         c.leave(); assert!(request.cancel.load(Ordering::Acquire));
         assert!(apply(&mut c,GitCaptureCommand::Open));
         assert!(!apply(&mut c,GitCaptureCommand::Load));
-        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(parse(&raw(b"? late\0"))?)},Locale::En));
+        assert!(c.complete(GitCaptureCompletion{revision:request.revision,result:Ok(GitResult::Status(parse(&raw(b"? late\0"))?))},Locale::En));
         assert!(c.snapshot.is_none());
         assert!(!c.complete(GitCaptureCompletion{revision:request.revision,result:Err(Failure::Worker)},Locale::En));
         assert!(apply(&mut c,GitCaptureCommand::Load));
@@ -619,7 +749,7 @@ mod tests {
         assert!(old.cancel.load(Ordering::Acquire));assert!(c.snapshot.is_none());
         assert!(!c.apply(old_rev,GitCaptureCommand::Open,Locale::En));
         assert!(apply(&mut c,GitCaptureCommand::Open));assert!(!apply(&mut c,GitCaptureCommand::Load));
-        assert!(c.complete(GitCaptureCompletion{revision:old.revision,result:Ok(parse(&raw(b"? late\0"))?)},Locale::En));
+        assert!(c.complete(GitCaptureCompletion{revision:old.revision,result:Ok(GitResult::Status(parse(&raw(b"? late\0"))?))},Locale::En));
         assert!(c.snapshot.is_none());assert!(apply(&mut c,GitCaptureCommand::Load));
         let next=c.take().ok_or(Failure::Worker)?;assert_eq!(next.path,PathBuf::from("/second"));Ok(())
     }
@@ -636,6 +766,32 @@ mod tests {
         assert!(matches!(git_directory(&root),Err(Failure::Repository)));
         fs::remove_file(root.join(".git"))?;fs::create_dir(root.join(".git"))?;
         assert_eq!(git_directory(&root).ok(),Some(root.join(".git")));Ok(())
+    }
+    #[test]
+    fn diff_review_escapes_unsupported_bytes_and_pages_without_truncation()->Result<(),Failure>{
+        assert!(matches!(DiffReview::from_bytes(Vec::new())?,DiffReview::Empty));
+        let raw=vec![0xff;96*(crate::PAGE_SIZE+1)];
+        let review=DiffReview::from_bytes(raw)?;
+        assert!(matches!(&review,DiffReview::Escaped(rows) if rows.len()==crate::PAGE_SIZE+1));
+        assert!(review.page(0).1);assert_eq!(review.page(crate::PAGE_SIZE).0.len(),1);
+        assert!(review.page(0).0[0].text.contains("\\xff"));
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn mapped_diff_uses_explicit_kind_and_returns_to_status()->Result<(),Failure>{
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"));
+        c.map_project(PathBuf::from("/first"),"w/p".into());
+        inject(&mut c,parse(&raw(b"? old\0"))?);
+        assert!(apply(&mut c,GitCaptureCommand::DiffStaged));
+        let req=c.take().ok_or(Failure::Worker)?;
+        assert_eq!(req.diff_kind,Some(ProjectDiffKind::Staged));
+        assert!(!apply(&mut c,GitCaptureCommand::DiffUnstaged));
+        assert!(c.complete(GitCaptureCompletion{revision:req.revision,result:Ok(GitResult::Diff(ProjectDiffKind::Staged,DiffReview::Empty))},Locale::En));
+        assert!(c.snapshot.is_some());assert!(c.diff.is_some());
+        assert!(apply(&mut c,GitCaptureCommand::DiffBack));
+        assert!(c.diff.is_none());assert_eq!(c.display().rows.len(),1);
+        Ok(())
     }
     #[test]
     fn startup_configuration_is_passive_and_requires_final_pair() -> io::Result<()> {
