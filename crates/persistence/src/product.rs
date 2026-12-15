@@ -20,9 +20,17 @@ impl Instance {
     }
 
     pub async fn set_autostart_preference(&self, requested: bool) -> Result<()> {
+        let mut tx=self.pool.begin().await?;
+        // Never allow the obsolete singleton writer once any part of the
+        // owner-wide maintenance schema has been installed. A partial
+        // schema also fails closed; no implicit downgrade/migration.
+        let objects:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('owner_maintenance_settings','owner_maintenance_settings_insert_guard','owner_maintenance_settings_update_guard','owner_maintenance_settings_delete_guard')")
+            .fetch_one(&mut *tx).await?;
+        if objects!=0{return Err(StoreError::Integrity);}
         let result = sqlx::query("UPDATE product_preference SET autostart_requested=? WHERE singleton=1")
-            .bind(if requested { 1_i64 } else { 0_i64 }).execute(&self.pool).await?;
+            .bind(if requested { 1_i64 } else { 0_i64 }).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::Integrity); }
+        tx.commit().await?;
         Ok(())
     }
 }

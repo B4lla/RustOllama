@@ -53,6 +53,18 @@ pub struct Snapshot {
     pub revision: u64,
     pub preferences: Preferences,
 }
+/// Legacy value is observational only once owner settings are available.
+/// A missing owner row must be reviewed explicitly, never silently copied.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Status {
+    pub owner:Snapshot,
+    pub legacy_autostart_requested:bool,
+}
+impl Status{
+    pub fn migration_pending(self)->bool{
+        self.owner.revision==0&&self.legacy_autostart_requested
+    }
+}
 pub struct Review {
     uid: u32,
     owner: String,
@@ -99,6 +111,18 @@ async fn read(tx: &mut Transaction<'_, Sqlite>, owner: &str) -> Result<Snapshot>
     }
 }
 impl Instance {
+    pub async fn maintenance_settings_status(&self,uid:u32)->Result<Status>{
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid).await?;
+        let snapshot=read(&mut tx,&owner).await?;
+        let rows:Vec<(i64,i64)>=sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2")
+            .fetch_all(&mut *tx).await?;
+        let legacy_autostart_requested=match rows.as_slice(){
+            [(1,0)]=>false,[(1,1)]=>true,_=>return Err(Error::Invalid),
+        };
+        tx.commit().await?;
+        Ok(Status{owner:snapshot,legacy_autostart_requested})
+    }
     pub async fn maintenance_settings(&self, uid: u32) -> Result<Snapshot> {
         let mut tx = self.pool.begin().await?;
         let owner = owner(&mut tx, uid).await?;
@@ -142,8 +166,10 @@ impl Instance {
                 .execute(&mut *tx).await?.rows_affected()
         };
         if n != 1 { return Err(Error::Stale); }
+        let current=read(&mut tx,&owner).await?;
+        if current!=(Snapshot{revision,preferences:review.requested}){return Err(Error::Stale);}
         tx.commit().await?;
-        Ok(Snapshot { revision, preferences: review.requested })
+        Ok(current)
     }
 }
 
@@ -251,6 +277,27 @@ mod tests {
         assert!(matches!(db.apply_maintenance_settings(42, c, h, false).await, Err(Error::Denied)));
         assert!(matches!(db.maintenance_settings(43).await, Err(Error::Denied)));
         assert_eq!(db.maintenance_settings(42).await.unwrap().preferences, p);
+    }
+    #[tokio::test]
+    async fn legacy_writer_fenced_and_explicit_owner_choice_preserved(){
+        let d=dir();
+        let mut db=Instance::initialize(d.path()).await.unwrap();
+        db.bind_local_owner(42,&OwnerId::parse("alice").unwrap()).await.unwrap();
+        db.set_autostart_preference(true).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f17-maintenance-settings/schema.sql"))
+            .execute(&db.pool).await.unwrap();
+        let before=db.maintenance_settings_status(42).await.unwrap();
+        assert!(before.migration_pending());
+        assert!(db.set_autostart_preference(false).await.is_err());
+        let p=Preferences{autostart:false,tray:Some(true)};
+        let review=db.preview_maintenance_settings(42,0,p).await.unwrap();
+        let h=review.fingerprint();
+        db.apply_maintenance_settings(42,review,h,true).await.unwrap();
+        let after=db.maintenance_settings_status(42).await.unwrap();
+        assert_eq!(after.owner.preferences,p);
+        assert!(after.legacy_autostart_requested);
+        assert!(!after.migration_pending());
+        assert!(db.set_autostart_preference(true).await.is_err());
     }
     #[tokio::test]
     async fn sql_rejects_rewind_delete_and_noncanonical_values() {

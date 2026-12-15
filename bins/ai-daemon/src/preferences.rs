@@ -305,6 +305,7 @@ enum OperationalAction{
     Execution{scope:PreferenceScope,base:portable::execution::RuntimeProfile,margin:u32,
         budget:portable::execution::RunBudget,ceilings:portable::execution::Ceilings},
     Maintenance,
+    MaintenanceEdit{expected:u64,requested:ai_persistence::maintenance_settings::Preferences,confirmation:Option<[u8;32]>},
     Libraries,
 }
 fn number<T:std::str::FromStr+ToString>(raw:&OsString)->io::Result<T>{
@@ -341,7 +342,7 @@ async fn operational_command(args:&[OsString])->Result<bool,Box<dyn std::error::
     let [cmd,dir,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
     if !matches!(command,"lab-preview-setting"|"lab-apply-setting"|"lab-preview-execution-settings"|
-        "lab-show-maintenance-policy"|"lab-list-model-libraries"){return Ok(false);}
+        "lab-show-maintenance-policy"|"lab-preview-maintenance-settings"|"lab-apply-maintenance-settings"|"lab-list-model-libraries"){return Ok(false);}
     let action=match (command,rest){
         ("lab-preview-setting",[kind,id,key,value])|("lab-apply-setting",[kind,id,key,value,_])=>{
             let scope=scope(kind,id).map_err(|_|rejected())?;
@@ -353,6 +354,13 @@ async fn operational_command(args:&[OsString])->Result<bool,Box<dyn std::error::
         },
         ("lab-preview-execution-settings",a)=>execution_arguments(a)?,
         ("lab-show-maintenance-policy",[])=>OperationalAction::Maintenance,
+        ("lab-preview-maintenance-settings",[rev,autostart,tray])|
+        ("lab-apply-maintenance-settings",[rev,autostart,tray,_])=>{
+            let autostart=match autostart.to_str(){Some("on")=>true,Some("off")=>false,_=>return Err(rejected().into())};
+            let tray=match tray.to_str(){Some("on")=>Some(true),Some("off")=>Some(false),Some("unset")=>None,_=>return Err(rejected().into())};
+            OperationalAction::MaintenanceEdit{expected:revision(rev)?,requested:ai_persistence::maintenance_settings::Preferences{autostart,tray},
+                confirmation:rest.get(3).map(fingerprint).transpose()?}
+        },
         ("lab-list-model-libraries",[])=>OperationalAction::Libraries,
         _=>return Err(rejected().into()),
     };
@@ -385,12 +393,26 @@ async fn operational_command(args:&[OsString])->Result<bool,Box<dyn std::error::
             },
             OperationalAction::Maintenance=>{
                 use ai_persistence::maintenance_settings as m;
-                // Owner-authenticated schema gate before showing persisted
-                // preferences. No second autostart writer while legacy
-                // daemon preference and owner migration remain unresolved.
-                let s=db.maintenance_settings(uid).await.map_err(|_|rejected())?;
-                println!("revision={} requested={:?} policy={:?}",s.revision,s.preferences,m::POLICY);
+                let s=db.maintenance_settings_status(uid).await.map_err(|_|rejected())?;
+                println!("revision={} requested={:?} policy={:?} legacy_autostart_requested={} migration_pending={}",
+                    s.owner.revision,s.owner.preferences,m::POLICY,s.legacy_autostart_requested,s.migration_pending());
                 println!("service_activated=false backup_encryption_verified=false retention_executed=false");
+            },
+            OperationalAction::MaintenanceEdit{expected,requested,confirmation}=>{
+                let status=db.maintenance_settings_status(uid).await.map_err(|_|rejected())?;
+                let review=db.preview_maintenance_settings(uid,expected,requested).await.map_err(|_|rejected())?;
+                if let Some(h)=confirmation{
+                    let saved=db.apply_maintenance_settings(uid,review,h,true).await.map_err(|_|rejected())?;
+                    let observed=db.maintenance_settings_status(uid).await
+                        .map_err(|_|io::Error::other("maintenance preference may have been saved; inspect before retrying"))?;
+                    if observed.owner!=saved||observed.legacy_autostart_requested!=status.legacy_autostart_requested{
+                        return Err(io::Error::other("maintenance preference outcome uncertain; inspect before retrying"));
+                    }
+                    println!("saved=true revision={} requested={:?} service_activated=false tray_changed=false",saved.revision,saved.preferences);
+                }else{
+                    println!("saved=false fingerprint={} previous={:?} requested={:?} legacy_autostart_requested={} migration_pending={} service_activated=false",
+                        hex(review.fingerprint()),review.previous(),review.requested(),status.legacy_autostart_requested,status.migration_pending());
+                }
             },
             OperationalAction::Libraries=>{
                 for s in db.model_libraries(uid).await.map_err(|_|rejected())?{
