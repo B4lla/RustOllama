@@ -4161,7 +4161,7 @@ mod durable_vault_tests {
         use c::local_process::TreeReview;
         struct NeverVerify;
         impl PostconditionVerifier for NeverVerify {
-            async fn verify(&mut self, _: &Completed) -> Result<Postcondition, c::host::Error> {
+            async fn verify<'a>(&'a mut self, _: &'a Completed) -> Result<Postcondition, c::host::Error> {
                 panic!("unexpected physical collection")
             }
         }

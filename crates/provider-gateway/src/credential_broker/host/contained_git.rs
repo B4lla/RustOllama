@@ -184,13 +184,18 @@ pub struct ContainedGit<V> {
     completed: Option<Completed>,
     staging_root: Option<PathBuf>,
     observation_control: Option<Control>,
+    #[cfg(target_os = "linux")]
+    restart_slot: Option<staging::cleanup::restart::CustodySlot>,
     consumed: bool,
 }
 
 impl<V: PostconditionVerifier> ContainedGit<V> {
     pub fn new(target: Target, verifier: V) -> Self {
         Self { target: Some(target), verifier, task: None, identity: None,
-            completed: None, staging_root: None, observation_control: None, consumed: false }
+            completed: None, staging_root: None, observation_control: None,
+            #[cfg(target_os = "linux")]
+            restart_slot: None,
+            consumed: false }
     }
 
     /// Check target scope before the grant is redeemed. The generic
@@ -312,6 +317,16 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
     }
     fn stop_signal(&self) -> Result<StopSignal, Error> {
         self.task.as_ref().ok_or(Error::StopFailed)?.stop_signal()
+    }
+    fn release_after_close(&mut self,grant:&Grant,handle:Hash)->Result<(),Error>{
+        let identity=self.identity.as_ref().ok_or(Error::Recovery)?;
+        if identity.grant!=*grant || identity.handle!=handle {return Err(Error::Recovery);}
+        #[cfg(target_os = "linux")]
+        if let Some(slot)=&self.restart_slot {
+            slot.release_closed(grant,&identity.access)?;
+            self.restart_slot=None;
+        }
+        Ok(())
     }
 }
 

@@ -216,7 +216,10 @@ impl<B: BoundaryObserver> VaultGitSupervisor
         let cleanup = self.verifier.attestor.cleanup_ref();
         cleanup.https_preflight(grant,prepared.access(),*staging,&target.review.cwd)
             .map_err(|_| LaunchError::Unavailable)?;
-        super::restart::capture(&cleanup.lease).map(Some).map_err(|_| LaunchError::Unavailable)
+        let inventory=super::restart::capture(&cleanup.lease).map_err(|_|LaunchError::Unavailable)?;
+        self.restart_slot.as_ref().ok_or(LaunchError::Unavailable)?
+            .claim(grant,prepared.access(),&inventory).map_err(|_|LaunchError::Unavailable)?;
+        Ok(Some(inventory))
     }
 
     fn launch_with_secret(&mut self,grant:&Grant,prepared:&Prepared,secret:&[u8],
@@ -235,6 +238,11 @@ impl<B: BoundaryObserver> VaultGitSupervisor
         crate::credential_broker::host::contained_git::PostconditionVerifier::preflight(
             &self.verifier, prepared.access(), *staging, &root)
             .map_err(|_| LaunchError::Unavailable)?;
+        let inventory=super::restart::capture(&self.verifier.attestor.cleanup_ref().lease)
+            .map_err(|_|LaunchError::Unavailable)?;
+        self.restart_slot.as_ref().ok_or(LaunchError::Unavailable)?
+            .require_claimed(grant,prepared.access(),&inventory)
+            .map_err(|_|LaunchError::Unavailable)?;
         let provision = self.verifier.attestor.cleanup_mut()
             .provision(grant,prepared.access(),*staging,secret,&control);
         let mut scoped = match provision {
@@ -267,8 +275,9 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
     }
 
     pub async fn start_vault_read<S:OsStore>(
-        self, service:Arc<Mutex<Service<S>>>,clock:&impl Clock,grant:Grant,peer:Node,
+        mut self, service:Arc<Mutex<Service<S>>>,clock:&impl Clock,grant:Grant,peer:Node,
         live:&Live,repo:&Repository,request:&Request,host:&HostObservation,
+        custody:&super::restart::CustodySlot,
     )->Result<RegisteredRun<S,Self>,Error> {
         let op=request.operation(repo).map_err(|_|Error::Configuration)?;
         let target=self.target.as_ref().ok_or(Error::Configuration)?;
@@ -279,15 +288,10 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
             &target.access,target.staging,&target.review.cwd)?;
         self.verifier.attestor.cleanup_ref().https_preflight(&grant, &target.access,
             target.staging, &target.review.cwd)?;
-        // Reject shared/ancestor probe groups even when the caller
-        // chooses not to retain a restart guard.
-        let execution=crate::credential_broker::local_process::linux_tree::EmptyGroupWitness::pin(
-            &target.review.group).map_err(|_|Error::Configuration)?;
-        let probe=crate::credential_broker::local_process::linux_tree::EmptyGroupWitness::pin(
-            self.verifier.attestor.probe_group()?).map_err(|_|Error::Configuration)?;
-        if !execution.distinct(&probe).map_err(|_|Error::Configuration)? {
-            return Err(Error::Configuration);
-        }
+        // Retain original descriptors BEFORE redeem, outside the
+        // consuming launch future. A launch error cannot drop this slot.
+        custody.retain(self.retain_restart_custody(&grant)?)?;
+        self.restart_slot=Some(custody.clone());
         RegisteredRun::start_vault_git(service,clock,grant,peer,live,repo,request,host,self).await
     }
 }

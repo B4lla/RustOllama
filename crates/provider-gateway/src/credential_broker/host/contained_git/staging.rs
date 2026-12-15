@@ -334,7 +334,7 @@ impl<A: ReadAttestor> PostconditionVerifier for ReadVerifier<A> {
         self.attestor.preflight(access, staging, root)
     }
 
-    async fn verify(&mut self, completed: &Completed) -> Result<Postcondition, Error> {
+    async fn verify<'a>(&'a mut self, completed: &'a Completed) -> Result<Postcondition, Error> {
         let before = self.staging.observe(completed)?;
         let proof = self.attestor.attest(&before, completed).await?;
         if proof.witness != before || !proof.commit_and_graph_verified

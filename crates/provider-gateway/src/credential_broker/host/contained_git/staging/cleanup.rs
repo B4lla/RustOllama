@@ -256,6 +256,24 @@ impl Lease {
         self.check_root(deadline)
     }
 
+    // A restart-custody guard may still pin the original inode. Truncate
+    // only the registered credential after physical writers are stopped,
+    // not arbitrary files; unlink alone could leave readable bytes in
+    // a retained fd. This is not cryptographic erase.
+    fn truncate_credential(&self,kind:Artifact,pinned:&Pinned)->Result<(),Error>{
+        if kind!=Artifact::Credential{return Ok(());}
+        self.check_file(kind,pinned)?;
+        let output=fs::OpenOptions::new().write(true)
+            .open(self.root.join(kind.name())).map_err(|_|Error::Recovery)?;
+        let meta=output.metadata().map_err(|_|Error::Recovery)?;
+        if !same(&meta,&pinned.file.metadata().map_err(|_|Error::Recovery)?)
+            || !private_file(&meta,self.uid,self.mount.1)
+        {return Err(Error::Recovery);}
+        output.set_len(0).map_err(|_|Error::Recovery)?;
+        if output.metadata().map_err(|_|Error::Recovery)?.len()!=0{return Err(Error::Recovery);}
+        Ok(())
+    }
+
     /// Synchronous, bounded exact unlink. Never recursively delete, never
     /// replace content or delete an unknown/replaced inode. Partial failure
     /// latches uncertainty: only an explicit recovery review may resolve it.
@@ -269,6 +287,7 @@ impl Lease {
         for (&kind,pinned) in &self.files {
             self.check_root(deadline)?;
             self.check_file(kind,pinned)?;
+            self.truncate_credential(kind,pinned)?;
             fs::remove_file(self.root.join(kind.name())).map_err(|_| Error::Recovery)?;
             if !absent(&self.root.join(kind.name()))?
                 || pinned.file.metadata().map_err(|_| Error::Recovery)?.nlink() != 0
@@ -325,6 +344,7 @@ impl Lease {
             self.check_root(deadline)?;
             let pinned = self.files.get(&kind).ok_or(Error::Recovery)?;
             self.check_file(kind,pinned)?;
+            self.truncate_credential(kind,pinned)?;
             fs::remove_file(self.root.join(kind.name())).map_err(|_| Error::Recovery)?;
             if !absent(&self.root.join(kind.name()))?
                 || pinned.file.metadata().map_err(|_| Error::Recovery)?.nlink() != 0

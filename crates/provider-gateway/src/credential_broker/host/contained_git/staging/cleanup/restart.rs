@@ -108,6 +108,11 @@ impl Custody {
 
     fn check(&mut self,effect:&Effect,inventory:&LinuxGitInventory)->Result<(),Error>{
         if !self.exact(effect,inventory){return Err(Error::Recovery);}
+        self.check_physical(inventory)
+    }
+
+    fn check_physical(&mut self,inventory:&LinuxGitInventory)->Result<(),Error>{
+        if self.inventory != *inventory { return Err(Error::Recovery); }
         root_check(inventory,&self.directory,Instant::now()+BUDGET)?;
         self.execution.require_empty().map_err(|_|Error::Recovery)?;
         self.probe.require_empty().map_err(|_|Error::Recovery)?;
@@ -144,6 +149,119 @@ impl Custody {
     /// exclusivity, and copies/handles outside these retained fds.
     pub fn observer<'a,B: Boundary>(&'a mut self,boundary:&'a mut B)->RetainedObserver<'a,B>{
         RetainedObserver { custody:self,boundary }
+    }
+}
+
+/// Single principal-local custody slot. The daemon owns this handle
+/// independently of a replaceable service or RegisteredRun. Copies
+/// share the same slot; there is never a second admitted inventory.
+/// Dropping the last handle loses custody and requires fail-closed
+/// external recovery. No pathname-based reconstruction.
+#[derive(Clone,Default)]
+pub struct CustodySlot {
+    inner: std::sync::Arc<tokio::sync::Mutex<Option<Pending>>>,
+}
+struct Pending {
+    custody: Custody,
+    // Set before the inventory is handed to the authority journal.
+    // Once set, no unstarted discard is allowed, even if a CAS fails.
+    claimed: bool,
+}
+impl CustodySlot {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn occupied(&self) -> bool {
+        self.inner.try_lock().map(|slot|slot.is_some()).unwrap_or(true)
+    }
+
+    pub(super) fn retain(&self,custody:Custody)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        if slot.is_some(){return Err(Error::Recovery);}
+        *slot=Some(Pending{custody,claimed:false});
+        Ok(())
+    }
+
+    pub(super) fn claim(&self,grant:&Grant,access:&Access,inventory:&LinuxGitInventory)
+        ->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if pending.claimed || pending.custody.grant!=*grant
+            || pending.custody.access!=*access || pending.custody.inventory!=*inventory
+        {return Err(Error::Recovery);}
+        pending.custody.check_physical(inventory)?;
+        if pending.custody.credential.is_none() || pending.custody.marker.is_none(){
+            return Err(Error::Recovery);
+        }
+        pending.claimed=true;
+        Ok(())
+    }
+
+    pub(super) fn require_claimed(&self,grant:&Grant,access:&Access,inventory:&LinuxGitInventory)
+        ->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if !pending.claimed || pending.custody.grant!=*grant
+            || pending.custody.access!=*access || pending.custody.inventory!=*inventory
+        {return Err(Error::Recovery);}
+        pending.custody.check_physical(inventory)?;
+        if pending.custody.credential.is_none() || pending.custody.marker.is_none(){
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+
+    /// Only after the registered broker's terminal/reconciled CAS and
+    /// exact registry release. Check both groups and original fds again.
+    pub(in crate::credential_broker::host::contained_git) fn release_closed(
+        &self,grant:&Grant,access:&Access,
+    )->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if !pending.claimed || pending.custody.grant!=*grant || pending.custody.access!=*access {
+            return Err(Error::Recovery);
+        }
+        let inventory=pending.custody.inventory.clone();
+        pending.custody.check_physical(&inventory)?;
+        if pending.custody.credential.is_some() || pending.custody.marker.is_some()
+            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty()
+        {return Err(Error::Recovery);}
+        *slot=None;
+        Ok(())
+    }
+
+    /// Explicit local management escape hatch ONLY before the authority
+    /// has claimed an inventory. No credential could have been delivered
+    /// by this slot. Leave the two empty original files to the provisioner.
+    pub fn discard_unclaimed(&self,grant:&Grant)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if pending.claimed || pending.custody.grant!=*grant{return Err(Error::Recovery);}
+        let inventory=pending.custody.inventory.clone();
+        pending.custody.check_physical(&inventory)?;
+        for fd in [&pending.custody.credential,&pending.custody.marker] {
+            if fd.as_ref().ok_or(Error::Recovery)?.metadata()
+                .map_err(|_|Error::Recovery)?.len()!=0
+            {return Err(Error::Recovery);}
+        }
+        *slot=None;
+        Ok(())
+    }
+
+    /// Hold the single slot during the asynchronous recovery. Cancellation
+    /// or an error does not remove its original custody. The recovery
+    /// session owns the canonical F01 writer lease throughout this call.
+    pub(crate) async fn reconcile<B:crate::credential_vault::OsStore>(
+        &self,session:crate::credential_broker::recovery::Session<B>,now:u64,
+        approval:crate::credential_broker::recovery::Approval,boundary:&mut impl Boundary,
+    )->Result<crate::credential_broker::host::Service<B>,crate::credential_broker::recovery::Error>{
+        use crate::credential_broker::recovery::Error as RecoveryError;
+        let mut slot=self.inner.lock().await;
+        let pending=slot.as_mut().ok_or(RecoveryError::Mismatch)?;
+        if !pending.claimed{return Err(RecoveryError::Mismatch);}
+        let mut observer=pending.custody.observer(boundary);
+        let service=session.reconcile_git_inventory(now,approval,&mut observer).await?;
+        *slot=None;
+        Ok(service)
     }
 }
 
@@ -272,4 +390,20 @@ pub(crate) async fn clear(effect:&Effect,record:&LinuxGitInventory,observer:&mut
     if !matches(&after,effect,record){return Err(Error::Recovery);}
     if !snapshot(record,&dir,Instant::now()+BUDGET)?.is_empty(){return Err(Error::Recovery);}
     Ok(())
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    #[test]
+    fn slot_clones_share_the_same_exclusion_guard() {
+        let slot=CustodySlot::new();
+        let alias=slot.clone();
+        assert!(!slot.occupied());
+        let guard=slot.inner.try_lock();
+        assert!(guard.is_ok());
+        assert!(alias.occupied());
+        drop(guard);
+        assert!(!alias.occupied());
+    }
 }

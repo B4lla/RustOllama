@@ -139,6 +139,22 @@ impl<B:OsStore> Started<B> {
         }
     }
 
+    /// Daemon-facing single-slot recovery. Retain the slot on error or
+    /// cancellation; only a successfully reconciled suspended service
+    /// allows it to be reused. No release of the original writer lease
+    /// during the awaited recovery.
+    #[cfg(target_os="linux")]
+    pub async fn reconcile_git_slot(
+        self,clock:&impl host::Clock,approval:recovery::Approval,
+        slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        boundary:&mut impl host::contained_git::staging::cleanup::restart::Boundary,
+    )->Result<Self,Error>{
+        let Self::Recovery(session)=self else {return Err(Error::Invalid);};
+        let now=clock.now_ms().map_err(Error::Host)?;
+        let service=slot.reconcile(session,now,approval,boundary).await.map_err(Error::Recovery)?;
+        Ok(Self::Suspended(service))
+    }
+
     /// Compose retained Git custody with startup recovery; on success
     /// return the same leased store in a suspended service. This is not
     /// a way to recreate custody after the owning daemon has exited.

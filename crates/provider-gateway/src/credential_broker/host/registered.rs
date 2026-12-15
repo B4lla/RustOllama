@@ -14,6 +14,13 @@ pub trait RegisteredCollector {
     ) -> impl std::future::Future<Output = Result<supervised::Observation, Error>> + '_;
 
     fn stop_signal(&self) -> Result<StopSignal, Error>;
+
+    /// Called only after durable closure and exact stop-registry release.
+    /// No new effects or secret use. Supervisors without external custody
+    /// have nothing further to release. Error suppresses the receipt.
+    fn release_after_close(&mut self,_grant:&Grant,_handle:Hash)->Result<(),Error>{
+        Ok(())
+    }
 }
 
 /// Trusted physical recovery route for Git only. A successful return
@@ -279,6 +286,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         let now = Self::sample(&mut authority, clock)?;
         authority.reconcile_registered(now, plan, evidence, confirmed, true, false).await?;
         self.stop.disarm();
+        if let Err(error)=self.supervisor.release_after_close(&self.dispatch.grant(),self.ticket.handle){
+            authority.fail_closed();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -291,7 +302,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         live: &Live,
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
-        let Self { mut stop, service, dispatch, ticket, supervisor: _supervisor,
+        let Self { mut stop, service, dispatch, ticket, mut supervisor,
             terminal, collection_failed, registry } = self;
         let mut authority = service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
@@ -320,6 +331,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
             return Err(error);
         }
         stop.disarm();
+        if let Err(error)=supervisor.release_after_close(&grant,handle){
+            authority.fail_closed();
+            return Err(error);
+        }
         Ok(receipt)
     }
 }
