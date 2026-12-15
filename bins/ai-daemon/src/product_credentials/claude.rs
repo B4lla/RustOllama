@@ -8,6 +8,8 @@ use ai_persistence::ProviderAccountKey;
 use ai_provider_gateway::claude::manual::{
     authorization,config_review,
     linux_platform::AtomicLauncher,
+    journal::Journal,
+    native::{catalog::{self,Catalog,ExternalRecovery,ExternalReview,ProfileStatus},external},
     live_surface::{SessionClock,local_panel::Painter},
     dispatch::control::wire::worker::linux::broker::{NativeUi,Revocation},
 };
@@ -79,6 +81,22 @@ impl IdleAccountFailure{
     fn new(error:crate::claude_accounts::Error)->Self{Self{error,product_fault:None,suspension_fault:None}}
     fn review()->Self{Self::new(crate::claude_accounts::Error::Review)}
 }
+/// Result of an explicitly unmanaged foreground invocation. A successful
+/// direct exit is not login, authorization or process-tree release.
+#[derive(Debug)]
+pub struct ExternalClaudeEnd{
+    pub direct:Result<external::DirectExit,external::RunError>,
+    pub broker_fault:Option<Error>,
+    pub suspension_fault:Option<Error>,
+    pub inventory_fault:bool,
+}
+#[derive(Debug)]
+pub enum ExternalClaudeError{
+    Denied,
+    Product(Error),
+    Catalog(catalog::Error),
+    Run(external::RunError),
+}
 fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
     confirmed&&ended&&quiescent&&!blocked
 }
@@ -87,6 +105,111 @@ mod claude_service_error{
     pub type BrokerError=crate::claude_service::Error;
 }
 impl SharedProductCredentials{
+    async fn native_catalog_identity(&self)->Result<(u32,ai_domain::OwnerId,Journal),ExternalClaudeError>{
+        // Exclude retained managed owners and handoffs before acquiring
+        // the independent native journal. No second database or broker.
+        if std::sync::Arc::strong_count(&self.credentials)!=1{
+            return Err(ExternalClaudeError::Denied);
+        }
+        let uid=ai_ipc::linux::local_uid().map_err(|_|ExternalClaudeError::Denied)?;
+        let owner=self.instance.local_owner_id(uid).await
+            .map_err(|e|ExternalClaudeError::Product(Error::Store(e)))?
+            .ok_or(ExternalClaudeError::Denied)?;
+        let journal=Journal::open(self.instance.instance_directory())
+            .map_err(|_|ExternalClaudeError::Denied)?;
+        Ok((uid,owner,journal))
+    }
+    /// Read native profile metadata from the current product, not an
+    /// independently reopened SQLite database. Never claim authentication.
+    pub async fn native_claude_profiles(&mut self)->Result<Vec<ProfileStatus>,ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        Catalog::open(journal,owner).and_then(|catalog|catalog.status())
+            .map_err(ExternalClaudeError::Catalog)
+    }
+    /// Use the same reviewed external launcher as the offline CLI, with
+    /// the product's instance and credential owner retained. No managed
+    /// session is created, no automated login, no captured terminal data.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_external_claude(
+        &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
+        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,
+        inventory:Option<&CredentialInventory>,
+    )->Result<ExternalClaudeEnd,ExternalClaudeError>{
+        use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
+            .map_err(|_|ExternalClaudeError::Denied)?,account:AccountId::parse(account)
+            .map_err(|_|ExternalClaudeError::Denied)?};
+        let workspace=ai_ipc::linux::checked_directory(workspace)
+            .map_err(|_|ExternalClaudeError::Denied)?;
+        let catalog=Catalog::open(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        let prepared=external::PreparedRun::new(catalog,key,executable,&workspace,mode)
+            .map_err(ExternalClaudeError::Run)?;
+        if prepared.sha256_hex()!=confirmed_hash{return Err(ExternalClaudeError::Denied);}
+        let description=format!("Run unmanaged official Claude CLI: {:?}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
+            mode,account.escape_default(),executable,workspace,confirmed_hash);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{
+            return Err(ExternalClaudeError::Denied);
+        }
+        self.maintain_once().await.map_err(ExternalClaudeError::Product)?;
+        let mut run=prepared.start(confirmed_hash).map_err(ExternalClaudeError::Run)?;
+        let mut broker_fault=None;
+        let mut suspension_fault=None;
+        let mut inventory_fault=false;
+        let mut ticks=tokio::time::interval(std::time::Duration::from_millis(100));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_maintenance=tokio::time::Instant::now();
+        let direct=loop{
+            match run.try_wait(){
+                Ok(Some(exit))=>break Ok(exit),
+                Err(e)=>break Err(e),
+                Ok(None)=>{}
+            }
+            if broker_fault.is_none()&&tokio::time::Instant::now()>=next_maintenance{
+                next_maintenance=tokio::time::Instant::now()+std::time::Duration::from_secs(1);
+                if let Err(e)=self.maintain_once().await{
+                    broker_fault=Some(e);
+                    suspension_fault=self.suspend().await.err();
+                }
+            }
+            if let Some(inventory)=inventory{
+                if inventory.serve_shared_once(self).await.is_err(){inventory_fault=true;}
+            }
+            ticks.tick().await;
+        };
+        // Keep the durable fence on all outcomes, including cancellation.
+        // No release or local F01 mutation is inferred from direct exit.
+        drop(run);
+        if broker_fault.is_none(){
+            if let Err(e)=self.maintain_once().await{
+                broker_fault=Some(e);suspension_fault=self.suspend().await.err();
+            }
+        }
+        Ok(ExternalClaudeEnd{direct,broker_fault,suspension_fault,inventory_fault})
+    }
+    /// Inspect the exact existing external fence after the child returns
+    /// or the product restarts. A token is not physical release evidence.
+    pub async fn review_external_claude(&mut self)->Result<ExternalReview,ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        Ok(recovery.review().clone())
+    }
+    /// Explicit operator reconciliation only. Keep the same journal
+    /// lease during confirmation and recheck the exact reviewed token.
+    pub async fn release_external_claude(&mut self,review:&ExternalReview,terminal:&mut Terminal)
+        ->Result<(),ExternalClaudeError>{
+        let (_,owner,journal)=self.native_catalog_identity().await?;
+        let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
+        if recovery.review()!=review{return Err(ExternalClaudeError::Denied);}
+        let description="Release unmanaged Claude fence only after independently checking that all Claude processes and background sessions have exited. This is operator confirmation, not physical proof.";
+        if !terminal.challenge(description,std::time::Duration::from_secs(20)).await
+            .map_err(|_|ExternalClaudeError::Denied)?{
+            return Err(ExternalClaudeError::Denied);
+        }
+        let _catalog=recovery.release(&review.token).map_err(ExternalClaudeError::Catalog)?;
+        Ok(())
+    }
     /// Same owner, same registered account and canonical session. A bind
     /// failure retains the original owner/revocation pair for cleanup.
     #[allow(clippy::too_many_arguments)]
