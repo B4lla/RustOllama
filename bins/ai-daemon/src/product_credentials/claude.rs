@@ -265,6 +265,21 @@ pub(super) async fn native_profile_page(db:&ai_persistence::Instance,uid:u32,aft
     }
     Ok((rows,more))
 }
+/// Page the native catalogue while the already reviewed external fence
+/// is retained. No second journal and no admission implied by path checks.
+fn fenced_native_profile_page(recovery:&ExternalRecovery,after:&str)
+    ->Result<(Vec<ai_ipc::product_credentials::ClaudeProfile>,bool),ExternalClaudeError>{
+    use ai_ipc::product_credentials as wire;
+    let mut rows=recovery.profile_status().map_err(ExternalClaudeError::Catalog)?
+        .into_iter().filter(|(row,_)|row.account.account.as_str()>after).collect::<Vec<_>>();
+    rows.sort_by(|(a,_),(b,_)|a.account.account.as_str().cmp(b.account.account.as_str()));
+    let more=rows.len()>wire::PAGE_LIMIT as usize;
+    let page=rows.into_iter().take(wire::PAGE_LIMIT as usize).map(|(row,private_paths_ready)|wire::ClaudeProfile{
+        profile_id:row.account.account.as_str().into(),paths_available:row.paths_available,private_paths_ready,
+    }).collect();
+    recovery.revalidate().map_err(ExternalClaudeError::Catalog)?;
+    Ok((page,more))
+}
 fn switch_release_allowed(confirmed:bool,ended:bool,quiescent:bool,blocked:bool)->bool{
     confirmed&&ended&&quiescent&&!blocked
 }
@@ -454,7 +469,18 @@ impl SharedProductCredentials{
             let diagnostic=&diagnostic;
             let recovery=&recovery;
             let served=inventory.serve_with(move |uid,request|async move{
-                if wire::validate_request(&request).ok()!=Some(wire::Operation::ClaudeDiagnostic){
+                let operation=wire::validate_request(&request).ok();
+                if operation==Some(wire::Operation::ClaudeProfiles){
+                    let mut reply=wire::Reply{version:wire::VERSION,sequence:request.sequence,
+                        state:wire::State::Unavailable as i32,..Default::default()};
+                    if ai_ipc::linux::local_uid().ok()!=Some(uid){return reply;}
+                    if let Ok((rows,more))=fenced_native_profile_page(recovery,&request.after_id){
+                        reply.claude_profiles=rows;reply.more=more;
+                        reply.state=wire::State::Suspended as i32;
+                    }
+                    return reply;
+                }
+                if operation!=Some(wire::Operation::ClaudeDiagnostic){
                     return super::inventory_reply(instance,super::Summary{recovery_required:false,
                         available:false,dispatch_held:Some(false)},uid,request).await;
                 }
