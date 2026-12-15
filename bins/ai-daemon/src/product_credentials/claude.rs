@@ -91,9 +91,14 @@ impl ProductCredentials{
         }
     }
 }
-pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>,terminal:&mut Terminal)
+pub(super) async fn run_native_cli(mut owner:ProductCredentials,action:NativeCli<'_>,terminal:&mut Terminal)
     ->Result<(),std::io::Error>{
     let denied=||std::io::Error::other("Claude native product operation refused; inspect any retained external fence before retrying");
+    // Match #30: review the suspended owner and maintain its durable
+    // broker before transferring it into the native maintenance scope.
+    let summary=owner.summary();
+    if summary.recovery_required||summary.available||summary.dispatch_held!=Some(false){return Err(denied());}
+    owner.maintain_once().await.map_err(|_|denied())?;
     let mut owner=owner.into_shared_native_maintenance().map_err(|_|denied())?;
     let result=async{
     match action{
