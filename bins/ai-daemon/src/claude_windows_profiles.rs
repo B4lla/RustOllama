@@ -5,7 +5,7 @@ use ai_provider_gateway::{AccountId,claude::manual::native::{
     catalog::windows::{WindowsCatalog,WindowsRecovery,MaintenanceRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root},desktop::{REPORT_FLAG,diagnostic_exit}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-init <existing-private-parent> <new-name> --confirm-new-store (normal-user console)\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-fence-resume-provision <dir> --confirm-maintenance (intact Provisioning only)\n  ai-daemon lab-claude-win-staging-review <dir>\n  ai-daemon lab-claude-win-staging-discard <dir> <review-token> --confirm-maintenance\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Init exclusively creates a new private root and initializes SQLite as the normal user. It never adopts an existing directory. Create/remove/fence-init require that protected local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-init <existing-private-parent> <new-name> --confirm-new-store (normal-user console)\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir> (fixed Pending, native lease only)\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-fence-resume-provision <dir> --confirm-maintenance (intact Provisioning only)\n  ai-daemon lab-claude-win-staging-review <dir>\n  ai-daemon lab-claude-win-staging-discard <dir> <review-token> --confirm-maintenance\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|diagnostic|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Init exclusively creates a new private root and initializes SQLite as the normal user. It never adopts an existing directory. Create/remove/fence-init require that protected local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -92,12 +92,6 @@ fn local_console()->bool{
     io::stdin().is_terminal()&&io::stdout().is_terminal()&&io::stderr().is_terminal()
 }
 fn apply(root:&Path,access:LocalAccess,op:Operation,_raw:Option<&[u8]>)->Result<(),io::Error>{
-    if matches!(&op,Operation::FenceReview){
-        let recovery=WindowsRecovery::inspect(root,access).map_err(error)?;
-        println!("external_fence=true process_tree_release=unverified review_token={}",recovery.review().token);
-        println!("No release performed. Independent proof that all processes have ended is required.");
-        return Ok(());
-    }
     let op=match op{
         Operation::ResumeProvision=>{
             MaintenanceRecovery::resume_provisioning(root,access).map_err(error)?;
@@ -114,12 +108,6 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,_raw:Option<&[u8]>)->Result<
         Operation::StagingDiscard(token)=>{
             MaintenanceRecovery::discard_staging(root,access,&token).map_err(error)?;
             println!("staging_discarded=true committed_preserved=true");
-            return Ok(());
-        }
-        Operation::FenceRecover(token)=>{
-            WindowsRecovery::inspect(root,access).map_err(error)?
-                .recover_after_restart(&token).map_err(error)?;
-            println!("fixed_fence_recovered=true state=idle prior_boot=true");
             return Ok(());
         }
         op=>op,
@@ -225,6 +213,25 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
     if (maintenance||foreground||matches!(&op,Operation::Preview{..}|Operation::FenceReview|Operation::StagingReview))&&!local_console(){
         return Err(error("local interactive console required").into());
     }
+    // Fixed-session review and restart reconciliation use the existing
+    // native lease. They cannot remove legacy markers or edit profiles.
+    let op=match op{
+        Operation::FenceReview=>{
+            let recovery=WindowsRecovery::inspect_fixed_native(&root,false).map_err(error)?;
+            println!("external_fence=true process_tree_release=unverified review_token={}",recovery.review().token);
+            println!("No release performed. Independent proof of a restart is required.");
+            io::stdout().flush()?;
+            return Ok(Some(0));
+        }
+        Operation::FenceRecover(token)=>{
+            WindowsRecovery::inspect_fixed_native(&root,true).map_err(error)?
+                .recover_after_restart(&token).map_err(error)?;
+            println!("fixed_fence_recovered=true state=idle prior_boot=true");
+            io::stdout().flush()?;
+            return Ok(Some(0));
+        }
+        other=>other,
+    };
     // These operations neither query nor mutate the product database.
     // The existing native lock remains exclusive even while serve owns
     // SQLite. No silent fallback when either catalog/marker is uncertain.
@@ -237,9 +244,8 @@ pub(super) async fn run(args:&[OsString])->Result<Option<u8>,Box<dyn std::error:
         return Ok(Some(exit.unwrap_or(0)));
     }
     // Probe the actual volume barrier before opening or modifying the
-    // catalog. Maintenance and crash recovery still require both leases.
+    // catalog. Directory-changing maintenance still requires both leases.
     let access=if maintenance{LocalAccess::maintenance(&root)}
-        else if foreground{LocalAccess::foreground(&root)}
         else{LocalAccess::inspect(&root)}.map_err(error)?;
     let owner=access.owner_id().clone();
     let mut access=access;

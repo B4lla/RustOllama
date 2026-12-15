@@ -2,7 +2,7 @@
 //! Call from a dedicated local worker, not UI rendering, remote RPC,
 //! tools, model dispatch or background scheduling.
 use ai_provider_gateway::{AccountId,claude::manual::native::catalog::{
-    Error as CatalogError,windows::{LocalCatalog,Runtime,local_access::system_root},
+    Error as CatalogError,windows::{LocalCatalog,WindowsRecovery,Runtime,local_access::system_root},
 }};
 pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
     Mode,desktop::{ConsoleRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
@@ -48,6 +48,13 @@ impl Panel{
             }).collect();
             Ok(Inventory{profiles,fixed_fence_ready:catalog.fixed_fence_ready()?})
         })
+    }
+    /// Read-only recovery review for a blocked fixed session, even while
+    /// product serve runs. No launch, release, or restart eligibility
+    /// claim. The actual recovery still requires local console consent.
+    pub async fn recovery_review(&self)->Result<String,Error>{
+        let recovery=WindowsRecovery::inspect_fixed_native(&self.root,false)?;
+        Ok(recovery.review().token.clone())
     }
     /// Explicit local import of an official diagnostic, not terminal
     /// scraping or a credential query. Caller owns the raw buffer and

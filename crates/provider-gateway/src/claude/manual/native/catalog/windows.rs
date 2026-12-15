@@ -819,23 +819,28 @@ impl MaintenanceRecovery{
 }
 
 /// Separate recovery owner, never clears a marker on normal child exit.
-pub struct WindowsRecovery<A:Access>{journal:Journal,owner:OwnerId,access:A,review:ExternalReview}
+pub struct WindowsRecovery<A:Access>{journal:Journal,owner:OwnerId,access:A,review:ExternalReview,native_only:bool}
 impl<A:Access> WindowsRecovery<A>{
-    pub fn inspect(root:&Path,mut access:A)->Result<Self,Error>{
+    pub fn inspect(root:&Path,access:A)->Result<Self,Error>{
+        Self::inspect_scope(root,access,false)
+    }
+    fn inspect_scope(root:&Path,mut access:A,native_only:bool)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let owner=access.owner()?;
-        store(&mut access,&root,&owner)?;
+        store_scoped(&mut access,&root,&owner,native_only)?;
         #[cfg(feature="claude-windows-acl-lab")]
         let journal=Journal::open_existing(&root).map_err(|_|Error::Busy)?;
         #[cfg(not(feature="claude-windows-acl-lab"))]
         let journal=Journal::open(&root).map_err(|_|Error::Busy)?;
+        if native_only&&(checked_file(&root,&root.join(EXTERNAL))?||
+            super::fixed_fence::pending_bytes(&root)?.is_none()){return Err(Error::Uncertain);}
         let review=external_review(&journal,&owner)?;
-        store(&mut access,&root,&owner)?;
-        Ok(Self{journal,owner,access,review})
+        store_scoped(&mut access,&root,&owner,native_only)?;
+        Ok(Self{journal,owner,access,review,native_only})
     }
     pub fn review(&self)->&ExternalReview{&self.review}
     pub fn release(mut self,confirmed:&str)->Result<WindowsCatalog<A>,Error>{
-        if confirmed!=self.review.token{return Err(Error::Identity);}
+        if self.native_only||confirmed!=self.review.token{return Err(Error::Identity);}
         let root=self.journal.root();
         // This legacy release API cannot clear a stable-file Pending record.
         // Crash recovery requires independent native reconciliation.
@@ -867,25 +872,33 @@ impl<A:Access> WindowsRecovery<A>{
 
 #[cfg(feature="claude-windows-local-access-lab")]
 impl WindowsRecovery<local_access::LocalAccess>{
+    /// Native-only review of the existing fixed Pending record. May run
+    /// alongside product serve; does not open SQLite or authorize release.
+    /// No legacy marker, managed reservation, corrupt record or staging.
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub fn inspect_fixed_native(root:&Path,foreground:bool)->Result<Self,Error>{
+        let access=local_access::LocalAccess::native_inspect(root,foreground)?;
+        Self::inspect_scope(root,access,true)
+    }
     /// Only a new-format fixed Pending record with demonstrably lower OS
     /// uptime on the same local installation can be recovered.
     pub fn recover_after_restart(mut self,confirmed:&str)->Result<(),Error>{
         if confirmed!=self.review.token{return Err(Error::Identity);}
         let root=self.journal.root().to_owned();
-        store(&mut self.access,&root,&self.owner)?;
+        store_scoped(&mut self.access,&root,&self.owner,self.native_only)?;
         if checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
         let (binding,uptime)=self.access.restart_sample()?;
         let mut guard=super::fixed_fence::Guard::open_recovery(&root,binding,uptime)?;
         if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
         self.access.confirm_restart(&self.review)?;
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
-        store(&mut self.access,&root,&self.owner)?;
+        store_scoped(&mut self.access,&root,&self.owner,self.native_only)?;
         if external_review(&self.journal,&self.owner)?!=self.review||
             checked_file(&root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
         let (fresh_binding,fresh_uptime)=self.access.restart_sample()?;
         if fresh_binding!=binding||fresh_uptime<uptime{return Err(Error::Uncertain);}
         guard.finish_recovery(fresh_binding,fresh_uptime)?;
-        store(&mut self.access,&root,&self.owner)?;
+        store_scoped(&mut self.access,&root,&self.owner,self.native_only)?;
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         drop(guard);
         Catalog::open(self.journal,self.owner)?;
