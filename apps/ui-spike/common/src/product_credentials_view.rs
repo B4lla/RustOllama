@@ -35,6 +35,33 @@ pub(crate) fn run(dir:&Path,request:Request,cancel:&AtomicBool)->Result<Reply,Fa
     if reply.state==State::Unavailable as i32{return Err(Failure::Invalid);}
     Ok(reply)
 }
+/// Native catalogue pages are independent of canonical account epochs.
+pub(crate) fn read_claude_profiles(dir:&Path,after:&str,sequence:u64,cancel:&AtomicBool)
+    ->Result<wire::ClaudeProfilePage,Failure>{
+    catalog_capture::check(cancel)?;
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+    let page=rt.block_on(ai_ipc::linux::product_claude_profiles_request(dir,after,sequence))
+        .map_err(|_|Failure::Io)?;
+    catalog_capture::check(cancel)?;
+    Ok(page)
+}
+pub(crate) fn claude_profile_lines(page:&wire::ClaudeProfilePage,selected:Option<usize>,l:Locale)->Vec<String>{
+    let mut rows=vec![tr(l,"Native Claude profiles (separate from registered accounts)",
+        "Perfiles nativos de Claude (separados de las cuentas registradas)").into()];
+    for (i,p) in page.profiles().iter().enumerate(){
+        let status=if !p.paths_available{tr(l,"Paths unavailable","Rutas no disponibles")}
+            else if !p.private_paths_ready{tr(l,"Private paths not verified","Rutas privadas sin verificar")}
+            else{tr(l,"Private path checks passed","Comprobación de rutas privadas superada")};
+        let prefix=if selected==Some(i){"• "}else{""};
+        rows.push(format!("{prefix}{} · {status}",p.profile_id));
+    }
+    if page.profiles().is_empty(){rows.push(tr(l,"No profiles on this page","No hay perfiles en esta página").into());}
+    if page.next_after().is_some(){rows.push(tr(l,"More native profiles available; Next loads a live page.",
+        "Hay más perfiles nativos; Siguiente consulta otra página.").into());}
+    rows.push(tr(l,"A profile is not a login, registered account, isolation or launch permission. Read returns to registered accounts.",
+        "Un perfil no acredita login, cuenta registrada, aislamiento ni permiso de lanzamiento. Leer vuelve a las cuentas registradas.").into());
+    rows
+}
 /// Reuse the existing local read worker and its cancellation contract.
 pub(crate) fn read_claude_diagnostic(dir:&Path,profile:&str,sequence:u64,cancel:&AtomicBool)
     ->Result<wire::ClaudeDiagnosticSnapshot,Failure>{
