@@ -28,6 +28,86 @@ pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsS
     Ok((args, Some(PathBuf::from(path))))
 }
 
+// Operator-selected trusted Git executable. No PATH lookup or automatic root discovery.
+#[cfg(all(target_os="linux",feature="offline-db"))]
+pub(crate) fn split_project_git(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PathBuf>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--project-git").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--project-git requires an existing absolute canonical trusted Git executable");
+    let i=positions[0];
+    if positions.len()!=1||i==0||i.checked_add(2)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);let path=PathBuf::from(&tail[1]);
+    if !valid_executable(&path){return Err(invalid());}
+    Ok((args,Some(path)))
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn valid_executable(path:&Path)->bool{
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()&&fs::canonicalize(path).is_ok_and(|p|p==path)&&
+        fs::symlink_metadata(path).is_ok_and(|m|m.is_file()&&m.permissions().mode()&0o111!=0&&m.permissions().mode()&0o022==0)
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn git_directory(root:&Path)->Result<PathBuf,Failure>{
+    // Require an exact repository root, not parent discovery, a linked
+    // worktree, submodule gitfile, or aliased .git directory.
+    if !root.is_absolute()||fs::canonicalize(root).map_err(|_|Failure::Io)?!=root||
+        !fs::symlink_metadata(root).map_err(|_|Failure::Io)?.is_dir(){return Err(Failure::UnsafeFile);}
+    let git=root.join(".git");
+    if !fs::symlink_metadata(&git).map_err(|_|Failure::Repository)?.is_dir()||
+        fs::canonicalize(&git).map_err(|_|Failure::Repository)?!=git{return Err(Failure::Repository);}
+    Ok(git)
+}
+#[cfg(all(target_os="linux",feature="offline-db"))]
+fn read_live(root:&Path,binary:&Path,flag:&AtomicBool)->Result<Snapshot,Failure>{
+    use std::{process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
+    check_cancel(flag)?;
+    if !valid_executable(binary){return Err(Failure::UnsafeFile);}
+    let git=git_directory(root)?;
+    // Fixed argv only, no shell. The operator must trust the repository and
+    // its local config/filters; these flags are not a process sandbox.
+    let mut child=Command::new(binary).current_dir(root).env_clear()
+        .env("GIT_DIR",&git).env("GIT_WORK_TREE",root)
+        .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+        .env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("LC_ALL","C")
+        .args(["--no-pager","--no-optional-locks","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
+            "-c","core.untrackedCache=false","-c","core.preloadIndex=false","-c","status.submoduleSummary=false",
+            "status","--porcelain=v2","--branch","-z","--untracked-files=all","--ignore-submodules=all"])
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_|Failure::Worker)?;
+    let result=(||{
+        let stdout=child.stdout.take().ok_or(Failure::Worker)?;
+        let(tx,rx)=mpsc::sync_channel(1);
+        std::thread::Builder::new().name("rust-ai-git-output".into()).spawn(move||{
+            let mut raw=Vec::new();
+            let result=stdout.take((MAX_BYTES+1) as u64).read_to_end(&mut raw).map_err(|_|Failure::Io)
+                .and_then(|_|if raw.len()>MAX_BYTES{Err(Failure::Limit)}else{Ok(raw)});
+            let _=tx.send(result);
+        }).map_err(|_|Failure::Worker)?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let mut bytes=None;let mut status=None;
+        loop{
+            check_cancel(flag)?;
+            if Instant::now()>=deadline{return Err(Failure::Timeout);}
+            if bytes.is_none(){
+                match rx.try_recv(){
+                    Ok(result)=>bytes=Some(result?),
+                    Err(mpsc::TryRecvError::Empty)=>{},
+                    Err(mpsc::TryRecvError::Disconnected)=>return Err(Failure::Worker),
+                }
+            }
+            if status.is_none(){
+                status=child.try_wait().map_err(|_|Failure::Io)?;
+                if status.as_ref().is_some_and(|s|!s.success()){return Err(Failure::Repository);}
+            }
+            if status.is_some()&&bytes.is_some(){
+                let snapshot=parse(&bytes.take().ok_or(Failure::Io)?)?;
+                check_cancel(flag)?;return Ok(snapshot);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if result.is_err(){let _=child.kill();let _=child.wait();}
+    result
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GitCaptureFilter { #[default] All, Staged, Unstaged, Conflict, Untracked, Ignored }
 impl GitCaptureFilter {
@@ -61,7 +141,7 @@ impl GitCaptureFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GitCaptureCommand { Open, Close, Load, Cancel, Filter(GitCaptureFilter), Previous, Next, Select(usize) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled }
+enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Worker, Cancelled, Repository, Timeout }
 
 fn tr(locale: Locale, en: &'static str, es: &'static str) -> &'static str {
     match locale { Locale::En => en, Locale::Es => es }
@@ -75,6 +155,8 @@ fn failure_text(locale: Locale, failure: Failure) -> &'static str {
         Failure::Invalid=>tr(locale,"Invalid or incomplete porcelain v2 capture","Captura porcelain v2 inválida o incompleta"),
         Failure::Worker=>tr(locale,"Worker unavailable","Worker no disponible"),
         Failure::Cancelled=>tr(locale,"Read cancelled; no snapshot retained","Lectura cancelada; no se conserva ninguna captura"),
+        Failure::Repository=>tr(locale,"Git status failed or no supported repository at this root","Falló Git status o no hay un repositorio compatible en esta raíz"),
+        Failure::Timeout=>tr(locale,"Git status exceeded its deadline","Git status excedió su plazo"),
     }
 }
 
@@ -167,17 +249,27 @@ fn read_capture(path: &Path, flag: &AtomicBool) -> Result<Snapshot, Failure> {
     Ok(snapshot)
 }
 
-pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicBool> }
+pub struct GitCaptureRequest { revision: u64, path: PathBuf, cancel: Arc<AtomicBool>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    live_binary:Option<PathBuf>,
+}
 pub struct GitCaptureCompletion { revision: u64, result: Result<Snapshot, Failure> }
 impl GitCaptureRequest {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn run(self) -> GitCaptureCompletion {
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if let Some(binary)=&self.live_binary{
+            return GitCaptureCompletion{revision:self.revision,result:read_live(&self.path,binary,&self.cancel)};
+        }
         GitCaptureCompletion { revision: self.revision, result: read_capture(&self.path, &self.cancel) }
     }
 }
 
 pub(crate) struct GitCapture {
     path: Option<PathBuf>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    live_binary:Option<PathBuf>,
+    project_scope:Option<String>,
     active: bool,
     revision: u64,
     pending: Option<GitCaptureRequest>,
@@ -193,7 +285,7 @@ pub(crate) struct GitCapture {
 }
 impl Default for GitCapture {
     fn default() -> Self {
-        Self { path:None, active:false, revision:0, pending:None, running:None, failure:None,
+        Self { path:None, #[cfg(all(target_os="linux",feature="offline-db"))] live_binary:None, project_scope:None, active:false, revision:0, pending:None, running:None, failure:None,
             snapshot:None, counts:[0;6], indices:Vec::new(), filter:GitCaptureFilter::All, start:0,
             selected:None, view:Display::empty(Panel::Changes,0) }
     }
@@ -205,6 +297,17 @@ impl Drop for GitCapture {
 }
 impl GitCapture {
     pub(crate) fn configure(&mut self, path: PathBuf) { self.path = Some(path); }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn configure_project_git(&mut self,binary:PathBuf){self.live_binary=Some(binary);}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn map_project(&mut self,root:PathBuf,scope:String){
+        if self.live_binary.is_none(){return;}
+        if self.path.as_ref()==Some(&root)&&self.project_scope.as_ref()==Some(&scope){return;}
+        self.leave();
+        // Keep the old worker draining with its cancellation flag. Its
+        // completion cannot be accepted as a snapshot of the new root.
+        self.path=Some(root);self.project_scope=Some(scope);
+    }
     pub(crate) fn active(&self) -> bool { self.active }
     pub(crate) fn display(&self) -> &Display { &self.view }
     fn advance(&mut self) -> bool {
@@ -239,11 +342,11 @@ impl GitCapture {
         if self.path.is_none() { return Vec::new(); }
         let spec = |id, label, command, selected| ControlSpec { id, label, action:self.action(command), selected };
         if !self.active {
-            return vec![spec("git-capture-open", Text::GitCaptureOpen, Open, false)];
+            return vec![spec("git-capture-open", if self.project_scope.is_some(){Text::GitProjectOpen}else{Text::GitCaptureOpen}, Open, false)];
         }
         let mut controls = vec![
             spec("git-capture-close", Text::GitCaptureClose, Close, false),
-            spec("git-capture-load", Text::GitCaptureLoad, Load, false),
+            spec("git-capture-load", if self.project_scope.is_some(){Text::GitProjectLoad}else{Text::GitCaptureLoad}, Load, false),
             spec("git-capture-cancel", Text::GitCaptureCancel, Cancel, false),
         ];
         if self.snapshot.is_some() {
@@ -287,7 +390,10 @@ impl GitCapture {
             Load => {
                 let Some(path) = self.path.clone() else { return false; };
                 self.clear_snapshot(); self.failure = None;
-                self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)) });
+                self.pending = Some(GitCaptureRequest { revision:self.revision, path, cancel:Arc::new(AtomicBool::new(false)),
+                    #[cfg(all(target_os="linux",feature="offline-db"))]
+                    live_binary:self.live_binary.clone(),
+                });
             }
             Cancel => self.cancel(),
             Filter(filter) => { self.filter = filter; self.reindex(); }
@@ -362,10 +468,13 @@ impl GitCapture {
     }
     pub(crate) fn summary(&self, locale: Locale) -> Vec<String> {
         if !self.active { return Vec::new(); }
-        let mut lines = vec![tr(locale,"Offline Git status capture · not a live repository",
-            "Captura Git offline · no es un repositorio en vivo").into()];
+        let mut lines = if let Some(scope)=&self.project_scope{
+            vec![format!("{}: {scope}",tr(locale,"Mapped project Git status (local observation)","Estado Git del proyecto asociado (observación local)"))]
+        }else{vec![tr(locale,"Offline Git status capture · not a live repository",
+            "Captura Git offline · no es un repositorio en vivo").into()]};
         if self.busy() {
             lines.push(if self.cancelling() { tr(locale,"Cancelling; waiting for current I/O","Cancelando; esperando a la E/S actual") }
+                else if self.project_scope.is_some(){tr(locale,"Reading repository status…","Consultando estado del repositorio…")}
                 else { tr(locale,"Reading capture…","Leyendo captura…") }.into());
             return lines;
         }
@@ -374,8 +483,9 @@ impl GitCapture {
             return lines;
         }
         let Some(snapshot) = &self.snapshot else {
-            lines.push(tr(locale,"Read the configured file explicitly. No Git command will run.",
-                "Lee explícitamente el archivo configurado. No se ejecutará ningún comando Git.").into());
+            lines.push(if self.project_scope.is_some(){tr(locale,"Read current Git status explicitly. No staging, commit, fetch or push.",
+                "Consulta explícitamente el estado Git. Sin staging, commit, fetch ni push.")}else{tr(locale,"Read the configured file explicitly. No Git command will run.",
+                "Lee explícitamente el archivo configurado. No se ejecutará ningún comando Git.")}.into());
             return lines;
         };
         let branch = match &snapshot.branch {
@@ -496,6 +606,36 @@ mod tests {
         assert!(c.start_failed(request.revision(),Locale::En));
         assert!(c.display().error.is_some()); assert!(apply(&mut c,GitCaptureCommand::Load));
         Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn project_mapping_drops_old_snapshot_and_drains_old_worker()->Result<(),Failure>{
+        let mut c=GitCapture::default();c.configure_project_git(PathBuf::from("/usr/bin/git"));
+        c.map_project(PathBuf::from("/first"),"w/p".into());
+        assert!(!c.ready());inject(&mut c,parse(&raw(b"? old\0"))?);
+        assert!(apply(&mut c,GitCaptureCommand::Load));let old=c.take().ok_or(Failure::Worker)?;
+        let old_rev=c.revision;
+        c.map_project(PathBuf::from("/second"),"w/q".into());
+        assert!(old.cancel.load(Ordering::Acquire));assert!(c.snapshot.is_none());
+        assert!(!c.apply(old_rev,GitCaptureCommand::Open,Locale::En));
+        assert!(apply(&mut c,GitCaptureCommand::Open));assert!(!apply(&mut c,GitCaptureCommand::Load));
+        assert!(c.complete(GitCaptureCompletion{revision:old.revision,result:Ok(parse(&raw(b"? late\0"))?)},Locale::En));
+        assert!(c.snapshot.is_none());assert!(apply(&mut c,GitCaptureCommand::Load));
+        let next=c.take().ok_or(Failure::Worker)?;assert_eq!(next.path,PathBuf::from("/second"));Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn mapped_git_root_rejects_gitfiles_and_symlinks()->io::Result<()>{
+        let t=tempfile::tempdir()?;let root=fs::canonicalize(t.path())?;
+        assert!(matches!(git_directory(&root),Err(Failure::Repository)));
+        fs::write(root.join(".git"),"gitdir: /other")?;
+        assert!(matches!(git_directory(&root),Err(Failure::Repository)));
+        fs::remove_file(root.join(".git"))?;
+        let other=root.join("other");fs::create_dir(&other)?;
+        std::os::unix::fs::symlink(&other,root.join(".git"))?;
+        assert!(matches!(git_directory(&root),Err(Failure::Repository)));
+        fs::remove_file(root.join(".git"))?;fs::create_dir(root.join(".git"))?;
+        assert_eq!(git_directory(&root).ok(),Some(root.join(".git")));Ok(())
     }
     #[test]
     fn startup_configuration_is_passive_and_requires_final_pair() -> io::Result<()> {
