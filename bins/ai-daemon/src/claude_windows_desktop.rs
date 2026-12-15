@@ -1,9 +1,8 @@
 //! Shared local Windows foreground entry for workbench integration.
 //! Call from a dedicated local worker, not UI rendering, remote RPC,
 //! tools, model dispatch or background scheduling.
-use ai_persistence::{Instance,StoreError};
 use ai_provider_gateway::{AccountId,claude::manual::native::catalog::{
-    Error as CatalogError,windows::{WindowsCatalog,Runtime,local_access::{LocalAccess,system_root}},
+    Error as CatalogError,windows::{LocalCatalog,Runtime,local_access::system_root},
 }};
 pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
     Mode,desktop::{ConsoleRequest,ConsoleProcess,ConsoleState,InstalledDaemon,REVIEW_TTL},
@@ -11,7 +10,7 @@ pub use ai_provider_gateway::claude::manual::native::catalog::windows::{
 pub use ai_provider_gateway::claude::manual::native::status::{Report,Login,Plan,MAX_REPORT_BYTES};
 use std::{path::{Path,PathBuf,Component,Prefix},os::windows::fs::MetadataExt};
 #[derive(Debug)]
-pub enum Error{Path,Store(StoreError),Catalog(CatalogError),MissingFence}
+pub enum Error{Path,Catalog(CatalogError),MissingFence}
 impl From<CatalogError> for Error{fn from(e:CatalogError)->Self{Self::Catalog(e)}}
 /// Verify supplied spelling before canonicalization so junctions cannot
 /// be hidden at the desktop/CLI boundary.
@@ -36,18 +35,10 @@ pub struct Inventory{pub profiles:Vec<ProfileRow>,pub fixed_fence_ready:bool}
 pub struct Panel{root:PathBuf}
 impl Panel{
     pub fn new(root:&Path)->Result<Self,Error>{Ok(Self{root:local_path(root)?})}
-    async fn with_catalog<T>(&self,apply:impl FnOnce(&mut WindowsCatalog<LocalAccess>)->Result<T,Error>)
+    fn with_catalog<T>(&self,apply:impl FnOnce(&mut LocalCatalog)->Result<T,Error>)
         ->Result<T,Error>{
-        let mut access=LocalAccess::inspect(&self.root)?;
-        let owner=access.owner_id().clone();
-        WindowsCatalog::check_store_before_open(&self.root,&mut access,&owner)?;
-        let instance=Instance::open(&self.root).await.map_err(Error::Store)?;
-        let result=match WindowsCatalog::open(&self.root,access){
-            Ok(mut catalog)=>apply(&mut catalog),
-            Err(e)=>Err(e.into()),
-        };
-        instance.close().await;
-        result
+        let mut catalog=LocalCatalog::inspect(&self.root)?;
+        apply(&mut catalog)
     }
     /// Busy/recovery errors are returned rather than fabricated accounts.
     pub async fn inventory(&self)->Result<Inventory,Error>{
@@ -56,17 +47,17 @@ impl Panel{
                 account:row.account.account.as_str().to_owned(),paths_available:row.paths_available,
             }).collect();
             Ok(Inventory{profiles,fixed_fence_ready:catalog.fixed_fence_ready()?})
-        }).await
+        })
     }
     /// Explicit local import of an official diagnostic, not terminal
     /// scraping or a credential query. Caller owns the raw buffer and
     /// should discard it immediately; the projection holds no identity.
     pub async fn diagnostic(&self,account:AccountId,raw:&[u8],exit:i32)->Result<Report,Error>{
         if raw.is_empty()||raw.len()>MAX_REPORT_BYTES{return Err(CatalogError::Corrupt.into());}
-        self.with_catalog(|catalog|Ok(catalog.auth_report(account,raw,exit)?)).await
+        self.with_catalog(|catalog|Ok(catalog.auth_report(account,raw,exit)?))
     }
     /// Returns only a reviewed, expiring, single-use console handoff.
-    /// The catalogue and DB leases are released before the desktop may
+    /// The native catalogue lease is released before the desktop may
     /// show it, and the new console must obtain its own fresh exact review.
     pub async fn prepare(&self,account:AccountId,exe:&Path,workspace:&Path,mode:Mode)
         ->Result<ConsoleRequest,Error>{
@@ -77,6 +68,6 @@ impl Panel{
             let review=catalog.preview(account,&exe,&workspace,mode,
                 Runtime{system_root:system_root()?,git_bash:None})?;
             Ok(ConsoleRequest::new(&self.root,review)?)
-        }).await
+        })
     }
 }

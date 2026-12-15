@@ -187,11 +187,18 @@ pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A,
 impl<A:Access> WindowsCatalog<A>{
     /// Caller retains the application's exclusive instance lease, in
     /// addition to the Journal held here. Access authenticates the real SID.
-    pub fn open(root:&Path,mut access:A)->Result<Self,Error>{
+    pub fn open(root:&Path,access:A)->Result<Self,Error>{
+        Self::open_with(root,access,|root|Journal::open(root))
+    }
+    fn open_with(root:&Path,mut access:A,open:impl FnOnce(&Path)->Result<Journal,super::journal::Error>)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let owner=access.owner()?;
         store(&mut access,&root,&owner)?;
-        let catalog=Catalog::open(Journal::open(&root).map_err(|_|Error::Busy)?,owner)?;
+        let catalog=Catalog::open(open(&root).map_err(|e|match e{
+            super::journal::Error::Busy=>Error::Busy,
+            super::journal::Error::Path=>Error::Path,
+            _=>Error::Uncertain,
+        })?,owner)?;
         store(&mut access,&root,&catalog.owner)?;
         #[cfg(feature="claude-windows-principal-lab")]
         let principal=principal::Principal::current()?;
@@ -489,6 +496,39 @@ impl WindowsCatalog<local_access::LocalAccess>{
         // Keep this catalog faulted even after successful release. A new
         // process/selection must re-open the durable idle record.
         Ok(status)
+    }
+}
+
+/// Narrow native-only lease. All Claude paths share claude-manual.lock;
+/// no SQLite connection, product account registration, mutation of the
+/// profile catalogue, managed dispatcher or administrative recovery API.
+/// Trusted local desktop/foreground only. Requires existing lock from
+/// offline preparation; missing or uncertain state never creates it.
+#[cfg(all(feature="claude-windows-local-access-lab",feature="claude-windows-tracked-external-lab"))]
+pub struct LocalCatalog{
+    catalog:WindowsCatalog<local_access::LocalAccess>,
+}
+#[cfg(all(feature="claude-windows-local-access-lab",feature="claude-windows-tracked-external-lab"))]
+impl LocalCatalog{
+    pub fn inspect(root:&Path)->Result<Self,Error>{
+        let access=local_access::LocalAccess::inspect(root)?;
+        Ok(Self{catalog:WindowsCatalog::open_with(root,access,Journal::open_existing)?})
+    }
+    pub fn foreground(root:&Path)->Result<Self,Error>{
+        let access=local_access::LocalAccess::foreground(root)?;
+        let mut catalog=WindowsCatalog::open_with(root,access,Journal::open_existing)?;
+        if !catalog.fixed_fence_ready()?{return Err(Error::Missing);}
+        Ok(Self{catalog})
+    }
+    pub fn fixed_fence_ready(&mut self)->Result<bool,Error>{self.catalog.fixed_fence_ready()}
+    pub fn status(&mut self)->Result<Vec<ProfileStatus>,Error>{self.catalog.status()}
+    pub fn preview(&mut self,id:AccountId,executable:&Path,workspace:&Path,mode:Mode,runtime:Runtime)
+        ->Result<Review,Error>{self.catalog.preview(id,executable,workspace,mode,runtime)}
+    pub fn auth_report(&mut self,id:AccountId,raw:&[u8],exit:i32)->Result<status::Report,Error>{
+        self.catalog.auth_report(id,raw,exit)
+    }
+    pub fn run(mut self,review:&Review,confirmed:&str)->Result<ExitStatus,Error>{
+        self.catalog.run_external_fixed(review,confirmed)
     }
 }
 

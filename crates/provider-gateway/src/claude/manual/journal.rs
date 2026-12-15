@@ -146,12 +146,22 @@ pub struct Journal {
 impl Journal {
     pub(super) fn root(&self) -> &Path { &self.root }
     pub fn open(root: &Path) -> Result<Self, Error> {
+        Self::open_lock(root,true)
+    }
+    /// The external Windows route may coexist with the product database
+    /// owner, but must acquire the very same preprovisioned Claude lock.
+    /// Never create a replacement lock or a fresh catalogue implicitly.
+    #[cfg(all(windows,feature="claude-windows-tracked-external-lab",feature="claude-windows-local-access-lab"))]
+    pub(super) fn open_existing(root:&Path)->Result<Self,Error>{
+        Self::open_lock(root,false)
+    }
+    fn open_lock(root:&Path,create:bool)->Result<Self,Error>{
         let root_handle=open_root(root)?;
         let lock_path = root.join("claude-manual.lock");
         let marker = root.join("claude-manual.pending");
         let lifecycle = root.join("claude-manual.lifecycle");
         checked_file(&lock_path)?; checked_file(&marker)?; checked_file(&lifecycle)?;
-        let lock = private_options().create(true).truncate(false).read(true).write(true)
+        let lock = private_options().create(create).truncate(false).read(true).write(true)
             .open(&lock_path).map_err(|_| Error::Io)?;
         checked_open(&lock,&lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;

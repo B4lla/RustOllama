@@ -2,10 +2,10 @@
 //! No privilege elevation, automatic login, crash release or remote command.
 use ai_persistence::Instance;
 use ai_provider_gateway::{AccountId,claude::manual::native::{
-    catalog::windows::{WindowsCatalog,WindowsRecovery,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
+    catalog::windows::{WindowsCatalog,WindowsRecovery,LocalCatalog,Mode,Runtime,local_access::{LocalAccess,VerifiedBinary,system_root}},status}};
 use std::{ffi::{OsStr,OsString},io::{self,IsTerminal,Read,Write},path::{Path,PathBuf}};
 
-pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab, offline only):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nRun requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
+pub(super) const HELP:&str="\nClaude Windows profiles (opt-in claude-windows-profile-lab):\n  ai-daemon lab-claude-win-verify <claude.exe>\n  ai-daemon lab-claude-win-list <dir>\n  ai-daemon lab-claude-win-preview <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> --confirm\n  ai-daemon lab-claude-win-auth-report <dir> <account> <0|1> (bounded diagnostic JSON stdin)\n  ai-daemon lab-claude-win-fence-review <dir>\n  ai-daemon lab-claude-win-fence-recover <dir> <review-token> --confirm-restart (normal-user console, same installation after full restart)\n  ai-daemon lab-claude-win-fence-init <dir> --confirm-maintenance (local admin console; once)\n  ai-daemon lab-claude-win-run <dir> <account> <claude.exe> <workspace> <open|resume|status|login|logout> <review-token> --confirm-interactive (normal-user console)\n  ai-daemon lab-claude-win-create <dir> <account> --confirm-maintenance (local admin console)\n  ai-daemon lab-claude-win-remove <dir> <account> --confirm-maintenance (local admin console)\nList, preview, report and run use only the existing native Claude lease; no SQLite connection. Run requires a preprovisioned idle fence, normal-user interactive console and exact RUN and RELEASE confirmations. No automatic crash recovery; explicit recovery requires an eligible new-format record and a demonstrable restart. Create/remove/fence-init require a protected existing local NTFS store and administrative volume flush. Preview verifies the signed native binary using cached certificate evidence; no Git Bash override.\n";
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude Windows profile operation refused: {e:?}"))
 }
@@ -75,7 +75,7 @@ fn report_input()->Result<Vec<u8>,io::Error>{
 fn local_console()->bool{
     io::stdin().is_terminal()&&io::stdout().is_terminal()&&io::stderr().is_terminal()
 }
-fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
+fn apply(root:&Path,access:LocalAccess,op:Operation,_raw:Option<&[u8]>)->Result<(),io::Error>{
     if matches!(&op,Operation::FenceReview){
         let recovery=WindowsRecovery::inspect(root,access).map_err(error)?;
         println!("external_fence=true process_tree_release=unverified review_token={}",recovery.review().token);
@@ -92,6 +92,21 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
         op=>op,
     };
     let mut catalog=WindowsCatalog::open(root,access).map_err(error)?;
+    match op{
+        Operation::FenceInit=>{
+            catalog.provision_fixed_fence().map_err(error)?;
+            println!("fixed_fence_provisioned=true state=idle");
+        }
+        Operation::Create(id)=>{catalog.create(id).map_err(error)?;println!("profile_created=true logged_in=unverified");}
+        Operation::Remove(id)=>{catalog.remove(id).map_err(error)?;println!("registration_removed=true native_files_preserved=true");}
+        _=>return Err(error("invalid offline maintenance operation")),
+    }
+    Ok(())
+}
+fn apply_local(root:&Path,op:Operation,raw:Option<&[u8]>)->Result<(),io::Error>{
+    let mut catalog=if matches!(&op,Operation::Run{..}){
+        LocalCatalog::foreground(root)
+    }else{LocalCatalog::inspect(root)}.map_err(error)?;
     match op{
         Operation::List=>{
             println!("fixed_fence_ready={}",catalog.fixed_fence_ready().map_err(error)?);
@@ -122,20 +137,15 @@ fn apply(root:&Path,access:LocalAccess,op:Operation,raw:Option<&[u8]>)->Result<(
             let review=catalog.preview(account,&exe,&workspace,mode,Runtime{
                 system_root:system_root().map_err(error)?,git_bash:None}).map_err(error)?;
             if token!=review.token(){return Err(error("review changed; run preview again"));}
-            let status=catalog.run_external_fixed(&review,&token).map_err(error)?;
+            let status=catalog.run(&review,&token).map_err(error)?;
             println!("foreground_completed=true fence_released=true child_exit_code={:?} authorization=unverified",
                 status.code());
         }
-        Operation::FenceInit=>{
-            catalog.provision_fixed_fence().map_err(error)?;
-            println!("fixed_fence_provisioned=true state=idle");
-        }
-        Operation::Create(id)=>{catalog.create(id).map_err(error)?;println!("profile_created=true logged_in=unverified");}
-        Operation::Remove(id)=>{catalog.remove(id).map_err(error)?;println!("registration_removed=true native_files_preserved=true");}
-        Operation::Verify(_)|Operation::FenceReview|Operation::FenceRecover(_)=>return Err(error("invalid catalog operation")),
+        _=>return Err(error("invalid native-only operation")),
     }
     Ok(())
 }
+
 pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
     let Some((root,op))=parse(args)? else{return Ok(false);};
     let op=match op{
@@ -152,23 +162,29 @@ pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error
     if (maintenance||foreground||matches!(&op,Operation::Preview{..}|Operation::FenceReview))&&!local_console(){
         return Err(error("local interactive console required").into());
     }
+    // These operations neither query nor mutate the product database.
+    // The existing native lock remains exclusive even while serve owns
+    // SQLite. No silent fallback when either catalog/marker is uncertain.
+    if matches!(&op,Operation::List|Operation::Preview{..}|Operation::Report{..}|Operation::Run{..}){
+        let mut raw=if matches!(&op,Operation::Report{..}){Some(report_input()?)}else{None};
+        let result=apply_local(&root,op,raw.as_deref());
+        if let Some(bytes)=&mut raw{bytes.fill(0);}
+        result?;
+        io::stdout().flush()?;
+        return Ok(true);
+    }
     // Probe the actual volume barrier before opening or modifying the
-    // catalog. Inspection mode cannot perform any mutation or launch.
+    // catalog. Maintenance and crash recovery still require both leases.
     let access=if maintenance{LocalAccess::maintenance(&root)}
         else if foreground{LocalAccess::foreground(&root)}
         else{LocalAccess::inspect(&root)}.map_err(error)?;
     let owner=access.owner_id().clone();
     let mut access=access;
     WindowsCatalog::check_store_before_open(&root,&mut access,&owner).map_err(error)?;
-    let mut raw=if matches!(&op,Operation::Report{..}){Some(report_input()?)}else{None};
-    // Retain the application's existing instance lease while using the
-    // journal. No Linux UID surrogate and no implicit database creation.
-    let instance=match Instance::open(&root).await{
-        Ok(instance)=>instance,
-        Err(e)=>{if let Some(bytes)=&mut raw{bytes.fill(0);}return Err(e.into());}
-    };
-    let result=apply(&root,access,op,raw.as_deref());
-    if let Some(bytes)=&mut raw{bytes.fill(0);}
+    // Offline administration still takes both locks in the established
+    // order, and does not create or migrate the product database.
+    let instance=Instance::open(&root).await?;
+    let result=apply(&root,access,op,None);
     instance.close().await;
     result?;
     io::stdout().flush()?;
