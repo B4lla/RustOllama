@@ -21,6 +21,12 @@ fn validate(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Result<(
     validate_dacl(sd,user,protected,pipe)
 }
 fn validate_dacl(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Result<(),Error>{
+    validate_dacl_scope(sd,user,protected,pipe,false)
+}
+// Administrators may be inherited only while creating a fresh empty
+// root under an explicitly chosen private user directory. The final
+// store and all ordinary control checks still prohibit that ACE.
+fn validate_dacl_scope(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool,bootstrap:bool)->Result<(),Error>{
     let acl=sd.dacl().ok_or(Error::Path)?;
     if acl.len()==0||acl.len()>MAX_ACES{return Err(Error::Path);}
     let sddl=ConvertSecurityDescriptorToStringSecurityDescriptor(sd,SecurityInformation::Dacl)
@@ -53,6 +59,7 @@ fn validate_dacl(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Res
     }
     if count!=acl.len() as usize{return Err(Error::Path);}
     let system:LocalBox<Sid>="S-1-5-18".parse().map_err(|_|Error::Path)?;
+    let admins:LocalBox<Sid>="S-1-5-32-544".parse().map_err(|_|Error::Path)?;
     let mut usable_owner=false;
     for index in 0..acl.len(){
         let ace=acl.get_ace(index).ok_or(Error::Path)?;
@@ -60,7 +67,9 @@ fn validate_dacl(sd:&SecurityDescriptor,user:&Sid,protected:bool,pipe:bool)->Res
         // and inherited entries in protected roots or named pipes.
         if ace.ace_type()!=AceType::ACCESS_ALLOWED_ACE_TYPE{return Err(Error::Path);}
         let sid=ace.sid().ok_or(Error::Path)?;
-        if sid!=user&&sid!=system.as_ref(){return Err(Error::Path);}
+        if sid!=user&&sid!=system.as_ref()&&!(bootstrap&&sid==admins.as_ref()){
+            return Err(Error::Path);
+        }
         let f=ace.flags().bits();
         if f&!0x1f!=0||(protected&&f&0x10!=0)||(pipe&&f!=0){return Err(Error::Path);}
         if ace.mask().bits()==0{return Err(Error::Path);}
@@ -106,7 +115,7 @@ pub fn check_private_directory(owner:&OwnerId,path:&Path)->Result<(),Error>{
 /// Set the exact owner and protected DACL only on a just-created,
 /// still-empty object under an already checked private parent. Never
 /// use this to adopt or repair existing state.
-fn finish_fresh(principal:&Principal,handle:&mut File,path:&Path,directory:bool)->Result<(),Error>{
+fn finish_fresh(principal:&Principal,handle:&mut File,path:&Path,directory:bool,bootstrap:bool)->Result<(),Error>{
     principal.recheck()?;
     let meta=handle.metadata().map_err(|_|Error::Path)?;
     if meta.is_dir()!=directory||(!directory&&(!meta.is_file()||meta.len()!=0))||
@@ -117,7 +126,7 @@ fn finish_fresh(principal:&Principal,handle:&mut File,path:&Path,directory:bool)
     let sd=GetSecurityInfo(handle,SeObjectType::SE_FILE_OBJECT,SecurityInformation::Owner|SecurityInformation::Dacl)
         .map_err(|_|Error::Path)?;
     if sd.owner()!=Some(user.as_ref())&&sd.owner()!=Some(default.as_ref()){return Err(Error::Identity);}
-    validate_dacl(&sd,user.as_ref(),false,false)?;
+    validate_dacl_scope(&sd,user.as_ref(),false,false,bootstrap)?;
     let sid=principal.sid();
     let inheritance=if directory{"OICI"}else{""};
     let descriptor:LocalBox<SecurityDescriptor>=format!("O:{sid}D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)")
@@ -148,7 +157,7 @@ pub(in crate::claude::manual::native::catalog) fn create_native_file(principal:&
         .access_mode(0x8000_0000|0x4000_0000|READ_CONTROL|WRITE_DAC|WRITE_OWNER)
         .share_mode(0x1|0x2).custom_flags(OPEN_REPARSE_POINT);
     let mut handle=options.open(&path).map_err(|_|Error::Io)?;
-    finish_fresh(principal,&mut handle,&path,false)?;
+    finish_fresh(principal,&mut handle,&path,false,false)?;
     check_path(principal,root,true,true)?;
     check_handle(principal,&handle,true,false)?;
     Ok(handle)
@@ -184,8 +193,62 @@ pub(super) fn create_private_directory(principal:&Principal,parent:&Path,name:&s
     opts.access_mode(READ_CONTROL|WRITE_DAC|WRITE_OWNER|READ_ATTRIBUTES).share_mode(0x1|0x2)
         .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS);
     let mut handle=opts.open(&path).map_err(|_|Error::Path)?;
-    finish_fresh(principal,&mut handle,&path,true)?;
+    finish_fresh(principal,&mut handle,&path,true,false)?;
     check_path(principal,parent,true,true)?;
+    check_handle(principal,&handle,true,false)?;
+    Ok(path)
+}
+/// Validate the actual parent handle. Permit only the user's SID,
+/// SYSTEM and Administrators; never a public, group-shared or foreign
+/// owner directory. No change to the parent's ACL or existing contents.
+fn bootstrap_parent(principal:&Principal,parent:&Path,handle:&File)->Result<(),Error>{
+    principal.recheck()?;
+    canonical(parent,false)?;
+    let meta=handle.metadata().map_err(|_|Error::Path)?;
+    if !meta.is_dir()||meta.file_attributes()&REPARSE!=0{return Err(Error::Path);}
+    let user:LocalBox<Sid>=principal.sid().parse().map_err(|_|Error::Identity)?;
+    let sd=GetSecurityInfo(handle,SeObjectType::SE_FILE_OBJECT,SecurityInformation::Owner|SecurityInformation::Dacl)
+        .map_err(|_|Error::Path)?;
+    if sd.owner()!=Some(user.as_ref()){return Err(Error::Identity);}
+    validate_dacl_scope(&sd,user.as_ref(),false,false,true)?;
+    principal.recheck()
+}
+pub(super) fn new_root_path(parent:&Path,name:&str)->Result<std::path::PathBuf,Error>{
+    canonical(parent,false)?;
+    if name.is_empty()||name.len()>80||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){
+        return Err(Error::Path);
+    }
+    let path=parent.join(name);
+    if !super::super::super::path_shape(&path){return Err(Error::Path);}
+    match fs::symlink_metadata(&path){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(path),
+        Ok(_)=>Err(Error::Path),
+        Err(_)=>Err(Error::Io),
+    }
+}
+pub(super) fn create_store_root(principal:&Principal,parent:&Path,name:&str)->Result<std::path::PathBuf,Error>{
+    let path=new_root_path(parent,name)?;
+    let mut opts=OpenOptions::new();
+    opts.access_mode(READ_CONTROL|READ_ATTRIBUTES).share_mode(0x1|0x2)
+        .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS);
+    let parent_handle=opts.open(parent).map_err(|_|Error::Path)?;
+    bootstrap_parent(principal,parent,&parent_handle)?;
+    // Exclusive creation, with no DB, control metadata or credentials
+    // written until the empty directory is verified and protected.
+    fs::create_dir(&path).map_err(|_|Error::Io)?;
+    canonical(&path,false)?;
+    let mut opts=OpenOptions::new();
+    opts.access_mode(READ_CONTROL|WRITE_DAC|READ_ATTRIBUTES).share_mode(0x1|0x2)
+        .custom_flags(OPEN_REPARSE_POINT|BACKUP_SEMANTICS);
+    let mut handle=opts.open(&path).map_err(|_|Error::Path)?;
+    // This path is normal-user only; the new directory must already
+    // belong to that user, rather than needing WRITE_OWNER privileges.
+    let user:LocalBox<Sid>=principal.sid().parse().map_err(|_|Error::Identity)?;
+    let sd=GetSecurityInfo(&handle,SeObjectType::SE_FILE_OBJECT,SecurityInformation::Owner|SecurityInformation::Dacl)
+        .map_err(|_|Error::Path)?;
+    if sd.owner()!=Some(user.as_ref()){return Err(Error::Identity);}
+    finish_fresh(principal,&mut handle,&path,true,true)?;
+    bootstrap_parent(principal,parent,&parent_handle)?;
     check_handle(principal,&handle,true,false)?;
     Ok(path)
 }
@@ -242,6 +305,16 @@ mod tests{
     #[test]
     fn rejects_non_allow_ace_before_typed_access(){
         assert!(policy(&format!("O:{USER}D:P(D;;GA;;;WD)(A;;GA;;;{USER})"),true,false).is_err());
+    }
+    #[test]
+    fn bootstrap_parent_policy_accepts_only_user_system_and_admins(){
+        let user:LocalBox<Sid>=USER.parse().unwrap();
+        let base=format!("O:{USER}D:(A;OICI;FA;;;{USER})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let sd:LocalBox<SecurityDescriptor>=base.parse().unwrap();
+        assert!(validate_dacl_scope(&sd,user.as_ref(),false,false,true).is_ok());
+        assert!(validate_dacl(&sd,user.as_ref(),false,false).is_err());
+        let public:LocalBox<SecurityDescriptor>=format!("{base}(A;;GR;;;WD)").parse().unwrap();
+        assert!(validate_dacl_scope(&public,user.as_ref(),false,false,true).is_err());
     }
     #[test]
     fn protected_exact_owner_and_system_allowed(){

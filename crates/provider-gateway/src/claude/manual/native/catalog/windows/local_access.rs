@@ -119,6 +119,26 @@ pub struct LocalAccess{
     claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,powershell:Option<VerifiedBinary>,
 }
 impl LocalAccess{
+    /// First-time preparation only, by the normal interactive user. No
+    /// elevated launch, automatic adoption, deletion or credential copy.
+    /// The caller initializes the existing product database API after
+    /// the new protected root has been created and verified.
+    pub fn create_store(parent:&Path,name:&str)->Result<PathBuf,Error>{
+        require_normal_console()?;
+        let principal=Principal::current()?;
+        let parent=canonical(parent,false)?;
+        volume_identity(&parent)?;
+        let target=acl::new_root_path(&parent,name)?;
+        println!("Create a NEW private RustOllama store at {:?}",target);
+        prompt_exact("To create this empty directory, enter",&format!("CREATE STORE {name}"))?;
+        require_normal_console()?;principal.recheck()?;
+        let root=acl::create_store_root(&principal,&parent,name)?;
+        acl::check_store(&principal,&root)?;
+        acl::ensure_journal_lock(&principal,&root)?;
+        acl::check_store(&principal,&root)?;
+        principal.recheck()?;
+        Ok(root)
+    }
     pub fn inspect(root:&Path)->Result<Self,Error>{
         Self::inspect_scope(root,false)
     }
