@@ -221,8 +221,21 @@ impl<A:Access> WindowsCatalog<A>{
         let root=self.catalog.journal.root();
         self.access.flush_store(root)?;
         store(&mut self.access,root,&self.catalog.owner)?;
-        external_review(&self.catalog.journal,&self.catalog.owner)?;
-        if binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
+        let fence=external_review(&self.catalog.journal,&self.catalog.owner)?;
+        // Recheck the selected profile and runtime after publication,
+        // without using the now deliberately fenced Catalog::ready().
+        let profile=self.catalog.profiles.select(&review.account)?.clone();
+        private(&mut self.access,&profile,&self.catalog.owner)?;
+        for suffix in [["AppData","Roaming"],["AppData","Local"]]{
+            let path=canonical(&profile.home.join(suffix[0]).join(suffix[1]),false)?;
+            self.access.private_directory(&path,&self.catalog.owner)?;
+        }
+        let (system_root,_,_,git_bash)=runtime_paths(&review.runtime)?;
+        self.access.installation(&review.exe,&system_root,git_bash.as_deref())?;
+        if canonical(&review.workspace,false)?!=review.workspace||
+            binary_sha256(&review.exe)?!=review.sha256{return Err(Error::Uncertain);}
+        store(&mut self.access,root,&self.catalog.owner)?;
+        if external_review(&self.catalog.journal,&self.catalog.owner)?!=fence{return Err(Error::Uncertain);}
         // A shared Windows credential store is not isolated by environment
         // variables. The user must verify identity and billing in Claude.
         review.command().status().map_err(|_|Error::Io)

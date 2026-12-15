@@ -21,7 +21,7 @@ ccfbbaec074911eeca4ec7e4ce904d865ce9dced76c3a288ce38f58112e0cab4  README.md
 7994cde97af4afb746c92e9473a00878850c323d95d2802a8e755d5c0400513a  bins/ai-daemon/Cargo.toml
 31d30a59b549d3780f306ec5dffedb1e7190f27e70a3e1f7c129becbff3cb87d  bins/ai-daemon/src/catalog.rs
 ea404cde4711bdbfefdcc7688cd25035d2924feae4137e5976dfb5cef8163158  bins/ai-daemon/src/claude_profiles.rs
-092d871d08572c5bfe2bf91ea011a9e70352a8a8bad3f79229046ee7070fd378  bins/ai-daemon/src/claude_service.rs
+6c1fc890575b05b130c15864571e16f20e5da65d0bf67eff7d453c7077261697  bins/ai-daemon/src/claude_service.rs
 e89f351399a7e159303e436f2ec9c78818f7c31483ea4e19c2b6b18dddd1fe12  bins/ai-daemon/src/diagnostic.rs
 20134ac83c52661942acbbb43967b700ae8db18d3093cdf8eced165fab95e393  bins/ai-daemon/src/history.rs
 383f539bf0ba0a2238544814aeecd7a5940de36c5d64d75a42c8cd9c92e32b6d  bins/ai-daemon/src/lib.rs
@@ -667,5 +667,6 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
 3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
 fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
-cbdfe552252439a8394d16f009eea95a5b893505b3f54b7b296fa9302cde216c  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
+1d85f0e45d831bf17c2fcb654fd5fa313c422760ff19cf1eb900a5cb41aac489  crates/provider-gateway/src/claude/manual/native/catalog/windows.rs
 017bb8163cc6612b155b9ad5e584e8bce3d78deda2c5a2d007a93df8a988b22c  docs/evidence/f14-claude-ipc-wire/windows-external-profile.md
+3756d32d309f20df8e5f9118075c97d29c3c5707ef23d1b5c4f40d7ef67c4554  docs/evidence/f14-claude-ipc-wire/cancellation-safe-owner-close.md

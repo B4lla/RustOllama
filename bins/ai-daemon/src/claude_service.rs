@@ -14,6 +14,15 @@ use tokio::time::{Instant,MissedTickBehavior,interval};
 
 const TICK:Duration=Duration::from_millis(20);
 const DRAIN_LIMIT:Duration=Duration::from_secs(10);
+
+/// Move an owner only after its synchronous readiness gate. In particular,
+/// constructing/dropping a borrowed async close future must not consume an
+/// active service before it has even been polled.
+fn take_ready<T,E>(slot:&mut Option<T>,gate:impl FnOnce(&T)->Result<(),E>,missing:impl Fn()->E)->Result<T,E>{
+    let owner=slot.as_ref().ok_or_else(&missing)?;
+    gate(owner)?;
+    slot.take().ok_or_else(missing)
+}
 type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 
 #[derive(Debug)]
@@ -123,12 +132,18 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         self.switch=Some(request);
         self.stop_admission()
     }
-    /// After drain/reconcile, consume the closed owner and issue a handoff.
-    /// On refusal return the entire service, including its pending target.
-    pub async fn finish_account_switch(mut self)->Result<SwitchReady,Self>{
-        if !self.stopping||!self.quiescent(){return Err(self);}
-        let Some(request)=self.switch.take() else{return Err(self);};
-        let Self{endpoint,instance,dir,..}=self;
+    /// Borrow the owner's slot until the synchronous quiescence check
+    /// succeeds. Cancellation before polling or refusal retains the owner
+    /// and pending target; cancellation during DB close can lose the
+    /// handoff, but cannot abandon an active native process.
+    pub async fn finish_account_switch(slot:&mut Option<Self>)->Result<SwitchReady,Error>{
+        let mut service=take_ready(slot,|s|{
+            if !s.stopping||!s.quiescent(){return Err(Error::Unresolved);}
+            if s.switch.is_none(){return Err(Error::InvalidSwitch);}
+            Ok(())
+        },||Error::Unresolved)?;
+        let Some(request)=service.switch.take() else{return Err(Error::InvalidSwitch);};
+        let Self{endpoint,instance,dir,..}=service;
         drop(endpoint);
         instance.close().await;
         Ok(SwitchReady{dir,request})
@@ -207,11 +222,15 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
             }
         }
     }
-    /// Only release both leases when shutdown has been requested and all
-    /// ownership has been proved released. On refusal return the owner.
-    pub async fn close(self)->Result<(),Self>{
-        if !self.stopping||!self.quiescent(){return Err(self);}
-        let Self{endpoint,instance,..}=self;
+    /// Only release both leases after shutdown and proven native release.
+    /// A borrowed slot preserves unresolved ownership on refusal or
+    /// cancellation before the first poll.
+    pub async fn close(slot:&mut Option<Self>)->Result<(),Error>{
+        let service=take_ready(slot,|s|{
+            if !s.stopping||!s.quiescent(){return Err(Error::Unresolved);}
+            Ok(())
+        },||Error::Unresolved)?;
+        let Self{endpoint,instance,..}=service;
         drop(endpoint);
         instance.close().await;
         Ok(())
@@ -228,7 +247,7 @@ pub struct RecoveryService<P:Platform>{
 #[derive(Debug)]
 pub enum RecoveryError{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
-    Native(ai_provider_gateway::claude::manual::recovery::Error),
+    Native(ai_provider_gateway::claude::manual::recovery::Error),Unresolved,
 }
 impl<P:Platform> RecoveryService<P>{
     pub async fn open(dir:&Path,epoch:EpochId,platform:P)->Result<Self,RecoveryError>{
@@ -246,9 +265,12 @@ impl<P:Platform> RecoveryService<P>{
     pub fn reconcile(&mut self)->Result<(),RecoveryError>{
         self.recovery.reconcile().map_err(RecoveryError::Native)
     }
-    pub async fn close(self)->Result<(),Self>{
-        if !self.recovery.resolved(){return Err(self);}
-        let Self{recovery,instance}=self;
+    pub async fn close(slot:&mut Option<Self>)->Result<(),RecoveryError>{
+        let service=take_ready(slot,|s|{
+            if !s.recovery.resolved(){return Err(RecoveryError::Unresolved);}
+            Ok(())
+        },||RecoveryError::Unresolved)?;
+        let Self{recovery,instance}=service;
         drop(recovery);instance.close().await;Ok(())
     }
 }
@@ -362,6 +384,24 @@ mod switch_tests{
         Request{account:AccountId::parse("first").unwrap(),epoch:EpochId::parse("old").unwrap(),
             scope:Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
                 project:None,conversation:ConversationId::parse("conversation").unwrap()}}
+    }
+    #[test]
+    fn cancelled_unpolled_close_and_failed_gate_retain_owner(){
+        use std::{cell::Cell,rc::Rc};
+        struct Owner(Rc<Cell<usize>>);
+        impl Drop for Owner{fn drop(&mut self){self.0.set(self.0.get()+1);}}
+        let drops=Rc::new(Cell::new(0));
+        let mut slot=Some(Owner(drops.clone()));
+        let future=async{
+            let _=take_ready(&mut slot,|_|Ok::<(),()>(()),||());
+        };
+        drop(future);
+        assert!(slot.is_some());assert_eq!(drops.get(),0);
+        assert!(take_ready(&mut slot,|_|Err(()),||()).is_err());
+        assert!(slot.is_some());assert_eq!(drops.get(),0);
+        let owner=take_ready(&mut slot,|_|Ok::<(),()>(()),||()).unwrap();
+        assert!(slot.is_none());assert_eq!(drops.get(),0);
+        drop(owner);assert_eq!(drops.get(),1);
     }
     #[test]
     fn switch_requires_different_account_and_epoch_and_keeps_scope(){
