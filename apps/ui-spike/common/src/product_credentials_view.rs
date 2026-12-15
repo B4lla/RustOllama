@@ -17,7 +17,7 @@ pub(crate) fn first()->Request{
 }
 pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
-        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
+        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready))
         ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
     // Recheck the page structure before deriving a cursor, even when
     // called outside the transport's validated reply path.
@@ -29,7 +29,7 @@ pub(crate) fn next(page:&Reply)->Option<Request>{
 }
 /// Derive an exact lookup only from a structurally valid captured page.
 pub(crate) fn exact(page:&Reply,selected:usize)->Option<Request>{
-    if !matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery)){return None;}
+    if !matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready)){return None;}
     let origin=Request{sequence:page.sequence,..first()};
     wire::validate_reply(&origin,page).ok()?;
     let account=page.accounts.get(selected)?;
@@ -61,6 +61,7 @@ fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En
 pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
     let state=match State::try_from(page.state).ok(){
         Some(State::Suspended)=>tr(l,"Suspended","Suspendido"),
+        Some(State::Ready)=>tr(l,"Broker ready; provider login unverified","Broker disponible; login de proveedor sin verificar"),
         Some(State::Recovery)=>tr(l,"Recovery required","Requiere recuperación"),
         _=>tr(l,"Unavailable","No disponible"),
     };
@@ -108,6 +109,7 @@ mod tests{
         page.accounts[0].billing="subscription".into();
         page.state=State::Unavailable as i32;assert!(next(&page).is_none());
         page.state=State::Recovery as i32;assert!(next(&page).is_some());
+        page.state=State::Ready as i32;assert!(next(&page).is_some());assert!(exact(&page,0).is_some());
         page.version=wire::VERSION+1;assert!(next(&page).is_none());
         page.version=wire::VERSION;page.sequence=0;assert!(next(&page).is_none());
         page.sequence=1;page.more=false;assert!(next(&page).is_none());
