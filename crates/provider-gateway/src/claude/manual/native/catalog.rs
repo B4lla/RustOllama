@@ -26,6 +26,7 @@ use std::{
 
 const NAME: &str = "claude-profiles-v1.json";
 const STAGING: &str = "claude-profiles-v1.pending";
+const EXTERNAL: &str = "claude-external-run-v1.pending";
 const MAX_BYTES: usize = 1024 * 1024;
 // Defensive metadata bound, not a product quota. No implicit eviction.
 const MAX_RETIRED: usize = 256;
@@ -267,6 +268,7 @@ fn review_discard(journal: &Journal, owner: &OwnerId) -> Result<DiscardReview, E
     available(journal)?;
     let root = journal.root();
     root_check(root)?;
+    if checked_file(root, &root.join(EXTERNAL))? { return Err(Error::Busy); }
     let committed = read_catalog(root)?;
     let profiles = decode_catalog(root, owner, committed.as_deref())?;
     let staging = read_staging(root)?;
@@ -344,6 +346,55 @@ impl StagingRecovery {
     }
 }
 
+/// External foreground fence review; no native release proof is created.
+#[cfg(target_os="linux")]
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ExternalReview{pub token:String}
+#[cfg(target_os="linux")]
+fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error>{
+    available(journal)?;
+    let root=journal.root();
+    root_check(root)?;
+    if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
+    let committed=read_catalog(root)?;
+    decode_catalog(root,owner,committed.as_deref())?;
+    // Even a partially written marker remains a fence. The token binds
+    // exact current bytes, including an empty marker after interrupted IO.
+    let marker=read_bounded(root,&root.join(EXTERNAL))?.ok_or(Error::Missing)?;
+    journal.check_root().map_err(|_|Error::Uncertain)?;
+    let mut hash=Sha256::new();
+    hash.update(b"rustollama-claude-external-review-v1");
+    hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str());
+    if let Some(raw)=committed{hash.update([1]);hash.update(fingerprint(&raw));}else{hash.update([0]);}
+    hash.update(fingerprint(&marker));
+    let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    Ok(ExternalReview{token})
+}
+#[cfg(target_os="linux")]
+pub struct ExternalRecovery{journal:Journal,owner:OwnerId,review:ExternalReview}
+#[cfg(target_os="linux")]
+impl ExternalRecovery{
+    pub fn inspect(journal:Journal,owner:OwnerId)->Result<Self,Error>{
+        let review=external_review(&journal,&owner)?;
+        Ok(Self{journal,owner,review})
+    }
+    pub fn review(&self)->&ExternalReview{&self.review}
+    /// Trusted operator has independently checked all external processes
+    /// and background sessions. A token alone is NOT evidence of absence.
+    /// No signals, process adoption, or automatic release on child exit.
+    pub fn release(self,confirmed:&str)->Result<Catalog,Error>{
+        if confirmed!=self.review.token{return Err(Error::Identity);}
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        let root=self.journal.root();
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        fs::remove_file(root.join(EXTERNAL)).map_err(|_|Error::Uncertain)?;
+        self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
+        Catalog::open(self.journal,self.owner)
+    }
+}
+
 /// Owns the cooperative reservation lease. A live dispatcher cannot open the
 /// same journal concurrently. Never open separate roots for the same daemon.
 /// OS ACLs and hostile same-user replacement are external security gates.
@@ -368,6 +419,7 @@ impl Catalog {
         if checked_file(root, &root.join(STAGING))? {
             return Err(Error::Uncertain);
         }
+        if checked_file(root, &root.join(EXTERNAL))? { return Err(Error::Busy); }
         let raw = read_catalog(root)?;
         let Decoded {
             profiles,
@@ -393,6 +445,7 @@ impl Catalog {
         if checked_file(self.journal.root(), &self.journal.root().join(STAGING))? {
             return Err(Error::Uncertain);
         }
+        if checked_file(self.journal.root(), &self.journal.root().join(EXTERNAL))? { return Err(Error::Busy); }
         if read_catalog(self.journal.root())?
             .as_deref()
             .map(fingerprint)
@@ -466,6 +519,93 @@ impl Catalog {
         inventory.recheck().map_err(Error::Config)?;
         self.ready()?;
         Ok(inventory)
+    }
+    /// Check the exact selected profile against its retained journal owner.
+    #[cfg(target_os = "linux")]
+    pub fn check_private_profile(&self, key: &AccountKey) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+        self.ready()?;
+        self.identity(key)?;
+        let p = self.profiles.select(key)?;
+        let uid = fs::metadata(self.journal.root()).map_err(|_|Error::Io)?.uid();
+        for path in [&p.home,&p.config,&p.temp] {
+            let m=fs::symlink_metadata(path).map_err(|_|Error::Io)?;
+            if !m.is_dir() || m.uid()!=uid || m.mode()&0o077!=0 {
+                return Err(Error::Path);
+            }
+        }
+        p.check()?;
+        self.ready()
+    }
+    /// Paths are private local metadata. Only display them to the human
+    /// operator for use in the official CLI, never to a model or network.
+    #[cfg(target_os="linux")]
+    pub fn external_paths(&self,key:&AccountKey)->Result<super::status::ExternalPaths,Error>{
+        self.check_private_profile(key)?;
+        let p=self.profiles.select(key)?;
+        let result=super::status::ExternalPaths{
+            home:p.home.clone(),config:p.config.clone(),temp:p.temp.clone()
+        };
+        self.check_private_profile(key)?;
+        Ok(result)
+    }
+    /// Construct a human-only external CLI preview for one registered
+    /// profile. No spawn, authorization, managed session or login effect.
+    #[cfg(target_os="linux")]
+    pub fn external_launch_preview(&self,key:&AccountKey,executable:&Path,workspace:&Path,
+        mode:super::external::Mode)->Result<super::external::Preview,Error>{
+        let paths=self.external_paths(key)?;
+        let executable=canonical(executable,true)?;
+        let workspace=canonical(workspace,false)?;
+        if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
+            within(&executable,&workspace)||
+            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace)||within(&executable,&p.home))||
+            self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
+            return Err(Error::Path);
+        }
+        let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
+        self.check_private_profile(key)?;
+        Ok(preview)
+    }
+    /// Persist the external-run fence BEFORE a foreground spawn. No
+    /// automatic release, even on a failed spawn or successful child exit.
+    /// Keep this Catalog alive until the direct child's wait completes.
+    #[cfg(target_os="linux")]
+    pub fn begin_external_run(&mut self,key:&AccountKey)->Result<(),Error>{
+        self.check_private_profile(key)?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
+        let result=(||{
+            let root=self.journal.root();let path=root.join(EXTERNAL);
+            let mut file=journal::private_options().write(true).create_new(true)
+                .open(&path).map_err(|_|Error::Io)?;
+            verify_open(root,&path,&file)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
+            file.write_all(&nonce).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;
+            verify_open(root,&path,&file)?;
+            drop(file);
+            self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
+            if read_bounded(root,&path)?.as_deref()!=Some(nonce.as_slice())||
+                read_catalog(root)?.as_deref().map(fingerprint)!=self.committed{
+                return Err(Error::Uncertain);
+            }
+            Ok(())
+        })();
+        // This instance must never perform another profile operation after
+        // attempting to publish a fence, regardless of partial IO.
+        self.fault=true;
+        result
+    }
+    /// A report supplied by a human is diagnostic, not trusted evidence.
+    /// No account authentication, session admission or credential import.
+    pub fn inspect_auth_report(&self,key:&AccountKey,raw:&[u8],exit_code:i32)
+        ->Result<super::status::Report,Error>{
+        self.ready()?;self.identity(key)?;
+        let profile=self.profiles.select(key)?;
+        let result=super::status::decode(raw,exit_code,&profile.config)
+            .map_err(|_|Error::Corrupt)?;
+        profile.check()?;self.ready()?;
+        Ok(result)
     }
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         self.ready()?;
