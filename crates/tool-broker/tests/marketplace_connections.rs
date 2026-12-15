@@ -503,3 +503,58 @@ fn remote_projection_requires_two_exact_reviews_and_authoritative_receipt(){
     assert!(restored.prepare_fresh(&scope,restored.revision(),m::Operation::Update,&entry.key,13).is_err());
     assert_eq!(generation,catalog.revision());
 }
+
+
+#[test]
+fn selection_approval_is_inert_until_projection(){
+    use ai_tool_broker::toolset::{ToolKey,ToolExposureMode};
+    let (mut manager,target)=manager();
+    let mut discovery=d::Session::start(&mut manager,target.clone(),[5;32],1,1000,true).unwrap();
+    let p=discovery.next(&target,2).unwrap();
+    assert!(discovery.accept(p,&page(1,"a",None),&target,3,true).unwrap());
+    let snapshot=discovery.finish(&target,4).unwrap();
+    let digest=snapshot.candidates(&target,5).unwrap()[0].schema_hash;
+    snapshot.publish(&mut manager,&target,&[d::ReviewedTool{name:"a".into(),schema_hash:digest,action:Action::Read}],snapshot.digest(),6,true).unwrap();
+    assert_eq!(manager.discovery_digest(&target.binding,7).unwrap(),snapshot.digest());
+    let key=ToolKey{connector:"example".into(),account:"account".into(),name:"a".into(),version:"1".into()};
+    let rev=manager.selection_snapshot(8,true).unwrap().revision;
+    let changes=[c::selection::Change{key:key.clone(),schema:digest,mode:ToolExposureMode::OnDemand}];
+    let review=manager.preview_selection_fresh(&target.binding,rev,&changes,false,9,true).unwrap();
+    let policy=ask(review.request());
+    let approval=policy.approve(review.request(),9,12).unwrap();
+    let authorized=manager.authorize_selection(review,&target.binding,&policy,approval,10,true,|_,_|true).unwrap();
+    assert!(manager.exposure(&target.binding,&key,11).is_err());
+    assert_eq!(authorized.expires_ms(),12);
+    assert!(manager.project_selection(authorized,&target.binding,12,true,|_,_|true).is_err());
+    assert!(manager.exposure(&target.binding,&key,13).is_err());
+    let review=manager.preview_selection_fresh(&target.binding,rev,&changes,false,14,true).unwrap();
+    let policy=ask(review.request());
+    let approval=review.approve(&policy,15,true).unwrap();
+    let authorized=manager.authorize_selection(review,&target.binding,&policy,approval,15,true,|_,_|true).unwrap();
+    assert!(manager.exposure(&target.binding,&key,16).is_err());
+    manager.project_selection(authorized,&target.binding,17,true,|_,_|true).unwrap();
+    assert!(manager.exposure(&target.binding,&key,18).is_ok());
+}
+
+#[test]
+fn selection_cannot_project_after_account_invalidation(){
+    use ai_tool_broker::toolset::{ToolKey,ToolExposureMode};
+    let (mut manager,target)=manager();
+    let mut discovery=d::Session::start(&mut manager,target.clone(),[5;32],1,1000,true).unwrap();
+    let p=discovery.next(&target,2).unwrap();
+    discovery.accept(p,&page(1,"a",None),&target,3,true).unwrap();
+    let snapshot=discovery.finish(&target,4).unwrap();
+    let digest=snapshot.candidates(&target,5).unwrap()[0].schema_hash;
+    snapshot.publish(&mut manager,&target,&[d::ReviewedTool{name:"a".into(),schema_hash:digest,action:Action::Read}],snapshot.digest(),6,true).unwrap();
+    let key=ToolKey{connector:"example".into(),account:"account".into(),name:"a".into(),version:"1".into()};
+    let rev=manager.selection_snapshot(7,true).unwrap().revision;
+    let changes=[c::selection::Change{key:key.clone(),schema:digest,mode:ToolExposureMode::OnDemand}];
+    let review=manager.preview_selection_fresh(&target.binding,rev,&changes,false,8,true).unwrap();
+    let policy=ask(review.request());
+    let approval=review.approve(&policy,9,true).unwrap();
+    let authorized=manager.authorize_selection(review,&target.binding,&policy,approval,9,true,|_,_|true).unwrap();
+    manager.disconnect(&target.binding.key).unwrap();
+    assert!(manager.project_selection(authorized,&target.binding,10,true,|_,_|true).is_err());
+    assert!(manager.discovery_digest(&target.binding,11).is_err());
+    assert!(manager.exposure(&target.binding,&key,12).is_err());
+}
