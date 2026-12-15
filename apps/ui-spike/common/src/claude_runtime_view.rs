@@ -37,8 +37,8 @@ fn relative_deadline(anchor:Instant,r:&Reply)->Result<Instant,ControlError>{
 struct Selection{dir:PathBuf,session:String,account:String}
 #[derive(Default)]
 pub struct View{selection:Option<Selection>,targets:Vec<Selection>,active:usize,selection_revision:u64,generation:u64,busy:bool,
-    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant)>,uncertain_stop:bool,inflight_stop:bool}
-pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant)>}
+    snapshot:Option<(Presentation,Instant)>,catalog:Option<(wire::CatalogReply,Instant)>,cursors:Vec<String>,catalog_focus:usize,failed:bool,wake:Option<u64>,stop:Option<(u64,bool,Instant,String)>,uncertain_stop:bool,inflight_stop:bool}
+pub struct Request{generation:u64,selection:Selection,after:Option<String>,stop:Option<(u64,bool,Instant,String)>}
 pub struct Completion{generation:u64,result:Result<(Presentation,Instant),ControlError>,catalog:Option<(wire::CatalogReply,Instant)>,intent:bool}
 /// A one-shot UI wake, fenced by the same generation as its observation.
 #[derive(Clone,Copy)]
@@ -74,18 +74,20 @@ impl Request{
     }
     async fn read_local(self)->Result<(Presentation,Instant),ControlError>{
         let q=wire::Request{version:wire::VERSION,sequence:1,session:self.selection.session.clone(),
-            account:self.selection.account.clone(),epoch:1,operation:Operation::Status as i32,revision:0};
+            account:self.selection.account.clone(),epoch:1,operation:Operation::Status as i32,revision:0,
+            conversation:self.stop.as_ref().map_or_else(String::new,|(_,_,_,chat)|chat.clone())};
         let anchor=Instant::now();
         let r=ai_ipc::linux::claude_runtime_request(&self.selection.dir,q.clone()).await?;
         wire::validate_exchange(&q,&r)?;
         if r.code!=Code::Ok as i32{return Err(ControlError::Invalid);}
         let mut deadline=relative_deadline(anchor,&r)?;
-        if let Some((revision,withdraw,original))=self.stop{
-            if r.revision!=revision||if withdraw{!r.stop_pending}else{!r.can_stop}{return Err(ControlError::Invalid);}
+        if let Some((revision,withdraw,original,conversation))=self.stop{
+            if r.conversation!=conversation||r.revision!=revision
+                ||if withdraw{!r.stop_pending}else{!r.can_stop}{return Err(ControlError::Invalid);}
             deadline=deadline.min(original);
             let ttl=deadline.checked_duration_since(Instant::now()).filter(|v|!v.is_zero()).ok_or(ControlError::Timeout)?;
             let op=if withdraw{Operation::WithdrawStop}else{Operation::ProposeStop};
-            let request=wire::Request{sequence:2,operation:op as i32,revision,..q};
+            let request=wire::Request{sequence:2,operation:op as i32,revision,conversation,..q};
             let reply=tokio::time::timeout(ttl,ai_ipc::linux::claude_runtime_request(&self.selection.dir,request.clone())).await.map_err(|_|ControlError::Timeout)??;
             wire::validate_exchange(&request,&reply)?;
             if reply.code!=Code::Ok as i32||reply.conversation!=r.conversation{return Err(ControlError::Unavailable);}
@@ -98,7 +100,8 @@ impl Request{
         }
         let mut observation=None;
         if r.observation_available&&!r.stopping{
-            let read=wire::Request{sequence:2,operation:Operation::ReadObservation as i32,revision:r.revision,..q};
+            let read=wire::Request{sequence:2,operation:Operation::ReadObservation as i32,revision:r.revision,
+                conversation:r.conversation.clone(),..q};
             let anchor=Instant::now();
             let reply=ai_ipc::linux::claude_runtime_request(&self.selection.dir,read.clone()).await?;
             wire::validate_exchange(&read,&reply)?;
@@ -249,7 +252,7 @@ impl View{
         if generation!=self.generation||!self.ready()||self.stop.is_some(){return false;}
         let Some((v,end))=self.snapshot.as_ref().filter(|(_,end)|Instant::now()<*end)else{return false;};
         if if withdraw{!v.stop_pending}else{!v.can_stop}{return false;}
-        self.stop=Some((v.revision,withdraw,*end));self.wake=None;true
+        self.stop=Some((v.revision,withdraw,*end,v.conversation.clone()));self.wake=None;true
     }
     pub fn begin(&mut self)->Option<Request>{
         if self.busy{return None;}
