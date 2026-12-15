@@ -214,6 +214,12 @@ pub enum McpRevocationError {
     /// F18 revocation succeeded, but F01 CAS could not be completed.
     /// Exposure must stay disabled; authenticate a new recovery review.
     F01Pending(StoreError),
+    /// F18 deletion completed, but metadata retention needs an explicit
+    /// fresh cleanup review. Never restore the deleted credential.
+    MetadataPending{removed:usize,cause:StoreError},
+    /// The deletion call completed, but its final inventory/clock check
+    /// could not establish the postcondition. Keep metadata pinned.
+    CleanupPostcheck{removed:usize},
 }
 #[cfg(feature="credential-mcp-oauth")]
 pub struct McpRevocation {
@@ -346,7 +352,27 @@ impl<B:OsStore> Runtime<B>{
         if at<now||at-review.reviewed_ms>=60_000||std::time::Instant::now()>=review.until{
             return Err(E::Denied);
         }
-        service.cleanup_account(at,review.plan,true).await.map_err(E::Authority)
+        let removed=service.cleanup_account(at,review.plan,true).await.map_err(E::Authority)?;
+        // Re-read the canonical anchored inventory, not merely the
+        // removal count (a fresh retry may have zero slots to remove).
+        let fresh=clock.now_ms().map_err(|_|E::CleanupPostcheck{removed})?;
+        if fresh<at{return Err(E::CleanupPostcheck{removed});}
+        let inventory=service.account_inventory(fresh,&review.credential.account,0).await
+            .map_err(|_|E::CleanupPostcheck{removed})?;
+        use ai_provider_gateway::credential_vault::{Purpose,lifecycle::Health};
+        if !inventory.revoked||service.reconciliation_required()
+            ||!inventory.slots.iter().any(|status|status.slot.locator==review.credential.id
+                &&status.slot.generation==review.credential.generation
+                &&status.slot.account==review.credential.account
+                &&status.slot.purpose==Purpose::Connector&&status.health==Health::Deleted){
+            return Err(E::CleanupPostcheck{removed});
+        }
+        let recorded=clock.now_ms().map_err(|_|E::CleanupPostcheck{removed})?;
+        if recorded<fresh{return Err(E::CleanupPostcheck{removed});}
+        self.instance.release_brokered_record_pin(uid,&review.scope,&review.key,
+            &review.credential.account.owner,&credential_ref(&review.credential),recorded)
+            .await.map_err(|cause|E::MetadataPending{removed,cause})?;
+        Ok(removed)
     }
 }
 

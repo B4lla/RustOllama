@@ -231,3 +231,8 @@ Service aplica ready_or_retire antes de publicar marketplace, seleccionar, monta
 ### Cierre de incompatibilidades y señales de parada
 
 Se alinea el pin zeroize del broker MCP con el existente de F01 (1.9.2); no se cambia el MSRV ni se genera lockfile. RemoteSession y StdioSession conservan runtime propio opcional y lo retiran con shutdown_background al abandonar desde Tokio, después de solicitar cierre/parada; no se interpreta como prueba de muerte física. LocalOAuthAuthority::current y DaemonBackend::active señalan el stop original ante cualquier fallo de observación/reloj/F01, incluso antes de la comprobación de F18; se vuelve a revisar plazo y señal después del checkpoint. No se toca la autoridad de red ni se permite reintento. Sin compilación ni validaciones; disponibilidad/MSRV de dependencias y cierre físico pendientes de comprobación.
+
+
+### Retención de metadata tras limpieza física local
+
+El flujo de cleanup existente reconsulta inventario F18 tras la eliminación y sólo libera el pin del Record CAS si la generación/locator exactos constan Deleted, la cuenta sigue revocada y no hay reconciliación pendiente. F01 reutiliza la comprobación histórica de cleanup dentro de la misma transacción de CAS; exige scope/owner/epoch/ref, ausencia de alias vivos y llamadas pendientes, y created_ms igual a bound_ms. No borra esquemas, histórico ni blobs; la política de retención CAS existente decide su retirada posterior. Fallos post-cleanup dejan el Record fijado, con estado MetadataPending/CleanupPostcheck para revisión nueva; no restauran credenciales ni repiten efectos. Un plan explícito nuevo puede terminar la parte de metadata si el slot ya consta Deleted. Sin ejecución de limpieza, compilación ni validaciones.

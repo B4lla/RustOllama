@@ -231,11 +231,16 @@ impl Instance {
     /// revoked accounts), is used to detect unresolved effects.
     pub async fn connector_cleanup_ready(&self,uid:u32,scope:&PreferenceScope,
         k:&ConnectorAccountKey,expected_owner:&OwnerId,expected_ref:&str,now:u64)->Result<()> {
+        let mut tx=self.pool.begin().await?;
+        Self::connector_cleanup_ready_on(&mut tx,uid,scope,k,expected_owner,expected_ref,now).await?;
+        tx.commit().await?;Ok(())
+    }
+    async fn connector_cleanup_ready_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,expected_owner:&OwnerId,expected_ref:&str,now:u64)->Result<String> {
         if !key_ok(k)||!valid_id(expected_ref)||matches!(scope,PreferenceScope::Session(_)){
             return Err(StoreError::ExtensionTransition);
         }
-        let mut tx=self.pool.begin().await?;
-        let owner_id=owner(&mut tx,uid,scope).await?;
+        let owner_id=owner(tx,uid,scope).await?;
         if owner_id!=expected_owner.as_str(){return Err(StoreError::OwnerBinding);}
         let (kind,scope_id)=scope.parts();
         // A retired extension can still own historical credentials.
@@ -246,11 +251,11 @@ impl Instance {
             AND x.scope_kind=? AND x.scope_id=?)")
             .bind(&owner_id).bind(&k.installation).bind(&k.account).bind(int(k.epoch)?)
             .bind(expected_ref).bind(int(now)?).bind(kind).bind(scope_id)
-            .fetch_one(&mut *tx).await?;
+            .fetch_one(&mut **tx).await?;
         if exact!=1{return Err(StoreError::ExtensionTransition);}
         let active:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_account
             WHERE owner_id=? AND credential_ref=? AND revoked_ms IS NULL)")
-            .bind(&owner_id).bind(expected_ref).fetch_one(&mut *tx).await?;
+            .bind(&owner_id).bind(expected_ref).fetch_one(&mut **tx).await?;
         let unresolved:i64=sqlx::query_scalar("SELECT EXISTS(
             SELECT 1 FROM tool_call_intent i JOIN tool_call_status s USING(owner_id,call_id)
             LEFT JOIN connector_call_binding b USING(owner_id,call_id)
@@ -258,9 +263,46 @@ impl Instance {
                 AND a.account_id=b.account_id AND a.epoch=b.epoch
             WHERE i.owner_id=? AND s.state IN ('pending','dispatch_intent','unknown')
             AND (a.credential_ref=? OR (i.account_epoch IS NOT NULL AND b.call_id IS NULL)))")
-            .bind(&owner_id).bind(expected_ref).fetch_one(&mut *tx).await?;
+            .bind(&owner_id).bind(expected_ref).fetch_one(&mut **tx).await?;
         if active!=0||unresolved!=0{return Err(StoreError::AuthorityTransition);}
-        tx.commit().await?;Ok(())
+        Ok(owner_id)
+    }
+
+    /// Release only the metadata pin associated with the exact retired
+    /// brokered account after F18 verified its physical slot deletion.
+    /// No unlink, schema deletion or audit-history mutation here. The
+    /// existing CAS retirement workflow remains responsible for deletion.
+    #[cfg(feature="credential-mcp-oauth")]
+    pub async fn release_brokered_record_pin(&self,uid:u32,scope:&PreferenceScope,
+        k:&ConnectorAccountKey,expected_owner:&OwnerId,expected_ref:&str,now:u64)->Result<bool>{
+        let object=broker_object(expected_ref)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=Self::connector_cleanup_ready_on(&mut tx,uid,scope,k,expected_owner,expected_ref,now).await?;
+        let (kind,id)=scope.parts();
+        let row:Option<(Option<Vec<u8>>,i64,Option<i64>,i64,i64)>=sqlx::query_as(
+            "SELECT r.blob_hash,r.pinned,r.deleted_ms,r.created_ms,a.bound_ms
+             FROM cas_ref r JOIN connector_account a ON a.owner_id=r.owner_id
+             WHERE r.owner_id=? AND r.scope_kind=? AND r.scope_id=?
+             AND r.namespace='artifact' AND r.object_id=?
+             AND a.installation_id=? AND a.account_id=? AND a.epoch=?
+             AND a.credential_ref=? AND a.revoked_ms IS NOT NULL")
+            .bind(&owner).bind(kind).bind(id).bind(&object.id)
+            .bind(&k.installation).bind(&k.account).bind(int(k.epoch)?).bind(expected_ref)
+            .fetch_optional(&mut *tx).await?;
+        let Some((hash,pinned,deleted,created,bound))=row else{
+            // Older accounts may never have had a brokered record.
+            tx.commit().await?;return Ok(false);
+        };
+        if created!=bound||created>int(now)?{return Err(StoreError::AuthorityTransition);}
+        if deleted.is_some()||pinned==0{tx.commit().await?;return Ok(false);}
+        let hash=decode_hash(hash.ok_or(StoreError::Integrity)?)?;
+        let n=sqlx::query("UPDATE cas_ref SET pinned=0 WHERE owner_id=? AND scope_kind=? AND scope_id=?
+            AND namespace='artifact' AND object_id=? AND blob_hash=? AND created_ms=?
+            AND pinned=1 AND deleted_ms IS NULL")
+            .bind(&owner).bind(kind).bind(id).bind(&object.id).bind(hash.as_slice()).bind(created)
+            .execute(&mut *tx).await?.rows_affected();
+        if n!=1{return Err(StoreError::CasTransition);}
+        tx.commit().await?;Ok(true)
     }
     pub async fn revoke_connector_account(&mut self,uid:u32,scope:&PreferenceScope,k:&ConnectorAccountKey,now:u64)->Result<()> {
         if !key_ok(k) {return Err(StoreError::ExtensionTransition);}
