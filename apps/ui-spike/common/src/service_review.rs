@@ -207,7 +207,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext,ApplyAppearance}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -217,6 +217,8 @@ pub(crate) struct View{
     db:Option<crate::db_review::Config>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     history_pages:Vec<u64>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    appearance_consumed:bool,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -284,11 +286,52 @@ impl View{
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {let _=(p,next);None}
     }
+    // Only compatible concrete preferences are applied. System/absent preferences
+    // are intentionally not mapped to an arbitrary theme or language.
+    fn appearance(&self,p:Panel)->Option<(Option<crate::Theme>,Option<Locale>)>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            use ai_persistence::{OfflineSnapshot,Setting,Theme,Language};
+            if p!=Panel::Settings||self.appearance_consumed||self.pending.is_some(){return None;}
+            let Some((Panel::Settings,Ok(Review::Database(OfflineSnapshot::Preferences{theme,language,..}))))=&self.result else{return None;};
+            let theme=match theme.as_ref().map(|r|&r.value){
+                Some(Setting::Theme(Theme::Dark))=>Some(crate::Theme::Dark),
+                Some(Setting::Theme(Theme::Light))=>Some(crate::Theme::Light),_=>None,
+            };
+            let locale=match language.as_ref().map(|r|&r.value){
+                Some(Setting::Language(Language::English))=>Some(Locale::En),
+                Some(Setting::Language(Language::Spanish))=>Some(Locale::Es),_=>None,
+            };
+            (theme.is_some()||locale.is_some()).then_some((theme,locale))
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=p;None}
+    }
+    pub(crate) fn take_appearance(&mut self,p:Panel,revision:u64)->Option<(Option<crate::Theme>,Option<Locale>)>{
+        if self.action(p,Command::ApplyAppearance)!=Some(Action::ServiceReview{panel:p,revision,command:Command::ApplyAppearance}){return None;}
+        let appearance=self.appearance(p)?;
+        if !self.advance(){return None;}
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {self.appearance_consumed=true;}
+        Some(appearance)
+    }
+    pub(crate) fn invalidate_appearance(&mut self){
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if let Some(pending)=&self.pending{
+                if pending.panel==Panel::Settings{pending.cancel.store(true,Ordering::Release);}
+            }
+            if self.appearance(Panel::Settings).is_some(){
+                self.appearance_consumed=true;let _=self.advance();
+            }
+        }
+    }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
         match c{
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
+            Command::ApplyAppearance=>self.appearance(p).is_some(),
             Command::HistoryPrevious=>self.history_target(p,false).is_some(),
             Command::HistoryNext=>self.history_target(p,true).is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
@@ -308,6 +351,9 @@ impl View{
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
+        if p==Panel::Settings&&self.database_panel(p){
+            controls.push(("offline-appearance-apply",Text::PreferencesCaptureApply,Command::ApplyAppearance,false));
+        }
         if p==Panel::Chat&&self.database_panel(p){
             controls.extend([
                 ("offline-history-previous",Text::Previous,Command::HistoryPrevious,false),
@@ -330,6 +376,8 @@ impl View{
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
         let path=self.path(p)?.clone();self.result=None;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if p==Panel::Settings{self.appearance_consumed=false;}
         #[cfg(all(target_os="linux",feature="offline-db"))]
         let db_request=self.db.as_ref().and_then(|c|c.request(p)).map(|request|match request{
             ai_persistence::OfflineRequest::Chat{chat,after}=>ai_persistence::OfflineRequest::Chat{chat,after:self.history_pages.last().copied().unwrap_or(after)},
@@ -389,8 +437,10 @@ impl View{
         self.previous.remove(id);self.result=None;Ok(())
     }
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
-        if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        // Appearance is handed to Model via take_appearance, not this metadata dispatcher.
+        if c==Command::ApplyAppearance||self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
+            Command::ApplyAppearance=>None,
             Command::Read=>self.read(p),
             Command::HistoryPrevious=>self.move_history(p,false),
             Command::HistoryNext=>self.move_history(p,true),Command::Poll=>self.poll(p),
@@ -444,7 +494,13 @@ impl View{
                     "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
             }
             #[cfg(all(target_os="linux",feature="offline-db"))]
-            Ok(Review::Database(r))=>rows.extend(crate::db_review::lines(r,l)),
+            Ok(Review::Database(r))=>{
+                rows.extend(crate::db_review::lines(r,l));
+                if p==Panel::Settings{
+                    rows.push(if self.appearance_consumed{tr(l,"Appearance review consumed or invalidated; read again before applying.","Revisión de apariencia consumida o invalidada; vuelve a consultar antes de aplicar.")}
+                        else{tr(l,"Compatible concrete preferences may be applied to this window only. System and unset values are left unchanged.","Las preferencias concretas compatibles pueden aplicarse solo a esta ventana. Los valores del sistema o sin establecer no se modifican.")}.into());
+                }
+            },
             Ok(Review::Context(r))=>rows.extend(r.lines(l)),
             Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{
@@ -543,7 +599,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{5}else{3});
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{5}else if p==Panel::Settings{4}else{3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));
@@ -581,6 +637,29 @@ mod tests{
         assert!(v.action(Panel::Chat,Command::HistoryPrevious).is_some());
         v.navigate(Panel::Chat,Panel::Library);
         assert!(v.history_pages.is_empty());assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn database_appearance_is_explicit_single_use_and_manual_changes_invalidate()->io::Result<()>{
+        use ai_persistence::{OfflineSnapshot,PreferenceScope,ResolvedPreference,Setting,Theme,Language};
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"0".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let sample=|theme:Theme,language:Option<Language>|Some((Panel::Settings,Ok(Review::Database(OfflineSnapshot::Preferences{
+            scope:PreferenceScope::Global,theme:Some(ResolvedPreference{value:Setting::Theme(theme),source:PreferenceScope::Global}),
+            language:language.map(|value|ResolvedPreference{value:Setting::Language(value),source:PreferenceScope::Global}),
+        }))));
+        v.result=sample(Theme::System,Some(Language::Spanish));
+        let rev=v.revision;
+        assert!(v.take_appearance(Panel::Chat,rev).is_none());
+        assert_eq!(v.take_appearance(Panel::Settings,rev),Some((None,Some(Locale::Es))));
+        assert!(v.take_appearance(Panel::Settings,v.revision).is_none());
+        v.appearance_consumed=false;v.result=sample(Theme::Dark,None);
+        assert!(v.appearance(Panel::Settings).is_some());
+        v.invalidate_appearance();
+        assert!(v.take_appearance(Panel::Settings,v.revision).is_none());
+        v.appearance_consumed=false;v.result=sample(Theme::System,None);
+        assert!(v.action(Panel::Settings,Command::ApplyAppearance).is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
