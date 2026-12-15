@@ -1421,12 +1421,10 @@ async fn inventory_reply(
         return reply;
     }
     let summary = owner.summary();
-    // This endpoint deliberately never operates in an enabled state.
-    if summary.available {
-        return reply;
-    }
     let state = if summary.recovery_required {
         wire::State::Recovery
+    } else if summary.available && summary.dispatch_held == Some(false) {
+        wire::State::Ready
     } else {
         wire::State::Suspended
     };
@@ -1452,6 +1450,40 @@ async fn inventory_reply(
     }
     reply.state = state as i32;
     reply
+}
+/// A read-only inventory listener that can be retained alongside an
+/// admitted runtime, without opening a second instance or broker.
+pub struct CredentialInventory {
+    instance: Arc<Instance>,
+    listener: linux::Listener,
+}
+impl ProductCredentials {
+    pub fn bind_inventory(&self) -> Result<CredentialInventory, ControlError> {
+        Ok(CredentialInventory {
+            instance: Arc::clone(&self.instance),
+            listener: linux::Listener::bind_product_credentials(self.instance.instance_directory())?,
+        })
+    }
+}
+impl CredentialInventory {
+    /// Only read-only exchanges are subject to a short timeout. Neither
+    /// socket requests nor client errors grant admission or alter the broker.
+    pub async fn serve_once(&self, owner: &ProductCredentials) -> Result<bool, ControlError> {
+        if !Arc::ptr_eq(&self.instance, &owner.instance) {
+            return Err(ControlError::Identity);
+        }
+        let peer = match tokio::time::timeout(std::time::Duration::from_millis(5), self.listener.accept()).await {
+            Err(_) => return Ok(false),
+            Ok(Err(ControlError::Identity)) => return Ok(false),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(peer)) => peer,
+        };
+        match tokio::time::timeout(std::time::Duration::from_millis(20),
+            linux::product_credentials_session(peer, |uid, request| inventory_reply(owner, uid, request))).await {
+            Ok(Ok(())) => Ok(true),
+            _ => Ok(false),
+        }
+    }
 }
 /// Only metadata reads may be cancelled by shutdown. Journal maintenance
 /// runs outside select, so a signal cannot interrupt its durable writes.
