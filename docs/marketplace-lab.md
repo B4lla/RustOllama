@@ -106,3 +106,8 @@ Feature opt-in `ai-provider-gateway/connector-mcp`. `McpOperation` une Reservati
 ### Conexión del permiso F18 con el consumidor F01
 
 El DaemonBackend preparado ahora resuelve Session + CredentialRef autenticados y construye McpOperation exacto. Primero registra la reserva atómica F01, verifica el estado actual y sólo después solicita al productor F18 emitir/redeem y armar el grant. Una escritura parcial o un fallo de admisión conserva el hold incluso sin señal de stop. RegisteredStop ya no acepta watch::Receiver arbitrario: exige Dispatch correlacionado y Control del supervisor, obtiene StopObservation de sólo lectura con el deadline monotónico original. Current/terminal/delivery reciben operación y grant exactos. El productor debe acreditar asociación Control/Dispatch mediante registro físico F18; observar la señal no prueba esa asociación ni autoriza I/O. El canal cerrado bloquea. Una regresión con StopSource real sustituye fixtures del daemon que fabricaban señales. No hay productor de grant MCP registrado ni supervisor/custodia/terminal específico; el cierre genérico sigue bloqueado. El archivo del daemon aún no se registra por falta de las migraciones F01 en esta rama. Reconciliar StopObservation con #18 actualizado y mantener su stop hasta el cierre/entrega. No compilación, ejecución ni activación.
+
+
+### Reconciliación del cierre F18
+
+Se incorporan ocho fuentes de #18 dcbec551b4e08ce29f2c10c00eea47cf8d806734 para mantener el StopSource hasta el CAS terminal y el registro físico; se conservan StopObservation y las regresiones MCP de #13. No se activa un supervisor MCP ni se modifica otra rama. Pendientes las versiones posteriores de contención y el backend físico. Sin compilación ni validaciones.

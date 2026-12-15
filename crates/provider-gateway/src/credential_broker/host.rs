@@ -6,7 +6,7 @@
 //! users, peers and live observations before invoking it.
 use super::{
     Access, CredentialRef, Dispatch, Error as BrokerError, Grant, Hash, Live, Node, Operation,
-    Outcome, Review, connector_adapter, git_adapter,
+    Outcome, Phase, Review, connector_adapter, git_adapter,
     journal::{DurableBroker, JournalError},
     maintenance, native_adapter, remote_result, supervised,
 };
@@ -65,6 +65,26 @@ impl AccountCleanup {
     }
 }
 
+/// Exact, local-only review of a stopped registered execution. The
+/// private fields prevent constructing a recovery plan from IPC flags.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegisteredRecoveryPlan {
+    grant: Grant,
+    handle: Hash,
+    revisions: (u64, u64),
+}
+impl RegisteredRecoveryPlan {
+    pub fn grant(&self) -> Grant {
+        self.grant
+    }
+    pub fn handle(&self) -> Hash {
+        self.handle
+    }
+    pub fn revisions(&self) -> (u64, u64) {
+        self.revisions
+    }
+}
+
 /// No mutable journal references are exposed. A single host lock serializes
 /// maintenance, grants, revocations and adapter effects in this process.
 pub struct Service<B> {
@@ -110,6 +130,23 @@ impl<B: OsStore> Service<B> {
     pub fn dispatch_held(&self) -> bool {
         self.broker.dispatch_held()
     }
+
+    /// Shutdown/lease release must account for both journals and the
+    /// physical registry, including a registration retained after a
+    /// durable close. A poisoned registry is never considered idle.
+    pub fn reconciliation_required(&self) -> bool {
+        self.dispatch_held()
+            || self.vault.pending().is_some()
+            || !self.stop_registry.empty().unwrap_or(false)
+    }
+
+    /// Verify the suspended authority and both journals before releasing
+    /// the host lease. External cleanup must already be reconciled.
+    pub async fn shutdown_ready(&mut self) -> Result<bool, Error> {
+        self.verify().await?;
+        Ok(!self.available() && !self.reconciliation_required())
+    }
+
     pub fn revisions(&self) -> (u64, u64) {
         (self.broker.revision(), self.vault.revision())
     }
@@ -261,6 +298,43 @@ impl<B: OsStore> Service<B> {
                 self.emergency.push(grant);
             }
         }
+        // This service owns exactly one registry. A poisoned authority
+        // must stop its registered effect even if its journal is unreadable.
+        self.stop_registry.request_active_stop();
+    }
+
+    fn signal_registered_stops(&self) {
+        self.broker.signal_stops();
+        for grant in self.broker.stop_required() {
+            self.stop_registry.request_if_matches(&grant);
+        }
+    }
+
+    fn require_idle_registry(&self) -> Result<(), Error> {
+        if self.stop_registry.empty()? {
+            Ok(())
+        } else {
+            Err(Error::Recovery)
+        }
+    }
+
+    // Stop requests are latched independently from the broker's Control.
+    // Even a previously collected terminal cannot override a stop.
+    fn check_registered_stop(&mut self, now: u64, grant: &Grant) -> Result<(), Error> {
+        match self.stop_registry.stopped_for(grant) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                if self.broker.interrupt(now, grant).is_err() {
+                    self.fail_closed();
+                }
+                self.signal_registered_stops();
+                Err(Error::Recovery)
+            }
+            Err(error) => {
+                self.fail_closed();
+                Err(error)
+            }
+        }
     }
 
     async fn verify(&mut self) -> Result<(), Error> {
@@ -308,6 +382,7 @@ impl<B: OsStore> Service<B> {
         ttl: u64,
     ) -> Result<Review, Error> {
         self.verify().await?;
+        self.require_idle_registry()?;
         self.admit(now, &access)?;
         Ok(self.broker.review(now, access, live, evidence, ttl)?)
     }
@@ -321,6 +396,7 @@ impl<B: OsStore> Service<B> {
         push_confirmed: bool,
     ) -> Result<Grant, Error> {
         self.verify().await?;
+        self.require_idle_registry()?;
         self.admit(now, review.access())?;
         Ok(self
             .broker
@@ -335,6 +411,9 @@ impl<B: OsStore> Service<B> {
         live: &Live,
     ) -> Result<Dispatch, Error> {
         self.verify().await?;
+        // A reconciled journal does not by itself clear the physical stop
+        // registration. Every redemption path must respect that barrier.
+        self.require_idle_registry()?;
         self.admit(now, &live.access)?;
         let dispatch = self.broker.redeem(now, grant, peer, live).await?;
         self.git_outcome = None;
@@ -414,7 +493,7 @@ impl<B: OsStore> Service<B> {
         let result = self
             .broker
             .launch_git(now, d, live, repo, request, host, deadline, supervisor);
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     /// Explicit mutation path; no use of the synchronous Git adapter.
@@ -437,7 +516,7 @@ impl<B: OsStore> Service<B> {
         let result = self
             .broker
             .launch_push(now, d, live, repo, plan, host, deadline, supervisor);
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
 
@@ -469,7 +548,7 @@ impl<B: OsStore> Service<B> {
                 supervisor,
             )
             .await;
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     pub async fn launch_native(
@@ -486,7 +565,7 @@ impl<B: OsStore> Service<B> {
         let result = self
             .broker
             .launch_native(now, d, live, request, host, supervisor);
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     pub async fn accept_terminal(
@@ -499,15 +578,20 @@ impl<B: OsStore> Service<B> {
     ) -> Result<Outcome, Error> {
         self.verify().await?;
         let grant = d.grant();
+        self.check_registered_stop(now, &grant)?;
         if !matches!(&d.access().operation, Operation::Native(_))
             && !self
                 .vault
                 .current_for_completion(&d.access().credential, &grant, now)
         {
-            self.broker.interrupt(now, &grant)?;
+            let interrupted = self.broker.interrupt(now, &grant);
+            self.signal_registered_stops();
+            interrupted?;
             return Err(JournalError::Broker(BrokerError::Evidence).into());
         }
-        let result = self.broker.accept_terminal(now, d, live, ticket, event)?;
+        let result = self.broker.accept_terminal(now, d, live, ticket, event);
+        self.signal_registered_stops();
+        let result = result?;
         if matches!(&d.access().operation, Operation::Git(_)) {
             self.git_outcome = Some((grant, result));
         }
@@ -524,6 +608,7 @@ impl<B: OsStore> Service<B> {
     ) -> Result<remote_result::PendingReceipt, Error> {
         self.verify().await?;
         let grant = d.grant();
+        self.check_registered_stop(now, &grant)?;
         if (!matches!(&d.access().operation, Operation::Native(_))
             && !self
                 .vault
@@ -531,14 +616,21 @@ impl<B: OsStore> Service<B> {
             || (matches!(&d.access().operation, Operation::Git(_))
                 && self.git_outcome != Some((grant, result.outcome)))
         {
-            self.broker.interrupt(now, &grant)?;
+            let interrupted = self.broker.interrupt(now, &grant);
+            self.signal_registered_stops();
+            interrupted?;
             return Err(JournalError::Broker(BrokerError::Evidence).into());
         }
-        let receipt = self
+        let result = self
             .broker
             .complete_remote(now, d, evidence, result, live)
-            .await?;
-        self.broker.close_dispatch(&mut self.vault, &grant).await?;
+            .await;
+        self.signal_registered_stops();
+        let receipt = result?;
+        if let Err(error) = self.broker.close_dispatch(&mut self.vault, &grant).await {
+            self.fail_closed();
+            return Err(error.into());
+        }
         self.git_outcome = None;
         Ok(receipt)
     }
@@ -550,6 +642,7 @@ impl<B: OsStore> Service<B> {
         live: &Live,
     ) -> Result<Vec<u8>, Error> {
         self.verify().await?;
+        self.require_idle_registry()?;
         self.admit(now, &live.access)?;
         Ok(self.broker.publish_remote(now, receipt, peer, live)?)
     }
@@ -562,6 +655,7 @@ impl<B: OsStore> Service<B> {
         confirmed: bool,
     ) -> Result<(), Error> {
         self.verify().await?;
+        self.require_idle_registry()?;
         if !self.broker.available() || self.broker.dispatch_held() {
             return Err(JournalError::Busy.into());
         }
@@ -581,17 +675,24 @@ impl<B: OsStore> Service<B> {
         confirmed: bool,
     ) -> Result<(), Error> {
         self.verify().await?;
-        Ok(self
+        self.require_idle_registry()?;
+        let result = self
             .broker
             .rotate_vault(&mut self.vault, now, old, new, secret, mode, confirmed)
-            .await?)
+            .await;
+        self.signal_registered_stops();
+        Ok(result?)
     }
     pub async fn remove(&mut self, now: u64, slot: &Slot, confirmed: bool) -> Result<(), Error> {
         self.verify().await?;
-        Ok(self
+        // Removal may revoke an active credential before returning Busy.
+        // Never block revocation merely because the stop registry is active.
+        let result = self
             .broker
             .remove_vault(&mut self.vault, now, slot, confirmed)
-            .await?)
+            .await;
+        self.signal_registered_stops();
+        Ok(result?)
     }
     pub async fn revoke_account(
         &mut self,
@@ -601,25 +702,25 @@ impl<B: OsStore> Service<B> {
         self.check_account(account)?;
         self.verify().await?;
         let result = self.broker.revoke_account(now, account).await;
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     pub async fn revoke_node(&mut self, now: u64, node: Hash) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
         let result = self.broker.revoke_node(now, node).await;
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     pub async fn revoke_job(&mut self, now: u64, job: &JobId) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
         let result = self.broker.revoke_job(now, job).await;
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     pub async fn interrupt(&mut self, now: u64, grant: &Grant) -> Result<(), Error> {
         self.verify().await?;
         let result = self.broker.interrupt(now, grant);
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
     }
     /// Stop request acceptance is not evidence that effects have stopped.
@@ -634,7 +735,7 @@ impl<B: OsStore> Service<B> {
         zero_additional_cost: bool,
     ) -> Result<(), Error> {
         self.verify().await?;
-        self.broker
+        let result = self.broker
             .reconcile_live(
                 now,
                 grant,
@@ -643,9 +744,13 @@ impl<B: OsStore> Service<B> {
                 effects_resolved,
                 zero_additional_cost,
             )
-            .await?;
-        self.broker.signal_stops();
-        self.broker.close_dispatch(&mut self.vault, grant).await?;
+            .await;
+        self.signal_registered_stops();
+        result?;
+        if let Err(error) = self.broker.close_dispatch(&mut self.vault, grant).await {
+            self.fail_closed();
+            return Err(error.into());
+        }
         self.git_outcome = None;
         Ok(())
     }
@@ -656,19 +761,129 @@ impl<B: OsStore> Service<B> {
         confirmed: bool,
     ) -> Result<Vec<Grant>, Error> {
         self.verify().await?;
+        if available {
+            self.require_idle_registry()?;
+        }
         let result = self.broker.set_available(now, available, confirmed).await;
-        self.broker.signal_stops();
+        self.signal_registered_stops();
         Ok(result?)
+    }
+
+    /// Observe abandonment independently of the caller collecting a
+    /// terminal. A latched stop is not proof of cleanup; it moves the
+    /// live effect to Unknown, retaining both journals for recovery.
+    async fn observe_registered_stop(&mut self, now: u64) -> Result<(), Error> {
+        let stopped = match self.stop_registry.stopped_identity() {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                self.fail_closed();
+                return Err(error);
+            }
+        };
+        if let Some((grant, _)) = stopped {
+            match self.broker.phase(&grant) {
+                Some(Phase::Dispatched | Phase::Unknown) if self.dispatch_held() => {
+                    if let Err(error) = self.broker.record_registered_stop(now, &grant).await {
+                        self.fail_closed();
+                        return Err(error.into());
+                    }
+                    self.signal_registered_stops();
+                }
+                Some(Phase::Reconciled) if !self.dispatch_held() => {
+                    // Legacy two-step reconciliation may still own the
+                    // physical registration until explicit clear.
+                }
+                _ => {
+                    self.fail_closed();
+                    return Err(Error::Recovery);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit cancellation for the exact registered execution.
+    /// The physical stop is latched before persisting Unknown. Caller
+    /// must keep the runtime/lease until independent cleanup evidence.
+    pub async fn request_registered_stop(
+        &mut self,
+        now: u64,
+        grant: &Grant,
+        handle: Hash,
+    ) -> Result<(), Error> {
+        self.verify().await?;
+        if !self.dispatch_held()
+            || !matches!(self.broker.phase(grant), Some(Phase::Dispatched | Phase::Unknown))
+        {
+            return Err(Error::Recovery);
+        }
+        self.stop_registry.request_exact_stop(grant, handle)?;
+        self.observe_registered_stop(now).await
+    }
+
+    /// Obtain the exact stopped execution and both current journal
+    /// revisions. The caller still owes trusted cleanup/cost evidence.
+    pub async fn plan_registered_recovery(
+        &mut self,
+        now: u64,
+    ) -> Result<RegisteredRecoveryPlan, Error> {
+        self.verify().await?;
+        self.observe_registered_stop(now).await?;
+        let (grant, handle) = self.stop_registry.stopped_identity()?.ok_or(Error::Recovery)?;
+        if !self.dispatch_held() || self.broker.phase(&grant) != Some(Phase::Unknown) {
+            return Err(Error::Recovery);
+        }
+        Ok(RegisteredRecoveryPlan {
+            grant,
+            handle,
+            revisions: self.revisions(),
+        })
+    }
+
+    /// Trusted host/operator only. Revalidate the exact plan before
+    /// consuming cleanup evidence; never infer cleanup from a stop bit
+    /// or from a direct child exit. Keep the registry on any failure.
+    pub async fn reconcile_registered(
+        &mut self,
+        now: u64,
+        plan: RegisteredRecoveryPlan,
+        evidence: EvidenceId,
+        confirmed: bool,
+        effects_resolved: bool,
+        zero_additional_cost: bool,
+    ) -> Result<(), Error> {
+        let current = self.plan_registered_recovery(now).await?;
+        if current != plan {
+            return Err(JournalError::Stale.into());
+        }
+        self.reconcile(
+            now,
+            &plan.grant,
+            evidence,
+            confirmed,
+            effects_resolved,
+            zero_additional_cost,
+        ).await?;
+        let registry = self.stop_registry();
+        if let Err(error) = registry.clear_reconciled(self, &plan.grant, plan.handle).await {
+            self.fail_closed();
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn tick(&mut self, now: u64, warning_ms: u64) -> Result<maintenance::Report, Error> {
         self.verify().await?;
+        self.observe_registered_stop(now).await?;
         match self
             .broker
             .maintenance_tick(&mut self.vault, now, warning_ms)
             .await
         {
-            Ok(report) => Ok(report),
+            Ok(report) => {
+                self.signal_registered_stops();
+                Ok(report)
+            }
             Err(error) => {
                 self.fail_closed();
                 Err(error.into())
@@ -753,6 +968,26 @@ impl StopSignal {
     }
 }
 
+/// Request the exact physical stop on abandonment, even when the registry
+/// retains a sender. Never release the registration or durable hold here.
+struct StopOnDrop(Option<StopSignal>);
+impl StopOnDrop {
+    fn request(&self) {
+        if let Some(signal) = &self.0 {
+            signal.sender.send_replace(true);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.request();
+    }
+}
+
 /// One independent cancellation signal per principal-wide dispatch.
 /// The scheduler may clone this registry without borrowing the running
 /// supervisor. Uncertain effects retain their registration until recovery.
@@ -769,12 +1004,66 @@ impl StopRegistry {
         Ok(self.active.lock().map_err(|_| Error::StopFailed)?.is_none())
     }
 
+    fn request_if_matches(&self, grant: &Grant) {
+        // A missing registered signal is normal for laboratory adapters.
+        // A poisoned mutex must not prevent best-effort cancellation.
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signal) = active.as_ref().filter(|s| s.grant == *grant) {
+            signal.sender.send_replace(true);
+        }
+    }
+
+    fn request_active_stop(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signal) = active.as_ref() {
+            signal.sender.send_replace(true);
+        }
+    }
+
+    fn stopped_for(&self, grant: &Grant) -> Result<bool, Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        match active.as_ref() {
+            None => Ok(false),
+            Some(signal) if signal.grant == *grant => Ok(*signal.sender.borrow()),
+            Some(_) => Err(Error::StopFailed),
+        }
+    }
+
+    fn request_exact_stop(&self, grant: &Grant, handle: Hash) -> Result<(), Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        let signal = active.as_ref().filter(|s| s.matches(grant, handle))
+            .ok_or(Error::StopFailed)?;
+        signal.sender.send_replace(true);
+        Ok(())
+    }
+
+    fn stopped_identity(&self) -> Result<Option<(Grant, Hash)>, Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        Ok(active.as_ref().and_then(|signal| {
+            if *signal.sender.borrow() {
+                Some((signal.grant, signal.handle))
+            } else {
+                None
+            }
+        }))
+    }
+
     pub fn register(&self, grant: &Grant, handle: Hash, signal: StopSignal) -> Result<(), Error> {
         let mut active = self.active.lock().map_err(|_| Error::StopFailed)?;
-        if active.is_some() || !signal.matches(grant, handle) {
+        if active.is_some() || !signal.matches(grant, handle) || *signal.sender.borrow() {
             return Err(Error::StopFailed);
         }
         *active = Some(signal);
+        Ok(())
+    }
+
+    fn release_completed(&self, grant: &Grant, handle: Hash) -> Result<(), Error> {
+        let mut active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        if !active.as_ref().is_some_and(|s| s.matches(grant, handle) && !*s.sender.borrow()) {
+            // A stop racing the durable close must suppress publication.
+            return Err(Error::StopFailed);
+        }
+        *active = None;
         Ok(())
     }
 
@@ -799,7 +1088,10 @@ impl StopRegistry {
             return Err(Error::StopFailed);
         }
         service.verify().await?;
-        if service.dispatch_held() {
+        if service.dispatch_held()
+            || service.broker.phase(grant) != Some(Phase::Reconciled)
+            || self.stopped_identity()? != Some((*grant, handle))
+        {
             return Err(Error::Recovery);
         }
         self.release(grant, handle)
@@ -841,6 +1133,7 @@ pub trait ConnectorCollector: supervised::ConnectorSupervisor {
 /// on drop (or when Control closes) and the host must reconcile uncertain
 /// effects. Do not abort an in-progress durable journal write.
 pub struct ConnectorRun<B, S> {
+    stop: StopOnDrop,
     service: Arc<Mutex<Service<B>>>,
     dispatch: Dispatch,
     ticket: supervised::Ticket,
@@ -908,7 +1201,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         mut supervisor: S,
         registry: Option<StopRegistry>,
     ) -> Result<Self, Error> {
-        let (dispatch, ticket) = {
+        let (dispatch, ticket, stop) = {
             let mut authority = service.lock().await;
             if let Some(registry) = &registry {
                 if !registry.same_instance(&authority.stop_registry) {
@@ -949,20 +1242,29 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                     return Err(error);
                 }
             };
-            if let Some(registry) = &registry {
-                let registered = supervisor
-                    .stop_signal()
-                    .ok_or(Error::StopFailed)
-                    .and_then(|signal| registry.register(&grant, ticket.handle, signal));
-                if let Err(error) = registered {
+            let stop = if let Some(registry) = &registry {
+                let signal = match supervisor.stop_signal() {
+                    Some(signal) if signal.matches(&grant, ticket.handle) => signal,
+                    _ => {
+                        let _ = authority.interrupt(now, &grant).await;
+                        authority.fail_closed();
+                        return Err(Error::StopFailed);
+                    }
+                };
+                let stop = StopOnDrop(Some(signal.clone()));
+                if let Err(error) = registry.register(&grant, ticket.handle, signal) {
                     let _ = authority.interrupt(now, &grant).await;
                     authority.fail_closed();
                     return Err(error);
                 }
-            }
-            (dispatch, ticket)
+                stop
+            } else {
+                StopOnDrop(None)
+            };
+            (dispatch, ticket, stop)
         };
         Ok(Self {
+            stop,
             service,
             dispatch,
             ticket,
@@ -975,6 +1277,25 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
 
     pub fn deadline_ms(&self) -> u64 {
         self.ticket.deadline_ms()
+    }
+
+    /// Stop the registered physical effect and persist its interruption.
+    /// Does not collect, publish or clear the registration. The legacy
+    /// unregistered lab path cannot use this host cancellation API.
+    pub async fn request_stop(&self, clock: &impl Clock) -> Result<(), Error> {
+        if self.registry.is_none() {
+            return Err(Error::StopFailed);
+        }
+        self.stop.request();
+        let mut authority = self.service.lock().await;
+        let now = match clock.now_ms() {
+            Ok(now) => now,
+            Err(_) => {
+                authority.fail_closed();
+                return Err(Error::Clock);
+            }
+        };
+        authority.request_registered_stop(now, &self.dispatch.grant(), self.ticket.handle).await
     }
 
     /// Wait outside the authority lock. Cancellation of this wait leaves
@@ -995,6 +1316,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
             }
             Err(error) => {
                 self.collection_failed = true;
+                self.stop.request();
                 Err(error)
             }
         }
@@ -1011,6 +1333,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         evidence: EvidenceId,
     ) -> Result<remote_result::PendingReceipt, Error> {
         let Self {
+            mut stop,
             service,
             dispatch,
             ticket,
@@ -1066,11 +1389,12 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
             )
             .await?;
         if let Some(registry) = registry {
-            if let Err(error) = registry.release(&grant, handle) {
+            if let Err(error) = registry.release_completed(&grant, handle) {
                 authority.fail_closed();
                 return Err(error);
             }
         }
+        stop.disarm();
         Ok(receipt)
     }
 }

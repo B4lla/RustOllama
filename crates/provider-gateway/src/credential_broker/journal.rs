@@ -354,6 +354,14 @@ impl SqliteAuthorityJournal {
     }
 }
 
+/// The terminal was verified, but the authority/vault closure has not
+/// yet committed. Keep the same stop source alive until that boundary.
+struct AcceptedFlight {
+    grant: Grant,
+    deadline_ms: u64,
+    stop: super::supervised::StopSource,
+}
+
 /// Single writer, with a principal-wide single-dispatch limit. The limit
 /// is intentionally conservative pending durable per-account effect leases.
 /// No mutable reference to the underlying volatile Broker is exported.
@@ -369,6 +377,7 @@ pub struct DurableBroker {
     push_outcome: Option<Outcome>,
     native_terminal: Option<super::native_adapter::Terminal>,
     flight: Option<super::supervised::Flight>,
+    accepted: Option<AcceptedFlight>,
 }
 
 impl DurableBroker {
@@ -413,6 +422,7 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            accepted: None,
         })
     }
 
@@ -481,6 +491,7 @@ impl DurableBroker {
             push_outcome: None,
             native_terminal: None,
             flight: None,
+            accepted: None,
         };
         this.persist().await?;
         Ok(this)
@@ -540,7 +551,21 @@ impl DurableBroker {
                 flight.stop.request();
             }
         }
+        if let Some(accepted) = &self.accepted {
+            if self.poisoned || !self.broker.available
+                || !matches!(self.broker.phase(&accepted.grant),
+                    Some(Phase::Dispatched | Phase::Completed | Phase::Failed | Phase::Cancelled))
+                || accepted.stop.expired()
+            {
+                accepted.stop.request();
+            }
+        }
     }
+    fn stop_source(&self) -> Option<&super::supervised::StopSource> {
+        self.flight.as_ref().map(|f| &f.stop)
+            .or_else(|| self.accepted.as_ref().map(|f| &f.stop))
+    }
+
     pub(crate) fn check_pair<B: OsStore>(
         &self,
         vault: &DurableVault<B>,
@@ -657,7 +682,10 @@ impl DurableBroker {
         self.signal_stops();
         self.poisoned = true;
         let mut stop_on_failure =
-            super::supervised::StopOnFailure(self.flight.as_ref().map(|f| &f.stop));
+            super::supervised::StopOnFailure(
+                self.flight.as_ref().map(|f| &f.stop)
+                    .or_else(|| self.accepted.as_ref().map(|f| &f.stop)),
+            );
         self.revision = self
             .journal
             .save(
@@ -725,6 +753,7 @@ impl DurableBroker {
         self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
+        self.accepted = None;
         self.persist().await?;
         Ok(dispatch)
     }
@@ -909,7 +938,7 @@ impl DurableBroker {
     // Tighten (never extend) the execution deadline using local host proof
     // and slot expiry. Maintenance can observe it while the effect runs.
     fn limit_flight(&mut self, now: u64, d: &Dispatch, deadline: u64) -> Result<u64, JournalError> {
-        if self.flight.is_some() {
+        if self.flight.is_some() || self.accepted.is_some() {
             return Err(JournalError::Busy);
         }
         let entry = self
@@ -939,7 +968,7 @@ impl DurableBroker {
         stop: super::supervised::StopSource,
     ) -> Result<super::supervised::Ticket, JournalError> {
         let handle = match launched {
-            Ok(handle) if valid(handle) && !stop.expired() => handle,
+            Ok(handle) if valid(handle) && !stop.expired() && !stop.requested() => handle,
             _ => {
                 self.broker.interrupt(now, &d.grant())?;
                 return Err(JournalError::Recovery);
@@ -1113,6 +1142,7 @@ impl DurableBroker {
             || !flight.matches(&ticket, &event)
             || now >= flight.deadline_ms
             || flight.stop.expired()
+            || flight.stop.requested()
         {
             self.broker.interrupt(now, &d.grant())?;
             self.signal_stops();
@@ -1159,7 +1189,14 @@ impl DurableBroker {
             _ => None,
         };
         match outcome {
-            Some(outcome) => Ok(outcome),
+            Some(outcome) => {
+                self.accepted = Some(AcceptedFlight {
+                    grant: flight.grant,
+                    deadline_ms: flight.deadline_ms,
+                    stop: flight.stop,
+                });
+                Ok(outcome)
+            }
             None => {
                 self.broker.interrupt(now, &d.grant())?;
                 Err(JournalError::Broker(Error::Evidence))
@@ -1178,16 +1215,23 @@ impl DurableBroker {
         if self.flight.is_some() {
             return Err(JournalError::Busy);
         }
+        if self.accepted.as_ref().is_some_and(|accepted| {
+            accepted.grant != d.grant() || now >= accepted.deadline_ms
+                || accepted.stop.expired() || accepted.stop.requested()
+        }) {
+            self.interrupt(now, &d.grant())?;
+            return Err(JournalError::Broker(Error::Evidence));
+        }
         if matches!(&d.access().operation, Operation::Git(op) if op.action == super::GitAction::Push)
             && self.push_outcome != Some(result.outcome)
         {
-            self.broker.interrupt(now, &d.grant())?;
+            self.interrupt(now, &d.grant())?;
             return Err(JournalError::Broker(Error::Evidence));
         }
         if matches!(&d.access().operation, Operation::Connector(_))
             && (self.connector_outcome != Some(result.outcome) || !result.zero_additional_cost)
         {
-            self.broker.interrupt(now, &d.grant())?;
+            self.interrupt(now, &d.grant())?;
             return Err(JournalError::Broker(Error::Evidence));
         }
         if matches!(&d.access().operation, Operation::Native(_))
@@ -1198,10 +1242,12 @@ impl DurableBroker {
                     && t.effects_resolved == result.effects_resolved
             })
         {
-            self.broker.interrupt(now, &d.grant())?;
+            self.interrupt(now, &d.grant())?;
             return Err(JournalError::Broker(Error::Evidence));
         }
-        self.broker.finish(now, d, result, live)?;
+        let result = self.broker.finish(now, d, result, live);
+        self.signal_stops();
+        result?;
         // Retain hold until the consumer and (if used) vault are finalized.
         self.persist().await
     }
@@ -1323,6 +1369,26 @@ impl DurableBroker {
         Ok(result?)
     }
 
+    /// A physical registered stop can arrive with no collector left.
+    /// Record the interruption once, with the original hold intact.
+    /// A repeated maintenance tick never writes another checkpoint for
+    /// the same already-Unknown effect.
+    pub(crate) async fn record_registered_stop(
+        &mut self,
+        now: u64,
+        grant: &Grant,
+    ) -> Result<(), JournalError> {
+        self.same_live(grant)?;
+        match self.broker.phase(grant) {
+            Some(Phase::Dispatched) => {
+                self.interrupt(now, grant)?;
+                self.persist().await
+            }
+            Some(Phase::Unknown) => Ok(()),
+            _ => Err(JournalError::Recovery),
+        }
+    }
+
     pub fn advance(&mut self, now: u64) -> Result<(), JournalError> {
         self.healthy()?;
         let result = self.broker.advance(now);
@@ -1380,10 +1446,14 @@ impl DurableBroker {
         if !self.hold.as_ref().is_some_and(|h| h.vault_use) {
             return Err(JournalError::Vault);
         }
-        vault
-            .finish_use(&self.broker, grant)
-            .await
-            .map_err(|_| JournalError::Vault)?;
+        {
+            let mut stop_on_failure = super::supervised::StopOnFailure(self.stop_source());
+            vault
+                .finish_use(&self.broker, grant)
+                .await
+                .map_err(|_| JournalError::Vault)?;
+            stop_on_failure.0 = None;
+        }
         self.clear().await
     }
 
@@ -1394,7 +1464,24 @@ impl DurableBroker {
         self.push_outcome = None;
         self.native_terminal = None;
         self.flight = None;
-        self.persist().await
+        // Keep the accepted source armed across the final CAS. A
+        // cancelled/failed write must still stop the physical consumer.
+        self.persist().await?;
+        if let Some(mut accepted) = self.accepted.take() {
+            if matches!(self.broker.phase(&accepted.grant),
+                Some(Phase::Completed | Phase::Failed | Phase::Cancelled))
+            {
+                if accepted.stop.requested() || accepted.stop.expired() {
+                    // The durable effect may already be terminal, but no
+                    // receipt may escape this uncertain close.
+                    self.poisoned = true;
+                    return Err(JournalError::Recovery);
+                }
+                accepted.stop.disarm();
+            }
+            // Reconciled/failed recovery drops the armed stop source.
+        }
+        Ok(())
     }
 
     /// Recovery never restarts the previous operation. The host must prove
