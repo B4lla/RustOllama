@@ -670,6 +670,22 @@ impl Journal {
         self.publish_current(store, previous)
     }
 
+    /// Principal-side preflight for selecting a particular profile. No
+    /// worker is reserved, no grant is issued and no credential is read.
+    pub(crate) fn review_ready_profile(&self, store: &mut impl AnchorStore, now: u64,
+        review: &SelectionReview) -> Result<View, Error> {
+        self.require_published(store)?;
+        let key = self.check_selection(now, review)?;
+        let p = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if p.status != Status::Ready || p.hold.is_some() || p.identity.is_none()
+            || self.scoped.contains_key(&key) || self.parked.contains_key(&key)
+            || self.retained_active.contains_key(&key) || self.registration_pending.contains_key(&key)
+        {
+            return Err(Error::Busy);
+        }
+        Ok(View::from(p))
+    }
+
     /// Explicit account selection only. No ranking by usage, fallback or
     /// quota-based rotation. The central account registry and broker must
     /// separately verify the current generation, workspace and permissions.

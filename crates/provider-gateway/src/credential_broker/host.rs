@@ -20,6 +20,7 @@ use ai_domain::{EvidenceId, JobId};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
+pub mod codex_accounts;
 mod registered;
 pub use registered::{RegisteredCollector, RegisteredRun};
 

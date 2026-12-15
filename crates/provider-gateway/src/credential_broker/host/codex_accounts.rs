@@ -1,0 +1,266 @@
+//! Principal-local account management over the existing Codex profile
+//! journal and central Credential Broker. No token access, browser automation,
+//! untrusted IPC inputs, provider fallback, or implicit account selection.
+//! The daemon must own the exclusive F01 lease and serialize all consumers.
+use super::{BrokerError, Clock, Error as BrokerHostError, JournalError, Service, OsStore};
+use crate::{AccountId, AccountKey, Negotiated, ProviderId,
+    codex::{checkpoint::Anchor, profile_journal::{self as profiles, AnchorStore, Journal,
+        ManualSwitchReview, SelectionReview, Status, View}},
+    credential_broker::{Access, CredentialRef, Grant, Hash, Live, Operation},
+    lifecycle::{Pool, sessions::Book}};
+use ai_domain::{EvidenceId, OwnerId};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Broker(BrokerHostError),
+    Profile(profiles::Error),
+    /// The central revocation is durable; the local profile must be
+    /// reconciled. This must not be presented as a completed logout.
+    LocalAfterRevocation(profiles::Error),
+    Stale,
+    Busy,
+    Denied,
+}
+impl From<BrokerHostError> for Error {
+    fn from(e: BrokerHostError) -> Self { Self::Broker(e) }
+}
+impl From<JournalError> for Error {
+    fn from(e: JournalError) -> Self { Self::Broker(e.into()) }
+}
+impl From<profiles::Error> for Error {
+    fn from(e: profiles::Error) -> Self { Self::Profile(e) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountEntry {
+    pub account: AccountId,
+    pub generation: u64,
+    pub status: Status,
+    pub held: bool,
+    pub centrally_revoked: bool,
+    /// Metadata only: a fresh authenticated selection review is mandatory.
+    pub selectable: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPage {
+    pub entries: Vec<AccountEntry>,
+    pub next_after: Option<AccountId>,
+    pub broker_available: bool,
+    pub dispatch_held: bool,
+}
+
+fn codex_key(owner: &OwnerId, account: AccountId) -> Result<AccountKey, Error> {
+    Ok(AccountKey { owner: owner.clone(),
+        provider: ProviderId::parse("codex").map_err(|_| Error::Denied)?, account })
+}
+
+// No provider identity or token bytes enter the locator. The credential
+// broker keeps any already-known exact locator; do not rotate around a
+// revoked locator or conflicting generation.
+fn proposed_locator(account: &AccountKey, profile: Hash) -> Hash {
+    let mut h = Sha256::new();
+    for field in [b"rust-ai/codex-native-profile/v1".as_slice(),
+        account.owner.as_str().as_bytes(), account.provider.as_str().as_bytes(),
+        account.account.as_str().as_bytes(), profile.as_slice()] {
+        h.update((field.len() as u64).to_le_bytes());
+        h.update(field);
+    }
+    h.finalize().into()
+}
+fn idle(pool: &mut Pool, account: &AccountKey, now: u64) -> Result<(), Error> {
+    pool.advance(now).map_err(|_| Error::Stale)?;
+    if pool.views().iter().any(|w| &w.thread.binding().selection().account == account)
+        || pool.retired().any(|r| &r.account == account && r.reconciliation.is_none())
+    {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+fn check_access(access: &Access, live: &Live, selection: &SelectionReview,
+    reference: &CredentialRef, now: u64) -> Result<(), Error> {
+    let Operation::Native(native) = &access.operation else { return Err(Error::Denied); };
+    let provider = live.provider.as_ref().ok_or(Error::Denied)?;
+    if &live.access != access || &access.credential != reference
+        || access.job.run != selection.run || access.job.scope != selection.scope
+        || access.policy_revision != selection.policy
+        || native.thread.binding().selection().account != selection.snapshot.key
+        || provider.profile != selection.snapshot
+        || !provider.native_use_authorized || !provider.zero_additional_cost_confirmed
+    {
+        return Err(Error::Denied);
+    }
+    native.thread.binding().revalidate(&provider.profile, &provider.negotiated, now)
+        .map_err(|_| Error::Stale)
+}
+
+impl<B: OsStore> Service<B> {
+    fn check_codex_owner(&self, account: &AccountKey) -> Result<(), Error> {
+        self.check_account(account)?;
+        if account.provider.as_str() != "codex" { return Err(Error::Denied); }
+        Ok(())
+    }
+
+    /// Bounded account picker read model. An unavailable broker or an
+    /// unresolved global native hold makes every entry non-selectable.
+    /// No account identity, profile path, locator or credential is returned.
+    pub async fn codex_account_page(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        owner: &OwnerId, after: Option<&AccountId>, limit: usize,
+    ) -> Result<AccountPage, Error> {
+        if owner != self.broker.owner() { return Err(Error::Denied); }
+        self.verify().await?;
+        let rows = journal.list_accounts(store, owner, after, limit)?;
+        let available = self.available();
+        let held = self.dispatch_held() || !self.stop_registry.empty()?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = codex_key(owner, row.account.clone())?;
+            let view = journal.view(&key)?.ok_or(Error::Stale)?;
+            let centrally_revoked = self.broker.account_revoked(&key);
+            let locator_ok = self.broker.native_reference(&key, row.generation,
+                proposed_locator(&key, view.profile)).is_ok();
+            entries.push(AccountEntry {
+                account: row.account, generation: row.generation, status: row.status,
+                held: row.held, centrally_revoked,
+                selectable: available && !held && !centrally_revoked && locator_ok
+                    && row.status == Status::Ready && !row.held && view.identity.is_some(),
+            });
+        }
+        journal.require_published(store)?;
+        let next_after = if entries.len() == limit {
+            entries.last().map(|row| row.account.clone())
+        } else { None };
+        Ok(AccountPage { entries, next_after, broker_available: available, dispatch_held: held })
+    }
+
+    fn ready_codex_reference(&self, journal: &Journal, store: &mut impl AnchorStore,
+        now: u64, review: &SelectionReview) -> Result<(View, CredentialRef), Error> {
+        self.check_codex_owner(&review.snapshot.key)?;
+        if !self.available() || self.dispatch_held() || !self.stop_registry.empty()? {
+            return Err(Error::Busy);
+        }
+        let view = journal.review_ready_profile(store, now, review)?;
+        let reference = self.broker.native_reference(&review.snapshot.key, view.generation,
+            proposed_locator(&review.snapshot.key, view.profile))?;
+        Ok((view, reference))
+    }
+
+    /// Metadata-only credential reference for the explicitly selected
+    /// Codex account. It is not a bearer grant and may not be sent over IPC.
+    pub async fn select_codex_profile(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        clock: &impl Clock, review: &SelectionReview,
+    ) -> Result<CredentialRef, Error> {
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        let (_, reference) = self.ready_codex_reference(journal, store, now, review)?;
+        Ok(reference)
+    }
+
+    /// Review and issue the actual broker grant for an exact Codex turn.
+    /// The registered supervisor still has to redeem it and verify official
+    /// native identity, prompt hash, containment and terminal evidence.
+    /// Issuing a grant is not a journal reservation or physical launch.
+    pub async fn issue_codex_turn(&mut self, journal: &Journal, store: &mut impl AnchorStore,
+        clock: &impl Clock, selection: &SelectionReview, access: Access, live: &Live,
+        evidence: EvidenceId, nonce: Hash, confirmed: bool,
+    ) -> Result<Grant, Error> {
+        if !confirmed || evidence == selection.evidence { return Err(Error::Denied); }
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        let anchor = journal.require_published(store)?;
+        let (_, reference) = self.ready_codex_reference(journal, store, now, selection)?;
+        check_access(&access, live, selection, &reference, now)?;
+        let ttl = selection.expires_ms.min(selection.snapshot.valid_until_ms)
+            .checked_sub(now).ok_or(Error::Stale)?;
+        let reviewed = self.review(now, access.clone(), live, evidence, ttl).await?;
+        self.verify().await?;
+        let current = clock.now_ms()?;
+        if current < now || journal.require_published(store)? != anchor {
+            return Err(Error::Stale);
+        }
+        let (_, again) = self.ready_codex_reference(journal, store, current, selection)?;
+        check_access(&access, live, selection, &again, current)?;
+        let grant = self.issue(current, reviewed, live, nonce, true, false).await?;
+        // Never hand a grant to the dispatcher if publication/clock changes
+        // made the selected profile stale while the central write was pending.
+        let check = (|| {
+            let after = clock.now_ms()?;
+            if after < current || after >= grant.expires_ms
+                || journal.require_published(store)? != anchor {
+                return Err(Error::Stale);
+            }
+            self.ready_codex_reference(journal, store, after, selection)?;
+            check_access(&access, live, selection, &reference, after)
+        })();
+        if let Err(error) = check {
+            let time = clock.now_ms().unwrap_or(current).max(current);
+            if self.interrupt(time, &grant).await.is_err() { self.fail_closed(); }
+            return Err(error);
+        }
+        Ok(grant)
+    }
+
+    /// Connect manual account switching to the verified broker. The source
+    /// may be revoked; only the destination has to be currently eligible.
+    /// Existing journal/Book code enforces no transfer and no active workers.
+    pub async fn switch_codex_profile(&mut self, journal: &mut Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, book: &mut Book,
+        clock: &impl Clock, review: &ManualSwitchReview, negotiated: &Negotiated,
+    ) -> Result<Anchor, Error> {
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        self.ready_codex_reference(journal, store, now, &review.target)?;
+        self.check_codex_owner(&review.handoff.source.thread.binding().selection().account)?;
+        Ok(journal.commit_manual_switch(store, pool, book, now, review, negotiated)?)
+    }
+
+    /// Revoke an idle exact-generation account in the central broker first,
+    /// then publish local revocation. No logout or credential deletion is
+    /// inferred. Active/uncertain runs use the physical retirement path.
+    /// If publication fails the central revocation remains effective.
+    pub async fn revoke_idle_codex_profile(&mut self, journal: &mut Journal,
+        store: &mut impl AnchorStore, pool: &mut Pool, clock: &impl Clock,
+        account: &AccountKey, generation: u64, confirmed: bool, evidence: &EvidenceId,
+    ) -> Result<Anchor, Error> {
+        self.check_codex_owner(account)?;
+        if !confirmed { return Err(Error::Denied); }
+        self.verify().await?;
+        let now = clock.now_ms()?;
+        if self.dispatch_held() || !self.stop_registry.empty()? { return Err(Error::Busy); }
+        idle(pool, account, now)?;
+        let anchor = journal.require_published(store)?;
+        let view = journal.view(account)?.ok_or(Error::Stale)?;
+        if view.generation != generation || view.held || view.status != Status::Ready {
+            return Err(Error::Stale);
+        }
+        if !self.broker.account_revoked(account) {
+            self.revoke_account(now, account).await?;
+        }
+        // Verify readback of durable central revocation before local change.
+        self.verify().await?;
+        if !self.broker.account_revoked(account) { return Err(Error::Denied); }
+        let after = clock.now_ms()?;
+        if after < now { return Err(Error::LocalAfterRevocation(profiles::Error::Stale)); }
+        let published = journal.require_published(store).map_err(Error::LocalAfterRevocation)?;
+        if published != anchor { return Err(Error::LocalAfterRevocation(profiles::Error::Stale)); }
+        journal.commit_revoke(store, after, account, generation, true, evidence)
+            .map_err(Error::LocalAfterRevocation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_locator_is_stable_and_separates_accounts_and_profiles() {
+        let owner = OwnerId::parse("owner").unwrap();
+        let a = codex_key(&owner, AccountId::parse("a").unwrap()).unwrap();
+        let b = codex_key(&owner, AccountId::parse("b").unwrap()).unwrap();
+        let other = codex_key(&OwnerId::parse("other").unwrap(), a.account.clone()).unwrap();
+        let first = proposed_locator(&a, [1; 32]);
+        assert_eq!(first, proposed_locator(&a, [1; 32]));
+        assert_ne!(first, proposed_locator(&b, [1; 32]));
+        assert_ne!(first, proposed_locator(&other, [1; 32]));
+        assert_ne!(first, proposed_locator(&a, [2; 32]));
+    }
+}

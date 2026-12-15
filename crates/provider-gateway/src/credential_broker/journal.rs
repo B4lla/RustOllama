@@ -622,6 +622,42 @@ impl DurableBroker {
     pub(crate) fn locator_revoked(&self, locator: Hash) -> bool {
         self.broker.revoked_credentials.contains(&locator)
     }
+    /// Keep a single native locator for an account across profile reviews.
+    /// Existing durable locator history wins over the new deterministic
+    /// locator, but ambiguous history and revoked locators never fall back.
+    pub(crate) fn native_reference(
+        &self, account: &AccountKey, generation: u64, proposed: Hash,
+    ) -> Result<CredentialRef, JournalError> {
+        self.healthy()?;
+        if &account.owner != self.owner() || generation == 0 || !valid(proposed)
+            || self.account_revoked(account)
+        {
+            return Err(Error::Denied.into());
+        }
+        let index = account_index(account);
+        let mut existing = self.broker.locator_accounts.iter().filter(|(_, (a, service, _))|
+            a == &index && *service == Service::NativeProvider);
+        let locator = match existing.next() {
+            Some((locator, (_, _, old_generation))) => {
+                if *old_generation > generation || existing.next().is_some() {
+                    return Err(Error::Stale.into());
+                }
+                *locator
+            }
+            None => proposed,
+        };
+        if self.locator_revoked(locator) || self.broker.locator_accounts.get(&locator)
+            .is_some_and(|(a, service, old_generation)| {
+                a != &index || *service != Service::NativeProvider || *old_generation > generation
+            })
+        {
+            return Err(Error::Denied.into());
+        }
+        Ok(CredentialRef {
+            id: locator, generation, account: account.clone(), service: Service::NativeProvider,
+        })
+    }
+
     pub fn dispatch_held(&self) -> bool {
         self.hold.is_some()
     }
