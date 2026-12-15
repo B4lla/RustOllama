@@ -854,6 +854,7 @@ impl<A: Authority> Selection<A> {
         available(&self.journal)?;
         let root = self.journal.root();
         if checked_file(root, &root.join(STAGING))?
+            || checked_file(root, &root.join(EXTERNAL))?
             || read_catalog(root)?.as_deref().map(fingerprint) != self.committed
         {
             return Err(Error::Uncertain);
