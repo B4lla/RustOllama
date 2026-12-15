@@ -367,7 +367,8 @@ impl Catalog{
     /// install metadata separately. No automatic account reconnection.
     pub fn apply(&mut self,scope:&Scope,change:Change,review:Review,manager:&mut ConnectorManager,policy:&Policy,now:u64,
         host_authorized:bool)->Result<u64,Error>{
-        if now>=review.expires||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
+        if now>=review.expires{return Err(Error::Expired);}
+        if policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
         self.validate_change(scope,&change,manager,now,host_authorized)?;
         let auth=policy.authorize(&change.request,Some(review.approval),now).map_err(|_|Error::Denied)?;
         if !auth.matches(&change.request,now){return Err(Error::Denied);}
@@ -407,7 +408,7 @@ impl Catalog{
             ||(change.op!=Operation::Remove&&deadline>self.expires)
             ||change.entry().is_some_and(|e|e.channel!=Channel::RemoteHttp)
             ||change.previous().is_some()&&!manager.installed().any(|m|m.connector==id&&m.transport==Transport::RemoteHttp)
-            ||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
+            ||deadline>approval.expires_ms()||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
         if !policy.authorize(&change.request,Some(approval),now).map_err(|_|Error::Denied)?.matches(&change.request,now){
             return Err(Error::Denied);
         }
