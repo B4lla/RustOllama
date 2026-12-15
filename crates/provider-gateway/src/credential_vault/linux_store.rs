@@ -378,6 +378,102 @@ impl anchor::Store for LinuxApplicationAnchor {
     }
 }
 
+/// Codex profile journal witness, deliberately separate from both broker
+/// anchors and credential locators. The caller must retain the originating
+/// exclusive F01 lease and independently verify the collection boundary.
+/// This protects application-only rollback, not rollback of the OS keyring.
+pub struct LinuxCodexAnchor {
+    session: Session,
+    digest: Hash,
+    target: String,
+    poisoned: bool,
+}
+fn codex_anchor_digest(owner: &OwnerId, installation: Hash, journal: Hash) -> Hash {
+    let mut h = Sha256::new();
+    h.update(b"rustollama.linux.codex.profile.anchor.v1");
+    h.update(installation);
+    h.update(journal);
+    let name = owner.as_str().as_bytes();
+    h.update((name.len() as u64).to_be_bytes());
+    h.update(name);
+    h.finalize().into()
+}
+impl LinuxCodexAnchor {
+    pub fn open(
+        owner: &OwnerId, installation: Hash, journal: Hash, path: &str,
+        boundary_verified: bool,
+    ) -> Result<Self, crate::codex::profile_journal::Error> {
+        use crate::codex::profile_journal::Error;
+        if installation == [0; 32] || journal == [0; 32] || !boundary_verified {
+            return Err(Error::Review);
+        }
+        let digest = codex_anchor_digest(owner, installation, journal);
+        let target = opaque("RustOllama.CodexAnchor.v1.", digest);
+        let session = Session::open(path, "RustOllama Anchor", true).map_err(|_| Error::Io)?;
+        Ok(Self { session, digest, target, poisoned: false })
+    }
+    fn read_head(&self) -> Result<Option<crate::codex::checkpoint::Anchor>, crate::codex::profile_journal::Error> {
+        use crate::codex::{checkpoint::Anchor, profile_journal::Error};
+        self.session.read(&self.target).map_err(|_| Error::Io)?
+            .map(|raw| {
+                let stamp = decode(self.digest, &raw.0).map_err(|_| Error::Integrity)?;
+                Ok(Anchor { sequence: stamp.revision, tail: stamp.digest })
+            }).transpose()
+    }
+    /// Distinguish an absent witness from unavailable or malformed storage.
+    /// No implicit creation during open or current().
+    pub fn absent(&mut self) -> Result<bool, crate::codex::profile_journal::Error> {
+        use crate::codex::profile_journal::Error;
+        if self.poisoned { return Err(Error::Uncertain); }
+        match self.read_head() {
+            Ok(head) => Ok(head.is_none()),
+            Err(e) => { self.poisoned = true; Err(e) }
+        }
+    }
+    pub fn provision(&mut self, genesis: crate::codex::checkpoint::Anchor)
+        -> Result<(), crate::codex::profile_journal::Error> {
+        use crate::codex::profile_journal::Error;
+        if genesis.sequence != 0 || genesis.tail == [0; 32] || !self.absent()? {
+            return Err(Error::Review);
+        }
+        self.poisoned = true;
+        let raw = encode(self.digest, anchor::Stamp { revision: 0, digest: genesis.tail });
+        self.session.create(&self.target, &raw).map_err(|_| Error::Uncertain)?;
+        if self.read_head()? != Some(genesis) { return Err(Error::Uncertain); }
+        self.poisoned = false;
+        Ok(())
+    }
+}
+impl crate::codex::profile_journal::AnchorStore for LinuxCodexAnchor {
+    fn current(&mut self) -> Result<crate::codex::checkpoint::Anchor, crate::codex::profile_journal::Error> {
+        use crate::codex::profile_journal::Error;
+        if self.poisoned { return Err(Error::Uncertain); }
+        match self.read_head() {
+            Ok(Some(head)) => Ok(head),
+            Ok(None) => { self.poisoned = true; Err(Error::Stale) }
+            Err(e) => { self.poisoned = true; Err(e) }
+        }
+    }
+    fn compare_and_swap(&mut self, previous: crate::codex::checkpoint::Anchor,
+        next: crate::codex::checkpoint::Anchor) -> Result<(), crate::codex::profile_journal::Error> {
+        use crate::codex::profile_journal::Error;
+        if previous.sequence.checked_add(1) != Some(next.sequence)
+            || next.tail == previous.tail || next.tail == [0; 32] { return Err(Error::Review); }
+        if self.current()? != previous { self.poisoned = true; return Err(Error::Stale); }
+        self.poisoned = true;
+        let raw = encode(self.digest, anchor::Stamp { revision: next.sequence, digest: next.tail });
+        {
+            let collection = self.session.collection().map_err(|_| Error::Uncertain)?;
+            let item = Session::item(&collection, &self.target)
+                .map_err(|_| Error::Uncertain)?.ok_or(Error::Uncertain)?;
+            item.set_secret(&raw, CONTENT_TYPE).map_err(|_| Error::Uncertain)?;
+        }
+        if self.read_head()? != Some(next) { return Err(Error::Uncertain); }
+        self.poisoned = false;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
