@@ -500,6 +500,28 @@ impl ProductCredentials {
             }),
         }
     }
+    /// Connect canonical terminal publication to the existing native park
+    /// operation. The host supplies independent checkpoint evidence;
+    /// neither publication nor a UI request alone grants retention.
+    pub async fn park_codex_completed<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        observation:ai_provider_gateway::lifecycle::Observation,
+        checkpoint:ai_provider_gateway::lifecycle::sessions::Checkpoint,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+    )->Result<(),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        let key=run.segment().thread.binding().selection().account.clone();
+        let db=self.instance_handle();
+        self.codex_gate(&key).await?;
+        runtime.check_product_instance(&db)?;
+        runtime.park_completed(run,observation,checkpoint,decoder,
+            ||SystemClock.now_ms().unwrap_or(u64::MAX))?;
+        if let Err(e)=self.codex_gate(&key).await{runtime.fence_supervision();return Err(e);}
+        Ok(())
+    }
     /// Same-account continuation on the exact retained native thread.
     #[allow(clippy::too_many_arguments)]
     pub async fn resume_codex_successor<A,S>(
@@ -600,11 +622,43 @@ impl ProductCredentials {
     where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority+ai_provider_gateway::lifecycle::process::compact::Host,
           S:ai_provider_gateway::codex::profile_journal::AnchorStore,
     {
+        self.drive_codex_maintenance_with_inventory(runtime,run,decoder,compact_gate,access,resume,
+            expected_sequence,timeout_ms,terminal,None,review).await.map(|(result,_)|result)
+    }
+    /// Same maintenance driver with concurrent read-only inventory. A
+    /// malformed inventory peer is reported separately, not as provider
+    /// failure; no second owner, socket or review loop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_codex_maintenance_with_inventory<A,S>(
+        &mut self,runtime:&mut crate::codex_provider::runtime_host::HostedRuntime<'_>,
+        run:&mut ai_provider_gateway::lifecycle::process::managed::ActiveRun<'_,A,S>,
+        decoder:&ai_provider_gateway::codex::wire_v2::Decoder,
+        compact_gate:&mut ai_provider_gateway::compaction::Gate,
+        access:ai_provider_gateway::lifecycle::AccessReview,
+        resume:ai_provider_gateway::lifecycle::sessions::ResumeReview,
+        expected_sequence:u64,timeout_ms:u64,
+        terminal:&mut crate::provider_auth_launcher::Terminal,
+        inventory:Option<&CredentialInventory>,
+        review:impl FnOnce(&ai_provider_gateway::lifecycle::process::reuse::Retention,&ai_provider_gateway::lifecycle::Lease)
+            ->Result<(ai_provider_gateway::lifecycle::process::reuse::Review,ai_provider_gateway::compaction::Live,ai_provider_gateway::compaction::Review),ai_provider_gateway::lifecycle::process::Error>,
+    )->Result<(Option<crate::codex_provider::CompactResult>,bool),crate::codex_provider::runtime_host::HostError>
+    where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority+ai_provider_gateway::lifecycle::process::compact::Host,
+          S:ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
         let db=self.instance_handle();
+        runtime.check_product_instance(&db)?;
         let key=run.segment().thread.binding().selection().account.clone();
-        runtime.drive_maintenance_terminal_guarded(&db,run,decoder,compact_gate,access,resume,
+        let inventory_fault=std::cell::Cell::new(false);
+        let result=runtime.drive_maintenance_terminal_guarded(&db,run,decoder,compact_gate,access,resume,
             expected_sequence,timeout_ms,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),
-            async ||self.codex_gate(&key).await,review).await
+            async ||{
+                self.codex_gate(&key).await?;
+                if let Some(inventory)=inventory{
+                    if inventory.serve_once(self).await.is_err(){inventory_fault.set(true);}
+                }
+                self.codex_gate(&key).await
+            },review).await?;
+        Ok((result,inventory_fault.get()))
     }
     /// Prepare an offer on the exact retained product instance from
     /// already-authorized F09 text derivatives. The file selection/import
