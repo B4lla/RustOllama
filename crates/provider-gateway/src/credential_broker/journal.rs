@@ -1728,3 +1728,79 @@ impl DurableBroker {
             .map_err(|_| JournalError::Vault)
     }
 }
+
+
+// Dedicated MCP route. Generic connector receipts remain forbidden.
+#[cfg(feature = "connector-mcp")]
+impl DurableBroker {
+    pub(super) fn arm_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,slot_deadline:u64)
+        ->Result<(super::supervised::Ticket,super::supervised::Control,super::host::StopSignal),JournalError>{
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now,d,live)?;
+        if !op.matches_dispatch(d,now){return Err(JournalError::Broker(Error::Denied));}
+        let deadline=self.limit_flight(now,d,slot_deadline.min(op.deadline_ms()))?;
+        let (stop,control)=super::supervised::StopSource::pair(now,deadline);
+        use sha2::{Digest,Sha256};
+        let mut hash=Sha256::new();
+        hash.update(b"f18-mcp-flight-v1");hash.update(op.digest());
+        hash.update(d.grant().broker_epoch);hash.update(d.grant().id.to_be_bytes());
+        hash.update(d.grant().nonce);
+        let handle:Hash=hash.finalize().into();
+        let signal=stop.registration(d.grant(),handle).map_err(|_|JournalError::Recovery)?;
+        let ticket=self.register_flight(now,d,deadline,
+            super::supervised::Expected::Mcp(op.digest()),Ok(handle),stop)?;
+        Ok((ticket,control,signal))
+    }
+    fn check_mcp(&self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+        ticket:&super::supervised::Ticket)->Result<(),JournalError>{
+        self.same_live(&d.grant())?;
+        let flight=self.flight.as_ref().ok_or(JournalError::Recovery)?;
+        if !op.matches_dispatch(d,now)||ticket.grant!=d.grant()||ticket.handle!=flight.handle
+            ||ticket.deadline_ms()!=flight.deadline_ms||flight.grant!=d.grant()
+            ||!matches!(&flight.expected,super::supervised::Expected::Mcp(hash) if *hash==op.digest())
+            ||flight.stop.requested()||flight.stop.expired()||now>=flight.deadline_ms{
+            return Err(JournalError::Broker(Error::Evidence));
+        }
+        Ok(())
+    }
+    pub(super) async fn stage_mcp<B:OsStore>(&mut self,vault:&mut DurableVault<B>,
+        now:u64,d:&Dispatch,live:&Live,op:&super::mcp_adapter::McpOperation,
+        ticket:&super::supervised::Ticket,control:&super::supervised::Control,
+        custody:&mut impl super::mcp_adapter::Custody)->Result<(),JournalError>{
+        self.check_mcp(now,d,op,ticket)?;
+        self.broker.revalidate(now,d,live)?;
+        let result=self.use_vault_secret_inner(vault,now,d,live,|secret|{
+            if control.stop_requested(){return Err(());}
+            custody.stage(op,secret,control.stop_observation())?;
+            if control.stop_requested(){Err(())}else{Ok(())}
+        }).await;
+        if result.is_err()||control.stop_requested(){
+            let _=self.interrupt(now,&d.grant());
+            self.signal_stops();
+            return Err(JournalError::Recovery);
+        }
+        self.check_mcp(now,d,op,ticket)
+    }
+    pub(super) async fn finish_mcp(&mut self,now:u64,d:Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,ticket:super::supervised::Ticket,
+        terminal:&super::mcp_adapter::TerminalEvidence)->Result<(),JournalError>{
+        let grant=d.grant();
+        let result=(||{
+            self.check_mcp(now,&d,op,&ticket)?;
+            if !self.hold.as_ref().is_some_and(|h|h.vault_use){
+                return Err(JournalError::Recovery);
+            }
+            terminal.checked(op,&d,now).map_err(JournalError::Broker)
+        })();
+        let metadata=match result{
+            Ok(m)=>m,Err(e)=>{let _=self.interrupt(now,&grant);self.signal_stops();return Err(e);}
+        };
+        let flight=self.flight.take().ok_or(JournalError::Recovery)?;
+        self.accepted=Some(AcceptedFlight{grant,deadline_ms:flight.deadline_ms,stop:flight.stop});
+        let result=self.broker.finish_checked(now,d,metadata,live,true);
+        self.signal_stops();result?;
+        // Do not release the vault intent or the registered stop here.
+        self.persist().await
+    }
+}

@@ -4,7 +4,7 @@
 //! Only authenticated principal-local code may supply these metadata objects.
 //! Generic connector execution/completion is deliberately unavailable for MCP
 //! until a specialized, correlated supervisor and custody path are installed.
-use super::{Access, AccountKey, CredentialRef, Dispatch, Error, Hash, Job, Limits, Node, Operation, Service,
+use super::{Access, AccountKey, CredentialRef, Dispatch, Error, Grant, Hash, Job, Limits, Node, Operation, Service, ResultMetadata, Outcome,
     connector_adapter::ConnectorOperation};
 use ai_tool_broker::{Action, connectors::invocation::{MAX_OUTPUT_BYTES,
     dispatcher::{f01::Reservation, mcp::{Call, Session}}}};
@@ -138,4 +138,44 @@ impl McpOperation {
             &&<[u8;32]>::from(Sha256::digest(call.arguments.as_bytes()))==i.review.arguments_sha256
             &&call.max_output_bytes>0&&call.max_output_bytes as u64<=self.max_output_bytes
     }
+}
+
+
+/// Trusted, principal-local terminal observation. It is not a wire response.
+/// Evidence must come from actual cleanup/effects and cost verification.
+/// The consumer must attest redaction of the bounded output independently.
+pub struct TerminalEvidence {
+    pub grant: Grant,
+    pub operation: Hash,
+    pub audit: ai_tool_broker::connectors::invocation::Output,
+    pub effects_resolved: bool,
+    pub zero_additional_cost: bool,
+    pub redaction_verified: bool,
+}
+impl TerminalEvidence {
+    pub(super) fn checked(&self,op:&McpOperation,d:&Dispatch,now:u64)->Result<ResultMetadata,Error>{
+        use ai_tool_broker::connectors::invocation::Outcome as F10;
+        if !op.matches_dispatch(d,now)||self.grant!=d.grant()||self.operation!=op.digest()
+            ||self.audit.fingerprint!=op.fingerprint()
+            ||self.audit.call!=op.reservation.intent.review.id
+            ||self.audit.output_sha256==[0;32]
+            ||self.audit.output_bytes as u64>d.access().limits.max_result_bytes
+            ||!self.effects_resolved||!self.zero_additional_cost||!self.redaction_verified{
+            return Err(Error::Evidence);
+        }
+        let outcome=match self.audit.outcome{
+            F10::Completed=>Outcome::Completed,F10::FailedClean=>Outcome::FailedClean,
+            F10::CancelledClean=>Outcome::CancelledClean,F10::Ambiguous=>return Err(Error::Evidence),
+        };
+        Ok(ResultMetadata{grant:self.grant,outcome,evidence:self.audit.evidence.clone(),
+            result_sha256:self.audit.output_sha256,result_bytes:self.audit.output_bytes as u64,
+            tokens:None,zero_additional_cost:true,redaction_verified:true,effects_resolved:true})
+    }
+}
+/// Stage only into the authenticated local supervisor. No network/process
+/// start inside stage; the F10 Call and F18 registered stop must be checked
+/// at actual I/O. No generic secret getter, IPC or reusable token handoff.
+pub trait Custody {
+    fn stage(&mut self,op:&McpOperation,secret:&[u8],
+        stop:super::supervised::StopObservation)->Result<(),()>;
 }

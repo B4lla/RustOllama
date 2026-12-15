@@ -732,6 +732,10 @@ impl Broker {
         r: ResultMetadata,
         live: &Live,
     ) -> Result<(), Error> {
+        self.finish_checked(now,d,r,live,false)
+    }
+    // Only the durable MCP-specific journal path may set the final flag.
+    fn finish_checked(&mut self, now:u64,d:Dispatch,r:ResultMetadata,live:&Live,_mcp_verified:bool)->Result<(),Error>{
         self.revalidate(now, &d, live)?;
         let e = self
             .entries
@@ -749,7 +753,7 @@ impl Broker {
         // Until that path is connected, generic connector completion cannot
         // release an MCP hold or publish a receipt, even with plausible flags.
         #[cfg(feature = "connector-mcp")]
-        if matches!(&d.access.operation, Operation::Connector(c) if c.mcp().is_some()) {
+        if matches!(&d.access.operation, Operation::Connector(c) if c.mcp().is_some()) != _mcp_verified {
             self.transition(d.grant.id, Phase::Unknown, None, None)?;
             return Err(Error::Evidence);
         }

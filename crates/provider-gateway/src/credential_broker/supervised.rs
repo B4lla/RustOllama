@@ -170,6 +170,10 @@ impl StopSource {
             },
         )
     }
+    #[cfg(feature = "connector-mcp")]
+    pub(super) fn registration(&self, grant: Grant, handle: Hash) -> Result<super::host::StopSignal,super::host::Error> {
+        super::host::StopSignal::new(grant,handle,self.sender.clone())
+    }
     pub(super) fn request(&self) {
         self.sender.send_replace(true);
     }
@@ -256,6 +260,8 @@ pub(super) enum Expected {
     Git,
     Push(git_adapter::PreparedPush),
     Connector,
+    #[cfg(feature = "connector-mcp")]
+    Mcp(Hash),
     Native(native_adapter::Prepared),
 }
 impl Expected {
@@ -263,6 +269,8 @@ impl Expected {
         match self {
             Self::Git | Self::Push(_) => Kind::Git,
             Self::Connector => Kind::Connector,
+            #[cfg(feature = "connector-mcp")]
+            Self::Mcp(_) => Kind::Connector,
             Self::Native(_) => Kind::Native,
         }
     }

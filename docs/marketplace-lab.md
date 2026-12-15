@@ -111,3 +111,8 @@ El DaemonBackend preparado ahora resuelve Session + CredentialRef autenticados y
 ### Reconciliación del cierre F18
 
 Se incorporan ocho fuentes de #18 dcbec551b4e08ce29f2c10c00eea47cf8d806734 para mantener el StopSource hasta el CAS terminal y el registro físico; se conservan StopObservation y las regresiones MCP de #13. No se activa un supervisor MCP ni se modifica otra rama. Pendientes las versiones posteriores de contención y el backend físico. Sin compilación ni validaciones.
+
+
+### F18 — armado, custodia y cierre MCP especializado
+
+`arm_mcp` registra el Control y StopSignal del mismo StopSource antes de custodia; `stage_mcp` utiliza ambos intents durables y un consumidor local tipado, no el lector genérico. `McpArm::begin_call` admite una llamada F10 exacta de un uso después de staging. `finish_mcp` exige evidencia correlacionada con la reserva, grant, operación, fingerprint y hash/tamaño de audit F10; el cierre genérico sigue bloqueado. `McpSettlement` conserva el hold/stop hasta comprobación explícita de terminal F01, sin recibo remoto ni reconstrucción de resultado. Abandono solicita parada y conserva incertidumbre. No se implementa todavía el consumidor físico Custody ni el productor autenticado del terminal/consulta F01, ni se registra el daemon; se exige conectar ambos diarios y reconciliar los supervisores posteriores de #18 antes de activar. Sin compilación ni validaciones.

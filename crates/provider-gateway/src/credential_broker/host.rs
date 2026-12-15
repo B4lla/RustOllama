@@ -1480,3 +1480,137 @@ pub async fn maintain<B: OsStore>(
         }
     }
 }
+
+
+// Dedicated, principal-local MCP arming and settlement. Neither object is
+// serializable or reconstructible from an audit record. Abandonment requests
+// stop and retains the durable hold. No generic remote receipt is created.
+#[cfg(feature = "connector-mcp")]
+pub struct McpArm {
+    stop:StopOnDrop,
+    ticket:supervised::Ticket,
+    control:supervised::Control,
+    operation:Hash,
+    staged:bool,
+    started:bool,
+}
+#[cfg(feature = "connector-mcp")]
+impl McpArm {
+    pub fn control(&self)->&supervised::Control{&self.control}
+    pub fn deadline_ms(&self)->u64{self.ticket.deadline_ms()}
+    pub fn matches(&self,d:&Dispatch,op:&super::mcp_adapter::McpOperation,now:u64)->bool{
+        self.ticket.grant==d.grant()&&self.operation==op.digest()
+            &&op.matches_dispatch(d,now)&&now<self.deadline_ms()&&!self.control.stop_requested()
+    }
+    /// Linear local admission immediately before the exact physical call.
+    /// The transport still owns I/O deadlines, egress and cancellation.
+    pub fn begin_call(&mut self,now:u64,d:&Dispatch,op:&super::mcp_adapter::McpOperation,
+        call:&mut ai_tool_broker::connectors::invocation::dispatcher::mcp::Call<'_>)->Result<(),Error>{
+        if self.started||!self.staged||!self.matches(d,op,now)
+            ||!op.matches_call(call,now)||call.deadline_ms>self.deadline_ms()
+            ||!call.checkpoint()||self.control.stop_requested(){
+            self.stop.request();return Err(Error::Recovery);
+        }
+        self.started=true;Ok(())
+    }
+}
+#[cfg(feature = "connector-mcp")]
+pub struct McpSettlement {
+    stop:StopOnDrop,
+    grant:Grant,
+    handle:Hash,
+    operation:Hash,
+    audit:ai_tool_broker::connectors::invocation::Output,
+    deadline_ms:u64,
+    observer:supervised::StopObservation,
+}
+#[cfg(feature = "connector-mcp")]
+impl McpSettlement {
+    pub fn audit(&self)->&ai_tool_broker::connectors::invocation::Output{&self.audit}
+    pub fn matches(&self,grant:&Grant,operation:Hash)->bool{
+        &self.grant==grant&&self.operation==operation
+    }
+}
+#[cfg(feature = "connector-mcp")]
+impl<B:OsStore> Service<B>{
+    /// Caller already committed F01 reservation and redeemed F18 grant.
+    /// No physical I/O or credential read before registration succeeds.
+    pub async fn arm_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation)->Result<McpArm,Error>{
+        self.verify().await?;
+        self.require_idle_registry()?;
+        self.admit(now,d.access())?;
+        let deadline=self.vault.current_deadline(&d.access().credential,now).ok_or(JournalError::Vault)?;
+        let (ticket,control,signal)=self.broker.arm_mcp(now,d,live,op,deadline)?;
+        let stop=StopOnDrop(Some(signal.clone()));
+        if let Err(e)=self.stop_registry.register(&d.grant(),ticket.handle,signal){
+            let _=self.broker.interrupt(now,&d.grant());
+            self.fail_closed();return Err(e);
+        }
+        Ok(McpArm{stop,ticket,control,operation:op.digest(),staged:false,started:false})
+    }
+    pub async fn stage_mcp(&mut self,now:u64,d:&Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,arm:&mut McpArm,
+        custody:&mut impl super::mcp_adapter::Custody)->Result<(),Error>{
+        self.verify().await?;
+        self.check_registered_stop(now,&d.grant())?;
+        if arm.staged||arm.started||!arm.matches(d,op,now){
+            arm.stop.request();return Err(Error::Recovery);
+        }
+        let result=self.broker.stage_mcp(&mut self.vault,now,d,live,op,&arm.ticket,&arm.control,custody).await;
+        self.signal_registered_stops();
+        if result.is_err(){arm.stop.request();}
+        result?;
+        arm.staged=true;Ok(())
+    }
+    /// Persist F18 terminal metadata while retaining the vault-use intent,
+    /// stop source and principal-wide hold. No result or receipt publication.
+    pub async fn finish_mcp(&mut self,now:u64,d:Dispatch,live:&Live,
+        op:&super::mcp_adapter::McpOperation,arm:McpArm,
+        terminal:super::mcp_adapter::TerminalEvidence)->Result<McpSettlement,Error>{
+        self.verify().await?;
+        let grant=d.grant();
+        self.check_registered_stop(now,&grant)?;
+        if !arm.started||!arm.matches(&d,op,now)||!self.vault.current_for_completion(&d.access().credential,&grant,now){
+            let _=self.broker.interrupt(now,&grant);
+            return Err(Error::Recovery);
+        }
+        let McpArm{stop,ticket,control,operation,..}=arm;
+        let handle=ticket.handle;let deadline_ms=ticket.deadline_ms();
+        let observer=control.stop_observation();
+        self.broker.finish_mcp(now,d,live,op,ticket,&terminal).await?;
+        if observer.stopped(){self.fail_closed();return Err(Error::Recovery);}
+        Ok(McpSettlement{stop,grant,handle,operation,audit:terminal.audit,deadline_ms,observer})
+    }
+    /// The authenticated F01 host must re-read the exact persisted terminal
+    /// under the existing lease. The callback is a trusted database query,
+    /// not model input or an acknowledgement bit received over IPC.
+    pub async fn close_mcp_after_f01<F:std::future::Future<Output=Result<(),Error>>>(
+        &mut self,clock:&impl Clock,mut settled:McpSettlement,
+        verify_f01:impl FnOnce(ai_tool_broker::connectors::invocation::Output)->F)
+        ->Result<(),Error>{
+        self.verify().await?;
+        let before=clock.now_ms()?;
+        if before>=settled.deadline_ms||settled.observer.stopped(){
+            return Err(Error::Recovery);
+        }
+        self.check_registered_stop(before,&settled.grant)?;
+        verify_f01(settled.audit.clone()).await?;
+        let after=clock.now_ms()?;
+        if after<before||after>=settled.deadline_ms||settled.observer.stopped(){
+            return Err(Error::Recovery);
+        }
+        self.check_registered_stop(after,&settled.grant)?;
+        if let Err(e)=self.broker.close_dispatch(&mut self.vault,&settled.grant).await{
+            self.fail_closed();return Err(e.into());
+        }
+        if settled.observer.stopped()||!clock.now_ms().is_ok_and(|n|n>=after&&n<settled.deadline_ms){
+            self.fail_closed();return Err(Error::Recovery);
+        }
+        if let Err(e)=self.stop_registry.release_completed(&settled.grant,settled.handle){
+            self.fail_closed();return Err(e);
+        }
+        settled.stop.disarm();
+        Ok(())
+    }
+}
