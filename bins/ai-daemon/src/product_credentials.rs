@@ -124,6 +124,14 @@ impl ProductCredentials {
     pub fn instance_handle(&self) -> Arc<Instance> {
         Arc::clone(&self.instance)
     }
+    /// Optional inventory surface for the actual retained product owner.
+    /// No second instance lease, broker, enable operation or background task.
+    pub fn bind_inventory(&self)->Result<CredentialInventory,ai_ipc::control::ControlError>{
+        Ok(CredentialInventory{
+            instance:Arc::clone(&self.instance),
+            listener:linux::Listener::bind_product_credentials(self.instance.instance_directory())?,
+        })
+    }
     /// Register the verified Codex selection before creating the first
     /// canonical run. Selection is only a Book binding, never execution.
     #[allow(clippy::too_many_arguments)]
@@ -910,6 +918,24 @@ impl ServiceSignals {
         tokio::select! {biased;_=self.wait()=>true,_=std::future::ready(())=>false}
     }
 }
+/// Bounded, read-only exchange driven by the existing product supervisor.
+pub struct CredentialInventory{
+    instance:Arc<Instance>,
+    listener:linux::Listener,
+}
+impl CredentialInventory{
+    pub async fn serve_once(&self,owner:&ProductCredentials)->Result<bool,ai_ipc::control::ControlError>{
+        use ai_ipc::control::ControlError;
+        if !Arc::ptr_eq(&self.instance,&owner.instance){return Err(ControlError::Identity);}
+        let peer=match tokio::time::timeout(std::time::Duration::from_millis(5),self.listener.accept()).await{
+            Err(_)=>return Ok(false),Ok(Err(e))=>return Err(e),Ok(Ok(peer))=>peer,
+        };
+        match tokio::time::timeout(std::time::Duration::from_millis(100),
+            linux::product_credentials_session(peer,|uid,request|inventory_reply(owner,uid,request))).await{
+            Err(_)=>Ok(false),Ok(Err(e))=>Err(e),Ok(Ok(()))=>Ok(true),
+        }
+    }
+}
 async fn inventory_reply(
     owner: &ProductCredentials,
     uid: u32,
@@ -925,12 +951,11 @@ async fn inventory_reply(
         return reply;
     }
     let summary = owner.summary();
-    // This endpoint deliberately never operates in an enabled state.
-    if summary.available {
-        return reply;
-    }
     let state = if summary.recovery_required {
         wire::State::Recovery
+    } else if summary.available {
+        if summary.dispatch_held!=Some(false){return reply;}
+        wire::State::Ready
     } else {
         wire::State::Suspended
     };
@@ -1062,7 +1087,7 @@ async fn inventory_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Err
     if state == wire::State::Unavailable {
         return Err(cli_error());
     }
-    println!("credential_state={state:?} authentication_enabled=false");
+    println!("credential_state={state:?} authentication_enabled={} native_login_verified=false",state==wire::State::Ready);
     for account in &reply.accounts {
         println!(
             "account={} epoch={} provider={} billing={} bound_ms={} revoked_ms={}",

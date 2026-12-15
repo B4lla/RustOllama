@@ -19,6 +19,8 @@ pub enum State {
     Suspended = 1,
     Recovery = 2,
     Unavailable = 3,
+    /// Metadata-only inventory while the broker is enabled and unheld.
+    Ready = 4,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Request {

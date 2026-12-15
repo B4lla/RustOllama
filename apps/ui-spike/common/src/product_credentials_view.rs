@@ -17,7 +17,7 @@ pub(crate) fn first()->Request{
 }
 pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
-        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
+        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready))
         ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
     // Recheck the page structure before deriving a cursor, even when
     // called outside the transport's validated reply path.
@@ -40,6 +40,7 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
     let state=match State::try_from(page.state).ok(){
         Some(State::Suspended)=>tr(l,"Suspended","Suspendido"),
         Some(State::Recovery)=>tr(l,"Recovery required","Requiere recuperación"),
+        Some(State::Ready)=>tr(l,"Enabled; native login unverified","Habilitado; login nativo sin verificar"),
         _=>tr(l,"Unavailable","No disponible"),
     };
     let mut rows=vec![format!("{}: {state}",tr(l,"Credential service","Servicio de credenciales")),

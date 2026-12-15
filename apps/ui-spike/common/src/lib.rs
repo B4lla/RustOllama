@@ -754,7 +754,16 @@ impl Model {
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.claude_runtime.configured()||self.codex_runtime.configured()){
-            let mut controls=self.codex_runtime.controls(self.codex_saved_receipt().as_ref());controls.extend(self.claude_runtime.controls());return controls;
+            let mut controls=self.codex_runtime.controls(self.codex_saved_receipt().as_ref());controls.extend(self.claude_runtime.controls());
+            if self.service_review.live_provider_panel(Panel::Providers){
+                controls.extend(self.service_review.controls(Panel::Providers));
+                if let Some((dir,row))=self.service_review.selected_credential(){
+                    let action=self.service_review.action(Panel::Providers,ServiceReviewCommand::CredentialsOpenCodex);
+                    controls.push(ControlSpec{id:"credential-open-codex",label:Text::CodexOpenCatalogTarget,selected:false,
+                        action:if self.codex_runtime.account_target(dir,row).is_some(){action}else{None}});
+                }
+            }
+            return controls;
         }
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
@@ -932,6 +941,16 @@ impl Model {
             Action::Notifications{..}=>return false,
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if command==ServiceReviewCommand::CredentialsOpenCodex{
+                    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+                    {
+                        if self.service_review.action(panel,command)!=Some(Action::ServiceReview{panel,revision,command}){return false;}
+                        let Some((dir,row))=self.service_review.selected_credential()else{return false;};
+                        return self.codex_runtime.open_account(dir,row);
+                    }
+                    #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+                    {return false;}
+                }
                 if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)){
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
                     {
@@ -1688,8 +1707,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if (product_credentials_dir.is_some() && provider_auth_ipc.is_some())
-        || ((!claude_runtime.is_empty() || !codex_runtime.is_empty()) && (product_credentials_dir.is_some() || provider_auth_ipc.is_some())) {
+    if provider_auth_ipc.is_some() && (product_credentials_dir.is_some() || !claude_runtime.is_empty() || !codex_runtime.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose credential inventory or authentication intent endpoint"));
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]

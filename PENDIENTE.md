@@ -582,3 +582,5 @@ PR #32: confirmación terminal nativa y guardado transaccional de respuestas, cr
 PR #32: descubrimiento de run vigente de solo lectura por sesión local autenticada, seguimiento GUI de sesión/cuenta/epoch en destinos con chat explícito, acciones y páginas exact-run; limpiar configuración inválida. Pendiente picker/orquestador y cambios de cuenta explícitos, adjuntos, Claude y Windows. Sin ejecución ni validación.
 
 PR #32: owner de producto prepara oferta de adjuntos F09, driver exclusivo con terminal de texto/destino/provenance, retirada durante review y envío revisado, vuelve a Active sólo con ticket y sample válidos; sin fallback. Pendiente picker/import/ACL/destino concreto y soporte binario autorizado, Claude/Windows. Sin ejecución ni validación.
+
+PR #32: inventario concurrente en product owner retenido y navegación GUI hacia destino Codex ya configurado por cuenta/epoch/directorio; pendiente composición del supervisor y alta real de destinos/cuentas. Sin ejecución ni validación.

@@ -244,6 +244,20 @@ impl View {
     fn ready(&self) -> bool {
         self.configured() && !self.busy && self.pending.is_none() && self.generation<u64::MAX
     }
+    /// An inventory row can navigate only to an existing explicitly
+    /// configured runtime in the same instance and account epoch. It is
+    /// not an admission or an implicit account transfer.
+    pub(crate) fn account_target(&self,dir:&std::path::Path,row:&ai_ipc::product_credentials::Account)->Option<usize>{
+        if !self.ready()||row.provider!="codex"||row.billing!="subscription"||row.revoked_ms.is_some(){return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.dir==dir&&t.account==row.id&&t.epoch==row.epoch);
+        let (index,_)=matches.next()?;
+        if matches.next().is_some()||index==self.active{return None;}
+        Some(index)
+    }
+    pub(crate) fn open_account(&mut self,dir:&std::path::Path,row:&ai_ipc::product_credentials::Account)->bool{
+        let Some(index)=self.account_target(dir,row)else{return false;};
+        self.suspend();self.active=index;self.index=0;true
+    }
     fn adjacent(&self, next: bool) -> Option<usize> {
         if next {self.active.checked_add(1).filter(|i|*i<self.targets.len())}
         else {self.active.checked_sub(1)}
@@ -447,6 +461,18 @@ mod tests{
         assert!(v.effect(Command::SendAttachments,Some(&wrong)).is_none());
         assert!(v.apply(v.generation,Command::SendAttachments,Some(&receipt)));
         assert!(v.effect(Command::SendAttachments,Some(&receipt)).is_none());
+    }
+    #[test]
+    fn catalog_navigation_only_selects_unique_exact_configured_target(){
+        let a=Target{dir:PathBuf::from("/a"),session:"s".into(),run:"r".into(),account:"a".into(),epoch:1,conversation:None};
+        let b=Target{dir:PathBuf::from("/b"),session:"t".into(),run:"q".into(),account:"b".into(),epoch:2,conversation:None};
+        let mut v=View::default();assert!(v.configure(vec![a,b]).is_ok());
+        let mut row=ai_ipc::product_credentials::Account{id:"b".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None};
+        assert!(v.account_target(std::path::Path::new("/a"),&row).is_none());
+        row.epoch=1;assert!(v.account_target(std::path::Path::new("/b"),&row).is_none());row.epoch=2;
+        row.revoked_ms=Some(2);assert!(v.account_target(std::path::Path::new("/b"),&row).is_none());row.revoked_ms=None;
+        assert!(v.open_account(std::path::Path::new("/b"),&row));assert_eq!(v.active,1);
+        assert!(v.current().is_none());
     }
     #[test]
     fn follow_only_read_completion_on_same_mapped_account(){
