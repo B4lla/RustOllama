@@ -61,12 +61,12 @@ fn push_binding(bindings:&mut Vec<FileBinding>,group:&[OsString])->io::Result<()
 }
 // A configuration file is explicit operator input, not a catalog record,
 // captured output, model instruction, database path or automatically loaded file.
-fn read_binding_file(path:&Path,bindings:&mut Vec<FileBinding>)->io::Result<()>{
+fn read_binding_file(path:&Path,bindings:&mut Vec<FileBinding>,cancel:&AtomicBool)->io::Result<()>{
     use std::os::unix::fs::MetadataExt;
     if !path.is_absolute()||std::fs::canonicalize(path)?!=path{return Err(invalid_binding());}
     let meta=std::fs::symlink_metadata(path)?;
     if !meta.is_file()||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid_binding());}
-    let raw=catalog_capture::read_bytes(path,MAX_BINDINGS_BYTES,&AtomicBool::new(false)).map_err(|_|invalid_binding())?;
+    let raw=catalog_capture::read_bytes(path,MAX_BINDINGS_BYTES,cancel).map_err(|_|invalid_binding())?;
     if raw.is_empty()||!raw.ends_with(b"\n"){return Err(invalid_binding());}
     let text=std::str::from_utf8(&raw).map_err(|_|invalid_binding())?;
     let mut lines=text.split_terminator('\n');
@@ -79,7 +79,7 @@ fn read_binding_file(path:&Path,bindings:&mut Vec<FileBinding>)->io::Result<()>{
         let group=[mode,*w,*p,*root,*control].map(OsString::from);
         push_binding(bindings,&group)?;
     }
-    if bindings.is_empty()||bindings.iter().any(|b|path.starts_with(&b.root)||path.starts_with(&b.control)){return Err(invalid_binding());}
+    if bindings.iter().any(|b|path.starts_with(&b.root)||path.starts_with(&b.control)){return Err(invalid_binding());}
     Ok(())
 }
 pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<FileBinding>)>{
@@ -89,12 +89,23 @@ pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsStr
     let mut bindings=Vec::new();
     if tail.first().is_some_and(|a|a=="--project-files-config"){
         let [_,path]=tail.as_slice()else{return Err(invalid_binding());};
-        read_binding_file(&PathBuf::from(path),&mut bindings)?;
+        read_binding_file(&PathBuf::from(path),&mut bindings,&AtomicBool::new(false))?;
     }else{
         if tail.len()%5!=0||tail.len()/5>MAX_FILE_BINDINGS{return Err(invalid_binding());}
         for group in tail.chunks_exact(5){push_binding(&mut bindings,group)?;}
     }
     Ok((args,bindings))
+}
+#[derive(Clone)]
+pub(crate) struct MappingSource{pub path:PathBuf,pub instance:PathBuf,pub fixtures:PathBuf,pub session:Option<PathBuf>}
+impl MappingSource{
+    pub(crate) fn read(&self,cancel:&AtomicBool)->Result<Vec<FileBinding>,Failure>{
+        catalog_capture::check(cancel)?;
+        let mut bindings=Vec::new();
+        read_binding_file(&self.path,&mut bindings,cancel).map_err(|_|Failure::Invalid)?;
+        validate_binding_isolation(&bindings,&self.instance,&self.fixtures,self.session.as_deref()).map_err(|_|Failure::UnsafeFile)?;
+        catalog_capture::check(cancel)?;Ok(bindings)
+    }
 }
 pub(crate) fn validate_binding_isolation(bindings:&[FileBinding],instance:&Path,fixtures:&Path,session:Option<&Path>)->io::Result<()>{
     if bindings.is_empty(){return Ok(());}
@@ -356,6 +367,18 @@ mod tests{
         assert!(split_file_bindings(args).is_err());
         let (_,b)=split_file_bindings(vec!["fixtures".into(),"--project-files-write-lab".into(),"w".into(),"p".into(),writable.into_os_string(),write_ctl.into_os_string()])?;
         assert!(b[0].write_lab);Ok(())
+    }
+    #[test]fn reload_mapping_source_can_remove_all_but_refuses_protected_paths()->io::Result<()>{
+        use std::os::unix::fs::PermissionsExt;
+        let temp=tempfile::tempdir()?;let base=std::fs::canonicalize(temp.path())?;
+        let instance=base.join("db");let fixtures=base.join("fixtures");let control=base.join("control");
+        for p in [&instance,&fixtures,&control]{std::fs::create_dir(p)?;}
+        let path=base.join("mappings.tsv");std::fs::write(&path,"rust-ai-project-files-v1\n")?;
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600))?;
+        let source=MappingSource{path:path.clone(),instance:instance.clone(),fixtures,session:None};
+        let cancel=AtomicBool::new(false);assert!(source.read(&cancel).is_ok_and(|b|b.is_empty()));
+        std::fs::write(&path,format!("rust-ai-project-files-v1\nread\tw\t-\t{}\t{}\n",instance.display(),control.display()))?;
+        assert!(source.read(&cancel).is_err());Ok(())
     }
     #[test]fn selected_scope_and_chat_cursor_are_independent()->io::Result<()>{
         let dir=tempfile::tempdir()?;
