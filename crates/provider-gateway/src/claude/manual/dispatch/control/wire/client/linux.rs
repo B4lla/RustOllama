@@ -24,6 +24,8 @@ fn socket_stamp(path:&Path,uid:u32)->Result<(u64,u64,i64,i64),Error>{
     Ok((m.dev(),m.ino(),m.ctime(),m.ctime_nsec()))
 }
 impl Session{
+    /// Move this authenticated transport into the local desktop lifecycle.
+    pub fn into_desktop(self)->super::desktop::Desktop<Self>{super::desktop::Desktop::new(self)}
     /// Same UID and the exact observed PID/start identity are prerequisites,
     /// not substitutes for the independent native human approval broker.
     pub async fn connect(dir:&Path,daemon:ProcessRef,binding:ConnectionBinding)->Result<Self,Error>{
@@ -73,4 +75,14 @@ impl Session{
     /// Dropping the stream signals EOF; only server-side cleanup can prove
     /// native process release. There is deliberately no resume-on-reconnect.
     pub fn disconnect(self){drop(self);}
+}
+
+impl super::desktop::Transport for Session{
+    type Error=Error;
+    fn binding(&self)->&ConnectionBinding{Session::binding(self)}
+    fn snapshot(&self)->Option<&Snapshot>{Session::snapshot(self)}
+    fn can_request(&self,op:Operation)->bool{Session::can_request(self,op)}
+    fn exchange(self,op:Operation)->impl std::future::Future<Output=Result<Self,Self::Error>>{
+        Session::exchange(self,op)
+    }
 }

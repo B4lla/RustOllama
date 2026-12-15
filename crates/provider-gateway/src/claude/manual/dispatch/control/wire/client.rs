@@ -215,6 +215,9 @@ mod tests{
     }
 }
 
+/// Desktop-facing lifecycle over the actual consuming IPC transports.
+pub mod desktop;
+
 #[cfg(all(target_os="linux",feature="claude-linux-ipc-lab"))]
 pub mod linux;
 

@@ -1,0 +1,5 @@
+# Desktop lifecycle over actual local transports
+
+Linux and Windows Session now expose into_desktop, which transfers the authenticated connection into Desktop. The UI can render view() (account/epoch binding, typed state, optional sampled snapshot and enablement flags), explicitly execute one typed control, or detach. First Status establishes actionable state; no automatic Open/Confirm/Resume. While the future owns the connection, dropping that future closes the transport and latches OutcomeUnknown. A failed or foreign reply also removes the connection and disables controls. Detach never asserts that the native process has been released. Only the daemon may prove cleanup or authorize another account.
+
+Three regression tests written for initial status, invalid controls, detach, transport/correlation failure and cancellation. The adapter uses the existing real socket and pipe clients; it is not a GUI widget or authority source. No native launcher, login, Windows DACL provisioning, execution or real provider use claimed. No dependencies or lockfile changes, tests/build/CI not run.

@@ -15,6 +15,8 @@ pub trait Security{
 }
 pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:WindowsRetained,security:B}
 impl<B:Security> Session<B>{
+    /// Move this authenticated transport into the local desktop lifecycle.
+    pub fn into_desktop(self)->super::desktop::Desktop<Self>{super::desktop::Desktop::new(self)}
     fn verify(&mut self)->Result<(),Error>{
         let info=self.pipe.info().map_err(|_|Error::Io)?;
         if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
@@ -56,4 +58,14 @@ impl<B:Security> Session<B>{
         Ok(self)
     }
     pub fn disconnect(self){drop(self);}
+}
+
+impl<B:Security> super::desktop::Transport for Session<B>{
+    type Error=Error;
+    fn binding(&self)->&ConnectionBinding{Session::binding(self)}
+    fn snapshot(&self)->Option<&Snapshot>{Session::snapshot(self)}
+    fn can_request(&self,op:Operation)->bool{Session::can_request(self,op)}
+    fn exchange(self,op:Operation)->impl std::future::Future<Output=Result<Self,Self::Error>>{
+        Session::exchange(self,op)
+    }
 }
