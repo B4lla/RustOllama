@@ -10,7 +10,7 @@ use ai_provider_gateway::{
         authorization::Authority,
         native::catalog::{self, Catalog, Selection},
     },
-    credential_broker::host,
+    credential_broker::host::{self, Clock, SystemClock},
     credential_vault::OsStore,
 };
 use serde::Serialize;
@@ -39,6 +39,15 @@ impl From<catalog::Error> for Error {
     }
 }
 
+/// Persisted F01 epochs and the F18 service use Unix milliseconds.
+    /// Native lease expiry continues to use the independently supplied
+    /// monotonic session clock. Never compare the two domains.
+pub(crate) fn storage_now() -> Result<u64, Error> {
+    SystemClock.now_ms().map_err(Error::Broker)
+}
+fn storage_after(before: u64, now: u64) -> Result<u64, Error> {
+    if now < before { Err(Error::Review) } else { Ok(now) }
+}
 fn draft<A: Authority>(selection: &Selection<A>) -> ProviderAccountDraft {
     ProviderAccountDraft {
         id: selection.account().account.as_str().into(),
@@ -345,9 +354,11 @@ pub async fn register<A: Authority, B: OsStore>(
         return Err(Error::Review);
     }
     scoped(db, uid, session, selection.scope()).await?;
-    let before = selection.revalidate(|| Ok(clock()))?;
+    selection.revalidate(|| Ok(clock()))?;
+    let before = storage_now()?;
     broker_check(broker, selection.account(), before).await?;
-    let now = selection.revalidate(|| Ok(clock()))?;
+    selection.revalidate(|| Ok(clock()))?;
+    let now = storage_after(before, storage_now()?)?;
     let proof = selection
         .observation_pin()
         .native_account_proof()
@@ -389,7 +400,8 @@ pub async fn select_registered<A: Authority, B: OsStore>(
     if !db.unused_provider_session(uid, session).await? {
         return Err(Error::Review);
     }
-    let before = selection.revalidate(|| Ok(clock()))?;
+    selection.revalidate(|| Ok(clock()))?;
+    let before = storage_now()?;
     let account = key(selection.account());
     let saved = db
         .provider_account(uid, &account)
@@ -404,7 +416,8 @@ pub async fn select_registered<A: Authority, B: OsStore>(
     }
     registration(db, uid, &selection, &saved).await?;
     broker_check(broker, selection.account(), before).await?;
-    let after = selection.revalidate(|| Ok(clock()))?;
+    selection.revalidate(|| Ok(clock()))?;
+    let after = storage_after(before, storage_now()?)?;
     // Re-read canonical registration and scope after broker/native review.
     // A changed epoch, revoked account, or newly occupied session is denied.
     scoped(db, uid, session, selection.scope()).await?;
@@ -580,10 +593,11 @@ pub async fn inspect_declared<A: Authority, B: OsStore>(
 ) -> Result<DeclaredSettings, Error> {
     let binding = registered_binding(db, uid, session, selection).await?;
     let before = selection.revalidate(|| Ok(clock()))?;
-    binding.verify(db, broker, before).await?;
+    let wall_before = storage_now()?;
+    binding.verify(db, broker, wall_before).await?;
     let inventory = selection.inspect_declared(managed, || Ok(clock()))?;
-    let at = selection.revalidate(|| Ok(clock()))?;
-    binding.verify(db, broker, at).await?;
+    selection.revalidate(|| Ok(clock()))?;
+    binding.verify(db, broker, storage_after(wall_before, storage_now()?)?).await?;
     inventory.recheck().map_err(catalog::Error::Config)?;
     let now = selection.revalidate(|| Ok(clock()))?;
     if now < before || now - before > 2_000 {
@@ -642,12 +656,15 @@ pub async fn revoke_idle<B: OsStore>(
         || saved.revoked_ms.is_some()
         || saved.bound_ms > start
         || !catalog.accounts()?.contains(&account)
+        || !db.is_latest_provider_epoch(uid, &review.account).await?
     {
         return Err(Error::Review);
     }
     broker_check(broker, &account, start).await?;
     let now = clock();
-    if now < start || !current_review(review, now) || !catalog.accounts()?.contains(&account) {
+    if now < start || !current_review(review, now) || !catalog.accounts()?.contains(&account)
+        || !db.is_latest_provider_epoch(uid, &review.account).await?
+        || db.provider_account(uid, &review.account).await?.as_ref() != Some(&saved) {
         return Err(Error::Review);
     }
     let stops = broker
@@ -692,6 +709,12 @@ pub async fn revoke_idle<B: OsStore>(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn storage_clock_regression_is_not_a_native_lease() {
+        assert_eq!(storage_after(1_700_000_000_000,1_700_000_000_001).ok(),Some(1_700_000_000_001));
+        assert!(storage_after(1_700_000_000_000,12).is_err());
+        assert!(storage_after(100,99).is_err());
+    }
     #[test]
     fn revocation_confirmation_expires_and_cannot_reuse_account_epoch() {
         let mut review = RevokeReview {

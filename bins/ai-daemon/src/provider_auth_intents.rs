@@ -206,6 +206,7 @@ impl Queue {
 pub struct Endpoint<'a, H: Host, S: AnchorStore> {
     login: Login<'a, H, S>,
     queue: Queue,
+    sealed: bool,
 }
 impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
     /// Caller supplies a fresh unpredictable attempt ID (not a credential)
@@ -213,7 +214,21 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
     pub fn new(login: Login<'a, H, S>, attempt: String, now: u64) -> Result<Self, Error> {
         let uid = linux::local_uid().map_err(|_| Error::Rejected)?;
         let queue = Queue::new(attempt, login.account_id().into(), uid, now)?;
-        Ok(Self { login, queue })
+        Ok(Self { login, queue, sealed: false })
+    }
+    /// Irreversibly close the intent surface before physical cleanup.
+    /// Activated/native receipts are retained; stopping is not logout or
+    /// a grant to reuse the durable profile reservation.
+    pub async fn shutdown(&mut self, timeout: u64) -> Result<State, Error> {
+        self.sealed = true;
+        self.queue.pending = None;
+        match self.login.state() {
+            State::Native(_) | State::Reconcile => {
+                self.login.abort(timeout).await.map_err(Error::Controller)?;
+            }
+            State::Activated | State::Published | State::Aborted => {}
+        }
+        Ok(self.login.state())
     }
     pub fn pending(&self) -> Option<&Intent> {
         self.queue.pending.as_ref()
@@ -246,7 +261,7 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
     pub fn dispatch(&mut self, uid: u32, r: wire::Request, now: u64) -> wire::Reply {
         let sequence = r.sequence;
         let allowed = self.allowed();
-        if self.queue.request(uid, &r, now, &allowed).is_err() {
+        if self.sealed || self.queue.request(uid, &r, now, &allowed).is_err() {
             return wire::Reply {
                 version: wire::VERSION,
                 sequence,
@@ -294,6 +309,7 @@ impl<'a, H: Host, S: AnchorStore> Endpoint<'a, H, S> {
         register: impl std::ops::AsyncFnOnce(&Registration, u64) -> ResultReview,
         review: Option<&SelectionReview>,
     ) -> Result<(), Error> {
+        if self.sealed { return Err(Error::Rejected); }
         let allowed = self.allowed();
         let now = clock();
         self.queue.consume(intent, now, &allowed, authority)?;

@@ -176,6 +176,9 @@ pub enum DriveOutcome {
     Published(ProviderAccountKey),
     Aborted,
 }
+/// Both failures are retained; a borrowed owner must not be discarded on cleanup failure.
+#[derive(Debug)]
+pub struct RunFailure { pub cause: Option<Error>, pub cleanup: Option<Error> }
 /// Independent native registry. The reviewed result is not a GUI reply.
 pub trait RegistrationAuthority {
     async fn stage(
@@ -196,6 +199,8 @@ pub struct HostedLogin<'a, H: Host, S: AnchorStore, V: OsStore> {
     listener: Listener,
     endpoint: Endpoint<'a, H, S>,
     broker: &'a mut host::Service<V>,
+    expires_ms: u64,
+    sealed: bool,
 }
 impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
     /// Trusted reviewed configuration only; not a CLI that accepts arbitrary
@@ -219,7 +224,8 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
         let attempt = random_hex()?;
         let now = clock();
         let review = prepared.review();
-        let remaining = review.expires_ms.checked_sub(now).ok_or(Error::Denied)?;
+        let expires_ms = review.expires_ms;
+        let remaining = expires_ms.checked_sub(now).ok_or(Error::Denied)?;
         let fingerprint = prepared
             .fingerprint()
             .iter()
@@ -254,6 +260,8 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
             listener,
             endpoint,
             broker,
+            expires_ms,
+            sealed: false,
         })
     }
     pub fn state(&self) -> State {
@@ -264,7 +272,7 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
     }
     /// Bounded IPC poll. A disconnect is not cancellation or approval.
     pub async fn serve(&mut self, wait_ms: u64, clock: impl FnMut() -> u64) -> Result<Tick, Error> {
-        if wait_ms == 0 || wait_ms > 5_000 {
+        if self.sealed || wait_ms == 0 || wait_ms > 5_000 {
             return Err(Error::Denied);
         }
         match tokio::time::timeout(
@@ -291,6 +299,7 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
         ) -> Result<RegistryReview, process::Error>,
         review: Option<&SelectionReview>,
     ) -> Result<Tick, Error> {
+        if self.sealed || clock() >= self.expires_ms { return Err(Error::Denied); }
         let Some(intent) = self.endpoint.pending().cloned() else {
             return Ok(Tick::Idle);
         };
@@ -346,7 +355,7 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
         max_ticks: u32,
         mut clock: impl FnMut() -> u64,
     ) -> Result<DriveOutcome, Error> {
-        if !(1..=64).contains(&max_ticks) {
+        if self.sealed || !(1..=64).contains(&max_ticks) {
             return Err(Error::Denied);
         }
         for _ in 0..max_ticks {
@@ -360,6 +369,7 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
                 _ => {}
             }
             let now = clock();
+            if now >= self.expires_ms { return Err(Error::Denied); }
             let Some(intent) = self.endpoint.pending_at(now)? else {
                 let _ = self.serve(1_000, &mut clock).await?;
                 continue;
@@ -428,6 +438,47 @@ impl<'a, H: Host, S: AnchorStore, V: OsStore> HostedLogin<'a, H, S, V> {
             )),
             State::Aborted => Ok(DriveOutcome::Aborted),
             _ => Ok(DriveOutcome::Paused),
+        }
+    }
+    /// Trusted shutdown, independent of expired authorization or IPC
+    /// confirmation. Abort reports direct process exit, never profile reuse.
+    pub async fn shutdown(&mut self) -> Result<DriveOutcome, Error> {
+        self.sealed = true;
+        match self.endpoint.shutdown(IO_MS).await? {
+            State::Published => Ok(DriveOutcome::Published(self.epoch().ok_or(Error::Denied)?.clone())),
+            State::Aborted => Ok(DriveOutcome::Aborted),
+            State::Activated => Ok(DriveOutcome::Paused),
+            _ => Err(Error::Denied),
+        }
+    }
+    /// Foreground product loop. Do not cancel a durable provider action in
+    /// progress to race shutdown; observe the stop signal between bounded
+    /// cycles. Seal and attempt cleanup on expiry, stop or first error.
+    pub async fn run_until(
+        &mut self,
+        terminal: &mut Terminal,
+        registry: &mut impl RegistrationAuthority,
+        stop: impl std::future::Future<Output = ()>,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<DriveOutcome, RunFailure> {
+        tokio::pin!(stop);
+        let cause = loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break None,
+                _ = std::future::ready(()) => {}
+            }
+            match self.drive_product(terminal, registry, 1, &mut clock).await {
+                Ok(DriveOutcome::Paused) => {}
+                Ok(done) => return Ok(done),
+                Err(e) => break Some(e),
+            }
+        };
+        let cleaned = self.shutdown().await;
+        match (cause, cleaned) {
+            (None, Ok(done)) => Ok(done),
+            (cause, Ok(_)) => Err(RunFailure { cause, cleanup: None }),
+            (cause, Err(cleanup)) => Err(RunFailure { cause, cleanup: Some(cleanup) }),
         }
     }
 }

@@ -119,6 +119,52 @@ impl ProductCredentials {
         .map_err(Error::Startup)?;
         Ok(Self { state, instance })
     }
+    /// Retain the same F01 lease for the independent native registry.
+    /// This handle is not an authorization to launch or mutate credentials.
+    pub fn instance_handle(&self) -> Arc<Instance> {
+        Arc::clone(&self.instance)
+    }
+    /// Real native onboarding entrypoint on the retained product owner.
+    /// The caller must supply independently verified physical custody and
+    /// release/profile/identity authority. No fallback or automatic enable.
+    pub async fn launch_codex_login<'a, H, S>(
+        &'a mut self,
+        prepared: ai_provider_gateway::lifecycle::process::onboarding::Prepared,
+        scope: ai_provider_gateway::Scope,
+        journal: &'a mut ai_provider_gateway::codex::profile_journal::Journal,
+        store: &'a mut S,
+        decoder: &ai_provider_gateway::codex::wire_v2::Decoder,
+        authority: &'a mut H,
+        group: ai_provider_gateway::lifecycle::process::cgroup::Group,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+    ) -> Result<crate::provider_auth_launcher::HostedLogin<'a, H, S, LeasedStore<LinuxStore>>, crate::provider_auth_launcher::Error>
+    where
+        H: ai_provider_gateway::lifecycle::process::onboarding::Host,
+        S: ai_provider_gateway::codex::profile_journal::AnchorStore,
+    {
+        let (db, broker) = self.ready_parts().map_err(|_| crate::provider_auth_launcher::Error::Denied)?;
+        crate::provider_auth_launcher::HostedLogin::launch(
+            db, prepared, scope, journal, store, decoder, authority, group,
+            terminal, broker, || SystemClock.now_ms().unwrap_or(u64::MAX),
+        ).await
+    }
+    /// Transfer the exact broker and database to the shared registered
+    /// Claude host. No second database open, vault or credential startup.
+    /// On refusal return the original owner (including recovery state).
+    #[cfg(feature = "claude-native-linux-lab")]
+    pub fn into_shared(self) -> Result<SharedProductCredentials, Self> {
+        if !self.summary().available || self.summary().dispatch_held != Some(false) {
+            return Err(self);
+        }
+        let Self { state, instance } = self;
+        match state {
+            Started::Suspended(broker) => Ok(SharedProductCredentials {
+                instance,
+                credentials: Arc::new(tokio::sync::Mutex::new(broker)),
+            }),
+            state @ Started::Recovery(_) => Err(Self {state, instance}),
+        }
+    }
     pub fn recovery_required(&self) -> bool {
         matches!(&self.state, Started::Recovery(_))
     }
@@ -244,6 +290,78 @@ impl ProductCredentials {
             }
             _ => Err(Error::Denied),
         }
+    }
+}
+/// Owns the sole product credential broker while registered Claude services
+/// borrow it. Reclaiming exclusive access is impossible while a service
+/// (including an unresolved cleanup owner) still holds a broker reference.
+#[cfg(feature = "claude-native-linux-lab")]
+pub struct SharedProductCredentials {
+    instance: Arc<Instance>,
+    credentials: crate::claude_service::SharedCredentials<LeasedStore<LinuxStore>>,
+}
+#[cfg(feature = "claude-native-linux-lab")]
+impl SharedProductCredentials {
+    pub fn try_into_exclusive(self) -> Result<ProductCredentials, Self> {
+        let Self {instance, credentials} = self;
+        match Arc::try_unwrap(credentials) {
+            Ok(broker) => Ok(ProductCredentials {instance, state: Started::Suspended(broker.into_inner())}),
+            Err(credentials) => Err(Self {instance, credentials}),
+        }
+    }
+    /// Maintain the same durable broker, even when the native host is idle.
+    pub async fn maintain_once(&self) -> Result<(), Error> {
+        let mut broker = tokio::time::timeout(std::time::Duration::from_millis(250), self.credentials.lock())
+            .await.map_err(|_| Error::Denied)?;
+        broker.maintain_once(&SystemClock, 0).await.map_err(Error::Host)
+    }
+    /// Fence admission on the shared owner and request registered stops.
+    /// Native service still has to drain and prove physical release.
+    pub async fn suspend(&self) -> Result<(), Error> {
+        let mut broker = tokio::time::timeout(std::time::Duration::from_millis(250), self.credentials.lock())
+            .await.map_err(|_| Error::Denied)?;
+        let fenced = match SystemClock.now_ms() {
+            Ok(now) => broker.set_available(now, false, false).await,
+            Err(e) => Err(e),
+        };
+        let delivered = broker.deliver_registered_stops();
+        match (fenced, delivered) {
+            (Ok(_), Ok(())) => Ok(()),
+            (Err(e), _) | (_, Err(e)) => Err(Error::Host(e)),
+        }
+    }
+    /// Physical authority/launcher and authenticated UI are mandatory.
+    /// The native host opens from the existing F01 and F18 owners; failure
+    /// after a partial listener bind returns the retained service for drain.
+    pub async fn open_claude<L, V, A, U>(
+        &self,
+        request: crate::claude_service::pinned::NativeRequest,
+        account: &ProviderAccountKey,
+        session: &ai_domain::SessionId,
+        clock: ai_provider_gateway::claude::manual::live_surface::SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn ai_provider_gateway::claude::manual::config_review::Observer>,
+        ui: U,
+        revision: u64,
+    ) -> Result<
+        (crate::claude_service::pinned::HostedPinnedService<L,V,A,U,LeasedStore<LinuxStore>>,
+         ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::Revocation<ai_provider_gateway::claude::manual::live_surface::SessionClock,U>),
+        crate::claude_service::pinned::HostedOpenError<
+          crate::claude_service::pinned::RegisteredPinnedService<L,V,A,U,LeasedStore<LinuxStore>>,
+          ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::Revocation<ai_provider_gateway::claude::manual::live_surface::SessionClock,U>>,
+    >
+    where
+        L: ai_provider_gateway::claude::manual::linux_platform::AtomicLauncher,
+        V: ai_provider_gateway::claude::manual::live_surface::local_panel::Painter,
+        A: ai_provider_gateway::claude::manual::authorization::Authority,
+        U: ai_provider_gateway::claude::manual::dispatch::control::wire::worker::linux::broker::NativeUi,
+    {
+        crate::claude_service::pinned::open_hosted_shared(
+            Arc::clone(&self.instance), request, account, session, Arc::clone(&self.credentials),
+            clock, launcher, painter, authority, observer, ui, revision,
+        ).await
     }
 }
 fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed: bool) -> bool {

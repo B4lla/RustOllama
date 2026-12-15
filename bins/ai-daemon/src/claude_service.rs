@@ -526,7 +526,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             .ok_or(Error::AuthorityTimeout)?;
         tokio::time::timeout(
             remaining,
-            self.binding.verify(&self.inner.instance, broker, before),
+            self.binding.verify(&self.inner.instance, broker, claude_accounts::storage_now().map_err(Error::Canonical)?),
         )
         .await
         .map_err(|_| Error::AuthorityTimeout)?
@@ -675,7 +675,7 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             return Err(Error::Canonical(claude_accounts::Error::Review));
         }
         let stopped = self.inner.stop_admission();
-        let now = self.inner.endpoint.owner_now().map_err(Error::Endpoint)?;
+        let now = claude_accounts::storage_now().map_err(Error::Canonical)?;
         let shared = Arc::clone(&self.credentials);
         let mut broker = tokio::time::timeout(AUTHORITY_BUDGET, shared.lock())
             .await
@@ -1052,6 +1052,60 @@ pub mod pinned {
         .await?;
         Ok((service, revoke))
     }
+    /// Same physical composition, but retain the product's canonical lease.
+    pub async fn open_registered_shared<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        instance: Arc<Instance>,
+        request: NativeRequest,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+    ) -> Result<
+        (
+            RegisteredPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        Error,
+    > {
+        let (admit, broker, revoke) = broker::bind(
+            clock.clone(),
+            ui,
+            request.session.scope.owner.clone(),
+            request.ui_process,
+            request.ui_executable,
+        )
+        .map_err(Error::Broker)?;
+        let platform = LinuxPlatform::new(
+            launcher,
+            clock,
+            painter,
+            request.delegated_parent,
+            request.size,
+        );
+        let service = Service::open_registered_shared(
+            instance,
+            request.session,
+            session,
+            credentials,
+            platform,
+            authority,
+            observer,
+            broker,
+            admit,
+        )
+        .await?;
+        Ok((service, revoke))
+    }
     pub type HostedPinnedService<L, V, A, U, S> = crate::claude_runtime::HostedClaude<
         LinuxPlatform<L, SessionClock, V>,
         A,
@@ -1106,6 +1160,69 @@ pub mod pinned {
         }
         let (owner, revocation) = open_registered(
             dir,
+            request,
+            session,
+            credentials,
+            clock,
+            launcher,
+            painter,
+            authority,
+            observer,
+            ui,
+        )
+        .await
+        .map_err(HostedOpenError::Open)?;
+        match crate::claude_runtime::HostedClaude::new(owner, revision) {
+            Ok(host) => Ok((host, revocation)),
+            Err((mut owner, error)) => {
+                let _ = revocation.revoke();
+                let _ = owner.stop_admission();
+                Err(HostedOpenError::Bind {
+                    owner,
+                    revocation,
+                    error,
+                })
+            }
+        }
+    }
+    /// Product counterpart: keep F01 and F18 leases together instead of reopening the DB.
+    pub async fn open_hosted_shared<
+        L: AtomicLauncher,
+        V: Painter,
+        A: authorization::Authority,
+        U: NativeUi,
+        S: OsStore,
+    >(
+        instance: Arc<Instance>,
+        request: NativeRequest,
+        account: &ProviderAccountKey,
+        session: &SessionId,
+        credentials: SharedCredentials<S>,
+        clock: SessionClock,
+        launcher: L,
+        painter: V,
+        authority: A,
+        observer: Box<dyn config_review::Observer>,
+        ui: U,
+        revision: u64,
+    ) -> Result<
+        (
+            HostedPinnedService<L, V, A, U, S>,
+            Revocation<SessionClock, U>,
+        ),
+        HostedOpenError<RegisteredPinnedService<L, V, A, U, S>, Revocation<SessionClock, U>>,
+    > {
+        if account.epoch != 1
+            || account.id != request.session.account.as_str()
+            || revision == 0
+            || revision == u64::MAX
+        {
+            return Err(HostedOpenError::Open(Error::Canonical(
+                claude_accounts::Error::Review,
+            )));
+        }
+        let (owner, revocation) = open_registered_shared(
+            instance,
             request,
             session,
             credentials,
