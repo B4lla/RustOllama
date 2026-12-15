@@ -3,11 +3,14 @@
 //! module does not claim that a particular SDK is contained or has egress.
 use super::{McpOperation,Dispatch};
 use crate::credential_broker::host::{Clock,McpArm};
-use ai_tool_broker::connectors::invocation::dispatcher::mcp::{Call,Error,Reply,SdkSession,Session};
+use ai_tool_broker::connectors::invocation::dispatcher::mcp::{Call,Error,Reply,ReplyKind,ProjectedReceipt,SdkSession,Session};
+use ai_tool_broker::connectors::invocation::{Outcome,Output};
+use ai_domain::EvidenceId;
 use std::{cell::RefCell,rc::Rc};
 
 pub struct Flight { pub operation:McpOperation, pub dispatch:Dispatch, pub arm:McpArm }
-enum State { Empty, Armed(Box<Flight>), Running, Returned(Box<Flight>), Closed }
+struct Returned{flight:Box<Flight>,evidence:EvidenceId,outcome:Outcome,projection:Option<ProjectedReceipt>}
+enum State { Empty, Armed(Box<Flight>), Running, Returned(Returned), Closed }
 #[derive(Clone)]
 pub struct Slot(Rc<RefCell<State>>);
 impl Slot {
@@ -25,14 +28,15 @@ impl Slot {
     }
     /// Consume the original F18 arm for settlement only after the SDK reply.
     /// No new arm/dispatch may be reconstructed from the result.
-    pub fn take_terminal(&self,fingerprint:[u8;32])->Result<Flight,Error>{
+    pub fn take_terminal(&self,audit:&Output)->Result<Flight,Error>{
         let mut state=self.0.try_borrow_mut().map_err(|_|Error::Stale)?;
-        if !matches!(&*state,State::Returned(f) if f.operation.fingerprint()==fingerprint){
+        if !matches!(&*state,State::Returned(f) if f.flight.operation.fingerprint()==audit.fingerprint
+            &&f.projection.as_ref().is_some_and(|p|p.matches(audit))){
             *state=State::Closed;
             return Err(Error::Stale);
         }
         match std::mem::replace(&mut *state,State::Empty){
-            State::Returned(f)=>Ok(*f),_=>Err(Error::Stale)
+            State::Returned(f)=>Ok(*f.flight),_=>Err(Error::Stale)
         }
     }
     fn closed(&self)->bool{
@@ -74,12 +78,38 @@ impl<S:SdkSession,C:Clock> SdkSession for Route<S,C>{
         let Ok(reply)=result else{return Err(self.fail(id));};
         let fresh=self.clock.now_ms().ok().filter(|n|*n>=now&&*n<f.arm.deadline_ms());
         if fresh.is_none()||f.arm.control().stop_requested(){return Err(self.fail(id));}
+        let outcome=match &reply.kind{
+            ReplyKind::Result{is_error:false,..} if reply.effects_resolved=>Outcome::Completed,
+            ReplyKind::Result{is_error:true,..} if reply.effects_resolved=>Outcome::FailedClean,
+            _=>return Err(self.fail(id)),
+        };
+        let returned=Returned{flight:f,evidence:reply.evidence.clone(),outcome,projection:None};
         let stored={
             let mut state=self.slot.0.try_borrow_mut().map_err(|_|Error::Stale)?;
-            if matches!(&*state,State::Running){*state=State::Returned(f);true}else{false}
+            if matches!(&*state,State::Running){*state=State::Returned(returned);true}else{false}
         };
         if !stored{return Err(self.fail(id));}
         Ok(reply)
+    }
+    fn projected(&mut self,receipt:ProjectedReceipt)->Result<(),Error>{
+        let id=receipt.fingerprint();
+        if self.closed{return Err(Error::Closed);}
+        let now=self.clock.now_ms().map_err(|_|Error::Stale)?;
+        let live=self.sdk.live()?;
+        let accepted={
+            let mut state=self.slot.0.try_borrow_mut().map_err(|_|Error::Stale)?;
+            match &mut *state{
+                State::Returned(f) if f.projection.is_none()&&f.flight.operation.fingerprint()==id
+                    &&receipt.session()==&live&&receipt.evidence()==&f.evidence
+                    &&receipt.outcome()==f.outcome&&now<f.flight.arm.deadline_ms()
+                    &&!f.flight.arm.control().stop_requested()=>{
+                    f.projection=Some(receipt);true
+                },
+                _=>false,
+            }
+        };
+        if !accepted{return Err(self.fail(id));}
+        Ok(())
     }
     fn quarantine(&mut self,id:[u8;32]){let _=self.fail(id);}
 }
@@ -92,8 +122,10 @@ mod tests{
     fn invalid_terminal_retires_shared_route(){
         let slot=Slot::new();let clone=slot.clone();
         assert!(!slot.closed());
-        assert!(slot.take_terminal([1;32]).is_err());
+        let audit=Output{call:1,fingerprint:[1;32],outcome:Outcome::Completed,
+            evidence:EvidenceId::parse("test-evidence").expect("valid ID"),output_sha256:[2;32],output_bytes:1};
+        assert!(slot.take_terminal(&audit).is_err());
         assert!(clone.closed());
-        assert!(clone.take_terminal([1;32]).is_err());
+        assert!(clone.take_terminal(&audit).is_err());
     }
 }

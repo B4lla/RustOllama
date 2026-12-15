@@ -93,9 +93,26 @@ pub struct Reply {
 /// Implement against the selected rmcp release only after F01/F05/F12 gates.
 /// Enforce deadline with actual I/O, bounded decoding, cancellation and egress.
 /// On errors never retry and never translate a server error into clean failure.
+/// Receipt from the actual output projection, not a remote assertion.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ProjectedReceipt{
+    session:Session,fingerprint:[u8;32],evidence:EvidenceId,outcome:Outcome,
+    sha256:[u8;32],bytes:usize,
+}
+impl ProjectedReceipt{
+    pub fn session(&self)->&Session{&self.session}
+    pub fn fingerprint(&self)->[u8;32]{self.fingerprint}
+    pub fn evidence(&self)->&EvidenceId{&self.evidence}
+    pub fn outcome(&self)->Outcome{self.outcome}
+    pub fn matches(&self,o:&crate::connectors::invocation::Output)->bool{
+        self.fingerprint==o.fingerprint&&self.evidence==o.evidence&&self.outcome==o.outcome
+            &&self.sha256==o.output_sha256&&self.bytes==o.output_bytes
+    }
+}
 pub trait SdkSession {
     fn live(&self) -> Result<Session, Error>;
     fn call_once(&mut self, call: Call<'_>) -> Result<Reply, Error>;
+    fn projected(&mut self,_receipt:ProjectedReceipt)->Result<(),Error>{Ok(())}
     /// Best effort cancellation and quarantine/close; no guarantee of cleanup.
     fn quarantine(&mut self, request_id: [u8; 32]);
     fn close(&mut self){self.quarantine([0;32]);}
@@ -253,13 +270,15 @@ impl<S: SdkSession> Transport for McpTransport<S> {
                 ) else {
                     return self.fail(id);
                 };
+                let outcome=if is_error{Outcome::FailedClean}else{Outcome::Completed};
+                if !call.checkpoint(){return self.fail(id);}
+                let receipt=ProjectedReceipt{session:self.session.clone(),fingerprint:id,
+                    evidence:reply.evidence.clone(),outcome,sha256:Sha256::digest(&metadata).into(),
+                    bytes:metadata.len()};
+                if self.sdk.projected(receipt).is_err()||!call.checkpoint(){return self.fail(id);}
                 Ok(Report {
                     result,
-                    outcome: if is_error {
-                        Outcome::FailedClean
-                    } else {
-                        Outcome::Completed
-                    },
+                    outcome,
                     output: metadata,
                     evidence: reply.evidence,
                     effects_resolved: true,

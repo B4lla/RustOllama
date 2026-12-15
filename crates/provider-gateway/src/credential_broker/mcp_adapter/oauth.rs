@@ -88,7 +88,7 @@ impl Registered {
         let live=observations.live(&self.access,before)?;
         let now=clock.now_ms()?;
         if now<before||self.registration.observer().stopped(){return Err(Error::Recovery);}
-        let flight=self.route.take_terminal(self.operation.fingerprint()).map_err(|_|Error::Recovery)?;
+        let flight=self.route.take_terminal(&terminal.audit).map_err(|_|Error::Recovery)?;
         if flight.operation!=self.operation||flight.dispatch.grant()!=self.grant(){
             return Err(Error::Recovery);
         }

@@ -633,6 +633,7 @@ impl<J: Journal> Dispatcher<J> {
                 })
             }
         };
+        if self.gate.advance(last).is_err(){denied=true;}
         if denied || cancellation.is_cancelled() {
             transport.quarantine(id);
             self.uncertain();

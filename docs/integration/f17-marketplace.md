@@ -118,3 +118,6 @@ Connected the existing reviewed metadata fetch, browser PKCE/loopback exchange a
 ## Login-to-mount and orphan reconciliation
 
 The completed reviewed discovery can now be consumed to prepare the existing RemoteAccount, with current F18 credential selection, exact F01 metadata, catalog digest and tools, a fresh one-use Stage and shared RouteSlot. Actual dispatcher mount still requires the authenticated host implementation. Added #13 principal-wide orphan proof and two separate expiring reviews for revocation then physical removal of never-published connector slots. Historical references/tombstones, non-connector slots, uncertain health and unresolved connector calls block deletion. No remote revoke, automatic republish or re-enrollment. No runtime tests.
+
+## Correlated output evidence
+F10 emits an opaque projected receipt with session, fingerprint, evidence identity, outcome and the exact redacted metadata digest/size. F18 retains it alongside the original returned flight and consumes it only with matching terminal audit. No terminal assertion can substitute an unrelated output. Preserve latest monotonic checkpoint for Unknown. Receipt is not independent proof of remote effects or billing. Tests not run.
