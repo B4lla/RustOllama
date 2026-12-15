@@ -70,6 +70,17 @@ pub struct Snapshot {
     pub can_stop: bool,
     pub disconnected: bool,
 }
+/// Internal host-only lifecycle projection, independent of any connected
+/// principal. No session key, native path, terminal input or grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerStatus {
+    pub stage: Stage,
+    pub sampled_at_ms: u64,
+    pub has_controller_session: bool,
+    pub recovery_required: bool,
+    pub direct_child_exited: bool,
+    pub can_reselect: bool,
+}
 struct Session {
     key: SessionKey,
     principal: Principal,
@@ -426,6 +437,29 @@ impl<H: Host> Control<H> {
             can_stop: review || stoppable,
             disconnected: self.session.as_ref().is_some_and(|s| s.disconnected),
         })
+    }
+    /// Correlation only for the currently interactive human attempt.
+    pub(super) fn owner_attempt(&self) -> Option<&AttemptId> {
+        let s = self.session.as_ref()?;
+        if self.fault
+            || s.disconnected
+            || !s.confirmed
+            || self.stage(self.dispatcher.status()) != Stage::Interactive
+        {
+            return None;
+        }
+        Some(s.ticket.attempt())
+    }
+    pub(super) fn owner_status(&self) -> OwnerStatus {
+        let status = self.dispatcher.status();
+        OwnerStatus {
+            stage: self.stage(status),
+            sampled_at_ms: self.last_now,
+            has_controller_session: self.session.is_some(),
+            recovery_required: status.recovery_required,
+            direct_child_exited: status.direct_child_exited,
+            can_reselect: !self.fault && self.session.is_none() && self.dispatcher.can_reselect(),
+        }
     }
     fn stage(&self, s: SupervisorStatus) -> Stage {
         if s.recovery_required {
