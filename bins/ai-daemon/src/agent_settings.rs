@@ -1,0 +1,149 @@
+//! Scoped budget consumer for the existing F06/F15/F16 control plane.
+//! No second scheduler, persisted queue, provider launch or IPC.
+//! Hosts must authenticate the session, hold the exclusive daemon/worker
+//! fence, and supply actual current authorization and admitted ceilings.
+use ai_agent_core::{self as agent,delegation,scheduler,tools::ToolKind};
+use ai_domain::RunId;
+use ai_persistence::{Instance,PreferenceScope,remote_tool_preferences::SessionScope,
+    portable_settings::{self,execution::{self,RunBudget}}};
+use ai_tool_broker::Scope;
+use std::collections::BTreeSet;
+
+#[derive(Debug)]
+pub enum Error{
+    Denied,Stale,SchemaUnavailable,Settings(portable_settings::Error),
+    Budget(execution::Error),Scheduler(scheduler::Error),Harness(agent::Error),Delegation(delegation::Error),
+}
+type Result<T>=std::result::Result<T,Error>;
+/// Supplied only by a trusted resident owner: None means fence lost.
+/// Time is UTC for F16; do not use model-provided timestamps. The host
+/// must separately enforce real monotonic execution deadlines.
+pub trait Host{
+    fn current(&mut self,uid:u32,scope:&Scope,session:&SessionScope)->Option<u64>;
+}
+pub struct Context<'a>{
+    db:&'a Instance,uid:u32,scope:&'a Scope,session:&'a SessionScope,
+    base:RunBudget,ceiling:RunBudget,last:u64,
+}
+impl<'a> Context<'a>{
+    pub async fn new(db:&'a Instance,uid:u32,scope:&'a Scope,session:&'a SessionScope,
+        base:RunBudget,ceiling:RunBudget,host:&mut impl Host)->Result<Self>{
+        if scope.workspace!=session.workspace||scope.project!=session.project
+            ||scope.conversation.as_ref()!=Some(&session.conversation){return Err(Error::Denied);}
+        let mut context=Self{db,uid,scope,session,base,ceiling,last:0};
+        context.resolve(host).await?;
+        Ok(context)
+    }
+    fn sample(&mut self,host:&mut impl Host)->Result<u64>{
+        let now=host.current(self.uid,self.scope,self.session).filter(|n|*n>0&&*n>=self.last)
+            .ok_or(Error::Stale)?;
+        self.last=now;Ok(now)
+    }
+    async fn resolve(&mut self,host:&mut impl Host)->Result<(RunBudget,u64)>{
+        self.sample(host)?;
+        self.db.verify_marketplace_session(self.uid,self.scope.owner.as_str(),self.session)
+            .await.map_err(|_|Error::Denied)?;
+        let effective=self.db.effective_settings(self.uid,&PreferenceScope::Session(self.session.session.clone()))
+            .await.map_err(Error::Settings)?;
+        if !effective.advanced_schema{return Err(Error::SchemaUnavailable);}
+        let budget=execution::resolve_run_budget(&effective.profile,self.base,self.ceiling).map_err(Error::Budget)?;
+        self.db.verify_marketplace_session(self.uid,self.scope.owner.as_str(),self.session)
+            .await.map_err(|_|Error::Denied)?;
+        let now=self.sample(host)?;
+        Ok((budget,now))
+    }
+    /// Reapply before listing or claiming. Shrinking concurrency preserves
+    /// claimed/running/unknown leases, never cancels or releases them.
+    async fn refresh(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<RunBudget>{
+        let(budget,now)=self.resolve(host).await?;
+        queue.parallel_limit(self.scope).map_err(Error::Scheduler)?;
+        queue.advance(now).map_err(Error::Scheduler)?;
+        queue.set_parallel_limit(self.scope,usize::from(budget.parallel_jobs),
+            usize::from(self.ceiling.parallel_jobs),true).map_err(Error::Scheduler)?;
+        Ok(budget)
+    }
+    pub async fn ready(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host)->Result<Vec<(String,u64)>>{
+        let budget=self.refresh(queue,host).await?;
+        let mut result=Vec::new();
+        for (job,due) in queue.ready(self.scope).map_err(Error::Scheduler)?{
+            let admitted=queue.admitted_job(self.scope,&job).map_err(Error::Scheduler)?;
+            if job_within(admitted,budget){result.push((job,due));}
+        }
+        Ok(result)
+    }
+    pub async fn claim(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host,
+        job:&str,due:u64,worker:&str,lease_ms:u64,auth:&scheduler::Authorization)->Result<scheduler::Lease>{
+        let budget=self.refresh(queue,host).await?;
+        self.check_job(queue,job,budget)?;
+        queue.claim(self.scope,job,due,worker,lease_ms,auth).map_err(Error::Scheduler)
+    }
+    /// Re-resolve before dispatch. A previously claimed lease that is now
+    /// over budget is NOT released or retried; caller must prove no effect
+    /// before using existing reject_before_dispatch/reconciliation.
+    pub async fn start(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host,
+        lease:&scheduler::Lease,auth:&scheduler::Authorization)->Result<()>{
+        let budget=self.refresh(queue,host).await?;
+        self.check_job(queue,&lease.job,budget)?;
+        queue.start(self.scope,lease,auth).map_err(Error::Scheduler)
+    }
+    pub async fn renew(&mut self,queue:&mut scheduler::Scheduler,host:&mut impl Host,
+        lease:&scheduler::Lease,lease_ms:u64,auth:&scheduler::Authorization)->Result<()>{
+        let budget=self.refresh(queue,host).await?;
+        self.check_job(queue,&lease.job,budget)?;
+        queue.renew(self.scope,lease,lease_ms,auth).map_err(Error::Scheduler)
+    }
+    fn check_job(&self,queue:&scheduler::Scheduler,job:&str,budget:RunBudget)->Result<()>{
+        if !job_within(queue.admitted_job(self.scope,job).map_err(Error::Scheduler)?,budget){
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    /// Prepare a single parent and optionally its bounded delegation pool.
+    /// Child tokens are carved out of the parent budget, not duplicated.
+    /// Host must make child placement and all tool permission decisions.
+    pub async fn prepare_run(&mut self,host:&mut impl Host,run:RunId,revision:agent::Revision,
+        enabled:BTreeSet<ToolKind>,test_profiles:BTreeSet<String>,require_tests:bool,
+        children:Option<Children>)->Result<RunControl>{
+        let(budget,_)=self.resolve(host).await?;
+        let parent_tokens=parent_tokens(budget.total_tokens,children.as_ref().map_or(0,|c|c.limits.tokens))?;
+        let delegated=match children{
+            None=>None,
+            Some(c)=>{
+                if c.limits.parallel>usize::from(budget.parallel_children)||c.limits.deadline_ms>budget.deadline_ms
+                    ||!c.tools.is_subset(&enabled){return Err(Error::Denied);}
+                Some(delegation::Delegation::new(self.scope.clone(),run.clone(),c.limits,c.tools,c.access,c.agents)
+                    .map_err(Error::Delegation)?)
+            },
+        };
+        let harness=agent::Harness::new(run,self.scope.clone(),revision,agent::Limits{
+            model_steps:budget.model_steps,tool_calls:budget.tool_calls,total_tokens:parent_tokens,
+            deadline_ms:budget.deadline_ms,repeats:budget.repeats,
+        },enabled,test_profiles,require_tests).map_err(Error::Harness)?;
+        Ok(RunControl{harness,delegated,budget,parent_tokens})
+    }
+}
+pub struct Children{
+    pub limits:delegation::Limits,pub tools:BTreeSet<ToolKind>,
+    pub access:delegation::Access,pub agents:Vec<delegation::Agent>,
+}
+pub struct RunControl{
+    pub harness:agent::Harness,pub delegated:Option<delegation::Delegation>,
+    pub budget:RunBudget,pub parent_tokens:u64,
+}
+fn parent_tokens(total:u64,children:u64)->Result<u64>{
+    total.checked_sub(children).filter(|n|*n>0).ok_or(Error::Denied)
+}
+fn job_within(job:&scheduler::Job,budget:RunBudget)->bool{
+    job.max_tokens<=budget.total_tokens&&job.max_runtime_ms<=budget.deadline_ms
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn child_allocations_never_duplicate_parent_budget(){
+        assert_eq!(parent_tokens(100,0).ok(),Some(100));
+        assert_eq!(parent_tokens(100,40).ok(),Some(60));
+        assert!(parent_tokens(100,100).is_err());
+        assert!(parent_tokens(100,101).is_err());
+    }
+}

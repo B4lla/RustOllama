@@ -152,6 +152,12 @@ impl Scheduler {
             }
         }
     }
+    /// Immutable admitted job for the host's current budget check.
+    /// The caller cannot replace its target or policy through this view.
+    pub fn admitted_job(&self,scope:&Scope,job:&str)->Result<&Job,Error>{
+        self.check(scope)?;
+        Ok(&self.jobs.get(job).ok_or(Error::Missing)?.job)
+    }
     pub fn state(&self, scope: &Scope, job: &str, due: u64) -> Result<State, Error> {
         self.check(scope)?;
         Ok(self.jobs.get(job).and_then(|e| e.records.get(&due)).ok_or(Error::Missing)?.state)

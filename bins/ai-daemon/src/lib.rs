@@ -26,3 +26,6 @@ pub mod connector_lifecycle;
 
 #[cfg(feature = "marketplace-provider-lab")]
 pub mod provider_connectors;
+
+#[cfg(feature = "agent-settings-lab")]
+pub mod agent_settings;

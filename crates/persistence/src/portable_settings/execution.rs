@@ -48,6 +48,26 @@ impl Prepared{
     pub fn compaction(&self)->Option<super::Compaction>{self.compaction}
     pub fn input_limit(&self)->u32{self.runtime.context-self.runtime.max_output-self.margin}
 }
+/// Resolve agent and scheduler budgets independently of local inference
+/// configuration. Provider jobs must not inherit CPU/GPU or sampling
+/// restrictions from a local-runtime preview. Never create an authority
+/// grant or reserve resources here.
+pub fn resolve_run_budget(p:&Profile,base_budget:RunBudget,ceiling:RunBudget)->Result<RunBudget,Error>{
+    p.validate_values().map_err(|_|Error::Invalid)?;
+    if !base_budget.valid()||!ceiling.valid(){return Err(Error::Invalid);}
+    let budget=RunBudget{
+        model_steps:p.agent_model_steps.unwrap_or(base_budget.model_steps),
+        tool_calls:p.agent_tool_calls.unwrap_or(base_budget.tool_calls),
+        total_tokens:p.agent_total_tokens.unwrap_or(base_budget.total_tokens),
+        deadline_ms:p.agent_deadline_ms.unwrap_or(base_budget.deadline_ms),
+        repeats:p.agent_repeats.unwrap_or(base_budget.repeats),
+        parallel_children:p.parallel_children.unwrap_or(base_budget.parallel_children),
+        parallel_jobs:p.parallel_jobs.unwrap_or(base_budget.parallel_jobs),
+    };
+    if !budget.valid(){return Err(Error::Invalid);}
+    if !budget.within(ceiling){return Err(Error::HostLimit);}
+    Ok(budget)
+}
 /// Preview which preferences need a downstream adapter. These fields must
 /// not be silently ignored when constructing a request.
 pub fn unsupported_for_current_runtime(p:&Profile)->Vec<Field>{
@@ -69,7 +89,6 @@ pub fn prepare_local(p:&Profile,base:RuntimeProfile,base_margin:u32,base_budget:
     // The local runtime only supports up to 131072 context. An absolute
     // 400k trigger cannot occur in this local profile; do not pretend it can.
     if p.compaction==Some(super::Compaction::Absolute400k){return Err(Error::UnsupportedCompaction);}
-    if !base_budget.valid()||!c.budget.valid(){return Err(Error::Invalid);}
     let runtime=RuntimeProfile{
         backend:base.backend,context:p.context_tokens.unwrap_or(base.context),
         max_output:p.max_output_tokens.unwrap_or(base.max_output),
@@ -79,18 +98,9 @@ pub fn prepare_local(p:&Profile,base:RuntimeProfile,base_margin:u32,base_budget:
     }.validate().map_err(Error::Runtime)?;
     let margin=p.context_margin_tokens.unwrap_or(base_margin);
     if runtime.max_output.checked_add(margin).is_none_or(|n|n>=runtime.context){return Err(Error::Invalid);}
-    let budget=RunBudget{
-        model_steps:p.agent_model_steps.unwrap_or(base_budget.model_steps),
-        tool_calls:p.agent_tool_calls.unwrap_or(base_budget.tool_calls),
-        total_tokens:p.agent_total_tokens.unwrap_or(base_budget.total_tokens),
-        deadline_ms:p.agent_deadline_ms.unwrap_or(base_budget.deadline_ms),
-        repeats:p.agent_repeats.unwrap_or(base_budget.repeats),
-        parallel_children:p.parallel_children.unwrap_or(base_budget.parallel_children),
-        parallel_jobs:p.parallel_jobs.unwrap_or(base_budget.parallel_jobs),
-    };
-    if !budget.valid(){return Err(Error::Invalid);}
+    let budget=resolve_run_budget(p,base_budget,c.budget)?;
     if runtime.context>c.context||runtime.max_output>c.max_output||runtime.threads>c.threads||runtime.gpu_layers>c.gpu_layers
-        ||runtime.startup_deadline>c.startup_deadline||runtime.generation_deadline>c.generation_deadline||!budget.within(c.budget)
+        ||runtime.startup_deadline>c.startup_deadline||runtime.generation_deadline>c.generation_deadline
         ||u64::from(runtime.max_output)>=budget.total_tokens{return Err(Error::HostLimit);}
     Ok(Prepared{runtime,budget,margin,compaction:p.compaction})
 }

@@ -11,10 +11,12 @@ marketplace-provider-lab = ["credential-marketplace", "ai-provider-gateway/conne
 marketplace-custody-lab = ["credential-marketplace", "ai-tool-broker/connector-vault-lab"]
 marketplace-mcp-lab = ["credential-marketplace", "ai-tool-broker/mcp-http-lab", "ai-tool-broker/oauth-loopback-lab"]
 marketplace-sync-lab = ["model-marketplace", "credential-marketplace", "ai-model-store/download-http-lab", "ai-tool-broker/registry-http-lab"]
+agent-settings-lab = ["credential-marketplace", "dep:ai-agent-core"]
 model-marketplace = ["dep:ai-model-store"]
 credential-marketplace = ["dep:ai-tool-broker", "dep:ai-provider-gateway"]
 
 [dependencies]
+ai-agent-core = { path = "../../crates/agent-core", optional = true }
 ai-model-store = { path = "../../crates/model-store", optional = true }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
