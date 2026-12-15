@@ -108,7 +108,7 @@ impl Flight {
 struct Completed { flight:Flight, audit:Output }
 mod settlement;
 mod oauth_authority;
-pub use oauth_authority::{LocalOAuthAuthority, ReviewedAccount, LocalHost, ApprovedAccess};
+pub use oauth_authority::{LocalOAuthAuthority, ReviewedAccount, LocalHost, ApprovedAccess, RemoteAccount, LocalService, credential_ref, mount};
 
 pub struct DaemonBackend<'a,A:Authority> {
     instance:&'a Instance,

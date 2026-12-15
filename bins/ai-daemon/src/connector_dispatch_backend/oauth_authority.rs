@@ -29,13 +29,13 @@ pub struct ReviewedAccount {
     pub tools:BTreeMap<ToolKey,String>,
     pub expires_ms:u64,
 }
-fn credential_ref(c:&CredentialRef)->String{
+pub fn credential_ref(c:&CredentialRef)->String{
     use std::fmt::Write;
     let mut s=String::from("cred_");
     for b in c.id{let _=write!(s,"{b:02x}");}s
 }
 impl ReviewedAccount {
-    pub fn wrap<S:SdkSession,C:Clock>(&self,sdk:S,clock:C)->Result<Route<S,C>>{
+    fn wrap<S:SdkSession,C:Clock>(&self,sdk:S,clock:C)->Result<Route<S,C>>{
         if sdk.live().ok().as_ref()!=Some(&self.session){return Err(JournalError);}
         Ok(Route::new(sdk,clock,self.route.clone()))
     }
@@ -70,7 +70,7 @@ pub trait LocalHost:Clock+Observations{
         ->Result<TerminalEvidence>;
     fn delivery(&self,r:&Reservation,op:&McpOperation,g:&Grant,o:&Output,now:u64)->Result<()>;
 }
-enum Held { Registered(Registered), Settled(McpSettlement) }
+enum Held { Registered(Registered), Settled { reservation:Reservation, settlement:McpSettlement } }
 pub struct LocalOAuthAuthority<'a,B,H>{
     db:&'a Instance,
     uid:u32,
@@ -146,7 +146,7 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
         if identity.manifest_hash!=b.manifest_sha256||identity.manifest_version!=i.key.version
             ||identity.schema_hash!=i.review.schema_sha256||identity.action!=action(i.review.request.action)
             ||identity.spec.environment!=environment(b.environment)
-            ||identity.credential_ref!=credential_ref(&a.credential){return Err(JournalError);}
+            ||identity.credential_ref!=credential_ref(&a.credential)||now>=identity.expires_ms{return Err(JournalError);}
         let fresh=self.local_now(now)?;
         a.check(&self.scope,fresh)?;
         let actor_ref=self.host.try_borrow().map_err(|_|JournalError)?.actor(&self.scope,&i.run,fresh)?;
@@ -200,8 +200,10 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
         result
     }
     fn stop(&self,r:&Reservation){
-        if let Some(Held::Registered(reg))=&self.held{
-            if reg.operation().matches_reservation(r){reg.stop();}
+        match &self.held{
+            Some(Held::Registered(reg)) if reg.operation().matches_reservation(r)=>reg.stop(),
+            Some(Held::Settled{reservation,settlement}) if reservation==r=>settlement.request_stop(),
+            _=>{}
         }
     }
     fn terminal(&mut self,r:&Reservation,op:&McpOperation,g:&Grant,o:&Output,now:u64)->Result<()>{
@@ -214,11 +216,12 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
         let settlement=self.runtime.block_on(async{
             reg.finish(&mut *self.service.lock().await,&HostClock,&mut *host,terminal).await
         }).map_err(|_|JournalError)?;
-        self.held=Some(Held::Settled(settlement));Ok(())
+        self.held=Some(Held::Settled{reservation:r.clone(),settlement});Ok(())
     }
     fn settle(&mut self,instance:&Instance,uid:u32,r:&Reservation,op:&McpOperation,g:&Grant,o:&Output,_now:u64)->Result<()>{
         if !std::ptr::eq(instance,self.db)||uid!=self.uid||Handle::try_current().is_ok(){return Err(JournalError);}
-        let Some(Held::Settled(s))=self.held.take() else{return Err(JournalError);};
+        let Some(Held::Settled{reservation,settlement:s})=self.held.take() else{return Err(JournalError);};
+        if &reservation!=r{return Err(JournalError);}
         self.runtime.block_on(async{
             settlement::close(&mut *self.service.lock().await,&HostClock,s,instance,uid,r,op,g,o).await
         }).map_err(|_|JournalError)?;
@@ -242,4 +245,107 @@ impl Clock for HostClock{
     fn now_ms(&self)->std::result::Result<u64,HostError>{
         ai_provider_gateway::credential_broker::host::SystemClock.now_ms()
     }
+}
+
+
+/// All inputs are independently reviewed, principal-local values. The
+/// discovery object carries the negotiated wire session (not an ID from
+/// the model). The transport gets the EXACT same Stage and Route as the
+/// F18 producer. No arbitrary SDK or independently created staging slot.
+pub struct RemoteAccount<A>{
+    pub account:ReviewedAccount,
+    pub catalog:ai_tool_broker::connectors::invocation::dispatcher::mcp::ReviewedCatalog,
+    pub target:ai_tool_broker::mcp_discovery::Target,
+    pub discovery:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Discovery,
+    pub network_policy:ai_tool_broker::Policy,
+    pub remote_policy:ai_tool_broker::web_policy::RemotePolicy,
+    pub network_authority:A,
+}
+pub type LocalService<'a,B,H>=ai_tool_broker::connectors::invocation::dispatcher::mcp::service::Service<
+    ai_tool_broker::connectors::invocation::dispatcher::f01::F01Journal<super::DaemonBackend<'a,LocalOAuthAuthority<'a,B,H>>>>;
+
+/// Assemble the actual conversation dispatcher from persistent F01
+/// identities, the canonical F18 service and reviewed OAuth accounts.
+/// The host must keep its lease and authentication current. If ANY
+/// account or exposure mismatches, discard the entire unmounted service.
+pub fn mount<'a,B:OsStore+Send,H:LocalHost,A:ai_tool_broker::connectors::invocation::dispatcher::mcp::remote::Authority+'static>(
+    mut authority:LocalOAuthAuthority<'a,B,H>,run:RunId,epoch:[u8;32],
+    inputs:Vec<RemoteAccount<A>>,now:u64)->Result<LocalService<'a,B,H>>{
+    use ai_tool_broker::connectors::{Manifest,invocation::dispatcher::mcp::{
+        remote::RemoteSession,service::Service as ToolService,ReviewedCatalog}};
+    use ai_tool_broker::toolset::ToolExposureMode;
+    if inputs.len()>32||epoch==[0;32]{return Err(JournalError);}
+    let db=authority.db;let uid=authority.uid;let scope=authority.scope.clone();
+    let observed=authority.local_now(now)?;
+    let run_ref=authority.wait(db.run_session(uid,&run))?.ok_or(JournalError)?;
+    let project=run_ref.project.ok_or(JournalError)?;
+    if project.workspace!=scope.workspace||Some(&project.project)!=scope.project.as_ref()
+        ||Some(&run_ref.conversation)!=scope.conversation.as_ref(){return Err(JournalError);}
+    let mut manifests=BTreeMap::<String,Manifest>::new();
+    let mut prepared:Vec<(ReviewedCatalog,Box<dyn SdkSession>,u64,Vec<(ToolKey,ToolExposureMode)>)>=Vec::new();
+    for input in inputs{
+        let RemoteAccount{mut account,catalog,target,discovery,network_policy,remote_policy,network_authority}=input;
+        let fresh=authority.local_now(observed)?;
+        account.check(&scope,fresh)?;
+        if catalog.session()!=&account.session||target.binding!=account.session.binding
+            ||target.scope!=scope||target.account_epoch!=account.catalog.account.epoch{
+            return Err(JournalError);
+        }
+        let manifest=target.manifest.clone();
+        if let Some(existing)=manifests.get(&manifest.connector){
+            if existing!=&manifest{return Err(JournalError);}
+        }else{manifests.insert(manifest.connector.clone(),manifest);}
+        let mut selections=Vec::new();
+        // Only the explicit reviewed map can be exposed. A catalog
+        // descriptor not in this map stays Off even if discovered.
+        for (key,tool) in &account.tools{
+            let descriptor=catalog.descriptors().iter().find(|d|&d.key==key).ok_or(JournalError)?;
+            let identity=authority.wait(db.connector_dispatch_identity(uid,&run_ref.session,
+                &account.catalog,tool,account.session.binding.target_sha256,fresh))?;
+            if identity.manifest_hash!=account.session.binding.manifest_sha256
+                ||identity.manifest_version!=key.version||identity.schema_hash!=descriptor.schema_sha256
+                ||identity.action!=action(descriptor.action)
+                ||identity.spec.environment!=environment(account.session.binding.environment)
+                ||identity.credential_ref!=credential_ref(&account.credential){
+                return Err(JournalError);
+            }
+            account.expires_ms=account.expires_ms.min(identity.expires_ms);
+            let mode=match identity.exposure_mode{
+                ai_persistence::ExposureMode::OnDemand=>ToolExposureMode::OnDemand,
+                ai_persistence::ExposureMode::AlwaysExposed=>ToolExposureMode::AlwaysExposed,
+                ai_persistence::ExposureMode::Off=>return Err(JournalError),
+            };
+            selections.push((key.clone(),mode));
+        }
+        let sdk=RemoteSession::new_brokered(&catalog,target,account.stage.record().binding().clone(),
+            account.stage.clone(),discovery,network_policy,remote_policy,network_authority)
+            .map_err(|_|JournalError)?;
+        account.expires_ms=account.expires_ms.min(sdk.expires_ms());
+        let expiry=account.expires_ms;
+        let route=account.wrap(sdk,HostClock)?;
+        authority.install(account,authority.local_now(fresh)?)?;
+        prepared.push((catalog,Box::new(route),expiry,selections));
+    }
+    let fresh=authority.local_now(observed)?;
+    let journal=super::DaemonBackend::attach(db,uid,scope.clone(),authority)?;
+    let mut service=ToolService::new(scope,epoch,run,journal).map_err(|_|JournalError)?;
+    // Install each manifest once BEFORE connecting accounts; installation
+    // invalidates existing accounts for that connector.
+    for manifest in manifests.into_values(){
+        let revision=service.marketplace(fresh).map_err(|_|JournalError)?.revision;
+        service.install(revision,manifest,fresh).map_err(|_|JournalError)?;
+    }
+    for (catalog,sdk,expires,selections) in prepared{
+        let binding=catalog.session().binding.clone();
+        let now=HostClock.now_ms().map_err(|_|JournalError)?;
+        if now<fresh||now>=expires{return Err(JournalError);}
+        let revision=service.marketplace(now).map_err(|_|JournalError)?.revision;
+        service.connect(revision,catalog,sdk,now,expires).map_err(|_|JournalError)?;
+        for (key,mode) in selections{
+            let now=HostClock.now_ms().map_err(|_|JournalError)?;
+            let revision=service.marketplace(now).map_err(|_|JournalError)?.revision;
+            service.select(revision,&binding,&key,mode,now).map_err(|_|JournalError)?;
+        }
+    }
+    Ok(service)
 }

@@ -1554,6 +1554,8 @@ pub struct McpSettlement {
 #[cfg(feature = "connector-mcp")]
 impl McpSettlement {
     pub fn audit(&self)->&ai_tool_broker::connectors::invocation::Output{&self.audit}
+    /// A failed F01 terminal write must stop the retained F18 registration immediately.
+    pub fn request_stop(&self){self.stop.request();}
     pub fn matches(&self,grant:&Grant,operation:Hash)->bool{
         &self.grant==grant&&self.operation==operation
     }

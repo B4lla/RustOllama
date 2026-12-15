@@ -313,6 +313,8 @@ pub struct DispatchIdentity {
     pub manifest_hash:[u8;32],
     pub manifest_version:String,
     pub credential_ref:String,
+    pub exposure_mode:crate::ExposureMode,
+    pub expires_ms:u64,
     pub schema_hash:[u8;32],
     pub action:ToolAction,
     pub policy_hash:[u8;32],
@@ -328,22 +330,29 @@ impl Instance {
         let owner_id=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
         let c=candidate_on(&mut tx,&owner_id,session,key,tool,now).await?;
         let a=&key.account;
-        let row:Option<(Vec<u8>,String,String)>=sqlx::query_as(
-            "SELECT m.manifest_hash,m.version_label,a.credential_ref
+        let row:Option<(Vec<u8>,String,String,String,i64)>=sqlx::query_as(
+            "SELECT m.manifest_hash,m.version_label,a.credential_ref,e.mode,c.expires_ms
              FROM connector_catalog_revision c
              JOIN connector_account a USING(owner_id,installation_id,account_id,epoch)
              JOIN extension_revision m ON m.owner_id=c.owner_id AND m.installation_id=c.installation_id
                  AND m.revision_no=c.installation_revision
+             JOIN tool_exposure_revision e USING(owner_id,installation_id,account_id,epoch,catalog_no)
              WHERE c.owner_id=? AND c.installation_id=? AND c.account_id=? AND c.epoch=? AND c.catalog_no=?
-             AND a.revoked_ms IS NULL")
+             AND a.revoked_ms IS NULL AND e.scope_kind=3 AND e.scope_id=? AND e.tool_id=? AND e.version_no=?")
             .bind(&owner_id).bind(&a.installation).bind(&a.account).bind(int(a.epoch)?)
-            .bind(int(key.revision)?).fetch_optional(&mut *tx).await?;
-        let (manifest,version,credential_ref)=row.ok_or(StoreError::AuthorityTransition)?;
+            .bind(int(key.revision)?).bind(session.as_str()).bind(tool)
+            .bind(int(c.spec.exposure_version)?).fetch_optional(&mut *tx).await?;
+        let (manifest,version,credential_ref,mode,expires)=row.ok_or(StoreError::AuthorityTransition)?;
+        let exposure_mode=match mode.as_str(){
+            "on_demand"=>crate::ExposureMode::OnDemand,
+            "always_exposed"=>crate::ExposureMode::AlwaysExposed,
+            _=>return Err(StoreError::AuthorityTransition),
+        };
         if !valid_id(&credential_ref){return Err(StoreError::Integrity);}
         let policy=evaluate_on(&mut tx,uid,session,c.action,target,now).await?;
         if policy.decision==PolicyDecision::Deny{return Err(StoreError::AuthorityTransition);}
         let identity=DispatchIdentity{spec:c.spec,manifest_hash:decode_hash(manifest)?,
-            manifest_version:version,credential_ref,schema_hash:c.hash,action:c.action,
+            manifest_version:version,credential_ref,exposure_mode,expires_ms:uint(expires)?,schema_hash:c.hash,action:c.action,
             policy_hash:policy.hash,workspace_revision:policy.workspace_revision};
         tx.commit().await?;Ok(identity)
     }
