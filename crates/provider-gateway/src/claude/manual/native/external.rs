@@ -98,6 +98,7 @@ pub enum RunError{
     Wait(io::Error),
     Diagnostic(status::Error),
     DiagnosticTimeout,
+    DiagnosticInterrupted,
     DiagnosticExit,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
