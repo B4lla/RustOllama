@@ -400,10 +400,27 @@ pub struct Status {
 pub struct Instance {
     // Drop the pool before releasing the process lease. Prefer explicit close().
     pub(crate) pool: SqlitePool,
-    _lease: Lease,
+    _lease: std::sync::Arc<Lease>,
     directory: PathBuf,
 }
 impl Instance {
+    /// Internal provider composition, not an IPC operation. The cloned
+    /// guard owns the SAME canonical writer lease, not a second lock.
+    /// The caller must retain the Instance and never close it while its
+    /// dependent service is live. F01 owns schema migrations.
+    pub fn provider_storage(&self) -> (SqlitePool, std::sync::Arc<impl Send + Sync + 'static>) {
+        (self.pool.clone(), self._lease.clone())
+    }
+    pub fn directory(&self) -> &Path { &self.directory }
+
+    /// Check the migration installed by F01 without creating shadow
+    /// tables or silently upgrading the principal's database.
+    pub async fn provider_schema_ready(&self) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('credential_authority','credential_registry')")
+            .fetch_one(&self.pool).await?;
+        Ok(n == 2)
+    }
+
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
@@ -432,7 +449,7 @@ impl Instance {
         // If opening WAL fails after publication, the valid database remains;
         // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: std::sync::Arc::new(lease), directory: dir.to_owned() })
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
@@ -451,7 +468,7 @@ impl Instance {
         readonly.close().await;
         checked?;
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: std::sync::Arc::new(lease), directory: dir.to_owned() })
     }
     /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.

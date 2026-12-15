@@ -330,6 +330,48 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
         Ok(())
     }
 
+    /// Startup only: neither old worker ownership nor an incomplete
+    /// enrollment may be inferred from persisted rows. Every local slot
+    /// must have a matching central record, except a fully retired slot.
+    pub fn startup_ready(&mut self, journal: &Journal, store: &mut impl AnchorStore) -> Result<bool> {
+        self.verify()?;
+        journal.require_published(store).map_err(|_| Error::Review)?;
+        let mut after = None;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let page = journal.list_accounts(store, &self.owner, after.as_ref(), 32).map_err(|_| Error::Review)?;
+            for item in &page {
+                let key = AccountKey { owner: self.owner.clone(),
+                    provider: crate::ProviderId::parse("codex").map_err(|_| Error::Review)?,
+                    account: item.account.clone() };
+                let Some(row) = self.state.rows.get(item.account.as_str()) else { return Ok(false); };
+                seen.insert(item.account.as_str().to_owned());
+                let view = journal.view(&key).map_err(|_| Error::Review)?.ok_or(Error::Review)?;
+                if view.held || row.profile != view.profile || row.release != view.release
+                    || row.schema != view.schema || row.policy != view.policy { return Ok(false); }
+                match (row.phase, view.status) {
+                    (Phase::Confirmed, Status::Ready) => {
+                        if row.identity != view.identity || row.generation != view.generation
+                            || row.local_anchor.is_none() { return Ok(false); }
+                    }
+                    (Phase::Confirmed, Status::Revoked | Status::LoggedOut | Status::Removed) => {
+                        if row.identity != view.identity || view.generation < row.generation { return Ok(false); }
+                    }
+                    (Phase::Retired, Status::LoggedOut | Status::Removed) => {}
+                    _ => return Ok(false),
+                }
+            }
+            if page.len() < 32 { break; }
+            after = page.last().map(|row| row.account.clone());
+            if seen.len() > MAX_ACCOUNTS { return Ok(false); }
+        }
+        Ok(self.state.rows.values().all(|row| match row.phase {
+            Phase::Confirmed => seen.contains(&row.account),
+            Phase::Retired => true,
+            _ => false,
+        }))
+    }
+
     /// Metadata-only account picker check. Pending/uncertain central
     /// enrollment blocks inference across the principal until reconciliation.
     pub fn review_ready(&mut self, journal: &Journal, store: &mut impl AnchorStore,

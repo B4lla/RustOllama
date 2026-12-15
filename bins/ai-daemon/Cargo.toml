@@ -13,6 +13,12 @@ ai-persistence = { path = "../../crates/persistence" }
 ai-provider-gateway = { path = "../../crates/provider-gateway" }
 tokio.workspace = true
 sha2.workspace = true
+getrandom.workspace = true
+
+[features]
+# Real application-only backup witnesses; no default backend or fallback.
+linux-codex-store = ["ai-provider-gateway/linux-credential-store"]
+windows-codex-store = ["ai-provider-gateway/windows-credential-store"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2.workspace = true

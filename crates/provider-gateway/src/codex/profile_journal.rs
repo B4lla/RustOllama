@@ -541,6 +541,13 @@ impl Journal {
         self.recovery_path = None; self.last = None;
         self.poisoned = false; Ok(())
     }
+    /// Inspect the actual locked journal handle, not a second path-opened
+    /// file. Use the same principal-local protection as the registry.
+    pub fn review_file(&self, path: &Path, protection: &mut impl super::anchor_store::Protection)
+        -> Result<(), Error> {
+        self.healthy()?;
+        protection.review(path, &self.file)
+    }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?; Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
     }
