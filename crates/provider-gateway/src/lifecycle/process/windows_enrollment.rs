@@ -234,6 +234,22 @@ impl WindowsRunProfile{
     if !self.job.attached(){return Err(Error::Disconnected);}
     self.profile.check()?;self.profile.credentials()
  }
+    /// The thread/start or resume plan must use the exact catalog mapping
+    /// verified by bootstrap, including the selected internal effort.
+    /// No replacement wire model or implicit reasoning override.
+    pub(super) fn check_thread_plan(&self,review:&crate::codex::wire_v2::threads::Review)->Result<()> {
+        if !self.account_verified||!self.model_verified||review.model!=self.policy.wire_slug
+            ||review.binding.binding().selection().account!=self.policy.account
+            ||review.binding.binding().selection().model!=self.policy.negotiated.model {
+            return Err(Error::Review);
+        }
+        let expected=match &review.binding.binding().selection().effort {
+            Some(e)=>Some(self.policy.wire_efforts.get(e.as_str()).ok_or(Error::Review)?.as_str()),
+            None=>None,
+        };
+        if review.reasoning_effort.as_deref()!=expected{return Err(Error::Review);}
+        Ok(())
+    }
  pub fn check_live(&self,now:u64)->Result<()>{
     if !self.account_verified||!self.model_verified||now>=self.policy.expires_ms{return Err(Error::Review);}
     self.live()

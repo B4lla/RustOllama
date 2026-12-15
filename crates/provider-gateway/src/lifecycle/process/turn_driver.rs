@@ -223,11 +223,19 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     active: &mut managed::ActiveRun<'_, A, S>, host: &mut impl Host,
     decoder: &mut wire_v2::Decoder, clock: &impl Clock, connection: &codex::ConnectionId,
     resumed: bool, text: &str, timeout: u64, physical: &mut session_monitor::Driver,
-    profile: &mut PhysicalProfile,
+    profile: &mut PhysicalProfile, workspace:&std::path::Path,
 ) -> Result<Report, Error> {
     physical.check(clock.now_ms()?)?;
     profile.check_live(clock.now_ms()?)?;
     let plan = host.thread_plan(active.lease(), active.segment(), connection, clock.now_ms()?)?;
+    profile.check_thread_plan(&plan.review)?;
+    // Match the exact working directory used for the gated child. A
+    // provider-reported cwd or caller-selected unrelated path cannot
+    // substitute for the reviewed launch directory.
+    if std::fs::canonicalize(&plan.review.cwd).map_err(|_|Error::Review)?!=workspace
+        || std::fs::canonicalize(workspace).map_err(|_|Error::Review)?!=workspace {
+        return Err(Error::Review);
+    }
     let auto = matches!(&plan.mode, ThreadMode::Auto { .. });
     match plan.mode {
         ThreadMode::ReadOnly => { active.open_thread(plan.review, decoder, timeout, || stamp(clock)).await?; }
@@ -342,6 +350,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         clock.now_ms()?, request.segment, request.selection, request.access, request.negotiated,
         request.resume, permit)?;
     let mut launch = host.prepare_launch(reservation.start(), clock.now_ms()?)?;
+    let workspace=launch.prepared.cwd.clone();
     physical.launching(publisher.session(),launch.containment.witness()?,clock.now_ms()?)?;
     #[cfg(target_os = "linux")]
     let mut physical_profile = {
@@ -393,7 +402,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         .map_err(|rejected| Error::Managed(rejected.error))?;
     if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
-        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile).await {
+        resumed, &text, request.timeout_ms, &mut physical, &mut physical_profile,&workspace).await {
         Ok(report) => report,
         Err(error) => {
             let _ = active.stop(|| stamp(clock), |s, d, n| host.review_exit(s, d, n)).await;
