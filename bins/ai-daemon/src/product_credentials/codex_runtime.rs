@@ -845,6 +845,71 @@ impl<'a> ProductRuntime<'a> {
             }
         }
     }
+    /// Connect locally imported whole-text derivatives to the F09
+    /// preparation path. The current classifier is consulted for every
+    /// exact fragment; a filename match alone is insufficient.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_local_batch<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&wire_v2::Decoder,batch:ai_domain::JobId,message:&ai_domain::MessageId,
+        sequence:u64,selected:&[ai_context_engine::attachment_export::codex::Attachment<'a,'_>],
+        imported:&[&super::codex_files::ImportedText],
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        resolve_destination:impl FnOnce(&process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        mut classify:impl FnMut(&ai_context_engine::Scope,&Path,&std::fs::Metadata)
+            ->ai_context_engine::retrieval::Admission,
+        expires_ms:u64,
+    )->Result<(),HostError>{
+        if selected.is_empty()||selected.len()!=imported.len()
+            ||selected.iter().zip(imported).any(|(s,i)|s.fragment.original()!=i.source()){
+            return Err(provider::Error::Binding.into());
+        }
+        self.prepare_attachments(owner,active,decoder,batch,message,sequence,selected,registry,
+            resolve_destination,|route,fragment|{
+                let mut candidates=imported.iter().filter(|i|i.source()==fragment.original());
+                let Some(source)=candidates.next()else{return Ok(false);};
+                if candidates.next().is_some(){return Ok(false);}
+                Ok(source.check_fragment(route,fragment,&mut classify).is_ok())
+            },expires_ms).await
+    }
+    /// Consume that same local batch only when both the live file check
+    /// and separate external export ACL succeed. The existing terminal
+    /// and policy review still govern transmission.
+    #[cfg(feature="codex-attachment-service")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drive_local_batch<A:wire_v2::journal_host::Authority>(
+        &mut self,owner:&mut ProductCredentials,active:&mut ProductActive<'_,A>,
+        decoder:&mut wire_v2::Decoder,
+        registry:&ai_context_engine::attachment_lifecycle::Registry,
+        current:&[ai_context_engine::attachment_export::codex::Attachment<'_,'_>],
+        imported:&[&super::codex_files::ImportedText],policy:&ai_tool_broker::Policy,
+        resolve_destination:impl FnOnce(&process::managed::TextRoute)
+            ->Result<ai_context_engine::attachment_export::Destination,ai_context_engine::attachment_export::codex::Error>,
+        mut classify:impl FnMut(&ai_context_engine::Scope,&Path,&std::fs::Metadata)
+            ->ai_context_engine::retrieval::Admission,
+        mut export_acl:impl FnMut(&process::managed::TextRoute,&ai_context_engine::attachment_context::Prepared<'_>)
+            ->Result<bool,ai_context_engine::attachment_export::codex::Error>,
+        terminal:&mut Terminal,
+    )->Result<provider::runtime_host::AttachmentTick,HostError>{
+        if current.is_empty()||current.len()!=imported.len()
+            ||current.iter().zip(imported).any(|(s,i)|s.fragment.original()!=i.source()){
+            return Err(provider::Error::Binding.into());
+        }
+        self.drive_attachments(owner,active,decoder,registry,current,policy,
+            resolve_destination,|route,fragment|{
+                let mut candidates=imported.iter().filter(|i|i.source()==fragment.original());
+                let Some(source)=candidates.next()else{return Ok((false,false));};
+                if candidates.next().is_some()||source.check_fragment(route,fragment,&mut classify).is_err(){
+                    return Ok((false,false));
+                }
+                let allowed=export_acl(route,fragment)?;
+                // Check the file again after the independently supplied ACL.
+                let current=source.check_fragment(route,fragment,&mut classify).is_ok();
+                Ok((current,current&&allowed))
+            },terminal).await
+    }
     /// Discard a prepared but unconsumed attachment batch only after a
     /// separate operator decision; this does not send its saved prompt.
     #[cfg(feature="codex-attachment-service")]
