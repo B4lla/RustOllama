@@ -664,6 +664,12 @@ impl LocalCatalog{
         if !catalog.fixed_fence_ready()?{return Err(Error::Missing);}
         Ok(Self{catalog})
     }
+    /// Opaque version of the committed profile metadata, not credentials.
+    /// Used only to invalidate previously observed desktop diagnostics.
+    pub fn catalog_stamp(&mut self)->Result<Option<[u8;32]>,Error>{
+        self.catalog.check()?;
+        Ok(self.catalog.catalog.committed)
+    }
     pub fn fixed_fence_ready(&mut self)->Result<bool,Error>{self.catalog.fixed_fence_ready()}
     pub fn status(&mut self)->Result<Vec<ProfileStatus>,Error>{self.catalog.status()}
     pub fn preview(&mut self,id:AccountId,executable:&Path,workspace:&Path,mode:Mode,runtime:Runtime)

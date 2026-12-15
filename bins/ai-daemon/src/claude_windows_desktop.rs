@@ -31,7 +31,7 @@ pub fn local_path(path:&Path)->Result<PathBuf,Error>{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ProfileRow{pub account:String,pub paths_available:bool}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Inventory{pub profiles:Vec<ProfileRow>,pub fixed_fence_ready:bool}
+pub struct Inventory{pub profiles:Vec<ProfileRow>,pub fixed_fence_ready:bool,pub catalog_stamp:Option<[u8;32]>}
 pub struct Panel{root:PathBuf}
 impl Panel{
     pub fn new(root:&Path)->Result<Self,Error>{Ok(Self{root:local_path(root)?})}
@@ -46,7 +46,7 @@ impl Panel{
             let profiles=catalog.status()?.into_iter().map(|row|ProfileRow{
                 account:row.account.account.as_str().to_owned(),paths_available:row.paths_available,
             }).collect();
-            Ok(Inventory{profiles,fixed_fence_ready:catalog.fixed_fence_ready()?})
+            Ok(Inventory{profiles,fixed_fence_ready:catalog.fixed_fence_ready()?,catalog_stamp:catalog.catalog_stamp()?})
         })
     }
     /// Read-only recovery review for a blocked fixed session, even while
@@ -118,8 +118,8 @@ enum Request{Provider(ConsoleRequest),Recovery(RecoveryRequest)}
 impl Request{
     fn expired(&self)->bool{match self{Self::Provider(r)=>r.expired(),Self::Recovery(r)=>r.expired()}}
 }
-struct Active{generation:u64,process:ConsoleProcess}
-struct Diagnostic{generation:u64,report:Report,until:Instant}
+struct Active{generation:u64,process:ConsoleProcess,catalog_stamp:Option<[u8;32]>}
+struct Diagnostic{generation:u64,report:Report,until:Instant,catalog_stamp:[u8;32]}
 /// Single owner on the local UI worker. No timer, scheduler, remote route,
 /// auto-retry, or second account registry. The selected account is always
 /// explicit. All UI actions refer to a generation returned by snapshot().
@@ -184,10 +184,11 @@ impl Controller{
         Ok(())
     }
     fn install_inventory(&mut self,inventory:Inventory,prior:Option<Diagnostic>){
+        let stamp=inventory.catalog_stamp;
         self.inventory=Some(inventory);
         if self.available().is_ok(){
-            self.diagnostic=prior.filter(|d|Instant::now()<d.until).map(|d|
-                Diagnostic{generation:self.generation,report:d.report,until:d.until});
+            self.diagnostic=prior.filter(|d|Instant::now()<d.until&&Some(d.catalog_stamp)==stamp).map(|d|
+                Diagnostic{generation:self.generation,report:d.report,until:d.until,catalog_stamp:d.catalog_stamp});
         }else{
             self.diagnostic=None;
         }
@@ -214,7 +215,12 @@ impl Controller{
             Err(e)=>{self.inventory=None;return Err(e);}
         };
         if request.account()!=target.account.as_str()||request.executable()!=target.executable||
-            request.workspace()!=target.workspace||request.mode()!=mode{return Err(Error::Stale);}
+            request.workspace()!=target.workspace||request.mode()!=mode||
+            request.catalog_stamp().is_none()||
+            request.catalog_stamp()!=self.inventory.as_ref().and_then(|i|i.catalog_stamp){
+            self.inventory=None;
+            return Err(Error::Stale);
+        }
         self.pending=Some(Pending{generation:self.generation,request:Request::Provider(request)});
         Ok(())
     }
@@ -260,11 +266,14 @@ impl Controller{
         self.advance()?;
         self.inventory=None;
         self.observation_failed=false;
-        let process=match pending.request{
-            Request::Provider(request)=>request.open_console(daemon)?,
-            Request::Recovery(request)=>request.open_console(daemon)?,
+        let (process,catalog_stamp)=match pending.request{
+            Request::Provider(request)=>{
+                let stamp=request.catalog_stamp();
+                (request.open_console(daemon)?,stamp)
+            }
+            Request::Recovery(request)=>(request.open_console(daemon)?,None),
         };
-        self.active=Some(Active{generation:self.generation,process});
+        self.active=Some(Active{generation:self.generation,process,catalog_stamp});
         Ok(())
     }
     /// Poll the exact retained wrapper even after selection changes.
@@ -274,6 +283,7 @@ impl Controller{
     pub fn poll(&mut self)->Result<Completion,Error>{
         let active=self.active.as_ref().ok_or(Error::Selection)?;
         let generation=active.generation;
+        let catalog_stamp=active.catalog_stamp;
         let state=match active.process.poll(){
             Ok(state)=>{self.observation_failed=false;state}
             Err(e)=>{self.observation_failed=true;return Err(e.into());}
@@ -284,7 +294,8 @@ impl Controller{
         match state{
             ConsoleState::DiagnosticCompleted{report,remaining}=>{
                 let Some(until)=Instant::now().checked_add(remaining) else{return Ok(Completion::DiagnosticUnavailable);};
-                self.diagnostic=Some(Diagnostic{generation,report,until});
+                let Some(catalog_stamp)=catalog_stamp else{return Ok(Completion::DiagnosticUnavailable);};
+                self.diagnostic=Some(Diagnostic{generation,report,until,catalog_stamp});
                 Ok(Completion::DiagnosticReady)
             }
             ConsoleState::DiagnosticUnavailable=>Ok(Completion::DiagnosticUnavailable),
@@ -308,7 +319,7 @@ mod controller_tests{
     #[test]
     fn selection_invalidates_report_even_when_same_account_is_selected_again(){
         let mut c=fixture();
-        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now()+std::time::Duration::from_secs(10)});
+        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now()+std::time::Duration::from_secs(10),catalog_stamp:[3;32]});
         assert_eq!(c.snapshot().diagnostic,Some(report()));
         c.select(0,None).unwrap();
         assert_eq!(c.snapshot().diagnostic,None);
@@ -323,23 +334,25 @@ mod controller_tests{
             workspace:PathBuf::from(r"C:\workspace"),
         });
         let until=Instant::now()+std::time::Duration::from_secs(10);
-        let prior=Diagnostic{generation:0,report:report(),until};
+        let prior=Diagnostic{generation:0,report:report(),until,catalog_stamp:[3;32]};
         c.advance().unwrap();
         c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
-            fixed_fence_ready:true},Some(prior));
+            fixed_fence_ready:true,catalog_stamp:Some([3;32])},Some(prior));
         assert_eq!(c.snapshot().diagnostic,Some(report()));
         assert_eq!(c.diagnostic.as_ref().unwrap().until,until);
         let prior=c.diagnostic.take();
-        c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:false}],
-            fixed_fence_ready:true},prior);
+        // Same identifier and available paths, but a newly committed
+        // catalogue can represent an entirely different native profile.
+        c.install_inventory(Inventory{profiles:vec![ProfileRow{account:"first".into(),paths_available:true}],
+            fixed_fence_ready:true,catalog_stamp:Some([4;32])},prior);
         assert_eq!(c.snapshot().diagnostic,None);
     }
     #[test]
     fn expired_projection_cannot_reappear(){
         let mut c=fixture();
-        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now()});
+        c.diagnostic=Some(Diagnostic{generation:0,report:report(),until:Instant::now(),catalog_stamp:[3;32]});
         assert_eq!(c.snapshot().diagnostic,None);
-        c.inventory=Some(Inventory{profiles:vec![],fixed_fence_ready:true});
+        c.inventory=Some(Inventory{profiles:vec![],fixed_fence_ready:true,catalog_stamp:None});
         assert!(matches!(c.available(),Err(Error::Selection)));
         assert!(matches!(c.poll(),Err(Error::Selection)));
     }

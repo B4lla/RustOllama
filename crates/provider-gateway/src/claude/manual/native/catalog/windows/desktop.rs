@@ -109,6 +109,7 @@ impl ConsoleRequest{
     pub fn workspace(&self)->&Path{self.review.workspace()}
     pub fn args(&self)->&'static [&'static str]{self.review.args()}
     pub fn executable_sha256(&self)->[u8;32]{self.review.executable_sha256()}
+    pub fn catalog_stamp(&self)->Option<[u8;32]>{self.review.catalog_stamp}
     pub fn expired(&self)->bool{self.created.elapsed()>=REVIEW_TTL}
     /// Trusted desktop calls only from its explicit local launch action.
     /// The separate console is still inert until the user types RUN.
