@@ -182,6 +182,14 @@ impl Instance {
             ||hash==[0;32]||<[u8;32]>::from(Sha256::digest(raw))!=hash{
             return Err(Error::Invalid);
         }
+        if allow_create {
+            use std::fmt::Write as _;
+            let mut canonical=String::from("mcp-manifest-");
+            for byte in hash {
+                write!(&mut canonical,"{byte:02x}").map_err(|_|Error::Invalid)?;
+            }
+            if reference!=canonical{return Err(Error::Denied);}
+        }
         let object=CasObject{namespace:CasNamespace::Artifact,id:reference.into()};
         let mut tx=self.pool.begin().await?;
         let principal=owner(&mut tx,uid,expected_owner,scope).await?;

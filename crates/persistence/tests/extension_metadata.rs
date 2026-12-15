@@ -1022,20 +1022,23 @@ async fn remote_manifest_staging_preserves_exact_head_and_tombstones() -> TestRe
     let scope=PreferenceScope::Workspace(WorkspaceId::parse("w")?);
     let raw=b"canonical bytes fixture";
     let hash=digest(raw);
-    let result=db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+    let reference=format!("mcp-manifest-{}",hash.iter().map(|b|format!("{b:02x}")).collect::<String>());
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"noncanonical",hash,raw,
+        104,true,physical_limits()).await.is_err());
+    let result=db.stage_remote_manifest(UID,"alice",&scope,"remote",None,&reference,hash,raw,
         104,true,physical_limits()).await.map_err(|_|StoreError::ExtensionTransition)?;
     assert_eq!(result.as_slice(),raw);
     assert!(db.remote_installation_head(UID,"alice",&scope,"remote").await
         .map_err(|_|StoreError::ExtensionTransition)?.is_none());
-    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,&reference,hash,raw,
         105,false,physical_limits()).await.is_ok());
     assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"absent",hash,raw,
         105,false,physical_limits()).await.is_err());
-    assert!(db.stage_remote_manifest(UID,"other",&scope,"remote",None,"remote-stage",hash,raw,
+    assert!(db.stage_remote_manifest(UID,"other",&scope,"remote",None,&reference,hash,raw,
         105,true,physical_limits()).await.is_err());
-    let object=CasObject{namespace:CasNamespace::Artifact,id:"remote-stage".into()};
+    let object=CasObject{namespace:CasNamespace::Artifact,id:reference.clone()};
     db.tombstone_cas_reference(UID,&scope,&object,hash,106).await?;
-    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,"remote-stage",hash,raw,
+    assert!(db.stage_remote_manifest(UID,"alice",&scope,"remote",None,&reference,hash,raw,
         107,true,physical_limits()).await.is_err());
     Ok(())
 }

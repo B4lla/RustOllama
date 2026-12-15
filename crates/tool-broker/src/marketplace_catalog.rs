@@ -766,7 +766,7 @@ impl Catalog {
             ||scope.conversation.is_none()||policy.decide(&change.request)!=Decision::Ask{
             return Err(Error::Denied);
         }
-        if now>=review.expires||now>=self.expires||now>=deadline||deadline>review.expires{
+        if now>=review.expires||now>=self.expires||now>=deadline||deadline>review.expires||deadline>self.expires{
             return Err(Error::Expired);
         }
         let entry=change.entry().ok_or(Error::Invalid)?;

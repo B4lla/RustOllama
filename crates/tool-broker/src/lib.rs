@@ -117,6 +117,10 @@ pub struct Approval {
     issued_ms: u64,
     expires_ms: u64,
 }
+impl Approval {
+    /// Upper bound for an operation that consumes this exact review.
+    pub fn expires_ms(&self) -> u64 { self.expires_ms }
+}
 /// A linear, request-bound authorization; not a bearer token for IPC.
 pub struct Authorized {
     request: Request,

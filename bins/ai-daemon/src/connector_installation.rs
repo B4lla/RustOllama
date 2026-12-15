@@ -95,8 +95,19 @@ pub async fn stage_f01(db:&mut Instance,uid:u32,scope:&Scope,catalog:&Catalog,
     review:Review,journal_review:Approval,deadline:u64,limits:CasPhysicalLimits)->Result<(),Error>{
     if !plan.matches_change(scope,change){return Err(Error::Denied);}
     let first=clock()?;
+    let deadline=deadline.min(journal_review.expires_ms());
     let budget=deadline.checked_sub(first).filter(|v|*v>0&&*v<=60_000).ok_or(Error::Expired)?;
     let until=tokio::time::Instant::now()+std::time::Duration::from_millis(budget);
+    // Never trust a previously constructed Plan merely because it has the
+    // right fingerprint. Re-derive it from the current F01 head and exact
+    // historical CAS reference before consuming the reviews.
+    let new_review=match change.operation(){
+        Operation::Rollback=>None,
+        _=>Some((plan.step().permissions,plan.step().review_ref.clone())),
+    };
+    let current=tokio::time::timeout_at(until,prepare_f01(db,uid,scope,change,new_review))
+        .await.map_err(|_|Error::Expired)??;
+    if current.step()!=plan.step()||current.prior()!=plan.prior(){return Err(Error::Reconcile);}
     live(db,uid,scope).await?;
     let now=clock()?;
     if now<first||now>=deadline||tokio::time::Instant::now()>=until{return Err(Error::Expired);}
