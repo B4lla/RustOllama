@@ -51,6 +51,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
             epoch: 1,
             operation: wire::Operation::Status as i32,
             revision: 0,
+            conversation:String::new(),
         };
         let anchor = Instant::now();
         let r = linux::claude_runtime_request(dir, q.clone()).await?;
@@ -65,10 +66,11 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, ControlError> {
                 "lab-claude-withdraw-stop" if r.stop_pending && requested_revision == Some(r.revision) => wire::Operation::WithdrawStop,
                 _ => return Err(ControlError::Unavailable),
             };
-            let request = wire::Request { sequence: 2, operation: operation as i32, revision: r.revision, ..q };
+            let request = wire::Request { sequence: 2, operation: operation as i32, revision: r.revision,
+                conversation:r.conversation.clone(), ..q };
             let ttl = Duration::from_millis(r.expires_ms - r.observed_ms).checked_sub(anchor.elapsed()).filter(|t| !t.is_zero()).ok_or(ControlError::Timeout)?;
             let reply = tokio::time::timeout(ttl, linux::claude_runtime_request(dir, request)).await.map_err(|_| ControlError::Timeout)??;
-            if reply.code != wire::Code::Ok as i32 {
+            if reply.code != wire::Code::Ok as i32 || reply.conversation!=r.conversation {
                 return Err(ControlError::Unavailable);
             }
             live(anchor, r.observed_ms, r.expires_ms)?;
