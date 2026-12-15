@@ -148,6 +148,27 @@ impl ProductCredentials {
             terminal, broker, || SystemClock.now_ms().unwrap_or(u64::MAX),
         ).await
     }
+    /// Publish an independently authenticated Claude profile into the
+    /// exact product account catalogue. Selection retains its journal lease.
+    /// This is not a native login method; it never reads the login token.
+    #[cfg(feature = "claude-profile-lab")]
+    pub async fn register_claude<A: ai_provider_gateway::claude::manual::authorization::Authority>(
+        &mut self,
+        session: &ai_domain::SessionId,
+        selection: &mut ai_provider_gateway::claude::manual::native::catalog::Selection<A>,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        native_clock: impl FnMut() -> u64,
+    ) -> Result<ProviderAccountKey, crate::claude_accounts::Error> {
+        let (db, broker) = self.ready_parts().map_err(|_| crate::claude_accounts::Error::Review)?;
+        let uid = linux::local_uid().map_err(|_| crate::claude_accounts::Error::Review)?;
+        let description = format!(
+            "Register native Claude subscription account {} / owner {} / session {}",
+            selection.account().account.as_str(), selection.account().owner.as_str(), session.as_str()
+        );
+        let approved = terminal.challenge(&description, std::time::Duration::from_secs(20))
+            .await.map_err(|_| crate::claude_accounts::Error::Review)?;
+        crate::claude_accounts::register(db, uid, session, broker, selection, approved, native_clock).await
+    }
     /// Transfer the exact broker and database to the shared registered
     /// Claude host. No second database open, vault or credential startup.
     /// On refusal return the original owner (including recovery state).

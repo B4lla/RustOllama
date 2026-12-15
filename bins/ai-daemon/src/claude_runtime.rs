@@ -74,6 +74,14 @@ impl StopIntent {
 pub trait Confirmation {
     fn confirm_stop(&mut self, intent: &StopIntent, now: u64) -> bool;
 }
+#[cfg(feature = "canonical-provider-host")]
+struct LocalStopApproval(Option<StopIntent>);
+#[cfg(feature = "canonical-provider-host")]
+impl Confirmation for LocalStopApproval {
+    fn confirm_stop(&mut self, intent: &StopIntent, now: u64) -> bool {
+        self.0.take().is_some_and(|p| &p == intent && now < p.expires_ms)
+    }
+}
 #[derive(PartialEq, Eq)]
 struct Sample {
     stage: protocol::Stage,
@@ -453,6 +461,84 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
             Ok(())
         }
     }
+    /// Product foreground loop with independent local terminal approval.
+    /// Keep polling physical custody and serving withdrawal while the human
+    /// reads the challenge. Never freeze native supervision for a prompt,
+    /// never read provider terminal input, and never approve a new revision
+    /// from a response to an old challenge.
+    #[cfg(feature = "canonical-provider-host")]
+    pub async fn run_until_terminal(
+        &mut self,
+        source: &mut impl claude_observations::Observer,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), RunFailure> {
+        tokio::pin!(stop);
+        let mut ticks = tokio::time::interval(Duration::from_millis(20));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let cause = 'service: loop {
+            if self.stopping() { break None; }
+            tokio::select! {
+                biased;
+                _ = &mut stop => break None,
+                _ = ticks.tick() => {}
+            }
+            if let Err(e) = self.drive_cycle(Some(&mut *source), 20).await {
+                break Some(e);
+            }
+            let Some(intent) = self.pending().cloned() else {continue;};
+            let now = match self.owner.runtime_now() {
+                Ok(v) => v,
+                Err(e) => break Some(e.into()),
+            };
+            let remaining = intent.expires_ms().saturating_sub(now);
+            if remaining == 0 {continue;}
+            let description = format!(
+                "Stop native Claude session {} for account {}\nExact revision: {}\nThis stops local admission and requests native cleanup; it is not provider logout.",
+                intent.session(), intent.account(), intent.revision()
+            );
+            let review = terminal.challenge(&description, Duration::from_millis(remaining.min(15_000)));
+            tokio::pin!(review);
+            let accepted = loop {
+                // Withdrawals, expiration, changed physical state or owner
+                // loss invalidate the challenge before it can have an effect.
+                if self.pending() != Some(&intent) {continue 'service;}
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break 'service None,
+                    _ = ticks.tick() => {
+                        // Do not publish a new observation while a review is
+                        // active. Its old snapshot remains bounded by its TTL.
+                        // tick fences changed lifecycle/attempt before serving.
+                        if let Err(e) = self.tick().await {break 'service Some(e);}
+                        if let Err(e) = self.serve_one(20).await {break 'service Some(e);}
+                    }
+                    answer = &mut review => match answer {
+                        Ok(approved) => break approved,
+                        Err(_) => break 'service Some(Error::Denied),
+                    }
+                }
+            };
+            if self.pending() != Some(&intent) {continue;}
+            let at = match self.owner.runtime_now() {
+                Ok(v) => v,
+                Err(e) => break Some(e.into()),
+            };
+            if at < now || at >= intent.expires_ms() {continue;}
+            let mut authority = LocalStopApproval(accepted.then_some(intent.clone()));
+            match self.confirm_stop(&intent, &mut authority) {
+                Ok(()) => break None,
+                Err(Error::Denied) if !accepted => continue,
+                Err(e) => break Some(e),
+            }
+        };
+        let cleanup = self.drain().await.err();
+        if cause.is_some() || cleanup.is_some() {
+            Err(RunFailure {cause, cleanup})
+        } else {
+            Ok(())
+        }
+    }
     /// One short bounded exchange; call tick between exchanges. Never
     /// execute terminal input or a provider action within the socket stack.
     pub async fn serve_one(&mut self, wait_ms: u64) -> Result<bool, Error> {
@@ -698,6 +784,20 @@ impl<P: Platform, A: authorization::Authority, B: wire::Authority, C: Admission,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "canonical-provider-host")]
+    #[test]
+    fn stop_approval_is_single_use_and_exact() {
+        let intent=StopIntent{session:"s".into(),account:"a".into(),revision:2,expires_ms:10};
+        let mut wrong=intent.clone();wrong.account="b".into();
+        let mut a=LocalStopApproval(Some(intent.clone()));
+        assert!(!a.confirm_stop(&wrong,1));
+        assert!(!a.confirm_stop(&intent,1));
+        let mut a=LocalStopApproval(Some(intent.clone()));
+        assert!(a.confirm_stop(&intent,9));
+        assert!(!a.confirm_stop(&intent,9));
+        assert!(!LocalStopApproval(Some(intent.clone())).confirm_stop(&intent,10));
+    }
+
     fn sample() -> Sample {
         Sample {
             stage: protocol::Stage::Interactive,

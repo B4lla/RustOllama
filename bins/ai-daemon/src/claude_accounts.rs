@@ -91,6 +91,31 @@ async fn broker_check<B: OsStore>(
     }
     Ok(())
 }
+/// Keep F18 stop delivery separate from proof of physical release. Even
+/// after an ambiguous broker write attempt registered stop delivery once.
+/// The exact account was fenced in F01 before entering this operation.
+async fn revoke_broker<B: OsStore>(
+    broker: &mut host::Service<B>, account: &AccountKey, now: u64,
+) -> Result<(), Error> {
+    let result = async {
+        let inventory = broker.account_inventory(now, account, 0).await
+            .map_err(|_| Error::ReconciliationRequired)?;
+        if &inventory.account != account {return Err(Error::ReconciliationRequired);}
+        let unresolved = if !inventory.revoked {
+            !broker.revoke_account(now, account).await
+                .map_err(|_| Error::ReconciliationRequired)?.is_empty()
+        } else {false};
+        let after = broker.account_inventory(now, account, 0).await
+            .map_err(|_| Error::ReconciliationRequired)?;
+        if &after.account != account || !after.revoked || !after.available ||
+            broker.dispatch_held() || unresolved {
+            return Err(Error::ReconciliationRequired);
+        }
+        Ok(())
+    }.await;
+    let delivered = broker.deliver_registered_stops().map_err(|_| Error::ReconciliationRequired);
+    result.and(delivered)
+}
 /// Keep the original format pinned for pre-existing registrations. New
 /// registrations use the shared native proof. No upgrade or fallback after
 /// the service captures one format.
@@ -196,29 +221,7 @@ impl RegisteredBinding {
                 .await
                 .map_err(|_| Error::ReconciliationRequired)?;
         }
-        let inventory = broker
-            .account_inventory(now, &self.account, 0)
-            .await
-            .map_err(|_| Error::ReconciliationRequired)?;
-        if !inventory.revoked {
-            // The stop requests belong to the central broker owner. A
-            // nonempty set is unresolved, never silently acknowledged here.
-            let stops = broker
-                .revoke_account(now, &self.account)
-                .await
-                .map_err(|_| Error::ReconciliationRequired)?;
-            if !stops.is_empty() {
-                return Err(Error::ReconciliationRequired);
-            }
-        }
-        let after = broker
-            .account_inventory(now, &self.account, 0)
-            .await
-            .map_err(|_| Error::ReconciliationRequired)?;
-        if !after.revoked || !after.available || broker.dispatch_held() {
-            return Err(Error::ReconciliationRequired);
-        }
-        Ok(())
+        revoke_broker(broker, &self.account, now).await
     }
     pub(crate) async fn verify<B: OsStore>(
         &self,
@@ -342,7 +345,7 @@ pub async fn inspect(
 /// The exact generation is stored as an opaque correlation reference, not
 /// a native credential. A reused or revoked account ID is never recycled.
 pub async fn register<A: Authority, B: OsStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     session: &SessionId,
     broker: &mut host::Service<B>,
@@ -632,7 +635,7 @@ fn current_review(review: &RevokeReview, now: u64) -> bool {
         && review.expires_ms - review.observed_ms <= 60_000
 }
 pub async fn revoke_idle<B: OsStore>(
-    db: &mut Instance,
+    db: &Instance,
     uid: u32,
     catalog: &Catalog,
     broker: &mut host::Service<B>,
@@ -667,40 +670,19 @@ pub async fn revoke_idle<B: OsStore>(
         || db.provider_account(uid, &review.account).await?.as_ref() != Some(&saved) {
         return Err(Error::Review);
     }
-    let stops = broker
-        .revoke_account(now, &account)
-        .await
+    // Persist the local fence first. If F18 or the stop delivery fails,
+    // the account remains denied in F01 and requires reconciliation.
+    db.revoke_provider_account(uid, &review.account, now)
+        .await.map_err(|_| Error::ReconciliationRequired)?;
+    let revoked = revoke_broker(broker, &account, now).await;
+    let readback = db.provider_account(uid, &review.account).await
         .map_err(|_| Error::ReconciliationRequired)?;
-    if !stops.is_empty() {
+    if readback.is_none_or(|s| s.revoked_ms != Some(now)) {
         return Err(Error::ReconciliationRequired);
     }
+    revoked?;
     let at = clock();
-    let inventory = broker
-        .account_inventory(at, &account, 0)
-        .await
-        .map_err(|_| Error::ReconciliationRequired)?;
-    let final_now = clock();
-    if at < now
-        || final_now < at
-        || !current_review(review, final_now)
-        || !inventory.revoked
-        || !inventory.available
-        || broker.dispatch_held()
-        || !catalog
-            .accounts()
-            .map_err(|_| Error::ReconciliationRequired)?
-            .contains(&account)
-    {
-        return Err(Error::ReconciliationRequired);
-    }
-    db.revoke_provider_account(uid, &review.account, final_now)
-        .await
-        .map_err(|_| Error::ReconciliationRequired)?;
-    let readback = db
-        .provider_account(uid, &review.account)
-        .await
-        .map_err(|_| Error::ReconciliationRequired)?;
-    if readback.is_none_or(|s| s.revoked_ms != Some(final_now)) {
+    if at < now || !current_review(review, at) {
         return Err(Error::ReconciliationRequired);
     }
     Ok(())
