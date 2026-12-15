@@ -1062,7 +1062,7 @@ fn configuration_valid(installation: Hash, witness: &str, vault: &str, confirmed
 /// Explicit daemon entrypoint. Startup commands change startup journals.
 /// Serve retains the same lease and exposes only read-only metadata.
 /// Never accept credentials or provider secrets here.
-pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
+pub const CLI_HELP: &str = "\nLinux product credential startup (opt-in, offline exclusive lease):\n  ai-daemon product-credentials reopen <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials provision <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials serve <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials registry-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-init <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials codex-journal-check <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials status <dir>\n  ai-daemon product-credentials recover-socket <dir> --confirm (offline only)\n  ai-daemon product-credentials accounts <dir> [<after-id> <after-epoch>]\n  ai-daemon product-credentials account <dir> <id> <epoch>\n  ai-daemon product-credentials claude-external-preview <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume>\n  ai-daemon product-credentials claude-external-run <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <account> <executable> <workspace> <open|resume> <sha256>\n  ai-daemon product-credentials claude-external-review <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary\n  ai-daemon product-credentials claude-external-release <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <review-token>\n  Claude external commands are local human-only, unmanaged official CLI use. No provider routing, prompt capture, account registration or automatic release.\n  Startup requires fresh controlling-terminal confirmation. Serve keeps the broker suspended and publishes read-only IPC until SIGINT/SIGTERM. Status/accounts do not reopen the database.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAction {
     Reopen,
@@ -1106,6 +1106,11 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     if args.len() == 2 && args[1] == "--help" {
         print!("{CLI_HELP}");
         return Ok(true);
+    }
+    if args.get(1).is_some_and(|a| matches!(a.to_str(),
+        Some("claude-external-preview" | "claude-external-run" | "claude-external-review" | "claude-external-release")))
+    {
+        return claude_external_cli(args).await;
     }
     if args.get(1).is_some_and(|a| a == "recover-socket") {
         let [_, _, dir, confirm] = args else {
@@ -1248,6 +1253,123 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     Ok(true)
 }
+/// Explicit, human-only execution of the official external CLI. This is
+/// NOT a managed provider endpoint, third-party Claude login or fallback.
+/// Retains F01 and native catalog leases, leaves the broker suspended and
+/// does not capture prompts, credentials, responses or usage.
+async fn claude_external_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error> {
+    use ai_provider_gateway::{
+        AccountId, AccountKey, ProviderId,
+        claude::manual::{journal::Journal, native::{catalog::{Catalog, ExternalRecovery}, external::Mode}},
+    };
+    use std::{io::IsTerminal, time::Duration};
+    let [_, action, dir, installation, witness, vault, confirmation, rest @ ..] = args else {
+        return Err(cli_error());
+    };
+    let action = action.to_str().ok_or_else(cli_error)?;
+    let hex = |v: &std::ffi::OsString| v.to_str().is_some_and(|s| s.len() == 64 &&
+        s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    match (action, rest) {
+        ("claude-external-preview", [_, _, _, mode]) if mode == "open" || mode == "resume" => {}
+        ("claude-external-run", [_, _, _, mode, hash]) if (mode == "open" || mode == "resume") && hex(hash) => {}
+        ("claude-external-review", []) => {}
+        ("claude-external-release", [token]) if hex(token) => {}
+        _ => return Err(cli_error()),
+    }
+    if confirmation != "--reviewed-boundary" || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err(cli_error());
+    }
+    let installation = installation_hex(installation.to_str().ok_or_else(cli_error)?).ok_or_else(cli_error)?;
+    let witness = witness.to_str().filter(|s| collection_path(s)).ok_or_else(cli_error)?;
+    let vault = vault.to_str().filter(|s| collection_path(s)).ok_or_else(cli_error)?;
+    if witness == vault { return Err(cli_error()); }
+    let dir = linux::checked_directory(Path::new(dir)).map_err(|_| cli_error())?;
+    let mut terminal = crate::provider_auth_launcher::Terminal::open().map_err(|_| cli_error())?;
+    let prompt = format!("External Claude Code operator mode in {:?}. Confirm that the installation and both private, persistent OS collections are the reviewed local boundary. No managed provider or broker enablement.", dir);
+    if !terminal.challenge(&prompt, Duration::from_secs(20)).await.map_err(|_| cli_error())? {
+        return Err(cli_error());
+    }
+    let mut owner = ProductCredentials::reopen(&dir, installation, witness, vault, true)
+        .await.map_err(|_| cli_error())?;
+    owner.require_external_idle().await?;
+    let uid = linux::local_uid().map_err(|_| cli_error())?;
+    let local = owner.instance.local_owner_id(uid).await.map_err(|_| cli_error())?
+        .ok_or_else(cli_error)?;
+    let journal = Journal::open(&dir).map_err(|_| cli_error())?;
+    let result = async {
+        match (action, rest) {
+            ("claude-external-preview" | "claude-external-run", [account, executable, workspace, mode, tail @ ..]) => {
+                let key = AccountKey { owner: local, provider: ProviderId::parse("claude").map_err(|_| cli_error())?,
+                    account: AccountId::parse(account.to_str().ok_or_else(cli_error)?).map_err(|_| cli_error())? };
+                let executable = std::fs::canonicalize(Path::new(executable)).map_err(|_| cli_error())?;
+                let workspace = linux::checked_directory(Path::new(workspace)).map_err(|_| cli_error())?;
+                let mode = if mode == "open" { Mode::Open } else { Mode::ResumePicker };
+                let mut catalog = Catalog::open(journal, key.owner.clone()).map_err(|_| cli_error())?;
+                let preview = catalog.external_launch_preview(&key, &executable, &workspace, mode)
+                    .map_err(|_| cli_error())?;
+                if action == "claude-external-preview" {
+                    println!("external_only=true executed=false authorization=unverified sha256={}", preview.sha256_hex());
+                    return Ok(());
+                }
+                let [hash] = tail else { return Err(cli_error()); };
+                let hash = hash.to_str().ok_or_else(cli_error)?;
+                if preview.sha256_hex() != hash { return Err(cli_error()); }
+                let prompt = format!("Run the official Claude Code CLI directly in this terminal. Account slot: {:?}; executable: {:?}; workspace: {:?}; mode: {:?}; reviewed SHA-256: {}. Verify the official installation, account, settings and billing yourself. This is unmanaged use; the direct child exit does not release the persistent fence. No data will be captured by RustOllama.", key.account.as_str(), executable, workspace, mode, hash);
+                if !terminal.challenge(&prompt, Duration::from_secs(20)).await.map_err(|_| cli_error())? {
+                    return Err(cli_error());
+                }
+                owner.require_external_idle().await?;
+                let checked = catalog.external_launch_preview(&key, &executable, &workspace, mode)
+                    .map_err(|_| cli_error())?;
+                if checked.command() != preview.command() { return Err(cli_error()); }
+                let mut command = checked.foreground_command(hash).map_err(|_| cli_error())?;
+                catalog.begin_external_run(&key).map_err(|_| cli_error())?;
+                // Foreground inherited TTY, no pipes/shell or automatically
+                // generated prompts. Do not release the fence on ANY exit.
+                let status = command.status();
+                println!("external_fence=true process_tree_release=unverified");
+                if !status?.success() { return Err(cli_error()); }
+                println!("external_direct_child_exited=true authorization=unverified");
+                Ok(())
+            }
+            ("claude-external-review", []) => {
+                let recovery = ExternalRecovery::inspect(journal, local).map_err(|_| cli_error())?;
+                println!("external_fence=true process_tree_release=unverified review_token={}", recovery.review().token);
+                Ok(())
+            }
+            ("claude-external-release", [token]) => {
+                let recovery = ExternalRecovery::inspect(journal, local).map_err(|_| cli_error())?;
+                let token = token.to_str().ok_or_else(cli_error)?;
+                if recovery.review().token != token { return Err(cli_error()); }
+                let prompt = format!("Release only the exact external-run fence {}. Independently check all Claude processes and background sessions have stopped. This is an operator assertion, not managed process-tree release evidence. No account is activated.", token);
+                if !terminal.challenge(&prompt, Duration::from_secs(20)).await.map_err(|_| cli_error())? {
+                    return Err(cli_error());
+                }
+                owner.require_external_idle().await?;
+                let _catalog = recovery.release(token).map_err(|_| cli_error())?;
+                println!("external_fence_released=true operator_confirmed=true process_tree_release=unverified");
+                Ok(())
+            }
+            _ => Err(cli_error()),
+        }
+    }.await;
+    let suspended = owner.suspend().await.map_err(|_| cli_error());
+    result.and(suspended)?;
+    Ok(true)
+}
+impl ProductCredentials {
+    async fn require_external_idle(&mut self) -> Result<(), std::io::Error> {
+        if self.recovery_required() || self.summary().available
+            || self.summary().dispatch_held != Some(false) { return Err(cli_error()); }
+        self.maintain_once().await.map_err(|_| cli_error())?;
+        if self.summary().available || self.summary().dispatch_held != Some(false) {
+            return Err(cli_error());
+        }
+        Ok(())
+    }
+}
+
 use ai_ipc::{control::ControlError, linux, product_credentials as wire};
 struct ServiceSignals {
     interrupt: tokio::signal::unix::Signal,
