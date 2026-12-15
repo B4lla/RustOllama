@@ -304,6 +304,40 @@ where
         self.hosted.drive_product(terminal, self.broker, registry, max_ticks, clock).await
     }
 
+    /// Drive until completion, explicit shutdown or error. Sample the stop
+    /// future only between complete foreground cycles so that cancellation
+    /// never interrupts journal writes or independent terminal review.
+    /// A shutdown fences the broker and retains the native controller.
+    pub async fn drive_until(
+        &mut self,
+        terminal: &mut crate::provider_auth_launcher::Terminal,
+        registry: &mut impl crate::provider_auth_launcher::RegistrationAuthority,
+        stop: impl std::future::Future<Output = ()>,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<crate::provider_auth_launcher::DriveOutcome, crate::provider_auth_launcher::Error> {
+        use crate::provider_auth_launcher::{DriveOutcome, Error as LaunchError};
+        tokio::pin!(stop);
+        loop {
+            let stopping = tokio::select! {
+                biased;
+                _ = &mut stop => true,
+                _ = std::future::ready(()) => false,
+            };
+            if stopping {
+                self.broker.suspend_registered(&SystemClock).await.map_err(LaunchError::Broker)?;
+                return Ok(DriveOutcome::Paused);
+            }
+            match self.drive(terminal, registry, 1, &mut clock).await {
+                Ok(DriveOutcome::Paused) => {}
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    let _ = self.broker.suspend_registered(&SystemClock).await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     /// Close admission and request registered stops; not proof of logout or
     /// process exit. The hosted login is retained for explicit cleanup.
     pub async fn suspend(&mut self) -> Result<(), Error> {
@@ -517,6 +551,33 @@ pub mod claude {
             let maintained = self.broker.maintain_once(&SystemClock, 0).await
                 .map_err(CanonicalError::Credential);
             result.and(maintained)
+        }
+
+        /// Foreground product loop. Cancellation is observed BETWEEN complete
+        /// broker/native ticks, never by dropping a durable operation.
+        /// Return with the controller retained on either failure or shutdown.
+        pub async fn serve_until(
+            &mut self,
+            stop: impl std::future::Future<Output = ()>,
+        ) -> Result<(), CanonicalError> {
+            if self.stopping() {
+                return Err(CanonicalError::Service(crate::claude_service::Error::Unresolved));
+            }
+            tokio::pin!(stop);
+            let mut ticks = tokio::time::interval(std::time::Duration::from_millis(20));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let result = loop {
+                let stopping = tokio::select! {
+                    biased;
+                    _ = &mut stop => true,
+                    _ = ticks.tick() => false,
+                };
+                if stopping { break Ok(()); }
+                if let Err(error) = self.tick().await { break Err(error); }
+            };
+            let suspended = self.suspend().await;
+            let drained = self.drain().await;
+            result.and(suspended).and(drained)
         }
 
         /// Release the selected native service only after proven quiescence.
