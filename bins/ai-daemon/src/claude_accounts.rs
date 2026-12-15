@@ -95,7 +95,7 @@ async fn broker_check<B: OsStore>(
 /// after an ambiguous broker write attempt registered stop delivery once.
 /// The exact account was fenced in F01 before entering this operation.
 async fn revoke_broker<B: OsStore>(
-    broker: &mut host::Service<B>, account: &AccountKey, now: u64,
+    broker: &mut host::Service<B>, account: &AccountKey, now: u64, expected_available: bool,
 ) -> Result<(), Error> {
     let result = async {
         let inventory = broker.account_inventory(now, account, 0).await
@@ -112,7 +112,7 @@ async fn revoke_broker<B: OsStore>(
     delivered?;
     let after = broker.account_inventory(now, account, 0).await
         .map_err(|_| Error::ReconciliationRequired)?;
-    if &after.account != account || !after.revoked || !after.available ||
+    if &after.account != account || !after.revoked || after.available != expected_available ||
         broker.dispatch_held() || unresolved {
         return Err(Error::ReconciliationRequired);
     }
@@ -227,7 +227,7 @@ impl RegisteredBinding {
                 .await
                 .map_err(|_| Error::ReconciliationRequired)?;
         }
-        revoke_broker(broker, &self.account, now).await
+        revoke_broker(broker, &self.account, now, true).await
     }
     pub(crate) async fn verify<B: OsStore>(
         &self,
@@ -651,8 +651,31 @@ pub async fn revoke_idle<B: OsStore>(
     catalog: &Catalog,
     broker: &mut host::Service<B>,
     review: &RevokeReview,
-    mut clock: impl FnMut() -> u64,
+    clock: impl FnMut() -> u64,
 ) -> Result<(), Error> {
+    revoke_idle_inner(db,uid,catalog,broker,review,clock,RevocationMode::Available).await
+}
+/// Offline maintenance never enables the broker. Recovery can only finish
+/// the exact F01 tombstone already present, never revoke a new account.
+pub(crate) async fn revoke_suspended<B:OsStore>(
+    db:&Instance,uid:u32,catalog:&Catalog,broker:&mut host::Service<B>,
+    review:&RevokeReview,clock:impl FnMut()->u64,reconcile:bool,
+)->Result<(),Error>{
+    let mode=if reconcile{RevocationMode::RecoverSuspended}else{RevocationMode::Suspended};
+    revoke_idle_inner(db,uid,catalog,broker,review,clock,mode).await
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RevocationMode { Available, Suspended, RecoverSuspended }
+impl RevocationMode{
+    fn available(self)->bool{self==Self::Available}
+    fn recovery(self)->bool{self==Self::RecoverSuspended}
+    fn allows_saved(self,revoked:Option<u64>)->bool{revoked.is_some()==self.recovery()}
+}
+#[allow(clippy::too_many_arguments)]
+async fn revoke_idle_inner<B:OsStore>(
+    db:&Instance,uid:u32,catalog:&Catalog,broker:&mut host::Service<B>,
+    review:&RevokeReview,mut clock:impl FnMut()->u64,mode:RevocationMode,
+)->Result<(),Error>{
     let owner = db.local_owner_id(uid).await?.ok_or(Error::Review)?;
     let account = AccountKey {
         owner,
@@ -667,14 +690,19 @@ pub async fn revoke_idle<B: OsStore>(
     if !current_review(review, start)
         || saved.provider != ProviderKind::Claude
         || saved.billing != BillingKind::Subscription
-        || saved.revoked_ms.is_some()
+        || !mode.allows_saved(saved.revoked_ms)
+        || saved.revoked_ms.is_some_and(|at|at>start)
         || saved.bound_ms > start
         || !catalog.accounts()?.contains(&account)
         || !db.is_latest_provider_epoch(uid, &review.account).await?
     {
         return Err(Error::Review);
     }
-    broker_check(broker, &account, start).await?;
+    let inventory=broker.account_inventory(start,&account,0).await?;
+    if inventory.account!=account||inventory.available!=mode.available()||
+        broker.dispatch_held()||(!mode.recovery()&&inventory.revoked){
+        return Err(Error::Review);
+    }
     let now = clock();
     if now < start || !current_review(review, now) || !catalog.accounts()?.contains(&account)
         || !db.is_latest_provider_epoch(uid, &review.account).await?
@@ -683,12 +711,18 @@ pub async fn revoke_idle<B: OsStore>(
     }
     // Persist the local fence first. If F18 or the stop delivery fails,
     // the account remains denied in F01 and requires reconciliation.
-    db.revoke_provider_account(uid, &review.account, now)
-        .await.map_err(|_| Error::ReconciliationRequired)?;
-    let revoked = revoke_broker(broker, &account, now).await;
+    let tombstone=if mode.recovery(){
+        saved.revoked_ms.ok_or(Error::Review)?
+    }else{
+        db.revoke_provider_account(uid,&review.account,now)
+            .await.map_err(|_|Error::ReconciliationRequired)?;
+        now
+    };
+    let revoked = revoke_broker(broker, &account, now, mode.available()).await;
     let readback = db.provider_account(uid, &review.account).await
         .map_err(|_| Error::ReconciliationRequired)?;
-    if readback.is_none_or(|s| s.revoked_ms != Some(now)) {
+    if readback.is_none_or(|s| s.key!=saved.key||s.provider!=saved.provider||
+        s.billing!=saved.billing||s.bound_ms!=saved.bound_ms||s.revoked_ms!=Some(tombstone)) {
         return Err(Error::ReconciliationRequired);
     }
     revoked?;
@@ -707,6 +741,16 @@ mod tests {
         assert_eq!(storage_after(1_700_000_000_000,1_700_000_000_001).ok(),Some(1_700_000_000_001));
         assert!(storage_after(1_700_000_000_000,12).is_err());
         assert!(storage_after(100,99).is_err());
+    }
+    #[test]
+    fn suspended_recovery_requires_existing_tombstone(){
+        assert!(RevocationMode::Available.available());
+        assert!(!RevocationMode::Suspended.available());
+        assert!(!RevocationMode::RecoverSuspended.available());
+        assert!(RevocationMode::Suspended.allows_saved(None));
+        assert!(!RevocationMode::Suspended.allows_saved(Some(5)));
+        assert!(RevocationMode::RecoverSuspended.allows_saved(Some(5)));
+        assert!(!RevocationMode::RecoverSuspended.allows_saved(None));
     }
     #[test]
     fn revocation_confirmation_expires_and_cannot_reuse_account_epoch() {
