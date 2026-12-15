@@ -546,7 +546,7 @@ impl Model {
                 if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
                 if let Some(Action::ServiceReview{panel,command,..})=control.action{
                     if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||
-                        (mapped&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings))){control.action=None;}
+                        (mapped&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings|ServiceReviewCommand::SaveMappings|ServiceReviewCommand::RemoveMapping|ServiceReviewCommand::RestrictMapping))){control.action=None;}
                 }
             }
             if let Some(binding)=self.service_review.file_binding(self.display.panel){
@@ -730,7 +730,7 @@ impl Model {
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
-                if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings))){return false;}
+                if (self.composer.has_draft()&&self.service_review.changes_chat_scope(panel,command))||(self.workspace_view.mapped_scope().is_some()&&(self.service_review.changes_mapped_scope(panel,command)||matches!(command,ServiceReviewCommand::ReadMappings|ServiceReviewCommand::ApplyMappings|ServiceReviewCommand::SaveMappings|ServiceReviewCommand::RemoveMapping|ServiceReviewCommand::RestrictMapping))){return false;}
                 #[cfg(all(target_os="linux",feature="offline-db"))]
                 let before_chat=self.service_review.selected_chat_id();
                 #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1447,7 +1447,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> | --project-human-pty-lab <absolute-executable> <sha256> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git|--project-git-write-lab <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> | --project-human-pty-lab <absolute-executable> <sha256> (manual-pty feature)] [--service-review <absolute-manifest-or--> <absolute-provider-review-or-->] [--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>] [--project-git|--project-git-write-lab <absolute-trusted-git>] [--project-files|--project-files-write-lab <workspace-id> <project-id-or--> <absolute-root> <absolute-control-dir> ... | --project-files-config|--project-files-config-write-lab <absolute-private-file>] [--offline-db|--offline-db-write-lab <absolute-instance-dir> <workspace-id> <chat-id> <after-sequence> (Linux offline-db feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1476,7 +1476,9 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, offline_db) = db_review::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    let mapping_file=args.windows(2).find(|a|a[0]=="--project-files-config").map(|a|PathBuf::from(&a[1]));
+    let mapping_file=args.windows(2).find(|a|a[0]=="--project-files-config"||a[0]=="--project-files-config-write-lab").map(|a|PathBuf::from(&a[1]));
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    let mapping_write_lab=args.iter().any(|a|a=="--project-files-config-write-lab");
     #[cfg(all(target_os="linux",feature="offline-db"))]
     let (args, file_bindings) = db_review::split_file_bindings(args)?;
     #[cfg(all(target_os="linux",feature="offline-db"))]
@@ -1521,7 +1523,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     if let Some(config)=service_review{model.service_review.configure(config);}
     if let Some(config)=planning_review{model.service_review.configure_planning(config);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    if let Some(config)=offline_db{model.service_review.configure_db(config);model.service_review.configure_files(file_bindings);if let Some(source)=mapping_source{model.service_review.configure_mapping_source(source);}}
+    if let Some(config)=offline_db{model.service_review.configure_db(config);model.service_review.configure_files(file_bindings);if let Some(source)=mapping_source{model.service_review.configure_mapping_source(source);if mapping_write_lab{model.service_review.enable_mapping_write_lab();}}}
     #[cfg(feature="manual-pty")]
     if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {
