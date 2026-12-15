@@ -223,7 +223,7 @@ impl Prepared {
         let profile = profiles.select(&verified.account.key)?;
         let exe = canonical(verified.target.executable(), true)?;
         let cwd = canonical(verified.target.workspace(), false)?;
-        if overlap(&profile.home,&cwd)||within(&exe,&cwd)||within(&exe,&profile.home){
+        if profiles.values.iter().any(|p|overlap(&p.home,&cwd)||within(&exe,&p.home))||within(&exe,&cwd){
             return Err(Error::Overlap);
         }
         if binary_sha256(&exe)? != verified.target.executable_sha256 {

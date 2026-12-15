@@ -257,11 +257,13 @@ impl Catalog{
         self.ready()?;self.identity(key)?;
         let profile=self.profiles.select(key)?;
         let workspace=canonical(workspace,false)?;
-        if overlap(&profile.home,&workspace)||overlap(self.journal.root(),&workspace){
+        if self.profiles.values.iter().any(|p|overlap(&p.home,&workspace))||
+            self.retired_homes.iter().any(|home|overlap(home,&workspace))||overlap(self.journal.root(),&workspace){
             return Err(Error::Path);
         }
         let managed=managed.map(|path|canonical(path,false)).transpose()?;
-        if managed.as_ref().is_some_and(|path|overlap(path,&profile.home)||
+        if managed.as_ref().is_some_and(|path|self.profiles.values.iter().any(|p|overlap(path,&p.home))||
+            self.retired_homes.iter().any(|home|overlap(path,home))||
             overlap(path,self.journal.root())||overlap(path,&workspace)){return Err(Error::Path);}
         let roots=config_review::Roots::new(&profile.config,&workspace,managed.as_deref())
             .map_err(Error::Config)?;
@@ -340,6 +342,11 @@ impl Catalog{
         if after<before{return Err(Error::Clock);}
         if &observed.verified.account.key!=key||&observed.verified.account.scope!=scope{return Err(Error::Identity);}
         let pin=Pin::new(observed,after)?;
+        // Retired homes may still contain credentials. Never enter them as a
+        // workspace or launch an executable stored inside one.
+        let target=&pin.verified().target;
+        if self.retired_homes.iter().any(|home|overlap(home,target.workspace())||
+            within(target.executable(),home)){return Err(Error::Path);}
         Prepared::verify(pin.verified(),&self.profiles,after)?;
         let now=clock()?;
         if now<after{return Err(Error::Clock);}
@@ -368,6 +375,7 @@ impl<A:Authority> Selection<A>{
 #[allow(clippy::unwrap_used,clippy::expect_used)]
 mod tests{
     use super::*;
+    use std::fs::OpenOptions;
     fn root()->tempfile::TempDir{
         let d=tempfile::tempdir().unwrap();
         #[cfg(unix)]{
@@ -568,6 +576,25 @@ mod tests{
         assert_eq!(fs::read(root.join(STAGING)).unwrap(),b"stage");
     }
 
+    #[test]
+    fn inspection_rejects_other_active_and_retired_profile_paths(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let data=root.join("daemon");let homes=root.join("homes");
+        fs::create_dir(&data).unwrap();fs::create_dir(&homes).unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let workspace=root.join("workspace");fs::create_dir(&workspace).unwrap();
+        let mut c=Catalog::open(Journal::open(&data).unwrap(),owner()).unwrap();
+        c.register(profile(&homes,"first")).unwrap();c.register(profile(&homes,"second")).unwrap();
+        let foreign=homes.join("second");
+        for _ in 0..2{
+            assert!(matches!(c.inspect_settings(&key("first"),&foreign,None),Err(Error::Path)));
+            assert!(matches!(c.inspect_settings(&key("first"),&workspace,Some(&foreign)),Err(Error::Path)));
+            if c.accounts().unwrap().len()==2{c.remove(&key("second")).unwrap();}
+        }
+    }
     #[test]
     fn unavailable_profile_can_be_listed_and_forgotten_but_not_selected(){
         let d=root();let root=fs::canonicalize(d.path()).unwrap();

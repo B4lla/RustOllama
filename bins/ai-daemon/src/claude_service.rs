@@ -9,7 +9,7 @@ use ai_provider_gateway::{AccountId,AccountKey,ProviderId,Scope,claude::manual::
     host::{Platform,PreparedHost},journal::{self,Journal},
     native::catalog::{self,Catalog},observed::ObservedHost,
 }};
-use std::{future::Future,path::Path,time::Duration};
+use std::{future::Future,path::{Path,PathBuf},time::Duration};
 use tokio::time::{Instant,MissedTickBehavior,interval};
 
 const TICK:Duration=Duration::from_millis(20);
@@ -20,12 +20,33 @@ type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 pub enum Error{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
     Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
-    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,
+    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,InvalidSwitch,
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
+#[derive(Clone)]
 pub struct Request{
     pub account:AccountId,pub scope:Scope,pub epoch:EpochId,
+}
+impl Request{
+    fn switch_to(&self,account:AccountId,epoch:EpochId)->Result<Self,Error>{
+        if account==self.account||epoch==self.epoch{return Err(Error::InvalidSwitch);}
+        Ok(Self{account,scope:self.scope.clone(),epoch})
+    }
+}
+/// Single-use local handoff, issued only after the previous endpoint and
+/// instance have been closed. It carries no authorization or native session.
+#[must_use]
+pub struct SwitchReady{dir:PathBuf,request:Request}
+impl SwitchReady{
+    pub fn account(&self)->&AccountId{&self.request.account}
+    /// Fresh provider authority, broker, observer and platform are required.
+    /// No implicit fallback if the selected account fails authentication.
+    pub async fn open<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>(
+        self,platform:P,authority:A,observer:Box<dyn config_review::Observer>,broker:B,admission:C)
+        ->Result<Service<P,A,B,C>,Error>{
+        Service::open(&self.dir,self.request,platform,authority,observer,broker,admission).await
+    }
 }
 /// Owns both the SQLite instance lease and the journal lease (inside the
 /// dispatcher). The endpoint is dropped before the instance. A caller must
@@ -34,6 +55,9 @@ pub struct Request{
 pub struct Service<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission>{
     endpoint:Endpoint<NativeHost<P,A>,B,C>,
     instance:Instance,
+    dir:PathBuf,
+    selected:Request,
+    switch:Option<Request>,
     stopping:bool,
 }
 impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Service<P,A,B,C>{
@@ -49,7 +73,7 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
         let owner=instance.local_owner_id(uid).await.map_err(Error::Store)?.ok_or(Error::Owner)?;
         if owner!=request.scope.owner{return Err(Error::Owner);}
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Owner)?,
-            account:request.account};
+            account:request.account.clone()};
         let journal=Journal::open(&dir).map_err(Error::Journal)?;
         let catalog=Catalog::open(journal,owner).map_err(Error::Catalog)?;
         // Selection takes the same lease into the dispatcher. It rejects
@@ -61,16 +85,38 @@ impl<P:Platform,A:authorization::Authority,B:wire::Authority,C:Admission> Servic
             .map_err(Error::Dispatch)?;
         let now=broker.now_ms().map_err(|_|Error::Clock)?;
         if now<before{return Err(Error::Clock);}
-        let control=Control::new(dispatcher,request.epoch,now).map_err(Error::Control)?;
+        let control=Control::new(dispatcher,request.epoch.clone(),now).map_err(Error::Control)?;
         let worker=Worker::new(control,broker);
         // Bind only after account, storage and control are ready. Failed bind
         // cannot leave an externally reachable half-configured service.
         let listener=Listener::bind(&dir).map_err(Error::Endpoint)?;
         let endpoint=Endpoint::new(listener,worker,admission);
-        Ok(Self{endpoint,instance,stopping:false})
+        Ok(Self{endpoint,instance,dir,selected:request,switch:None,stopping:false})
     }
     pub fn quiescent(&self)->bool{self.endpoint.quiescent()}
     pub fn stopping(&self)->bool{self.stopping}
+    pub fn selected_account(&self)->&AccountId{&self.selected.account}
+    pub fn pending_account(&self)->Option<&AccountId>{
+        self.switch.as_ref().map(|request|&request.account)
+    }
+    /// Trusted UI action only: select one explicit different account for the
+    /// same scope and a fresh epoch. Retain the old owner even if stop fails.
+    /// No credentials, grant, prompt or terminal state crosses this boundary.
+    pub fn begin_account_switch(&mut self,account:AccountId,epoch:EpochId)->Result<(),Error>{
+        if self.stopping||self.switch.is_some(){return Err(Error::InvalidSwitch);}
+        self.switch=Some(self.selected.switch_to(account,epoch)?);
+        self.stop_admission()
+    }
+    /// After drain/reconcile, consume the closed owner and issue a handoff.
+    /// On refusal return the entire service, including its pending target.
+    pub async fn finish_account_switch(mut self)->Result<SwitchReady,Self>{
+        if !self.stopping||!self.quiescent(){return Err(self);}
+        let Some(request)=self.switch.take() else{return Err(self);};
+        let Self{endpoint,instance,dir,..}=self;
+        drop(endpoint);
+        instance.close().await;
+        Ok(SwitchReady{dir,request})
+    }
     /// Trusted local UI event only, not a daemon IPC or tool action.
     /// Broker authenticates the exact physical gesture and session.
     pub fn local_terminal(&mut self,key:&control::SessionKey,sequence:u64,
@@ -255,6 +301,17 @@ pub mod pinned {
             request.delegated_parent,request.size,authority,observer,broker,admit).await?;
         Ok((service,revoke))
     }
+    /// Reopen the exact chosen account using a new process-pinned broker.
+    /// The prior service has already closed; no old approval can be reused.
+    pub async fn open_after_switch<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi>(
+        ready:SwitchReady,ui_process:ProcessRef,ui_executable:PathBuf,delegated_parent:PathBuf,
+        size:Size,clock:SessionClock,launcher:L,painter:V,authority:A,
+        observer:Box<dyn config_review::Observer>,ui:U)
+        ->Result<(PinnedService<L,V,A,U>,Revocation<SessionClock,U>),Error>{
+        let SwitchReady{dir,request}=ready;
+        open(&dir,NativeRequest{session:request,ui_process,ui_executable,delegated_parent,size},
+            clock,launcher,painter,authority,observer,ui).await
+    }
     /// Explicit owner loss/shutdown. Do not rely on the next poll alone.
     /// Both revocation and stop admission run even if one of them fails.
     /// The caller still owns service and must drain/reconcile before close.
@@ -263,5 +320,27 @@ pub mod pinned {
         let denied=revoke.revoke().map_err(Error::Broker);
         let stopped=service.stop_admission();
         stopped.and(denied)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod switch_tests{
+    use super::*;
+    use ai_domain::{OwnerId,WorkspaceId,ConversationId};
+    fn request()->Request{
+        Request{account:AccountId::parse("first").unwrap(),epoch:EpochId::parse("old").unwrap(),
+            scope:Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
+                project:None,conversation:ConversationId::parse("conversation").unwrap()}}
+    }
+    #[test]
+    fn switch_requires_different_account_and_epoch_and_keeps_scope(){
+        let old=request();
+        let other=AccountId::parse("second").unwrap();
+        let fresh=EpochId::parse("new").unwrap();
+        assert!(matches!(old.switch_to(old.account.clone(),fresh.clone()),Err(Error::InvalidSwitch)));
+        assert!(matches!(old.switch_to(other.clone(),old.epoch.clone()),Err(Error::InvalidSwitch)));
+        let next=old.switch_to(other.clone(),fresh.clone()).unwrap();
+        assert_eq!(next.account,other);assert_eq!(next.epoch,fresh);assert_eq!(next.scope,old.scope);
     }
 }
