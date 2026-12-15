@@ -22,7 +22,7 @@ fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, window_id: WindowId, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, workspace_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
+struct ReadUi { model: RwSignal<Model>, window_id: WindowId, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, workspace_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>>, scope_timer_armed:RwSignal<bool> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.ime_stop();
@@ -57,6 +57,7 @@ impl ReadUi {
         self.pump_diagnostic();
         self.pump_git_capture();
         self.pump_workspace();
+        self.arm_scope_timer();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
@@ -117,6 +118,19 @@ impl ReadUi {
     }
     fn pointer_end(self) {
         if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
+    }
+    fn arm_scope_timer(self){
+        if self.scope_timer_armed.try_with_untracked(|v|v.copied()).unwrap_or(true){return;}
+        let Some(delay)=self.model.try_with_untracked(|m|m.and_then(Model::active_scope_delay))else{return;};
+        self.scope_timer_armed.update(|v|*v=true);
+        let _=floem::action::exec_after(delay,move |_|{
+            // The window's reactive scope may have been disposed while waiting.
+            if self.model.try_with_untracked(|m|m.is_none()){return;}
+            if self.scope_timer_armed.try_with_untracked(|v|v.is_none()){return;}
+            self.scope_timer_armed.update(|v|*v=false);
+            self.model.update(|m|{let _=m.active_scope_tick();});
+            self.arm_scope_timer();
+        });
     }
     fn pump_workspace(self) {
         if !self.model.with(Model::workspace_ready) { return; }
@@ -801,7 +815,7 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
 fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), workspace_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
+    let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), workspace_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None), scope_timer_armed:RwSignal::new(false) };
     ui.pump();
     let groups=dyn_stack(
         move ||model.with(Model::navigation_groups),|entry|*entry,
