@@ -138,6 +138,9 @@ struct State {
     retained_active: BTreeMap<Key, ParkIdentity>,
     sequence: u64,
     now: u64,
+    // Derived only from the actual replayed/appended checksum chain.
+    // Index zero is the header; subsequent indices are record sequences.
+    ancestry: Vec<Digest>,
 }
 impl State {
     fn apply(&mut self, e: &Entry) -> Result<(), Error> {
@@ -465,6 +468,7 @@ fn replay_journal(file: &mut File, expected_journal: Digest)
     }
     let mut tail = hash(raw);
     let mut state = State::default();
+    state.ancestry.push(tail);
     let mut last = None;
     for line in lines {
         if line.len() > MAX_LINE { return Err(Error::Limit); }
@@ -474,6 +478,7 @@ fn replay_journal(file: &mut File, expected_journal: Digest)
         }
         state.apply(&r.entry).map_err(|_| Error::Integrity)?;
         tail = r.checksum;
+        state.ancestry.push(tail);
         last = Some(r.entry);
     }
     file.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
@@ -511,7 +516,8 @@ impl Journal {
         let tail = hash(&header);
         file.write_all(&header).and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all()).map_err(|_| Error::Uncertain)?;
-        Ok(Self { file, state: State::default(), tail, length: header.len() as u64 + 1,
+        let mut state=State::default();state.ancestry.push(tail);
+        Ok(Self { file, state, tail, length: header.len() as u64 + 1,
             poisoned: false, live_parks: BTreeMap::new(), journal_id: journal,
             recovery_path: None, last: None })
     }
@@ -531,6 +537,7 @@ impl Journal {
             previous: self.tail, at_ms: now, evidence: evidence.as_str().into(), change };
         let mut candidate = self.state.clone(); candidate.apply(&entry)?;
         let checksum = hash(&encoded(&entry)?);
+        candidate.ancestry.push(checksum);
         let bytes = encoded(&Record { entry, checksum })?;
         let length = self.length.checked_add(bytes.len() as u64 + 1).ok_or(Error::Limit)?;
         if length > MAX_BYTES { return Err(Error::Limit); }
@@ -550,7 +557,22 @@ impl Journal {
     pub fn review_file(&self, path: &Path, protection: &mut impl super::anchor_store::Protection)
         -> Result<(), Error> {
         self.healthy()?;
-        protection.review(path, &self.file)
+        protection.review(path, &self.file)?;
+        // Validate the actual locked file, not just its pathname or
+        // cached head. try_clone shares the file position; replay restores
+        // it to EOF. This is serialized by the owning Runtime.
+        let mut file=self.file.try_clone().map_err(|_|Error::Io)?;
+        let (state,tail,length,_)=replay_journal(&mut file,self.journal_id)?;
+        if state.sequence!=self.state.sequence||tail!=self.tail||length!=self.length
+            ||state.ancestry!=self.state.ancestry{return Err(Error::Uncertain);}
+        Ok(())
+    }
+    /// Exact historical chain membership, not merely a newer sequence.
+    /// Callers must also verify the current external published head.
+    pub fn contains_anchor(&self,anchor:Anchor)->Result<bool,Error>{
+        self.healthy()?;
+        Ok(usize::try_from(anchor.sequence).ok().and_then(|i|self.state.ancestry.get(i))
+            .is_some_and(|tail|*tail==anchor.tail))
     }
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?; Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
@@ -2136,6 +2158,24 @@ mod tests {
     fn stamp()->Stamp{Stamp{thread:"thread".into(),selection:[8;32],generation:1,workspace:[7;32],policy:[4;32],history:[9;32]}}
     fn saved()->Saved{Saved{stamp:stamp(),profile_generation:1,profile:[1;32],identity:[6;32],release:[2;32],native:[10;32],checkpoint:[11;32],
         run:"run".into(),mapping_evidence:"mapping".into(),terminal_evidence:"terminal".into(),checkpoint_evidence:"checkpoint".into(),wire_thread:None}}
+    #[test]
+    fn historical_anchor_requires_exact_checksum_after_reopen(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
+        let mut j=Journal::create(&path,[9;32]).unwrap();
+        let genesis=j.anchor().unwrap();
+        j.append(1,&ev("claim"),enroll(&k,[1;32])).unwrap();
+        let staged=j.anchor().unwrap();
+        j.append(2,&ev("registry"),Change::Register{key:Key::from(&k),generation:1,claim:"claim".into(),
+            fingerprint:[5;32],identity:[6;32],identity_evidence:"identity".into(),exit_evidence:"exit".into()}).unwrap();
+        let head=j.anchor().unwrap();
+        assert!(j.contains_anchor(genesis).unwrap());assert!(j.contains_anchor(staged).unwrap());
+        assert!(!j.contains_anchor(Anchor{sequence:staged.sequence,tail:[99;32]}).unwrap());
+        drop(j);
+        let j=Journal::open(&path,[9;32]).unwrap();
+        assert_eq!(j.anchor().unwrap(),head);
+        assert!(j.contains_anchor(staged).unwrap());
+        assert!(!j.contains_anchor(Anchor{sequence:head.sequence+1,tail:head.tail}).unwrap());
+    }
     #[test]
     fn projected_wire_reference_is_anchored_and_rejects_replacement(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");

@@ -127,6 +127,14 @@ impl Book{
         self.segments.insert(s.thread.id().as_str().into(),s.clone());
         self.chats.insert(k,Chat{current:s,visible:false});self.remember(evidence);Ok(())
     }
+    /// Stage only a logical initial registration. The exclusive owner can
+    /// publish this Book after the corresponding F01 prompt transaction.
+    /// No worker is launched and the original Book stays unchanged on error.
+    pub fn stage_registration(&self,p:&mut Pool,now:u64,s:Segment,evidence:EvidenceId)->Result<Self,Error>{
+        let mut candidate=self.stage();
+        candidate.register(p,now,s,evidence,true)?;
+        Ok(candidate)
+    }
     pub fn visible(&mut self,scope:&Scope,visible:bool)->Result<(),Error>{
         self.chats.get_mut(&key(scope)).ok_or(Error::Stale)?.visible=visible;Ok(())
     }

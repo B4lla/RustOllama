@@ -601,23 +601,37 @@ impl<B: OsStore> Runtime<B> {
         self.registry.review_selection(&self.journal, &mut self.profile_anchor, selection, now)
             .map_err(Error::Registry)?;
         if !self.service.lock().await.available() { return Err(Error::RecoveryRequired); }
-        match self.book.view(&selection.scope) {
-            Some(view) if view.current == intent.request.segment && !view.awaiting_context && !view.awaiting_checkpoint => {}
+        let anchor=self.journal.require_published(&mut self.profile_anchor)?;
+        let checkpoint=self.journal.checkpoint_view(anchor,&selection.snapshot.key,intent.request.segment.thread.id())?;
+        if let Some(saved)=&checkpoint{
+            let link=intent.request.existing_link.as_ref().ok_or(Error::RecoveryRequired)?;
+            if intent.request.resume.is_none()||link.mapping.native!=saved.native
+                ||link.mapping.checkpoint!=saved.checkpoint||link.mapping.profile!=saved.profile
+                ||link.mapping.identity!=saved.identity||link.mapping.history!=saved.history{
+                return Err(Error::RecoveryRequired);
+            }
+            let linked=self.db.provider_run_session(self.local.storage(),&self.owner,&saved.last_run).await?
+                .ok_or(Error::RecoveryRequired)?;
+            if linked.conversation!=selection.scope.conversation{return Err(Error::RecoveryRequired);}
+            self.check_terminal_history(&saved.last_run).await?;
+        }else if intent.request.resume.is_some()||intent.request.existing_link.is_some(){
+            return Err(Error::RecoveryRequired);
+        }
+        let staged=match self.book.view(&selection.scope) {
+            Some(view) if view.current == intent.request.segment && !view.awaiting_context && !view.awaiting_checkpoint => None,
             Some(_) => return Err(Error::RecoveryRequired),
             None => {
-                if intent.request.resume.is_some() || intent.request.existing_link.is_some()
-                    || self.journal.checkpoint_view(self.journal.require_published(&mut self.profile_anchor)?,
-                        &selection.snapshot.key, intent.request.segment.thread.id())?.is_some() {
-                    return Err(Error::RecoveryRequired);
-                }
-                self.book.register(&mut self.pool, now, intent.request.segment.clone(), registration_evidence, true)
-                    .map_err(Error::Lifecycle)?;
+                if checkpoint.is_some(){return Err(Error::RecoveryRequired);}
+                Some(self.book.stage_registration(&mut self.pool,now,intent.request.segment.clone(),registration_evidence)
+                    .map_err(Error::Lifecycle)?)
             }
-        }
+        };
+        if self.journal.require_published(&mut self.profile_anchor)?!=anchor{return Err(Error::RecoveryRequired);}
         let queued = RunEvent::new(RunEventInput { run: selection.run.clone(), owner: self.owner.clone(),
             correlation, version: Version::V1, sequence: 1, created_ms: now, timestamp_ms: now,
             origin: Origin::ExternalProvider, state: RunState::Queued }).map_err(|_| Error::Principal)?;
         self.db.append_provider_start_for(self.local.storage(), session, &selection.scope.conversation, &queued, &intent.text).await?;
+        if let Some(candidate)=staged{self.book=candidate;}
         crate::codex_driver::execute(&mut self.db, self.local.storage(), session, &mut self.registry,
             self.service.clone(), intent, &mut self.pool, &mut self.book, &mut self.journal,
             &mut self.profile_anchor, authority, driver, startup_decoder, decoder, observer, clock)

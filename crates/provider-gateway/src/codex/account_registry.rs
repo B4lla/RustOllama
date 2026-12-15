@@ -336,7 +336,7 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
     /// must have a matching central record, except a fully retired slot.
     pub fn startup_ready(&mut self, journal: &Journal, store: &mut impl AnchorStore) -> Result<bool> {
         self.verify()?;
-        journal.require_published(store).map_err(|_| Error::Review)?;
+        let head=journal.require_published(store).map_err(|_| Error::Review)?;
         let mut after = None;
         let mut seen = std::collections::BTreeSet::new();
         loop {
@@ -353,10 +353,11 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
                 match (row.phase, view.status) {
                     (Phase::Confirmed, Status::Ready) => {
                         if row.identity != view.identity || row.generation != view.generation
-                            || row.local_anchor.is_none() { return Ok(false); }
+                            || !registered_ancestor(journal,head,row.local_anchor)? { return Ok(false); }
                     }
                     (Phase::Confirmed, Status::Revoked | Status::LoggedOut | Status::Removed) => {
-                        if row.identity != view.identity || view.generation < row.generation { return Ok(false); }
+                        if row.identity != view.identity || view.generation < row.generation
+                            || !registered_ancestor(journal,head,row.local_anchor)? { return Ok(false); }
                     }
                     (Phase::Retired, Status::LoggedOut | Status::Removed) => {}
                     _ => return Ok(false),
@@ -376,11 +377,10 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
                     let key=AccountKey{owner:self.owner.clone(),
                         provider:crate::ProviderId::parse("codex").map_err(|_|Error::Review)?,
                         account:crate::AccountId::parse(&row.account).map_err(|_|Error::Review)?};
-                    if let Some(view)=journal.view(&key).map_err(|_|Error::Review)? {
-                        if view.held || !matches!(view.status,Status::LoggedOut|Status::Removed)
-                            || view.profile!=row.profile || view.generation<row.generation {
-                            return Ok(false);
-                        }
+                    let Some(view)=journal.view(&key).map_err(|_|Error::Review)? else{return Ok(false);};
+                    if view.held || !matches!(view.status,Status::LoggedOut|Status::Removed)
+                        || view.profile!=row.profile || view.generation<row.generation {
+                        return Ok(false);
                     }
                 }
                 _=>return Ok(false),
@@ -403,7 +403,7 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
             && view.generation == row.generation && view.identity == row.identity
             && view.profile == row.profile && view.schema == row.schema
             && view.release == row.release && view.policy == row.policy
-            && row.local_anchor.is_some_and(|(seq, _)| local.sequence > seq))
+            && registered_ancestor(journal,local,row.local_anchor)?)
     }
 
     /// Central confirmation alone is not authorization. The current local
@@ -421,11 +421,19 @@ impl<P: Protection, S: AnchorStore> Registry<P,S> {
             || view.status != Status::Ready || view.held || view.generation != row.generation
             || view.identity != row.identity || view.profile != row.profile || view.schema != row.schema
             || view.release != row.release || view.policy != row.policy
-            || row.local_anchor.is_none_or(|(seq, _)| local.sequence <= seq)
+            || !registered_ancestor(journal,local,row.local_anchor)?
             || now < selection.observed_ms || now >= selection.expires_ms
         { return Err(Error::Review); }
         Ok(())
     }
+}
+
+/// A later local sequence alone cannot establish that the specific
+/// staged registration was ever present in this journal.
+fn registered_ancestor(journal:&Journal,head:Anchor,staged:Option<(u64,Digest)>)->Result<bool>{
+    let Some((sequence,tail))=staged else{return Ok(false);};
+    if sequence>=head.sequence{return Ok(false);}
+    journal.contains_anchor(Anchor{sequence,tail}).map_err(|_|Error::Review)
 }
 
 /// Independent proof for abandoned enrollment cleanup. The implementation
