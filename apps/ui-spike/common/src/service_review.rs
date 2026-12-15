@@ -1032,6 +1032,24 @@ impl View{
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     pub(crate) fn configure_provider_auth_ipc(&mut self,c:crate::provider_auth_ipc::Config){self.provider_auth_view.configure(&c);self.provider_auth_ipc=Some(c);}
     pub(crate) fn auth_panel(&self,p:Panel)->bool{self.provider_auth_panel(p)}
+    pub(crate) fn auth_close_state(&self)->Option<(u64,u8,bool)>{
+        #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
+        {self.provider_auth_ipc.as_ref()?;self.provider_auth_view.close_state().map(|(phase,running)|(self.revision,phase,running))}
+        #[cfg(not(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc"))))]
+        {None}
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn published_inventory_line(&self,l:Locale)->Option<String>{
+        let auth=self.provider_auth_ipc.as_ref()?;
+        let dir=self.credentials.as_deref()?;
+        let (account,epoch)=self.provider_auth_view.published_account()?;
+        let same=auth.directory()==dir;
+        if !same{return Some(tr(l,"Published account and inventory use different configured endpoints; no correlation.","Cuenta publicada e inventario usan destinos configurados distintos; sin correlación.").into());}
+        let observed=self.pending.is_none()&&matches!(&self.result,Some((Panel::Providers,Ok(Review::Credentials(page)))) if page.contains_published(account,epoch));
+        Some(format!("{} / {} · {}",account,epoch,if observed{
+            tr(l,"Published account found on observed inventory page; login not verified","Cuenta publicada encontrada en página observada del inventario; login sin verificar")
+        }else{tr(l,"Published account not yet observed on current inventory page; read/refresh inventory","Cuenta publicada aún no observada en la página actual; consulta/actualiza el inventario")}))
+    }
     fn provider_auth_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
         {p==Panel::Providers&&self.provider_auth_ipc.is_some()}
@@ -1707,6 +1725,8 @@ impl View{
         if p==Panel::Settings{if let Some(c)=&self.preferences_ipc{rows.extend(self.preferences_view.lines(c,l));}}
         #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
         if p==Panel::Providers{if let Some(c)=&self.provider_auth_ipc{rows.extend(self.provider_auth_view.lines(c,l));}}
+        #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+        if p==Panel::Providers{if let Some(line)=self.published_inventory_line(l){rows.push(line);}}
         rows
     }
 }

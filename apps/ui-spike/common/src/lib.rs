@@ -280,6 +280,7 @@ struct CloseSnapshot {
     studio: Option<(u64, bool)>,
     workspace: Option<(u64, bool)>,
     history_operations:Option<(u64,usize,bool)>,
+    auth_operation:Option<(u64,u8,bool)>,
 }
 struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 
@@ -1843,8 +1844,8 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if provider_auth_ipc.is_some()&&(product_credentials_dir.is_some()||!codex_runtime.is_empty()||!claude_runtime.is_empty()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose credential inventory or authentication intent endpoint"));
+    if provider_auth_ipc.is_some()&&(!codex_runtime.is_empty()||!claude_runtime.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose runtime observation or authentication intent endpoint; read-only inventory may accompany either"));
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
     let (args, preferences_ipc) = preferences_ipc::split_startup_args(args)?;
@@ -2189,6 +2190,26 @@ mod integrated_startup_tests {
         assert!(model.dispatch(Action::Select(Panel::Providers)));
         assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
         assert!(!claude.exists()&&!codex.exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]
+    fn auth_and_inventory_are_available_together_without_runtime_authority()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let host=root.join("host");
+        let args=vec![root.as_os_str().to_owned(),"--provider-auth-dir".into(),host.clone().into_os_string(),
+            "--product-credentials-dir".into(),host.clone().into_os_string()];
+        let mut model=model_from_startup_args(args.clone())?;
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        assert!(model.provider_controls().is_empty());assert!(model.display.rows.is_empty());
+        let controls=model.diagnostic_controls();
+        assert!(controls.iter().any(|c|c.id=="service-auth-status"&&c.action.is_some()));
+        assert!(controls.iter().any(|c|c.id=="credential-status"&&c.action.is_some()));
+        assert!(controls.iter().all(|c|!c.id.starts_with("credential-open-")));
+        assert!(model.service_review.auth_close_state().is_none());
+        let mut competing=args;competing.extend(["--codex-runtime".into(),host.clone().into_os_string(),"s".into(),"r".into(),"a".into(),"1".into()]);
+        assert!(model_from_startup_args(competing).is_err());
+        assert!(!host.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     #[test]

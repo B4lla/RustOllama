@@ -73,7 +73,8 @@ impl Model {
             composer:window.then(|| (self.composer.revision(), self.history_title_revision(), self.any_composer_draft())),
             studio:window.then(|| (self.studio.revision, self.studio.any_dirty())),
             workspace:window.then(||self.workspace_view.dirty_state()),
-            history_operations:if window{self.service_review.history_close_state()}else{None} })
+            history_operations:if window{self.service_review.history_close_state()}else{None},
+            auth_operation:if window{self.service_review.auth_close_state()}else{None} })
     }
     pub fn close_request_action(&self, scope: CloseScope) -> Option<Action> {
         self.close_snapshot(scope)?;
@@ -96,7 +97,7 @@ impl Model {
         let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
         if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             && !snapshot.studio.is_some_and(|(_,dirty)| dirty)
-            && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) && snapshot.history_operations.is_none() {
+            && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) && snapshot.history_operations.is_none() && snapshot.auth_operation.is_none() {
             #[cfg(feature="manual-pty")]
             if !self.manual_pty.allow_window_close(){self.window_notice=Some(Text::PtyWindowPending);return false;}
             self.close_review = None;
@@ -139,9 +140,13 @@ impl Model {
             summary.push_str(&format!(" · {}: {count}",self.text(Text::CloseHistoryPending)));
             if running{summary.push_str(&format!(" · {}",self.text(Text::CloseHistoryRunning)));}
         }
+        if let Some((_,_,running))=r.snapshot.auth_operation{
+            summary.push_str(&format!(" · {}",self.text(Text::CloseAuthPending)));
+            if running{summary.push_str(&format!(" · {}",self.text(Text::CloseAuthRunning)));}
+        }
         if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,_,dirty)| dirty)
             || r.snapshot.studio.is_some_and(|(_,dirty)| dirty)
-            || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) || r.snapshot.history_operations.is_some() {
+            || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) || r.snapshot.history_operations.is_some() || r.snapshot.auth_operation.is_some() {
             summary.push_str(&format!(" · {}",self.text(Text::CloseLoss)));
         }
         summary
@@ -159,6 +164,9 @@ impl Model {
     pub fn confirm_window_close(&mut self, id: u64) -> bool {
         if self.workspace_view.mutation_in_flight() || self.close_review_scope() != Some(CloseScope::Window)
             || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
+        if self.service_review.auth_close_state().is_some_and(|(_,_,running)|running){
+            self.window_notice=Some(Text::CloseAuthRunning);return false;
+        }
         if self.service_review.history_close_state().is_some_and(|(_,_,running)|running){
             self.window_notice=Some(Text::CloseHistoryRunning);return false;
         }

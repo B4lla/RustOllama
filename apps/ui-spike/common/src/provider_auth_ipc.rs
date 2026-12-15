@@ -9,6 +9,7 @@ struct Pin{attempt:String,account:String}
 impl Pin{fn from_reply(r:&wire::Reply)->Self{Self{attempt:r.attempt.clone(),account:r.account.clone()}}}
 #[derive(Clone)]
 pub(crate) struct Config{directory:PathBuf,pin:Option<Pin>}
+impl Config{pub(crate) fn directory(&self)->&std::path::Path{&self.directory}}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--provider-auth-ipc"||a=="--provider-auth-dir").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
@@ -78,6 +79,24 @@ impl View{
     }
     pub(crate) fn reviewing(&self)->bool{matches!(self.phase,Phase::Review(_))}
     pub(crate) fn running(&self)->bool{matches!(self.phase,Phase::Running(_))}
+    /// Only a published, pinned observation can be correlated with inventory.
+    pub(crate) fn published_account(&self)->Option<(&str,u64)>{
+        let Phase::Observed(r)=&self.phase else{return None;};
+        let pin=self.pin.as_ref()?;
+        (r.phase==wire::Phase::Published as i32&&r.pending==0&&r.published_epoch>0
+            &&r.attempt==pin.attempt&&r.account==pin.account).then_some((r.account.as_str(),r.published_epoch))
+    }
+    /// Closing is distinct from cancelling or withdrawing a host intent.
+    pub(crate) fn close_state(&self)->Option<(u8,bool)>{
+        match &self.phase{
+            Phase::Review(_)=>Some((1,false)),
+            Phase::Running(_)=>Some((2,true)),
+            Phase::Unknown=>Some((3,false)),
+            Phase::Observed(r) if !matches!(wire::Phase::try_from(r.phase),Ok(wire::Phase::Published|wire::Phase::Aborted))=>Some((4,false)),
+            Phase::Idle if self.pin.is_some()&&self.sequence>0=>Some((5,false)),
+            _=>None,
+        }
+    }
     fn stage(&mut self,c:&Config,withdraw:bool,step:u8)->bool{
         let Phase::Observed(r)=&self.phase else{return false;};
         let Some(pin)=self.pin.as_ref()else{return false;};
@@ -172,6 +191,19 @@ fn phase_label(phase:i32,l:Locale)->&'static str{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn published_identity_and_close_state_are_distinct(){
+        let mut v=View::default();
+        let reply=wire::Reply{attempt:"attempt".into(),account:"account".into(),phase:wire::Phase::Published as i32,published_epoch:2,..Default::default()};
+        v.phase=Phase::Candidate(reply.clone());assert!(v.published_account().is_none());
+        assert!(v.bind());v.phase=Phase::Observed(reply.clone());
+        assert_eq!(v.published_account(),Some(("account",2)));assert!(v.close_state().is_none());
+        let mut different=reply.clone();different.account="other".into();v.phase=Phase::Observed(different);
+        assert!(v.published_account().is_none());
+        v.phase=Phase::Observed(wire::Reply{phase:wire::Phase::AwaitingLogin as i32,published_epoch:0,..reply});
+        assert!(v.published_account().is_none());assert_eq!(v.close_state(),Some((4,false)));
+        let (_tx,rx)=mpsc::sync_channel(1);v.phase=Phase::Running(rx);assert_eq!(v.close_state(),Some((2,true)));
+        v.phase=Phase::Unknown;assert_eq!(v.close_state(),Some((3,false)));
+    }
     #[test]fn auth_intents_require_exact_pin_review_and_fresh_receipt()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let (_,Some(c))=split_startup_args(vec!["fixtures".into(),"--provider-auth-ipc".into(),dir.path().as_os_str().to_owned(),"attempt".into(),"account".into()])?else{panic!("config")};

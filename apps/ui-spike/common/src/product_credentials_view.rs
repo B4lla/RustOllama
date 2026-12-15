@@ -31,6 +31,10 @@ impl Snapshot{
         Some(Self{request,reply,previous})
     }
     pub(crate) fn count(&self)->usize{self.reply.accounts.len()}
+    pub(crate) fn contains_published(&self,account:&str,epoch:u64)->bool{
+        self.request.operation==Operation::Accounts as i32&&self.reply.accounts.iter().any(|r|
+            r.id==account&&r.epoch==epoch&&r.provider=="codex"&&r.billing=="subscription"&&r.revoked_ms.is_none())
+    }
     pub(crate) fn navigation_row(&self,index:usize)->Option<&wire::Account>{
         if self.request.operation!=Operation::Accounts as i32||self.reply.state!=State::Ready as i32{return None;}
         self.reply.accounts.get(index).filter(|r|r.revoked_ms.is_none()&&r.billing=="subscription")
@@ -123,6 +127,14 @@ mod tests{
         let second_page=Snapshot::new(q.clone(),reply,trail).unwrap();
         let (refresh,history)=second_page.refresh();assert_eq!(refresh,q);assert_eq!(history.len(),1);
         let (back,history)=second_page.previous_page().unwrap();assert_eq!(back,first());assert!(history.is_empty());
+    }
+    #[test]fn publication_match_does_not_infer_login_or_match_old_epoch(){
+        let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![
+            wire::Account{id:"account".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};
+        let snapshot=Snapshot::new(first(),r.clone(),vec![]).unwrap();
+        assert!(snapshot.contains_published("account",2));assert!(!snapshot.contains_published("account",1));
+        assert!(snapshot.navigation_row(0).is_none());
+        r.accounts[0].revoked_ms=Some(2);assert!(!Snapshot::new(first(),r,vec![]).unwrap().contains_published("account",2));
     }
     #[test]fn navigation_requires_ready_nonrevoked_subscription(){
         let mut reply=Reply{version:wire::VERSION,sequence:1,state:State::Ready as i32,
