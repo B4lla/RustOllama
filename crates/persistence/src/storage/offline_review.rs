@@ -87,13 +87,14 @@ pub async fn review_existing(dir:&Path,request:OfflineRequest)->Result<OfflineSn
     result
 }
 /// Explicit, local-only lab operation; never accepts a UID, arbitrary SQL,
-/// a message body or a filesystem path from a model.
+/// arbitrary SQL or a filesystem path from a model.
 #[derive(Clone,PartialEq,Eq)]
 pub enum OfflineMutation {
     CreateChat{chat:ConversationId},
     CreateWorkspace{workspace:WorkspaceId},
     CreateProject{workspace:WorkspaceId,project:ProjectId},
     BindProject{chat:ConversationId,project:ProjectId,workspace:WorkspaceId},
+    AppendUserMessage{chat:ConversationId,message:ai_domain::MessageId,body:String},
     DeleteChat{chat:ConversationId},
     RetireWorkspace{workspace:WorkspaceId},
     RetireProject{workspace:WorkspaceId,project:ProjectId},
@@ -144,6 +145,10 @@ pub async fn mutate_existing(dir:&Path,operation:OfflineMutation)->Result<()>{
                 // records, preexisting bindings and session-linked chats.
                 active_project(&db,uid,&workspace,&project).await?;
                 db.bind_conversation_project(uid,&chat,&project).await
+            }
+            OfflineMutation::AppendUserMessage{chat,message,body}=>{
+                if body.trim().is_empty()||body.len()>MAX_MESSAGE_BYTES{return Err(StoreError::InvalidHistory);}
+                db.append_message(uid,&chat,&message,crate::MessageRole::User,&body,mutation_now()?).await.map(|_|())
             }
             OfflineMutation::DeleteChat{chat}=>db.delete_conversation(uid,&chat,mutation_now()?).await,
             OfflineMutation::RetireWorkspace{workspace}=>db.retire_workspace(uid,&workspace).await,
@@ -207,6 +212,26 @@ mod tests{
         let OfflineSnapshot::Chat{project,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:c,after:0}).await?
             else{return Err(StoreError::Integrity);};
         assert_eq!(project,Some(ProjectRef{workspace:w,project:p}));Ok(())
+    }
+    #[tokio::test]
+    async fn local_message_append_is_owner_scoped_and_duplicate_safe()->Result<()>{
+        let dir=private()?;let db=Instance::initialize(dir.path()).await?;let uid=local_uid()?;
+        let owner=OwnerId::parse("owner").map_err(|_|StoreError::Integrity)?;
+        db.bind_local_owner(uid,&owner).await?;db.close().await;
+        let chat=ConversationId::parse("chat").map_err(|_|StoreError::Integrity)?;
+        let message=MessageId::parse("message").map_err(|_|StoreError::Integrity)?;
+        mutate_existing(dir.path(),OfflineMutation::CreateChat{chat:chat.clone()}).await?;
+        let body=String::from("Hola\n世界");
+        let append=OfflineMutation::AppendUserMessage{chat:chat.clone(),message:message.clone(),body:body.clone()};
+        assert!(mutate_existing(dir.path(),OfflineMutation::AppendUserMessage{chat:chat.clone(),message:message.clone(),body:" ".into()}).await.is_err());
+        mutate_existing(dir.path(),append.clone()).await?;
+        assert!(mutate_existing(dir.path(),append).await.is_err());
+        let OfflineSnapshot::Chat{messages,..}=review_existing(dir.path(),OfflineRequest::Chat{chat:chat.clone(),after:0}).await?
+            else{return Err(StoreError::Integrity);};
+        assert_eq!(messages.len(),1);assert_eq!(messages[0].id,message);
+        assert_eq!(messages[0].body,body);assert_eq!(messages[0].role,MessageRole::User);
+        mutate_existing(dir.path(),OfflineMutation::DeleteChat{chat:chat.clone()}).await?;
+        assert!(mutate_existing(dir.path(),OfflineMutation::AppendUserMessage{chat,message,body}).await.is_err());Ok(())
     }
     #[tokio::test]
     async fn retirement_and_preferences_preserve_dependencies_and_scope()->Result<()>{
