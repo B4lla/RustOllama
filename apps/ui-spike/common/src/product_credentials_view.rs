@@ -15,6 +15,47 @@ pub(crate) fn split_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Opti
 pub(crate) fn first()->Request{
     Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
 }
+pub(crate) fn status()->Request{
+    Request{operation:Operation::Status as i32,..first()}
+}
+// A page remembers only validated request cursors, not stale account data.
+// Navigation always performs a fresh read of the exact cursor.
+const MAX_PREVIOUS:usize=64;
+pub(crate) struct Snapshot{request:Request,reply:Reply,previous:Vec<Request>}
+impl Snapshot{
+    pub(crate) fn new(request:Request,reply:Reply,previous:Vec<Request>)->Option<Self>{
+        wire::validate_reply(&request,&reply).ok()?;
+        if previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
+        if previous.iter().any(|q|!matches!(wire::validate_request(q),Ok(Operation::Accounts))){return None;}
+        if request.operation==Operation::Status as i32&&!previous.is_empty(){return None;}
+        Some(Self{request,reply,previous})
+    }
+    pub(crate) fn count(&self)->usize{self.reply.accounts.len()}
+    pub(crate) fn refresh(&self)->(Request,Vec<Request>){(self.request.clone(),self.previous.clone())}
+    pub(crate) fn next_page(&self)->Option<(Request,Vec<Request>)>{
+        if self.request.operation!=Operation::Accounts as i32||self.previous.len()>=MAX_PREVIOUS{return None;}
+        let request=next(&self.reply)?;
+        let mut previous=self.previous.clone();previous.push(self.request.clone());
+        Some((request,previous))
+    }
+    pub(crate) fn previous_page(&self)->Option<(Request,Vec<Request>)>{
+        let mut previous=self.previous.clone();let request=previous.pop()?;Some((request,previous))
+    }
+    pub(crate) fn lines(&self,selected:Option<usize>,l:Locale)->Vec<String>{
+        if self.request.operation==Operation::Status as i32{
+            let state=if self.reply.state==State::Suspended as i32{tr(l,"Suspended","Suspendido")}else{tr(l,"Recovery required","Requiere recuperación")};
+            return vec![format!("{}: {state}",tr(l,"Credential service","Servicio de credenciales")),
+                tr(l,"Status only. Account inventory has not been queried.","Solo estado. No se ha consultado el inventario de cuentas.").into(),
+                tr(l,"No account activation, provider login or dispatch permission.","Sin activación, login de proveedor ni permiso de ejecución.").into()];
+        }
+        let mut rows=lines(&self.reply,selected,l);
+        rows.insert(1,format!("{}: {}",tr(l,"Page","Página"),self.previous.len()+1));
+        if self.previous.len()==MAX_PREVIOUS&&self.reply.more{
+            rows.push(tr(l,"Navigation limit reached; restart at the first page.","Límite de navegación alcanzado; vuelve a la primera página.").into());
+        }
+        rows
+    }
+}
 pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
         ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
@@ -27,13 +68,13 @@ pub(crate) fn next(page:&Reply)->Option<Request>{
     let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
     wire::validate_request(&request).ok()?;Some(request)
 }
-pub(crate) fn run(dir:&Path,request:Request,cancel:&AtomicBool)->Result<Reply,Failure>{
+pub(crate) fn run(dir:&Path,request:Request,previous:Vec<Request>,cancel:&AtomicBool)->Result<Snapshot,Failure>{
     catalog_capture::check(cancel)?;
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
-    let reply=rt.block_on(ai_ipc::linux::product_credentials_request(dir,request)).map_err(|_|Failure::Io)?;
+    let reply=rt.block_on(ai_ipc::linux::product_credentials_request(dir,request.clone())).map_err(|_|Failure::Io)?;
     catalog_capture::check(cancel)?;
     if reply.state==State::Unavailable as i32{return Err(Failure::Invalid);}
-    Ok(reply)
+    Snapshot::new(request,reply,previous).ok_or(Failure::Invalid)
 }
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
@@ -63,6 +104,21 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn status_is_distinct_from_empty_inventory_and_cursors_are_fresh(){
+        let reply=Reply{version:wire::VERSION,sequence:1,state:State::Recovery as i32,..Default::default()};
+        let s=Snapshot::new(status(),reply.clone(),vec![]).unwrap();
+        assert_eq!(s.count(),0);assert!(s.next_page().is_none());assert!(s.previous_page().is_none());
+        assert!(s.lines(None,Locale::En).iter().any(|r|r.contains("has not been queried")));
+        assert!(Snapshot::new(status(),reply.clone(),vec![first()]).is_none());
+        let mut page=reply.clone();page.more=true;
+        for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
+        let first_page=Snapshot::new(first(),page.clone(),vec![]).unwrap();
+        let (q,trail)=first_page.next_page().unwrap();
+        assert!(Snapshot::new(q.clone(),page,trail.clone()).is_none());
+        let second_page=Snapshot::new(q.clone(),reply,trail).unwrap();
+        let (refresh,history)=second_page.refresh();assert_eq!(refresh,q);assert_eq!(history.len(),1);
+        let (back,history)=second_page.previous_page().unwrap();assert_eq!(back,first());assert!(history.is_empty());
+    }
     #[test]fn next_page_uses_last_exact_epoch(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};
         for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
