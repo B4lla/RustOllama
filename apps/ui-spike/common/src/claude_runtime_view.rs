@@ -232,6 +232,18 @@ impl View{
         let Some(selection)=self.targets.get(target).cloned()else{return false;};
         self.activate(target,selection)
     }
+    pub(crate) fn inventory_target(&self,dir:&Path,row:&ai_ipc::product_credentials::Account)->Option<usize>{
+        if !self.ready()||self.stop.is_some()||self.selection_revision==u64::MAX||row.provider!="claude"||row.billing!="subscription"||row.epoch!=1||row.revoked_ms.is_some(){return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.dir==dir&&t.account==row.id);
+        let (index,_)=matches.next()?;
+        if matches.next().is_some()||index==self.active{return None;}
+        Some(index)
+    }
+    pub(crate) fn open_inventory_account(&mut self,dir:&Path,row:&ai_ipc::product_credentials::Account)->bool{
+        let Some(index)=self.inventory_target(dir,row)else{return false;};
+        let Some(selection)=self.targets.get(index).cloned()else{return false;};
+        self.activate(index,selection)
+    }
     fn target_index(&self,next:bool)->Option<usize>{
         if next{self.active.checked_add(1).filter(|i|*i<self.targets.len())}else{self.active.checked_sub(1)}
     }
@@ -409,6 +421,15 @@ mod tests{
         assert!(v.matches_chat(Path::new("/history"),"other"));
         assert!(!v.matches_chat(Path::new("/history"),"chat"));
         assert!(v.begin().expect("provider request").include_catalog);
+    }
+    #[test]fn inventory_navigation_requires_matching_host_and_supported_epoch(){
+        let mut v=View::default();assert!(v.configure(vec![(PathBuf::from("/one"),"s".into(),"a".into()),(PathBuf::from("/two"),"t".into(),"b".into())]).is_ok());
+        let mut row=ai_ipc::product_credentials::Account{id:"b".into(),epoch:2,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None};
+        assert!(v.inventory_target(Path::new("/two"),&row).is_none());row.epoch=1;
+        assert!(v.inventory_target(Path::new("/one"),&row).is_none());
+        row.revoked_ms=Some(2);assert!(v.inventory_target(Path::new("/two"),&row).is_none());row.revoked_ms=None;
+        assert!(v.open_inventory_account(Path::new("/two"),&row));assert_eq!(v.active,1);
+        assert!(!v.open_inventory_account(Path::new("/two"),&row));
     }
     #[test]fn catalog_page_and_row_actions_bind_current_generation(){
         let mut v=View::default();

@@ -679,7 +679,9 @@ impl Model {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&self.runtime_provider_configured(){
             let mut lines=self.codex_runtime.lines(self.locale(),self.codex_saved_receipt().as_ref());
-            lines.extend(self.claude_runtime.lines(self.locale()));return lines;
+            lines.extend(self.claude_runtime.lines(self.locale()));
+            if self.service_review.live_provider_panel(Panel::Providers){lines.extend(self.service_review.lines(Panel::Providers,self.locale()));}
+            return lines;
         }
         let mut lines=self.diagnostic.lines(self.display.panel,self.locale());
         lines.extend(self.service_review.lines(self.display.panel,self.locale()));
@@ -814,7 +816,21 @@ impl Model {
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         if self.display.panel==Panel::Providers&&(self.codex_runtime.configured()||self.claude_runtime.configured()){
-            let mut controls=self.codex_runtime.controls(self.codex_saved_receipt().as_ref());controls.extend(self.claude_runtime.controls());return controls;
+            let mut controls=self.codex_runtime.controls(self.codex_saved_receipt().as_ref());controls.extend(self.claude_runtime.controls());
+            if self.service_review.live_provider_panel(Panel::Providers){
+                controls.extend(self.service_review.controls(Panel::Providers));
+                if let Some((dir,row))=self.service_review.selected_credential(){
+                    let (id,label,command,enabled)=if row.provider=="codex"{
+                        ("credential-open-codex",Text::CredentialOpenCodex,ServiceReviewCommand::CredentialsOpenCodex,self.codex_runtime.account_target(dir,row).is_some())
+                    }else{
+                        ("credential-open-claude",Text::CredentialOpenClaude,ServiceReviewCommand::CredentialsOpenClaude,self.claude_runtime.inventory_target(dir,row).is_some())
+                    };
+                    if matches!(row.provider.as_str(),"codex"|"claude"){
+                        controls.push(ControlSpec{id,label,selected:false,action:if enabled{self.service_review.action(Panel::Providers,command)}else{None}});
+                    }
+                }
+            }
+            return controls;
         }
         let mut controls=self.diagnostic.controls_for(self.display.panel);
         controls.extend(self.service_review.controls(self.display.panel));
@@ -1019,6 +1035,18 @@ impl Model {
             },
             Action::ServiceReview{panel,revision,command}=>{
                 if panel!=self.display.panel{return false;}
+                if matches!(command,ServiceReviewCommand::CredentialsOpenCodex|ServiceReviewCommand::CredentialsOpenClaude){
+                    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+                    {
+                        if self.service_review.action(panel,command)!=Some(Action::ServiceReview{panel,revision,command}){return false;}
+                        let Some((dir,row))=self.service_review.selected_credential()else{return false;};
+                        let changed=if command==ServiceReviewCommand::CredentialsOpenCodex{self.codex_runtime.open_account(dir,row)}else{self.claude_runtime.open_inventory_account(dir,row)};
+                        if changed{self.service_review.retire_credential_navigation();}
+                        return changed;
+                    }
+                    #[cfg(not(all(target_os="linux",feature="diagnostic-ipc")))]
+                    {return false;}
+                }
                 if matches!(command,ServiceReviewCommand::HistoryChatPrevious|ServiceReviewCommand::HistoryChatNext|ServiceReviewCommand::HistoryChatSelect(_)){
                     #[cfg(all(target_os="linux",feature="history-ipc"))]
                     {
@@ -1815,7 +1843,7 @@ fn model_from_startup_args(args: Vec<std::ffi::OsString>) -> io::Result<Model> {
     #[cfg(all(target_os="linux",any(feature="history-ipc",feature="diagnostic-ipc")))]
     let (args, provider_auth_ipc) = provider_auth_ipc::split_startup_args(args)?;
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-    if (product_credentials_dir.is_some() && provider_auth_ipc.is_some())||((!codex_runtime.is_empty()||!claude_runtime.is_empty())&&(product_credentials_dir.is_some()||provider_auth_ipc.is_some())) {
+    if provider_auth_ipc.is_some()&&(product_credentials_dir.is_some()||!codex_runtime.is_empty()||!claude_runtime.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "choose credential inventory or authentication intent endpoint"));
     }
     #[cfg(all(target_os="linux",feature="history-ipc"))]
@@ -2161,6 +2189,24 @@ mod integrated_startup_tests {
         assert!(model.dispatch(Action::Select(Panel::Providers)));
         assert!(model.take_codex_runtime().is_some());assert!(model.take_claude_runtime().is_some());
         assert!(!claude.exists()&&!codex.exists());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    #[test]
+    fn inventory_and_runtimes_share_providers_without_fixture_controls()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path();
+        std::fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let host=root.join("host");
+        let args=vec![root.as_os_str().to_owned(),"--product-credentials-dir".into(),host.clone().into_os_string(),
+            "--claude-runtime".into(),host.clone().into_os_string(),"s".into(),"a".into(),
+            "--codex-runtime".into(),host.clone().into_os_string(),"t".into(),"r".into(),"b".into(),"1".into()];
+        let mut model=model_from_startup_args(args)?;
+        assert!(model.dispatch(Action::Select(Panel::Providers)));
+        assert!(model.provider_controls().is_empty());assert!(model.display.rows.is_empty());
+        assert!(model.diagnostic_controls().iter().any(|c|c.id=="credential-status"));
+        assert!(model.diagnostic_controls().iter().any(|c|c.id=="codex-quota"));
+        assert!(model.diagnostic_controls().iter().any(|c|c.id=="claude-stop"));
+        assert!(model.diagnostic_controls().iter().all(|c|!c.id.starts_with("credential-open-")));
+        assert!(!host.exists());Ok(())
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc",feature="history-ipc"))]
     #[test]

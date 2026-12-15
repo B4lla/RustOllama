@@ -9,7 +9,7 @@ pub const PAGE_LIMIT:u32=8;
 pub enum Operation{Unknown=0,Status=1,Accounts=2}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum State{Unknown=0,Suspended=1,Recovery=2,Unavailable=3}
+pub enum State{Unknown=0,Suspended=1,Recovery=2,Unavailable=3,Ready=4}
 #[derive(Clone,PartialEq,prost::Message)]
 pub struct Request{
     #[prost(uint32,tag="1")]pub version:u32,

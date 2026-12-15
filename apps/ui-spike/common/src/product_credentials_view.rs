@@ -31,6 +31,10 @@ impl Snapshot{
         Some(Self{request,reply,previous})
     }
     pub(crate) fn count(&self)->usize{self.reply.accounts.len()}
+    pub(crate) fn navigation_row(&self,index:usize)->Option<&wire::Account>{
+        if self.request.operation!=Operation::Accounts as i32||self.reply.state!=State::Ready as i32{return None;}
+        self.reply.accounts.get(index).filter(|r|r.revoked_ms.is_none()&&r.billing=="subscription")
+    }
     pub(crate) fn refresh(&self)->(Request,Vec<Request>){(self.request.clone(),self.previous.clone())}
     pub(crate) fn next_page(&self)->Option<(Request,Vec<Request>)>{
         if self.request.operation!=Operation::Accounts as i32||self.previous.len()>=MAX_PREVIOUS{return None;}
@@ -43,7 +47,7 @@ impl Snapshot{
     }
     pub(crate) fn lines(&self,selected:Option<usize>,l:Locale)->Vec<String>{
         if self.request.operation==Operation::Status as i32{
-            let state=if self.reply.state==State::Suspended as i32{tr(l,"Suspended","Suspendido")}else{tr(l,"Recovery required","Requiere recuperación")};
+            let state=match State::try_from(self.reply.state).ok(){Some(State::Ready)=>tr(l,"Ready (metadata only)","Disponible (solo metadatos)"),Some(State::Suspended)=>tr(l,"Suspended","Suspendido"),_=>tr(l,"Recovery required","Requiere recuperación")};
             return vec![format!("{}: {state}",tr(l,"Credential service","Servicio de credenciales")),
                 tr(l,"Status only. Account inventory has not been queried.","Solo estado. No se ha consultado el inventario de cuentas.").into(),
                 tr(l,"No account activation, provider login or dispatch permission.","Sin activación, login de proveedor ni permiso de ejecución.").into()];
@@ -58,7 +62,7 @@ impl Snapshot{
 }
 pub(crate) fn next(page:&Reply)->Option<Request>{
     if page.version!=wire::VERSION||page.sequence==0
-        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery))
+        ||!matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery|State::Ready))
         ||!page.more||page.accounts.len()!=wire::PAGE_LIMIT as usize{return None;}
     // Recheck the page structure before deriving a cursor, even when
     // called outside the transport's validated reply path.
@@ -79,6 +83,7 @@ pub(crate) fn run(dir:&Path,request:Request,previous:Vec<Request>,cancel:&Atomic
 fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
 pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
     let state=match State::try_from(page.state).ok(){
+        Some(State::Ready)=>tr(l,"Ready (metadata only)","Disponible (solo metadatos)"),
         Some(State::Suspended)=>tr(l,"Suspended","Suspendido"),
         Some(State::Recovery)=>tr(l,"Recovery required","Requiere recuperación"),
         _=>tr(l,"Unavailable","No disponible"),
@@ -118,6 +123,19 @@ mod tests{
         let second_page=Snapshot::new(q.clone(),reply,trail).unwrap();
         let (refresh,history)=second_page.refresh();assert_eq!(refresh,q);assert_eq!(history.len(),1);
         let (back,history)=second_page.previous_page().unwrap();assert_eq!(back,first());assert!(history.is_empty());
+    }
+    #[test]fn navigation_requires_ready_nonrevoked_subscription(){
+        let mut reply=Reply{version:wire::VERSION,sequence:1,state:State::Ready as i32,
+            accounts:vec![wire::Account{id:"a".into(),epoch:1,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};
+        assert!(Snapshot::new(first(),reply.clone(),vec![]).unwrap().navigation_row(0).is_some());
+        reply.state=State::Suspended as i32;
+        assert!(Snapshot::new(first(),reply.clone(),vec![]).unwrap().navigation_row(0).is_none());
+        reply.state=State::Recovery as i32;
+        assert!(Snapshot::new(first(),reply.clone(),vec![]).unwrap().navigation_row(0).is_none());
+        reply.state=State::Ready as i32;reply.accounts[0].revoked_ms=Some(2);
+        assert!(Snapshot::new(first(),reply.clone(),vec![]).unwrap().navigation_row(0).is_none());
+        reply.accounts[0].revoked_ms=None;reply.accounts[0].billing="api".into();
+        assert!(Snapshot::new(first(),reply,vec![]).unwrap().navigation_row(0).is_none());
     }
     #[test]fn next_page_uses_last_exact_epoch(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};

@@ -253,6 +253,17 @@ impl View {
     fn ready(&self) -> bool {
         self.configured() && !self.busy && self.pending.is_none() && self.generation<u64::MAX
     }
+    pub(crate) fn account_target(&self,dir:&std::path::Path,row:&ai_ipc::product_credentials::Account)->Option<usize>{
+        if !self.ready()||row.provider!="codex"||row.billing!="subscription"||row.revoked_ms.is_some(){return None;}
+        let mut matches=self.targets.iter().enumerate().filter(|(_,t)|t.dir==dir&&t.account==row.id&&t.epoch==row.epoch);
+        let (index,_)=matches.next()?;
+        if matches.next().is_some()||index==self.active{return None;}
+        Some(index)
+    }
+    pub(crate) fn open_account(&mut self,dir:&std::path::Path,row:&ai_ipc::product_credentials::Account)->bool{
+        let Some(index)=self.account_target(dir,row)else{return false;};
+        self.suspend();self.active=index;self.index=0;true
+    }
     fn adjacent(&self, next: bool) -> Option<usize> {
         if next {self.active.checked_add(1).filter(|i|*i<self.targets.len())}
         else {self.active.checked_sub(1)}
@@ -440,6 +451,18 @@ impl View {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn catalog_navigation_matches_exact_account_epoch_and_host(){
+        let mut v=View::default();
+        let target=|d:&str,a:&str,e|Target{dir:PathBuf::from(d),session:a.into(),run:"run".into(),account:a.into(),epoch:e,conversation:None};
+        assert!(v.configure(vec![target("/one","a",1),target("/two","b",2)]).is_ok());
+        let mut row=ai_ipc::product_credentials::Account{id:"b".into(),epoch:2,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None};
+        assert!(v.account_target(std::path::Path::new("/one"),&row).is_none());
+        row.epoch=1;assert!(v.account_target(std::path::Path::new("/two"),&row).is_none());row.epoch=2;
+        row.revoked_ms=Some(2);assert!(v.account_target(std::path::Path::new("/two"),&row).is_none());row.revoked_ms=None;
+        assert!(v.open_account(std::path::Path::new("/two"),&row));assert_eq!(v.active,1);
+        assert!(!v.open_account(std::path::Path::new("/two"),&row));
+    }
     #[test]
     fn saved_receipt_and_host_offer_are_exact(){
         let dir=tempfile::tempdir().unwrap_or_else(|e|panic!("{e}"));
