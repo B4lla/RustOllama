@@ -101,6 +101,25 @@ pub struct Reply {
     #[prost(message, repeated, tag="7")]
     pub claude_profiles:Vec<ClaudeProfile>,
 }
+/// A validated live page of local profile metadata. Not a stable catalog
+/// snapshot; a new request must recheck the current host and native lease.
+pub struct ClaudeProfilePage{
+    profiles:Vec<ClaudeProfile>,
+    more:bool,
+}
+impl ClaudeProfilePage{
+    pub fn from_reply(request:&Request,reply:Reply)->Result<Self,ControlError>{
+        if validate_request(request)?!=Operation::ClaudeProfiles{return Err(ControlError::Invalid);}
+        validate_reply(request,&reply)?;
+        if reply.state!=State::Suspended as i32{return Err(ControlError::Unavailable);}
+        Ok(Self{profiles:reply.claude_profiles,more:reply.more})
+    }
+    pub fn profiles(&self)->&[ClaudeProfile]{&self.profiles}
+    pub fn next_after(&self)->Option<&str>{
+        if !self.more{return None;}
+        self.profiles.last().map(|row|row.profile_id.as_str())
+    }
+}
 /// Client-side lifetime starts before the exchange, never after receipt.
 pub struct ClaudeDiagnosticSnapshot{
     diagnostic:ClaudeDiagnostic,
@@ -205,6 +224,22 @@ pub fn validate_reply(request: &Request, r: &Reply) -> Result<(), ControlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_profile_client_distinguishes_empty_from_unavailable(){
+        let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeProfiles as i32,..Default::default()};
+        let mut r=Reply{version:VERSION,sequence:1,state:State::Unavailable as i32,..Default::default()};
+        assert!(ClaudeProfilePage::from_reply(&q,r.clone()).is_err());
+        r.state=State::Suspended as i32;
+        let empty=ClaudeProfilePage::from_reply(&q,r.clone()).expect("valid empty page");
+        assert!(empty.profiles().is_empty());assert!(empty.next_after().is_none());
+        for i in 1..=PAGE_LIMIT{
+            r.claude_profiles.push(ClaudeProfile{profile_id:format!("p-{i}"),
+                paths_available:true,private_paths_ready:false});
+        }
+        r.more=true;
+        let page=ClaudeProfilePage::from_reply(&q,r).expect("valid page");
+        assert_eq!(page.next_after(),Some("p-8"));
+    }
     #[test]
     fn native_profiles_are_paged_separately_and_fail_closed(){
         let q=Request{version:VERSION,sequence:1,operation:Operation::ClaudeProfiles as i32,
