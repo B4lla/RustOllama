@@ -1,6 +1,7 @@
 //! Trusted-host dispatcher contract. No IPC, OS authentication, durable
 //! product integration, network or credentials. Journal and transport adapters
 //! must satisfy their contracts before this is wired to product execution.
+pub mod f01;
 pub mod mcp;
 pub mod sqlite;
 use super::{Error as GateError, Gate, Outcome, Output, Phase, Review};
@@ -66,6 +67,8 @@ impl Permissions {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    pub fn anchor(&self) -> &Scope { &self.anchor }
+    pub fn rules(&self) -> &[ScopedRule] { &self.rules }
     fn same_root(&self, scope: &Scope) -> bool {
         self.anchor.owner == scope.owner && self.anchor.workspace == scope.workspace
     }
@@ -147,6 +150,21 @@ pub trait Journal {
     /// Compare exact intent identity and commit terminal metadata atomically.
     /// Preserve unresolved state if the operation cannot be verified.
     fn complete(&mut self, intent: &Intent, output: &Output) -> Result<(), JournalError>;
+    /// Production bridge receives the exact approved bytes transiently, not
+    /// merely a digest. Must reserve against the authoritative current scope,
+    /// schema, approval and account before returning success.
+    fn reserve(&mut self, intent: &Intent, _binding: &Binding, _args: &str,
+        _now: u64) -> Result<(), JournalError> { self.begin(intent) }
+    /// Live authority and durable reservation during I/O. False/error is sticky
+    /// at the dispatcher. The lab journal uses the existing policy checks.
+    fn check_active(&self, _intent: &Intent, _now: u64) -> Result<(), JournalError> { Ok(()) }
+    /// Preserve unresolved state, including partial/uncertain reservation I/O.
+    fn mark_unknown(&mut self, _intent: &Intent, _now: u64) -> Result<(), JournalError> { Ok(()) }
+    fn complete_at(&mut self, intent: &Intent, output: &Output, _now: u64)
+        -> Result<(), JournalError> { self.complete(intent, output) }
+    /// Production implementations also check authority at actual handoff.
+    fn check_delivery(&self, _scope: &Scope, _run: &RunId, _fingerprint: [u8;32],
+        _now: u64) -> Result<(), JournalError> { Ok(()) }
 }
 
 /// Borrowed only for one authorized transport call; construction is private.
@@ -437,6 +455,9 @@ impl<J: Journal> Dispatcher<J> {
         if self.gate.interrupt(now).is_err() {
             self.blocked = true;
         }
+        if let Some(intent)=self.unresolved.as_ref() {
+            if self.journal.mark_unknown(intent,now).is_err(){self.blocked=true;}
+        }
     }
     /// Serialized host call: consume confirmation, write ahead, recheck with
     /// fresh monotonic time, invoke once, recheck and commit terminal metadata.
@@ -538,7 +559,7 @@ impl<J: Journal> Dispatcher<J> {
             now,
         )?;
         self.unresolved = Some(intent.clone());
-        if self.journal.begin(&intent).is_err() {
+        if self.journal.reserve(&intent,binding,ticket.canonical_arguments(),now).is_err() {
             self.blocked = true;
             self.uncertain();
             return Err(Error::Journal);
@@ -563,8 +584,13 @@ impl<J: Journal> Dispatcher<J> {
             return Err(e.into());
         }
         let deadline = review.deadline_ms.min(intent.approval_expires_ms);
+        let checked_at=clock();
+        if checked_at<self.gate.now||checked_at>=deadline||self.journal.check_active(&intent,checked_at).is_err(){
+            self.uncertain();
+            return Err(Error::Journal);
+        }
         let id = review.request.fingerprint;
-        let mut last = self.gate.now;
+        let mut last = checked_at;
         let mut denied = false;
         let report = {
             let mut checkpoint = || {
@@ -576,6 +602,7 @@ impl<J: Journal> Dispatcher<J> {
                     || before < last
                     || before >= deadline
                     || self.current_policy().is_err()
+                    || self.journal.check_active(&intent,before).is_err()
                 {
                     denied = true;
                     return false;
@@ -626,7 +653,8 @@ impl<J: Journal> Dispatcher<J> {
             return Err(e);
         }
         let finished_at = clock();
-        if finished_at < last || cancellation.is_cancelled() {
+        if finished_at < last || finished_at>=deadline || cancellation.is_cancelled()
+            || self.journal.check_active(&intent,finished_at).is_err() {
             transport.quarantine(id);
             self.uncertain();
             return Err(if cancellation.is_cancelled() {
@@ -655,7 +683,7 @@ impl<J: Journal> Dispatcher<J> {
             self.uncertain();
             return Err(e.into());
         }
-        let audit = match self.commit_terminal(&intent) {
+        let audit = match self.commit_terminal(&intent,finished_at) {
             Ok(output) => output,
             Err(error) => {
                 transport.quarantine(id);
@@ -669,7 +697,8 @@ impl<J: Journal> Dispatcher<J> {
             let valid = !cancellation.is_cancelled()
                 && before >= finished_at
                 && before < deadline
-                && self.current_policy().is_ok();
+                && self.current_policy().is_ok()
+                && self.journal.check_delivery(&intent.scope,&intent.run,id,before).is_ok();
             let after = clock();
             if valid && !cancellation.is_cancelled() && after >= before && after < deadline {
                 report.result
@@ -682,14 +711,15 @@ impl<J: Journal> Dispatcher<J> {
         };
         Ok(Execution { audit, result })
     }
-    fn commit_terminal(&mut self, intent: &Intent) -> Result<Output, Error> {
+    fn commit_terminal(&mut self, intent: &Intent, now:u64) -> Result<Output, Error> {
         let Some(output) = self.gate.records().last().cloned() else {
             self.blocked = true;
             return Err(Error::Journal);
         };
         if output.fingerprint != intent.review.request.fingerprint
-            || self.journal.complete(intent, &output).is_err()
+            || self.journal.complete_at(intent, &output,now).is_err()
         {
+            let _=self.journal.mark_unknown(intent,now);
             self.blocked = true;
             return Err(Error::Journal);
         }
@@ -710,6 +740,6 @@ impl<J: Journal> Dispatcher<J> {
         let intent = self.unresolved.clone().ok_or(Error::Unresolved)?;
         self.gate
             .reconcile(&intent.review, evidence, confirmed, effects_resolved, now)?;
-        self.commit_terminal(&intent)
+        self.commit_terminal(&intent,now)
     }
 }

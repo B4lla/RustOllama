@@ -295,7 +295,7 @@ fn restored_canonical_installations_do_not_recover_publisher_trust() {
     assert!(manager.installed().next().is_none());
     assert_eq!(c.revision(),0);
     let r=c.restore_remote_installations(&s,0,&mut manager,vec![record()],2,true).unwrap();
-    assert_eq!(c.installed(&s).unwrap(),vec![installed]);
+    assert_eq!(c.installed(&s).unwrap(),vec![installed.clone()]);
     assert_eq!(c.page(&s,r,&m::Filter::default(),None,4,2).unwrap().cards[0].trust,m::Trust::Unverified);
     assert!(c.restore_remote_installations(&s,r,&mut manager,vec![record()],3,true).is_err());
 }

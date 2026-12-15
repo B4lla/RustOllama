@@ -153,7 +153,7 @@ impl ConnectorManager {
         Ok(())
     }
     pub(crate) fn restore_remote_manifests(&mut self, manifests:Vec<Manifest>)->Result<(),Error>{
-        if !self.installed.is_empty()||!self.accounts.is_empty()||manifests.len()>MAX_ENTRIES{return Err(Error::Denied);}
+        if self.revision!=0||!self.installed.is_empty()||!self.accounts.is_empty()||manifests.len()>MAX_ENTRIES{return Err(Error::Denied);}
         let mut next=BTreeMap::new();
         for m in manifests{
             if m.transport!=Transport::RemoteHttp||!part(&m.connector)||!part(&m.version)||!digest(&m.manifest_sha256){
