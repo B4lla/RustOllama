@@ -280,3 +280,6 @@ impl Prepared {
 pub mod catalog;
 /// Diagnostic decoding of the official external CLI's auth status.
 pub mod status;
+/// Human-reviewed external CLI command preview (never executed here).
+#[cfg(target_os="linux")]
+pub mod external;

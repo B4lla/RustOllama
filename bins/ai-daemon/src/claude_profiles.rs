@@ -8,9 +8,9 @@ use ai_provider_gateway::{AccountId,AccountKey,ProviderId,claude::manual::{
     config_review::Inventory,journal::Journal,native::{Profile,catalog::{Catalog,StagingRecovery}},
 }};
 use std::{ffi::OsString,fs,io::{self,Read},os::unix::fs::DirBuilderExt,path::Path};
-use ai_provider_gateway::claude::manual::native::status;
+use ai_provider_gateway::claude::manual::native::{external,status};
 
-pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-external <dir> <account> --confirm (local operator only)\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin; diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
+pub(super) const HELP:&str="\nClaude profile metadata (Linux, feature claude-profile-lab, offline only):\n  ai-daemon lab-claude-profile-list <dir>\n  ai-daemon lab-claude-profile-external <dir> <account> --confirm (local operator only)\n  ai-daemon lab-claude-profile-launch-preview <dir> <account> <executable> <workspace> <open|resume> --confirm (manual external terminal only)\n  ai-daemon lab-claude-profile-auth-report <dir> <account> <0|1> (official auth status JSON stdin; diagnostic only)\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace>\n  ai-daemon lab-claude-profile-inspect <dir> <account> <workspace> --managed <dir>\n  ai-daemon lab-claude-profile-create <dir> <account> --confirm\n  ai-daemon lab-claude-profile-add <dir> <account> <home> <config> <temp> --confirm\n  ai-daemon lab-claude-profile-remove <dir> <account> --confirm\n  ai-daemon lab-claude-profile-staging <dir>\n  ai-daemon lab-claude-profile-discard <dir> <review-token> --confirm\n";
 
 fn error(e:impl std::fmt::Debug)->io::Error{
     io::Error::other(format!("Claude profile maintenance refused: {e:?}"))
@@ -25,6 +25,7 @@ fn valid(command:&str,rest:&[OsString])->bool{
         ("lab-claude-profile-list"|"lab-claude-profile-staging",[])=>true,
         ("lab-claude-profile-inspect",[_,_])=>true,
         ("lab-claude-profile-external",[_,flag])=>flag=="--confirm",
+        ("lab-claude-profile-launch-preview",[_,_,_,mode,flag])=>flag=="--confirm"&&(mode=="open"||mode=="resume"),
         ("lab-claude-profile-auth-report",[_,code])=>code=="0"||code=="1",
         ("lab-claude-profile-inspect",[_,_,flag,_])=>flag=="--managed",
         ("lab-claude-profile-add",[_,_,_,_,confirm])|
@@ -110,6 +111,19 @@ fn apply(dir:&Path,owner:OwnerId,command:&str,rest:&[OsString],report:Option<&[u
             println!("TMPDIR={:?}",paths.temp);
             println!("Use these directories in a separate trusted native terminal. Remove inherited API keys, OAuth tokens and alternate provider settings. Run official claude auth login, auth status or auth logout there, then verify account and billing in Claude Code itself.");
             println!("Do not run an external CLI for this profile concurrently with RustOllama's native session service.");
+        }
+        ("lab-claude-profile-launch-preview",[account,exe,workspace,mode,_])=>{
+            let account=key(&owner,account)?;
+            let mode=if mode=="open"{external::Mode::Open}else{external::Mode::ResumePicker};
+            let catalog=Catalog::open(journal,owner).map_err(error)?;
+            let preview=catalog.external_launch_preview(&account,Path::new(exe),Path::new(workspace),mode)
+                .map_err(error)?;
+            println!("external_only=true executed=false authorization=unverified");
+            println!("executable_sha256={}",preview.sha256_hex());
+            println!("Review the official executable and workspace. No publisher, account, subscription or billing verification is implied.");
+            println!("Run manually in a separate trusted POSIX shell; do not run concurrently with the managed service. Clean environment may require native browser or desktop setup.");
+            println!("Verify login and billing in Claude Code; resume only conversations belonging to this account.");
+            println!("{}",preview.command());
         }
         ("lab-claude-profile-auth-report",[account,code])=>{
             let account=key(&owner,account)?;

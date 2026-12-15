@@ -73,3 +73,27 @@ fn actual_binary_discards_only_explicit_reviewed_stage(){
     assert_eq!(fs::read(&committed).unwrap(),before);
     assert!(success(&root,"lab-claude-profile-list",&[]).contains("account=first"));
 }
+
+#[test]
+fn actual_binary_external_preview_is_account_specific_and_never_executes(){
+    let d=private();let root=fs::canonicalize(d.path()).unwrap();
+    let external=private();let outside=fs::canonicalize(external.path()).unwrap();
+    let workspace=outside.join("workspace");fs::create_dir(&workspace).unwrap();
+    let exe=outside.join("claude fixture");
+    // This would fail if invoked as a program; preview must only hash it.
+    fs::write(&exe,b"not an executable program").unwrap();
+    fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+    success(&root,"init",&[]);success(&root,"bind-local-owner",&["fixture-owner"]);
+    for account in ["first","second"]{success(&root,"lab-claude-profile-create",&[account,"--confirm"]);}
+    let exe=exe.to_str().unwrap();let workspace=workspace.to_str().unwrap();
+    let first=success(&root,"lab-claude-profile-launch-preview",&["first",exe,workspace,"open","--confirm"]);
+    assert!(first.contains("executed=false"));assert!(first.contains("claude-profile-homes/first/config"));
+    assert!(!first.contains("claude-profile-homes/second/config"));assert!(!first.contains(" --resume"));
+    let second=success(&root,"lab-claude-profile-launch-preview",&["second",exe,workspace,"resume","--confirm"]);
+    assert!(second.contains("claude-profile-homes/second/config"));assert!(second.contains(" --resume)"));
+    assert!(!second.contains("claude-profile-homes/first/config"));
+    refused(&root,"lab-claude-profile-launch-preview",&["second",exe,workspace,"--print","--confirm"]);
+    refused(&root,"lab-claude-profile-launch-preview",&["missing",exe,workspace,"open","--confirm"]);
+    let foreign=root.join("claude-profile-homes/first");
+    refused(&root,"lab-claude-profile-launch-preview",&["second",exe,foreign.to_str().unwrap(),"open","--confirm"]);
+}

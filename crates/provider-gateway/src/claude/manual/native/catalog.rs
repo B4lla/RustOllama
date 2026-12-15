@@ -329,6 +329,24 @@ impl Catalog{
         self.check_private_profile(key)?;
         Ok(result)
     }
+    /// Construct a human-only external CLI preview for one registered
+    /// profile. No spawn, authorization, managed session or login effect.
+    #[cfg(target_os="linux")]
+    pub fn external_launch_preview(&self,key:&AccountKey,executable:&Path,workspace:&Path,
+        mode:super::external::Mode)->Result<super::external::Preview,Error>{
+        let paths=self.external_paths(key)?;
+        let executable=canonical(executable,true)?;
+        let workspace=canonical(workspace,false)?;
+        if overlap(self.journal.root(),&workspace)||within(&executable,self.journal.root())||
+            within(&executable,&workspace)||
+            self.profiles.values.iter().any(|p|overlap(&p.home,&workspace)||within(&executable,&p.home))||
+            self.retired_homes.iter().any(|home|overlap(home,&workspace)||within(&executable,home)){
+            return Err(Error::Path);
+        }
+        let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
+        self.check_private_profile(key)?;
+        Ok(preview)
+    }
     /// A report supplied by a human is diagnostic, not trusted evidence.
     /// No account authentication, session admission or credential import.
     pub fn inspect_auth_report(&self,key:&AccountKey,raw:&[u8],exit_code:i32)
