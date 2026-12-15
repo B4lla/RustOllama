@@ -230,6 +230,19 @@ impl<'a> HostedRuntime<'a> {
         nonce: [u8; 32],
         clock: impl FnMut() -> u64,
     ) -> Result<(), HostError> {
+        self.enter_maintenance_inner(db,maintenance_run,run,decoder,nonce,None,clock).await
+    }
+    /// Product proposal for a fresh local ID, not yet persisted as a run.
+    pub async fn enter_deferred_maintenance<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,maintenance_run:RunId,correlation:ai_domain::CorrelationId,
+        run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,nonce:[u8;32],clock:impl FnMut()->u64,
+    )->Result<(),HostError>{
+        self.enter_maintenance_inner(db,maintenance_run,run,decoder,nonce,Some(correlation),clock).await
+    }
+    async fn enter_maintenance_inner<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,maintenance_run:RunId,run:&mut ActiveRun<'_,A,S>,
+        decoder:&Decoder,nonce:[u8;32],deferred:Option<ai_domain::CorrelationId>,clock:impl FnMut()->u64,
+    )->Result<(),HostError>{
         if self.closed
             || self.reconcile
             || !self.published_terminal
@@ -242,18 +255,33 @@ impl<'a> HostedRuntime<'a> {
             return Err(Error::Binding.into());
         }
         let seed = next_revision(self.controller.high_water())?;
-        let next = maintenance::Endpoint::prepare(
-            db,
-            &self.expected,
-            maintenance_run,
-            run,
-            decoder,
-            nonce,
-            seed,
-            clock,
+        let next = maintenance::Endpoint::prepare_inner(
+            db,&self.expected,maintenance_run,run,decoder,nonce,seed,deferred,clock,
         )
         .await?;
         self.controller = Controller::Maintenance(next);
+        Ok(())
+    }
+    /// Restore the retained predecessor without writing a cancellation
+    /// event for a proposal that was never admitted. The native process
+    /// stays parked; no automatic successor or message is sent.
+    pub async fn discard_deferred_maintenance<A:Authority,S:AnchorStore>(
+        &mut self,db:&Instance,run:&mut ActiveRun<'_,A,S>,decoder:&Decoder,
+        mut clock:impl FnMut()->u64,
+    )->Result<(),HostError>{
+        if self.closed||self.reconcile||!self.published_terminal||self.mode()!=Mode::Maintenance
+            ||self.worker!=Some(run.worker())||self.history.as_ref().is_some_and(|h|!h.same_instance(db)){
+            return Err(Error::Binding.into());
+        }
+        let now=clock();
+        let initial=run.review_retained_route(now,decoder).map_err(Error::from)?;
+        self.maintenance().ok_or(Error::Binding)?.verify_discard(db,run,decoder,now).await?;
+        let at=clock();
+        if at<now||run.review_retained_route(at,decoder).map_err(Error::from)?!=initial{
+            self.seal();return Err(Error::Binding.into());
+        }
+        let seed=next_revision(self.controller.high_water())?;
+        self.controller=Controller::Active(controls::Endpoint::new_seeded(self.expected.clone(),at,seed)?);
         Ok(())
     }
     #[cfg(feature = "codex-attachment-service")]
@@ -918,7 +946,7 @@ impl<'a> HostedRuntime<'a> {
         let seed=next_revision(self.controller.high_water())?;
         let history=self.history.take();
         self.seal();
-        if post_compaction{
+        if post_compaction||db.provider_compaction_receipt(uid,&self.expected.session,&self.expected.run).await.map_err(Error::from)?.is_some(){
             db.create_post_compaction_codex_model_run(uid,&scope,&self.expected.run,initial.native.as_str(),
                 initial.mapping.checkpoint,initial.retention.segment.generation,&next_run,correlation,
                 &self.expected.account,self.expected.capability_revision,self.expected.capability_hash,
@@ -980,6 +1008,10 @@ impl<'a> HostedRuntime<'a> {
             ->Result<(pg::lifecycle::process::reuse::Review,pg::compaction::Live,pg::compaction::Review),pg::lifecycle::process::Error>,
     )->Result<Option<CompactResult>,HostError>{
         if let Err(e)=gate().await{self.seal();return Err(e);}
+        if self.maintenance().is_some_and(|e|e.expired_deferred(clock())){
+            self.discard_deferred_maintenance(db,run,decoder,&mut clock).await?;
+            return Ok(None);
+        }
         self.observe_maintenance(db,run,decoder,&mut clock).await?;
         let Some(intent)=self.maintenance().and_then(|e|e.pending().cloned()) else{return Ok(None);};
         let now=clock();
@@ -1011,9 +1043,22 @@ impl<'a> HostedRuntime<'a> {
         if self.maintenance().and_then(|e|e.pending())!=Some(&intent){return Ok(None);}
         let (_,fresh)=self.maintenance().ok_or(Error::Binding)?.local_review(&intent,clock())?;
         if fresh!=digest{self.seal();return Err(Error::Binding.into());}
+        // Only now may an independently reviewed deferred proposal create
+        // its canonical run. From this point any error is reconciliation,
+        // never another attempt at admission or provider dispatch.
+        let admitted=self.maintenance().ok_or(Error::Binding)?
+            .admit_deferred(db,&intent,run,decoder,&mut clock).await;
+        let sequence=match admitted{
+            Ok(Some(sequence))=>sequence,
+            Ok(None)=>expected_sequence,
+            Err(e)=>{self.seal();return Err(e.into());}
+        };
+        if let Err(e)=gate().await{self.seal();return Err(e);}
         let mut approval=MaintenanceApproval(Some(intent.clone()));
-        self.complete_maintenance(db,&intent,&mut approval,run,compact_gate,access,resume,
-            decoder,expected_sequence,timeout_ms,clock,review).await.map(Some)
+        let result=self.complete_maintenance(db,&intent,&mut approval,run,compact_gate,access,resume,
+            decoder,sequence,timeout_ms,clock,review).await;
+        if result.is_err(){self.seal();}
+        result.map(Some)
     }
     /// Execute the retained maintenance intent and publish its distinct
     /// canonical terminal. No fake chat turn or token receipt is written.
