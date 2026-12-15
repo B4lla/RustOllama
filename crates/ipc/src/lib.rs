@@ -5,6 +5,7 @@ pub mod delegation;
 pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod claude_runtime;
 pub mod product_credentials;
 pub mod history;
 pub mod provider_runtime;
