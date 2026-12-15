@@ -2,7 +2,7 @@
 //! Owns the entire process lifecycle; no detached task, arbitrary JSON-RPC,
 //! account fallback, raw credentials or fabricated completion. External
 //! authority supplies reviewed OS/configuration, registry and history facts.
-use super::{self as process, admission, bootstrap, managed, retirement, LaunchReview, Prepared};
+use super::{self as process, admission, bootstrap, managed, retirement, session_monitor, LaunchReview, Prepared};
 use crate::{AccountSnapshot, Negotiated, codex::{self, profile_journal::{AnchorStore, Journal, SelectionReview},
     wire_v2::{self, journal_host, threads, startup}},
     credential_broker::{self, host::{Clock, codex_supervisor::CodexWork}, native_adapter},
@@ -191,8 +191,9 @@ async fn wait_pending<A: journal_host::Authority, S: AnchorStore>(
 async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAuthority, S: AnchorStore>(
     active: &mut managed::ActiveRun<'_, A, S>, host: &mut impl Host,
     decoder: &mut wire_v2::Decoder, clock: &impl Clock, connection: &codex::ConnectionId,
-    resumed: bool, text: &str, timeout: u64,
+    resumed: bool, text: &str, timeout: u64, physical: &mut session_monitor::Driver,
 ) -> Result<Report, Error> {
+    physical.check(clock.now_ms()?)?;
     let plan = host.thread_plan(active.lease(), active.segment(), connection, clock.now_ms()?)?;
     let auto = matches!(&plan.mode, ThreadMode::Auto { .. });
     match plan.mode {
@@ -225,9 +226,11 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
         if !active.history_ready() { return Err(Error::Review); }
     }
 
+    physical.check(clock.now_ms()?)?;
     if auto { active.send_text_auto(text, decoder, timeout, || stamp(clock)).await?; }
     else { active.send_text(text, decoder, timeout, || stamp(clock)).await?; }
     loop {
+        physical.check(clock.now_ms()?)?;
         if active.authentication_fault().is_some() { return Err(Error::Review); }
         if let Some(challenge) = active.approval().cloned() {
             let now = clock.now_ms()?;
@@ -252,6 +255,7 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                 let responses = active.take_chat_messages()?;
                 active.park(clock.now_ms()?, completion.observation, completion.checkpoint, decoder)?;
                 let segment = active.segment().clone();
+                physical.closing(clock.now_ms()?)?;
                 let close = active.close_retained(|| stamp(clock)).await?;
                 close.publication.map_err(|_| Error::Recovery)?;
                 return Ok(Report { segment, outcome, tokens, usage, responses });
@@ -267,8 +271,8 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
 /// Receive the real broker-owned work item and drive its exact OS child
 /// through startup, conversation, turn, checkpoint and verified retirement.
 /// Every error leaves the broker hold for explicit reconciliation; no retry.
-pub async fn execute<A, S, H>(
-    work: CodexWork, request: Request, pool: &mut Pool, book: &mut Book,
+pub(crate) async fn execute<A, S, H>(
+    work: CodexWork, request: Request, mut physical: session_monitor::Driver, pool: &mut Pool, book: &mut Book,
     journal: &mut Journal, store: &mut S, authority: &mut A, host: &mut H,
     startup_decoder: &mut startup::Decoder, decoder: &mut wire_v2::Decoder, clock: &impl Clock,
 ) -> Result<Report, Error>
@@ -288,6 +292,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         clock.now_ms()?, request.segment, request.selection, request.access, request.negotiated,
         request.resume, permit)?;
     let mut launch = host.prepare_launch(reservation.start(), clock.now_ms()?)?;
+    physical.launching(publisher.session(),launch.containment.witness()?,clock.now_ms()?)?;
     #[cfg(target_os = "linux")]
     let mut physical_profile = {
         if request.linux_startup.schema != launch.bootstrap.schema { return Err(Error::Review); }
@@ -314,6 +319,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         launch.observation, request.timeout_ms, || stamp(clock)).await;
     let boot = boot.and_then(|value| {
         physical_profile.check_live(stamp(clock)).map_err(admission::Failure::from)?;
+        physical.active(stamp(clock)).map_err(admission::Failure::from)?;
         Ok(value)
     });
     let (lease, session) = match boot {
@@ -337,7 +343,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
         .map_err(|rejected| Error::Managed(rejected.error))?;
     if request.capture_response { active.enable_chat_capture()?; }
     let report = match drive_active(&mut active, host, decoder, clock, &request.connection,
-        resumed, &text, request.timeout_ms).await {
+        resumed, &text, request.timeout_ms, &mut physical).await {
         Ok(report) => report,
         Err(error) => {
             let _ = active.stop(|| stamp(clock), |s, d, n| host.review_exit(s, d, n)).await;
@@ -346,6 +352,7 @@ where A: admission::Authority + journal_host::Authority + retirement::RetainedEx
     };
     if active.status() != managed::OwnerStatus::Closed { return Err(Error::Recovery); }
     physical_profile.check_closed(clock.now_ms()?)?;
+    physical.closed(clock.now_ms()?)?;
     let terminal = native_adapter::Terminal {
         outcome: clean_outcome(report.outcome)?, session: publisher.session(),
         request_sha256: publisher.request_digest(), tokens: Some(report.tokens),

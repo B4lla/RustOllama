@@ -287,7 +287,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
                     // Recheck the host after observing the terminal, before
                     // storing it for finish. A late terminal cannot undo a fence.
                     let (live, host) = tokio::time::timeout(
-                        Duration::from_secs(1), observer.observe(),
+                        Duration::from_secs(1), observer.observe_terminal(),
                     ).await.map_err(|_| Error::Recovery)??;
                     self.collection_failed = false;
                     self.review_native_checkpoint(clock, &live, &host).await?;
@@ -400,6 +400,8 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
 trait NativeObservation {
     fn observe(&mut self) -> impl std::future::Future<
         Output = Result<(Live, native_adapter::HostObservation), Error>> + '_;
+    fn observe_terminal(&mut self) -> impl std::future::Future<
+        Output = Result<(Live,native_adapter::HostObservation),Error>> + '_ { self.observe() }
 }
 struct ClosureObserver<'a, F>(&'a mut F);
 impl<F, Fut> NativeObservation for ClosureObserver<'_, F>
@@ -416,5 +418,8 @@ struct DriverObserver<'a, O>(&'a mut O);
 impl<O: super::codex_runner::Observer> NativeObservation for DriverObserver<'_, O> {
     async fn observe(&mut self) -> Result<(Live, native_adapter::HostObservation), Error> {
         self.0.observe().await
+    }
+    async fn observe_terminal(&mut self)->Result<(Live,native_adapter::HostObservation),Error>{
+        self.0.observe_terminal().await
     }
 }

@@ -6,7 +6,7 @@ use super::{Clock, Error as BrokerError, RegisteredRun, Service, OsStore,
 use crate::{codex::{account_registry::Registry, anchor_store::Protection,
     profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
     credential_broker::{Access, Hash, Live, Operation, native_adapter, remote_result},
-    lifecycle::{Pool, sessions::Book, process::{admission, retirement, turn_driver}}};
+    lifecycle::{Pool, sessions::Book, process::{admission, retirement, turn_driver, session_monitor}}};
 use ai_domain::EvidenceId;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -62,6 +62,34 @@ fn check(intent: &Intent) -> Result<(), Error> {
 pub trait Observer {
     fn observe(&mut self) -> impl std::future::Future<
         Output = Result<(Live, native_adapter::HostObservation), BrokerError>> + '_;
+    fn observe_terminal(&mut self) -> impl std::future::Future<
+        Output = Result<(Live,native_adapter::HostObservation),BrokerError>> + '_ {
+        self.observe()
+    }
+}
+/// Concrete wrapper joins physical lifecycle facts to independently
+/// refreshed policy/peer/credential evidence. It never renews timestamps
+/// itself and cannot promote a reserved profile to an authenticated child.
+struct Monitored<'a,O,C>{
+    inner:&'a mut O, clock:&'a C, monitor:session_monitor::Monitor,
+    access:Access, session:Hash, request:Hash,
+}
+impl<O:Observer,C:Clock> Monitored<'_,O,C>{
+    async fn review(&mut self,terminal:bool)->Result<(Live,native_adapter::HostObservation),BrokerError>{
+        self.monitor.review(self.session,self.clock.now_ms()?,terminal).map_err(|_|BrokerError::Recovery)?;
+        let (live,host)=if terminal{self.inner.observe_terminal().await?}else{self.inner.observe().await?};
+        if live.access!=self.access||host.session!=self.session||host.request_sha256!=self.request
+            ||host.account!=self.access.credential.account||host.credential_locator!=self.access.credential.id
+            ||host.credential_generation!=self.access.credential.generation||host.policy_revision!=self.access.policy_revision{
+            return Err(BrokerError::Recovery);
+        }
+        self.monitor.review(self.session,self.clock.now_ms()?,terminal).map_err(|_|BrokerError::Recovery)?;
+        Ok((live,host))
+    }
+}
+impl<O:Observer,C:Clock> Observer for Monitored<'_,O,C>{
+    async fn observe(&mut self)->Result<(Live,native_adapter::HostObservation),BrokerError>{self.review(false).await}
+    async fn observe_terminal(&mut self)->Result<(Live,native_adapter::HostObservation),BrokerError>{self.review(true).await}
 }
 /// A single authenticated foreground call. The registered collector and
 /// real process driver run concurrently without spawning/detaching either.
@@ -79,6 +107,13 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
 {
     check(&intent)?;
     let account = intent.request.selection.snapshot.key.clone();
+    let now=clock.now_ms()?;
+    let deadline=intent.access.job.deadline_ms.min(intent.host.valid_until_ms)
+        .min(intent.live.valid_until_ms).min(intent.request.selection.expires_ms)
+        .min(intent.request.negotiated.valid_until_ms);
+    let (physical,monitor)=session_monitor::pair(intent.host.session,now,deadline,30_000).map_err(Error::Registry)?;
+    let mut observer=Monitored{inner:observer,clock,monitor,access:intent.access.clone(),
+        session:intent.host.session,request:intent.host.request_sha256};
     registry.review_selection(journal, store, &intent.request.selection, clock.now_ms()?)
         .map_err(Error::Registry)?;
     let grant = service.lock().await.issue_codex_turn(journal, store, clock,
@@ -100,9 +135,9 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     };
     let work = receiver.await.map_err(|_| BrokerError::Recovery)?;
     let (driven, collected) = tokio::join!(
-        turn_driver::execute(work, intent.request, pool, book, journal, store, authority,
+        turn_driver::execute(work, intent.request, physical, pool, book, journal, store, authority,
             host, startup_decoder, decoder, clock),
-        registered.collect_native_observed(clock, observer),
+        registered.collect_native_observed(clock, &mut observer),
     );
     // Do not publish a terminal if the independent registry has changed
     // or failed while the process was active. Its physical owner is now
@@ -113,7 +148,7 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
         if !registry.review_ready(journal, store, &account).map_err(Error::Registry)? {
             return Err(Error::Review);
         }
-        let (live, proof) = tokio::time::timeout(std::time::Duration::from_secs(1), observer.observe())
+        let (live, proof) = tokio::time::timeout(std::time::Duration::from_secs(1), observer.observe_terminal())
             .await.map_err(|_| BrokerError::Recovery)??;
         Ok::<_, Error>((report, live, proof))
     }.await;
