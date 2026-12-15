@@ -702,12 +702,31 @@ impl SharedProductCredentials{
     /// No official login flow is implemented here; CLI exit is not proof.
     pub async fn register_idle_claude<A:authorization::Authority>(
         &self,account:&str,session:&SessionId,scope:&ai_provider_gateway::Scope,
-        authority:A,terminal:&mut Terminal,mut native_clock:impl FnMut()->u64,
+        authority:A,terminal:&mut Terminal,native_clock:impl FnMut()->u64,
+    )->Result<ProviderAccountKey,IdleAccountFailure>{
+        self.register_reviewed_claude(account,session,scope,authority,terminal,native_clock,false,false).await
+    }
+    /// Register/reconcile an independently verified native profile while
+    /// the original F18 owner stays suspended. This cannot launch a model
+    /// and never promotes a CLI diagnostic into identity evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_suspended_claude<A:authorization::Authority>(
+        &mut self,account:&str,session:&SessionId,scope:&ai_provider_gateway::Scope,
+        authority:A,terminal:&mut Terminal,native_clock:impl FnMut()->u64,reconcile:bool,
+    )->Result<ProviderAccountKey,IdleAccountFailure>{
+        self.external_idle().await.map_err(|_|IdleAccountFailure::review())?;
+        self.register_reviewed_claude(account,session,scope,authority,terminal,native_clock,true,reconcile).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn register_reviewed_claude<A:authorization::Authority>(
+        &self,account:&str,session:&SessionId,scope:&ai_provider_gateway::Scope,
+        authority:A,terminal:&mut Terminal,mut native_clock:impl FnMut()->u64,suspended:bool,reconcile:bool,
     )->Result<ProviderAccountKey,IdleAccountFailure>{
         use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
         use ai_provider_gateway::claude::manual::{journal::Journal,native::catalog::Catalog};
         use crate::claude_accounts as accounts;
         let denied=IdleAccountFailure::review;
+        if reconcile&&!suspended{return Err(denied());}
         let uid=ai_ipc::linux::local_uid().map_err(|_|denied())?;
         let owner=self.instance.local_owner_id(uid).await.map_err(|e|
             IdleAccountFailure::new(accounts::Error::Persistence(e)))?.ok_or_else(denied)?;
@@ -719,8 +738,9 @@ impl SharedProductCredentials{
             IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
         let mut selection=catalog.select(&key,scope,authority,||Ok(native_clock())).map_err(|e|
             IdleAccountFailure::new(accounts::Error::Catalog(e)))?;
-        let description=format!("Register independently reviewed Claude account {} for local conversation {} / session {}.",
-            account.escape_default(),scope.conversation.as_str().escape_default(),session.as_str().escape_default());
+        let action=if reconcile{"Reconcile existing native registration for"}else{"Register independently reviewed"};
+        let description=format!("{} Claude account {} for local conversation {} / session {}. Broker suspended: {}. This is not a launch or provider login.",
+            action,account.escape_default(),scope.conversation.as_str().escape_default(),session.as_str().escape_default(),suspended);
         if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await.map_err(|_|denied())?{
             return Err(denied());
         }
@@ -729,8 +749,21 @@ impl SharedProductCredentials{
             error:accounts::Error::Review,product_fault:Some(e),suspension_fault:None})?;
         let mut broker=tokio::time::timeout(std::time::Duration::from_millis(250),self.credentials.lock())
             .await.map_err(|_|denied())?;
-        let result=accounts::register(&self.instance,uid,session,&mut *broker,&mut selection,true,native_clock).await;
+        if suspended&&(std::sync::Arc::strong_count(&self.credentials)!=1||broker.available()||broker.dispatch_held()){
+            return Err(denied());
+        }
+        let result=if suspended{
+            accounts::register_suspended(&self.instance,uid,session,&mut *broker,&mut selection,true,native_clock,reconcile).await
+        }else{
+            accounts::register(&self.instance,uid,session,&mut *broker,&mut selection,true,native_clock).await
+        };
+        let maintained=broker.maintain_once(&super::SystemClock,0).await;
+        let wrong_state=broker.available()==suspended||broker.dispatch_held();
         drop(broker);
+        let result=match(result,maintained,wrong_state){
+            (Ok(_),Err(_),_)|(Ok(_),_,true)=>Err(accounts::Error::ReconciliationRequired),
+            (result,_,_)=>result,
+        };
         match result{
             Ok(key)=>Ok(key),
             Err(error)=>{

@@ -81,12 +81,14 @@ async fn broker_check<B: OsStore>(
     account: &AccountKey,
     now: u64,
 ) -> Result<(), Error> {
-    let inventory = broker.account_inventory(now, account, 0).await?;
-    if &inventory.account != account
-        || inventory.revoked
-        || !inventory.available
-        || broker.dispatch_held()
-    {
+    broker_registration_check(broker,account,now,true).await
+}
+/// Registration can inspect a suspended broker; it never grants dispatch.
+async fn broker_registration_check<B:OsStore>(
+    broker:&mut host::Service<B>,account:&AccountKey,now:u64,available:bool,
+)->Result<(),Error>{
+    let inventory=broker.account_inventory(now,account,0).await?;
+    if &inventory.account!=account||inventory.revoked||inventory.available!=available||broker.dispatch_held(){
         return Err(Error::Review);
     }
     Ok(())
@@ -351,53 +353,80 @@ pub async fn inspect(
 /// The exact generation is stored as an opaque correlation reference, not
 /// a native credential. A reused or revoked account ID is never recycled.
 pub async fn register<A: Authority, B: OsStore>(
-    db: &Instance,
-    uid: u32,
-    session: &SessionId,
-    broker: &mut host::Service<B>,
-    selection: &mut Selection<A>,
-    confirmed: bool,
-    mut clock: impl FnMut() -> u64,
-) -> Result<ProviderAccountKey, Error> {
-    if !confirmed {
-        return Err(Error::Review);
+    db:&Instance,uid:u32,session:&SessionId,broker:&mut host::Service<B>,
+    selection:&mut Selection<A>,confirmed:bool,clock:impl FnMut()->u64,
+)->Result<ProviderAccountKey,Error>{
+    register_reviewed(db,uid,session,broker,selection,confirmed,clock,RegistrationMode::Available).await
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RegistrationMode{Available,Suspended,RecoverSuspended}
+impl RegistrationMode{
+    fn available(self)->bool{self==Self::Available}
+    fn recovery(self)->bool{self==Self::RecoverSuspended}
+    fn allows_existing(self,exists:bool)->bool{exists==self.recovery()}
+}
+/// A suspended registration does not enable the broker, and recovery
+/// reads back only an existing exact native proof, without writing F01.
+pub(crate) async fn register_suspended<A:Authority,B:OsStore>(
+    db:&Instance,uid:u32,session:&SessionId,broker:&mut host::Service<B>,
+    selection:&mut Selection<A>,confirmed:bool,clock:impl FnMut()->u64,reconcile:bool,
+)->Result<ProviderAccountKey,Error>{
+    let mode=if reconcile{RegistrationMode::RecoverSuspended}else{RegistrationMode::Suspended};
+    register_reviewed(db,uid,session,broker,selection,confirmed,clock,mode).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn register_reviewed<A:Authority,B:OsStore>(
+    db:&Instance,uid:u32,session:&SessionId,broker:&mut host::Service<B>,
+    selection:&mut Selection<A>,confirmed:bool,mut clock:impl FnMut()->u64,mode:RegistrationMode,
+)->Result<ProviderAccountKey,Error>{
+    if !confirmed{return Err(Error::Review);}
+    scoped(db,uid,session,selection.scope()).await?;
+    if !db.unused_provider_session(uid,session).await?{return Err(Error::Review);}
+    selection.revalidate(||Ok(clock()))?;
+    let before=storage_now()?;
+    broker_registration_check(broker,selection.account(),before,mode.available()).await?;
+    let expected=key(selection.account());
+    let saved=db.provider_account(uid,&expected).await?;
+    if !mode.allows_existing(saved.is_some()){return Err(Error::Review);}
+    let proof=selection.observation_pin().native_account_proof().map_err(|_|Error::Review)?;
+    if let Some(saved)=saved.as_ref(){
+        if saved.provider!=ProviderKind::Claude||saved.billing!=BillingKind::Subscription||
+            saved.revoked_ms.is_some()||saved.bound_ms>before||
+            !db.is_latest_provider_epoch(uid,&expected).await?||
+            db.match_native_provider_account(uid,&expected,ProviderKind::Claude,proof).await?.as_ref()!=Some(saved){
+            return Err(Error::Review);
+        }
     }
-    scoped(db, uid, session, selection.scope()).await?;
-    selection.revalidate(|| Ok(clock()))?;
-    let before = storage_now()?;
-    broker_check(broker, selection.account(), before).await?;
-    selection.revalidate(|| Ok(clock()))?;
-    let now = storage_after(before, storage_now()?)?;
-    let proof = selection
-        .observation_pin()
-        .native_account_proof()
-        .map_err(|_| Error::Review)?;
-    let account = db
-        .record_native_provider_account(
-            uid,
-            selection.account().account.as_str(),
-            ProviderKind::Claude,
-            0,
-            proof,
-            now,
-        )
+    // Check both domains again before publication. No provider session
+    // can be attached by a metadata write.
+    scoped(db,uid,session,selection.scope()).await?;
+    if !db.unused_provider_session(uid,session).await?||
+        db.provider_account(uid,&expected).await?!=saved{return Err(Error::Review);}
+    selection.revalidate(||Ok(clock()))?;
+    let now=storage_after(before,storage_now()?)?;
+    broker_registration_check(broker,selection.account(),now,mode.available()).await?;
+    selection.revalidate(||Ok(clock()))?;
+    let account=if mode.recovery(){expected.clone()}else{
+        db.record_native_provider_account(uid,selection.account().account.as_str(),
+            ProviderKind::Claude,0,proof,now).await.map_err(|_|Error::ReconciliationRequired)?
+    };
+    let readback=db.match_native_provider_account(uid,&account,ProviderKind::Claude,proof)
         .await.map_err(|_|Error::ReconciliationRequired)?;
-    if account.epoch != 1
-        || db
-            .match_native_provider_account(uid, &account, ProviderKind::Claude, proof)
-            .await.map_err(|_|Error::ReconciliationRequired)?
-            .is_none_or(|s| s.revoked_ms.is_some() || s.bound_ms > now)
-    {
+    if account!=expected||readback.as_ref().is_none_or(|s|s.revoked_ms.is_some()||s.bound_ms>now)||
+        (mode.recovery()&&readback!=saved)||
+        !db.is_latest_provider_epoch(uid,&account).await.map_err(|_|Error::ReconciliationRequired)?{
         return Err(Error::ReconciliationRequired);
     }
-    if !db.is_latest_provider_epoch(uid, &account).await.map_err(|_|Error::ReconciliationRequired)?
-        || selection.revalidate(|| Ok(clock())).is_err() {
+    scoped(db,uid,session,selection.scope()).await.map_err(|_|Error::ReconciliationRequired)?;
+    if !db.unused_provider_session(uid,session).await.map_err(|_|Error::ReconciliationRequired)?{
         return Err(Error::ReconciliationRequired);
     }
-    let at = storage_after(now, storage_now().map_err(|_|Error::ReconciliationRequired)?)
-        .map_err(|_| Error::ReconciliationRequired)?;
-    broker_check(broker, selection.account(), at).await.map_err(|_| Error::ReconciliationRequired)?;
-    selection.revalidate(|| Ok(clock())).map_err(|_| Error::ReconciliationRequired)?;
+    selection.revalidate(||Ok(clock())).map_err(|_|Error::ReconciliationRequired)?;
+    let at=storage_after(now,storage_now().map_err(|_|Error::ReconciliationRequired)?)
+        .map_err(|_|Error::ReconciliationRequired)?;
+    broker_registration_check(broker,selection.account(),at,mode.available()).await
+        .map_err(|_|Error::ReconciliationRequired)?;
+    selection.revalidate(||Ok(clock())).map_err(|_|Error::ReconciliationRequired)?;
     Ok(account)
 }
 /// Canonical selection preserves the profile/journal lease and the same
@@ -741,6 +770,17 @@ mod tests {
         assert_eq!(storage_after(1_700_000_000_000,1_700_000_000_001).ok(),Some(1_700_000_000_001));
         assert!(storage_after(1_700_000_000_000,12).is_err());
         assert!(storage_after(100,99).is_err());
+    }
+    #[test]
+    fn registration_and_recovery_are_distinct_modes(){
+        assert!(RegistrationMode::Available.available());
+        assert!(!RegistrationMode::Suspended.available());
+        assert!(!RegistrationMode::RecoverSuspended.available());
+        assert!(RegistrationMode::Suspended.allows_existing(false));
+        assert!(!RegistrationMode::Suspended.allows_existing(true));
+        assert!(!RegistrationMode::Available.allows_existing(true));
+        assert!(RegistrationMode::RecoverSuspended.allows_existing(true));
+        assert!(!RegistrationMode::RecoverSuspended.allows_existing(false));
     }
     #[test]
     fn suspended_recovery_requires_existing_tombstone(){
