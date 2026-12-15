@@ -32,10 +32,7 @@ pub enum Mode {
 enum Controller<'a> {
     Active(controls::Endpoint),
     Maintenance(maintenance::Endpoint),
-    #[cfg(feature = "codex-attachment-service")]
-    Attachments(attachments::Endpoint<'a>),
     // Keep lifetime even in the feature-minimal build.
-    #[cfg(not(feature = "codex-attachment-service"))]
     Marker(std::marker::PhantomData<&'a ()>),
 }
 impl Controller<'_> {
@@ -43,9 +40,6 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.high_water(),
             Self::Maintenance(e) => e.high_water(),
-            #[cfg(feature = "codex-attachment-service")]
-            Self::Attachments(e) => e.high_water(),
-            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => u64::MAX,
         }
     }
@@ -53,9 +47,6 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.pending().is_some(),
             Self::Maintenance(e) => e.pending().is_some(),
-            #[cfg(feature = "codex-attachment-service")]
-            Self::Attachments(e) => e.pending().is_some(),
-            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => true,
         }
     }
@@ -63,9 +54,6 @@ impl Controller<'_> {
         match self {
             Self::Active(e) => e.dispatch(uid, r, now),
             Self::Maintenance(e) => e.dispatch(uid, r, now),
-            #[cfg(feature = "codex-attachment-service")]
-            Self::Attachments(e) => e.dispatch(uid, r, now),
-            #[cfg(not(feature = "codex-attachment-service"))]
             Self::Marker(_) => wire::Reply {
                 version: wire::VERSION,
                 sequence: r.sequence,
@@ -161,9 +149,6 @@ impl<'a> HostedRuntime<'a> {
         match &self.controller {
             Controller::Active(_) => Mode::Active,
             Controller::Maintenance(_) => Mode::Maintenance,
-            #[cfg(feature = "codex-attachment-service")]
-            Controller::Attachments(_) => Mode::Attachments,
-            #[cfg(not(feature = "codex-attachment-service"))]
             Controller::Marker(_) => Mode::Active,
         }
     }
@@ -185,17 +170,6 @@ impl<'a> HostedRuntime<'a> {
             return None;
         }
         if let Controller::Maintenance(e) = &mut self.controller {
-            Some(e)
-        } else {
-            None
-        }
-    }
-    #[cfg(feature = "codex-attachment-service")]
-    pub fn attachments(&mut self) -> Option<&mut attachments::Endpoint<'a>> {
-        if self.closed || self.reconcile {
-            return None;
-        }
-        if let Controller::Attachments(e) = &mut self.controller {
             Some(e)
         } else {
             None
@@ -236,27 +210,6 @@ impl<'a> HostedRuntime<'a> {
         self.controller = Controller::Maintenance(next);
         Ok(())
     }
-    #[cfg(feature = "codex-attachment-service")]
-    pub fn enter_attachments(
-        &mut self,
-        batch: ai_domain::JobId,
-        plan: attachments::SavedAttachments<'a>,
-        now: u64,
-    ) -> Result<(), HostError> {
-        if self.closed
-            || self.reconcile
-            || self.published_terminal
-            || self.mode() != Mode::Active
-            || self.controller.pending()
-            || plan.expected() != &self.expected
-        {
-            return Err(Error::Binding.into());
-        }
-        let seed = next_revision(self.controller.high_water())?;
-        self.controller =
-            Controller::Attachments(attachments::Endpoint::new(batch, plan, seed, now)?);
-        Ok(())
-    }
     /// Explicit local transition only, never automatic fallback after an
     /// attachment/compaction failure. An outstanding plan requires explicit
     /// discard. A fresh exact ActiveRun is revalidated before publication.
@@ -281,8 +234,6 @@ impl<'a> HostedRuntime<'a> {
         }
         let has_plan = match &self.controller {
             Controller::Maintenance(e) => e.has_plan(),
-            #[cfg(feature = "codex-attachment-service")]
-            Controller::Attachments(e) => e.has_plan(),
             _ => false,
         };
         if has_plan && !discard_confirmed {
