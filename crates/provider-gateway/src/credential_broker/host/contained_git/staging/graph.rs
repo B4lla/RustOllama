@@ -228,6 +228,7 @@ pub struct GraphAttestor<C> {
     verified: bool,
     failed: bool,
     probe_report: Option<Report>,
+    probe_pin: Option<crate::credential_broker::local_process::linux_tree::GroupIdentity>,
 }
 impl<C: CleanupAttestor> GraphAttestor<C> {
     pub fn new(review: Review, cleanup: C) -> Result<Self, Error> {
@@ -239,7 +240,7 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
             return Err(Error::Configuration);
         }
         Ok(Self { review: Some(review), cleanup, task: None, witness: None,
-            verified: false, failed: false, probe_report: None })
+            verified: false, failed: false, probe_report: None, probe_pin: None })
     }
 }
 impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
@@ -269,8 +270,12 @@ impl<C: CleanupAttestor> ReadAttestor for GraphAttestor<C> {
                 }
                 review.tree.args = vec![review.git.into_os_string(),
                     hex(review.git_digest).into(), witness.object().as_str().into()];
-                let task = ContainedTask::spawn(&witness.identity().grant, review.tree,
-                    completed.control.fork()).map_err(|_| Error::Recovery)?;
+                if !self.cleanup.allows_plain_launch() && self.probe_pin.is_none(){
+                    self.failed=true;
+                    return Err(Error::Recovery);
+                }
+                let task = ContainedTask::spawn_pinned(&witness.identity().grant, review.tree,
+                    completed.control.fork(),self.probe_pin.as_ref()).map_err(|_| Error::Recovery)?;
                 self.witness = Some(witness.clone());
                 self.task = Some(task);
             }
@@ -320,9 +325,28 @@ impl<C: CleanupAttestor> GraphAttestor<C> {
     }
     pub(super) fn cleanup_mut(&mut self) -> &mut C { &mut self.cleanup }
     pub(super) fn cleanup_ref(&self) -> &C { &self.cleanup }
-    pub(super) fn probe_group(&self) -> Result<&Path, Error> {
-        let review = self.review.as_ref().ok_or(Error::Configuration)?;
+    /// Verify the actual installed gate and probe binary, and correlate
+    /// the offline Git executable to the main reviewed executable.
+    /// Must happen before vault Use, not after fetching a repository.
+    pub(super) fn preflight_probe(&self,execution:&TreeReview)->Result<&Path,Error>{
+        let review=self.review.as_ref().ok_or(Error::Configuration)?;
+        if review.tree.cwd!=execution.cwd || review.git!=execution.program
+            || review.git_digest!=execution.program_digest {
+            return Err(Error::Configuration);
+        }
+        review.tree.validate().map_err(|_|Error::Configuration)?;
         Ok(&review.tree.group)
+    }
+
+    pub(super) fn bind_probe_pin(&mut self,
+        identity:crate::credential_broker::local_process::linux_tree::GroupIdentity,
+    )->Result<(),Error>{
+        let review=self.review.as_ref().ok_or(Error::Configuration)?;
+        if self.probe_pin.is_some() || self.task.is_some() || identity.path()!=review.tree.group{
+            return Err(Error::Recovery);
+        }
+        self.probe_pin=Some(identity);
+        Ok(())
     }
 }
 

@@ -168,3 +168,12 @@ Lease::prepare_https comparte la validación del review y comprueba el directori
 ### Conexión F01 del aprovisionamiento HTTPS — 2026-12-15
 
 Sincronizados cinco blobs exactos de F18 hasta ecdb848; el nuevo commit F01 69882e0 de sesiones/persistencia permanece intacto. RemoteRuntime::start_git_https recibe SupervisorReview y Boundary locales, no un supervisor premontado: comprueba grant/Access/repositorio exactos, gate autenticado, slot no ocupado, construye from_https_review y revalida el reloj de sesión antes de canjear. Reutiliza la misma custodia y la misma ruta registrada; ningún listener ni bypass del vault. Falta productor físico independiente del review y Boundary, incluido aislamiento real de red/UID/mount; no se afirma que el servicio esté activado. No se ejecutan pruebas, compilaciones ni validadores.
+
+
+### Cgroups originales vinculados al lanzamiento HTTPS — 2026-12-15
+
+EmptyGroupWitness conserva descriptor de cgroup.kill (sin escribirlo) además de directorio/events/procs; preflight confirma disponibilidad real de limpieza y grupos originales vacíos. GroupIdentity se obtiene sólo de descriptores fijados, incluyendo dev/ino de los cuatro objetos. CustodySlot::require_claimed devuelve identidades exactas de ejecución/probe; HTTPS las vincula antes de entregar el token. TreeTask::spawn_pinned compara el grupo realmente abierto con esas identidades y revalida vacío justo antes de spawn; GraphAttestor usa el pin original al lanzar el probe. Un cgroup/control sustituido se rechaza; no se adopta uno nuevo. retain_restart_custody verifica binarios gate/Git/probe por digest antes de redeem, y correlaciona el Git del probe con el de ejecución. Se rechazan binarios dentro de staging. Regresión de sustitución de control escrita, no ejecutada. Sigue siendo necesario un productor de aislamiento de UID/namespace/egress; ni cgroup vacío ni acceso a kill acreditan esa política. Sin compilaciones/pruebas/validadores.
+
+### Sincronización F01 del pin físico de grupos — 2026-12-15
+
+Cinco blobs de F18 (1437780) sincronizados sin modificar los cambios concurrentes F01 a866881 de sesiones, metadatos y smoke. El constructor y gate HTTPS ya conectados a F01 emplean ahora comprobación de ejecutables previa al canje, pin de directorio/control de ambos cgroups incluido cgroup.kill y comparación exacta al abrir cada grupo de ejecución/probe. Sin nuevas dependencias, sin activación de listener, sin afirmar aislamiento de red/UID ni ejecutar pruebas o compilaciones.

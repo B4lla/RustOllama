@@ -172,12 +172,12 @@ pub struct Review {
     pub non_secret_arguments_verified: bool,
 }
 impl Review {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if !self.dedicated || !self.migration_restricted || !self.immutable_paths_verified
             || !self.non_secret_arguments_verified || self.gate == self.program
             || !self.cwd.is_absolute() || fs::canonicalize(&self.cwd)? != self.cwd
             || !self.cwd.is_dir() || self.gate.starts_with(&self.cwd)
-            || !safe_args(&self.args)
+            || self.program.starts_with(&self.cwd) || !safe_args(&self.args)
         {
             return Err(invalid());
         }
@@ -187,14 +187,39 @@ impl Review {
     }
 }
 
-/// Read-only observation of the original dedicated cgroup. Retaining
-/// these handles across a service restart prevents silently adopting a
-/// replacement group. Does not kill, move processes, or confer ownership.
+/// The exact directory and control-file identities pinned by custody.
+/// Only constructed from open descriptors. This is not authorization
+/// to migrate processes or a proof of namespace/network isolation.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct GroupIdentity {
+    path: PathBuf,
+    directory: (u64,u64),
+    events: (u64,u64),
+    procs: (u64,u64),
+    kill: (u64,u64),
+}
+impl GroupIdentity {
+    fn from_handles(path:&Path,directory:&File,events:&File,procs:&File,kill:&File)
+        ->io::Result<Self>{
+        fn inode(file:&File)->io::Result<(u64,u64)>{
+            let meta=file.metadata()?;
+            Ok((meta.dev(),meta.ino()))
+        }
+        Ok(Self{path:path.to_owned(),directory:inode(directory)?,
+            events:inode(events)?,procs:inode(procs)?,kill:inode(kill)?})
+    }
+    pub(crate) fn path(&self)->&Path { &self.path }
+}
+
+/// Observation of the original dedicated cgroup. Retain all control
+/// descriptors, including a writable kill handle, without writing to
+/// it. No process is killed or moved during preflight/recovery checks.
 pub(crate) struct EmptyGroupWitness {
     path: PathBuf,
     directory: File,
     events: File,
     procs: File,
+    kill: File,
 }
 impl EmptyGroupWitness {
     pub(crate) fn pin(path: &Path) -> io::Result<Self> {
@@ -203,9 +228,13 @@ impl EmptyGroupWitness {
             directory: checked_group(path)?,
             events: checked_file(&path.join("cgroup.events"), false)?,
             procs: checked_file(&path.join("cgroup.procs"), false)?,
+            kill: checked_file(&path.join("cgroup.kill"), true)?,
         };
         witness.require_empty()?;
         Ok(witness)
+    }
+    pub(crate) fn identity(&self)->io::Result<GroupIdentity>{
+        GroupIdentity::from_handles(&self.path,&self.directory,&self.events,&self.procs,&self.kill)
     }
     pub(crate) fn distinct(&self, other: &Self) -> io::Result<bool> {
         let a = self.directory.metadata()?;
@@ -218,13 +247,17 @@ impl EmptyGroupWitness {
         same(&self.path,&self.directory,true)?;
         same(&self.path.join("cgroup.events"),&self.events,false)?;
         same(&self.path.join("cgroup.procs"),&self.procs,false)?;
+        same(&self.path.join("cgroup.kill"),&self.kill,false)?;
         if population(&read(&mut self.events)?)? || !members(&read(&mut self.procs)?)?.is_empty() {
             return Err(invalid());
         }
         // Check the hierarchy twice, under the retained exclusive
         // host review. Empty alone does not prevent a later migration.
         if population(&read(&mut self.events)?)? { return Err(invalid()); }
-        same(&self.path,&self.directory,true)
+        same(&self.path,&self.directory,true)?;
+        same(&self.path.join("cgroup.events"),&self.events,false)?;
+        same(&self.path.join("cgroup.procs"),&self.procs,false)?;
+        same(&self.path.join("cgroup.kill"),&self.kill,false)
     }
 }
 
@@ -366,11 +399,25 @@ pub struct TreeTask {
     join: Option<JoinHandle<Report>>,
 }
 impl TreeTask {
-    pub fn spawn(grant: &Grant, review: Review, mut control: Control) -> Result<Self, SpawnError> {
+    pub fn spawn(grant: &Grant, review: Review, control: Control) -> Result<Self, SpawnError> {
+        Self::spawn_pinned(grant,review,control,None)
+    }
+
+    /// The HTTPS read path supplies an identity derived from its
+    /// retained original custody. Never adopt a replacement group or
+    /// control file between redeem and physical process launch.
+    pub(crate) fn spawn_pinned(grant:&Grant,review:Review,mut control:Control,
+        expected:Option<&GroupIdentity>)->Result<Self,SpawnError>{
+
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| SpawnError::Configuration)?;
         if control.stop_requested() { return Err(SpawnError::Stopped); }
         review.validate().map_err(|_| SpawnError::Configuration)?;
         let mut group = Group::open(&review.group).map_err(|_| SpawnError::Configuration)?;
+        if let Some(expected)=expected {
+            let actual=GroupIdentity::from_handles(&group.path,&group.directory,
+                &group.events,&group.procs,&group.kill).map_err(|_|SpawnError::Configuration)?;
+            if &actual!=expected {return Err(SpawnError::Configuration);}
+        }
         let meta = group.directory.metadata().map_err(|_| SpawnError::Configuration)?;
         let mut hash = Sha256::new();
         hash.update(b"rustollama.credential.linux-tree.v1");
@@ -387,6 +434,9 @@ impl TreeTask {
             .args(&review.args).current_dir(&review.cwd).env_clear()
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         if control.stop_requested() { return Err(SpawnError::Stopped); }
+        if !group.empty().map_err(|_|SpawnError::Configuration)?{
+            return Err(SpawnError::Configuration);
+        }
         // Arm before spawn: the helper can self-attach before spawn returns.
         // The reviewed group is dedicated and initially empty.
         group.armed = true;
@@ -495,6 +545,21 @@ fn release_matches(frame: &[u8;40], handle: Hash) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_identity_distinguishes_replaced_control_file()->io::Result<()>{
+        // Pure inode correlation regression, no cgroup operations.
+        let dir=tempfile::tempdir()?;
+        let root=File::open(dir.path())?;
+        let events=tempfile::tempfile()?;
+        let procs=tempfile::tempfile()?;
+        let kill=tempfile::tempfile()?;
+        let replacement=tempfile::tempfile()?;
+        let a=GroupIdentity::from_handles(dir.path(),&root,&events,&procs,&kill)?;
+        let b=GroupIdentity::from_handles(dir.path(),&root,&events,&procs,&replacement)?;
+        assert!(a!=b);
+        assert!(a==GroupIdentity::from_handles(dir.path(),&root,&events,&procs,&kill)?);
+        Ok(())
+    }
     #[test]
     fn exact_release_and_population() {
         let mut frame = [0;40];

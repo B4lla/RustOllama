@@ -245,9 +245,14 @@ impl<B: BoundaryObserver> VaultGitSupervisor
             .map_err(|_| LaunchError::Unavailable)?;
         let inventory=super::restart::capture(&self.verifier.attestor.cleanup_ref().lease)
             .map_err(|_|LaunchError::Unavailable)?;
-        self.restart_slot.as_ref().ok_or(LaunchError::Unavailable)?
+        let (execution,probe)=self.restart_slot.as_ref().ok_or(LaunchError::Unavailable)?
             .require_claimed(grant,prepared.access(),&inventory)
             .map_err(|_|LaunchError::Unavailable)?;
+        if execution.path()!=target.review.group{
+            return Err(LaunchError::Unavailable);
+        }
+        self.verifier.attestor.bind_probe_pin(probe).map_err(|_|LaunchError::Unavailable)?;
+        self.execution_group=Some(execution);
         let provision = self.verifier.attestor.cleanup_mut()
             .provision(grant,prepared.access(),*staging,secret,&control);
         let mut scoped = match provision {
@@ -318,7 +323,9 @@ impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralClean
         let graph=&self.verifier.attestor;
         let cleanup=graph.cleanup_ref();
         cleanup.https_preflight(grant,&target.access,target.staging,&target.review.cwd)?;
-        super::restart::Custody::pin(&cleanup.lease,&target.review.group,graph.probe_group()?)
+        target.review.validate().map_err(|_|Error::Configuration)?;
+        let probe=graph.preflight_probe(&target.review)?;
+        super::restart::Custody::pin(&cleanup.lease,&target.review.group,probe)
     }
 
     pub async fn start_vault_read<S:OsStore>(
