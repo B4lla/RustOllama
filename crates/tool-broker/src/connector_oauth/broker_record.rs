@@ -84,7 +84,7 @@ impl Record {
 /// dumps, TLS/HTTP library copies, swap or allocator internals.
 pub(crate) struct ScopedBook(pub(crate) Book);
 impl Drop for ScopedBook{fn drop(&mut self){self.0.wipe_broker_token();}}
-struct Staged{fingerprint:Hash,bytes:Zeroizing<Vec<u8>>,deadline:u64}
+struct Staged{fingerprint:Hash,bytes:Zeroizing<Vec<u8>>,deadline:u64,until:std::time::Instant}
 #[derive(Clone)]
 pub struct Stage{record:Record,inner:Rc<RefCell<Option<Staged>>>}
 impl Stage{
@@ -99,14 +99,73 @@ impl Stage{
         if slot.is_some()||fingerprint==[0;32]||deadline<=now||deadline>self.record.expires
             ||deadline-now>60_000{return Err(Error::Denied);}
         self.record.bearer(raw,now)?;
-        *slot=Some(Staged{fingerprint,bytes:Zeroizing::new(raw.to_vec()),deadline});Ok(())
+        let until=std::time::Instant::now().checked_add(std::time::Duration::from_millis(deadline-now)).ok_or(Error::Capacity)?;
+        *slot=Some(Staged{fingerprint,bytes:Zeroizing::new(raw.to_vec()),deadline,until});Ok(())
     }
     pub(crate) fn take(&self,fingerprint:Hash,now:u64,deadline:u64)->Result<ScopedBook,Error>{
         let staged=self.inner.try_borrow_mut().map_err(|_|Error::Denied)?.take().ok_or(Error::Denied)?;
-        if staged.fingerprint!=fingerprint||now>=staged.deadline||deadline>staged.deadline{
+        if staged.fingerprint!=fingerprint||now>=staged.deadline||deadline<=now||deadline>staged.deadline
+            ||std::time::Instant::now()>=staged.until{
             return Err(Error::Stale);
         }
         self.record.open(&staged.bytes,now)
     }
     pub fn clear(&self){if let Ok(mut slot)=self.inner.try_borrow_mut(){slot.take();}}
+}
+
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::Scope;
+    use ai_domain::{OwnerId,WorkspaceId,ConversationId,ProjectId};
+    fn token()->Token{
+        Token{
+            binding:Binding{scope:Scope{owner:OwnerId::parse("owner").unwrap(),
+                workspace:WorkspaceId::parse("workspace").unwrap(),project:Some(ProjectId::parse("project").unwrap()),
+                conversation:Some(ConversationId::parse("chat").unwrap())},
+                connector:"stripe".into(),account:"acct".into(),manifest:[1;32],
+                account_epoch:1,policy_revision:1},
+            metadata:Metadata{resource:"https://mcp.example.com/mcp".into(),
+                issuer:"https://auth.example.com".into(),authorization:"https://auth.example.com/authorize".into(),
+                token:"https://auth.example.com/token".into(),client_id:"client".into(),
+                scopes:vec!["read".into()],iss_required:true,evidence:[2;32],revocation:None},
+            access:"fixture-access".into(),expires:10_000,issued:1,authorization:[3;32],
+            scopes:vec!["read".into()],refresh:None,generation:0,
+        }
+    }
+    fn sealed()->(Record,Zeroizing<Vec<u8>>){
+        Record::seal(token(),[4;32],1,2,|raw|Ok(Zeroizing::new(raw.to_vec()))).unwrap()
+    }
+    #[test]
+    fn exact_record_and_generation_only(){
+        let (r,raw)=sealed();
+        let other=Record::seal(token(),[4;32],2,2,|_|Ok(())).unwrap().0;
+        assert_ne!(r.fingerprint(),other.fingerprint());
+        assert!(other.bearer(&raw,3).is_err());
+        assert!(r.bearer(&raw,10_000).is_err());
+        let mut malformed=Zeroizing::new(raw.to_vec());malformed[0]=0;
+        assert!(r.bearer(&malformed,3).is_err());
+    }
+    #[test]
+    fn staged_record_consumed_once_and_wrong_call_retires_it(){
+        let (r,raw)=sealed();let stage=Stage::new(r,2).unwrap();
+        stage.stage(&raw,[5;32],3,100).unwrap();
+        assert!(stage.stage(&raw,[5;32],3,100).is_err());
+        assert!(stage.take([6;32],4,90).is_err());
+        assert!(stage.take([5;32],4,90).is_err());
+        stage.stage(&raw,[7;32],5,100).unwrap();
+        assert!(stage.take([7;32],6,90).is_ok());
+        assert!(stage.take([7;32],7,90).is_err());
+    }
+    #[test]
+    fn deadline_cannot_extend_or_be_expired(){
+        let (r,raw)=sealed();let stage=Stage::new(r,2).unwrap();
+        stage.stage(&raw,[5;32],3,100).unwrap();
+        assert!(stage.take([5;32],4,101).is_err());
+        stage.stage(&raw,[6;32],5,100).unwrap();
+        assert!(stage.take([6;32],100,100).is_err());
+        assert!(stage.stage(&raw,[7;32],10_000,10_001).is_err());
+    }
 }

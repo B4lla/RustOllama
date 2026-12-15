@@ -136,3 +136,8 @@ Feature opt-in `mcp-broker-custody`: Record de acceso OAuth sin refresh (ROB1, m
 ### Consumidor concreto OAuth y productor de registro F18
 
 Feature `connector-mcp-oauth` conecta el Record/Stage F10 al Secret y Service existentes de F18. prepare_secret prepara el slot de acceso OAuth de forma opaca y register encadena review/issue/redeem/arm/stage/install del mismo Route Slot, con observaciones autenticadas frescas aportadas por el host. Registered conserva el grant y la señal original, permite revalidar el vuelo sin reconstruir Dispatch y consume el arm devuelto por el SDK para settlement. Abandono solicita parada y retira staging; sin reintentos. Sigue pendiente conectar el productor de observaciones/identidad y login al daemon F01, persistir metadata, registrar las fuentes y aportar evidencia física/egress; no se habilita por defecto. Sin compilación ni validaciones.
+
+
+### Regresiones y plazo monotónico de staging
+
+Staging OAuth guarda también un deadline monotónico local, sin permitir plazo vencido o ampliado en take. El consumidor Registered solicita stop también si falla reloj u observación antes de current_mcp, y limpia el secreto temporal. Tres regresiones escritas: identidad y generación del record, consumo único y descarte al cruzar fingerprint, límites de tiempo. No se ejecutan pruebas, compilaciones ni validadores.

@@ -64,11 +64,13 @@ impl Registered {
     pub fn stop(&self){self.registration.request_stop();self.stage.clear();self.route.close();}
     pub async fn current<B:OsStore>(&self,service:&mut Service<B>,clock:&impl Clock,
         observations:&mut impl Observations)->Result<(),Error>{
-        let before=clock.now_ms()?;
-        let live=observations.live(&self.access,before)?;
-        let now=clock.now_ms()?;
-        if now<before||self.registration.observer().stopped(){self.stop();return Err(Error::Recovery);}
-        let result=service.current_mcp(now,&self.registration,&self.operation,&live).await;
+        let result=async {
+            let before=clock.now_ms()?;
+            let live=observations.live(&self.access,before)?;
+            let now=clock.now_ms()?;
+            if now<before||self.registration.observer().stopped(){return Err(Error::Recovery);}
+            service.current_mcp(now,&self.registration,&self.operation,&live).await
+        }.await;
         if result.is_err(){self.stop();}
         result
     }
