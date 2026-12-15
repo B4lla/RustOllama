@@ -1851,3 +1851,6 @@ pub mod connector_orphan;
 
 #[cfg(feature="linux-mcp-oauth")]
 pub mod connector_consent;
+
+#[cfg(feature="linux-mcp-oauth")]
+pub mod connector_execution_consent;

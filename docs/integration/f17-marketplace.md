@@ -133,3 +133,7 @@ ProductCredentials now binds the private consent socket for one explicit, alread
 ## Foreground review consumers
 
 Added the concrete human-only terminal consent client `product-credentials connector-consent DIR OWNER WORKSPACE PROJECT CONVERSATION` and common native UI ConsentSession/Prompt for GPUI/Floem. Both require independently selected active F01 scope, exact pending challenge, wall/monotonic expiration and explicit response. Mismatched context closes the client; hidden bidi/control characters are rejected. The terminal uses the existing controlling-TTY nonce challenge. Common UI adapter is ready for renderer event binding; native panels not yet connected, and #31 was left untouched. No network, runtime tests or builds executed.
+
+## F18 execution consent and network consent under one mount
+
+Added a concrete LocalHost adapter using the same scoped consent channel for F18 credential-use approval and existing network-authority approvals. F18 approval digest binds the typed operation plus actual node/certificate, job/fence, deadlines and limits. Recheck actor, execution lease and live observation after consent; exact expiry, no synthetic approval, no independent physical terminal claim. The mounted service still needs a real ExecutionSource and network Authority; adapters do not fabricate observations or evidence. No new broker or listener. No tests/builds executed.

@@ -97,6 +97,8 @@ impl McpOperation {
             deadline_ms:deadline,max_output_bytes,digest:h.finalize().into()})
     }
     pub fn digest(&self)->Hash{self.digest}
+    /// Immutable reviewed identity for the authenticated host's independent F18 consent.
+    pub fn reservation(&self)->&Reservation{&self.reservation}
     pub fn account(&self)->&AccountKey{&self.credential.account}
     pub fn deadline_ms(&self)->u64{self.deadline_ms}
     pub fn fingerprint(&self)->Hash{self.reservation.intent.review.request.fingerprint}

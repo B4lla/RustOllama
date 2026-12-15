@@ -127,9 +127,13 @@ impl super::ProductCredentials{
 pub struct ScopedConsent{
     channel:ConsentChannel,
     worker:WorkerGuard,
+    instance:Arc<ai_persistence::Instance>,
 }
 impl ScopedConsent{
     pub fn channel(&mut self)->&mut ConsentChannel{&mut self.channel}
+    pub(crate) fn belongs_to(&self,instance:&Arc<ai_persistence::Instance>,scope:&Scope)->bool{
+        Arc::ptr_eq(&self.instance,instance)&&&self.channel.scope==scope&&self.channel.available()
+    }
 }
 struct WorkerGuard{
     stop:tokio::sync::watch::Sender<bool>,
@@ -198,7 +202,7 @@ impl super::ProductCredentials{
         if !channel.available()||SystemClock.now_ms().ok().is_none_or(|n|n<at||n>=accept_until){
             return Err(super::Error::Denied);
         }
-        Ok(ScopedConsent{channel,worker})
+        Ok(ScopedConsent{channel,worker,instance:Arc::clone(db)})
     }
 }
 
