@@ -281,15 +281,31 @@ pub mod mcp_sessions {
             target: &Target, discovery: &Discovery, reviewed: &[ReviewedTool],
             expected: [u8; 32],
         ) -> Result<(), Error> {
-            let now = self.host.current().ok_or(Error::Expired)?;
+            self.host.current().ok_or(Error::Expired)?;
             let binding = self.host.binding;
             let revision = self.host.effective.revision;
-            // Host owns the scope and account guard during this synchronous
-            // transaction. No IPC approval may be manufactured here.
+            if reviewed.len() > 256 || expected != discovery.snapshot().digest()
+                || target.scope != binding.scope
+                || target.binding.key.connector != binding.connector
+                || target.binding.key.account != binding.account
+                || target.binding.manifest_sha256 != binding.manifest
+                || target.binding.policy_revision != binding.policy_revision
+                || target.account_epoch != binding.account_epoch
+            {
+                return Err(Error::Denied);
+            }
+            // Validate upper grants before sampling the final clock. The
+            // synchronous projection is serialized by the caller's guard.
+            for schema in reviewed {
+                if !self.host.authority.allows_schema(binding, revision, &target.binding, schema) {
+                    return Err(Error::Denied);
+                }
+                self.host.current().ok_or(Error::Expired)?;
+            }
+            let now = self.host.current().ok_or(Error::Expired)?;
             session::publish(
                 manager, book, binding, target, discovery.snapshot(), reviewed,
-                expected, now, true,
-                |tool, schema| self.host.authority.allows_schema(binding, revision, tool, schema),
+                expected, now, true, |_, _| true,
             )
         }
 
@@ -312,4 +328,62 @@ pub mod mcp_sessions {
             ).await
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ai_tool_broker::{Scope, Policy, Rule};
+        use crate::operational_policy::Settings;
+
+        struct TestAuthority {
+            time: Option<u64>,
+            approvals: usize,
+        }
+        impl Authority for TestAuthority {
+            fn current(&mut self, _: &Binding, _: u64) -> Option<u64> { self.time }
+            fn approve(
+                &mut self, _: &Binding, _: u64, _: &Request, _: &str, _: u64,
+            ) -> Result<Approval, Error> {
+                self.approvals += 1;
+                Err(Error::Denied)
+            }
+            fn allows_schema(&mut self, _: &Binding, _: u64, _: &ToolBinding, _: &ReviewedTool) -> bool {
+                false
+            }
+        }
+
+        #[test]
+        fn scope_and_clock_failure_do_not_reach_consent_or_browser() {
+            let scope = Scope::parse_operator_scope("owner", "workspace", None, "conversation").unwrap();
+            let binding = Binding {
+                scope: scope.clone(), connector: "vercel".into(), account: "account".into(),
+                manifest: [1; 32], account_epoch: 1, policy_revision: 1,
+            };
+            let effective = Effective {
+                revision: 1,
+                policy: Policy::new(vec![Rule {
+                    scope: scope.clone(), action: Action::Network,
+                    decision: Decision::Ask, fingerprint: None,
+                }]),
+                restrictions: Settings::RESTRICTIVE,
+                terminal_ceiling: None, browser_ceiling: None,
+            };
+            let mut authority = TestAuthority { time: Some(100), approvals: 0 };
+            let mut host = FencedHost {
+                binding: &binding, effective: &effective, authority: &mut authority,
+                last: 0, blocked: false,
+            };
+            assert_eq!(host.current(), Some(100));
+            let other = Scope::parse_operator_scope("other", "workspace", None, "conversation").unwrap();
+            let request = Request { scope: other, action: Action::Network, fingerprint: [2; 32] };
+            assert!(matches!(host.approve(&request, "foreign scope", 200), Err(Error::Denied)));
+            assert_eq!(host.authority.approvals, 0);
+            assert!(matches!(host.open_authorization("https://example.com"), Err(Error::Denied)));
+            host.authority.time = Some(99);
+            assert_eq!(host.current(), None);
+            host.authority.time = Some(101);
+            assert_eq!(host.current(), None);
+        }
+    }
+
 }
