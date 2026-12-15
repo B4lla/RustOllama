@@ -15,7 +15,7 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary create <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary forget-unregistered <profile-id>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary preview <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <run|run-serve> <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary <diagnose|diagnose-serve> <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review-release\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
@@ -26,6 +26,7 @@ pub(super) enum NativeCli<'a>{
         mode:external::Mode,hash:&'a str,serve:bool},
     Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str,publish:bool},
     Review,
+    ReviewRelease,
     Release(&'a str),
 }
 impl<'a> NativeCli<'a>{
@@ -43,6 +44,7 @@ impl<'a> NativeCli<'a>{
                 if op=="create"{Some(Self::Create(id))}else{Some(Self::ForgetUnregistered(id))}
             }
             [op] if op=="review"=>Some(Self::Review),
+            [op] if op=="review-release"=>Some(Self::ReviewRelease),
             [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
             [op,account,executable,workspace,hash] if op=="diagnose"||op=="diagnose-serve"=>{
                 let account=account.to_str()?;
@@ -139,6 +141,14 @@ pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>
         NativeCli::Review=>{
             let review=owner.review_external_claude().await.map_err(|_|denied())?;
             println!("external_fence=true process_tree_release=unverified review_token={}",review.token);
+        }
+        NativeCli::ReviewRelease=>{
+            let review=owner.review_external_claude().await.map_err(|_|denied())?;
+            println!("external_fence=true process_tree_release=unverified review_token={}",review.token);
+            // The same reviewed release operation still requires fresh
+            // human process-absence confirmation on the controlling TTY.
+            owner.release_external_claude(&review,terminal).await.map_err(|_|denied())?;
+            println!("external_fence_released=true operator_confirmed=true process_tree_release=unverified");
         }
         NativeCli::Release(token)=>{
             owner.release_external_claude(&ExternalReview{token:token.into()},terminal).await.map_err(|_|denied())?;
@@ -607,8 +617,8 @@ impl SharedProductCredentials{
         let (_,owner,journal)=self.native_catalog_identity().await?;
         let recovery=ExternalRecovery::inspect(journal,owner).map_err(ExternalClaudeError::Catalog)?;
         if recovery.review()!=review{return Err(ExternalClaudeError::Denied);}
-        let description="Release unmanaged Claude fence only after independently checking that all Claude processes and background sessions have exited. This is operator confirmation, not physical proof.";
-        if !terminal.challenge(description,std::time::Duration::from_secs(20)).await
+        let description=format!("Release unmanaged Claude fence {} only after independently checking that all Claude processes and background sessions have exited. This is operator confirmation, not physical proof.",review.token);
+        if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
             .map_err(|_|ExternalClaudeError::Denied)?{
             return Err(ExternalClaudeError::Denied);
         }
@@ -904,6 +914,10 @@ mod tests{
         assert!(NativeCli::parse(&args).is_none());
         assert!(NativeCli::parse(&["release".into()]).is_none());
         assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
+        assert!(matches!(NativeCli::parse(&["review-release".into()]),Some(NativeCli::ReviewRelease)));
+        assert!(NativeCli::parse(&["review-release".into(),"auto".into()]).is_none());
+        assert!(matches!(NativeCli::parse(&["create".into(),"new-profile".into()]),Some(NativeCli::Create("new-profile"))));
+        assert!(NativeCli::parse(&["create".into(),"../bad".into()]).is_none());
         let diagnose:Vec<OsString>=["diagnose","account","/bin/claude","/workspace",hash.as_str()]
             .into_iter().map(OsString::from).collect();
         assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{publish:false,..})));
