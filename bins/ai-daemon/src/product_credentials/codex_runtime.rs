@@ -198,6 +198,107 @@ impl ProductReserved {
         Ok(ProductStarting { restored: self.restored, inner, account: self.account, instance: self.instance })
     }
 }
+/// Inputs to the foreground startup sequence are independently reviewed
+/// native facts, not deserialized IPC permissions or account labels.
+pub struct StartupPlan<'r> {
+    pub prepared: process::Prepared,
+    pub launch: process::LaunchReview,
+    pub group: process::cgroup::Group,
+    pub bootstrap: process::bootstrap::Review,
+    pub connection: codex::ConnectionId,
+    pub observation: pg::lifecycle::Observation,
+    pub bootstrap_timeout_ms: u64,
+    pub frame_limit: usize,
+    pub thread: StartupThread<'r>,
+}
+pub enum StartupThread<'r> {
+    New {
+        review: wire_v2::threads::Review,
+        map: Box<dyn FnOnce(&process::managed::UnboundThread)
+            -> Result<pg::lifecycle::dispatch::NativeLink, admission::Error> + 'r>,
+    },
+    Restored {
+        review: wire_v2::threads::Review,
+        verify_history: Box<dyn FnOnce(&wire_v2::history::Snapshot, &Segment)
+            -> Result<bool, admission::Error> + 'r>,
+    },
+}
+/// A startup failure after a physical owner is returned retains that exact
+/// owner for cleanup. A failed launch still has the lower layer's durable
+/// reservation/uncertainty fence, not an automatic retry token.
+pub enum StartupFailure<'a, A: wire_v2::journal_host::Authority> {
+    WrongMode(ProductReserved),
+    Launch(admission::Error),
+    Bootstrap { owner: ProductStarting, error: admission::Error },
+    NotReady(ProductStarting),
+    Attach(AttachFailure),
+    Opening { owner: ProductActive<'a, A>, error: admission::Error },
+    Bind { owner: ProductActive<'a, A>, error: HostError },
+}
+impl ProductReserved {
+    /// Compose the existing reviewed physical launch, bootstrap, native
+    /// thread opening/history verification and IPC publication. There is
+    /// no alternative low-trust authority, fallback or implicit retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_reviewed<'a, A: wire_v2::journal_host::Authority>(
+        self, owner: &mut ProductCredentials, journal: &'a mut ProductCodexJournal,
+        pool: &'a mut Pool, book: &'a mut Book,
+        admission_authority: &mut impl process::admission::Authority,
+        startup_host: &mut impl wire_v2::startup::Host,
+        startup_decoder: &mut wire_v2::startup::Decoder,
+        active_authority: &'a mut A, decoder: &mut wire_v2::Decoder,
+        terminal: &mut Terminal, plan: StartupPlan<'_>,
+    ) -> Result<(ProductActive<'a, A>, ProductRuntime<'a>), StartupFailure<'a, A>> {
+        if self.restored != matches!(&plan.thread, StartupThread::Restored { .. }) {
+            return Err(StartupFailure::WrongMode(self));
+        }
+        let StartupPlan { prepared, launch, group, bootstrap, connection, observation,
+            bootstrap_timeout_ms, frame_limit, thread } = plan;
+        let mut starting = match self.launch(owner, journal, pool, prepared, launch,
+            admission_authority, group).await {
+            Ok(starting) => starting,
+            Err(error) => {
+                let _ = owner.suspend().await;
+                return Err(StartupFailure::Launch(error));
+            }
+        };
+        if let Err(error) = starting.bootstrap(owner, journal, pool, admission_authority,
+            bootstrap, connection, startup_decoder, startup_host, observation,
+            bootstrap_timeout_ms).await {
+            let _ = owner.suspend().await;
+            return Err(StartupFailure::Bootstrap { owner: starting, error });
+        }
+        let Some(ready) = starting.take_ready() else {
+            let _ = owner.suspend().await;
+            return Err(StartupFailure::NotReady(starting));
+        };
+        let mut active = match ready.attach(owner, journal, pool, book, active_authority, frame_limit).await {
+            Ok(active) => active,
+            Err(error) => {
+                let _ = owner.suspend().await;
+                return Err(StartupFailure::Attach(error));
+            }
+        };
+        let opened = match thread {
+            StartupThread::New { review, map } =>
+                active.open_and_publish_first(owner, review, decoder, terminal, map).await,
+            StartupThread::Restored { review, verify_history } =>
+                active.resume_restored_thread(owner, review, decoder, terminal, verify_history).await.map(|_| ()),
+        };
+        if let Err(error) = opened {
+            let _ = owner.suspend().await;
+            return Err(StartupFailure::Opening { owner: active, error });
+        }
+        match active.bind_published_runtime(owner, decoder).await {
+            Ok(runtime) => Ok((active, runtime)),
+            Err(error) => {
+                let _ = owner.suspend().await;
+                Err(StartupFailure::Bind { owner: active, error })
+            }
+        }
+    }
+}
+
 impl ProductStarting {
     #[allow(clippy::too_many_arguments)]
     pub async fn bootstrap(&mut self, owner: &mut ProductCredentials, journal: &mut ProductCodexJournal,
