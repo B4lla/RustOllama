@@ -451,13 +451,13 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     /// Only the quiet bootstrap or acknowledged-but-unbound phase is
     /// accepted; never return a text route before Book has the mapping.
     fn opening_identity(
-        &mut self, now:u64,decoder:&wire_v2::Decoder,phase:codex::Phase,
+        &mut self, now:u64,decoder:&wire_v2::Decoder,phase:codex::Phase,bound:bool,
     )->Result<OpeningIdentity,Error>{
         if self.status()!=OwnerStatus::Active{return Err(Error::State);}
         let process=self.process.as_mut().ok_or(Error::State)?;
         let transport=self.transport.as_mut().ok_or(Error::State)?;
         process.revalidate_pinned_auth(self.pool,transport,now,decoder,&mut self.host)?;
-        if transport.phase()!=phase||transport.pending().is_some()||transport.native_bound()
+        if transport.phase()!=phase||transport.pending().is_some()||transport.native_bound()!=bound
             ||transport.terminal().is_some()||transport.approval_unresolved(){
             return Err(Error::State);
         }
@@ -475,7 +475,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
             return Err(Error::State);
         }
-        self.opening_identity(now,decoder,codex::Phase::Ready)
+        self.opening_identity(now,decoder,codex::Phase::Ready,false)
     }
     pub fn review_unbound_first_thread(
         &mut self,now:u64,decoder:&wire_v2::Decoder,
@@ -483,7 +483,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         if !matches!(self.segment.thread.origin(),crate::ThreadOrigin::New){
             return Err(Error::State);
         }
-        let opening=self.opening_identity(now,decoder,codex::Phase::ThreadReady)?;
+        let opening=self.opening_identity(now,decoder,codex::Phase::ThreadReady,false)?;
         let transport=self.transport.as_ref().ok_or(Error::State)?;
         let proof=transport.verified_native(self.pool,now,&self.account,&self.negotiated,
             self.segment.policy_revision)?;
@@ -491,6 +491,17 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         Ok(UnboundThread{opening,native:proof.native().clone(),evidence:proof.evidence().clone()})
     }
 
+    /// A restored mapping is not a native acknowledgement. Only the
+    /// bootstrapped exact owner with a prior Book mapping can resume.
+    pub fn review_restored_opening(
+        &mut self,now:u64,decoder:&wire_v2::Decoder,
+    )->Result<OpeningIdentity,Error>{
+        self.opening_identity(now,decoder,codex::Phase::Ready,true)
+    }
+    /// Read-only pending state for bounded history polling. No new effect.
+    pub fn native_reply_pending(&self)->bool{
+        self.transport.as_ref().is_some_and(|t|t.pending().is_some())
+    }
     pub async fn open_thread(
         &mut self,
         review: wire_v2::threads::Review,
