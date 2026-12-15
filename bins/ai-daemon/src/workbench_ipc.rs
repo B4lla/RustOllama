@@ -39,6 +39,7 @@ impl Endpoints{
     }
 }
 async fn dispatch_history(db:&mut Instance,uid:u32,grants:&Grants,r:ai_ipc::history::Request)->ai_ipc::history::Reply{
+    if r.operation==ai_ipc::history::Operation::ListGrants as i32{return history_ipc::list_grants(db,uid,&grants.chats,&r).await;}
     let Some(chat)=grants.chats.iter().find(|c|c.as_str()==r.chat)else{
         return ai_ipc::history::Reply{version:ai_ipc::history::VERSION,operation:r.operation,chat:r.chat,after:r.after,
             message_id:r.message_id,code:ai_ipc::history::Code::Unavailable as i32,..Default::default()};
@@ -94,6 +95,11 @@ mod tests{
         for c in [&a,&b,&hidden]{db.create_conversation(uid,c,1).await?;}
         let grants=Grants{chats:vec![a.clone(),b.clone()],chat_admin:false,preferences:PreferenceScope::Global};
         grants.validate(&db,uid).await?;
+        let discover=h::Request{version:h::VERSION,operation:h::Operation::ListGrants as i32,..Default::default()};
+        let found=dispatch_history(&mut db,uid,&grants,discover.clone()).await;
+        h::validate_reply(&discover,&found)?;
+        assert_eq!(found.grants,vec!["a".to_owned(),"b".to_owned()]);
+        assert_eq!(dispatch_history(&mut db,uid.saturating_add(1),&grants,discover).await.code,h::Code::Unavailable as i32);
         let mut q=h::Request{version:h::VERSION,operation:h::Operation::AppendUser as i32,chat:"a".into(),message_id:"m".into(),body:"first".into(),..Default::default()};
         assert_eq!(dispatch_history(&mut db,uid,&grants,q.clone()).await.code,h::Code::Ok as i32);
         q.chat="b".into();q.body="second".into();assert_eq!(dispatch_history(&mut db,uid,&grants,q.clone()).await.code,h::Code::Ok as i32);

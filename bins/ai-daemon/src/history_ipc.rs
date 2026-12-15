@@ -1,5 +1,5 @@
 //! Explicit local-owner history IPC laboratory. Not application authentication.
-//! Exactly one operator-granted conversation. Separate admin grant for lifecycle operations; no provider or tool dispatch.
+//! Explicit operator-granted conversations. Separate admin grant for lifecycle operations; no provider or tool dispatch.
 use ai_domain::{ConversationId,MessageId};
 use ai_ipc::{control::ControlError,history::{self,ChatInfo,ChatState,Code,Entry,Operation,Reply,Request},linux};
 use ai_persistence::{ChatDescription,Instance,MessageRole,StoreError};
@@ -13,7 +13,22 @@ fn info(d:ChatDescription)->ChatInfo{
         ChatDescription::Live{title,last_sequence}=>ChatInfo{state:ChatState::Live as i32,title,last_sequence},
     }
 }
+pub(super) async fn list_grants(db:&Instance,uid:u32,grants:&[ConversationId],request:&Request)->Reply{
+    let mut reply=Reply{version:history::VERSION,operation:request.operation,chat:request.chat.clone(),after:request.after,
+        message_id:request.message_id.clone(),code:Code::Unavailable as i32,..Default::default()};
+    if !matches!(history::validate_request(request),Ok(Operation::ListGrants))
+        ||grants.is_empty()||grants.len()>history::MAX_CHAT_GRANTS
+        ||grants.iter().enumerate().any(|(i,g)|grants[..i].contains(g)){
+        return reply;
+    }
+    // This is the host's explicit grant list, not an unrestricted owner catalog.
+    // The local owner must still exist; each subsequent operation rechecks scope.
+    if !matches!(db.local_owner_id(uid).await,Ok(Some(_))){return reply;}
+    reply.grants=grants.iter().map(|g|g.as_str().to_owned()).collect();
+    reply.code=Code::Ok as i32;reply
+}
 pub(super) async fn dispatch(db:&mut Instance,uid:u32,grant:&ConversationId,admin:bool,request:Request)->Reply{
+    if request.operation==Operation::ListGrants as i32{return list_grants(db,uid,std::slice::from_ref(grant),&request).await;}
     let mut reply=Reply{version:history::VERSION,operation:request.operation,chat:request.chat.clone(),after:request.after,
         message_id:request.message_id.clone(),code:Code::Unavailable as i32,..Default::default()};
     let result=async{
@@ -84,6 +99,15 @@ pub(super) async fn serve(dir:&Path,grant:ConversationId,admin:bool)->Result<(),
     db.close().await;result
 }
 pub(super) async fn run(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    if let [cmd,dir]=args{
+        if cmd=="lab-history-grants"{
+            let r=Request{version:history::VERSION,operation:Operation::ListGrants as i32,..Default::default()};
+            let reply=linux::history_request(Path::new(dir),r).await?;
+            if reply.code!=Code::Ok as i32{return Err(StoreError::HistoryUnavailable.into());}
+            for id in reply.grants{println!("grant={id}");}
+            return Ok(true);
+        }
+    }
     let [cmd,dir,chat,rest @ ..]=args else{return Ok(false);};
     if cmd=="lab-history-describe"||cmd=="lab-history-create"||cmd=="lab-history-rename"||cmd=="lab-history-delete"{return admin_client(args).await;}
     if cmd!="lab-history-read"&&cmd!="lab-history-append"{return Ok(false);}

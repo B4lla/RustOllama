@@ -110,6 +110,12 @@ impl Config{
         if reply.code!=Code::Ok as i32||reply.committed_sequence==0{return Err(Failure::Invalid);}
         Ok(reply.committed_sequence)
     }
+    pub(crate) fn discover(&self,cancel:&AtomicBool)->Result<GrantSnapshot,Failure>{
+        catalog_capture::check(cancel)?;
+        let observed=discover_grants(&self.directory).map_err(|_|Failure::Io)?;
+        catalog_capture::check(cancel)?;
+        Ok(GrantSnapshot{observed,configured:self.chats.clone()})
+    }
     pub(crate) fn request(&self,after:u64)->Request{
         Request{version:history::VERSION,operation:Operation::ReadPage as i32,chat:self.chat.as_str().into(),after,..Default::default()}
     }
@@ -131,14 +137,38 @@ impl Config{
         Ok(snapshot)
     }
 }
+fn discover_grants(directory:&std::path::Path)->io::Result<Vec<ConversationId>>{
+    let invalid=||io::Error::other("daemon conversation grants unavailable");
+    let r=Request{version:history::VERSION,operation:Operation::ListGrants as i32,..Default::default()};
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let reply=rt.block_on(linux::history_request(directory,r)).map_err(|_|invalid())?;
+    if reply.code!=Code::Ok as i32{return Err(invalid());}
+    history::parse_chat_grants(&reply.grants.join(",")).map_err(|_|invalid())
+}
+pub(crate) struct GrantSnapshot{observed:Vec<ConversationId>,configured:Vec<ConversationId>}
+impl GrantSnapshot{
+    pub(crate) fn lines(&self,l:Locale)->Vec<String>{
+        let tr=|en,es|if l==Locale::Es{es}else{en};
+        let mut rows=vec![tr("Daemon conversation grants (read-only observation)","Permisos de conversación del daemon (observación de solo lectura)").into()];
+        for id in &self.observed{
+            let local=if self.configured.contains(id){tr("configured tab","pestaña configurada")}else{tr("not in local tabs","fuera de pestañas locales")};
+            rows.push(format!("{} · {local}",id.as_str().escape_default()));
+        }
+        for id in &self.configured{
+            if !self.observed.contains(id){rows.push(format!("{} · {}",id.as_str().escape_default(),tr("not granted by current daemon","sin permiso del daemon actual")));}
+        }
+        rows.push(tr("No live tab changes or new authority. Restart with --discover to adopt the current grant list; every operation is checked by the daemon.","Sin cambios de pestañas ni autoridad nueva. Reinicia con --discover para adoptar la lista actual; el daemon comprueba cada operación.").into());
+        rows
+    }
+}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--history-ipc").then_some(i)).collect();
     if positions.is_empty(){return Ok((args,None));}
-    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs and optionally --durable-outbox <dir> or --encrypted-outbox <dir> <key-file> for one pending message per chat");
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--history-ipc requires absolute daemon directory, one to sixteen comma-separated chat IDs or --discover and optionally --durable-outbox <dir> or --encrypted-outbox <dir> <key-file> for one pending message per chat");
     let i=positions[0];if positions.len()!=1||i==0{return Err(invalid());}
     let tail=args.split_off(i);let [_,dir,chat,extra @ ..]=tail.as_slice()else{return Err(invalid());};
     let directory=PathBuf::from(dir);if !directory.is_absolute(){return Err(invalid());}
-    let chats=history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+    let chats=if chat=="--discover"{discover_grants(&directory)?}else{history::parse_chat_grants(chat.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?};
     let mut chat=chats.first().ok_or_else(invalid)?.clone();
     let journal=match extra{
         []=>None,
@@ -196,6 +226,15 @@ impl Snapshot{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn grant_observation_distinguishes_local_and_daemon_sets()->io::Result<()>{
+        let ids=|raw:&str|history::parse_chat_grants(raw).map_err(|_|io::Error::other("grants"));
+        let snapshot=GrantSnapshot{observed:ids("b,c")?,configured:ids("a,b")?};
+        let rows=snapshot.lines(Locale::En);
+        assert!(rows.iter().any(|s|s=="b · configured tab"));
+        assert!(rows.iter().any(|s|s=="c · not in local tabs"));
+        assert!(rows.iter().any(|s|s=="a · not granted by current daemon"));
+        Ok(())
+    }
     #[test]fn multi_chat_config_preserves_exact_target_and_rejects_shared_directory()->io::Result<()>{
         let dir=tempfile::tempdir()?;
         let args=vec!["fixtures".into(),"--history-ipc".into(),dir.path().as_os_str().to_owned(),"a,b".into()];

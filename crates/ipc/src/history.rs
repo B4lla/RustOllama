@@ -24,7 +24,7 @@ pub const PAGE_SIZE:u32=4;
 pub const MAX_FRAME:usize=300*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2,Describe=3,Create=4,Rename=5,Delete=6}
+pub enum Operation{Unspecified=0,ReadPage=1,AppendUser=2,Describe=3,Create=4,Rename=5,Delete=6,ListGrants=7}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,prost::Enumeration)]
 #[repr(i32)]
 pub enum Code{Unknown=0,Ok=1,Unavailable=2}
@@ -77,14 +77,16 @@ pub struct Reply{
     #[prost(string,tag="8")] pub message_id:String,
     #[prost(uint64,tag="9")] pub committed_sequence:u64,
     #[prost(message,optional,tag="10")] pub chat_info:Option<ChatInfo>,
+    #[prost(string,repeated,tag="11")] pub grants:Vec<String>,
 }
 pub fn validate_request(r:&Request)->Result<Operation,ControlError>{
     if r.version!=VERSION{return Err(ControlError::Incompatible);}
-    ConversationId::parse(&r.chat).map_err(|_|ControlError::Invalid)?;
     let op=Operation::try_from(r.operation).map_err(|_|ControlError::Unsupported)?;
+    if op!=Operation::ListGrants{ConversationId::parse(&r.chat).map_err(|_|ControlError::Invalid)?;}
     let admin_fields=r.title.is_some()||r.expected.is_some()||r.confirm;
     let no_message=r.after==0&&r.body.is_empty()&&r.message_id.is_empty();
     match op{
+        Operation::ListGrants if r.chat.is_empty()&&no_message&&!admin_fields=>Ok(op),
         Operation::Describe if no_message&&!admin_fields=>Ok(op),
         Operation::Create|Operation::Rename|Operation::Delete if no_message&&r.confirm=>{
             let i=r.expected.as_ref().filter(|i|valid_info(i)).ok_or(ControlError::Invalid)?;
@@ -109,11 +111,20 @@ pub fn validate_reply(request:&Request,r:&Reply)->Result<(),ControlError>{
         return Err(ControlError::Invalid);
     }
     let code=Code::try_from(r.code).map_err(|_|ControlError::Invalid)?;
+    if op!=Operation::ListGrants&&!r.grants.is_empty(){return Err(ControlError::Invalid);}
     if code==Code::Unavailable{
-        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none(){Ok(())}else{Err(ControlError::Invalid)};
+        return if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none()&&r.grants.is_empty(){Ok(())}else{Err(ControlError::Invalid)};
     }
     if code!=Code::Ok{return Err(ControlError::Invalid);}
     match op{
+        Operation::ListGrants if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0&&r.chat_info.is_none()=>{
+            if r.grants.is_empty()||r.grants.len()>MAX_CHAT_GRANTS{return Err(ControlError::Invalid);}
+            for (i,id) in r.grants.iter().enumerate(){
+                ConversationId::parse(id).map_err(|_|ControlError::Invalid)?;
+                if r.grants[..i].contains(id){return Err(ControlError::Invalid);}
+            }
+            Ok(())
+        }
         Operation::Describe|Operation::Create|Operation::Rename|Operation::Delete if r.entries.is_empty()&&r.next.is_none()&&r.committed_sequence==0=>{
             let i=r.chat_info.as_ref().filter(|i|valid_info(i)).ok_or(ControlError::Invalid)?;
             match op{
@@ -158,6 +169,20 @@ mod tests{
         for invalid in ["","*","a,a","a,","a, b"]{assert!(parse_chat_grants(invalid).is_err());}
         let oversized=(0..=MAX_CHAT_GRANTS).map(|i|format!("c{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_chat_grants(&oversized).is_err());Ok(())
+    }
+    #[test]fn grant_discovery_has_no_target_and_rejects_mixed_or_duplicate_records()->Result<(),ControlError>{
+        let mut q=Request{version:VERSION,operation:Operation::ListGrants as i32,..Default::default()};
+        assert_eq!(validate_request(&q)?,Operation::ListGrants);
+        let mut r=Reply{version:VERSION,operation:q.operation,code:Code::Ok as i32,grants:vec!["b".into(),"a".into()],..Default::default()};
+        validate_reply(&q,&r)?;
+        r.grants.push("a".into());assert!(validate_reply(&q,&r).is_err());r.grants.pop();
+        r.grants.push("*".into());assert!(validate_reply(&q,&r).is_err());r.grants.pop();
+        r.chat="a".into();assert!(validate_reply(&q,&r).is_err());r.chat.clear();
+        r.committed_sequence=1;assert!(validate_reply(&q,&r).is_err());r.committed_sequence=0;
+        r.code=Code::Unavailable as i32;assert!(validate_reply(&q,&r).is_err());
+        r.grants.clear();validate_reply(&q,&r)?;
+        q.chat="a".into();assert!(validate_request(&q).is_err());
+        q.chat.clear();q.confirm=true;assert!(validate_request(&q).is_err());Ok(())
     }
     #[test]fn rejects_cross_chat_reply_and_unrelated_fields()->Result<(),ControlError>{
         let mut req=Request{version:VERSION,operation:Operation::AppendUser as i32,chat:"chat".into(),message_id:"m".into(),body:"hello".into(),..Default::default()};
