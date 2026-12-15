@@ -547,8 +547,14 @@ impl ProductCredentials {
         let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
         let route=run.review_text_route(now,decoder).map_err(RuntimeError::from)?;
         crate::canonical_auth::check_native_broker(broker,&route.account().key,now).await.map_err(|_|RuntimeError::Binding)?;
+        let key=route.account().key.clone();
         runtime.prepare_attachment_offer(db,run,decoder,batch,message,sequence,selected,registry,
-            resolve_destination,check_read,expires_ms,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+            resolve_destination,check_read,expires_ms,||SystemClock.now_ms().unwrap_or(u64::MAX)).await?;
+        if let Err(e)=self.codex_gate(&key).await{
+            runtime.fence_supervision();
+            return Err(e);
+        }
+        Ok(())
     }
     /// Supervise an already prepared batch and perform the independently
     /// reviewed exact export. A failure cannot fall back to plain text.
@@ -569,14 +575,11 @@ impl ProductCredentials {
     )->Result<crate::codex_provider::runtime_host::AttachmentTick,crate::codex_provider::runtime_host::HostError>
     where A:ai_provider_gateway::codex::wire_v2::journal_host::Authority,S:ai_provider_gateway::codex::profile_journal::AnchorStore,
     {
-        use crate::codex_provider::Error as RuntimeError;
-        self.maintain_once().await.map_err(|_|RuntimeError::Binding)?;
-        let (db,broker)=self.ready_parts().map_err(|_|RuntimeError::Binding)?;
-        let now=SystemClock.now_ms().map_err(|_|RuntimeError::Binding)?;
-        let route=run.review_text_route(now,decoder).map_err(RuntimeError::from)?;
-        crate::canonical_auth::check_native_broker(broker,&route.account().key,now).await.map_err(|_|RuntimeError::Binding)?;
-        runtime.drive_attachments_terminal(db,run,decoder,registry,current,policy,resolve_destination,check_acl,
-            terminal,||SystemClock.now_ms().unwrap_or(u64::MAX)).await
+        let db=self.instance_handle();
+        let key=run.segment().thread.binding().selection().account.clone();
+        runtime.drive_attachments_terminal_guarded(&db,run,decoder,registry,current,policy,
+            resolve_destination,check_acl,terminal,||SystemClock.now_ms().unwrap_or(u64::MAX),
+            async ||self.codex_gate(&key).await).await
     }
     /// Product local revocation uses the same durable broker, including
     /// registered stop delivery. Never interprets revocation as logout.
