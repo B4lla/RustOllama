@@ -23,6 +23,48 @@ impl Config{
         _=>None
     }}
 }
+/// Operator-supplied mapping only. Catalog IDs and model text are never paths.
+#[derive(Clone,PartialEq,Eq)]
+pub(crate) struct FileBinding{
+    pub workspace:WorkspaceId,pub project:Option<ProjectId>,
+    pub root:PathBuf,pub control:PathBuf,
+}
+impl FileBinding{
+    pub(crate) fn label(&self)->String{
+        match &self.project{
+            Some(p)=>format!("{}/{}",self.workspace.as_str(),p.as_str()),
+            None=>self.workspace.as_str().to_owned(),
+        }
+    }
+}
+pub(crate) fn split_file_bindings(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Vec<FileBinding>)>{
+    let Some(i)=args.iter().position(|a|a=="--project-files")else{return Ok((args,Vec::new()));};
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--project-files requires workspace ID, project ID or -, absolute root and absolute control directory");
+    if i==0{return Err(invalid());}
+    let tail=args.split_off(i);
+    if tail.len()%5!=0||tail.len()/5>16{return Err(invalid());}
+    let path=|arg:&OsString|->io::Result<PathBuf>{
+        let p=PathBuf::from(arg);
+        if !p.is_absolute()||p.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(invalid());}
+        // Retain original path spelling; the workspace service checks the
+        // directory again before every operation. Refuse aliases at startup.
+        if std::fs::canonicalize(&p)?!=p||!std::fs::symlink_metadata(&p)?.is_dir(){return Err(invalid());}
+        Ok(p)
+    };
+    let overlap=|a:&Path,b:&Path|a.starts_with(b)||b.starts_with(a);
+    let mut bindings:Vec<FileBinding>=Vec::new();
+    for group in tail.chunks_exact(5){
+        if group[0]!="--project-files"{return Err(invalid());}
+        let workspace=WorkspaceId::parse(group[1].to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+        let project=if group[2]=="-"{None}else{Some(ProjectId::parse(group[2].to_str().ok_or_else(invalid)?).map_err(|_|invalid())?)};
+        let root=path(&group[3])?;let control=path(&group[4])?;
+        if overlap(&root,&control)||bindings.iter().any(|b|
+            (b.workspace==workspace&&b.project==project)||
+            [&b.root,&b.control].iter().any(|old|overlap(old,&root)||overlap(old,&control))){return Err(invalid());}
+        bindings.push(FileBinding{workspace,project,root,control});
+    }
+    Ok((args,bindings))
+}
 pub(crate) fn supports(p:Panel)->bool{matches!(p,Panel::Chat|Panel::Library|Panel::Settings)}
 pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
     let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--offline-db"||a=="--offline-db-write-lab").then_some(i)).collect();
@@ -233,6 +275,17 @@ mod tests{
         assert!(!c.write_lab());args[1]="--offline-db-write-lab".into();
         let (_,Some(c))=split_startup_args(args.clone())?else{panic!("missing configuration");};
         assert!(c.write_lab());args.push("--offline-db".into());assert!(split_startup_args(args).is_err());Ok(())
+    }
+    #[test]fn explicit_file_bindings_refuse_duplicate_scope_and_overlapping_paths()->io::Result<()>{
+        let dir=tempfile::tempdir()?;let base=std::fs::canonicalize(dir.path())?;
+        let root=base.join("source");let control=base.join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        let mut args=vec!["fixtures".into(),"--project-files".into(),"w".into(),"p".into(),root.as_os_str().to_owned(),control.as_os_str().to_owned()];
+        let (remaining,b)=split_file_bindings(args.clone())?;
+        assert_eq!(remaining,vec![OsString::from("fixtures")]);assert_eq!(b.len(),1);assert_eq!(b[0].label(),"w/p");
+        args.extend_from_within(1..);assert!(split_file_bindings(args).is_err());
+        let nested=root.join("nested");std::fs::create_dir(&nested)?;
+        assert!(split_file_bindings(vec!["fixtures".into(),"--project-files".into(),"w".into(),"-".into(),root.into_os_string(),nested.into_os_string()]).is_err());Ok(())
     }
     #[test]fn selected_scope_and_chat_cursor_are_independent()->io::Result<()>{
         let dir=tempfile::tempdir()?;
