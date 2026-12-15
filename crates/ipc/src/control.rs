@@ -1,7 +1,7 @@
 //! F00-R3 protobuf diagnostic subset. The checked-in .proto is the wire contract.
 //! No owner claims, credentials, mutation or arbitrary text accepted by this surface.
 use crate::negotiate;
-use ai_domain::{ClientId, RunId, Version};
+use ai_domain::{ClientId, RunId, SessionId, Version};
 use prost::Message;
 use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,7 +12,7 @@ const MAX_CAPABILITIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation { Unspecified = 0, Ping = 1, Status = 2, OwnerSummary = 3, ReplayNext = 4 }
+pub enum Operation { Unspecified = 0, Ping = 1, Status = 2, OwnerSummary = 3, ReplayNext = 4, ProviderRunUsage = 5 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum ResultCode { Unknown = 0, Ok = 1, Unavailable = 2 }
@@ -33,6 +33,7 @@ pub struct Request {
     #[prost(enumeration = "Operation", tag = "1")] pub operation: i32,
     #[prost(string, tag = "2")] pub run_id: String,
     #[prost(string, tag = "3")] pub client_id: String,
+    #[prost(uint64, tag = "4")] pub after_sequence: u64,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct ReplayEvent {
@@ -46,6 +47,23 @@ pub struct ReplayMetadata {
     #[prost(message, optional, tag = "2")] pub next: Option<ReplayEvent>,
 }
 #[derive(Clone, PartialEq, Message)]
+pub struct ProviderUsageObservation {
+    #[prost(uint64, tag = "1")] pub sequence: u64,
+    #[prost(string, tag = "2")] pub metric: String,
+    #[prost(string, tag = "3")] pub observation: String,
+    #[prost(uint64, optional, tag = "4")] pub value: Option<u64>,
+    #[prost(uint64, tag = "5")] pub recorded_ms: u64,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ProviderRunUsage {
+    #[prost(string, tag = "1")] pub session_id: String,
+    #[prost(string, tag = "2")] pub provider: String,
+    #[prost(string, tag = "3")] pub session_state: String,
+    #[prost(uint64, tag = "4")] pub after_sequence: u64,
+    #[prost(message, repeated, tag = "5")] pub observations: Vec<ProviderUsageObservation>,
+    #[prost(uint64, optional, tag = "6")] pub next: Option<u64>,
+}
+#[derive(Clone, PartialEq, Message)]
 pub struct Reply {
     #[prost(enumeration = "Operation", tag = "1")] pub operation: i32,
     #[prost(enumeration = "ResultCode", tag = "2")] pub code: i32,
@@ -54,6 +72,7 @@ pub struct Reply {
     #[prost(uint64, tag = "5")] pub owner_runs: u64,
     #[prost(uint64, tag = "6")] pub owner_interrupted: u64,
     #[prost(message, optional, tag = "7")] pub replay: Option<ReplayMetadata>,
+    #[prost(message, optional, tag = "8")] pub provider_usage: Option<ProviderRunUsage>,
 }
 
 #[derive(Debug)]
@@ -80,13 +99,13 @@ fn version(major: u32, minor: u32) -> Result<Version, ControlError> {
         u16::try_from(minor).map_err(|_| ControlError::Incompatible)?)
         .map_err(|_| ControlError::Incompatible)
 }
-fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 || op == Operation::OwnerSummary as i32 || op == Operation::ReplayNext as i32 }
+fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 || op == Operation::OwnerSummary as i32 || op == Operation::ReplayNext as i32 || op == Operation::ProviderRunUsage as i32 }
 
 pub fn negotiate_hello(hello: &ClientHello) -> Result<ServerHello, ControlError> {
     let v = negotiate(Version::V1, version(hello.major, hello.minor)?)
         .map_err(|_| ControlError::Incompatible)?;
     if hello.capabilities.len() > MAX_CAPABILITIES { return Err(ControlError::Invalid); }
-    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32, Operation::OwnerSummary as i32, Operation::ReplayNext as i32]
+    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32, Operation::OwnerSummary as i32, Operation::ReplayNext as i32, Operation::ProviderRunUsage as i32]
         .into_iter().filter(|op| hello.capabilities.contains(op)).collect();
     if capabilities.is_empty() { return Err(ControlError::Unsupported); }
     Ok(ServerHello { major: u32::from(v.major()), minor: u32::from(v.minor()), capabilities })
@@ -100,7 +119,13 @@ pub fn validate_request(hello: &ServerHello, request: &Request) -> Result<Operat
     if op == Operation::ReplayNext {
         RunId::parse(&request.run_id).map_err(|_| ControlError::Invalid)?;
         ClientId::parse(&request.client_id).map_err(|_| ControlError::Invalid)?;
-    } else if !request.run_id.is_empty() || !request.client_id.is_empty() {
+        if request.after_sequence != 0 { return Err(ControlError::Invalid); }
+    } else if op == Operation::ProviderRunUsage {
+        RunId::parse(&request.run_id).map_err(|_| ControlError::Invalid)?;
+        if !request.client_id.is_empty() || request.after_sequence > i64::MAX as u64 {
+            return Err(ControlError::Invalid);
+        }
+    } else if !request.run_id.is_empty() || !request.client_id.is_empty() || request.after_sequence != 0 {
         return Err(ControlError::Invalid);
     }
     Ok(op)
@@ -111,7 +136,37 @@ pub fn validate_reply(op: Operation, reply: &Reply) -> Result<(), ControlError> 
     let no_counts = reply.owner_runs == 0 && reply.owner_interrupted == 0;
     let no_schema = reply.schema_version == 0 && !reply.wal_enabled;
     if op != Operation::ReplayNext && reply.replay.is_some() { return Err(ControlError::Invalid); }
+    if op != Operation::ProviderRunUsage && reply.provider_usage.is_some() { return Err(ControlError::Invalid); }
     match (op, ResultCode::try_from(reply.code)) {
+        (Operation::ProviderRunUsage, Ok(ResultCode::Ok)) if no_schema && no_counts => {
+            let data = reply.provider_usage.as_ref().ok_or(ControlError::Invalid)?;
+            SessionId::parse(&data.session_id).map_err(|_| ControlError::Invalid)?;
+            if !matches!(data.provider.as_str(), "codex" | "claude" | "local" | "other")
+                || !matches!(data.session_state.as_str(), "saved" | "session_closed" | "account_revoked"
+                    | "capability_expired" | "capability_changed" | "not_yet_observed" | "unavailable")
+                || data.observations.len() > 16 || data.after_sequence > i64::MAX as u64 {
+                return Err(ControlError::Invalid);
+            }
+            let mut last = data.after_sequence;
+            for item in &data.observations {
+                if last.checked_add(1) != Some(item.sequence) || item.sequence > i64::MAX as u64
+                    || item.recorded_ms > i64::MAX as u64
+                    || !matches!(item.metric.as_str(), "input_tokens" | "output_tokens" | "cached_tokens" | "context_tokens" | "billed_tokens")
+                    || !match (item.observation.as_str(), item.value) {
+                        ("unknown", None) => true,
+                        ("estimated" | "measured", Some(n)) => n <= i64::MAX as u64,
+                        _ => false,
+                    } {
+                    return Err(ControlError::Invalid);
+                }
+                last = item.sequence;
+            }
+            if data.next.is_some_and(|n| data.observations.len() != 16 || n != last) {
+                return Err(ControlError::Invalid);
+            }
+            Ok(())
+        }
+        (Operation::ProviderRunUsage, Ok(ResultCode::Unavailable)) if no_schema && no_counts && reply.provider_usage.is_none() => Ok(()),
         (Operation::ReplayNext, Ok(ResultCode::Ok)) if no_schema && no_counts => {
             let replay = reply.replay.as_ref().ok_or(ControlError::Invalid)?;
             if replay.acknowledged > i64::MAX as u64 { return Err(ControlError::Invalid); }

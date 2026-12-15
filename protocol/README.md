@@ -14,3 +14,7 @@ Fuente de verdad actual: `crates/domain` y `crates/ipc`. El envelope de ejemplo 
 ## F01-R4 capability extension
 
 Optional `OWNER_SUMMARY=3` uses the peer UID authenticated by the Linux socket and an explicit persisted local-owner binding. It accepts no owner, UID, client or run from the request. Success returns only `owner_runs` and `owner_interrupted`; unavailable returns neither. Old clients negotiate only capabilities 1/2, preserving their v1.0 payload. The extra fields 5/6 are optional protobuf scalar fields. This is diagnostic-only, not a grant for event replay or actions. No Windows support or cross-host identity, no Rust execution evidence.
+
+## F01 optional provider usage diagnostic
+
+`PROVIDER_RUN_USAGE=5` is negotiated independently. The authenticated local UID selects the owner; the request contains only a local run ID and an optional usage sequence cursor. The daemon resolves the saved session and returns at most 16 observations, provider kind and local session state; no account, vault, external thread, turn or evidence references. A deleted conversation, wrong UID or unknown run is unavailable. Unknown observations have no value; measured zero is explicitly present. No login, resume, writes or quota information. Windows and production IPC/UI remain separate.

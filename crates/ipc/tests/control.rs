@@ -30,7 +30,7 @@ fn unnegotiated_unknown_operations_and_invalid_reply_rejected() -> Result<(), Co
     for op in [0, 2, 99] {
         assert!(control::validate_request(&agreed, &Request { operation: op, ..Default::default() }).is_err());
     }
-    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true, owner_runs: 0, owner_interrupted: 0, replay: None };
+    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true, owner_runs: 0, owner_interrupted: 0, replay: None, provider_usage: None };
     assert!(control::validate_reply(Operation::Ping, &reply).is_err());
     assert!(control::validate_reply(Operation::Status, &reply).is_ok());
     reply.code = ResultCode::Unavailable as i32;
@@ -79,7 +79,7 @@ fn owner_summary_is_optional_and_rejects_mixed_payloads() -> Result<(), ControlE
     let old = control::negotiate_hello(&hello(1, 0, vec![1, 2]))?;
     assert!(control::validate_request(&old, &Request { operation: 3, ..Default::default() }).is_err());
     let mut reply = Reply { operation: 3, code: ResultCode::Ok as i32, schema_version: 0,
-        wal_enabled: false, owner_runs: 2, owner_interrupted: 1, replay: None };
+        wal_enabled: false, owner_runs: 2, owner_interrupted: 1, replay: None, provider_usage: None };
     assert_eq!(reply.encode_to_vec(), [8, 3, 16, 1, 40, 2, 48, 1]);
     assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_ok());
     reply.owner_interrupted = 3;
@@ -99,7 +99,7 @@ fn owner_summary_is_optional_and_rejects_mixed_payloads() -> Result<(), ControlE
 fn replay_requires_negotiated_valid_labels_and_rejects_mixed_reply() -> Result<(), ControlError> {
     use ai_ipc::control::{ReplayEvent, ReplayMetadata};
     let agreed = control::negotiate_hello(&hello(1, 0, vec![1, 4]))?;
-    let mut request = Request { operation: 4, run_id: "run".into(), client_id: "ui".into() };
+    let mut request = Request { operation: 4, run_id: "run".into(), client_id: "ui".into(), after_sequence: 0 };
     assert_eq!(control::validate_request(&agreed, &request)?, Operation::ReplayNext);
     request.client_id.clear();
     assert!(control::validate_request(&agreed, &request).is_err());
@@ -114,5 +114,34 @@ fn replay_requires_negotiated_valid_labels_and_rejects_mixed_reply() -> Result<(
     assert!(control::validate_reply(Operation::ReplayNext, &reply).is_err());
     reply.replay = None;
     assert!(control::validate_reply(Operation::ReplayNext, &reply).is_ok());
+    Ok(())
+}
+
+#[test]
+fn provider_usage_is_negotiated_and_validates_observations() -> Result<(), ControlError> {
+    use ai_ipc::control::{ProviderRunUsage, ProviderUsageObservation};
+    let old = control::negotiate_hello(&hello(1, 0, vec![1, 4]))?;
+    let new = control::negotiate_hello(&hello(1, 0, vec![5]))?;
+    let mut request = Request { operation: 5, run_id: "run".into(), after_sequence: 2, ..Default::default() };
+    assert!(control::validate_request(&old, &request).is_err());
+    assert_eq!(control::validate_request(&new, &request)?, Operation::ProviderRunUsage);
+    request.client_id = "unexpected".into();
+    assert!(control::validate_request(&new, &request).is_err());
+    let mut reply = Reply { operation: 5, code: 1, provider_usage: Some(ProviderRunUsage {
+        session_id: "s".into(), provider: "claude".into(), session_state: "account_revoked".into(),
+        after_sequence: 2, observations: vec![ProviderUsageObservation {
+            sequence: 3, metric: "input_tokens".into(), observation: "measured".into(),
+            value: Some(0), recorded_ms: 100,
+        }], next: None,
+    }), ..Default::default() };
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_ok());
+    let decoded = Reply::decode(reply.encode_to_vec().as_slice()).map_err(|_| ControlError::Invalid)?;
+    assert_eq!(decoded, reply);
+    reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.observations[0].value = None;
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_err());
+    reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.observations[0].observation = "unknown".into();
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_ok());
+    reply.provider_usage.as_mut().ok_or(ControlError::Invalid)?.next = Some(3);
+    assert!(control::validate_reply(Operation::ProviderRunUsage, &reply).is_err());
     Ok(())
 }

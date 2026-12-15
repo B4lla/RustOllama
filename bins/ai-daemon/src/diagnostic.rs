@@ -1,6 +1,6 @@
 //! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
-use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
-use ai_persistence::Instance;
+use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode, ProviderRunUsage, ProviderUsageObservation}, linux};
+use ai_persistence::{Instance, TokenObservation};
 use ai_domain::lifecycle::{AdmissionGate, Decision, LeaseKind, Schedule, IDLE_GRACE};
 use super::operational_log::{Event, OperationalLog};
 use super::stop_signals::StopSignals;
@@ -12,7 +12,7 @@ const IDLE: Duration = IDLE_GRACE;
 
 async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> Reply {
     let mut reply = Reply { operation: op as i32, code: ResultCode::Unavailable as i32,
-        schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None };
+        schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None, provider_usage: None };
     match op {
         Operation::Ping => reply.code = ResultCode::Ok as i32,
         Operation::Status => {
@@ -39,6 +39,30 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
                     reply.code = ResultCode::Ok as i32;
                     reply.replay = Some(ReplayMetadata { acknowledged: metadata.acknowledged,
                         next: metadata.next.map(|event| ReplayEvent { sequence: event.sequence, timestamp_ms: event.timestamp_ms, state: event.state }) });
+                }
+            }
+        }
+        Operation::ProviderRunUsage => {
+            if let (Ok(run), Ok(now)) = (ai_domain::RunId::parse(&request.run_id), super::now_ms()) {
+                if let Ok(Some(record)) = db.inspect_provider_turn(uid, &run, now).await {
+                    if let Ok(page) = db.list_provider_usage(uid, &record.session.session, &run, request.after_sequence, 16).await {
+                        let observations = page.records.into_iter().map(|row| {
+                            let (observation, value) = match row.observation {
+                                TokenObservation::Unknown => ("unknown", None),
+                                TokenObservation::Estimated(n) => ("estimated", Some(n)),
+                                TokenObservation::Measured(n) => ("measured", Some(n)),
+                            };
+                            ProviderUsageObservation { sequence: row.sequence, metric: row.metric.as_str().into(),
+                                observation: observation.into(), value, recorded_ms: row.recorded_ms }
+                        }).collect();
+                        reply.code = ResultCode::Ok as i32;
+                        reply.provider_usage = Some(ProviderRunUsage {
+                            session_id: record.session.session.as_str().into(),
+                            provider: record.session.provider.as_str().into(),
+                            session_state: record.session.state.as_str().into(),
+                            after_sequence: request.after_sequence, observations, next: page.next,
+                        });
+                    }
                 }
             }
         }
@@ -140,14 +164,14 @@ pub async fn client(dir: &Path, op: Operation) -> Result<(), Box<dyn Error>> {
         Operation::Ping => println!("pong (same-UID diagnostic IPC)"),
         Operation::Status => println!("schema={} wal={} diagnostic_only=true", reply.schema_version, reply.wal_enabled),
         Operation::OwnerSummary => println!("owner_runs={} owner_interrupted={} read_only=true", reply.owner_runs, reply.owner_interrupted),
-        Operation::ReplayNext | Operation::Unspecified => return Err(ControlError::Unsupported.into()),
+        Operation::ReplayNext | Operation::ProviderRunUsage | Operation::Unspecified => return Err(ControlError::Unsupported.into()),
     }
     Ok(())
 }
 
 pub async fn replay(dir: &Path, run: &ai_domain::RunId, client: &ai_domain::ClientId) -> Result<(), Box<dyn Error>> {
     let reply = linux::request_message(dir, Request { operation: Operation::ReplayNext as i32,
-        run_id: run.as_str().to_owned(), client_id: client.as_str().to_owned() }).await?;
+        run_id: run.as_str().to_owned(), client_id: client.as_str().to_owned(), after_sequence: 0 }).await?;
     if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
     let metadata = reply.replay.ok_or(ControlError::Invalid)?;
     println!("acknowledged={}", metadata.acknowledged);
@@ -155,6 +179,23 @@ pub async fn replay(dir: &Path, run: &ai_domain::RunId, client: &ai_domain::Clie
         Some(event) => println!("sequence={} timestamp_ms={} state={}", event.sequence, event.timestamp_ms, event.state),
         None => println!("no pending event"),
     }
+    Ok(())
+}
+
+pub async fn provider_usage(dir: &Path, run: &ai_domain::RunId, after: u64) -> Result<(), Box<dyn Error>> {
+    let reply = linux::request_message(dir, Request {
+        operation: Operation::ProviderRunUsage as i32, run_id: run.as_str().into(),
+        client_id: String::new(), after_sequence: after,
+    }).await?;
+    if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
+    let data = reply.provider_usage.ok_or(ControlError::Invalid)?;
+    if data.after_sequence != after { return Err(ControlError::Invalid.into()); }
+    println!("session={} provider={} session_state={} metadata_only=true", data.session_id, data.provider, data.session_state);
+    for row in data.observations {
+        println!("sequence={} metric={} observation={} value={} recorded_ms={}", row.sequence, row.metric,
+            row.observation, row.value.map_or_else(|| "none".into(), |n| n.to_string()), row.recorded_ms);
+    }
+    if let Some(next) = data.next { println!("next={next}"); }
     Ok(())
 }
 
@@ -224,7 +265,7 @@ mod tests {
         db.append_event(&RunEvent::new(RunEventInput { run: run.clone(), owner, correlation: CorrelationId::parse("corr")?,
             version: Version::V1, sequence: 1, created_ms: 100, timestamp_ms: 101, origin: Origin::Local, state: RunState::Queued })?).await?;
         let listener = linux::Listener::bind(dir.path())?;
-        let request = Request { operation: Operation::ReplayNext as i32, run_id: "run".into(), client_id: "ui".into() };
+        let request = Request { operation: Operation::ReplayNext as i32, run_id: "run".into(), client_id: "ui".into(), after_sequence: 0 };
         for granted in [false, true] {
             if granted { db.grant_replay(uid, &run, &client).await?; }
             let server = async {
@@ -241,6 +282,80 @@ mod tests {
             } else {
                 assert_eq!(reply.code, ResultCode::Unavailable as i32);
                 assert!(reply.replay.is_none());
+            }
+        }
+        drop(listener);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_usage_through_authenticated_listener() -> Result<(), Box<dyn Error>> {
+        use ai_domain::{ConversationId, SessionId, RunId, OwnerId, CorrelationId, Origin,
+            RunEvent, RunEventInput, RunState, Version};
+        use ai_persistence::{ProviderAccountDraft, ProviderKind, BillingKind,
+            CapabilityDraft, UsageDraft, UsageMetric};
+        let dir = tempfile::tempdir_in("/tmp")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        let uid = linux::local_uid()?;
+        let owner = OwnerId::parse("local-owner")?;
+        let chat = ConversationId::parse("chat")?;
+        let session = SessionId::parse("session")?;
+        let run = RunId::parse("run")?;
+        db.bind_local_owner(uid, &owner).await?;
+        db.create_conversation(uid, &chat, 100).await?;
+        db.create_session(uid, &session, &chat, 101).await?;
+        let event = RunEvent::new(RunEventInput { owner, run: run.clone(),
+            correlation: CorrelationId::parse("corr")?, version: Version::V1,
+            sequence: 1, created_ms: 102, timestamp_ms: 102, origin: Origin::Local, state: RunState::Queued })?;
+        db.append_session_start(uid, &session, &event).await?;
+        let account = db.record_provider_account(uid, &ProviderAccountDraft {
+            id: "private-account".into(), provider: ProviderKind::Claude, billing: BillingKind::Subscription,
+            vault_ref: Some("private-vault".into()),
+        }, 0, 103).await?;
+        db.append_provider_capability(uid, &account, 0, &CapabilityDraft {
+            hash: [1;32], adapter_version: "sample".into(), expires_ms: None,
+        }, 104).await?;
+        db.bind_provider_session(uid, &session, &account, 1, "private-thread", 105).await?;
+        db.bind_provider_turn(uid, &session, &run, &account, 1, "private-turn", 106).await?;
+        for i in 0..17_u64 {
+            db.append_provider_usage(uid, &session, &run, i, &UsageDraft {
+                metric: UsageMetric::Input,
+                observation: if i == 0 { TokenObservation::Unknown } else { TokenObservation::Measured(0) },
+                evidence_ref: "private-evidence".into(),
+            }, 107 + i).await?;
+        }
+        db.revoke_provider_account(uid, &account, 124).await?;
+        let listener = linux::Listener::bind(dir.path())?;
+        let request = Request { operation: Operation::ProviderRunUsage as i32, run_id: "run".into(),
+            ..Default::default() };
+        assert_eq!(dispatch(&db, uid ^ 1, Operation::ProviderRunUsage, request.clone()).await.code,
+            ResultCode::Unavailable as i32);
+        for after in [0, 16] {
+            let server = async {
+                let peer = listener.accept().await?;
+                let peer_uid = peer.uid();
+                linux::session(peer, |op, request| dispatch(&db, peer_uid, op, request)).await
+            };
+            let (served, result) = tokio::join!(server, linux::request_message(dir.path(),
+                Request { after_sequence: after, ..request.clone() }));
+            served?;
+            let reply = result?;
+            assert_eq!(reply.code, ResultCode::Ok as i32);
+            let data = reply.provider_usage.ok_or(ControlError::Invalid)?;
+            assert_eq!(data.session_id, "session");
+            assert_eq!(data.provider, "claude");
+            assert_eq!(data.session_state, "account_revoked");
+            if after == 0 {
+                assert_eq!(data.observations.len(), 16);
+                assert_eq!(data.observations[0].value, None);
+                assert_eq!(data.next, Some(16));
+            } else {
+                assert_eq!(data.observations.len(), 1);
+                assert_eq!(data.observations[0].sequence, 17);
+                assert_eq!(data.observations[0].value, Some(0));
+                assert_eq!(data.next, None);
             }
         }
         drop(listener);

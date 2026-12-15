@@ -173,6 +173,9 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
         control::send(&mut stream, &request).await?;
         let reply = control::receive(&mut stream).await?;
         control::validate_reply(op, &reply)?;
+        if reply.provider_usage.as_ref().is_some_and(|data| data.after_sequence != request.after_sequence) {
+            return Err(ControlError::Invalid);
+        }
         Ok(reply)
     }).await.map_err(|_| ControlError::Timeout)?
 }

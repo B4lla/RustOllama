@@ -9,7 +9,7 @@ fn private_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 fn pong(op: Operation) -> Reply {
-    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None }
+    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None, provider_usage: None }
 }
 
 #[tokio::test]
