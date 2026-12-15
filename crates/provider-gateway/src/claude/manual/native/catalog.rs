@@ -13,6 +13,7 @@ use std::{fs::{self,File},io::{self,Read,Write},path::{Path,PathBuf}};
 
 const NAME:&str="claude-profiles-v1.json";
 const STAGING:&str="claude-profiles-v1.pending";
+const EXTERNAL:&str="claude-external-run-v1.pending";
 const MAX_BYTES:usize=1024*1024;
 // Defensive metadata bound, not a product quota. No implicit eviction.
 const MAX_RETIRED:usize=256;
@@ -203,6 +204,58 @@ impl StagingRecovery{
     }
 }
 
+/// External CLI is deliberately outside managed containment. This durable
+/// marker blocks cooperative selection/mutation even if its wrapper dies.
+/// Removal requires an explicit local review of external process absence;
+/// no native release proof or authorization is created by this operation.
+#[cfg(target_os="linux")]
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ExternalReview{pub token:String}
+#[cfg(target_os="linux")]
+fn external_review(journal:&Journal,owner:&OwnerId)->Result<ExternalReview,Error>{
+    available(journal)?;
+    let root=journal.root();
+    root_check(root)?;
+    if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
+    let committed=read_catalog(root)?;
+    decode_catalog(root,owner,committed.as_deref())?;
+    // Even a partially written marker remains a fence. The token binds
+    // exact current bytes, including an empty marker after interrupted IO.
+    let marker=read_bounded(root,&root.join(EXTERNAL))?.ok_or(Error::Missing)?;
+    journal.check_root().map_err(|_|Error::Uncertain)?;
+    let mut hash=Sha256::new();
+    hash.update(b"rustollama-claude-external-review-v1");
+    hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str());
+    if let Some(raw)=committed{hash.update([1]);hash.update(fingerprint(&raw));}else{hash.update([0]);}
+    hash.update(fingerprint(&marker));
+    let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    Ok(ExternalReview{token})
+}
+#[cfg(target_os="linux")]
+pub struct ExternalRecovery{journal:Journal,owner:OwnerId,review:ExternalReview}
+#[cfg(target_os="linux")]
+impl ExternalRecovery{
+    pub fn inspect(journal:Journal,owner:OwnerId)->Result<Self,Error>{
+        let review=external_review(&journal,&owner)?;
+        Ok(Self{journal,owner,review})
+    }
+    pub fn review(&self)->&ExternalReview{&self.review}
+    /// Trusted operator has independently checked all external processes
+    /// and background sessions. A token alone is NOT evidence of absence.
+    /// No signals, process adoption, or automatic release on child exit.
+    pub fn release(self,confirmed:&str)->Result<Catalog,Error>{
+        if confirmed!=self.review.token{return Err(Error::Identity);}
+        if external_review(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        let root=self.journal.root();
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        fs::remove_file(root.join(EXTERNAL)).map_err(|_|Error::Uncertain)?;
+        self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Uncertain);}
+        Catalog::open(self.journal,self.owner)
+    }
+}
+
 /// Owns the cooperative reservation lease. A live dispatcher cannot open the
 /// same journal concurrently. Never open separate roots for the same daemon.
 /// OS ACLs and hostile same-user replacement are external security gates.
@@ -234,6 +287,7 @@ impl Catalog{
         available(&journal)?;
         let root=journal.root();root_check(root)?;
         if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
+        if checked_file(root,&root.join(EXTERNAL))?{return Err(Error::Busy);}
         let raw=read_catalog(root)?;
         let Decoded{profiles,retired_homes}=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
@@ -245,6 +299,7 @@ impl Catalog{
         available(&self.journal)?;
         root_check(self.journal.root())?;
         if checked_file(self.journal.root(),&self.journal.root().join(STAGING))?{return Err(Error::Uncertain);}
+        if checked_file(self.journal.root(),&self.journal.root().join(EXTERNAL))?{return Err(Error::Busy);}
         if read_catalog(self.journal.root())?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
         self.journal.check_root().map_err(|_|Error::Uncertain)?;
         Ok(())
@@ -346,6 +401,35 @@ impl Catalog{
         let preview=super::external::Preview::new(paths,&executable,&workspace,mode)?;
         self.check_private_profile(key)?;
         Ok(preview)
+    }
+    /// Persist the external-run fence BEFORE a foreground spawn. No
+    /// automatic release, even on a failed spawn or successful child exit.
+    /// Keep this Catalog alive until the direct child's wait completes.
+    #[cfg(target_os="linux")]
+    pub fn begin_external_run(&mut self,key:&AccountKey)->Result<(),Error>{
+        self.check_private_profile(key)?;
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
+        let result=(||{
+            let root=self.journal.root();let path=root.join(EXTERNAL);
+            let mut file=journal::private_options().write(true).create_new(true)
+                .open(&path).map_err(|_|Error::Io)?;
+            verify_open(root,&path,&file)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
+            file.write_all(&nonce).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;
+            verify_open(root,&path,&file)?;
+            drop(file);
+            self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
+            if read_bounded(root,&path)?.as_deref()!=Some(nonce.as_slice())||
+                read_catalog(root)?.as_deref().map(fingerprint)!=self.committed{
+                return Err(Error::Uncertain);
+            }
+            Ok(())
+        })();
+        // This instance must never perform another profile operation after
+        // attempting to publish a fence, regardless of partial IO.
+        self.fault=true;
+        result
     }
     /// A report supplied by a human is diagnostic, not trusted evidence.
     /// No account authentication, session admission or credential import.
@@ -475,6 +559,35 @@ mod tests{
         let home=root.join(account);let config=home.join("config");let temp=home.join("temp");
         fs::create_dir_all(&config).unwrap();fs::create_dir_all(&temp).unwrap();
         Profile::new(key(account),&home,&config,&temp).unwrap()
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn external_run_fence_survives_wrapper_drop_and_requires_exact_review(){
+        use std::os::unix::fs::PermissionsExt;
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        let p=profile(&root,"first");
+        for path in [&p.home,&p.config,&p.temp]{
+            fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        c.register(p).unwrap();
+        c.begin_external_run(&key("first")).unwrap();
+        assert!(c.status().is_err());
+        assert!(Journal::open(&root).is_err());
+        drop(c);
+        assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Busy)));
+        let recovery=ExternalRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert!(matches!(recovery.release(&"0".repeat(64)),Err(Error::Identity)));
+        assert!(root.join(EXTERNAL).exists());
+        let recovery=ExternalRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        let token=recovery.review().token.clone();
+        let mut c=recovery.release(&token).unwrap();
+        assert_eq!(c.accounts().unwrap(),vec![key("first")]);
+        c.begin_external_run(&key("first")).unwrap();drop(c);
+        let recovery=ExternalRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert_ne!(recovery.review().token,token);
+        assert!(matches!(recovery.release(&token),Err(Error::Identity)));
+        assert!(root.join(EXTERNAL).exists());
     }
     #[test]
     fn register_reopen_remove_without_deleting_native_files(){

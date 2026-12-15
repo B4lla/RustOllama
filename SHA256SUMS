@@ -20,7 +20,7 @@ ccfbbaec074911eeca4ec7e4ce904d865ce9dced76c3a288ce38f58112e0cab4  README.md
 83160c6bf650d73eb6cf07b8c6ab36c401fb3e5fd866fec3ca35e893552d9d0a  bins/ai-cli/tests/smoke.rs
 7994cde97af4afb746c92e9473a00878850c323d95d2802a8e755d5c0400513a  bins/ai-daemon/Cargo.toml
 31d30a59b549d3780f306ec5dffedb1e7190f27e70a3e1f7c129becbff3cb87d  bins/ai-daemon/src/catalog.rs
-9d60eabbd9ffb074ce07f0ddb3a232d7a54e64e92db03afbc40be066fa6049c7  bins/ai-daemon/src/claude_profiles.rs
+ea404cde4711bdbfefdcc7688cd25035d2924feae4137e5976dfb5cef8163158  bins/ai-daemon/src/claude_profiles.rs
 092d871d08572c5bfe2bf91ea011a9e70352a8a8bad3f79229046ee7070fd378  bins/ai-daemon/src/claude_service.rs
 e89f351399a7e159303e436f2ec9c78818f7c31483ea4e19c2b6b18dddd1fe12  bins/ai-daemon/src/diagnostic.rs
 20134ac83c52661942acbbb43967b700ae8db18d3093cdf8eced165fab95e393  bins/ai-daemon/src/history.rs
@@ -247,7 +247,7 @@ a8a79080874207adbe0fc367432dd9834cfa3df7c9421dafa3d46ddcc197fe5c  crates/provide
 1a36b374280f0df660c5a7b45bcff14d7b32dd158a7cdb0345851f0fc60abc56  crates/provider-gateway/src/claude/manual/live_surface/local_panel.rs
 cc83eb4c42aeb2df1c90207f193fba31e7b9089c64bd785fb90fc0523a99e1ca  crates/provider-gateway/src/claude/manual/live_surface/screen.rs
 bec936d29ee7222ea6ab7973df1d107e58e20c4e5f6d6b0a1bdbef1ddd332f79  crates/provider-gateway/src/claude/manual/native.rs
-26743bf91621aa3e4d83cac64bb81d4ea8e63f94dc5233a92048518f3aad3d1d  crates/provider-gateway/src/claude/manual/native/catalog.rs
+0ecc82d09752f03e37417ab39eb3b72f045510556510341c7ae5a9336d31272f  crates/provider-gateway/src/claude/manual/native/catalog.rs
 e4cf7f01c975bcbb9b807c60092c3fd5ef1c6d3c48261088796b82bdb31354a8  crates/provider-gateway/src/claude/manual/observed.rs
 94958b104aef2d735a6dcf837da49e46847dfa8b08abfcabe1bfad08bec78f1e  crates/provider-gateway/src/claude/manual/os_identity.rs
 07b86f8e3b975ce41483e3942df4f90d590ed9d3bc2db09ef4590e76ebf9b2b7  crates/provider-gateway/src/claude/manual/os_identity/pidfd.rs
@@ -665,4 +665,5 @@ e1e0002bcd58d479ec8f904772a57d23fe48d8c7ad1d52bf81fe6fa2487a025a  docs/evidence/
 41f9d5f1dc7f95312ff83c9256587f772ef0dfebf1efc789de2e06981fd61ae5  docs/evidence/f14-claude-ipc-wire/linux-terminal-observation.md
 06df1d378f84249ace3b8cb779adcf544a762bdf565aaa9d6662337877f16253  crates/provider-gateway/src/claude/manual/native/external.rs
 75b2a4d2ec913cf6ac78367ce520229757bb5bc504b7562da6788efc4a340283  docs/evidence/f14-claude-ipc-wire/external-launch-preview.md
-b1b4c01a5c666ad476551655833a9cffe722aed1ca290ed24a3ac3b6af1e7d3a  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
+3765dbe3415f9282ef4c4ec260b147b9bb75237c9526f59db19d17df57b8757b  docs/evidence/f14-claude-ipc-wire/external-foreground-run.md
+fce13b4880abad387337b330350f15617bab24cb7e3c3f1c52c550e3940af23a  docs/evidence/f14-claude-ipc-wire/external-run-fence.md
