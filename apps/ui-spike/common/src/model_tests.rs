@@ -1957,6 +1957,8 @@
         let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a,b".into()])?else{panic!("config")};
         m.service_review.configure_history_ipc(config)?;
         assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.display().rows.is_empty());assert!(m.chat_token().is_none());
+        assert!(m.chat_copy(0,"fixture").is_none());
         let title=m.history_title_token().ok_or_else(||invalid("title"))?;
         assert!(m.history_title_key(title,Key::Insert("First title")));
         assert!(!m.history_title_key(title,Key::Insert("stale")));
@@ -1990,6 +1992,28 @@
         let next=m.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryChatNext).ok_or_else(||invalid("next"))?;
         assert!(m.dispatch(next));assert_eq!(m.composer.body_text(),"second");
         let child=m.fork_window()?;assert!(!child.any_composer_draft());Ok(())
+    }
+
+    #[cfg(all(target_os="linux",feature="history-ipc"))]
+    #[test]
+    fn live_history_composer_does_not_depend_on_fixture_chat_index()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        // No messages.jsonl: the live history path must never require it.
+        let mut m=Model::new(root.to_path_buf())?;
+        let (_,Some(config))=history_ipc::split_startup_args(vec!["fixtures".into(),"--history-ipc".into(),root.as_os_str().to_owned(),"a".into()])?else{panic!("config")};
+        m.service_review.configure_history_ipc(config)?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.display().error.is_none());assert!(m.display().rows.is_empty());
+        assert!(m.chat_token().is_none());assert!(m.chat_copy(0,"fixture").is_none());
+        assert!(m.chat_edge_action(true).is_none());
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("independent")));
+        assert!(m.dispatch(Action::Select(Panel::Settings)));assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(!m.compose_key(token,Key::Insert("stale")));
+        assert_eq!(m.composer.body_text(),"independent");
+        assert!(m.display().rows.is_empty());Ok(())
     }
 
     #[cfg(all(target_os="linux",feature="history-ipc"))]

@@ -102,6 +102,11 @@ impl Model {
 
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
     pub fn composer_token(&self) -> Option<ComposerToken> {
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            if self.display.error.is_some()||self.chat_generation==u64::MAX{return None;}
+            return Some(ComposerToken{chat_generation:self.chat_generation,revision:self.composer.revision()});
+        }
         self.chat_token()?;
         Some(ComposerToken { chat_generation:self.chat_generation,revision:self.composer.revision() })
     }

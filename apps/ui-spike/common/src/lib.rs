@@ -1317,7 +1317,15 @@ impl Model {
                 }else{self.display.start+PAGE_SIZE};
                 (self.display.panel,start)
             }
-            Action::Refresh => (self.display.panel, self.display.start),
+            Action::Refresh => {
+                #[cfg(all(target_os="linux",feature="history-ipc"))]
+                if self.display.panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+                    let action=self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcRefresh)
+                        .or_else(||self.service_review.action(Panel::Chat,ServiceReviewCommand::HistoryIpcRead));
+                    return action.is_some_and(|a|self.dispatch_inner(a));
+                }
+                (self.display.panel,self.display.start)
+            },
             _ => return false,
         };
         self.notice = None;
@@ -1406,6 +1414,17 @@ impl Model {
         } else {
             let tabs = &self.tabs;
             self.source_indexes.retain(|(source, _)| tabs.get(*source).is_some());
+        }
+        // A live history configuration is an exclusive Chat source. Never
+        // load fixture messages (or their search/index actions) for that tab.
+        #[cfg(all(target_os="linux",feature="history-ipc"))]
+        if panel==Panel::Chat&&self.service_review.history_selected_chat().is_some(){
+            self.reads.cancel();self.chat=None;self.diff=None;self.terminal_index=None;
+            self.chat_selection.reset();self.clear_chat_review();self.chat_reuse_review=None;
+            self.display=Display::empty(panel,0);
+            if let Some(generation)=self.chat_generation.checked_add(1){self.chat_generation=generation;}
+            else{self.display.error=Some("chat generation exhausted".into());}
+            return;
         }
         if self.background_reads && panel == Panel::Source {
             self.update_source_background(start, refresh);
