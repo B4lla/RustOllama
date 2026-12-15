@@ -554,6 +554,26 @@ impl<B: OsStore> Runtime<B> {
             &mut observer,clock,registration_evidence).await
     }
 
+    /// Complete the principal-local intent construction and dispatch path.
+    /// Still requires an independent deployment/peer policy authority and
+    /// real conversation/effect callbacks; never takes an IPC grant.
+    pub async fn prepare_and_send<A,H,I>(&mut self,session:&SessionId,correlation:CorrelationId,
+        input:crate::codex_intent::Input,intent_authority:&mut I,authority:&mut A,driver:&mut H,
+        startup_decoder:&mut wire_startup::Decoder,decoder:&mut wire_v2::Decoder,
+        clock:&impl Clock,registration_evidence:EvidenceId,progress:crate::codex_progress::Writer,
+    )->Result<codex_runner::Completed,Error>
+    where A:admission::Authority+journal_host::Authority+retirement::RetainedExitAuthority,
+        H:turn_driver::Host,I:crate::codex_intent::Authority,
+    {
+        let selection=&input.request.selection;
+        if !progress.matches(&self.owner,&selection.scope.conversation,&selection.run){
+            return Err(Error::Principal);
+        }
+        let intent=self.prepare_intent(session,input,intent_authority,clock).await?;
+        self.send_with_progress(session,correlation,intent,authority,driver,startup_decoder,decoder,
+            clock,registration_evidence,progress).await
+    }
+
     /// Local UI stream and cancellation channel. Commit is reported only
     /// after the broker receipt and F01 assistant-message transaction.
     pub async fn send_with_progress<A,H>(&mut self,session:&SessionId,correlation:CorrelationId,

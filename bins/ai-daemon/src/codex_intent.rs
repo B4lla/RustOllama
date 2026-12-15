@@ -21,6 +21,16 @@ pub struct Input{
     pub limits:Limits,
     pub max_tokens:u64,
 }
+impl Input{
+    /// Replace the prompt only with the exact reviewed attachment preview.
+    /// The broker and F01 transaction subsequently hash/persist these same
+    /// bytes; no hidden append after grant issuance.
+    pub fn with_confirmed_attachments(mut self,preview:crate::codex_attachments::Preview,
+        digest:broker::Hash,confirmed:bool)->Result<Self,crate::codex_attachments::Error>{
+        self.text=preview.confirm(digest,confirmed)?;
+        Ok(self)
+    }
+}
 pub struct Review{
     pub live:Live,
     pub host:HostObservation,
