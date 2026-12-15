@@ -122,8 +122,19 @@ impl<J: Journal> Service<J> {
         self.dispatcher.gate.advance(now).map_err(super::super::Error::from)?;
         Ok(())
     }
+    // An authority mismatch must withdraw the whole mounted projection,
+    // not merely fail a future invocation while the UI advertises stale
+    // sessions. Unknown/dispatch holds remain in the durable journal.
+    fn ready_or_retire(&mut self,now:u64)->Result<(),Error>{
+        if let Err(e)=self.dispatcher.ready(){
+            self.close_all(now)?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
     pub fn marketplace(&mut self, now: u64) -> Result<MarketplaceSnapshot, Error> {
         self.maintain(now)?;
+        self.ready_or_retire(now)?;
         Ok(self.manager.marketplace_snapshot(now)?)
     }
     pub fn install(&mut self, expected: u64, manifest: Manifest, now: u64) -> Result<(), Error> {
@@ -152,8 +163,8 @@ impl<J: Journal> Service<J> {
             .and_then(|_| self.invalidate(now)) {
             sdk.close(); return Err(e);
         }
-        if let Err(e) = self.dispatcher.ready() {
-            sdk.close(); return Err(e.into());
+        if let Err(e) = self.ready_or_retire(now) {
+            sdk.close(); return Err(e);
         }
         let descriptors = catalog.descriptors().iter().filter(|d|
             self.dispatcher.permissions.decide(&self.manager.scope, &d.key, d.action) != Decision::Deny)
@@ -176,7 +187,7 @@ impl<J: Journal> Service<J> {
     pub fn select(&mut self, expected: u64, binding: &Binding, key: &ToolKey,
         mode: ToolExposureMode, now: u64) -> Result<(), Error> {
         self.maintain(now)?;
-        self.dispatcher.ready()?;
+        self.ready_or_retire(now)?;
         if !self.router.is_live(binding) { return Err(Error::Stale); }
         self.manager.select_at_revision(expected, binding, key, mode, now)?;
         self.invalidate(now)
@@ -200,7 +211,7 @@ impl<J: Journal> Service<J> {
     pub fn begin_turn(&mut self, turn: u64, on_demand: &[ToolKey], max_bytes: usize,
         now: u64) -> Result<PromptSnapshot, Error> {
         self.maintain(now)?;
-        self.dispatcher.ready()?;
+        self.ready_or_retire(now)?;
         if self.phase() != Phase::Idle { return Err(Error::Stale); }
         let revision = self.manager.revision;
         self.manager.sync_registry(&mut self.registry, &self.dispatcher.permissions, revision, now)?;
@@ -211,6 +222,7 @@ impl<J: Journal> Service<J> {
     pub fn prepare(&mut self, binding: &Binding, key: &ToolKey, args: &str,
         now: u64, ttl: u64) -> Result<Review, Error> {
         self.maintain(now)?;
+        self.ready_or_retire(now)?;
         let (_, expires) = self.router.session_fence(binding).ok_or(Error::Stale)?;
         Ok(self.dispatcher.prepare(&mut self.manager, &mut self.registry, binding, key,
             args, now, ttl.min(expires.saturating_sub(now)))?)
@@ -221,11 +233,14 @@ impl<J: Journal> Service<J> {
     pub fn confirm(&mut self, review: &Review, confirmed: bool, now: u64, expires: u64)
         -> Result<Confirmation, Error> {
         self.maintain(now)?;
+        self.ready_or_retire(now)?;
         Ok(self.dispatcher.confirm(review, confirmed, now, expires)?)
     }
     pub fn execute<C: FnMut() -> u64>(&mut self, confirmation: Confirmation,
         cancellation: &Cancellation, mut clock: C) -> Result<CompletedCall, Error> {
-        self.maintain(clock())?;
+        let before=clock();
+        self.maintain(before)?;
+        self.ready_or_retire(before)?;
         let review = confirmation.review.clone();
         let details = self.dispatcher.review_details(&review)?;
         let binding = details.binding.clone();
@@ -249,7 +264,7 @@ impl<J: Journal> Service<J> {
         Ok(CompletedCall { audit: execution.audit, delivery })
     }
     fn can_deliver(&mut self, d: &Delivery, fingerprint: [u8;32], now: u64) -> bool {
-        self.maintain(now).is_ok() && self.dispatcher.ready().is_ok()
+        self.maintain(now).is_ok() && self.ready_or_retire(now).is_ok()
             && d.gate_instance == self.dispatcher.gate.instance
             && d.scope == self.manager.scope && d.run == self.dispatcher.gate.run
             && d.turn == self.dispatcher.gate.current_turn()

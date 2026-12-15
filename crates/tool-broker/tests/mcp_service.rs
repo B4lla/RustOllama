@@ -7,9 +7,10 @@ use ai_tool_broker::{Action, Decision, Scope, connectors::{AccountKey, Binding, 
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Default)]
-struct Journal { permissions: Option<dp::Permissions>, pending: Option<dp::Intent>, records: Vec<Output> }
+struct Journal { permissions: Option<dp::Permissions>, pending: Option<dp::Intent>, records: Vec<Output>, unavailable:Cell<bool> }
 impl dp::Journal for Journal {
     fn load_permissions(&self, scope: &Scope) -> Result<dp::Permissions, dp::JournalError> {
+        if self.unavailable.get(){return Err(dp::JournalError);}
         Ok(self.permissions.clone().unwrap_or_else(|| dp::Permissions::new(scope.clone())))
     }
     fn save_permissions(&mut self, expected: u64, next: &dp::Permissions) -> Result<(), dp::JournalError> {
@@ -126,4 +127,49 @@ fn empty_catalog_and_expired_session_do_not_leak_tools() {
     assert_eq!(closed.get(),1);
     assert!(service.begin_turn(2,&[],4096,101).unwrap().tools().is_empty());
     assert!(service.prepare(&binding,&key,"{}",102,10).is_err());
+}
+
+
+#[test]
+fn external_authority_loss_retires_mounted_route_and_pending_confirmation(){
+    let (mut service,binding,key,calls,closed)=setup();
+    let review=service.prepare(&binding,&key,"{}",6,30).unwrap();
+    let confirmation=service.confirm(&review,true,7,30).unwrap();
+    service.journal().unavailable.set(true);
+    assert!(service.marketplace(8).is_err());
+    assert_eq!(closed.get(),1);
+    service.journal().unavailable.set(false);
+    assert!(service.execute(confirmation,&dp::Cancellation::default(),||9).is_err());
+    assert_eq!(calls.get(),0);
+    assert!(service.begin_turn(2,&[],4096,10).unwrap().tools().is_empty());
+}
+#[test]
+fn external_authority_loss_prevents_result_delivery(){
+    let (mut service,binding,key,calls,closed)=setup();
+    let completed=execute(&mut service,&binding,&key);
+    service.journal().unavailable.set(true);
+    assert!(service.release(completed,"local-model",||9,|_|panic!("stale result must not prompt")).is_err());
+    assert_eq!(calls.get(),1);assert_eq!(closed.get(),1);
+}
+#[test]
+fn persisted_review_digest_binds_output_policy_not_incarnation(){
+    let (first,_)=catalog(1);
+    let (second,_)=catalog(2);
+    let digest=[7;32];
+    assert_eq!(first.review_digest(digest),second.review_digest(digest));
+    assert_ne!(first.review_digest(digest),first.review_digest([8;32]));
+    let change=|schema:Option<String>,fields:Vec<FieldRule>| {
+        let d=&first.descriptors()[0];
+        ReviewedCatalog::new(first.session().clone(),&manifest(),vec![ReviewedToolSpec{
+            name:d.key.name.clone(),description:d.description.clone(),action:d.action,
+            input_schema:first.input_schema(&d.key).unwrap().to_owned(),output_schema:schema,
+            consumer_fields:fields,
+        }]).unwrap()
+    };
+    let schema=r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false}"#.to_owned();
+    assert_ne!(first.review_digest(digest),change(Some(schema.clone()),vec![]).review_digest(digest));
+    assert_ne!(first.review_digest(digest),change(Some(schema),vec![
+        FieldRule{name:"count".into(),kind:FieldKind::Integer{min:0,max:20}}
+    ]).review_digest(digest));
+    assert_ne!(first.review_digest(digest),change(None,vec![]).review_digest(digest));
 }

@@ -282,7 +282,11 @@ impl ReviewedCatalog {
             // constructor; the descriptor's reviewed action is included.
             if let Some(d)=self.descriptors.iter().find(|d|d.key==t.key){
                 field(&mut h,d.description.as_bytes());
-                field(&mut h,format!("{:?}",d.action).as_bytes());
+                h.update([match d.action{
+                    crate::Action::Read=>1,crate::Action::Write=>2,crate::Action::Execute=>3,
+                    crate::Action::Network=>4,crate::Action::Credential=>5,crate::Action::Delete=>6,
+                    crate::Action::GitMutation=>7,crate::Action::Install=>8,
+                }]);
             }
             match &t.output_schema{
                 Some(s)=>{h.update([1]);field(&mut h,s.as_bytes());}
