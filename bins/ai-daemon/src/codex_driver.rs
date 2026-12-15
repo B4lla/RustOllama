@@ -1,8 +1,9 @@
 //! Principal-local integration of the brokered Codex driver into the
 //! daemon's existing run/session persistence. No public IPC or CLI route
 //! is enabled until the F01 authority/registry and OS host are installed.
-use ai_domain::{Origin, RunEvent, RunEventInput, RunState, SessionId, Version};
-use ai_persistence::{Instance, StoreError};
+use ai_domain::{MessageId, Origin, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
+use ai_persistence::{ImportMessage, Instance, MessageRole, StoreError};
+use sha2::{Digest, Sha256};
 use ai_provider_gateway::{
     codex::{self, profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
     credential_broker::host::{self, codex_runner},
@@ -37,6 +38,15 @@ fn next_event(previous: &RunEvent, state: RunState, now: u64) -> Result<RunEvent
         origin: Origin::ExternalProvider, state,
     }).map_err(|_| Error::Review)
 }
+fn message_id(run: &RunId, index: usize) -> Result<MessageId, Error> {
+    let mut digest = Sha256::new();
+    digest.update(b"rust-ai/codex-chat-message/v1");
+    digest.update((run.as_str().len() as u64).to_le_bytes());
+    digest.update(run.as_str().as_bytes());
+    digest.update((index as u64).to_le_bytes());
+    MessageId::parse(&format!("codex-{:x}", digest.finalize()))
+        .map_err(|_| Error::PublicationContract)
+}
 fn terminal(outcome: codex::Outcome) -> Result<RunState, Error> {
     match outcome {
         codex::Outcome::Completed => Ok(RunState::Completed),
@@ -63,6 +73,10 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     let selection = &intent.request.selection;
     let owner = selection.scope.owner.clone();
     let run = selection.run.clone();
+    let conversation = selection.scope.conversation.clone();
+    // This route is specifically the authorized local chat, not a remote
+    // metadata-only native dispatch. No implicit transcript import.
+    if !intent.request.capture_response { return Err(Error::Review); }
     if !db.provider_run_ready(uid, &owner, &run, session, &selection.scope.conversation).await? {
         return Err(Error::Review);
     }
@@ -93,13 +107,28 @@ where B: OsStore, A: admission::Authority + journal_host::Authority + retirement
     let state = terminal(completed.report.outcome).map_err(|_| Error::PublicationContract)?;
     let now = clock.now_ms().map_err(Error::PublicationClock)?;
     let event = next_event(&preparing, state, now).map_err(|_| Error::PublicationContract)?;
-    db.append_event(&event).await.map_err(Error::Publication)?;
+    let messages = completed.report.responses.iter().enumerate()
+        .map(|(index, text)| Ok(ImportMessage {
+            id: message_id(&run, index)?, role: MessageRole::Assistant,
+            body: text.clone(), created_ms: now,
+        }))
+        .collect::<Result<Vec<_>, Error>>()?;
+    db.complete_provider_run(uid, session, &conversation, &event, &messages)
+        .await.map_err(Error::Publication)?;
     Ok(completed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn message_ids_are_stable_across_publication_attempts_and_separate_items() {
+        let run = RunId::parse("one").unwrap_or_else(|_| unreachable!());
+        let other = RunId::parse("two").unwrap_or_else(|_| unreachable!());
+        assert_eq!(message_id(&run, 0).ok(), message_id(&run, 0).ok());
+        assert_ne!(message_id(&run, 0).ok(), message_id(&run, 1).ok());
+        assert_ne!(message_id(&run, 0).ok(), message_id(&other, 0).ok());
+    }
     #[test]
     fn ambiguous_provider_outcome_is_not_a_terminal_event() {
         assert!(terminal(codex::Outcome::Unknown).is_err());

@@ -12,6 +12,7 @@ ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 ai-provider-gateway = { path = "../../crates/provider-gateway" }
 tokio.workspace = true
+sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2.workspace = true
