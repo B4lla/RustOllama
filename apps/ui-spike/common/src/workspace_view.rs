@@ -188,6 +188,7 @@ impl ParkedDraft {
 enum HitStatus{ Verified{line:usize,offset:usize,row:Option<usize>}, Changed }
 pub(crate) struct WorkspaceView {
     config:Option<(PathBuf,PathBuf)>,
+    mapped_scope:Option<String>,
     active:bool,
     revision:u64,
     location:Location,
@@ -223,7 +224,7 @@ pub(crate) struct WorkspaceView {
 }
 impl Default for WorkspaceView{
     fn default()->Self{
-        Self{config:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
+        Self{config:None,mapped_scope:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
             payload:None,global_input:None,batch:None,batch_applied:None,search_running:false,pending_hit:None,hit_status:None,back_results:None,draft:None,parked:Vec::new(),pinned:None,pinned_view:None,draft_list:false,browse_location:Location::Root,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
     }
 }
@@ -232,6 +233,27 @@ impl Drop for WorkspaceView{
 }
 impl WorkspaceView{
     pub(crate) fn configure(&mut self,root:PathBuf,control:PathBuf){self.config=Some((root,control));}
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn can_switch_files(&self,binding:&crate::db_review::FileBinding)->bool{
+        if self.busy()||self.mutation_in_flight()||self.revision>=u64::MAX-1{return false;}
+        if self.mapped_scope.as_deref()==Some(binding.label().as_str())&&
+            self.config.as_ref().is_some_and(|(root,control)|root==&binding.root&&control==&binding.control){return true;}
+        // No silent loss of drafts, recovery or a receipt from another root.
+        self.open_count()==0&&self.attention_count()==0&&self.recovery.is_none()&&!self.write_status.uncertain()
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    pub(crate) fn activate_files(&mut self,binding:crate::db_review::FileBinding,locale:Locale)->bool{
+        if !self.can_switch_files(&binding){return false;}
+        let label=binding.label();
+        if self.mapped_scope.as_deref()==Some(label.as_str())&&self.config.as_ref().is_some_and(|(root,control)|root==&binding.root&&control==&binding.control){
+            if self.active{return true;}
+            return self.apply(self.revision,WorkspaceCommand::Open,locale);
+        }
+        let revision=self.revision+1;
+        *self=Self{config:Some((binding.root,binding.control)),mapped_scope:Some(label),revision,active:true,..Self::default()};
+        if !self.enqueue(Location::Root){return false;}
+        self.rebuild(locale);true
+    }
     pub(crate) fn enable_write_lab(&mut self){if self.config.is_some(){self.write_enabled=true;}}
     pub(crate) fn mutation_in_flight(&self)->bool{
         self.write_running||self.pending.as_ref().is_some_and(|r|r.mutation.is_some())
@@ -1293,6 +1315,9 @@ impl WorkspaceView{
         let mut lines=vec![if self.write_enabled{tr(locale,"Trusted F04 write laboratory · explicit confirmation only","Laboratorio F04 de escritura · solo con confirmación explícita")}
             else{tr(locale,"Trusted workspace · no source writes","Workspace de confianza · sin escritura de código")}.into(),
             format!("{}: {}",tr(locale,"Location","Ubicación"),self.location.logical().map_or_else(||"/".into(),|p|escaped(p.as_bytes(),256)))];
+        if let Some(scope)=&self.mapped_scope{
+            lines.insert(1,format!("{}: {scope}",tr(locale,"Explicitly opened catalog mapping","Asociación de catálogo abierta explícitamente")));
+        }
         if self.mutation_in_flight(){
             lines.push(tr(locale,"Confirmed mutation in progress; wait for its outcome. Do not terminate the process.","Mutación confirmada en curso; espera el resultado. No termines el proceso.").into());return lines;
         }
