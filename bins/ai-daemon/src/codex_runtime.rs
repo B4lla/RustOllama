@@ -456,6 +456,35 @@ impl<B: OsStore> Runtime<B> {
         Ok(())
     }
 
+    /// Resolve a current selection from the actual published local and
+    /// central account registries. The external profile review is supplied
+    /// by the authenticated host, not by an IPC caller/model.
+    pub async fn prepare_selection(&mut self,session:&SessionId,segment:&Segment,run:ai_domain::RunId,
+        review:crate::codex_intent::ProfileReview,clock:&impl Clock)
+        ->Result<crate::codex_intent::Selection,Error>{
+        self.principal().await?;
+        let key=&review.snapshot.key;
+        let scope=&review.snapshot.scope;
+        self.account(key)?;
+        if scope.owner!=self.owner||!self.db.provider_chat_admissible(self.local.storage(),&self.owner,session,
+            &scope.conversation,&scope.workspace,scope.project.as_ref(),&run).await?{
+            return Err(Error::Principal);
+        }
+        if !self.registry.review_ready(&self.journal,&mut self.profile_anchor,key).map_err(Error::Registry)?{
+            return Err(Error::RecoveryRequired);
+        }
+        let view=self.journal.view(key)?.ok_or(Error::RecoveryRequired)?;
+        let selection=crate::codex_intent::selection(review,&view,segment,run,clock.now_ms()?)
+            .map_err(Error::Intent)?;
+        self.registry.review_selection(&self.journal,&mut self.profile_anchor,&selection.selection,clock.now_ms()?)
+            .map_err(Error::Registry)?;
+        // Also check broker availability/revocation and exact native locator
+        // now; construction itself neither issues a grant nor reserves a run.
+        self.service.lock().await.select_codex_profile(&self.journal,&mut self.profile_anchor,
+            clock,&selection.selection).await.map_err(Error::Accounts)?;
+        Ok(selection)
+    }
+
     /// Construct the exact broker request locally. The UI never chooses a
     /// credential locator, session digest, nonce, or serialized broker grant.
     /// Independently reviewed live evidence remains mandatory.

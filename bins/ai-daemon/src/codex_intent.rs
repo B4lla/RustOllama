@@ -41,8 +41,8 @@ pub trait Authority{
     /// Must verify authenticated local peer, active job, profile/official
     /// surface, permissions, distribution and no-extra-cost policy.
     /// A reserved incarnation is not a running child.
-    fn review(&mut self,request:&Request,access:&Access,session:broker::Hash,now:u64)
-        ->impl std::future::Future<Output=Result<Review,Error>>+'_ ;
+    fn review<'a>(&'a mut self,request:&'a Request,access:&'a Access,session:broker::Hash,now:u64)
+        ->impl std::future::Future<Output=Result<Review,Error>>+'a;
 }
 pub(crate) async fn build(input:Input,credential:CredentialRef,authority:&mut impl Authority,
     clock:&impl Clock)->Result<Intent,Error>{
@@ -88,4 +88,62 @@ pub(crate) async fn build(input:Input,credential:CredentialRef,authority:&mut im
         grant_evidence:reviewed.grant_evidence,completion_evidence:reviewed.completion_evidence,nonce,confirmed:true};
     intent.validate().map_err(Error::Runner)?;
     Ok(intent)
+}
+
+/// Independent profile/entitlement review by the installed principal-side
+/// authority. Metadata in the durable registry alone does not establish
+/// a current subscription, distribution approval or effective policy.
+pub struct ProfileReview{
+    pub snapshot:ai_provider_gateway::AccountSnapshot,
+    pub negotiated:ai_provider_gateway::Negotiated,
+    pub identity:broker::Hash,
+    pub profile:broker::Hash,
+    pub release:broker::Hash,
+    pub schema:broker::Hash,
+    pub policy:broker::Hash,
+    pub observed_ms:u64,
+    pub expires_ms:u64,
+    pub selection_evidence:EvidenceId,
+    pub access_evidence:EvidenceId,
+    pub confirmed:bool,
+    pub official_route_verified:bool,
+    pub distribution_authorized:bool,
+    pub zero_additional_api_cost:bool,
+}
+pub struct Selection{
+    pub selection:ai_provider_gateway::codex::profile_journal::SelectionReview,
+    pub access:ai_provider_gateway::lifecycle::AccessReview,
+    pub negotiated:ai_provider_gateway::Negotiated,
+}
+/// Derive selection from exact local journal state and external policy
+/// review. Never copy a caller-selected generation or native identity
+/// without comparing it to the published registry.
+pub(crate) fn selection(review:ProfileReview,view:&ai_provider_gateway::codex::profile_journal::View,
+    segment:&ai_provider_gateway::lifecycle::sessions::Segment,run:ai_domain::RunId,now:u64)
+    ->Result<Selection,Error>{
+    use ai_provider_gateway::{AccountState,codex::profile_journal::{SelectionReview,Status},
+        lifecycle::{AccessReview,Surface}};
+    let binding=segment.thread.binding();
+    let expires=review.expires_ms.min(review.snapshot.valid_until_ms).min(review.negotiated.valid_until_ms);
+    if view.status!=Status::Ready||view.held||view.generation==0
+        ||view.identity!=Some(review.identity)||view.profile!=review.profile
+        ||view.release!=review.release||view.schema!=review.schema||view.policy!=review.policy
+        ||segment.policy_revision!=view.policy||review.snapshot.state!=AccountState::Active
+        ||review.snapshot.billing!=Billing::Subscription||review.snapshot.key.provider.as_str()!="codex"
+        ||review.snapshot.key!=binding.selection().account||review.snapshot.scope!=binding.selection().scope
+        ||review.snapshot.scope.owner!=review.snapshot.key.owner||binding.selection().mode!=Mode::NativeAgent
+        ||review.observed_ms>now||now>=expires||expires-review.observed_ms>60_000
+        ||review.selection_evidence==review.access_evidence
+        ||!review.confirmed||!review.official_route_verified||!review.distribution_authorized
+        ||!review.zero_additional_api_cost||binding.revalidate(&review.snapshot,&review.negotiated,now).is_err(){
+        return Err(Error::Review);
+    }
+    let selection=SelectionReview{scope:review.snapshot.scope.clone(),snapshot:review.snapshot,generation:view.generation,
+        profile:view.profile,identity:review.identity,release:view.release,policy:view.policy,run,
+        observed_ms:review.observed_ms,expires_ms:expires,evidence:review.selection_evidence,
+        confirmed:true,registry_verified:true,official_route_verified:true,zero_additional_api_cost:true};
+    let access=AccessReview{binding:binding.clone(),surface:Surface::CodexAppServer,release:view.release,
+        profile_root:view.profile,native_identity:review.identity,policy_revision:view.policy,
+        evidence:review.access_evidence,reviewed_at_ms:review.observed_ms,expires_at_ms:expires,distribution_authorized:true};
+    Ok(Selection{selection,access,negotiated:review.negotiated})
 }
