@@ -143,14 +143,14 @@ impl<'a> HostedRuntime<'a> {
     }
     /// Pin only after an exact canonical/native review. Worker identities
     /// include the runtime epoch; a recycled numeric ID cannot match.
-    fn pin_worker(&mut self, worker: pg::lifecycle::WorkerId) -> Result<(), Error> {
+    pub(crate) fn pin_worker(&mut self, worker: pg::lifecycle::WorkerId) -> Result<(), Error> {
         if self.worker.is_some_and(|w| w != worker) {
             return Err(Error::Binding);
         }
         self.worker = Some(worker);
         Ok(())
     }
-    fn seal(&mut self) {
+    pub(crate) fn seal(&mut self) {
         self.reconcile = true;
         drop(self.history.take());
         if let Controller::Active(e) = &mut self.controller {
