@@ -75,6 +75,7 @@ pub struct Runtime{
 pub struct Review{
     account:AccountKey,exe:PathBuf,workspace:PathBuf,mode:Mode,runtime:Runtime,
     env:Vec<(&'static str,OsString)>,sha256:[u8;32],token:String,
+    root:PathBuf,catalog_stamp:Option<[u8;32]>,idle_stamp:Option<[u8;32]>,
 }
 impl Review{
     pub fn account(&self)->&AccountKey{&self.account}
@@ -157,17 +158,31 @@ fn token(review:&Review)->Result<String,Error>{
     fn field(h:&mut Sha256,value:&str){
         h.update((value.len() as u64).to_le_bytes());h.update(value.as_bytes());
     }
-    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v1");
+    let mut h=Sha256::new();h.update(b"rustollama-claude-windows-external-v2");
     field(&mut h,review.account.owner.as_str());field(&mut h,review.account.account.as_str());
-    for path in [&review.exe,&review.workspace]{
+    for path in [&review.root,&review.exe,&review.workspace]{
         field(&mut h,path.to_str().ok_or(Error::Path)?);
     }
     h.update([review.mode.review_tag()]);
     h.update(review.sha256);
+    for stamp in [review.catalog_stamp,review.idle_stamp]{
+        match stamp{Some(stamp)=>{h.update([1]);h.update(stamp);},None=>h.update([0])}
+    }
     for (key,value) in &review.env{
         field(&mut h,key);field(&mut h,value.to_str().ok_or(Error::Path)?);
     }
     Ok(h.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+}
+#[cfg(feature="claude-windows-acl-lab")]
+fn profile_directory_name(account:&AccountId,nonce:[u8;32])->Result<String,Error>{
+    if nonce==[0;32]{return Err(Error::Uncertain);}
+    let mut digest=Sha256::new();
+    digest.update(b"rustollama-claude-windows-profile-v2\0");
+    digest.update((account.as_str().len() as u64).to_le_bytes());
+    digest.update(account.as_str().as_bytes());
+    digest.update(nonce);
+    Ok(format!("profile-{}",digest.finalize().iter().map(|b|format!("{b:02x}"))
+        .collect::<Vec<_>>().join("")))
 }
 fn runtime_paths(runtime:&Runtime)->Result<(PathBuf,PathBuf,PathBuf,Option<PathBuf>),Error>{
     let root=canonical(&runtime.system_root,false)?;
@@ -276,6 +291,10 @@ impl<A:Access> WindowsCatalog<A>{
         self.check()?;
         let key=account(&self.catalog.owner,id)?;
         if self.catalog.accounts()?.contains(&key){return Err(Error::Identity);}
+        // Check the existing registry limit before creating any directories.
+        if self.catalog.profiles.values.len()>=super::MAX_PROFILES{
+            return Err(Error::Native(super::NativeError::Limit));
+        }
         let root=self.catalog.journal.root().to_owned();
         let parent=root.join("claude-profile-homes");
         // Parent may contain registered profiles but must not be a profile
@@ -290,13 +309,12 @@ impl<A:Access> WindowsCatalog<A>{
                 acl::create_private_directory(&self.principal,&root,"claude-profile-homes")?,
             Err(_)=>return Err(Error::Io),
         };
-        // Use the entire account hash, not an arbitrary Windows path
-        // component or a DOS device alias from an account ID.
-        let mut digest=Sha256::new();
-        digest.update(b"rustollama-claude-windows-profile-v1\0");
-        digest.update(key.account.as_str().as_bytes());
-        let name=format!("profile-{}",digest.finalize().iter().map(|b|format!("{b:02x}"))
-            .collect::<Vec<_>>().join(""));
+        // A new physical profile generation even when a retired account
+        // ID is explicitly registered again. Never adopt the old home or
+        // a partially provisioned directory, even if its ID matches.
+        let mut nonce=[0u8;32];
+        getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
+        let name=profile_directory_name(&key.account,nonce)?;
         let proposed=parent.join(&name);
         if self.catalog.profiles.values.iter().any(|p|overlap(&proposed,&p.home))||
             self.catalog.retired_homes.iter().any(|home|overlap(&proposed,home)){
@@ -366,7 +384,9 @@ impl<A:Access> WindowsCatalog<A>{
         ];
         if let Some(bash)=&git_bash{env.push(("CLAUDE_CODE_GIT_BASH_PATH",bash.as_os_str().to_owned()));}
         let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,mode,
-            runtime:Runtime{system_root,git_bash},env,token:String::new()};
+            runtime:Runtime{system_root,git_bash},env,token:String::new(),
+            root:self.catalog.journal.root().to_owned(),catalog_stamp:self.catalog.committed,
+            idle_stamp:super::fixed_fence::idle_stamp(self.catalog.journal.root())?};
         review.token=token(&review)?;
         private(&mut self.access,&p,&self.catalog.owner)?;
         self.check()?;
@@ -383,9 +403,15 @@ impl<A:Access> WindowsCatalog<A>{
         if confirmed!=review.token()||review.account.owner!=self.catalog.owner{return Err(Error::Identity);}
         let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
         if &current!=review{return Err(Error::Uncertain);}
+        let consent_started=std::time::Instant::now();
         self.access.confirm_run(review)?;
+        // A blocked console read cannot be cancelled by this synchronous
+        // path, but a late reply never authorizes process creation.
+        if consent_started.elapsed()>=std::time::Duration::from_secs(120){return Err(Error::Uncertain);}
         let current=self.preview(review.account.account.clone(),&review.exe,&review.workspace,review.mode,review.runtime.clone())?;
-        if &current!=review{return Err(Error::Uncertain);}
+        if &current!=review||consent_started.elapsed()>=std::time::Duration::from_secs(120){
+            return Err(Error::Uncertain);
+        }
         Ok(())
     }
     fn begin_external(&mut self,review:&Review,confirmed:&str)->Result<ExternalReview,Error>{
@@ -401,6 +427,10 @@ impl<A:Access> WindowsCatalog<A>{
     }
     fn check_external_fence(&mut self,review:&Review,fence:&ExternalReview)->Result<(),Error>{
         let root=self.catalog.journal.root();
+        if review.root!=root||review.catalog_stamp!=self.catalog.committed||
+            super::read_catalog(root)?.as_deref().map(super::fingerprint)!=review.catalog_stamp{
+            return Err(Error::Uncertain);
+        }
         // Recheck the selected profile and runtime after publication,
         // without using the now deliberately fenced Catalog::ready().
         let profile=self.catalog.profiles.select(&review.account)?.clone();
@@ -563,6 +593,7 @@ impl WindowsCatalog<local_access::LocalAccess>{
         self.confirm_external(review,confirmed)?;
         let root=self.catalog.journal.root().to_owned();
         let mut guard=super::fixed_fence::Guard::open_idle(&root)?;
+        guard.require_idle_stamp(review.idle_stamp.ok_or(Error::Missing)?)?;
         self.catalog.fault=true;
         let (binding,uptime)=self.access.restart_sample()?;
         guard.begin_recoverable(binding,uptime)?;
@@ -747,7 +778,8 @@ mod tests{
             workspace:PathBuf::from(r"C:\projects\first"),mode:Mode::Open,
             runtime:Runtime{system_root:PathBuf::from(r"C:\Windows"),git_bash:None},
             env:vec![("CLAUDE_CONFIG_DIR",r"C:\profiles\first\config".into())],
-            sha256:[1;32],token:String::new()};
+            sha256:[1;32],token:String::new(),root:PathBuf::from(r"C:\store"),
+            catalog_stamp:Some([3;32]),idle_stamp:Some([4;32])};
         r.token=token(&r).unwrap();r
     }
     #[test]
@@ -785,6 +817,25 @@ mod tests{
         assert_ne!(token(&changed).unwrap(),r.token);
         changed=r.clone();changed.sha256=[2;32];
         assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.root=PathBuf::from(r"C:\other-store");
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.catalog_stamp=Some([5;32]);
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.idle_stamp=Some([6;32]);
+        assert_ne!(token(&changed).unwrap(),r.token);
+        changed=r.clone();changed.idle_stamp=None;
+        assert_ne!(token(&changed).unwrap(),r.token);
         assert_eq!(r.command().get_args().count(),0);
+    }
+    #[cfg(feature="claude-windows-acl-lab")]
+    #[test]
+    fn recreated_account_gets_distinct_private_generation(){
+        let id=AccountId::parse("first").unwrap();
+        let other=AccountId::parse("second").unwrap();
+        let a=profile_directory_name(&id,[7;32]).unwrap();
+        assert_eq!(a.len(),72);
+        assert_ne!(a,profile_directory_name(&id,[8;32]).unwrap());
+        assert_ne!(a,profile_directory_name(&other,[7;32]).unwrap());
+        assert!(profile_directory_name(&id,[0;32]).is_err());
     }
 }

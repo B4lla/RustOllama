@@ -56,8 +56,16 @@ impl State{
 fn read(root:&Path)->Result<Option<State>,Error>{
     read_bounded(root,&root.join(NAME))?.map(|raw|State::decode(&raw)).transpose()
 }
+pub(super) fn idle_stamp(root:&Path)->Result<Option<[u8;32]>,Error>{
+    match read(root)?{
+        None=>Ok(None),
+        Some(State{phase:Phase::Idle,nonce,..})=>Ok(Some(nonce)),
+        Some(State{phase:Phase::Pending,..})=>Err(Error::Busy),
+        Some(State{phase:Phase::Provisioning,..})=>Err(Error::Uncertain),
+    }
+}
 pub(super) fn provisioned_idle(root:&Path)->Result<bool,Error>{
-    Ok(matches!(read(root)?,Some(State{phase:Phase::Idle,..})))
+    Ok(idle_stamp(root)?.is_some())
 }
 pub(super) fn check_idle(root:&Path)->Result<(),Error>{
     match read(root)?{
@@ -100,6 +108,12 @@ impl Guard{
             .open(root.join(NAME)).map_err(|_|Error::Io)?;
         let mut guard=Self{root:root.to_owned(),file,state};
         guard.check()?;Ok(guard)
+    }
+    #[cfg(feature="claude-windows-tracked-external-lab")]
+    pub(super) fn require_idle_stamp(&mut self,expected:[u8;32])->Result<(),Error>{
+        self.check()?;
+        if self.state.phase!=Phase::Idle||self.state.nonce!=expected{return Err(Error::Uncertain);}
+        Ok(())
     }
     pub(super) fn check(&mut self)->Result<(),Error>{
         let path=self.root.join(NAME);
