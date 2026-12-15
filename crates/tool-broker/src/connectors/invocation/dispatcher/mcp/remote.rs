@@ -128,7 +128,7 @@ pub struct RemoteSession<A: Authority> {
     policy: Policy,
     remote: RemotePolicy,
     authority: A,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     keys: BTreeMap<String, ToolKey>,
     used: BTreeSet<[u8;32]>,
     expires: u64,
@@ -213,7 +213,7 @@ impl<A: Authority> RemoteSession<A> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Error::Invalid)?;
         Ok(Self { session, target, binding, manager, book,
             #[cfg(feature="mcp-broker-custody")] stage, discovery, policy, remote,
-            authority, runtime, keys, used:BTreeSet::new(), expires, last:after, closed:false })
+            authority, runtime:Some(runtime), keys, used:BTreeSet::new(), expires, last:after, closed:false })
     }
     pub fn expires_ms(&self) -> u64 { self.expires }
     fn stop(&mut self, fingerprint: [u8;32]) {
@@ -260,7 +260,7 @@ impl<A: Authority> RemoteSession<A> {
         let policy = &self.policy;
         let output = {
             let mut host = FencedHost(&fence);
-            self.runtime.block_on(async {
+            self.runtime.as_ref().ok_or(Error::Closed)?.block_on(async {
                 tokio::time::timeout(Duration::from_millis(deadline-now),
                     connector_session::invoke_read(manager,book,binding,target,plan,
                         remote,policy,&mut host,||wait_stop(&fence))).await
@@ -289,7 +289,15 @@ impl<A: Authority> SdkSession for RemoteSession<A> {
     fn quarantine(&mut self, id: [u8;32]) { self.stop(id); }
 }
 impl<A: Authority> Drop for RemoteSession<A> {
-    fn drop(&mut self) { self.stop([0;32]); }
+    fn drop(&mut self) {
+        self.stop([0;32]);
+        // A host may abandon its mount from an async task even though
+        // calls themselves run on the principal's blocking thread.
+        if let Some(runtime)=self.runtime.take(){
+            if tokio::runtime::Handle::try_current().is_ok(){runtime.shutdown_background();}
+            else{drop(runtime);}
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

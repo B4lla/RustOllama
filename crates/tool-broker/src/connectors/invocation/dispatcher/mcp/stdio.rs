@@ -241,7 +241,7 @@ fn wire_id(id: [u8;32]) -> String {
 pub struct StdioSession<A: Authority> {
     session: Session,
     authority: A,
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -277,7 +277,7 @@ impl<A: Authority> StdioSession<A> {
         })?;
         let input = child.stdin.take().ok_or(Error::Closed)?;
         let output = BufReader::new(child.stdout.take().ok_or(Error::Closed)?);
-        let mut this = Self { session, authority, runtime, child, input, output,
+        let mut this = Self { session, authority, runtime:Some(runtime), child, input, output,
             names: reviewed.keys().cloned().collect(), used: BTreeSet::new(), last: fence.last, closed: false };
         let outcome = this.negotiate(&reviewed, &mut fence);
         this.last = fence.last;
@@ -290,7 +290,7 @@ impl<A: Authority> StdioSession<A> {
         let input = &mut self.input;
         let output = &mut self.output;
         let timeout = Duration::from_millis(fence.deadline.saturating_sub(fence.last));
-        self.runtime.block_on(guarded(async {
+        self.runtime.as_ref().ok_or(Error::Closed)?.block_on(guarded(async {
             let result = exchange(input, output, request("init", "initialize",
                 json!({"protocolVersion":session.protocol_revision,"capabilities":{},
                     "clientInfo":{"name":"Rust AI","version":env!("CARGO_PKG_VERSION")}})), "init").await?;
@@ -306,9 +306,11 @@ impl<A: Authority> StdioSession<A> {
         let _ = self.child.start_kill();
         if tokio::runtime::Handle::try_current().is_err() {
             let child = &mut self.child;
-            self.runtime.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            });
+            if let Some(runtime)=&self.runtime{
+                runtime.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                });
+            }
         }
     }
     fn run_call(&mut self, call: &mut Call<'_>) -> Result<Reply, Error> {
@@ -333,7 +335,7 @@ impl<A: Authority> StdioSession<A> {
             let authority = &mut self.authority;
             let input = &mut self.input;
             let output = &mut self.output;
-            self.runtime.block_on(guarded(exchange(input, output, body, &id),
+            self.runtime.as_ref().ok_or(Error::Closed)?.block_on(guarded(exchange(input, output, body, &id),
                 || call.checkpoint() && fence.check(authority.current(session)), timeout))?
         };
         let (is_error, output) = normalize(result, call.max_output_bytes)?;
@@ -360,7 +362,15 @@ impl<A: Authority> SdkSession for StdioSession<A> {
     fn quarantine(&mut self, _: [u8;32]) { self.stop(); }
 }
 impl<A: Authority> Drop for StdioSession<A> {
-    fn drop(&mut self) { self.stop(); }
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(runtime)=self.runtime.take(){
+            if tokio::runtime::Handle::try_current().is_ok(){runtime.shutdown_background();}
+            else{drop(runtime);}
+        }
+        // A kill request (especially on an async drop) is not evidence
+        // of exit or containment. The host still owes terminal evidence.
+    }
 }
 
 #[cfg(test)]

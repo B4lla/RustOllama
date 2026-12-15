@@ -262,9 +262,13 @@ impl<A:Authority> Backend for DaemonBackend<'_,A>{
     }
     fn active(&self,r:&Reservation,now:u64)->Result<()>{
         let f=self.flight(r)?;
-        let before=self.check_flight(f,now)?;
-        self.db(self.instance.authoritative_connector_dispatch_active(self.uid,r,before))?;
-        self.check_flight(f,before)?;Ok(())
+        let result=(||{
+            let before=self.check_flight(f,now)?;
+            self.db(self.instance.authoritative_connector_dispatch_active(self.uid,r,before))?;
+            self.check_flight(f,before)?;Ok(())
+        })();
+        if result.is_err(){self.authority.stop(r);}
+        result
     }
     fn unknown(&mut self,r:&Reservation,now:u64)->Result<()>{
         self.flight(r)?;

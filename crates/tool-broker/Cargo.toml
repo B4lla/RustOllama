@@ -35,7 +35,7 @@ keyring = { version = "=3.6.3", optional = true, default-features = false, featu
 keyring = { version = "=3.6.3", optional = true, default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [dependencies.zeroize]
-version = "=1.8.1"
+version = "=1.9.2"
 optional = true
 
 [dev-dependencies]

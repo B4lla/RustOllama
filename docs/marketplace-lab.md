@@ -226,3 +226,8 @@ El digest F01 del perfil brokered incluye ahora discovery, protocolo, conjunto d
 ### Retirada de rutas ante pérdida de autoridad externa
 
 Service aplica ready_or_retire antes de publicar marketplace, seleccionar, montar, preparar/confirmar/ejecutar o entregar salida. Si falla el journal o cambia su política/proyección F01, retira todas las rutas y los handles del montaje, invalida confirmaciones y conserva holds Unknown para reconciliación; recuperar el acceso al journal no reactiva rutas anteriores. Regresiones escritas: pérdida de autoridad con confirmación pendiente, pérdida antes de egress y digest de revisión distinto al modificar la política de salida (estable entre encarnaciones). Digest utiliza tags de acción explícitos. Sin compilación ni ejecución de regresiones.
+
+
+### Cierre de incompatibilidades y señales de parada
+
+Se alinea el pin zeroize del broker MCP con el existente de F01 (1.9.2); no se cambia el MSRV ni se genera lockfile. RemoteSession y StdioSession conservan runtime propio opcional y lo retiran con shutdown_background al abandonar desde Tokio, después de solicitar cierre/parada; no se interpreta como prueba de muerte física. LocalOAuthAuthority::current y DaemonBackend::active señalan el stop original ante cualquier fallo de observación/reloj/F01, incluso antes de la comprobación de F18; se vuelve a revisar plazo y señal después del checkpoint. No se toca la autoridad de red ni se permite reintento. Sin compilación ni validaciones; disponibilidad/MSRV de dependencias y cierre físico pendientes de comprobación.

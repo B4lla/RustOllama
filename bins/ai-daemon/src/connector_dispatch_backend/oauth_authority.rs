@@ -257,16 +257,23 @@ impl<B:OsStore+Send,H:LocalHost> Authority for LocalOAuthAuthority<'_,B,H>{
     }
     fn current(&self,r:&Reservation,op:&McpOperation,g:&Grant,now:u64)->Result<()>{
         let Some(Held::Registered(reg))=&self.held else{return Err(JournalError);};
-        if !op.matches_reservation(r)||reg.operation()!=op||reg.grant()!=*g{return Err(JournalError);}
-        let live=self.host.try_borrow_mut().map_err(|_|JournalError)?.live(reg.access(),now).map_err(|_|JournalError)?;
-        let fresh=self.local_now(now)?;
-        // Only Send metadata and the canonical service enter the joined
-        // worker; no Rc staging/route/credential crosses thread boundaries.
-        let registration=reg.registration();
-        let service=&self.service;
-        let result=self.wait(async move{
-            service.lock().await.current_mcp(fresh,registration,op,&live).await
-        });
+        let result=(||{
+            if !op.matches_reservation(r)||reg.operation()!=op||reg.grant()!=*g{return Err(JournalError);}
+            let live=self.host.try_borrow_mut().map_err(|_|JournalError)?.live(reg.access(),now).map_err(|_|JournalError)?;
+            let fresh=self.local_now(now)?;
+            // Only Send metadata and the canonical service enter the joined
+            // worker; no Rc staging/route/credential crosses thread boundaries.
+            let registration=reg.registration();
+            let service=&self.service;
+            self.wait(async move{
+                service.lock().await.current_mcp(fresh,registration,op,&live).await
+            })?;
+            let after=self.local_now(fresh)?;
+            if after>=op.deadline_ms()||registration.observer().stopped(){return Err(JournalError);}
+            Ok(())
+        })();
+        // Observation errors and clock regression must signal the same
+        // registered stop, not merely return before the cleanup branch.
         if result.is_err(){reg.stop();}
         result
     }
