@@ -418,9 +418,9 @@ pub mod mcp_sessions {
                 ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
                 return Err(Error::Denied);
             }
-            let account_before=self.persisted_account(db,uid,scope,target,u64::MAX).await?;
-            self.publish(manager,book,target,discovery,reviewed,expected)?;
             let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let account_before=self.persisted_account(db,uid,scope,target,u64::MAX).await?;
+            self.publish(fence.manager,book,target,discovery,reviewed,expected)?;
             let (_,account)=self.selections(fence.manager,book,target)?;
             if account.tools.iter().any(|t|t.mode!=ToolExposureMode::Off){return Err(Error::Stale);}
             let mut tools:Vec<saved::Tool>=account.tools.iter().map(|t|saved::Tool{
@@ -579,22 +579,24 @@ pub mod mcp_sessions {
                 ||binding.scope.workspace!=scope.workspace||binding.scope.project!=scope.project{
                 return Err(Error::Denied);
             }
+            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            let account_before=self.persisted_account(db,uid,scope,target,u64::MAX).await?;
             let now=self.host.current().ok_or(Error::Expired)?;
-            let digest=manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?;
+            let digest=fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?;
             let catalog=saved::Catalog{installation:binding.connector.clone(),account:binding.account.clone(),
                 epoch:binding.account_epoch,digest,manifest:binding.manifest};
             let before=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
                 .await.map_err(|_|Error::Stale)?;
-            let authorized=self.authorize_modes(manager,book,target,expected,changes,disable_all)?;
+            let authorized=self.authorize_modes(fence.manager,book,target,expected,changes,disable_all)?;
             if !exact_saved_modes(&before,authorized.previous()){return Err(Error::Stale);}
             let requested:Vec<saved::Mode>=before.tools.iter().map(|row|{
                 authorized.requested().iter().find(|t|t.descriptor.key.name==row.id)
                     .map(|t|mode(t.mode)).ok_or(Error::Stale)
             }).collect::<Result<_,_>>()?;
             let deadline=authorized.expires_ms().min(before.expires_ms);
+            if self.persisted_account(db,uid,scope,target,deadline).await?!=account_before{return Err(Error::Stale);}
             let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
-            book.token(manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
-            let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
+            book.token(fence.manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
             let saved=db.commit_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,&before,&requested,now)
                 .await.map_err(|_|Error::Stale)?;
             if !exact_saved_modes(&saved,authorized.requested()){return Err(Error::Stale);}
@@ -610,6 +612,9 @@ pub mod mcp_sessions {
             if fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
                 return Err(Error::Stale);
             }
+            if self.persisted_account(db,uid,scope,target,deadline).await?!=account_before{return Err(Error::Stale);}
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            book.token(fence.manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
             let revision=fence.manager.project_selection(authorized,&target.binding,now,true,|_,_|true)
                 .map_err(|_|Error::Stale)?;
             fence.armed=false;
@@ -682,6 +687,7 @@ pub mod mcp_sessions {
                 epoch:binding.account_epoch,digest,manifest:binding.manifest};
             let mut fence=SelectionFence{manager,key:target.binding.key.clone(),armed:true};
             let account_before=self.persisted_account(db,uid,scope,target,deadline).await?;
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
             let prior=db.read_remote_tool_preferences(uid,binding.scope.owner.as_str(),scope,&catalog,now)
                 .await.map_err(|_|Error::Stale)?;
             let deadline=deadline.min(prior.expires_ms);
@@ -698,6 +704,8 @@ pub mod mcp_sessions {
             let (_,live)=self.selections(fence.manager,book,target)?;
             let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
             if self.persisted_account(db,uid,scope,target,deadline).await?!=account_before{return Err(Error::Stale);}
+            let now=self.host.current().filter(|n|*n<deadline).ok_or(Error::Expired)?;
+            book.token(fence.manager,binding,&target.endpoint,target.authorization,now).map_err(Error::OAuth)?;
             if after!=prior||!exact_saved_modes(&after,&live.tools)
                 ||fence.manager.discovery_digest(&target.binding,now).map_err(|_|Error::Stale)?!=digest{
                 return Err(Error::Stale);
