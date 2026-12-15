@@ -157,8 +157,9 @@ pub use extension_metadata::{
 };
 pub use harness_history::{HarnessHistoryScope, MAX_HARNESS_EVENTS};
 pub use history::{
-    ConversationSummary, HistoryMessage, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES,
-    MessageRole,
+    ChatDescription, ConversationSummary, HistoryDraft, HistoryMessage,
+    MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES, MessageRole, ProviderCompactionOutcome,
+    ProviderCompactionReceipt, ProviderMaintenance, ProviderTerminalDraft,
 };
 pub use local_owner::OwnerSummary;
 pub use maintenance::{
