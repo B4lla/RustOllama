@@ -207,7 +207,7 @@ enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove,HistoryPrevious,HistoryNext}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -215,6 +215,8 @@ pub(crate) struct View{
     config:Option<Config>,planning:Option<PlanningConfig>,
     #[cfg(all(target_os="linux",feature="offline-db"))]
     db:Option<crate::db_review::Config>,
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    history_pages:Vec<u64>,
     revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
@@ -225,7 +227,7 @@ impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
     pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
     #[cfg(all(target_os="linux",feature="offline-db"))]
-    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);}
+    pub(crate) fn configure_db(&mut self,c:crate::db_review::Config){self.db=Some(c);self.history_pages.clear();}
     fn database_panel(&self,p:Panel)->bool{
         #[cfg(all(target_os="linux",feature="offline-db"))]
         { self.db.is_some() && crate::db_review::supports(p) }
@@ -244,13 +246,51 @@ impl View{
     pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
         if from==to||!self.visible(from){return;}
         if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
-        self.result=None;let _=self.advance();
+        self.result=None;
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if from==Panel::Chat{self.history_pages.clear();}
+        let _=self.advance();
+    }
+    // A next cursor must originate in the current successful, bounded database page.
+    // Previous navigation uses only previously requested cursors, never sequence arithmetic.
+    fn history_target(&self,p:Panel,next:bool)->Option<u64>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            if p!=Panel::Chat||!self.database_panel(p)||self.pending.is_some(){return None;}
+            if !next{return self.history_pages.len().checked_sub(2).and_then(|i|self.history_pages.get(i)).copied();}
+            let Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{after,messages,..}))))=&self.result else{return None;};
+            if self.history_pages.last().is_some_and(|cursor|cursor!=after)||messages.len()!=4{return None;}
+            let last=messages.last()?.sequence;
+            (last>*after&&last<i64::MAX as u64).then_some(last)
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,next);None}
+    }
+    fn move_history(&mut self,p:Panel,next:bool)->Option<Notice>{
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        {
+            let target=self.history_target(p,next)?;
+            if next{
+                if self.history_pages.is_empty(){
+                    let Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{after,..}))))=&self.result else{return None;};
+                    self.history_pages.push(*after);
+                }
+                // Bound retained cursor history; forward reading is still available.
+                if self.history_pages.len()>=128{self.history_pages.remove(0);}
+                self.history_pages.push(target);
+            }else{self.history_pages.pop();}
+            self.read(p)
+        }
+        #[cfg(not(all(target_os="linux",feature="offline-db")))]
+        {let _=(p,next);None}
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
         if !self.visible(p)||self.revision==u64::MAX{return false;}
         match c{
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
+            Command::HistoryPrevious=>self.history_target(p,false).is_some(),
+            Command::HistoryNext=>self.history_target(p,true).is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
@@ -268,6 +308,12 @@ impl View{
             ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
             ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
         ];
+        if p==Panel::Chat&&self.database_panel(p){
+            controls.extend([
+                ("offline-history-previous",Text::Previous,Command::HistoryPrevious,false),
+                ("offline-history-next",Text::Next,Command::HistoryNext,false),
+            ]);
+        }
         if p==Panel::Studio{
             controls.extend([
                 ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
@@ -285,7 +331,10 @@ impl View{
     fn read(&mut self,p:Panel)->Option<Notice>{
         let path=self.path(p)?.clone();self.result=None;
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        let db_request=self.db.as_ref().and_then(|c|c.request(p));
+        let db_request=self.db.as_ref().and_then(|c|c.request(p)).map(|request|match request{
+            ai_persistence::OfflineRequest::Chat{chat,after}=>ai_persistence::OfflineRequest::Chat{chat,after:self.history_pages.last().copied().unwrap_or(after)},
+            other=>other,
+        });
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
@@ -342,7 +391,9 @@ impl View{
     pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
         if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
         let notice=match c{
-            Command::Read=>self.read(p),Command::Poll=>self.poll(p),
+            Command::Read=>self.read(p),
+            Command::HistoryPrevious=>self.move_history(p,false),
+            Command::HistoryNext=>self.move_history(p,true),Command::Poll=>self.poll(p),
             Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
             Command::Apply|Command::Rollback|Command::Remove=>{
@@ -371,6 +422,12 @@ impl View{
             rows.push(format!("{}: {}",tr(l,"Rollback/remove target","Destino de revertir/eliminar"),self.selected_id().unwrap_or("—")));
             rows.push(tr(l,"Local metadata only; zero effective tools, no endpoints, execution, connection or persistence.",
                 "Solo metadatos locales; cero herramientas efectivas, sin endpoints, ejecución, conexión ni persistencia.").into());
+        }
+        #[cfg(all(target_os="linux",feature="offline-db"))]
+        if p==Panel::Chat&&self.database_panel(p){
+            rows.push(tr(l,"Offline history: Previous/Next reads a new page of up to four messages. A full page may lead to an empty page; this is not a stable database snapshot.",
+                "Historial offline: Anterior/Siguiente consulta otra página de hasta cuatro mensajes. Una página completa puede conducir a una vacía; no es una captura estable de la base de datos.").into());
+            if let Some(cursor)=self.history_pages.last(){rows.push(format!("{}: {cursor}",tr(l,"Requested history cursor","Cursor de historial solicitado")));}
         }
         if let Some(pending)=&self.pending{
             rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
@@ -486,7 +543,7 @@ mod tests{
         let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
         let mut v=View::default();v.configure_db(config);
         for p in [Panel::Chat,Panel::Library,Panel::Settings]{
-            assert!(v.visible(p));assert_eq!(v.controls(p).len(),3);
+            assert!(v.visible(p));assert_eq!(v.controls(p).len(),if p==Panel::Chat{5}else{3});
             assert!(v.action(p,Command::Read).is_some());assert!(v.action(p,Command::Apply).is_none());
         }
         assert!(!v.visible(Panel::Studio));
@@ -496,6 +553,34 @@ mod tests{
         assert!(cancel.load(Ordering::Acquire));
         assert!(tx.send(Err(Failure::Io)).is_ok());
         assert!(v.apply(Panel::Library,v.revision,Command::Poll).0);assert!(v.result.is_none());Ok(())
+    }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]fn database_history_cursor_is_scoped_bounded_and_revision_guarded()->io::Result<()>{
+        use ai_persistence::{HistoryMessage,MessageRole,OfflineSnapshot};
+        use ai_domain::MessageId;
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--offline-db".into(),dir.path().as_os_str().to_owned(),"w".into(),"c".into(),"7".into()];
+        let (_,Some(config))=crate::db_review::split_startup_args(args)?else{panic!("missing configuration");};
+        let mut v=View::default();v.configure_db(config);
+        let invalid=||io::Error::new(io::ErrorKind::InvalidData,"test id");
+        let chat=ConversationId::parse("c").map_err(|_|invalid())?;
+        let id=MessageId::parse("m").map_err(|_|invalid())?;
+        let messages=(8..=11).map(|sequence|HistoryMessage{sequence,id:id.clone(),role:MessageRole::User,body:"test".into(),created_ms:0}).collect();
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat:chat.clone(),after:7,conversations:vec![],messages}))));
+        assert_eq!(v.history_target(Panel::Chat,true),Some(11));
+        assert_eq!(v.history_target(Panel::Library,true),None);
+        assert!(v.action(Panel::Chat,Command::HistoryPrevious).is_none());
+        let revision=v.revision;
+        assert!(v.advance());
+        assert!(!v.apply(Panel::Chat,revision,Command::HistoryNext).0);
+        v.history_pages=vec![7,11];
+        assert_eq!(v.history_target(Panel::Chat,false),Some(7));
+        assert_eq!(v.history_target(Panel::Chat,true),None); // old result cannot authorize a new page
+        v.result=Some((Panel::Chat,Ok(Review::Database(OfflineSnapshot::Chat{chat,after:11,conversations:vec![],messages:vec![]}))));
+        assert!(v.action(Panel::Chat,Command::HistoryNext).is_none());
+        assert!(v.action(Panel::Chat,Command::HistoryPrevious).is_some());
+        v.navigate(Panel::Chat,Panel::Library);
+        assert!(v.history_pages.is_empty());assert!(v.result.is_none());Ok(())
     }
     #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
         let root=std::env::current_dir()?;
