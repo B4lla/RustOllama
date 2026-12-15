@@ -1116,6 +1116,8 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     }
     if args.len() == 2 && args[1] == "--help" {
         print!("{CLI_HELP}");
+        #[cfg(feature="claude-native-linux-lab")]
+        print!("{}",claude::NATIVE_CLI_HELP);
         return Ok(true);
     }
     if args.get(1).is_some_and(|a| a == "recover-socket") {
@@ -1149,10 +1151,20 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
     {
         return inventory_cli(args).await;
     }
+    // Native maintenance extends this exact reviewed credential startup,
+    // never a second broker or a concurrent database owner.
+    #[cfg(feature="claude-native-linux-lab")]
+    let native_action=if args.get(1).is_some_and(|a|a=="claude-native"){
+        Some(claude::NativeCli::parse(args.get(7..).ok_or_else(cli_error)?).ok_or_else(cli_error)?)
+    }else{None};
+    #[cfg(feature="claude-native-linux-lab")]
+    let args=if native_action.is_some(){&args[..7]}else{args};
     let [_, action, dir, installation, witness, vault, confirmation] = args else {
         return Err(cli_error());
     };
     let action = match action.to_str() {
+        #[cfg(feature="claude-native-linux-lab")]
+        Some("claude-native")=>StartupAction::Reopen,
         Some("reopen") => StartupAction::Reopen,
         Some("provision") => StartupAction::Provision,
         Some("serve") => StartupAction::Serve,
@@ -1224,6 +1236,11 @@ pub async fn run_cli(args: &[std::ffi::OsString]) -> Result<bool, std::io::Error
             .dispatch_held
             .map_or("unknown", |v| if v { "true" } else { "false" })
     );
+    #[cfg(feature="claude-native-linux-lab")]
+    if let Some(native_action)=native_action{
+        claude::run_native_cli(owner,native_action,&mut terminal).await?;
+        return Ok(true);
+    }
     if let Some(signals) = signals.as_mut() {
         serve_inventory(&mut owner, &dir, signals).await?;
     }
