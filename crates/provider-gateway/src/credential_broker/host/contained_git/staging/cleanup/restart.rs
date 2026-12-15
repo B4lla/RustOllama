@@ -220,7 +220,8 @@ impl CustodySlot {
     }
 
     pub(super) fn require_claimed(&self,grant:&Grant,access:&Access,inventory:&LinuxGitInventory)
-        ->Result<(),Error>{
+        ->Result<(crate::credential_broker::local_process::linux_tree::GroupIdentity,
+            crate::credential_broker::local_process::linux_tree::GroupIdentity),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
         if !pending.claimed || pending.custody.grant!=*grant
@@ -230,7 +231,8 @@ impl CustodySlot {
         if pending.custody.credential.is_none() || pending.custody.marker.is_none(){
             return Err(Error::Recovery);
         }
-        Ok(())
+        Ok((pending.custody.execution.identity().map_err(|_|Error::Recovery)?,
+            pending.custody.probe.identity().map_err(|_|Error::Recovery)?))
     }
 
     /// Called only after independently observed physical cleanup.

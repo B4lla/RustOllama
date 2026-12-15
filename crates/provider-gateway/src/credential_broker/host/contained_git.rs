@@ -190,6 +190,8 @@ pub struct ContainedGit<V> {
     observation_control: Option<Control>,
     #[cfg(target_os = "linux")]
     restart_slot: Option<staging::cleanup::restart::CustodySlot>,
+    #[cfg(target_os = "linux")]
+    execution_group: Option<crate::credential_broker::local_process::linux_tree::GroupIdentity>,
     consumed: bool,
 }
 
@@ -199,6 +201,8 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
             completed: None, staging_root: None, observation_control: None,
             #[cfg(target_os = "linux")]
             restart_slot: None,
+            #[cfg(target_os = "linux")]
+            execution_group: None,
             consumed: false }
     }
 
@@ -253,6 +257,15 @@ impl<V: PostconditionVerifier> ContainedGit<V> {
             .map_err(|_| LaunchError::Unavailable)?;
         let staging_root = target.review.cwd.clone();
         let observation_control = control.fork();
+        #[cfg(target_os = "linux")]
+        let task = {
+            if self.restart_slot.is_some() && self.execution_group.is_none(){
+                return Err(LaunchError::Unavailable);
+            }
+            ContainedTask::spawn_pinned(grant,target.into_review(args),control,
+                self.execution_group.as_ref()).map_err(|_|LaunchError::Uncertain)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let task = ContainedTask::spawn(grant, target.into_review(args), control)
             .map_err(|_| LaunchError::Uncertain)?;
         let handle = task.handle();
