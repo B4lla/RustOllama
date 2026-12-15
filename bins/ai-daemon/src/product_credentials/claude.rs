@@ -15,12 +15,13 @@ use ai_provider_gateway::claude::manual::{
 };
 use std::future::Future;
 
-pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
+pub(super) const NATIVE_CLI_HELP:&str="\nClaude native foreground operations (Linux, both product and native features; offline product startup):\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary list\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary run <account> <executable> <workspace> <open|resume|auth-status|auth-login|auth-logout> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary diagnose <account> <executable> <workspace> <sha256>\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary review\n  ai-daemon product-credentials claude-native <dir> <installation-hex> <witness-collection> <vault-collection> --reviewed-boundary release <review-token>\n  The product broker stays suspended. Run and release require fresh local terminal review; direct exit never releases the external fence.\n";
 
 pub(super) enum NativeCli<'a>{
     List,
     Run{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,
         mode:external::Mode,hash:&'a str},
+    Diagnose{account:&'a str,executable:&'a std::path::Path,workspace:&'a std::path::Path,hash:&'a str},
     Review,
     Release(&'a str),
 }
@@ -32,6 +33,14 @@ impl<'a> NativeCli<'a>{
             [op] if op=="list"=>Some(Self::List),
             [op] if op=="review"=>Some(Self::Review),
             [op,token] if op=="release"=>Some(Self::Release(digest(token)?)),
+            [op,account,executable,workspace,hash] if op=="diagnose"=>{
+                let account=account.to_str()?;
+                ai_provider_gateway::AccountId::parse(account).ok()?;
+                let executable=std::path::Path::new(executable);
+                let workspace=std::path::Path::new(workspace);
+                if !executable.is_absolute()||!workspace.is_absolute(){return None;}
+                Some(Self::Diagnose{account,executable,workspace,hash:digest(hash)?})
+            }
             [op,account,executable,workspace,mode,hash] if op=="run"=>{
                 let account=account.to_str()?;
                 ai_provider_gateway::AccountId::parse(account).ok()?;
@@ -75,6 +84,14 @@ pub(super) async fn run_native_cli(owner:ProductCredentials,action:NativeCli<'_>
             println!("native_mode={:?} direct_exit_code={:?} external_fence=true process_tree_release=unverified authorization=unverified",
                 exit.mode,exit.code);
             if !exit.completed()||end.broker_fault.is_some()||end.suspension_fault.is_some(){return Err(denied());}
+        }
+        NativeCli::Diagnose{account,executable,workspace,hash}=>{
+            let result=owner.diagnose_external_claude(account,executable,workspace,hash,terminal)
+                .await.map_err(|_|denied())?;
+            if result.broker_fault.is_some()||result.suspension_fault.is_some(){return Err(denied());}
+            let report=result.report.map_err(|_|denied())?;
+            println!("account={} reported_login={:?} reported_plan={:?} identity_present={} expiry_present={} authorization=unverified external_fence=true process_tree_release=unverified",
+                account.escape_default(),report.login,report.plan,report.identity_present,report.expiry_present);
         }
         NativeCli::Review=>{
             let review=owner.review_external_claude().await.map_err(|_|denied())?;
@@ -165,6 +182,27 @@ pub struct ExternalClaudeEnd{
     pub inventory_fault:bool,
 }
 #[derive(Debug)]
+pub struct ExternalClaudeDiagnostic{
+    pub account:String,
+    pub executable_sha256:String,
+    pub report:Result<ai_provider_gateway::claude::manual::native::status::Report,external::RunError>,
+    pub broker_fault:Option<Error>,
+    pub suspension_fault:Option<Error>,
+    sampled:std::time::Instant,
+}
+impl ExternalClaudeDiagnostic{
+    /// Redacted diagnostics are valid only for the exact selection and a
+    /// short local lifetime. Never convert this into native authorization.
+    pub fn current(&self,account:&str,hash:&str)
+        ->Option<ai_provider_gateway::claude::manual::native::status::Report>{
+        if self.account!=account||self.executable_sha256!=hash||self.broker_fault.is_some()
+            ||self.suspension_fault.is_some()||self.sampled.elapsed()>=std::time::Duration::from_secs(30){
+            return None;
+        }
+        self.report.as_ref().ok().copied()
+    }
+}
+#[derive(Debug)]
 pub enum ExternalClaudeError{
     Denied,
     Product(Error),
@@ -200,15 +238,13 @@ impl SharedProductCredentials{
         Catalog::open(journal,owner).and_then(|catalog|catalog.status())
             .map_err(ExternalClaudeError::Catalog)
     }
-    /// Use the same reviewed external launcher as the offline CLI, with
-    /// the product's instance and credential owner retained. No managed
-    /// session is created, no automated login, no captured terminal data.
+    /// Common review for the official interactive CLI and its fixed
+    /// JSON diagnostic. Retain the same catalog across human confirmation.
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_external_claude(
+    async fn prepare_external_claude(
         &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
-        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,
-        inventory:Option<&CredentialInventory>,
-    )->Result<ExternalClaudeEnd,ExternalClaudeError>{
+        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,diagnostic:bool,
+    )->Result<external::PreparedRun,ExternalClaudeError>{
         use ai_provider_gateway::{AccountId,AccountKey,ProviderId};
         let (_,owner,journal)=self.native_catalog_identity().await?;
         let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude")
@@ -220,13 +256,26 @@ impl SharedProductCredentials{
         let prepared=external::PreparedRun::new(catalog,key,executable,&workspace,mode)
             .map_err(ExternalClaudeError::Run)?;
         if prepared.sha256_hex()!=confirmed_hash{return Err(ExternalClaudeError::Denied);}
-        let description=format!("Run unmanaged official Claude CLI: {:?}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
-            mode,account.escape_default(),executable,workspace,confirmed_hash);
+        let action=if diagnostic{"auth status --json (redacted diagnostic)".into()}else{format!("{mode:?}")};
+        let description=format!("Run unmanaged official Claude CLI: {}, account {}, executable {:?}, workspace {:?}, SHA256 {}. Verify subscription and billing in Claude Code. The external fence requires separate process-absence review; this is not registered activation.",
+            action,account.escape_default(),executable,workspace,confirmed_hash);
         if !terminal.challenge(&description,std::time::Duration::from_secs(20)).await
             .map_err(|_|ExternalClaudeError::Denied)?{
             return Err(ExternalClaudeError::Denied);
         }
         self.maintain_once().await.map_err(ExternalClaudeError::Product)?;
+        Ok(prepared)
+    }
+    /// Use the same reviewed external launcher as the offline CLI, with
+    /// the product's instance and credential owner retained.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_external_claude(
+        &mut self,account:&str,executable:&std::path::Path,workspace:&std::path::Path,
+        mode:external::Mode,confirmed_hash:&str,terminal:&mut Terminal,
+        inventory:Option<&CredentialInventory>,
+    )->Result<ExternalClaudeEnd,ExternalClaudeError>{
+        let prepared=self.prepare_external_claude(account,executable,workspace,mode,
+            confirmed_hash,terminal,false).await?;
         let mut run=prepared.start(confirmed_hash).map_err(ExternalClaudeError::Run)?;
         let mut broker_fault=None;
         let mut suspension_fault=None;
@@ -261,6 +310,20 @@ impl SharedProductCredentials{
             }
         }
         Ok(ExternalClaudeEnd{direct,broker_fault,suspension_fault,inventory_fault})
+    }
+    /// Explicit bounded official status diagnostic, sharing the native
+    /// launch review and retaining the fence on every outcome.
+    pub async fn diagnose_external_claude(&mut self,account:&str,executable:&std::path::Path,
+        workspace:&std::path::Path,confirmed_hash:&str,terminal:&mut Terminal)
+        ->Result<ExternalClaudeDiagnostic,ExternalClaudeError>{
+        let prepared=self.prepare_external_claude(account,executable,workspace,external::Mode::AuthStatus,
+            confirmed_hash,terminal,true).await?;
+        let sampled=std::time::Instant::now();
+        let report=prepared.diagnose(confirmed_hash).await;
+        let broker_fault=self.maintain_once().await.err();
+        let suspension_fault=if broker_fault.is_some(){self.suspend().await.err()}else{None};
+        Ok(ExternalClaudeDiagnostic{account:account.into(),executable_sha256:confirmed_hash.into(),
+            report,broker_fault,suspension_fault,sampled})
     }
     /// Inspect the exact existing external fence after the child returns
     /// or the product restarts. A token is not physical release evidence.
@@ -572,6 +635,9 @@ mod tests{
         assert!(NativeCli::parse(&args).is_none());
         assert!(NativeCli::parse(&["release".into()]).is_none());
         assert!(matches!(NativeCli::parse(&["review".into()]),Some(NativeCli::Review)));
+        let diagnose:Vec<OsString>=["diagnose","account","/bin/claude","/workspace",hash.as_str()]
+            .into_iter().map(OsString::from).collect();
+        assert!(matches!(NativeCli::parse(&diagnose),Some(NativeCli::Diagnose{..})));
     }
     #[test]
     fn switching_requires_clean_explicit_release(){
