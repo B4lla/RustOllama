@@ -17,6 +17,8 @@ mod catalog;
 mod compaction_policy;
 #[cfg(feature = "tool-scope")]
 mod connector_call;
+#[cfg(feature = "tool-scope")]
+pub mod connector_dispatch;
 mod connector_metadata;
 mod context_attachment;
 mod context_compaction;
@@ -114,7 +116,7 @@ pub use compaction_policy::{
     CompactionPolicyDraft, CompactionPolicyRecord, CompactionReadiness,
 };
 #[cfg(feature = "tool-scope")]
-pub use connector_call::ConnectorCallSpec;
+pub use connector_call::{ConnectorCallSpec, DispatchIdentity};
 pub use connector_metadata::{
     CatalogDraft, CatalogKey, CatalogSnapshot, CatalogTool, ConnectorAccountKey,
     ConnectorAccountPage, ConnectorAccountSummary, ConnectorCatalogState, ConnectorEnvironment, ExposureMode, ExposureSelection,
