@@ -342,8 +342,8 @@ impl View{
             if !self.credentials_panel(p)||!self.claude_native_terminal.configured(){return false;}
             use crate::claude_native_terminal::Operation;
             match c{
-                Command::ClaudeNativePrepare(code)=>self.pending.is_none()&&self.claude_native_terminal.can_prepare()
-                    &&Operation::from_code(code).and_then(|op|self.native_terminal_profile(op)).is_some(),
+                Command::ClaudeNativePrepare(code)=>self.pending.is_none()&&Operation::from_code(code).is_some_and(|op|
+                    self.claude_native_terminal.can_prepare_operation(op)&&self.native_terminal_profile(op).is_some()),
                 Command::ClaudeNativeLaunch=>self.pending.is_none()&&self.claude_native_terminal.ready().is_some_and(|r|
                     self.native_terminal_profile(r.operation())==Some(r.profile())),
                 Command::ClaudeNativePoll=>self.claude_native_terminal.pending(),
@@ -1352,6 +1352,7 @@ impl View{
         if self.credentials_panel(p)&&self.claude_native_terminal.configured(){
             controls.extend([
                 ("claude-native-create",Text::ClaudeNativeCreate,Command::ClaudeNativePrepare(1),false),
+                ("claude-native-status",Text::ClaudeNativeAuthStatus,Command::ClaudeNativePrepare(12),false),
                 ("claude-native-login",Text::ClaudeNativeLogin,Command::ClaudeNativePrepare(2),false),
                 ("claude-native-logout",Text::ClaudeNativeLogout,Command::ClaudeNativePrepare(3),false),
                 ("claude-native-open",Text::ClaudeNativeOpen,Command::ClaudeNativePrepare(4),false),
