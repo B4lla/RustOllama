@@ -207,10 +207,15 @@ async fn change_remote_inner(
         }
     { return Err(Error::Denied); }
     let now = time.now(authority, scope, effective.revision)?;
-    let deadline=if operation==Operation::Remove{time.deadline}else{time.deadline.min(catalog.expires_ms())};
+    // Durable rollback resolves the previous activated manifest from the
+    // journal, never from a fresh search or operator-trusted cache card.
+    let deadline=if matches!(operation,Operation::Remove|Operation::Rollback){time.deadline}else{time.deadline.min(catalog.expires_ms())};
     time.narrow(deadline,now)?;
-    let change = catalog.prepare_fresh(scope, expected, operation, key, now)
-        .map_err(Error::Catalog)?;
+    let change=if operation==Operation::Rollback{
+        catalog.prepare_journal_rollback_fresh(scope,expected,key,now)
+    }else{
+        catalog.prepare_fresh(scope,expected,operation,key,now)
+    }.map_err(Error::Catalog)?;
     if change.entry().is_some_and(|e| e.channel != catalog::Channel::RemoteHttp) {
         return Err(Error::Denied);
     }
@@ -429,15 +434,15 @@ pub async fn read_remote_f01(
             let mut keys = std::collections::BTreeSet::new();
             for old in &record.history {
                 tick(authority, scope, settings_revision, &mut last, deadline)?;
-                let prior = authority.verified_entry(scope, &record.installation, old).await?;
+                let historical_entry = authority.verified_entry(scope, &record.installation, old).await?;
                 tick(authority, scope, settings_revision, &mut last, deadline)?;
-                let prior = installed_from_entry(&record.installation, old, &prior)?;
+                let prior = installed_from_entry(&record.installation, old, &historical_entry)?;
                 // Catalog rollback addresses a version label, not a
                 // revision number. Refuse ambiguous label histories.
                 if prior.key == installed.key || !keys.insert(prior.key.clone()) {
                     return Err(Error::ReconciliationRequired);
                 }
-                history.push(prior);
+                history.push((prior,historical_entry));
             }
             result.push(RemoteInstallation {
                 head: Head {

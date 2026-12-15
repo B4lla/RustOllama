@@ -66,10 +66,10 @@ pub struct Installed{pub key:Key,pub digest:Hash,pub manifest:Hash}
 pub enum Operation{Install,Update,Rollback,Remove}
 /// Local metadata change only; no package installation or removal.
 pub struct Change{scope:Scope,epoch:Hash,revision:u64,op:Operation,previous:Option<Installed>,
-    next:Option<Installed>,entry:Option<Entry>,request:Request}
+    next:Option<Installed>,entry:Option<Entry>,request:Request,journal_rollback:bool}
 pub struct Review{approval:Approval,expires:u64}
 /// Trusted journal readback, not registry/cache input. History contains only previously activated versions.
-pub struct RemoteInstallation{pub head:crate::installation_journal::Head,pub entry:Entry,pub history:Vec<Installed>}
+pub struct RemoteInstallation{pub head:crate::installation_journal::Head,pub entry:Entry,pub history:Vec<(Installed,Entry)>}
 pub struct AuthorizedRemote{change:Change,issued:u64,deadline:u64}
 impl AuthorizedRemote{
     pub fn change(&self)->&Change{&self.change}
@@ -91,6 +91,9 @@ pub struct Catalog{
     scope:Scope,epoch:Hash,revision:u64,observed:u64,expires:u64,
     entries:BTreeMap<Key,(Entry,Hash,Trust)>,installed:BTreeMap<String,Installed>,
     history:BTreeMap<String,Vec<Installed>>,
+    // Verified durable manifests only. Not registry cards, cache bytes,
+    // publisher trust or authorization to connect.
+    journal_entries:BTreeMap<Key,Entry>,
 }
 fn digest(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
@@ -138,7 +141,7 @@ pub fn encode(entries:Vec<Entry>)->Result<Vec<u8>,Error>{
 impl Catalog{
     pub fn new(scope:Scope,epoch:Hash)->Result<Self,Error>{
         if scope.conversation.is_none()||epoch==[0;32]{return Err(Error::Invalid);}
-        Ok(Self{scope,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),installed:BTreeMap::new(),history:BTreeMap::new()})
+        Ok(Self{scope,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),installed:BTreeMap::new(),history:BTreeMap::new(),journal_entries:BTreeMap::new()})
     }
     pub fn revision(&self)->u64{self.revision}
     pub fn expires_ms(&self)->u64{self.expires}
@@ -265,9 +268,10 @@ impl Catalog{
         records:Vec<RemoteInstallation>,now:u64,host_authorized:bool)->Result<u64,Error>{
         self.check(scope,expected,now)?;
         if !host_authorized||manager.scope()!=scope||!self.installed.is_empty()||!self.history.is_empty()
-            ||manager.installed().next().is_some()||records.len()>MAX_INSTALLS{return Err(Error::Denied);}
+            ||!self.journal_entries.is_empty()||manager.installed().next().is_some()||records.len()>MAX_INSTALLS{return Err(Error::Denied);}
         let mut installed=BTreeMap::new();
         let mut history=BTreeMap::new();
+        let mut journal_entries=BTreeMap::new();
         let mut entries=self.entries.clone();
         let mut manifests=Vec::new();
         for r in records{
@@ -279,11 +283,18 @@ impl Catalog{
                 ||r.entry.channel!=Channel::RemoteHttp||r.history.len()>16{return Err(Error::Invalid);}
             if installed.insert(h.installation.clone(),v.installed.clone()).is_some(){return Err(Error::Duplicate);}
             let mut seen=BTreeSet::new();
-            for old in &r.history{
-                if old.key.id!=h.installation||!part(&old.key.version)||old.digest==[0;32]||old.manifest==[0;32]
-                    ||old==&v.installed||!seen.insert(old.key.clone()){return Err(Error::Invalid);}
+            let mut inactive=Vec::new();
+            for (old,entry) in r.history{
+                if old.key.id!=h.installation||old.key==v.installed.key||old.key!=entry.key
+                    ||entry.channel!=Channel::RemoteHttp||entry_digest(&entry)?!=old.digest
+                    ||entry.manifest_sha256!=old.manifest||!seen.insert(old.key.clone()){return Err(Error::Invalid);}
+                remote_manifest::bytes(&entry)?;
+                journal_entries.insert(old.key.clone(),entry);
+                inactive.push(old);
             }
-            history.insert(h.installation.clone(),r.history);
+            remote_manifest::bytes(&r.entry)?;
+            journal_entries.insert(r.entry.key.clone(),r.entry.clone());
+            history.insert(h.installation.clone(),inactive);
             manifests.push(Manifest{connector:h.installation.clone(),version:r.entry.key.version.clone(),
                 manifest_sha256:r.entry.manifest_sha256,transport:Transport::RemoteHttp});
             // Only fill missing cards; never replace a newer registry
@@ -293,8 +304,33 @@ impl Catalog{
         if entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
         let next=self.next()?;
         manager.restore_remote_manifests(manifests).map_err(|_|Error::Manager)?;
-        self.installed=installed;self.history=history;self.entries=entries;
+        self.installed=installed;self.history=history;self.entries=entries;self.journal_entries=journal_entries;
         self.revision=next;self.observed=now;Ok(next)
+    }
+    /// History is an inert inventory of verified journal manifests, not a
+    /// catalog search result. Only the durable rollback path can use it.
+    pub fn rollback_candidates(&self,scope:&Scope,id:&str)->Result<Vec<Installed>,Error>{
+        if scope!=&self.scope{return Err(Error::Denied);}
+        if !self.installed.contains_key(id){return Err(Error::Missing);}
+        Ok(self.history.get(id).into_iter().flatten().filter(|old|
+            self.journal_entries.get(&old.key).is_some_and(|e|e.manifest_sha256==old.manifest
+                &&entry_digest(e).ok()==Some(old.digest))).cloned().collect())
+    }
+    fn journal_target(&self,key:&Key)->Result<(Entry,Installed),Error>{
+        let old=self.history.get(&key.id).and_then(|h|h.iter().find(|old|old.key==*key)).ok_or(Error::Missing)?;
+        let e=self.journal_entries.get(key).ok_or(Error::Missing)?;
+        if e.channel!=Channel::RemoteHttp||e.manifest_sha256!=old.manifest||entry_digest(e)?!=old.digest{
+            return Err(Error::Stale);
+        }
+        remote_manifest::bytes(e)?;
+        // A conflicting live observation requires explicit reconciliation;
+        // it must not be silently replaced by historical metadata.
+        if self.entries.get(key).is_some_and(|(_,d,_)|*d!=old.digest){return Err(Error::Stale);}
+        Ok((e.clone(),old.clone()))
+    }
+    pub fn prepare_journal_rollback_fresh(&mut self,scope:&Scope,expected:u64,key:&Key,now:u64)->Result<Change,Error>{
+        let mut nonce=[0;32];getrandom::fill(&mut nonce).map_err(|_|Error::Invalid)?;
+        self.prepare_inner(scope,expected,Operation::Rollback,key,nonce,now,true)
     }
     /// Prepare a metadata install/update/rollback/removal. Unreviewed entries
     /// never install; local stdio additionally needs signature attestation,
@@ -305,10 +341,18 @@ impl Catalog{
         self.prepare(scope,expected,op,key,nonce,now)
     }
     pub fn prepare(&mut self,scope:&Scope,expected:u64,op:Operation,key:&Key,nonce:Hash,now:u64)->Result<Change,Error>{
+        self.prepare_inner(scope,expected,op,key,nonce,now,false)
+    }
+    fn prepare_inner(&mut self,scope:&Scope,expected:u64,op:Operation,key:&Key,nonce:Hash,now:u64,journal_rollback:bool)->Result<Change,Error>{
         self.check(scope,expected,now)?;
         if nonce==[0;32]{return Err(Error::Invalid);}
         let previous=self.installed.get(&key.id).cloned();
-        let(entry,next)=if op==Operation::Remove{
+        let(entry,next)=if journal_rollback{
+            if op!=Operation::Rollback{return Err(Error::Denied);}
+            let(e,n)=self.journal_target(key)?;
+            if previous.as_ref().is_none_or(|p|p.key==n.key){return Err(Error::Invalid);}
+            (Some(e),Some(n))
+        }else if op==Operation::Remove{
             if previous.as_ref().is_none_or(|p|p.key!=*key){return Err(Error::Missing);}(None,None)
         }else{
             if now>=self.expires{return Err(Error::Expired);}
@@ -324,13 +368,13 @@ impl Catalog{
             }
             (Some(e.clone()),Some(n))
         };
-        let mut h=Sha256::new();h.update(b"f17-install-review-v1");h.update(self.epoch);h.update(expected.to_le_bytes());h.update([op as u8]);h.update(nonce);
+        let mut h=Sha256::new();h.update(b"f17-install-review-v1");h.update(self.epoch);h.update(expected.to_le_bytes());h.update([op as u8,u8::from(journal_rollback)]);h.update(nonce);
         for id in [scope.owner.as_str(),scope.workspace.as_str(),scope.project.as_ref().map_or("",|p|p.as_str()),scope.conversation.as_ref().map_or("",|c|c.as_str())]{field(&mut h,id.as_bytes());}
         for v in [&previous,&next]{
             if let Some(i)=v{h.update([1]);field(&mut h,i.key.id.as_bytes());field(&mut h,i.key.version.as_bytes());h.update(i.digest);h.update(i.manifest);}else{h.update([0]);}
         }
         let request=Request{scope:scope.clone(),action:if op==Operation::Remove{Action::Delete}else{Action::Install},fingerprint:h.finalize().into()};
-        self.observed=now;Ok(Change{scope:scope.clone(),epoch:self.epoch,revision:expected,op,previous,next,entry,request})
+        self.observed=now;Ok(Change{scope:scope.clone(),epoch:self.epoch,revision:expected,op,previous,next,entry,request,journal_rollback})
     }
     /// Product candidate for own signed local packages. Persistence is
     /// authoritative: verify exact journal receipt and current signed bytes
@@ -370,6 +414,7 @@ impl Catalog{
     /// install metadata separately. No automatic account reconnection.
     pub fn apply(&mut self,scope:&Scope,change:Change,review:Review,manager:&mut ConnectorManager,policy:&Policy,now:u64,
         host_authorized:bool)->Result<u64,Error>{
+        if change.journal_rollback{return Err(Error::Denied);}
         if now>=review.expires{return Err(Error::Expired);}
         if policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
         self.validate_change(scope,&change,manager,now,host_authorized)?;
@@ -381,7 +426,7 @@ impl Catalog{
     fn validate_change(&self,scope:&Scope,change:&Change,manager:&ConnectorManager,now:u64,host_authorized:bool)->Result<String,Error>{
         self.check(scope,change.revision,now)?;
         if manager.scope()!=scope||!host_authorized||change.scope!=*scope||change.epoch!=self.epoch{return Err(Error::Denied);}
-        if (change.op!=Operation::Remove&&now>=self.expires){return Err(Error::Expired);}
+        if (change.op!=Operation::Remove&&!change.journal_rollback&&now>=self.expires){return Err(Error::Expired);}
         let id=change.previous.as_ref().or(change.next.as_ref()).ok_or(Error::Invalid)?.key.id.clone();
         if self.installed.get(&id)!=change.previous.as_ref(){return Err(Error::Stale);}
         // Detect divergence between this catalog and the connector manager.
@@ -392,9 +437,14 @@ impl Catalog{
         self.next()?;
         match (&change.next,&change.entry){
             (Some(n),Some(entry))=>{
-                let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
-                if *d!=n.digest||*t==Trust::Unverified||(entry.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)
-                    ||entry_digest(entry)?!=*d{return Err(Error::Stale);}
+                if change.journal_rollback{
+                    let(e,old)=self.journal_target(&n.key)?;
+                    if change.op!=Operation::Rollback||e!=*entry||old!=*n{return Err(Error::Stale);}
+                }else{
+                    let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
+                    if *d!=n.digest||*t==Trust::Unverified||(entry.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)
+                        ||entry_digest(entry)?!=*d{return Err(Error::Stale);}
+                }
             },
             (None,None)=>{},
             _=>return Err(Error::Invalid),
@@ -408,7 +458,7 @@ impl Catalog{
         policy:&Policy,approval:Approval,now:u64,deadline:u64)->Result<AuthorizedRemote,Error>{
         let id=self.validate_change(scope,&change,manager,now,true)?;
         if deadline.checked_sub(now).is_none_or(|n|n==0||n>MAX_REVIEW)
-            ||(change.op!=Operation::Remove&&deadline>self.expires)
+            ||(change.op!=Operation::Remove&&!change.journal_rollback&&deadline>self.expires)
             ||change.entry().is_some_and(|e|e.channel!=Channel::RemoteHttp)
             ||change.previous().is_some()&&!manager.installed().any(|m|m.connector==id&&m.transport==Transport::RemoteHttp)
             ||deadline>approval.expires_ms()||policy.decide(&change.request)!=Decision::Ask{return Err(Error::Denied);}
@@ -431,7 +481,20 @@ impl Catalog{
         receipt:crate::installation_journal::Receipt,now:u64)->Result<u64,Error>{
         let AuthorizedRemote{change,issued,deadline}=authorized;
         if now<issued||now>=deadline||!receipt.validates(scope,&change){return Err(Error::Stale);}
-        self.apply_projection(scope,change,manager,now,true)
+        let id=change.previous().or(change.next()).ok_or(Error::Invalid)?.key.id.clone();
+        let entry=change.entry().cloned();
+        if let Some(e)=&entry{remote_manifest::bytes(e)?;}
+        let revision=self.apply_projection(scope,change,manager,now,true)?;
+        if let Some(e)=entry{self.journal_entries.insert(e.key.clone(),e);}
+        self.prune_journal_entries(&id);
+        Ok(revision)
+    }
+    fn prune_journal_entries(&mut self,id:&str){
+        let active=self.installed.get(id);
+        let history=self.history.get(id);
+        self.journal_entries.retain(|key,e|key.id!=id||
+            active.into_iter().chain(history.into_iter().flatten()).any(|i|i.key==*key
+                &&i.manifest==e.manifest_sha256&&entry_digest(e).ok()==Some(i.digest)));
     }
 
     fn apply_projection(&mut self,scope:&Scope,change:Change,manager:&mut ConnectorManager,now:u64,
@@ -440,8 +503,8 @@ impl Catalog{
         let next=self.next()?;
         match (&change.next,&change.entry){
             (Some(n),Some(e))=>{
-                let (_,d,t)=self.entries.get(&n.key).ok_or(Error::Stale)?;
-                if *d!=n.digest||*t==Trust::Unverified||(e.channel==Channel::LocalStdio&&*t!=Trust::SignatureVerified)||entry_digest(e)?!=*d{return Err(Error::Stale);}
+                // validate_change already rechecked the exact catalog or
+                // journal manifest before projecting.
                 manager.install_reviewed(Manifest{connector:id.clone(),version:n.key.version.clone(),manifest_sha256:n.manifest,
                     transport:match e.channel{Channel::RemoteHttp=>Transport::RemoteHttp,Channel::LocalStdio=>Transport::LocalStdio}}).map_err(|_|Error::Manager)?;
                 if let Some(p)=change.previous{
@@ -453,11 +516,12 @@ impl Catalog{
                     if h.len()==16{h.remove(0);}
                     h.push(p);
                 }
-                self.installed.insert(id,n.clone());
+                self.installed.insert(id.clone(),n.clone());
             }
             (None,None)=>{manager.uninstall(&id).map_err(|_|Error::Manager)?;self.installed.remove(&id);self.history.remove(&id);}
             _=>return Err(Error::Invalid),
         }
+        self.prune_journal_entries(&id);
         self.revision=next;self.observed=now;Ok(next)
     }
 
