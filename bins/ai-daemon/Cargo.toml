@@ -10,6 +10,7 @@ license.workspace = true
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
+ai-provider-gateway = { path = "../../crates/provider-gateway" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

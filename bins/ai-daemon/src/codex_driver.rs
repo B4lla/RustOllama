@@ -1,0 +1,109 @@
+//! Principal-local integration of the brokered Codex driver into the
+//! daemon's existing run/session persistence. No public IPC or CLI route
+//! is enabled until the F01 authority/registry and OS host are installed.
+use ai_domain::{Origin, RunEvent, RunEventInput, RunState, SessionId, Version};
+use ai_persistence::{Instance, StoreError};
+use ai_provider_gateway::{
+    codex::{self, profile_journal::{AnchorStore, Journal}, wire_v2::{self, journal_host, startup}},
+    credential_broker::host::{self, codex_runner},
+    credential_vault::OsStore,
+    lifecycle::{Pool, sessions::Book, process::{admission, retirement, turn_driver}},
+};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Debug)]
+pub enum Error {
+    Storage(StoreError),
+    Clock(host::Error),
+    Review,
+    Driver(codex_runner::Error),
+    /// The broker and physical driver have completed but F01 event
+    /// publication failed. Never replay the provider request automatically.
+    Publication(StoreError),
+    PublicationClock(host::Error),
+    PublicationContract,
+}
+impl From<StoreError> for Error {
+    fn from(e: StoreError) -> Self { Self::Storage(e) }
+}
+fn next_event(previous: &RunEvent, state: RunState, now: u64) -> Result<RunEvent, Error> {
+    if now < previous.timestamp_ms() { return Err(Error::Review); }
+    RunEvent::new(RunEventInput {
+        run: previous.run().clone(), owner: previous.owner().clone(),
+        correlation: previous.correlation().clone(), version: Version::V1,
+        sequence: previous.sequence().checked_add(1).ok_or(Error::Review)?,
+        created_ms: previous.created_ms(), timestamp_ms: now,
+        origin: Origin::ExternalProvider, state,
+    }).map_err(|_| Error::Review)
+}
+fn terminal(outcome: codex::Outcome) -> Result<RunState, Error> {
+    match outcome {
+        codex::Outcome::Completed => Ok(RunState::Completed),
+        codex::Outcome::Interrupted => Ok(RunState::Cancelled),
+        codex::Outcome::Failed => Ok(RunState::Failed),
+        codex::Outcome::Unknown => Err(Error::Review),
+    }
+}
+
+/// The actual F01 storage Instance must stay exclusively borrowed until
+/// the turn and final event publication finish. UID is from authenticated
+/// local OS identity, never an input from the UI/model. Host, registry and
+/// observer remain mandatory independent services; none are mocked here.
+pub async fn execute<B, A, S, H, O>(
+    db: &mut Instance, uid: u32, session: &SessionId,
+    service: Arc<Mutex<host::Service<B>>>, intent: codex_runner::Intent,
+    pool: &mut Pool, book: &mut Book, journal: &mut Journal, store: &mut S,
+    authority: &mut A, driver: &mut H, startup_decoder: &mut startup::Decoder,
+    decoder: &mut wire_v2::Decoder, observer: &mut O, clock: &impl host::Clock,
+) -> Result<codex_runner::Completed, Error>
+where B: OsStore, A: admission::Authority + journal_host::Authority + retirement::RetainedExitAuthority,
+    S: AnchorStore, H: turn_driver::Host, O: codex_runner::Observer,
+{
+    let selection = &intent.request.selection;
+    let owner = selection.scope.owner.clone();
+    let run = selection.run.clone();
+    if !db.provider_run_ready(uid, &owner, &run, session, &selection.scope.conversation).await? {
+        return Err(Error::Review);
+    }
+    let linked = db.run_session(uid, &run).await?.ok_or(Error::Review)?;
+    let project_matches = match (&linked.project, &selection.scope.project) {
+        (None, None) => true,
+        (Some(p), Some(id)) => &p.project == id && p.workspace == selection.scope.workspace,
+        _ => false,
+    };
+    if linked.session != *session || linked.conversation != selection.scope.conversation
+        || !project_matches || selection.snapshot.key.owner != owner {
+        return Err(Error::Review);
+    }
+    let mut records = db.events_after(&owner, &run, 0, 2).await?;
+    if records.len() != 1 { return Err(Error::Review); }
+    let queued = records.pop().ok_or(Error::Review)?.event;
+    if queued.sequence() != 1 || queued.state() != RunState::Queued {
+        return Err(Error::Review);
+    }
+    let preparing = next_event(&queued, RunState::Preparing, clock.now_ms().map_err(Error::Clock)?)?;
+    db.append_event(&preparing).await?;
+
+    // No synthetic terminal event on an ambiguous provider/cleanup error.
+    // The Preparing record remains recoverable and is not replayed.
+    let completed = codex_runner::execute(service, intent, pool, book, journal,
+        store, authority, driver, startup_decoder, decoder, observer, clock)
+        .await.map_err(Error::Driver)?;
+    let state = terminal(completed.report.outcome).map_err(|_| Error::PublicationContract)?;
+    let now = clock.now_ms().map_err(Error::PublicationClock)?;
+    let event = next_event(&preparing, state, now).map_err(|_| Error::PublicationContract)?;
+    db.append_event(&event).await.map_err(Error::Publication)?;
+    Ok(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ambiguous_provider_outcome_is_not_a_terminal_event() {
+        assert!(terminal(codex::Outcome::Unknown).is_err());
+        assert_eq!(terminal(codex::Outcome::Completed).ok(), Some(RunState::Completed));
+        assert_eq!(terminal(codex::Outcome::Interrupted).ok(), Some(RunState::Cancelled));
+    }
+}

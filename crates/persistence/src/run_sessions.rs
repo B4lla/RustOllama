@@ -1,6 +1,6 @@
 //! Owner-scoped logical references only; no runtime or filesystem authority.
 use crate::{Instance, ProjectRef, Result, StoreError};
-use ai_domain::{ConversationId, ProjectId, RunId, SessionId, WorkspaceId};
+use ai_domain::{ConversationId, OwnerId, ProjectId, RunId, SessionId, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSessionRef {
@@ -27,5 +27,28 @@ impl Instance {
                 conversation: ConversationId::parse(&conversation).map_err(|_| StoreError::Integrity)?, project,
             })
         }).transpose()
+    }
+}
+
+impl Instance {
+    /// Principal-local admission check for an already queued provider run.
+    /// Must be called under the exclusive Instance lease. Do not accept the
+    /// UID from IPC; a closed session or deleted chat is never admissible.
+    pub async fn provider_run_ready(&self, uid: u32, owner: &OwnerId, run: &RunId,
+        session: &SessionId, conversation: &ConversationId,
+    ) -> Result<bool> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM run r
+             JOIN run_session b ON b.owner_id=r.owner_id AND b.run_id=r.run_id
+             JOIN local_owner l ON l.owner_id=r.owner_id
+             JOIN conversation_session s ON s.owner_id=b.owner_id AND s.session_id=b.session_id
+             JOIN conversation c ON c.owner_id=s.owner_id AND c.conversation_id=s.conversation_id
+             WHERE l.singleton=1 AND l.linux_uid=?1 AND r.owner_id=?2 AND r.run_id=?3
+             AND s.session_id=?4 AND s.conversation_id=?5 AND r.state='queued'
+             AND r.last_seq=1 AND s.closed_ms IS NULL AND c.deleted_ms IS NULL)")
+            .bind(i64::from(uid)).bind(owner.as_str()).bind(run.as_str())
+            .bind(session.as_str()).bind(conversation.as_str())
+            .fetch_one(&self.pool).await?;
+        Ok(exists == 1)
     }
 }
