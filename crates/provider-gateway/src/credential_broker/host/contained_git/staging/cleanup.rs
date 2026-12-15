@@ -14,7 +14,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, Metadata},
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -151,7 +151,7 @@ pub struct Lease {
 enum State { Ready, Uncertain, Cleared }
 
 impl Lease {
-    pub fn open(review: Review) -> Result<Self, Error> {
+    fn check_review(review: &Review) -> Result<(), Error> {
         let Operation::Git(op) = &review.access.operation else {
             return Err(Error::Configuration);
         };
@@ -167,6 +167,67 @@ impl Lease {
         {
             return Err(Error::Configuration);
         }
+        Ok(())
+    }
+
+    /// Prepare the two empty files in an already reviewed private tmpfs
+    /// directory. Never create a directory, change mount/UID policy,
+    /// overwrite a file, or adopt a partial inventory. Existing complete
+    /// inventory still goes through the same pinned Lease::open path.
+    /// No secret has been accessed at this point. A partial filesystem
+    /// failure may leave empty files for explicit local inspection.
+    pub(super) fn prepare_https(review: Review) -> Result<Self,Error>{
+        Self::check_review(&review)?;
+        if review.inventory.len()!=2
+            || !review.inventory.contains(&Artifact::Credential)
+            || !review.inventory.contains(&Artifact::SessionMarker)
+        {return Err(Error::Configuration);}
+        let deadline=Instant::now()+BUDGET;
+        let dir=directory(&review.root)?;
+        let meta=dir.metadata().map_err(|_|Error::Recovery)?;
+        let mount=tmpfs(&review.root)?;
+        let parent=review.root.parent().ok_or(Error::Configuration)?;
+        if !private_dir(&meta,review.uid) || meta.dev()!=mount.1 || tmpfs(parent)?!=mount {
+            return Err(Error::Recovery);
+        }
+        let existing=list(&review.root,deadline)?;
+        if !existing.is_empty(){
+            // Lease::open rejects missing or extra entries. No write to
+            // an existing file, even if its name looks correct.
+            let lease=Self::open(review)?;
+            for pinned in lease.files.values(){
+                if pinned.file.metadata().map_err(|_|Error::Recovery)?.len()!=0{
+                    return Err(Error::Recovery);
+                }
+            }
+            return Ok(lease);
+        }
+        let mut files=BTreeMap::new();
+        for kind in [Artifact::Credential,Artifact::SessionMarker] {
+            check_time(deadline)?;
+            still_directory(&review.root,&dir)?;
+            if tmpfs(&review.root)?!=mount{return Err(Error::Recovery);}
+            let path=review.root.join(kind.name());
+            let file=fs::OpenOptions::new().read(true).write(true)
+                .create_new(true).mode(0o600).open(&path).map_err(|_|Error::Recovery)?;
+            let fd=file.metadata().map_err(|_|Error::Recovery)?;
+            let current=fs::symlink_metadata(&path).map_err(|_|Error::Recovery)?;
+            if !same(&fd,&current) || !private_file(&fd,review.uid,mount.1)
+                || fd.len()!=0
+            {return Err(Error::Recovery);}
+            files.insert(kind,Pinned{file});
+        }
+        // Keep the original creation descriptors; never reopen them
+        // and assume they are the same inodes.
+        let lease=Self{root:review.root,directory:dir,mount,
+            staging_root:review.staging_root,uid:review.uid,access:review.access,
+            grant:review.grant,staging:review.staging,files,state:State::Ready};
+        lease.check_inventory(deadline)?;
+        Ok(lease)
+    }
+
+    pub fn open(review: Review) -> Result<Self, Error> {
+        Self::check_review(&review)?;
         let deadline = Instant::now() + BUDGET;
         let dir = directory(&review.root)?;
         let meta = dir.metadata().map_err(|_| Error::Recovery)?;
@@ -403,11 +464,16 @@ pub struct EphemeralCleanup<B> {
     lease: Lease,
     boundary: B,
     https: Option<https::Review>,
+    // Sticky: taking the one-shot review on delivery must not enable
+    // the generic non-vault route afterward.
+    https_required: bool,
 }
 impl<B: BoundaryObserver> EphemeralCleanup<B> {
-    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary,https: None } }
+    pub fn new(lease: Lease,boundary: B) -> Self { Self { lease,boundary,https: None,https_required:false } }
 }
 impl<B: BoundaryObserver> CleanupAttestor for EphemeralCleanup<B> {
+    fn allows_plain_launch(&self) -> bool { !self.https_required }
+
     fn preflight(&self,access: &Access,staging: Hash,root: &Path) -> Result<(), Error> {
         self.lease.preflight(access,staging,root)
     }

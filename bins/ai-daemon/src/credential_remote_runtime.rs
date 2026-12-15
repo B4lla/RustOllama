@@ -18,7 +18,7 @@ use tokio::sync::{Mutex, watch};
 use ai_provider_gateway::credential_broker::host::contained_git::{
     ContainedGit,
     staging::{ReadVerifier, graph::GraphAttestor,
-        cleanup::{BoundaryObserver, EphemeralCleanup, restart::Boundary}},
+        cleanup::{BoundaryObserver, EphemeralCleanup, restart::Boundary, https::SupervisorReview}},
 };
 
 #[cfg(target_os = "linux")]
@@ -177,12 +177,23 @@ impl<B: OsStore> RemoteRuntime<B> {
     pub async fn start_git_https<C: BoundaryObserver>(
         &mut self, session: Session, grant: Grant, mut live: Live,
         repository: &git_adapter::Repository, request: &git_adapter::Request,
-        observed: &git_adapter::HostObservation, supervisor: HttpsGit<C>,
-        clock: &impl host::Clock,
+        observed: &git_adapter::HostObservation, review: SupervisorReview,
+        boundary: C, clock: &impl host::Clock,
     ) -> Result<Run<B,HttpsGit<C>>, Error> {
-        if grant.audience != live.access.node { return Err(Error::Scope); }
+        // Authenticate before provisioning any physical inventory.
+        if grant.audience != live.access.node || review.lease.grant != grant
+            || review.lease.access != live.access
+            || review.https.repository.repository_id() != repository.repository_id()
+            || review.https.repository.remote_id() != repository.remote_id()
+        { return Err(Error::Scope); }
         let bounded = self.gate(session, &mut live, clock)?;
         let custody = self.runtime.retained_git_custody();
+        if custody.occupied() { return Err(Error::Recovery); }
+        let supervisor = HttpsGit::<C>::from_https_review(review, request, boundary)
+            .map_err(Error::Authority)?;
+        // Local physical preparation is bounded; recheck peer validity
+        // before consuming the grant, not just before preparation.
+        host::Clock::now_ms(&bounded).map_err(Error::Authority)?;
         let inner = supervisor.start_vault_read(self.runtime.service(), &bounded,
             grant, grant.audience, &live, repository, request, observed, custody.slot())
             .await.map_err(Error::Authority)?;

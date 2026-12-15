@@ -87,8 +87,8 @@ impl Review {
     }
 }
 impl<B: BoundaryObserver> EphemeralCleanup<B> {
-    /// The caller precreates two empty 0600 files in the reviewed tmpfs.
-    /// No vault bytes are written by this configuration step.
+    /// The lease contains two pinned empty 0600 files in the reviewed
+    /// tmpfs. No vault bytes are written by this configuration step.
     pub fn with_https(mut self, review: Review) -> Result<Self,Error> {
         review.check(&self.lease)?;
         for pinned in self.lease.files.values() {
@@ -97,6 +97,7 @@ impl<B: BoundaryObserver> EphemeralCleanup<B> {
             }
         }
         self.https=Some(review);
+        self.https_required=true;
         Ok(self)
     }
 
@@ -165,7 +166,11 @@ impl<B: BoundaryObserver> EphemeralCleanup<B> {
             "credential.username=x-access-token".into(),"-c".into(),
             "credential.useHttpPath=true".into(),"-c".into(),
             "core.hooksPath=/dev/null".into(),"-c".into(),
-            "http.extraHeader=".into()])
+            "http.extraHeader=".into(),"-c".into(),
+            "protocol.allow=never".into(),"-c".into(),
+            "protocol.https.allow=always".into(),"-c".into(),
+            "http.followRedirects=false".into(),"-c".into(),
+            "http.sslVerify=true".into()])
     }
 
     /// On any failed provision/launch, close the delivery gate before
@@ -261,7 +266,49 @@ impl<B: BoundaryObserver> VaultGitSupervisor
         launched
     }
 }
+/// All reviews originate from the trusted local host, not IPC. The
+/// composition checks their shared identity and opens the actual
+/// staging/credential descriptors before any grant is redeemed.
+pub struct SupervisorReview {
+    pub execution: crate::credential_broker::local_process::TreeReview,
+    pub probe: super::super::graph::Review,
+    pub lease: super::Review,
+    pub https: Review,
+}
+
 impl<B: BoundaryObserver> ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>> {
+    pub fn from_https_review(
+        review: SupervisorReview, request: &Request, boundary: B,
+    ) -> Result<Self,Error>{
+        use super::super::ReadStaging;
+        use super::super::super::{Target,PostconditionVerifier};
+        let SupervisorReview{execution,probe,lease,https}=review;
+        let staging=match request {
+            Request::Clone{staging,..}|Request::Fetch{staging,..}=>*staging,
+            Request::PullRequestRead{..}=>return Err(Error::Configuration),
+        };
+        let operation=request.operation(&https.repository).map_err(|_|Error::Configuration)?;
+        if lease.access.operation!=Operation::Git(operation) || lease.staging!=staging
+            || execution.cwd!=lease.staging_root || probe.tree.cwd!=lease.staging_root
+            || execution.program!=probe.git || execution.program_digest!=probe.git_digest
+        {return Err(Error::Configuration);}
+        let grant=lease.grant;
+        let access=lease.access.clone();
+        let root=lease.staging_root.clone();
+        let staged=ReadStaging::open(root.clone(),&https.repository,request)?;
+        // Check the installed helper before creating any inventory.
+        helper_verified(&https.helper,https.helper_digest)?;
+        let cleanup=EphemeralCleanup::new(Lease::prepare_https(lease)?,boundary).with_https(https)?;
+        let verifier=ReadVerifier::new(staged,GraphAttestor::new(probe,cleanup)?);
+        verifier.preflight(&access,staging,&root)?;
+        let target=Target::new(access,staging,execution)?;
+        let result=Self::new(target,verifier);
+        // Check real group identities and empty initial inventory, not
+        // just boolean review fields. No retained slot is claimed here.
+        let _=result.retain_restart_custody(&grant)?;
+        Ok(result)
+    }
+
     /// Acquire before redeem/launch. The authenticated daemon retains
     /// the returned guard outside the replaceable service. No recovery
     /// by reopening a path and pretending it was continuously owned.
@@ -309,6 +356,36 @@ struct Buffer(Vec<u8>);
 impl Drop for Buffer {
     fn drop(&mut self) { self.0.fill(0); std::hint::black_box(&mut self.0); }
 }
+/// One bounded credential protocol frame. Stop at the blank line,
+/// even if Git keeps stdin open; EOF after a complete final line is
+/// accepted. Allocate once, and zero the entire initialized buffer on
+/// drop. Do not retain bytes beyond the protocol boundary.
+fn read_frame(mut input:impl Read)->io::Result<Buffer>{
+    let mut buffer=Buffer(Vec::with_capacity(MAX_REQUEST));
+    let mut byte=[0u8;1];
+    let mut line_empty=true;
+    loop {
+        let n=match input.read(&mut byte) {
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+            result=>result?,
+        };
+        if n==0 {
+            if buffer.0.last()!=Some(&b'\n'){return Err(invalid());}
+            if buffer.0.len()==MAX_REQUEST{return Err(invalid());}
+            buffer.0.push(b'\n');
+            return Ok(buffer);
+        }
+        let b=byte[0];
+        byte.fill(0);
+        if buffer.0.len()==MAX_REQUEST{return Err(invalid());}
+        buffer.0.push(b);
+        if b==b'\n' {
+            if line_empty{return Ok(buffer);}
+            line_empty=true;
+        }else{line_empty=false;}
+    }
+}
+
 fn request_matches(bytes:&[u8],path:&str)->bool {
     let Ok(input)=std::str::from_utf8(bytes) else { return false; };
     let Some(input)=input.strip_suffix("\n\n") else { return false; };
@@ -335,12 +412,25 @@ fn checked_open(root:&Path,kind:Artifact,uid:u32,dev:u64,ino:u64,write:bool)->io
 }
 
 fn consume_token(mut file: File) -> io::Result<Buffer> {
-    let mut secret=Buffer(Vec::new());
-    let read = (&mut file).take((MAX_SECRET+1) as u64).read_to_end(&mut secret.0);
+    let mut secret=Buffer(vec![0;MAX_SECRET+1]);
+    // Fixed-size read buffer, no reallocations containing the secret.
+    let read=(||->io::Result<usize>{
+        let mut used=0;
+        while used<secret.0.len(){
+            match file.read(&mut secret.0[used..]){
+                Ok(0)=>break,
+                Ok(n)=>used+=n,
+                Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok(used)
+    })();
     // Remove readable bytes BEFORE emitting anything to Git; retain the
     // empty original inode for exact cleanup. The caller holds the lock.
     file.set_len(0)?;
-    read?;
+    let used=read?;
+    secret.0.truncate(used);
     if file.metadata()?.len()!=0 || !token_valid(&secret.0) { return Err(invalid()); }
     Ok(secret)
 }
@@ -368,18 +458,16 @@ pub fn helper_main()->io::Result<()> {
     // without printing, persisting or retaining it; closing stdin without
     // reading can otherwise break the credential protocol.
     if action != "get" {
-        let mut ignored = Buffer(Vec::new());
-        io::stdin().lock().take((MAX_REQUEST+1) as u64).read_to_end(&mut ignored.0)?;
-        return if ignored.0.len() <= MAX_REQUEST { Ok(()) } else { Err(invalid()) };
+        let _ignored=read_frame(io::stdin().lock())?;
+        return Ok(());
     }
     let dir=directory(root).map_err(|_|invalid())?;
     let meta=dir.metadata()?;
     if !private_dir(&meta,uid)||meta.dev()!=dev||meta.ino()!=dir_ino
         ||tmpfs(root).map_err(|_|invalid())?.1!=dev
     { return Err(invalid()); }
-    let mut input=Buffer(Vec::new());
-    io::stdin().lock().take((MAX_REQUEST+1) as u64).read_to_end(&mut input.0)?;
-    if input.0.len()>MAX_REQUEST||!request_matches(&input.0,path){return Err(invalid());}
+    let input=read_frame(io::stdin().lock())?;
+    if !request_matches(&input.0,path){return Err(invalid());}
     let mut claimed=checked_open(root,Artifact::SessionMarker,uid,dev,marker,true)?;
     fs2::FileExt::try_lock_exclusive(&claimed)?;
     if claimed.metadata()?.len()!=0 {return Err(invalid());}
@@ -397,6 +485,16 @@ pub fn helper_main()->io::Result<()> {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn protocol_stops_at_blank_line_and_accepts_eof_frame()->io::Result<()>{
+        let mut stream=io::Cursor::new(b"protocol=https\n\ntrailing");
+        assert_eq!(read_frame(&mut stream)?.0,b"protocol=https\n\n");
+        assert_eq!(stream.position(),16);
+        assert_eq!(read_frame(&b"protocol=https\n"[..])?.0,b"protocol=https\n\n");
+        assert!(read_frame(&b"protocol=https"[..]).is_err());
+        assert!(read_frame(&vec![b'a';MAX_REQUEST+1][..]).is_err());
+        Ok(())
+    }
     #[test]
     fn exact_https_repository_only(){
         let good=b"protocol=https\nhost=github.com\npath=example/project.git\n\n";
