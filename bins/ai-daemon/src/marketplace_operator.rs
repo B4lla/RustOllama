@@ -33,7 +33,7 @@ impl Host for TerminalHost<'_>{
         };
         self.last=t;Some(t)
     }
-    fn approve(&mut self,req:&Request,description:&str,deadline:u64)->std::result::Result<Approval,catalog_sync::Error>{
+    async fn approve(&mut self,req:&Request,description:&str,deadline:u64)->std::result::Result<Approval,catalog_sync::Error>{
         use catalog_sync::Error;
         if req.action!=Action::Network||!io::stdin().is_terminal()||!io::stderr().is_terminal()
             ||req.scope!=self.scope{return Err(Error::Denied);}
@@ -42,8 +42,27 @@ impl Host for TerminalHost<'_>{
         // is ever used as an approval prompt.
         eprintln!("{:?}\nExact request SHA-256: {}\nType the SHA-256 to approve, or anything else to cancel.",description,hex(req.fingerprint));
         io::stderr().flush().map_err(|_|Error::Denied)?;
-        let mut line=String::new();
-        io::stdin().lock().take(128).read_line(&mut line).map_err(|_|Error::Denied)?;
+        let t=self.current(&req.scope,self.revision).ok_or(Error::Clock)?;
+        let remaining=deadline.min(self.deadline).checked_sub(t).filter(|n|*n>0).ok_or(Error::Clock)?;
+        let wall=self.wall.min(tokio::time::Instant::now()+std::time::Duration::from_millis(remaining));
+        // A terminal read is blocking even on an otherwise async runtime.
+        // One ordinary thread waits for one bounded line; on timeout/stop,
+        // drop its receiver and end this foreground command. No Tokio
+        // blocking-pool task can keep runtime shutdown waiting for stdin.
+        let(tx,rx)=tokio::sync::oneshot::channel();
+        let reader=std::thread::Builder::new().name("marketplace-consent".into()).spawn(move||{
+            let mut line=String::new();
+            let result=io::stdin().lock().take(128).read_line(&mut line).map(|_|line);
+            let _=tx.send(result);
+        }).map_err(|_|Error::Denied)?;
+        drop(reader);
+        let flag=self.cancelled.clone();
+        let line=tokio::select!{
+            biased;
+            _=tokio::time::sleep_until(wall)=>{self.cancelled.store(true,Ordering::Release);return Err(Error::Clock);},
+            _=async{while !flag.load(Ordering::Acquire){tokio::time::sleep(std::time::Duration::from_millis(50)).await;}}=>return Err(Error::Denied),
+            result=rx=>result.map_err(|_|Error::Denied)?.map_err(|_|Error::Denied)?,
+        };
         if !line.ends_with('\n')||line.trim_end_matches(['\r','\n'])!=hex(req.fingerprint){
             self.cancelled.store(true,Ordering::Release);return Err(Error::Denied);
         }
@@ -91,7 +110,8 @@ pub(super) async fn run(args:&[OsString])->Result<bool>{
         let start=now().ok_or_else(denied)?;let deadline=start.checked_add(300_000).ok_or_else(denied)?;
         let cancelled=Arc::new(AtomicBool::new(false));
         let flag=cancelled.clone();
-        let signal=tokio::spawn(async move{let _=tokio::signal::ctrl_c().await;flag.store(true,Ordering::Release);});
+        let mut signals=crate::stop_signals::StopSignals::register()?;
+        let signal=tokio::spawn(async move{signals.wait().await;flag.store(true,Ordering::Release);});
         let mut host=TerminalHost{_lease:&db,uid,scope:scope.clone(),revision:effective.revision,
             cancelled:cancelled.clone(),last:start,deadline,wall:tokio::time::Instant::now()+std::time::Duration::from_secs(300)};
         let work:Result<()>=async{

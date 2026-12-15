@@ -41,11 +41,11 @@ impl Clock{
 async fn until<C:Future<Output=()>>(cancel:C,deadline:tokio::time::Instant){
     tokio::select!{biased;_=cancel=>{},_=tokio::time::sleep_until(deadline)=>{}}
 }
-fn ask(host:&mut impl catalog_sync::Host,clock:&mut Clock,scope:&Scope,effective:&Effective,
+async fn ask(host:&mut impl catalog_sync::Host,clock:&mut Clock,scope:&Scope,effective:&Effective,
     req:&Request,description:&str,deadline:u64)->Result<(Approval,u64)>{
     if &req.scope!=scope||effective.policy.decide(req)!=Decision::Ask{return Err(Error::Denied);}
     clock.observe(host,scope,effective.revision).ok_or(Error::Expired)?;
-    let approval=host.approve(req,description,deadline).map_err(|_|Error::Denied)?;
+    let approval=host.approve(req,description,deadline).await.map_err(|_|Error::Denied)?;
     let now=clock.observe(host,scope,effective.revision).filter(|n|*n<deadline).ok_or(Error::Expired)?;
     Ok((approval,now))
 }
@@ -97,7 +97,7 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
     let description=format!("{} existing download {} at generation {}, received {} of {} bytes; range cap {} bytes",
         if resume{"Resume"}else{"Claim"},job,review.job().generation,
         review.job().progress.received,review.job().progress.total,chunk);
-    let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,review_deadline)?;
+    let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,review_deadline).await?;
     library.recheck(instance,host).await?;
     if !host.quiescent(library.uid,&library.owner,library.snapshot.binding)||cancelled(){return Err(Error::Denied);}
     let now=clock.observe(host,scope,effective.revision).filter(|n|*n<review_deadline).ok_or(Error::Expired)?;
@@ -124,7 +124,7 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
                 let dns=transport::dns(&remote,scope,&session,&hop,owner,now)?;
                 let domain=hop.domain()?;
                 let(a,t)=ask(host,&mut clock,scope,effective,dns.request(),
-                    &format!("Resolve reviewed download host {domain}"),deadline)?;
+                    &format!("Resolve reviewed download host {domain}"),deadline).await?;
                 let auth=effective.policy.authorize(dns.request(),Some(a),t).map_err(|_|Error::Denied)?;
                 let answers=transport::resolve(dns,auth,t,until(cancel(),clock.wall)).await?;
                 let peer=answers.iter().find_map(|ip|match ip{IpAddr::V4(v)=>Some(*v),_=>None})
@@ -132,7 +132,7 @@ where H:Host+catalog_sync::Host,C:Future<Output=()>,F:FnMut()->C{
                 let t=clock.observe(host,scope,effective.revision).ok_or(Error::Expired)?;
                 let req=transport::request(&remote,scope,&session,&hop,owner,t,&answers,peer)?;
                 let(a,_)=ask(host,&mut clock,scope,effective,&req,
-                    &format!("GET reviewed range via {domain} ({peer}:443), hop {}",hop.count()),deadline)?;
+                    &format!("GET reviewed range via {domain} ({peer}:443), hop {}",hop.count()),deadline).await?;
                 Ok::<(Vec<IpAddr>,Ipv4Addr,Approval),Error>((answers,peer,a))
             }.await;
             let(answers,peer,approval)=match prepared{
@@ -195,7 +195,7 @@ async fn admission<H:Host+catalog_sync::Host>(
     let req=Request{scope:scope.clone(),action:Action::Write,fingerprint:review.fingerprint()};
     let description=format!("{mode:?} download {} ({} bytes); library revision {}; reserve full verified staging copy",
         review.job(),review.bytes(),library.snapshot.revision);
-    let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires)?;
+    let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires).await?;
     let approval_end=expires.min(approval.expires_ms());
     library.recheck(instance,host).await?;
     if !host.quiescent(library.uid,&library.owner,library.snapshot.binding)||cancelled(){return Err(Error::Denied);}
@@ -263,7 +263,7 @@ pub async fn publish_completed<H:Host+catalog_sync::Host>(
         let req=Request{scope:scope.clone(),action:Action::Install,fingerprint};
         let description=format!("Publish verified download {} as inert manifest {} ({} bytes); keep partial",
             job,review.manifest_id(),bytes);
-        let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires)?;
+        let(approval,_)=ask(host,&mut clock,scope,effective,&req,&description,expires).await?;
         let approval_end=expires.min(approval.expires_ms());
         // Session owns the Store borrow. Revalidate the authoritative DB
         // policy and host reservation without opening a second Store.
@@ -324,7 +324,7 @@ pub async fn review_spec<H:Host+catalog_sync::Host>(
     let description=format!("Attest independent provenance and standalone GGUF: artifact {:?}, publisher {:?}, license {:?}, architecture {:?}, quantization {:?}, bytes {}, SHA-256 {}, provenance {:?}",
         proposed.artifact,proposed.publisher,proposed.license,proposed.architecture,
         proposed.quantization,artifact.bytes,artifact.digest,proposed.provenance);
-    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,deadline)?;
+    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,deadline).await?;
     let attestation_end=a.expires_ms().min(deadline);
     library.recheck(instance,host).await?;
     let now=clock.observe(host,scope,effective.revision).filter(|t|*t<attestation_end).ok_or(Error::Expired)?;
@@ -344,7 +344,7 @@ pub async fn review_spec<H:Host+catalog_sync::Host>(
     let description=format!("Acquire reviewed model SHA-256 {}, {} bytes, license {:?}, immutable origin {:?}; library quota {} bytes",
         review.entry().blob_sha256,review.entry().bytes,review.entry().license,review.origin(),budget.reserved_bytes);
     let expires=deadline.min(review.expires_ms()).min(attestation_end);
-    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,expires)?;
+    let(a,_)=ask(host,&mut clock,scope,effective,&request,&description,expires).await?;
     let consent_end=a.expires_ms().min(expires);
     library.recheck(instance,host).await?;
     let now=clock.observe(host,scope,effective.revision).filter(|t|*t<consent_end).ok_or(Error::Expired)?;

@@ -19,9 +19,10 @@ type Result<T>=std::result::Result<T,Error>;
 /// Only implemented by the authenticated host, not by an IPC caller.
 /// Return None if the exact scope or authority fence is no longer live.
 /// Approval must represent explicit consent to this exact request.
+#[allow(async_fn_in_trait)]
 pub trait Host{
     fn current(&mut self,scope:&Scope,settings_revision:u64)->Option<u64>;
-    fn approve(&mut self,request:&Request,description:&str,deadline:u64)->Result<Approval>;
+    async fn approve(&mut self,request:&Request,description:&str,deadline:u64)->Result<Approval>;
 }
 struct Clock{last:u64,deadline:u64,blocked:bool}
 impl Clock{
@@ -63,22 +64,25 @@ impl<'a> QueryContext<'a>{
         self.clock.observe(host.current(self.scope,self.effective.revision))
     }
     fn now(&mut self,host:&mut impl Host)->Result<u64>{self.observe(host).ok_or(Error::Clock)}
-    fn remaining(&mut self,host:&mut impl Host)->Result<Duration>{
-        let t=self.now(host)?;
-        Ok(Duration::from_millis(self.clock.deadline-t))
-    }
-    fn ask(&mut self,host:&mut impl Host,req:&Request,description:&str)->Result<(Approval,u64)>{
+    async fn ask(&mut self,host:&mut impl Host,req:&Request,description:&str)->Result<(Approval,u64)>{
         self.now(host)?;
         if &req.scope!=self.scope||self.effective.policy.decide(req)!=Decision::Ask{
             return Err(Error::Denied);
         }
-        let a=host.approve(req,description,self.clock.deadline)?;
+        let a=host.approve(req,description,self.clock.deadline).await?;
         let t=self.now(host)?;
         Ok((a,t))
     }
-    fn authorize(&mut self,host:&mut impl Host,req:&Request,description:&str)->Result<(Authorized,u64)>{
-        let(a,t)=self.ask(host,req,description)?;
-        Ok((self.effective.policy.authorize(req,Some(a),t).map_err(|_|Error::Denied)?,t))
+    async fn authorize(&mut self,host:&mut impl Host,req:&Request,description:&str)->Result<(Authorized,u64,u64)>{
+        let(a,t)=self.ask(host,req,description).await?;
+        let expires=a.expires_ms().min(self.clock.deadline);
+        if t>=expires{return Err(Error::Clock);}
+        Ok((self.effective.policy.authorize(req,Some(a),t).map_err(|_|Error::Denied)?,t,expires))
+    }
+    fn approval_remaining(&mut self,host:&mut impl Host,expires:u64)->Result<Duration>{
+        let t=self.now(host)?;
+        let remaining=expires.min(self.clock.deadline).checked_sub(t).filter(|n|*n>0).ok_or(Error::Clock)?;
+        Ok(Duration::from_millis(remaining))
     }
 }
 fn peer(answers:&[IpAddr])->Result<Ipv4Addr>{
@@ -94,16 +98,16 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
     let owner=ctx.owner;
     let plan=Plan::new(owner,query,t,ctx.clock.deadline,prior,true).map_err(Error::Model)?;
     let dns=upstream_http::dns(&ctx.remote,ctx.scope,&plan,owner,t).map_err(Error::ModelHttp)?;
-    let(a,t)=ctx.authorize(host,dns.request(),&format!("Resolve public metadata for {}",plan.url()))?;
-    let remaining=ctx.remaining(host)?;
+    let(a,t,expires)=ctx.authorize(host,dns.request(),&format!("Resolve public metadata for {}",plan.url())).await?;
+    let remaining=ctx.approval_remaining(host,expires)?;
     let answers=tokio::time::timeout(remaining,upstream_http::resolve(dns,a,t,cancel()))
         .await.map_err(|_|Error::Clock)?.map_err(Error::ModelHttp)?;
     let selected=peer(&answers)?;
     let t=ctx.now(host)?;
     let req=upstream_http::request(&ctx.remote,ctx.scope,&plan,owner,t,&answers,selected).map_err(Error::ModelHttp)?;
-    let(a,t)=ctx.ask(host,&req,&format!("GET {} via {selected}:443",plan.url()))?;
+    let(a,_)=ctx.ask(host,&req,&format!("GET {} via {selected}:443",plan.url())).await?;
     let approval_end=a.expires_ms().min(ctx.clock.deadline);
-    let remaining=ctx.remaining(host)?.min(Duration::from_millis(approval_end.checked_sub(t).ok_or(Error::Clock)?));
+    let remaining=ctx.approval_remaining(host,approval_end)?;
     let scope=ctx.scope;
     let revision=ctx.effective.revision;
     let snapshot=tokio::time::timeout(remaining,upstream_http::fetch(&ctx.remote,scope,plan,prior,owner,
@@ -126,18 +130,20 @@ where H:Host,C:Future<Output=()>,F:FnMut()->C{
         let t=ctx.now(host)?;
         let page=session.next_request(ctx.scope,t).map_err(Error::Registry)?;
         let req=registry_http::dns_request(&ctx.remote,&page).map_err(Error::Registry)?;
-        let(a,t)=ctx.authorize(host,&req,"Resolve official public MCP Registry")?;
-        let remaining=ctx.remaining(host)?;
+        let(a,t,expires)=ctx.authorize(host,&req,"Resolve official public MCP Registry").await?;
+        let remaining=ctx.approval_remaining(host,expires)?;
         let answers=tokio::time::timeout(remaining,registry_http::resolve(&ctx.remote,&page,a,t,cancel()))
             .await.map_err(|_|Error::Clock)?.map_err(Error::Registry)?;
         let selected=peer(&answers)?;
         let req=registry_http::plan(&ctx.remote,&page,&answers,selected).map_err(Error::Registry)?
             .request().clone();
-        let(a,t)=ctx.authorize(host,&req,&format!("GET reviewed Registry page via {selected}:443"))?;
-        let remaining=ctx.remaining(host)?;
+        let(a,t,expires)=ctx.authorize(host,&req,&format!("GET reviewed Registry page via {selected}:443")).await?;
+        let remaining=ctx.approval_remaining(host,expires)?;
         let response=tokio::time::timeout(remaining,registry_http::fetch(&ctx.remote,page,&answers,selected,a,t,cancel()))
             .await.map_err(|_|Error::Clock)?.map_err(Error::Registry)?;
-        if response.accept(&mut session,ctx.now(host)?).map_err(Error::Registry)?{break;}
+        let now=ctx.now(host)?;
+        if now>=expires{return Err(Error::Clock);}
+        if response.accept(&mut session,now).map_err(Error::Registry)?{break;}
     }
     let now=ctx.now(host)?;
     let expires=now.checked_add(300_000).ok_or(Error::Clock)?;
