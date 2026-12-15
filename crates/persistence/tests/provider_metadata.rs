@@ -1280,8 +1280,30 @@ async fn first_native_codex_run_is_atomic_and_never_replayed()->TestResult{
     db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&successor,&next_corr,&account,1,H,150,||Ok(114)).await?;
     assert_eq!(db.model_run_sequence(UID,&s,&successor).await?,Some(3));
     assert!(db.create_successor_codex_model_run(UID,&scope,&run,"native-thread",&RunId::parse("duplicate-next")?,&next_corr,&account,1,H,150,||Ok(115)).await.is_err());
-    db.revoke_provider_account(UID,&account,116).await?;
-    assert!(db.append_provider_capability(UID,&account,1,&capability(),117).await.is_err());
+    // A maintenance run is not a native chat turn. Only its exact
+    // immutable receipt/checkpoint may authorize a successor.
+    let m=ProviderMaintenance{session:&s,account:&account,capability_revision:1,
+        native:"native-thread",previous:&run,run:&successor,expected_sequence:3};
+    let receipt=ProviderCompactionReceipt{outcome:ProviderCompactionOutcome::CompletedUnmeasured,
+        before:None,after:None,checkpoint_before:[1;32],checkpoint_after:[2;32],
+        runtime_generation:2,observed_ms:115};
+    db.complete_provider_maintenance(UID,&m,&receipt,150,||116).await?;
+    let after=RunId::parse("after-compaction")?;
+    assert!(db.create_successor_codex_model_run(UID,&scope,&successor,"native-thread",
+        &after,&next_corr,&account,1,H,150,||Ok(117)).await.is_err());
+    for (checkpoint,generation) in [([9;32],2),([2;32],3)]{
+        assert!(db.create_post_compaction_codex_model_run(UID,&scope,&successor,"native-thread",
+            checkpoint,generation,&after,&next_corr,&account,1,H,150,||Ok(117)).await.is_err());
+    }
+    assert!(db.create_post_compaction_codex_model_run(UID,&scope,&successor,"wrong-thread",
+        [2;32],2,&after,&next_corr,&account,1,H,150,||Ok(117)).await.is_err());
+    db.create_post_compaction_codex_model_run(UID,&scope,&successor,"native-thread",
+        [2;32],2,&after,&next_corr,&account,1,H,150,||Ok(117)).await?;
+    assert_eq!(db.model_run_sequence(UID,&s,&after).await?,Some(3));
+    assert!(db.create_post_compaction_codex_model_run(UID,&scope,&successor,"native-thread",
+        [2;32],2,&RunId::parse("parallel-after")?,&next_corr,&account,1,H,150,||Ok(118)).await.is_err());
+    db.revoke_provider_account(UID,&account,119).await?;
+    assert!(db.append_provider_capability(UID,&account,1,&capability(),120).await.is_err());
     db.close().await;
     Ok(())
 }
