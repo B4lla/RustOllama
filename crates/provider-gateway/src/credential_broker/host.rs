@@ -673,6 +673,21 @@ impl<B: OsStore> Service<B> {
         Ok(result?)
     }
 
+    /// Foreground owner shutdown: close admission even if the local clock
+    /// or durable fence fails, and always attempt supervisor stop delivery.
+    /// A failed fence remains an error; no synthetic terminal evidence.
+    pub async fn suspend_registered(&mut self, clock: &impl Clock) -> Result<(), Error> {
+        let fenced = match clock.now_ms() {
+            Ok(now) => self.set_available(now, false, false).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if fenced.is_err() {
+            self.fail_closed();
+        }
+        let delivered = self.deliver_registered_stops();
+        fenced.and(delivered)
+    }
+
     async fn tick(&mut self, now: u64, warning_ms: u64) -> Result<maintenance::Report, Error> {
         self.verify().await?;
         match self
