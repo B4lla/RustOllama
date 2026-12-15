@@ -27,6 +27,28 @@ pub(crate) fn next(page:&Reply)->Option<Request>{
     let request=Request{after_id:last.id.clone(),after_epoch:last.epoch,..first()};
     wire::validate_request(&request).ok()?;Some(request)
 }
+/// Derive an exact lookup only from a structurally valid captured page.
+pub(crate) fn exact(page:&Reply,selected:usize)->Option<Request>{
+    if !matches!(State::try_from(page.state),Ok(State::Suspended|State::Recovery)){return None;}
+    let origin=Request{sequence:page.sequence,..first()};
+    wire::validate_reply(&origin,page).ok()?;
+    let account=page.accounts.get(selected)?;
+    let request=Request{operation:Operation::Account as i32,after_id:account.id.clone(),
+        after_epoch:account.epoch,..first()};
+    wire::validate_request(&request).ok()?;Some(request)
+}
+pub(crate) fn exact_lines(page:&Reply,id:&str,epoch:u64,l:Locale)->Vec<String>{
+    let mut rows=vec![format!("{}: {id} / {epoch}",tr(l,"Refreshed exact account","Cuenta exacta actualizada"))];
+    if page.accounts.is_empty(){
+        rows.push(tr(l,"Account record no longer found. Refresh the inventory.",
+            "Registro de cuenta no encontrado. Actualiza el inventario.").into());
+    }else{
+        rows.extend(lines(page,Some(0),l));
+    }
+    rows.push(tr(l,"This lookup does not activate the account. Refresh returns to the inventory.",
+        "Esta consulta no activa la cuenta. Actualizar vuelve al inventario.").into());
+    rows
+}
 pub(crate) fn run(dir:&Path,request:Request,cancel:&AtomicBool)->Result<Reply,Failure>{
     catalog_capture::check(cancel)?;
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
@@ -63,6 +85,18 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn exact_lookup_uses_selected_epoch_and_rejects_invalid_page(){
+        let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,..Default::default()};
+        for i in 1..=2{page.accounts.push(wire::Account{id:"codex".into(),epoch:i,provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
+        let q=exact(&page,1).expect("exact account");
+        assert_eq!(q.operation,Operation::Account as i32);
+        assert_eq!(q.after_id,"codex");assert_eq!(q.after_epoch,2);
+        assert!(exact(&page,2).is_none());
+        page.accounts.swap(0,1);assert!(exact(&page,0).is_none());
+        page.accounts.clear();
+        let rows=exact_lines(&page,"codex",2,Locale::En);
+        assert!(rows.iter().any(|r|r.contains("no longer found")));
+    }
     #[test]fn next_page_uses_last_exact_epoch(){
         let mut page=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};
         for i in 1..=wire::PAGE_LIMIT{page.accounts.push(wire::Account{id:"codex".into(),epoch:u64::from(i),provider:"codex".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None});}
