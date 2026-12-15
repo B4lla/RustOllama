@@ -480,9 +480,8 @@ impl View{
                 Command::PrepareChat=>p==Panel::Chat,
                 Command::PrepareWorkspace=>p==Panel::Library,
                 Command::PrepareProject=>p==Panel::Library&&matches!(&self.result,
-                    Some((Panel::Library,Ok(Review::Database(ai_persistence::OfflineSnapshot::Library{workspace,workspaces,..}))))
-                    if self.db.as_ref().is_some_and(|db|db.workspace()==workspace)
-                       &&workspaces.iter().any(|w|&w.id==workspace&&!w.retired)),
+                    Some((Panel::Library,Ok(Review::Database(ai_persistence::OfflineSnapshot::Library{workspace,..}))))
+                    if self.db.as_ref().is_some_and(|db|db.workspace()==workspace)),
                 Command::PrepareBinding=>p==Panel::Chat&&matches!(&self.result,
                     Some((Panel::Chat,Ok(Review::Database(ai_persistence::OfflineSnapshot::Chat{chat,project:None,..}))))
                     if self.db.as_ref().is_some_and(|db|db.chat()==chat&&db.project().is_some())),
@@ -845,6 +844,7 @@ impl View{
             if let Some((op,result))=&self.write_receipt{
                 rows.push(format!("{}: {}",if result.is_ok(){tr(l,"Committed; read again","Confirmada; vuelve a consultar")}
                     else{tr(l,"Not confirmed; read before any retry","Sin confirmar; consulta antes de repetir")},crate::db_review::mutation_label(op,l)));
+                if let Err(e)=result{rows.push(catalog_capture::failure_text(l,*e).into());}
             }
         }
         if let Some(pending)=&self.pending{
