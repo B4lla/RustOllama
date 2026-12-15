@@ -1632,6 +1632,42 @@ mod write_tests{
         let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
         assert!(v.draft_key(token,Key::Insert("after"),Locale::En));Ok((v,path))
     }
+    #[cfg(all(target_os="linux",feature="offline-db"))]
+    #[test]
+    fn catalog_mapped_write_requires_opt_in_and_confirmed_receipt()->io::Result<()>{
+        use ai_domain::WorkspaceId;
+        let t=tempfile::tempdir()?;
+        for enabled in [false,true]{
+            let tag=if enabled{"write"}else{"read"};
+            let root=t.path().join(tag);let control=t.path().join(format!("{tag}-ctl"));
+            std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+            let path=root.join("a");std::fs::write(&path,"before")?;
+            let binding=crate::db_review::FileBinding{
+                workspace:WorkspaceId::parse(tag).map_err(|_|io::Error::other("test id"))?,
+                project:None,root,control,write_lab:enabled,
+            };
+            let mut v=WorkspaceView::default();assert!(v.activate_files(binding,Locale::En));finish(&mut v)?;
+            assert!(apply(&mut v,WorkspaceCommand::Entry(0)));finish(&mut v)?;
+            assert!(apply(&mut v,WorkspaceCommand::BeginDraft));
+            let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+            assert!(v.draft_key(token,Key::SelectAll,Locale::En));
+            let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+            assert!(v.draft_key(token,Key::Insert("after"),Locale::En));
+            assert!(!apply(&mut v,WorkspaceCommand::ConfirmWrite));
+            assert_eq!(apply(&mut v,WorkspaceCommand::ReviewSave),enabled);
+            assert_eq!(std::fs::read_to_string(&path)?,"before");
+            if enabled{
+                assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));finish(&mut v)?;
+                assert_eq!(std::fs::read_to_string(&path)?,"after");assert!(v.receipt.is_some());
+                assert!(apply(&mut v,WorkspaceCommand::ReviewRollback));
+                assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));finish(&mut v)?;
+            }else{
+                assert!(!apply(&mut v,WorkspaceCommand::ConfirmWrite));assert!(v.dirty_state().1);
+            }
+            assert_eq!(std::fs::read_to_string(&path)?,"before");
+        }
+        Ok(())
+    }
     #[test]
     fn default_read_only_and_review_is_not_mutation()->io::Result<()>{
         let t=tempfile::tempdir()?;let (mut v,path)=setup(&t,false)?;
