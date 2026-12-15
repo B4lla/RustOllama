@@ -132,6 +132,11 @@ impl<H:driver::Host> driver::Host for Host<'_,H>{
     }
     fn completion(&mut self,segment:&Segment,lease:&Lease,outcome:codex::Outcome,usage:Option<&TokenSnapshot>,now:u64)
         ->Result<driver::CompletionReview,driver::Error>{self.inner.completion(segment,lease,outcome,usage,now)}
+    fn completion_observed(&mut self,segment:&Segment,lease:&Lease,
+        fact:&ai_provider_gateway::lifecycle::dispatch::transport::TerminalFact,
+        usage:Option<&TokenSnapshot>,now:u64)->Result<driver::CompletionReview,driver::Error>{
+        self.inner.completion_observed(segment,lease,fact,usage,now)
+    }
     fn review_exit(&mut self,scope:&process::ExitScope,direct:process::DirectExit,now:u64)
         ->Result<process::ExitReview,process::Error>{self.inner.review_exit(scope,direct,now)}
 }

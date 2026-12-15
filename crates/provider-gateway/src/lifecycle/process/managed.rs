@@ -132,6 +132,36 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             &self.account, &self.negotiated, self.segment.policy_revision)?;
         Ok((proof.native().clone(), proof.evidence().clone()))
     }
+    /// The ordinary projected path already owns a verified thread/start
+    /// response and the exact running worker. Derive the local mapping
+    /// directly from these facts instead of requesting a second mapping
+    /// from the caller. The initial checkpoint is only a provisional
+    /// local binding stamp, never a completed provider checkpoint.
+    pub(crate) fn initial_projected_link(&mut self,now:u64,decoder:&wire_v2::Decoder)
+        ->Result<Option<NativeLink>,Error>{
+        let (protocol,evidence)=self.native_proof(now,decoder)?;
+        let Some(native)=self.host.projected_digest(&protocol)? else{return Ok(None);};
+        let w=self.pool.worker(self.lease.worker).map_err(|_|Error::State)?;
+        if w.thread!=self.segment.thread||w.last_run!=self.lease.run
+            ||self.book.native_ref(self.segment.thread.id()).is_some()
+            ||self.terminal().is_some(){return Err(Error::State);}
+        use sha2::{Digest as _,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"rust-ai/codex-initial-mapping/v1");
+        for field in [native.as_slice(),self.segment.history.as_slice(),w.review.profile_root.as_slice(),
+            w.review.native_identity.as_slice(),self.lease.run.as_str().as_bytes(),
+            evidence.as_str().as_bytes()]{
+            h.update((field.len() as u64).to_le_bytes());h.update(field);
+        }
+        let mapping=crate::lifecycle::sessions::NativeRef{
+            thread:self.segment.thread.id().clone(),native,profile:w.review.profile_root,
+            identity:w.review.native_identity,checkpoint:h.finalize().into(),
+            history:self.segment.history,evidence};
+        Ok(Some(NativeLink{protocol,mapping}))
+    }
+    pub(crate) fn terminal_fact(&self)->Option<&crate::lifecycle::dispatch::transport::TerminalFact>{
+        self.transport.as_ref()?.terminal_fact()
+    }
     pub fn history_ready(&self) -> bool { self.transport.as_ref().is_some_and(Transport::history_ready) }
 
     /// User approval waits must be cancellable by the actual broker stop

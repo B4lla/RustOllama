@@ -64,6 +64,34 @@ pub enum Decoded {
     },
 }
 
+/// A fact from the pinned tracked terminal notification after stream
+/// correlation and outcome acceptance. No raw frame, text or IDs from
+/// the provider; this is not an idle/permission/OS-effect review.
+#[derive(Clone,PartialEq,Eq)]
+pub struct TerminalFact{
+    lease:crate::lifecycle::Lease,
+    connection:codex::ConnectionId,
+    thread:codex::NativeThreadRef,
+    turn:codex::NativeTurnRef,
+    outcome:codex::Outcome,
+    observed_ms:u64,
+    frame_digest:Digest,
+    user_items:usize,assistant_items:usize,effect_items:usize,compaction_observed:bool,
+}
+impl TerminalFact{
+    pub fn lease(&self)->&crate::lifecycle::Lease{&self.lease}
+    pub fn connection(&self)->&codex::ConnectionId{&self.connection}
+    pub fn thread(&self)->&codex::NativeThreadRef{&self.thread}
+    pub fn turn(&self)->&codex::NativeTurnRef{&self.turn}
+    pub fn outcome(&self)->codex::Outcome{self.outcome}
+    pub fn observed_ms(&self)->u64{self.observed_ms}
+    pub fn frame_digest(&self)->Digest{self.frame_digest}
+    pub fn user_items(&self)->usize{self.user_items}
+    pub fn assistant_items(&self)->usize{self.assistant_items}
+    pub fn effect_items(&self)->usize{self.effect_items}
+    pub fn compaction_observed(&self)->bool{self.compaction_observed}
+}
+
 /// No raw prompt, stderr, response or native credential is retained or logged.
 /// Only one bounded frame may remain pending across calls.
 pub struct Transport {
@@ -79,13 +107,14 @@ pub struct Transport {
     thread_plan: Option<codex::wire_v2::threads::Plan>,
     verified_thread: Option<codex::wire_v2::threads::Verified>,
     stream: codex::wire_v2::events::Tracker,
+    terminal_fact:Option<TerminalFact>,
     history: Option<codex::wire_v2::history::Pager>,
     history_review: Option<codex::wire_v2::history_text::Review>,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, auth_fence_reported: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None, history_review: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, auth_fence_reported: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), terminal_fact:None, history: None, history_review: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -156,6 +185,10 @@ impl Transport {
     pub fn pending(&self) -> Option<&codex::Ticket> { self.dispatch.pending() }
     pub fn pending_bytes(&self) -> usize { self.decoder.pending_bytes() }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.dispatch.terminal() }
+    pub fn terminal_fact(&self)->Option<&TerminalFact>{
+        if self.failed||self.pending().is_some()||self.approvals.unresolved()||self.decoder.pending_bytes()!=0{return None;}
+        self.terminal_fact.as_ref().filter(|f|Some(f.outcome)==self.terminal())
+    }
     pub fn failed(&self) -> bool { self.failed }
     pub fn approval(&self) -> Option<&Challenge> {
         if self.failed { None } else { self.approvals.pending() }
@@ -191,6 +224,7 @@ impl Transport {
         self.codex_quota = None;
         self.thread_plan = None;
         self.verified_thread = None;
+        self.terminal_fact=None;
         self.history = None;
         self.history_review = None;
         self.dispatch.quarantine(pool);
@@ -311,6 +345,7 @@ impl Transport {
         let thread_plan = &mut self.thread_plan;
         let verified_thread = &mut self.verified_thread;
         let stream = &mut self.stream;
+        let terminal_fact=&mut self.terminal_fact;
         let history = &mut self.history;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
@@ -479,6 +514,12 @@ impl Transport {
                         if approvals.unresolved() { return Err(Error::Correlation); }
                         stream.finish(&items)?;
                         dispatch.finish_turn(pool, now, connection, &thread, &turn, outcome)?;
+                        if terminal_fact.is_some(){return Err(Error::Correlation);}
+                        let (user_items,assistant_items,effect_items,compaction_observed)=stream.completion_counts();
+                        use sha2::{Digest as _,Sha256};
+                        *terminal_fact=Some(TerminalFact{lease:dispatch.lease.clone(),connection:connection.clone(),
+                            thread,turn,outcome,observed_ms:now,frame_digest:Sha256::digest(line.as_bytes()).into(),
+                            user_items,assistant_items,effect_items,compaction_observed});
                     },
                     (codex::Incoming::Notification(codex::Method::TurnCompleted),
                         Decoded::Terminal { thread, turn, outcome }) => {

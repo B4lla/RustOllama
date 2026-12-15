@@ -81,6 +81,12 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
             lease, segment, connection, generation, scope,
         }), chat: None,transcript:None })
     }
+    /// Only the installed projection authority can resolve the verified
+    /// protocol ID. No lookup of credentials or arbitrary provider IDs.
+    pub(crate) fn projected_digest(&mut self,thread:&NativeThreadRef)->Result<Option<Digest>,Error>{
+        self.active()?;
+        self.authority.projected_native_digest(thread)
+    }
     pub(crate) fn validate_native_mapping(&mut self,thread:&NativeThreadRef,digest:Digest)->Result<(),Error>{
         if self.authority.projected_native_digest(thread)?.is_some_and(|expected|expected!=digest){
             return Err(Error::Correlation);

@@ -171,6 +171,14 @@ pub trait Host: startup::Host {
         -> impl std::future::Future<Output = Result<ApprovalAnswer, Error>> + 'a;
     fn completion(&mut self, segment: &Segment, lease: &Lease, outcome: codex::Outcome,
         usage: Option<&TokenSnapshot>, now: u64) -> Result<CompletionReview, Error>;
+    /// The normal driver supplies the actual correlated terminal fact
+    /// and captured message count. Older hosts still provide the same
+    /// independent completion review; the fact never grants approval.
+    fn completion_observed(&mut self,segment:&Segment,lease:&Lease,
+        fact:&crate::lifecycle::dispatch::transport::TerminalFact,
+        usage:Option<&TokenSnapshot>,now:u64)->Result<CompletionReview,Error>{
+        self.completion(segment,lease,fact.outcome(),usage,now)
+    }
     fn review_exit(&mut self, scope: &process::ExitScope, direct: process::DirectExit,
         now: u64) -> Result<process::ExitReview, process::Error>;
 }
@@ -290,8 +298,15 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
     if active.phase() != Some(codex::Phase::ThreadReady) { return Err(Error::Review); }
     let now = clock.now_ms()?;
     let (native, proof) = active.native_proof(now, decoder)?;
+    // Commit the independently reviewed thread proof only once, after
+    // the transport has correlated the actual response.
+    host.persist_event(proof.clone()).map_err(|e|Error::Managed(e.into()))?;
     if !resumed {
-        let link = host.native_link(active.segment(), active.lease(), &native, &proof, now)?;
+        let link=match active.initial_projected_link(clock.now_ms()?,decoder)?{
+            Some(link)=>link,
+            None if native.as_str().starts_with("ct-")=>return Err(Error::Review),
+            None=>host.native_link(active.segment(),active.lease(),&native,&proof,now)?,
+        };
         if link.protocol != native { return Err(Error::Review); }
         active.bind_native(clock.now_ms()?, link, decoder)?;
     } else {
@@ -357,12 +372,19 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                 let _ = clean_outcome(outcome)?;
                 profile.check_live(clock.now_ms()?)?;
                 let UsageView{tokens:usage,quota}=usage_view(active,clock.now_ms()?);
-                let completion = host.completion(active.segment(), active.lease(), outcome,
+                let fact=active.terminal_fact().ok_or(Error::Review)?.clone();
+                if fact.lease()!=active.lease()||fact.connection()!=connection||fact.thread()!=&native
+                    ||fact.outcome()!=outcome||fact.observed_ms()>clock.now_ms()?{return Err(Error::Review);}
+                let completion = host.completion_observed(active.segment(),active.lease(),&fact,
                     usage.as_ref(), clock.now_ms()?)?;
                 if !completion.zero_additional_cost || !completion.effects_resolved
                     || !completion.permissions_resolved { return Err(Error::Review); }
                 let tokens = completion.tokens;
                 let responses = active.take_chat_messages()?;
+                if responses.len()!=fact.assistant_items()
+                    ||(outcome==codex::Outcome::Completed&&fact.user_items()!=1){
+                    return Err(Error::Review);
+                }
                 // Bind the exact intended local publication to the existing
                 // anchored checkpoint before closing the process. The F01
                 // driver will independently recompute this after receipt.

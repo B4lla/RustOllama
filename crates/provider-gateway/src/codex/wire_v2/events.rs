@@ -236,6 +236,14 @@ impl Tracker {
             legacy_notice_seen: self.legacy_compaction_observed,
         }
     }
+    /// Summary of the observed stream only. In particular zero reported
+    /// tool items does not independently prove absence of OS effects.
+    pub(crate) fn completion_counts(&self)->(usize,usize,usize,bool){
+        let count=|kind|self.items.values().filter(|(k,s)|*k==kind&&*s==Stage::Completed).count();
+        (count(Kind::UserMessage),count(Kind::AgentMessage),
+         count(Kind::CommandExecution)+count(Kind::FileChange),
+         self.legacy_compaction_observed||count(Kind::ContextCompaction)>0)
+    }
     pub(crate) fn finish(&self, embedded: &[(Key, Kind)]) -> Result<(), Error> {
         if self.items.values().any(|(_, stage)| *stage != Stage::Completed) { return Err(Error::Correlation); }
         let mut keys = HashSet::new();
