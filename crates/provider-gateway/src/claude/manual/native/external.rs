@@ -137,7 +137,7 @@ impl PreparedRun{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!io::stderr().is_terminal(){
             return Err(RunError::NotTerminal);
         }
-        let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status","--json"])
+        let mut command=self.preview.command_with_args(confirmed_hash,&["auth","status"])
             .map_err(RunError::Native)?;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         self.catalog.begin_external_run(&self.account).map_err(RunError::Fence)?;
@@ -168,7 +168,7 @@ impl PreparedRun{
         if self.catalog.diagnostic_fence(&self.account).map_err(RunError::Fence)?!=fence{
             return Err(RunError::Fence(catalog::Error::Uncertain));
         }
-        self.preview.command_with_args(confirmed_hash,&["auth","status","--json"]).map_err(RunError::Native)?;
+        self.preview.command_with_args(confirmed_hash,&["auth","status"]).map_err(RunError::Native)?;
         // Child exit (or kill-on-drop) is not process-tree release. Never
         // remove the external fence here, including on timeout.
         Ok(DiagnosticExit{report,fence})
