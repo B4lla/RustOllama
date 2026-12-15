@@ -150,6 +150,13 @@ fn runtime_paths(runtime:&Runtime)->Result<(PathBuf,PathBuf,PathBuf,Option<PathB
     }
     Ok((root,system,cmd,bash))
 }
+/// Standard in-box PowerShell installation; never search the inherited PATH.
+fn windows_powershell(system_root:&Path)->Result<(PathBuf,PathBuf),Error>{
+    let dir=canonical(&system_root.join("System32").join("WindowsPowerShell").join("v1.0"),false)?;
+    let executable=canonical(&dir.join("powershell.exe"),true)?;
+    if !within(&executable,&dir){return Err(Error::Path);}
+    Ok((dir,executable))
+}
 pub struct WindowsCatalog<A:Access>{catalog:Catalog,access:A,
     #[cfg(feature="claude-windows-principal-lab")]
     principal:principal::Principal,
@@ -304,7 +311,8 @@ impl<A:Access> WindowsCatalog<A>{
             acl::check_private_directory(&self.catalog.owner,path)?;
             self.access.private_directory(path,&self.catalog.owner)?;
         }
-        let path=std::env::join_paths([&system32,&system_root]).map_err(|_|Error::Path)?;
+        let (powershell_dir,_)=windows_powershell(&system_root)?;
+        let path=std::env::join_paths([&system32,&system_root,&powershell_dir]).map_err(|_|Error::Path)?;
         let mut env=vec![
             ("SystemRoot",system_root.as_os_str().to_owned()),("WINDIR",system_root.as_os_str().to_owned()),
             ("ComSpec",cmd.into_os_string()),("PATH",path),
@@ -312,6 +320,11 @@ impl<A:Access> WindowsCatalog<A>{
             ("APPDATA",roaming.into_os_string()),("LOCALAPPDATA",local.into_os_string()),
             ("CLAUDE_CONFIG_DIR",p.config.as_os_str().to_owned()),
             ("TEMP",p.temp.as_os_str().to_owned()),("TMP",p.temp.as_os_str().to_owned()),
+            ("CLAUDE_CODE_TMPDIR",p.temp.as_os_str().to_owned()),
+            ("CLAUDE_CODE_USE_POWERSHELL_TOOL","1".into()),
+            // The executable is pinned for the reviewed foreground run.
+            // Update it separately, then obtain a fresh review.
+            ("DISABLE_UPDATES","1".into()),
         ];
         if let Some(bash)=&git_bash{env.push(("CLAUDE_CODE_GIT_BASH_PATH",bash.as_os_str().to_owned()));}
         let mut review=Review{account:p.account.clone(),sha256:binary_sha256(&exe)?,exe,workspace,mode,

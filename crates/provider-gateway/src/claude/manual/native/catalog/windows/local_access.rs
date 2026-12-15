@@ -116,14 +116,14 @@ impl VolumeBarrier{
 /// This avoids accidentally running Claude Code with an elevated token.
 pub struct LocalAccess{
     principal:Principal,root:PathBuf,volume:Option<VolumeBarrier>,foreground:bool,
-    claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,
+    claude:Option<VerifiedBinary>,cmd:Option<VerifiedBinary>,powershell:Option<VerifiedBinary>,
 }
 impl LocalAccess{
     pub fn inspect(root:&Path)->Result<Self,Error>{
         let root=canonical(root,false)?;
         let principal=Principal::current()?;
         acl::check_store(&principal,&root)?;
-        Ok(Self{principal,root,volume:None,foreground:false,claude:None,cmd:None})
+        Ok(Self{principal,root,volume:None,foreground:false,claude:None,cmd:None,powershell:None})
     }
     pub fn maintenance(root:&Path)->Result<Self,Error>{
         let mut access=Self::inspect(root)?;
@@ -219,12 +219,16 @@ impl Access for LocalAccess{
         // installation policy. Do not silently run an unsigned helper.
         if git_bash.is_some()||system_root()?!=root{return Err(Error::Identity);}
         let cmd=canonical(&root.join("System32").join("cmd.exe"),true)?;
+        let (_,powershell)=super::windows_powershell(root)?;
+        if self.powershell.as_ref().is_some_and(|p|p.path()!=powershell.as_path()){return Err(Error::Identity);}
         if self.claude.as_ref().is_some_and(|p|p.path()!=exe)||
             self.cmd.as_ref().is_some_and(|p|p.path()!=cmd.as_path()){return Err(Error::Identity);}
         if self.claude.is_none(){self.claude=Some(VerifiedBinary::claude(exe)?);}
         if self.cmd.is_none(){self.cmd=Some(VerifiedBinary::verify(&cmd,microsoft_publisher)?);}
+        if self.powershell.is_none(){self.powershell=Some(VerifiedBinary::verify(&powershell,microsoft_publisher)?);}
         self.claude.as_ref().ok_or(Error::Identity)?.recheck()?;
         self.cmd.as_ref().ok_or(Error::Identity)?.recheck()?;
+        self.powershell.as_ref().ok_or(Error::Identity)?.recheck()?;
         self.principal.recheck()
     }
     fn flush_store(&mut self,root:&Path)->Result<(),Error>{

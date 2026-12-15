@@ -121,7 +121,7 @@ pub(super) fn check_store(principal:&Principal,root:&Path)->Result<(),Error>{
     // enumerate home contents, or follow a reparse point.
     for name in ["claude-manual.lock","claude-manual.pending","claude-manual.lifecycle",
         "claude-profiles-v1.json","claude-profiles-v1.pending","claude-external-run-v1.pending","claude-external-state-v2",
-        "instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm"]{
+        "instance.lock","state.sqlite3","state.sqlite3-wal","state.sqlite3-shm","state.sqlite3-journal"]{
         let path=root.join(name);
         match fs::symlink_metadata(&path){
             Ok(m) if m.is_file()&&m.file_attributes()&REPARSE==0=>check_path(principal,&path,false,false)?,

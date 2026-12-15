@@ -30,7 +30,24 @@ struct Raw<'a>{
     org_id:Option<&'a str>,
     login_expires_at:Option<&'a str>,
 }
-/// Exact path spelling is required; alternate or missing directory evidence
+/// Accept only the same Windows drive-path spelling with or without the
+/// extended-length prefix. The provider may print an ordinary DOS path
+/// even though the reviewed path from std::fs::canonicalize is verbatim.
+/// No case folding, relative paths, symlink resolution or UNC aliasing.
+fn same_report_path(actual:&Path,expected:&Path)->bool{
+    if actual==expected{return true;}
+    #[cfg(windows)]
+    {
+        fn dos(path:&Path)->Option<&str>{
+            let raw=path.to_str()?;
+            Some(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+        }
+        matches!((dos(actual),dos(expected)),(Some(a),Some(b)) if a==b)
+    }
+    #[cfg(not(windows))]
+    {false}
+}
+/// Exact path spelling is required apart from the equivalent DOS prefix; alternate or missing directory evidence
 /// must not be interpreted as the requested profile. The reported login is
 /// only a local CLI claim, not proof of actual identity, validity or billing.
 /// Unknown fields are ignored; duplicate known fields are rejected by serde.
@@ -38,7 +55,7 @@ pub fn decode(bytes:&[u8],exit_code:i32,expected:&Path)->Result<Report,Error>{
     if bytes.is_empty()||bytes.len()>MAX_REPORT_BYTES{return Err(Error::Size);}
     let raw:Raw<'_>=serde_json::from_slice(bytes).map_err(|_|Error::Malformed)?;
     if !super::path_shape(expected)||!super::path_shape(&raw.config_directory)||
-        raw.config_directory!=expected{return Err(Error::Directory);}
+        !same_report_path(&raw.config_directory,expected){return Err(Error::Directory);}
     let login=match (raw.logged_in,exit_code,raw.auth_method,raw.api_provider){
         (false,1,"none",_)=>Login::SignedOut,
         (true,0,"claude.ai",Some("firstParty"))=>Login::ReportedClaudeAi,
@@ -80,6 +97,15 @@ mod tests{
         let r=decode(&payload(true,"claude.ai","firstParty",&dir),0,&dir).unwrap();
         assert_eq!(r,Report{login:Login::ReportedClaudeAi,plan:Plan::Max,identity_present:true,expiry_present:true});
         assert!(!format!("{r:?}").contains("@"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn report_accepts_only_matching_dos_and_verbatim_spelling(){
+        let canonical=PathBuf::from(r"\\?\C:\profiles\first");
+        let dos=PathBuf::from(r"C:\profiles\first");
+        assert!(decode(&payload(true,"claude.ai","firstParty",&dos),0,&canonical).is_ok());
+        let other=PathBuf::from(r"C:\profiles\second");
+        assert_eq!(decode(&payload(true,"claude.ai","firstParty",&other),0,&canonical),Err(Error::Directory));
     }
     #[test]
     fn other_methods_do_not_claim_subscription(){
