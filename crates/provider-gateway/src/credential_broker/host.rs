@@ -515,6 +515,21 @@ impl<B: OsStore> Service<B> {
         self.restore_git_custody(slot)
     }
 
+    /// Retire a sealed residual only after authenticated reopen with
+    /// both journals idle and no live stop registry. Never replays Git.
+    #[cfg(target_os="linux")]
+    pub(crate) async fn restore_closed_git_custody(
+        &mut self,slot:&contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&Grant,confirmed:bool,
+    )->Result<(),Error>{
+        self.verify().await?;
+        if !confirmed || self.available() || self.reconciliation_required() {
+            return Err(Error::Recovery);
+        }
+        slot.release_sealed(grant)?;
+        self.restore_git_custody(slot)
+    }
+
     async fn redeem_checked(
         &mut self, now:u64, grant:Grant, peer:Node, live:&Live,
     ) -> Result<Dispatch,Error> {

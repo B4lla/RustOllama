@@ -153,6 +153,19 @@ impl<B:OsStore> Started<B> {
             .await.map_err(Error::Host)
     }
 
+    /// Finish a physically verified close if its final journal CAS
+    /// committed but in-memory release failed. The original slot must
+    /// survive; unsealed claims or pending journals remain blocked.
+    #[cfg(target_os="linux")]
+    pub async fn release_closed_git_slot(
+        &mut self,slot:&host::contained_git::staging::cleanup::restart::CustodySlot,
+        grant:&super::Grant,confirmed:bool,
+    )->Result<(),Error>{
+        let Self::Suspended(service)=self else {return Err(Error::Invalid);};
+        service.restore_closed_git_custody(slot,grant,confirmed)
+            .await.map_err(Error::Host)
+    }
+
     /// Daemon-facing single-slot recovery. Retain the slot on error or
     /// cancellation; only a successfully reconciled suspended service
     /// allows it to be reused. No release of the original writer lease

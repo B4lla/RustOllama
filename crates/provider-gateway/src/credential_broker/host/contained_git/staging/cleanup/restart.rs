@@ -166,6 +166,9 @@ struct Pending {
     // Set before the inventory is handed to the authority journal.
     // Once set, no unstarted discard is allowed, even if a CAS fails.
     claimed: bool,
+    // Set only by the actual physical collector or retained recovery
+    // before durable close. Never reconstructed from a path or IPC.
+    closure_verified: bool,
 }
 impl CustodySlot {
     pub fn new() -> Self { Self::default() }
@@ -197,7 +200,7 @@ impl CustodySlot {
     pub(super) fn retain(&self,custody:Custody)->Result<(),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         if slot.is_some(){return Err(Error::Recovery);}
-        *slot=Some(Pending{custody,claimed:false});
+        *slot=Some(Pending{custody,claimed:false,closure_verified:false});
         Ok(())
     }
 
@@ -230,6 +233,42 @@ impl CustodySlot {
         Ok(())
     }
 
+    /// Called only after independently observed physical cleanup.
+    pub(in crate::credential_broker::host::contained_git) fn seal_closed(
+        &self,grant:&Grant,access:&Access,
+    )->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if !pending.claimed || pending.custody.grant!=*grant || pending.custody.access!=*access{
+            return Err(Error::Recovery);
+        }
+        Self::verify_empty(pending)?;
+        pending.closure_verified=true;
+        Ok(())
+    }
+
+    fn verify_empty(pending:&mut Pending)->Result<(),Error>{
+        let inventory=pending.custody.inventory.clone();
+        pending.custody.check_physical(&inventory)?;
+        if pending.custody.credential.is_some() || pending.custody.marker.is_some()
+            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty()
+        {return Err(Error::Recovery);}
+        Ok(())
+    }
+
+    /// The host checks both authenticated journals are idle and the
+    /// service is suspended. Never infer closure from missing files alone.
+    pub(crate) fn release_sealed(&self,grant:&Grant)->Result<(),Error>{
+        let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
+        let pending=slot.as_mut().ok_or(Error::Recovery)?;
+        if !pending.claimed || !pending.closure_verified || pending.custody.grant!=*grant{
+            return Err(Error::Recovery);
+        }
+        Self::verify_empty(pending)?;
+        *slot=None;
+        Ok(())
+    }
+
     /// Only after the registered broker's terminal/reconciled CAS and
     /// exact registry release. Check both groups and original fds again.
     pub(in crate::credential_broker::host::contained_git) fn release_closed(
@@ -237,14 +276,11 @@ impl CustodySlot {
     )->Result<(),Error>{
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
-        if !pending.claimed || pending.custody.grant!=*grant || pending.custody.access!=*access {
+        if !pending.claimed || !pending.closure_verified
+            || pending.custody.grant!=*grant || pending.custody.access!=*access {
             return Err(Error::Recovery);
         }
-        let inventory=pending.custody.inventory.clone();
-        pending.custody.check_physical(&inventory)?;
-        if pending.custody.credential.is_some() || pending.custody.marker.is_some()
-            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty()
-        {return Err(Error::Recovery);}
+        Self::verify_empty(pending)?;
         *slot=None;
         Ok(())
     }
@@ -295,7 +331,10 @@ impl CustodySlot {
         // Seal the slot even if physical cleanup subsequently fails.
         pending.claimed=true;
         let mut observer=pending.custody.observer(boundary);
-        clear(effect,inventory,&mut observer).await
+        clear(effect,inventory,&mut observer).await?;
+        Self::verify_empty(pending)?;
+        pending.closure_verified=true;
+        Ok(())
     }
 
     /// The host calls this only after live reconciliation closed both
@@ -304,13 +343,10 @@ impl CustodySlot {
         let mut slot=self.inner.try_lock().map_err(|_|Error::Recovery)?;
         let pending=slot.as_mut().ok_or(Error::Recovery)?;
         let inventory=effect.git_inventory.as_ref().ok_or(Error::Recovery)?;
-        if !pending.claimed || pending.custody.grant!=*grant
+        if !pending.claimed || !pending.closure_verified || pending.custody.grant!=*grant
             || !pending.custody.exact(effect,inventory)
         {return Err(Error::Recovery);}
-        pending.custody.check_physical(inventory)?;
-        if pending.custody.credential.is_some() || pending.custody.marker.is_some()
-            || !list(Path::new(&inventory.root),Instant::now()+BUDGET)?.is_empty()
-        {return Err(Error::Recovery);}
+        Self::verify_empty(pending)?;
         *slot=None;
         Ok(())
     }

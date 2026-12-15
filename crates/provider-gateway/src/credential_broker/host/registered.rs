@@ -15,6 +15,12 @@ pub trait RegisteredCollector {
 
     fn stop_signal(&self) -> Result<StopSignal, Error>;
 
+    /// After verified terminal/recovery evidence and before durable close,
+    /// retain a closure witness in the original daemon-owned custody.
+    fn prepare_durable_close(&mut self,_grant:&Grant,_handle:Hash)->Result<(),Error>{
+        Ok(())
+    }
+
     /// Called only after durable closure and exact stop-registry release.
     /// No new effects or secret use. Supervisors without external custody
     /// have nothing further to release. Error suppresses the receipt.
@@ -304,6 +310,7 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         self.supervisor.recover_stopped(&plan).await?;
         let mut authority = self.service.lock().await;
         let now = Self::sample(&mut authority, clock)?;
+        self.supervisor.prepare_durable_close(&self.dispatch.grant(),self.ticket.handle)?;
         authority.reconcile_registered_checked(now, plan, evidence, confirmed, true, false, true).await?;
         self.stop.disarm();
         if let Err(error)=self.supervisor.release_after_close(&self.dispatch.grant(),self.ticket.handle){
@@ -342,6 +349,10 @@ impl<B: OsStore, S: RegisteredCollector> RegisteredRun<B, S> {
         };
         let handle = ticket.handle;
         let outcome = authority.accept_terminal(now, &dispatch, live, ticket, event).await?;
+        if let Err(error)=supervisor.prepare_durable_close(&grant,handle){
+            authority.fail_closed();
+            return Err(error);
+        }
         let now = Self::sample(&mut authority, clock)?;
         let receipt = authority.complete(now, dispatch, evidence, remote_result::Completion {
             outcome, tokens, zero_additional_cost, effects_resolved: true,

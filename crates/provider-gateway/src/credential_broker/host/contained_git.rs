@@ -318,6 +318,16 @@ impl<V: PostconditionVerifier> RegisteredCollector for ContainedGit<V> {
     fn stop_signal(&self) -> Result<StopSignal, Error> {
         self.task.as_ref().ok_or(Error::StopFailed)?.stop_signal()
     }
+    fn prepare_durable_close(&mut self,grant:&Grant,handle:Hash)->Result<(),Error>{
+        let identity=self.identity.as_ref().ok_or(Error::Recovery)?;
+        if identity.grant!=*grant || identity.handle!=handle {return Err(Error::Recovery);}
+        #[cfg(target_os = "linux")]
+        if let Some(slot)=&self.restart_slot {
+            slot.seal_closed(grant,&identity.access)?;
+        }
+        Ok(())
+    }
+
     fn release_after_close(&mut self,grant:&Grant,handle:Hash)->Result<(),Error>{
         let identity=self.identity.as_ref().ok_or(Error::Recovery)?;
         if identity.grant!=*grant || identity.handle!=handle {return Err(Error::Recovery);}
