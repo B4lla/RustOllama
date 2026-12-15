@@ -504,7 +504,7 @@ impl Model {
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_visible(&self)->bool{self.manual_pty.visible(self.display.panel)}
     #[cfg(feature="manual-pty")]
-    pub fn manual_pty_controls(&self)->Vec<ControlSpec>{let mut controls=self.manual_pty.controls(self.display.panel);for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)){c.action=None;}}controls}
+    pub fn manual_pty_controls(&self)->Vec<ControlSpec>{let mut controls=self.manual_pty.controls(self.display.panel);for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)||matches!(a,Action::ManualPty{command,..} if self.manual_pty.is_mapped()&&command.requires_scope()&&(self.workspace_view.busy()||self.git_capture.busy()))){c.action=None;}}controls}
     #[cfg(feature="manual-pty")]
     pub fn manual_pty_lines(&self)->Vec<String>{self.manual_pty.lines(self.display.panel,self.locale())}
     #[cfg(feature="manual-pty")]
@@ -545,6 +545,7 @@ impl Model {
             let mapped=self.workspace_view.mapped_scope().is_some();
             controls.extend(self.service_review.active_check_controls(self.display.panel));
             if self.workspace_view.busy()||self.git_capture.busy(){for c in &mut controls{if c.id=="active-files-recheck"{c.action=None;}}}
+            for c in &mut controls{if c.action.is_some_and(|a|!self.mapped_action_allowed(a)){c.action=None;}}
             controls.retain(|c|c.id!="offline-deactivate-files"||mapped);
             for control in &mut controls{
                 if control.id=="offline-deactivate-files"&&!self.can_deactivate_file_binding(){control.action=None;}
@@ -607,7 +608,7 @@ impl Model {
         self.workspace_view.draft_selection(revision)
     }
     pub fn workspace_draft_key(&mut self, revision:u64, key:Key<'_>) -> bool {
-        if self.workspace_draft_token()!=Some(revision)||(!self.mapped_scope_current()&&key==Key::Enter&&self.workspace_view.draft_enter_reads_disk()){return false;}
+        if self.workspace_draft_token()!=Some(revision)||(!self.mapped_action_allowed(Action::WorkspaceView{revision,command:WorkspaceCommand::SubmitGlobalSearch})&&key==Key::Enter&&self.workspace_view.draft_enter_reads_disk()){return false;}
         let locale=self.locale();self.workspace_view.draft_key(revision,key,locale)
     }
     pub fn workspace_ready(&self) -> bool { self.workspace_view.ready() }
@@ -634,7 +635,11 @@ impl Model {
     /// Native shells arm a one-shot timer only while a mapping is active.
     pub fn active_scope_delay(&self)->Option<std::time::Duration>{
         #[cfg(all(target_os="linux",feature="offline-db"))]
-        {self.service_review.active_check_delay()}
+        {
+            #[cfg(feature="manual-pty")]
+            if self.manual_pty.scope_pending(){return Some(std::time::Duration::from_millis(250));}
+            self.service_review.active_check_delay()
+        }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {None}
     }
@@ -656,14 +661,22 @@ impl Model {
         #[cfg(all(target_os="linux",feature="offline-db"))]
         {
             let busy=self.workspace_view.mutation_in_flight()||self.git_capture.mutation_in_flight()||self.service_review.database_write_in_flight();
-            let (changed,notice)=self.service_review.active_check_tick(self.display.panel,!busy&&!self.workspace_view.busy()&&!self.git_capture.busy());
+            #[cfg(feature="manual-pty")]
+            let pty_pending=self.manual_pty.scope_pending();
+            #[cfg(not(feature="manual-pty"))]
+            let pty_pending=false;
+            #[cfg(feature="manual-pty")]
+            let terminal_changed={let current=self.service_review.mapped_current();self.manual_pty.poll_scope_action(self.display.panel,current&&!busy)};
+            #[cfg(not(feature="manual-pty"))]
+            let terminal_changed=false;
+            let (changed,notice)=self.service_review.active_check_tick(self.display.panel,!busy&&!pty_pending&&!self.workspace_view.busy()&&!self.git_capture.busy());
             if notice.is_some(){self.notify(self.display.panel,notifications::Kind::ServiceReviewFailed);}
             #[cfg(feature="manual-pty")]
             let stopped=if self.service_review.active_scope_requires_stop(){self.manual_pty.suspend_expired_project()}else{false};
             #[cfg(not(feature="manual-pty"))]
             let stopped=false;
             let reconciled=if !busy{self.reconcile_active_scope()}else{false};
-            changed||stopped||reconciled
+            changed||stopped||reconciled||terminal_changed
         }
         #[cfg(not(all(target_os="linux",feature="offline-db")))]
         {false}
@@ -675,6 +688,15 @@ impl Model {
         {true}
     }
     fn mapped_action_allowed(&self,action:Action)->bool{
+        #[cfg(feature="manual-pty")]
+        if self.manual_pty.scope_pending(){
+            match action{
+                Action::WorkspaceView{command,..} if command.needs_fresh_scope()=>return false,
+                Action::GitCapture{command,..} if !matches!(command,GitCaptureCommand::Close|GitCaptureCommand::Cancel|GitCaptureCommand::DiscardCommit|GitCaptureCommand::DiscardIndex|GitCaptureCommand::DiscardSwitch|GitCaptureCommand::BranchBack|GitCaptureCommand::DiffBack)=>return false,
+                Action::ServiceReview{command:ServiceReviewCommand::RecheckActiveFiles,..}=>return false,
+                _=>{}
+            }
+        }
         if self.mapped_scope_current(){return true;}
         match action{
             Action::WorkspaceView{command,..}=>!command.needs_fresh_scope(),
@@ -902,7 +924,15 @@ impl Model {
                 return self.diagnostic.apply_on(self.display.panel,action);
             }
             #[cfg(feature="manual-pty")]
-            Action::ManualPty{revision,command}=>return self.manual_pty.apply(self.display.panel,revision,command),
+            Action::ManualPty{revision,command}=>{
+                #[cfg(all(target_os="linux",feature="offline-db"))]
+                if self.manual_pty.is_mapped()&&command.requires_scope(){
+                    if self.workspace_view.busy()||self.git_capture.busy(){return false;}
+                    let Some(scope)=self.service_review.operation_scope()else{return false;};
+                    return self.manual_pty.apply_scoped(self.display.panel,revision,command,scope);
+                }
+                return self.manual_pty.apply(self.display.panel,revision,command);
+            },
             Action::PreferencesCaptureApply(revision) => {
                 let Some((theme, locale)) = self.diagnostic.take_appearance(self.display.panel, revision) else { return false; };
                 if let Some(theme) = theme { let _ = self.dispatch_inner(Action::SetTheme(theme)); }
