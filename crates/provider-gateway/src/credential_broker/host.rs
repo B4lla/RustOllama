@@ -23,6 +23,9 @@ use tokio::sync::{Mutex, watch};
 mod registered;
 pub use registered::{RegisteredCollector, RegisteredRun};
 
+#[cfg(any(target_os = "linux", all(windows, feature = "windows-process-tree")))]
+pub mod contained_git;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Authority(JournalError),

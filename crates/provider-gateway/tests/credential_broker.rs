@@ -4153,6 +4153,46 @@ mod durable_vault_tests {
         };
         (a, repo, plan, observation)
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contained_git_rejects_mismatched_target_before_redeem() {
+        use c::host::contained_git::{Completed, ContainedGit, Postcondition,
+            PostconditionVerifier, Target};
+        use c::local_process::TreeReview;
+        struct NeverVerify;
+        impl PostconditionVerifier for NeverVerify {
+            async fn verify(&mut self, _: &Completed) -> Result<Postcondition, c::host::Error> {
+                panic!("unexpected physical collection")
+            }
+        }
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let mut h = anchored_service(&p, &anchor, Store::default()).await;
+        let (a, repo, req, host) = git_target();
+        let l = live(&a);
+        h.create(1, slot(&a), secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let g = h.issue(2, r, &l, [11;32], true, false).await.unwrap();
+        let shared = h.shared();
+        let review = TreeReview {
+            group: "/sys/fs/cgroup/fixture".into(), gate: "/fixture/gate".into(),
+            gate_digest: [1;32], program: "/fixture/git".into(), program_digest: [2;32],
+            cwd: "/fixture/staging".into(), args: vec![], dedicated: true,
+            migration_restricted: true, immutable_paths_verified: true,
+            non_secret_arguments_verified: true,
+        };
+        let mut wrong = a.clone();
+        wrong.credential.generation += 1;
+        let target = Target::new(wrong, [42;32], review).unwrap();
+        assert!(ContainedGit::new(target, NeverVerify)
+            .start_read(shared.clone(), &HostClock(3), g, a.node, &l, &repo, &req, &host)
+            .await.is_err());
+        let mut h = shared.lock().await;
+        assert!(!h.dispatch_held());
+        // The rejected concrete target did not consume the valid grant.
+        assert!(h.redeem(4, g, a.node, &l).await.is_ok());
+    }
+
     #[derive(Default)]
     struct PushLaunch {
         calls: usize,
