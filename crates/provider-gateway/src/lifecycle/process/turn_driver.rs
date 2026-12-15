@@ -135,6 +135,9 @@ pub trait Host: startup::Host {
     /// and chat transaction complete; no private reasoning or tool output.
     fn publish_chat_update(&mut self, _update: &wire_v2::chat_stream::Update)
         -> Result<(), WireError> { Ok(()) }
+    /// Opt-in, read-only provider quota RPC, not a credit reset or billing change.
+    fn wants_quota(&self)->bool {false}
+    fn publish_usage(&mut self,_usage:&UsageView)->Result<(),WireError>{Ok(())}
     /// Return a decision only from the actual local policy/explicit user
     /// approval. None fails closed; no automatic acceptance.
     fn approval<'a>(&'a mut self, challenge: &'a Challenge, now: u64)
@@ -145,12 +148,36 @@ pub trait Host: startup::Host {
         now: u64) -> Result<process::ExitReview, process::Error>;
 }
 
+/// Sanitized provider-reported quota, with native identity removed.
+#[derive(Clone,PartialEq,Eq)]
+pub struct QuotaView{
+    pub account:crate::AccountKey,
+    pub observed_ms:u64,pub expires_ms:u64,pub complete:bool,
+    pub ordinary_usage_allowed:Option<bool>,
+    pub windows:Vec<crate::telemetry::PercentWindow>,
+}
+/// Context capacity and latest model-call usage retain their provenance;
+/// neither is relabelled as context occupancy or turn totals.
+#[derive(Clone,PartialEq,Eq)]
+pub struct UsageView{
+    pub tokens:Option<TokenSnapshot>,
+    pub quota:Option<QuotaView>,
+}
+fn usage_view<A:journal_host::Authority,S:AnchorStore>(active:&managed::ActiveRun<'_,A,S>,now:u64)->UsageView{
+    let quota=active.quota(now).map(|q|{
+        let p=q.projection();
+        QuotaView{account:p.account.clone(),observed_ms:p.observed_ms,expires_ms:p.expires_ms,
+            complete:p.complete,ordinary_usage_allowed:q.ordinary_usage_allowed,windows:p.windows.clone()}
+    });
+    UsageView{tokens:active.telemetry().and_then(|l|l.tokens()).cloned(),quota}
+}
 /// Only exposed after durable local checkpoint and physical cleanup.
 pub struct Report {
     pub segment: Segment,
     pub outcome: codex::Outcome,
     pub tokens: u64,
     pub usage: Option<TokenSnapshot>,
+    pub quota:Option<QuotaView>,
     pub responses: Vec<String>,
 }
 
@@ -232,6 +259,12 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
         if !active.history_ready() { return Err(Error::Review); }
     }
 
+    if host.wants_quota() && active.segment().thread.binding().capabilities().rate_windows==ai_domain::Support::Supported {
+        active.read_quota(decoder,timeout,||stamp(clock)).await?;
+        wait_pending(active,host,decoder,clock,timeout).await?;
+    }
+    let mut last_usage=usage_view(active,clock.now_ms()?);
+    host.publish_usage(&last_usage).map_err(|e|Error::Managed(e.into()))?;
     physical.check(clock.now_ms()?)?;
     profile.check_live(clock.now_ms()?)?;
     if auto { active.send_text_auto(text, decoder, timeout, || stamp(clock)).await?; }
@@ -258,7 +291,7 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
             if !active.pending() && !active.approvals_unresolved() {
                 let _ = clean_outcome(outcome)?;
                 profile.check_live(clock.now_ms()?)?;
-                let usage = active.telemetry().and_then(|ledger| ledger.tokens()).cloned();
+                let UsageView{tokens:usage,quota}=usage_view(active,clock.now_ms()?);
                 let completion = host.completion(active.segment(), active.lease(), outcome,
                     usage.as_ref(), clock.now_ms()?)?;
                 if !completion.zero_additional_cost || !completion.effects_resolved
@@ -270,12 +303,17 @@ async fn drive_active<A: journal_host::Authority + retirement::RetainedExitAutho
                 physical.closing(clock.now_ms()?)?;
                 let close = active.close_retained(|| stamp(clock)).await?;
                 close.publication.map_err(|_| Error::Recovery)?;
-                return Ok(Report { segment, outcome, tokens, usage, responses });
+                return Ok(Report { segment, outcome, tokens, usage, quota, responses });
             }
         }
         let updates = active.poll_chat(decoder, timeout, || stamp(clock), |e| host.persist_event(e)).await?;
         for update in &updates {
             host.publish_chat_update(update).map_err(|e| Error::Managed(e.into()))?;
+        }
+        let current=usage_view(active,clock.now_ms()?);
+        if current!=last_usage{
+            host.publish_usage(&current).map_err(|e|Error::Managed(e.into()))?;
+            last_usage=current;
         }
     }
 }
