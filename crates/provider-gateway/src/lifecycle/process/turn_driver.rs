@@ -206,7 +206,7 @@ pub struct Report {
 }
 
 fn stamp(clock: &impl Clock) -> u64 { clock.now_ms().unwrap_or(u64::MAX) }
-fn check_request(request: &Request) -> Result<(), Error> {
+pub(crate) fn check_request(request: &Request) -> Result<(), Error> {
     if request.timeout_ms == 0 || request.timeout_ms > 30_000 || request.frame_limit == 0
         || request.frame_limit > crate::framing::MAX_FRAME_BYTES
         || request.resume.is_some() != request.existing_link.is_some() {

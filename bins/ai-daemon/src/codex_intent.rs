@@ -44,7 +44,7 @@ pub trait Authority{
     fn review<'a>(&'a mut self,request:&'a Request,access:&'a Access,session:broker::Hash,now:u64)
         ->impl std::future::Future<Output=Result<Review,Error>>+'a;
 }
-pub(crate) async fn build(input:Input,credential:CredentialRef,authority:&mut impl Authority,
+pub(crate) async fn build(mut input:Input,credential:CredentialRef,authority:&mut impl Authority,
     clock:&impl Clock)->Result<Intent,Error>{
     let now=clock.now_ms().map_err(Error::Clock)?;
     let selection=&input.request.selection;
@@ -66,6 +66,9 @@ pub(crate) async fn build(input:Input,credential:CredentialRef,authority:&mut im
         ||binding.revalidate(&selection.snapshot,&input.request.negotiated,now).is_err(){
         return Err(Error::Review);
     }
+    // Send the same narrowed expiry to the independent intent reviewer.
+    // Admission may further narrow it to the actual registered flight.
+    input.request.access.expires_at_ms=deadline;
     let digest:broker::Hash=Sha256::digest(input.text.as_bytes()).into();
     let session=turn_driver::session_digest(&input.request.connection,selection);
     let access=Access{node:input.node,job:Job{id:input.job,run:selection.run.clone(),

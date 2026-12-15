@@ -118,6 +118,13 @@ pub fn reserve_brokered(pool: &mut Pool, book: &mut Book, journal: &mut Journal,
 ) -> Result<Reservation, Failure> {
     permit.check(now, &selection.run, selection.generation, &segment.thread,
         segment.policy_revision).map_err(|_| Error::Review)?;
+    // Narrow the already reviewed local access to the actual armed broker
+    // flight. Pool startup and ready deadlines must never outlive it.
+    // The existing independent authority revalidates the narrowed review
+    // before acquiring or launching; this does not extend any evidence.
+    let mut access=access;
+    access.expires_at_ms=access.expires_at_ms.min(permit.deadline_ms()).min(selection.expires_ms);
+    if now>=access.expires_at_ms{return Err(Error::Timeout.into());}
     reserve_inner(pool, book, journal, store, authority, now,
         segment, selection, access, negotiated, resume, Some(permit))
 }

@@ -49,6 +49,7 @@ fn check(intent: &Intent) -> Result<(), Error> {
     let Operation::Native(native) = &intent.access.operation else { return Err(Error::Review); };
     let digest: Hash = Sha256::digest(intent.text.as_bytes()).into();
     let request=&intent.request;
+    turn_driver::check_request(request).map_err(Error::Driver)?;
     let selection=&request.selection;
     let binding=request.segment.thread.binding();
     if !intent.confirmed || intent.text.trim().is_empty() || intent.text.len()>65_536
@@ -57,6 +58,12 @@ fn check(intent: &Intent) -> Result<(), Error> {
         || intent.access.credential.account!=selection.snapshot.key
         || intent.access.credential.generation!=selection.generation
         || intent.access.policy_revision!=selection.policy
+        || intent.access.job.deadline_ms>selection.expires_ms
+        || intent.access.job.deadline_ms>request.access.expires_at_ms
+        || intent.access.job.deadline_ms>request.negotiated.valid_until_ms
+        || intent.access.job.deadline_ms>selection.snapshot.valid_until_ms
+        || intent.access.job.deadline_ms>intent.live.valid_until_ms
+        || intent.access.job.deadline_ms>intent.host.valid_until_ms
         || request.segment.policy_revision!=selection.policy
         || binding.selection().scope!=selection.scope || binding.selection().account!=selection.snapshot.key
         || &request.access.binding!=binding || request.access.profile_root!=selection.profile
