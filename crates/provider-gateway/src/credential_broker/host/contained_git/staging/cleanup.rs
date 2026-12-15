@@ -20,6 +20,7 @@ use std::{
 };
 
 pub mod https;
+pub mod restart;
 
 const MAX_FILES: usize = 8;
 const MAX_FILE_BYTES: u64 = 64 * 1024;

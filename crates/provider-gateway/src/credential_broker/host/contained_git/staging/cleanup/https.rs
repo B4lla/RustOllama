@@ -205,6 +205,20 @@ impl<B: BoundaryObserver> EphemeralCleanup<B> {
 impl<B: BoundaryObserver> VaultGitSupervisor
     for ContainedGit<ReadVerifier<GraphAttestor<EphemeralCleanup<B>>>>
 {
+    fn recovery_inventory(&self, grant: &Grant, prepared: &Prepared)
+        -> Result<Option<crate::credential_broker::recovery::LinuxGitInventory>, LaunchError>
+    {
+        let Invocation::Git { staging, .. } = prepared.invocation() else {
+            return Err(LaunchError::Unavailable);
+        };
+        let target = self.target.as_ref().ok_or(LaunchError::Unavailable)?;
+        if !target.matches(prepared.access(), *staging) { return Err(LaunchError::Unavailable); }
+        let cleanup = self.verifier.attestor.cleanup_ref();
+        cleanup.https_preflight(grant,prepared.access(),*staging,&target.review.cwd)
+            .map_err(|_| LaunchError::Unavailable)?;
+        super::restart::capture(&cleanup.lease).map(Some).map_err(|_| LaunchError::Unavailable)
+    }
+
     fn launch_with_secret(&mut self,grant:&Grant,prepared:&Prepared,secret:&[u8],
         control:Control)->Result<Hash,LaunchError>
     {

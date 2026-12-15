@@ -13,6 +13,46 @@ use crate::credential_vault::{
 };
 use ai_domain::{EvidenceId, JobId};
 
+/// Non-secret physical inventory bound into the anchored authority
+/// checkpoint BEFORE the vault's Use callback. No secret digest, token,
+/// executable arguments or worker paths are persisted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxGitInventory {
+    pub(crate) boot_id: String,
+    pub(crate) root: String,
+    pub(crate) mount_id: u64,
+    pub(crate) device: u64,
+    pub(crate) directory_inode: u64,
+    pub(crate) uid: u32,
+    pub(crate) credential_inode: u64,
+    pub(crate) marker_inode: u64,
+    pub(crate) staging: Hash,
+    pub(crate) repository: Hash,
+}
+impl LinuxGitInventory {
+    pub fn root(&self) -> &str { &self.root }
+    pub fn boot_id(&self) -> &str { &self.boot_id }
+    pub fn staging(&self) -> Hash { self.staging }
+    pub(crate) fn valid(&self) -> bool {
+        let path = std::path::Path::new(&self.root);
+        self.root.len() <= 1024 && path.is_absolute()
+            && self.root.starts_with('/') && !self.root.ends_with('/')
+            && !self.root.contains("//")
+            && self.root.split('/').skip(1).all(|p| !p.is_empty() && p != "." && p != "..")
+            && self.root.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b,b'/'|b'-'|b'_'|b'.'))
+            && self.boot_id.len()==36
+            && self.boot_id.bytes().enumerate().all(|(i,b)|
+                if matches!(i,8|13|18|23) { b==b'-' } else { b.is_ascii_hexdigit() })
+            && self.mount_id!=0 && self.device!=0 && self.directory_inode!=0
+            && self.credential_inode!=0 && self.marker_inode!=0
+            && self.credential_inode!=self.marker_inode
+            && self.credential_inode!=self.directory_inode && self.marker_inode!=self.directory_inode
+            && self.staging!=[0;32] && self.repository!=[0;32]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
     pub epoch: Hash,
@@ -24,6 +64,7 @@ pub struct Effect {
     pub account: AccountKey,
     pub service: Service,
     pub vault_use: bool,
+    pub git_inventory: Option<LinuxGitInventory>,
 }
 impl Effect {
     fn matches_slot(&self, slot: &Slot) -> bool {
@@ -153,11 +194,44 @@ impl<B: OsStore> Session<B> {
     /// operator must reopen and obtain a fresh plan/evidence; no retry.
     /// Authority suspension and tombstones precede vault quarantine.
     pub async fn reconcile(
-        mut self,
+        self,
         now: u64,
         approval: Approval,
     ) -> Result<host::Service<B>, Error> {
+        self.reconcile_inner(now, approval, None).await
+    }
+
+    /// A persisted physical inventory cannot be closed by generic flags.
+    /// This route accepts only a proof constructed by the local recovery
+    /// implementation after checking the exact original inventory.
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_git_inventory(
+        self, now: u64, approval: Approval,
+        observer: &mut impl host::contained_git::staging::cleanup::restart::Observer,
+    ) -> Result<host::Service<B>, Error> {
+        let current = self.plan().await?;
+        if current != approval.plan || !approval.confirmed || !approval.effects_stopped
+            || !approval.locator_owned
+            || !self.broker.recovery_evidence_available(&approval.evidence)
+            || !self.vault.recovery_evidence_available(&approval.evidence)
+        { return Err(Error::Evidence); }
+        let effect = current.effect.as_ref().ok_or(Error::Mismatch)?;
+        let inventory = effect.git_inventory.as_ref().ok_or(Error::Mismatch)?;
+        host::contained_git::staging::cleanup::restart::clear(effect, inventory, observer)
+            .await.map_err(|_| Error::Evidence)?;
+        self.reconcile_inner(now, approval, Some(inventory.clone())).await
+    }
+
+    async fn reconcile_inner(
+        mut self,
+        now: u64,
+        approval: Approval,
+        cleared_inventory: Option<LinuxGitInventory>,
+    ) -> Result<host::Service<B>, Error> {
         let plan = self.plan().await?;
+        if plan.effect.as_ref().and_then(|e| e.git_inventory.as_ref())
+            != cleared_inventory.as_ref()
+        { return Err(Error::Evidence); }
         if plan != approval.plan {
             return Err(Error::Mismatch);
         }

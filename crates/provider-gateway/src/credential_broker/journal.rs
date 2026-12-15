@@ -85,6 +85,8 @@ struct Hold {
     #[serde(rename = "native")]
     service: ServiceWire,
     vault_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_inventory: Option<super::recovery::LinuxGitInventory>,
 }
 
 impl Hold {
@@ -100,6 +102,7 @@ impl Hold {
             locator: a.credential.id,
             service: ServiceWire::from_service(a.credential.service),
             vault_use: false,
+            git_inventory: None,
         }
     }
 }
@@ -205,6 +208,8 @@ impl Checkpoint {
                 || JobId::parse(&h.job).is_err()
                 || !valid_account(&h.account)
                 || !h.service.version_matches(self.version)
+                || h.git_inventory.as_ref().is_some_and(|inventory|
+                    !h.vault_use || h.service.service()!=Service::Git || !inventory.valid())
                 || !self.locators.iter().any(|(id, a, service, _)| {
                     *id == h.locator && *a == h.account && service.service() == h.service.service()
                 })
@@ -633,6 +638,7 @@ impl DurableBroker {
             },
             service: *service,
             vault_use: h.vault_use,
+            git_inventory: h.git_inventory.clone(),
         })
     }
     pub(crate) fn recovery_evidence_available(&self, evidence: &EvidenceId) -> bool {
@@ -1071,10 +1077,23 @@ impl DurableBroker {
         self.broker.revalidate(now, d, live)?;
         let prepared = super::git_adapter::prepare(now, d, repository, request, host)
             .map_err(|_| JournalError::Broker(Error::Denied))?;
-        if !matches!(prepared.invocation(), super::git_adapter::Invocation::Git { .. }) {
+        let super::git_adapter::Invocation::Git { staging, .. } = prepared.invocation() else {
             return Err(JournalError::Broker(Error::Denied));
+        };
+        let inventory = supervisor.recovery_inventory(&d.grant(), &prepared)
+            .map_err(|_| JournalError::Recovery)?;
+        if let Some(record) = &inventory {
+            let Operation::Git(op) = &d.access().operation else {
+                return Err(JournalError::Recovery);
+            };
+            if !record.valid() || record.staging != *staging || record.repository != op.repository {
+                return Err(JournalError::Recovery);
+            }
         }
         let deadline = self.limit_flight(now, d, slot_deadline.min(prepared.deadline_ms()))?;
+        // use_vault_secret_inner persists this exact inventory together
+        // with vault_use before the OS store can expose the token.
+        self.hold.as_mut().ok_or(JournalError::Recovery)?.git_inventory = inventory;
         let (stop, control) = super::supervised::StopSource::pair(now, deadline);
         let mut launched = None;
         self.use_vault_secret_inner(vault, now, d, live, |secret| {

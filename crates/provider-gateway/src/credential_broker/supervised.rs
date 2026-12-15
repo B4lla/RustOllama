@@ -38,6 +38,13 @@ pub trait PushSupervisor {
 /// The principal must own a private, scoped, one-shot delivery mechanism
 /// and include every temporary copy in physical cleanup/recovery.
 pub trait VaultGitSupervisor {
+    /// Physical supervisors that create temporary files return the exact
+    /// non-secret inventory before the Use journal is persisted. An
+    /// in-memory adapter with no filesystem credential copy may omit it.
+    fn recovery_inventory(&self, _grant: &Grant, _prepared: &git_adapter::Prepared)
+        -> Result<Option<super::recovery::LinuxGitInventory>, LaunchError>
+    { Ok(None) }
+
     fn launch_with_secret(
         &mut self,
         grant: &Grant,
