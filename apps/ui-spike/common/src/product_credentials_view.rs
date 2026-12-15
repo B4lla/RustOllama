@@ -57,6 +57,50 @@ pub(crate) fn run_diagnostic(dir:&Path,profile:String,cancel:&AtomicBool)->Resul
     catalog_capture::check(cancel)?;
     Ok(DiagnosticReview{profile,sample:Some(sample)})
 }
+/// Independent native catalogue, with bounded reverse navigation of live pages.
+pub(crate) struct NativeProfiles{
+    after:String,previous:Vec<String>,page:wire::ClaudeProfilePage,
+}
+impl NativeProfiles{
+    pub(crate) fn count(&self)->usize{self.page.profiles().len()}
+    pub(crate) fn diagnostic_profile(&self,index:usize)->Option<&str>{
+        let row=self.page.profiles().get(index)?;
+        row.private_paths_ready.then_some(row.profile_id.as_str())
+    }
+    pub(crate) fn refresh(&self)->(String,Vec<String>){(self.after.clone(),self.previous.clone())}
+    pub(crate) fn next_page(&self)->Option<(String,Vec<String>)>{
+        if self.previous.len()>=64{return None;}
+        let after=self.page.next_after()?.to_owned();
+        let mut previous=self.previous.clone();previous.push(self.after.clone());Some((after,previous))
+    }
+    pub(crate) fn previous_page(&self)->Option<(String,Vec<String>)>{
+        let mut previous=self.previous.clone();let after=previous.pop()?;Some((after,previous))
+    }
+    pub(crate) fn lines(&self,selected:Option<usize>,l:Locale)->Vec<String>{
+        let mut rows=vec![format!("{} · {} {}",tr(l,"Native Claude profiles (separate from registered accounts)","Perfiles nativos de Claude (separados de las cuentas registradas)"),
+            tr(l,"Page","Página"),self.previous.len()+1)];
+        for(i,row)in self.page.profiles().iter().enumerate(){
+            let status=if !row.paths_available{tr(l,"Paths unavailable","Rutas no disponibles")}
+                else if !row.private_paths_ready{tr(l,"Private paths not verified","Rutas privadas sin verificar")}
+                else{tr(l,"Private path checks passed","Comprobación de rutas privadas superada")};
+            let prefix=if selected==Some(i){"• "}else{""};
+            rows.push(format!("{prefix}{} · {status}",row.profile_id));
+        }
+        if self.count()==0{rows.push(tr(l,"No profiles on this page","No hay perfiles en esta página").into());}
+        if self.page.next_after().is_some()&&self.previous.len()>=64{rows.push(tr(l,"Page navigation limit reached; restart catalogue","Límite de navegación alcanzado; vuelve a consultar el catálogo").into());}
+        rows.push(tr(l,"Live metadata only; not login, registered account, isolation or dispatch permission. Read returns to accounts.",
+            "Solo metadatos en vivo; no acreditan login, cuenta registrada, aislamiento ni permiso de ejecución. Leer vuelve a cuentas.").into());
+        rows
+    }
+}
+pub(crate) fn read_claude_profiles(dir:&Path,after:String,previous:Vec<String>,cancel:&AtomicBool)->Result<NativeProfiles,Failure>{
+    catalog_capture::check(cancel)?;
+    if previous.len()>64{return Err(Failure::Invalid);}
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Failure::Io)?;
+    let page=rt.block_on(ai_ipc::linux::product_claude_profiles_request(dir,&after,1)).map_err(|_|Failure::Io)?;
+    catalog_capture::check(cancel)?;
+    Ok(NativeProfiles{after,previous,page})
+}
 pub(crate) fn first()->Request{
     Request{version:wire::VERSION,sequence:1,operation:Operation::Accounts as i32,..Default::default()}
 }
@@ -78,7 +122,7 @@ pub(crate) struct Snapshot{request:Request,reply:Reply,previous:Vec<Request>}
 impl Snapshot{
     pub(crate) fn new(request:Request,reply:Reply,previous:Vec<Request>)->Option<Self>{
         wire::validate_reply(&request,&reply).ok()?;
-        if request.operation==Operation::ClaudeDiagnostic as i32||previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
+        if matches!(Operation::try_from(request.operation),Ok(Operation::ClaudeDiagnostic|Operation::ClaudeProfiles))||previous.len()>MAX_PREVIOUS||reply.state==State::Unavailable as i32{return None;}
         if previous.iter().any(|q|wire::validate_request(q).is_err()||!paged(q.operation)){return None;}
         if paged(request.operation)&&previous.iter().any(|q|q.operation!=request.operation){return None;}
         if request.operation==Operation::Status as i32&&!previous.is_empty(){return None;}
@@ -191,6 +235,22 @@ pub(crate) fn lines(page:&Reply,selected:Option<usize>,l:Locale)->Vec<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn native_profiles_keep_separate_cursors_and_reject_unready_selection(){
+        let q=Request{version:wire::VERSION,sequence:1,operation:Operation::ClaudeProfiles as i32,..Default::default()};
+        let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,more:true,..Default::default()};
+        for i in 1..=wire::PAGE_LIMIT{r.claude_profiles.push(wire::ClaudeProfile{
+            profile_id:format!("p-{i}"),paths_available:true,private_paths_ready:i==2});}
+        assert!(Snapshot::new(q.clone(),r.clone(),vec![]).is_none());
+        let page=wire::ClaudeProfilePage::from_reply(&q,r).unwrap();
+        let native=NativeProfiles{after:String::new(),previous:vec![],page};
+        assert_eq!(native.count(),8);assert!(native.diagnostic_profile(0).is_none());
+        assert_eq!(native.diagnostic_profile(1),Some("p-2"));assert!(native.previous_page().is_none());
+        let(after,previous)=native.next_page().unwrap();assert_eq!(after,"p-8");assert_eq!(previous,vec![String::new()]);
+        let q=Request{after_id:after.clone(),..q};
+        let r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,..Default::default()};
+        let second=NativeProfiles{after,previous,page:wire::ClaudeProfilePage::from_reply(&q,r).unwrap()};
+        assert_eq!(second.previous_page(),Some((String::new(),vec![])));assert!(second.next_page().is_none());
+    }
     #[test]fn diagnostic_selection_requires_suspended_nonrevoked_claude_subscription(){
         let mut r=Reply{version:wire::VERSION,sequence:1,state:State::Suspended as i32,accounts:vec![wire::Account{
             id:"profile".into(),epoch:1,provider:"claude".into(),billing:"subscription".into(),bound_ms:1,revoked_ms:None}],..Default::default()};

@@ -224,11 +224,13 @@ enum Review{
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     Credentials(crate::product_credentials_view::Snapshot),
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    ClaudeProfiles(crate::product_credentials_view::NativeProfiles),
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     ClaudeDiagnostic{profile:String,result:Result<crate::product_credentials_view::DiagnosticReview,Failure>},
 }
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcOpenMatch,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcAfterReceipt,HistoryIpcGrants,HistoryIpcAdoptGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus,CredentialsCurrent,CredentialsExact,CredentialsPublished,CredentialsClaudeDiagnostic,CredentialsOpenCodex,CredentialsOpenClaude}
+pub enum Command{Read,Poll,Cancel,HistoryIpcRead,HistoryIpcNext,HistoryIpcPrevious,HistoryIpcRefresh,HistoryIpcAfterLast,HistoryIpcOpenMatch,HistoryIpcMessagePrevious,HistoryIpcMessageNext,HistoryIpcBodyPrevious,HistoryIpcBodyNext,HistoryIpcMessageClose,HistoryIpcReadReceipt,HistoryIpcAfterReceipt,HistoryIpcGrants,HistoryIpcAdoptGrants,HistoryChatPrevious,HistoryChatNext,HistoryChatSelect(u8),HistoryDraftCheckpoint(crate::ComposerToken,crate::HistoryTitleToken,bool),HistoryIpcStage(crate::ComposerToken),HistoryIpcConfirmSave,HistoryIpcRetrySave,HistoryIpcPollSave,HistoryIpcCancelReview,HistoryIpcAckSave,HistoryAdminDescribe,HistoryAdminCreate(crate::HistoryTitleToken),HistoryAdminRename(crate::HistoryTitleToken),HistoryAdminDelete,HistoryAdminConfirm,HistoryAdminCancel,HistoryAdminPoll,PrefReadTheme,PrefReadLanguage,PrefSystem,PrefLight,PrefDark,PrefEnglish,PrefSpanish,PrefClear,PrefConfirm,PrefCancel,PrefPoll,PrefApplyAppearance,AuthStatus,AuthBind,AuthRelease,AuthPropose(u8),AuthWithdraw,AuthConfirmIntent,AuthCancelReview,AuthPoll,Apply,Select(u8),Rollback,Remove,ScheduleNext,ScheduleSelectPrevious,ScheduleSelectNext,ScheduleOccurrences,ScheduleHistory,DbCatalog,DbNext,DbSelectPrevious,DbSelectNext,DbOpenChat,DbWorkspaces,DbOpenWorkspace,DbSelectedPreferences,DbGlobalPreferences,DbExtensionsGlobal,DbExtensionsWorkspace,DbExtensionsSelected,DbProjectTests,DbProjectMemory,DbProjectRoots,DbSnapshots,DbPatches,DbSavedAttachments,DbInstalledModels,DbContextOpen,DbContextLatest,DbContextParent,DbNodes,DbDelegation,DbDistributedDetail,DbApplyAppearance,DbSessions,DbQuestions,DbPendingQuestions,DbToolCalls,DbPendingToolCalls,DbAuthorityDetail,DbProviderAccounts,DbProviderUnrevoked,DbProviderDetail,DbProviderParent,DbProjectChats,DbProjectChatsParent,DbOpenProjectChat,BrowserPrevious,BrowserNext,ModelTagged,ModelPinned,ModelNext,ModelSelectPrevious,ModelSelectNext,ModelVerify,AgentRead,AgentNext,AgentSelectPrevious,AgentSelectNext,AgentDetail,AgentTaskPrevious,AgentTaskNext,CheckpointRead,CheckpointItems,CheckpointEvents,CheckpointPrevious,CheckpointNext,DownloadRead,DownloadNext,MarketRead,MarketAll,MarketFilterA,MarketFilterB,MarketPrevious,MarketNext,ProviderPrevious,ProviderNext,CredentialsNextPage,CredentialsPreviousPage,CredentialsRefresh,CredentialsStatus,CredentialsCurrent,CredentialsExact,CredentialsPublished,CredentialsClaudeProfiles,CredentialsClaudeDiagnostic,CredentialsOpenCodex,CredentialsOpenClaude}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
@@ -295,8 +297,11 @@ impl View{
     }
     #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
     fn diagnostic_target(&self)->Option<&str>{
-        // An explicitly configured native profile is an independent selector;
-        // otherwise use only a suspended nonrevoked Claude subscription row.
+        // A visible native catalogue must use its selected exact profile,
+        // never silently fall back to another explicit or registered identity.
+        if let Some((Panel::Providers,Ok(Review::ClaudeProfiles(page))))=&self.result{
+            return page.diagnostic_profile(self.provider_selected?);
+        }
         if let Some(profile)=self.claude_diagnostic_profile.as_deref(){return Some(profile);}
         let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result else{return None;};
         page.diagnostic_profile(self.provider_selected?)
@@ -312,9 +317,17 @@ impl View{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {
             if !self.credentials_panel(p)||self.pending.is_some(){return false;}
-            if matches!(c,Command::CredentialsStatus|Command::CredentialsCurrent){return true;}
+            if matches!(c,Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsClaudeProfiles){return true;}
             if c==Command::CredentialsPublished{return self.published_lookup().is_some();}
             if c==Command::CredentialsClaudeDiagnostic{return self.diagnostic_target().is_some();}
+            if let Some((Panel::Providers,Ok(Review::ClaudeProfiles(page))))=&self.result{
+                return match c{
+                    Command::CredentialsNextPage=>page.next_page().is_some(),
+                    Command::CredentialsPreviousPage=>page.previous_page().is_some(),
+                    Command::CredentialsRefresh=>true,
+                    _=>false,
+                };
+            }
             let Some((Panel::Providers,Ok(Review::Credentials(r))))=&self.result else{return false;};
             match c{
                 Command::CredentialsNextPage=>r.next_page().is_some(),
@@ -1168,7 +1181,10 @@ impl View{
     }
     fn provider_count(&self)->usize{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
-        if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{return page.count();}
+        {
+            if let Some((Panel::Providers,Ok(Review::Credentials(page))))=&self.result{return page.count();}
+            if let Some((Panel::Providers,Ok(Review::ClaudeProfiles(page))))=&self.result{return page.count();}
+        }
         0
     }
     fn enabled(&self,p:Panel,c:Command)->bool{
@@ -1208,7 +1224,7 @@ impl View{
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
             Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
             Command::CredentialsOpenCodex|Command::CredentialsOpenClaude=>self.credential_navigation_available(p,c),
-            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished|Command::CredentialsClaudeDiagnostic=>self.credentials_available(p,c),
+            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished|Command::CredentialsClaudeProfiles|Command::CredentialsClaudeDiagnostic=>self.credentials_available(p,c),
             Command::ProviderPrevious=>p==Panel::Providers&&self.pending.is_none()&&self.provider_selected.is_some_and(|i|i>0&&i<self.provider_count()),
             Command::ProviderNext=>p==Panel::Providers&&self.pending.is_none()&&self.provider_count()>0&&self.provider_selected.is_none_or(|i|i.checked_add(1).is_some_and(|n|n<self.provider_count())),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
@@ -1252,6 +1268,7 @@ impl View{
                 ("credential-current",Text::CredentialCurrent,Command::CredentialsCurrent,false),
                 ("credential-exact",Text::CredentialExact,Command::CredentialsExact,false),
                 ("credential-published",Text::CredentialPublished,Command::CredentialsPublished,false),
+                ("credential-claude-profiles",Text::CredentialClaudeProfiles,Command::CredentialsClaudeProfiles,false),
                 ("credential-claude-diagnostic",Text::CredentialClaudeDiagnostic,Command::CredentialsClaudeDiagnostic,false),
                 ("credential-refresh",Text::CredentialRefresh,Command::CredentialsRefresh,false),
                 ("credential-previous-page",Text::CredentialPreviousPage,Command::CredentialsPreviousPage,false),
@@ -1547,11 +1564,34 @@ impl View{
         if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
         self.poll_armed=None;self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
     }
+    #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+    fn native_profiles_send(&mut self,after:String,previous:Vec<String>)->Option<Notice>{
+        let dir=self.credentials.clone()?;self.clear_credential_diagnostic();self.result=None;self.provider_selected=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
+        let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-claude-profiles".into()).spawn(move||{
+            let _=tx.send(crate::product_credentials_view::read_claude_profiles(&dir,after,previous,&flag).map(Review::ClaudeProfiles));
+        });
+        if worker.is_err(){self.result=Some((Panel::Providers,Err(Failure::Io)));return Some(Notice::Failed);}
+        self.poll_armed=None;self.pending=Some(Pending{panel:Panel::Providers,cancel,rx});None
+    }
     fn credentials_page(&mut self,c:Command)->Option<Notice>{
         #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
         {
             if c==Command::CredentialsStatus{return self.credentials_send(crate::product_credentials_view::status(),Vec::new());}
             if c==Command::CredentialsCurrent{return self.credentials_send(crate::product_credentials_view::current(),Vec::new());}
+            if c==Command::CredentialsClaudeProfiles{return self.native_profiles_send(String::new(),vec![]);}
+            if matches!(c,Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh){
+                if let Some((Panel::Providers,Ok(Review::ClaudeProfiles(page))))=&self.result{
+                    let query=match c{
+                        Command::CredentialsNextPage=>page.next_page(),
+                        Command::CredentialsPreviousPage=>page.previous_page(),
+                        _=>Some(page.refresh()),
+                    };
+                    let Some((after,previous))=query else{return Some(Notice::Failed);};
+                    return self.native_profiles_send(after,previous);
+                }
+            }
             if c==Command::CredentialsClaudeDiagnostic{
                 let dir=self.credentials.clone()?;let profile=self.diagnostic_target()?.to_owned();
                 self.clear_credential_diagnostic();self.poll_armed=None;
@@ -1734,7 +1774,7 @@ impl View{
             Command::ScheduleSelectNext=>{self.schedule_selected=Some(self.schedule_selected.map_or(0,|i|i.saturating_add(1)));None},
             Command::Poll=>self.poll(p),
             Command::Cancel=>{self.clear_credential_diagnostic();if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;self.provider_selected=None;self.schedule_selected=None;self.db_selected=None;self.db_appearance_applied=false;self.model_selected=None;self.agent_selected=None;self.agent_offset=0;self.checkpoint_events=false;self.checkpoint_offset=0;self.market_filter=0;self.market_offset=0;None},
-            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished|Command::CredentialsClaudeDiagnostic=>self.credentials_page(c),
+            Command::CredentialsNextPage|Command::CredentialsPreviousPage|Command::CredentialsRefresh|Command::CredentialsStatus|Command::CredentialsCurrent|Command::CredentialsExact|Command::CredentialsPublished|Command::CredentialsClaudeProfiles|Command::CredentialsClaudeDiagnostic=>self.credentials_page(c),
             Command::ProviderPrevious=>{self.clear_credential_diagnostic();self.provider_selected=self.provider_selected.and_then(|i|i.checked_sub(1));None},
             Command::ProviderNext=>{self.clear_credential_diagnostic();self.provider_selected=Some(self.provider_selected.map_or(0,|i|i+1));None},
             Command::Select(slot)=>{self.selected=Some(slot);None},
@@ -1836,6 +1876,8 @@ impl View{
             Ok(Review::Schedule(r))=>rows.extend(r.lines(l,self.schedule_selected)),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Ok(Review::Credentials(r))=>rows.extend(r.lines(self.provider_selected,l)),
+            #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
+            Ok(Review::ClaudeProfiles(r))=>rows.extend(r.lines(self.provider_selected,l)),
             #[cfg(all(target_os="linux",feature="diagnostic-ipc"))]
             Ok(Review::ClaudeDiagnostic{..})=>{}, // receipt only; never replaces inventory
             Ok(Review::Browser(r))=>rows.extend(r.lines(l)),

@@ -651,6 +651,15 @@ where F:FnOnce(u32,crate::product_credentials::Request)->Fut,
         control::send(&mut stream,&reply).await
     }).await.map_err(|_|ControlError::Timeout)?
 }
+pub async fn product_claude_profiles_request(
+    dir:&Path,after:&str,sequence:u64,
+)->Result<crate::product_credentials::ClaudeProfilePage,ControlError>{
+    use crate::product_credentials as wire;
+    let request=wire::Request{version:wire::VERSION,sequence,operation:wire::Operation::ClaudeProfiles as i32,
+        after_id:after.into(),after_epoch:0};
+    let reply=product_credentials_request(dir,request.clone()).await?;
+    wire::ClaudeProfilePage::from_reply(&request,reply)
+}
 pub async fn product_claude_diagnostic_request(dir:&Path,profile_id:&str,sequence:u64)
     ->Result<crate::product_credentials::ClaudeDiagnosticSnapshot,ControlError>{
     use crate::product_credentials as wire;
