@@ -365,6 +365,7 @@ pub struct McpLogin {
 pub enum McpLoginError {
     Denied,
     OAuth(ai_tool_broker::connector_oauth::Error),
+    Session(ai_tool_broker::connector_session::Error),
     Storage(StoreError),
     Authority(host::Error),
     /// OS credential creation succeeded, but F01 publication did not.
@@ -373,6 +374,12 @@ pub enum McpLoginError {
     PublicationPending {
         credential:ai_provider_gateway::credential_broker::CredentialRef,
         cause:Option<StoreError>,
+    },
+    /// A failed vault write may have created the slot. The exact locator
+    /// is retained for existing F18 inventory/recovery, never auto-retry.
+    CreationUncertain {
+        credential:ai_provider_gateway::credential_broker::CredentialRef,
+        cause:host::Error,
     },
 }
 #[cfg(feature="credential-mcp-oauth")]
@@ -428,7 +435,8 @@ impl<B:OsStore> Runtime<B>{
         self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
             installation,&binding.account,binding.account_epoch,binding.manifest,at)
             .await.map_err(E::Storage)?;
-        service.create(at,slot,secret,true).await.map_err(E::Authority)?;
+        service.create(at,slot,secret,true).await
+            .map_err(|cause|E::CreationUncertain{credential:credential.clone(),cause})?;
         let recorded=match clock.now_ms(){
             Ok(n) if n>=at&&n<expires_ms=>n,
             _=>return Err(E::PublicationPending{credential,cause:None}),
@@ -438,5 +446,69 @@ impl<B:OsStore> Runtime<B>{
             &credential_ref(&credential),recorded).await
             .map_err(|cause|E::PublicationPending{credential:credential.clone(),cause:Some(cause)})?;
         Ok(McpLogin{key,credential,record})
+    }
+}
+
+
+#[cfg(feature="credential-mcp-oauth")]
+impl<B:OsStore> Runtime<B>{
+    /// Foreground entrypoint for the existing OAuth browser/PKCE exchange.
+    /// F01 and F18 admission checked BEFORE opening the browser; no
+    /// principal service mutex held while the user is authenticating.
+    /// Host must retain exclusive reviewed account ownership and implement
+    /// the provider-specific identity verification separately. The exchange
+    /// itself does not prove that the expected provider account logged in.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_oauth_mcp_login<H,C,F>(
+        &self,uid:u32,installation_scope:&ai_persistence::PreferenceScope,
+        session:&ai_domain::SessionId,installation:&str,
+        binding:&ai_tool_broker::connector_oauth::Binding,
+        environment:ai_persistence::ConnectorEnvironment,
+        manager:&mut ai_tool_broker::connectors::ConnectorManager,
+        book:&mut ai_tool_broker::connector_oauth::custody::Book,
+        entry:&ai_tool_broker::marketplace_catalog::Entry,
+        metadata:ai_tool_broker::connector_oauth::Metadata,
+        remote:&ai_tool_broker::web_policy::RemotePolicy,policy:&ai_tool_broker::Policy,
+        deadline:u64,clock:&impl host::Clock,network:&mut H,
+        confirmed:bool,cancel:F,
+        verify_account:impl FnOnce(&ai_tool_broker::connector_oauth::Binding,
+            &ai_tool_broker::connector_oauth::custody::View)->bool,
+    )->std::result::Result<McpLogin,McpLoginError>
+    where H:ai_tool_broker::connector_session::Host,
+        C:std::future::Future<Output=()>,F:FnMut()->C
+    {
+        use ai_provider_gateway::{AccountKey,AccountId,ProviderId};
+        use ai_tool_broker::connector_session;
+        use McpLoginError as E;
+        if !confirmed||manager.scope()!=&binding.scope{return Err(E::Denied);}
+        let now=clock.now_ms().map_err(E::Authority)?;
+        if deadline<=now||deadline-now>300_000{return Err(E::Denied);}
+        self.instance.brokered_connector_login_ready(uid,installation_scope,session,&binding.scope,
+            installation,&binding.account,binding.account_epoch,binding.manifest,now)
+            .await.map_err(E::Storage)?;
+        let account=AccountKey{owner:binding.scope.owner.clone(),
+            provider:ProviderId::parse(&binding.connector).map_err(|_|E::Denied)?,
+            account:AccountId::parse(&binding.account).map_err(|_|E::Denied)?};
+        {
+            let service=&mut *self.service.lock().await;
+            let at=clock.now_ms().map_err(E::Authority)?;
+            if at<now||at>=deadline||!service.available()||service.dispatch_held(){return Err(E::Denied);}
+            let inventory=service.account_inventory(at,&account,0).await.map_err(E::Authority)?;
+            if inventory.revoked||!inventory.slots.is_empty(){return Err(E::Denied);}
+        }
+        let view=connector_session::connect(manager,book,entry,binding,metadata,remote,
+            policy,deadline,network,true,cancel).await.map_err(E::Session)?;
+        // From here the exchange may have created a token. Never expose
+        // tools on a failed adoption, or retry with the old epoch.
+        let result=async{
+            let at=clock.now_ms().map_err(E::Authority)?;
+            if at<now||at>=deadline||!verify_account(binding,&view){return Err(E::Denied);}
+            self.adopt_oauth_mcp_login(uid,installation_scope,session,installation,binding,
+                environment,manager,book,clock,true).await
+        }.await;
+        if result.is_err(){
+            let _=book.abandon_broker_login(manager,binding);
+        }
+        result
     }
 }

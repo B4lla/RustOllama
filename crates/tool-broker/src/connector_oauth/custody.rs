@@ -146,6 +146,28 @@ impl Book {
         // Its same epoch must never be logged in again; F18 now owns it.
         Ok(token)
     }
+    /// Failed post-exchange adoption: retire ONLY this account epoch and
+    /// wipe its resident token. Do not disturb an unrelated account or a
+    /// pending revocation/refresh. This does not revoke at the issuer.
+    #[cfg(feature="mcp-broker-custody")]
+    pub fn abandon_broker_login(&mut self,manager:&mut ConnectorManager,b:&Binding)->Result<(),Error>{
+        use zeroize::Zeroize;
+        self.manager(manager,b)?;
+        let k=key(b);
+        self.slot(b)?;
+        let slot=self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        match &mut slot.state{
+            SlotState::Ready(t)=>{
+                t.access.zeroize();
+                if let Some(refresh)=&mut t.refresh{refresh.secret.zeroize();}
+                slot.state=SlotState::Uncertain;
+            },
+            SlotState::Uncertain=>{},
+            _=>return Err(Error::Denied),
+        }
+        manager.disconnect(&k).map_err(|_|Error::Denied)?;
+        Ok(())
+    }
     pub fn view(&mut self, b: &Binding, now: u64) -> Result<View, Error> {
         self.observe(now)?;
         let slot = self.slot(b)?;

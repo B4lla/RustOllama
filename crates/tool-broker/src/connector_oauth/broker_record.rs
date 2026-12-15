@@ -139,6 +139,21 @@ mod tests{
         Record::seal(token(),[4;32],1,2,|raw|Ok(Zeroizing::new(raw.to_vec()))).unwrap()
     }
     #[test]
+    fn broker_login_handoff_retires_original_book(){
+        use crate::connectors::{ConnectorManager,Manifest,Transport};
+        use super::super::custody::State;
+        let token=token();let binding=token.binding.clone();
+        let mut manager=ConnectorManager::new(binding.scope.clone(),[9;32]).unwrap();
+        manager.install_reviewed(Manifest{connector:binding.connector.clone(),version:"v1".into(),
+            manifest_sha256:binding.manifest,transport:Transport::RemoteHttp}).unwrap();
+        let mut book=Book::from_broker_token(token,2);
+        let token=book.take_broker_login(&mut manager,&binding,3,true).unwrap();
+        assert_eq!(book.view(&binding,3).unwrap().state,State::Uncertain);
+        assert!(book.take_broker_login(&mut manager,&binding,4,true).is_err());
+        assert!(book.preflight_login(&manager,&binding,4,true).is_err());
+        assert!(Record::seal(token,[4;32],1,4,|_|Ok(())).is_ok());
+    }
+    #[test]
     fn exact_record_and_generation_only(){
         let (r,raw)=sealed();
         let other=Record::seal(token(),[4;32],2,2,|_|Ok(())).unwrap().0;
