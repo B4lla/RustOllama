@@ -17,11 +17,11 @@ pub(crate) struct Config{
     installation:String,witness:String,vault:String,profile:String,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Operation{Create,Login,Logout,Open,Resume,Diagnose,Forget,ReviewRelease}
+pub(crate) enum Operation{Create,Login,Logout,Open,Resume,Diagnose,Forget,ReviewRelease,Inventory}
 impl Operation{
     pub(crate) fn from_code(code:u8)->Option<Self>{
         Some(match code{1=>Self::Create,2=>Self::Login,3=>Self::Logout,4=>Self::Open,
-            5=>Self::Resume,6=>Self::Diagnose,7=>Self::Forget,8=>Self::ReviewRelease,_=>return None})
+            5=>Self::Resume,6=>Self::Diagnose,7=>Self::Forget,8=>Self::ReviewRelease,9=>Self::Inventory,_=>return None})
     }
     fn mode(self)->Option<&'static str>{
         match self{Self::Login=>Some("auth-login"),Self::Logout=>Some("auth-logout"),
@@ -38,6 +38,7 @@ impl Operation{
             Self::Diagnose=>tr(l,"Publish native diagnostic","Publicar diagnóstico nativo"),
             Self::Forget=>tr(l,"Forget never-registered profile (keep files)","Olvidar perfil nunca registrado (conservar archivos)"),
             Self::ReviewRelease=>tr(l,"Review external fence; explicit release","Revisar bloqueo externo; liberación explícita"),
+            Self::Inventory=>tr(l,"Open existing suspended inventory","Abrir inventario suspendido existente"),
         }
     }
 }
@@ -132,12 +133,14 @@ impl Prepared{
     fn command(&self)->Command{
         let c=&self.config;
         let mut command=Command::new(&c.terminal.path);
-        command.args(["-hold","-e"]).arg(&c.daemon.path).args(["product-credentials","claude-native"])
+        command.args(["-hold","-e"]).arg(&c.daemon.path).arg("product-credentials")
+            .arg(if self.operation==Operation::Inventory{"serve"}else{"claude-native"})
             .arg(&self.dir).arg(&c.installation).arg(&c.witness).arg(&c.vault).arg("--reviewed-boundary");
         match self.operation{
             Operation::Create=>{command.arg("create").arg(&self.profile);}
             Operation::Forget=>{command.arg("forget-unregistered").arg(&self.profile);}
             Operation::ReviewRelease=>{command.arg("review-release");}
+            Operation::Inventory=>{},
             Operation::Diagnose=>{command.arg("diagnose-serve").arg(&self.profile).arg(&c.claude.path)
                 .arg(&c.workspace).arg(&c.claude.digest);}
             mode=>{if let Some(mode)=mode.mode(){command.arg("run-serve").arg(&self.profile)
@@ -219,7 +222,10 @@ impl View{
             tr(l,"Stop any exclusive product owner before opening. The terminal must perform its own reviews; no captured output.",
                 "Detén el propietario exclusivo antes de abrir. La terminal debe efectuar sus propias revisiones; sin captura de salida.").into()];
         if let Some(review)=&self.review{
-            rows.push(format!("{}: {} · {}",tr(l,"Reviewed operation","Operación revisada"),review.operation.label(l),review.profile));
+            let target=if matches!(review.operation,Operation::Inventory|Operation::ReviewRelease){
+                tr(l,"instance only","solo instancia")
+            }else{review.profile.as_str()};
+            rows.push(format!("{}: {} · {}",tr(l,"Reviewed operation","Operación revisada"),review.operation.label(l),target));
             rows.push(format!("{}: {:?}",tr(l,"Instance","Instancia"),review.dir));
             if review.operation.needs_claude(){
                 rows.push(format!("Claude: {:?} · SHA256 {}",c.claude.path,c.claude.digest));
@@ -229,8 +235,8 @@ impl View{
                 "Abre la terminal revisada para continuar; caduca a los 30 segundos.")}
                 else{tr(l,"Review expired; prepare again.","Revisión caducada; prepara de nuevo.")}.into());
         }
-        if self.active.is_some(){rows.push(tr(l,"Terminal handoff pending; check its status after closing the terminal.",
-            "Apertura de terminal pendiente; consulta su estado al cerrar la terminal.").into());}
+        if self.active.is_some(){rows.push(tr(l,"Terminal handoff pending; check its status after closing the terminal. Stop an inventory service with its own Ctrl+C first.",
+            "Apertura de terminal pendiente; consulta su estado al cerrar la terminal. Detén antes el servicio de inventario con Ctrl+C en su terminal.").into());}
         match self.last{
             Some(Outcome::NotStarted)=>rows.push(tr(l,"Terminal not started; no operation result.","Terminal no iniciada; sin resultado de operación.").into()),
             Some(Outcome::TerminalExited(code))=>rows.push(format!("{}: {:?}. {}",tr(l,"Terminal exit code only","Solo código de salida de terminal"),code,
@@ -257,16 +263,18 @@ mod tests{
     #[test]
     fn exact_arguments_are_native_product_commands_without_shell(){
         for operation in [Operation::Create,Operation::Login,Operation::Logout,Operation::Open,
-            Operation::Resume,Operation::Diagnose,Operation::Forget,Operation::ReviewRelease]{
+            Operation::Resume,Operation::Diagnose,Operation::Forget,Operation::ReviewRelease,Operation::Inventory]{
             let review=Prepared{config:config(),dir:"/instance".into(),operation,
                 profile:"profile-one".into(),reviewed:Instant::now()};
             let command=review.command();
             assert_eq!(command.get_program(),OsStr::new("/usr/bin/xterm"));
             let args=command.get_args().map(|x|x.to_string_lossy().into_owned()).collect::<Vec<_>>();
-            assert_eq!(&args[..5],["-hold","-e","/opt/ai-daemon","product-credentials","claude-native"]);
+            assert_eq!(&args[..4],["-hold","-e","/opt/ai-daemon","product-credentials"]);
+            assert_eq!(args[4],if operation==Operation::Inventory{"serve"}else{"claude-native"});
             assert_eq!(args[9],"--reviewed-boundary");
             match operation{
                 Operation::ReviewRelease=>assert_eq!(&args[10..],["review-release"]),
+                Operation::Inventory=>assert!(args[10..].is_empty()),
                 Operation::Create=>assert_eq!(&args[10..],["create","profile-one"]),
                 Operation::Forget=>assert_eq!(&args[10..],["forget-unregistered","profile-one"]),
                 Operation::Diagnose=>assert_eq!(args[10],"diagnose-serve"),
@@ -275,5 +283,22 @@ mod tests{
         }
         assert!(!profile_id("../other"));
         assert!(!collection("/org/freedesktop/secrets/collection/session"));
+    }
+    #[test]
+    fn configuration_is_explicit_and_never_implicitly_opens_terminal(){
+        let c=config();
+        let args:Vec<OsString>=vec!["fixtures".into(),"--claude-native-terminal".into(),
+            c.terminal.path.into_os_string(),c.terminal.digest.into(),c.daemon.path.into_os_string(),
+            c.daemon.digest.into(),c.claude.path.into_os_string(),c.claude.digest.into(),
+            c.workspace.into_os_string(),c.installation.into(),c.witness.into(),c.vault.into(),c.profile.into()];
+        let (remaining,configuration)=split_args(args.clone()).expect("valid configuration");
+        assert_eq!(remaining,vec![OsString::from("fixtures")]);
+        let mut view=View::default();view.configure(configuration.expect("explicit configuration"));
+        assert!(view.can_prepare());assert!(!view.pending());assert!(view.ready().is_none());
+        assert!(!view.launch());
+        let mut invalid=args;invalid[2]="/bin/sh".into();
+        assert!(split_args(invalid).is_err());
+        assert!(Operation::from_code(0).is_none());
+        assert!(Operation::from_code(255).is_none());
     }
 }
