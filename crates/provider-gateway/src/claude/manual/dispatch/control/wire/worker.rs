@@ -199,6 +199,16 @@ impl<H: Host, A: Authority, S: Read + Write> Worker<H, A, S> {
     pub fn connected(&self) -> bool {
         self.peer.is_some()
     }
+    pub fn owner_status(&self) -> super::super::OwnerStatus {
+        self.control.owner_status()
+    }
+    pub fn owner_attempt(&self) -> Option<&crate::claude::manual::AttemptId> {
+        self.control.owner_attempt()
+    }
+    /// Sample the same checked clock used by actual wire effects. Owner only.
+    pub fn owner_now(&mut self) -> Result<u64, Error> {
+        self.time()
+    }
     /// Release is not inferred from a closed socket or from stop acceptance.
     pub fn quiescent(&self) -> bool {
         self.peer.is_none()
